@@ -1,5 +1,6 @@
 use gpui::{
-    canvas, hsla, point, px, size, Bounds, IntoElement, PaintQuad, Pixels, Rgba, Styled, Window,
+    canvas, hsla, linear_color_stop, linear_gradient, point, px, size, Bounds, IntoElement,
+    PaintQuad, Pixels, Rgba, Styled, Window,
 };
 
 pub mod colors {
@@ -112,6 +113,88 @@ pub fn backdrop_grid_and_noise() -> impl IntoElement {
     )
     .absolute()
     .size_full()
+}
+
+/// Renders a soft vertical fade-to-void with subtle monochrome grain along the
+/// bottom edge of the chat scroll viewport so scrolling content dissolves
+/// gracefully as it approaches the top of the chat bar. Click-through (no hitbox).
+pub fn chat_bottom_fade() -> impl IntoElement {
+    canvas(
+        |_bounds, _window, _cx| {},
+        |bounds: Bounds<Pixels>, _, window: &mut Window, _cx| {
+            let width = f32::from(bounds.size.width);
+            let height = f32::from(bounds.size.height);
+            if width <= 0.0 || height <= 0.0 {
+                return;
+            }
+            let origin_x = f32::from(bounds.origin.x);
+            let origin_y = f32::from(bounds.origin.y);
+
+            // Soft full-height veil + stronger lower-half ease-in toward BG_VOID
+            let upper_fade = linear_gradient(
+                180.0,
+                linear_color_stop(tint(colors::BG_VOID(), 0.0), 0.0),
+                linear_color_stop(tint(colors::BG_VOID(), 0.72), 1.0),
+            );
+            window.paint_quad(PaintQuad {
+                bounds,
+                corner_radii: Default::default(),
+                background: upper_fade,
+                border_widths: Default::default(),
+                border_color: gpui::transparent_black(),
+                border_style: Default::default(),
+            });
+
+            let lower_h = height * 0.58;
+            let lower_bounds = Bounds::new(
+                point(px(origin_x), px(origin_y + height - lower_h)),
+                size(bounds.size.width, px(lower_h)),
+            );
+            let lower_fade = linear_gradient(
+                180.0,
+                linear_color_stop(tint(colors::BG_VOID(), 0.0), 0.0),
+                linear_color_stop(colors::BG_VOID(), 1.0),
+            );
+            window.paint_quad(PaintQuad {
+                bounds: lower_bounds,
+                corner_radii: Default::default(),
+                background: lower_fade,
+                border_widths: Default::default(),
+                border_color: gpui::transparent_black(),
+                border_style: Default::default(),
+            });
+
+            // Subtle deterministic monochrome grain that thickens gently toward the chatbar
+            let mut seed: u32 = 0x517c_c1b7;
+            let count = ((width * height) / 420.0).clamp(48.0, 260.0) as usize;
+            for _ in 0..count {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let nx = (seed & 0xffff) as f32 / 65535.0 * width;
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                // Bias vertical distribution toward the bottom of the fade
+                let u = (seed & 0xffff) as f32 / 65535.0;
+                let t = u.sqrt();
+                let ny = t * height;
+                let alpha = 0.036 * t;
+                window.paint_quad(PaintQuad {
+                    bounds: Bounds::new(
+                        point(px(origin_x + nx), px(origin_y + ny)),
+                        size(px(1.5), px(1.5)),
+                    ),
+                    corner_radii: Default::default(),
+                    background: hsla(0.0, 0.0, 1.0, alpha).into(),
+                    border_widths: Default::default(),
+                    border_color: gpui::transparent_black(),
+                    border_style: Default::default(),
+                });
+            }
+        },
+    )
+    .absolute()
+    .left_0()
+    .right_0()
+    .bottom_0()
+    .h(px(44.0))
 }
 
 pub fn pill_bg(color: Rgba) -> Rgba {

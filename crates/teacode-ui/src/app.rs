@@ -29,7 +29,7 @@ use crate::protocol::{
 };
 use crate::rpc::{DaemonClient, RpcInbox};
 use crate::selection::{drag_tracker, SelectableText, SelectionModel, SharedSelection, SpanStyle};
-use crate::theme::{backdrop_grid_and_noise, colors, pill_bg, tint, MONO_FONT};
+use crate::theme::{backdrop_grid_and_noise, chat_bottom_fade, colors, pill_bg, tint, MONO_FONT};
 use crate::util::{
     clock_utc, complete_directories, cwd_folder_label, ensure_trailing_sep, filter_models,
     format_tokens, is_existing_dir, normalize_cwd_key, relative_time, strip_ansi, unique_aliases,
@@ -5250,16 +5250,15 @@ impl Render for TeaCodeApp {
                                     .min_w_0()
                                     .flex_shrink_0()
                                     .flex()
-                                    .flex_col()
-                                    .items_center()
+                                    .justify_center()
                                     .px(px(20.0))
-                                    .py(px(18.0))
+                                    .pt(px(18.0))
+                                    .pb(px(40.0))
                                     .child(
                                         div()
                                             .w_full()
                                             .max_w(px(CHAT_MAX_W))
                                             .min_w_0()
-                                            .flex_shrink_0()
                                             .flex()
                                             .flex_col()
                                             .gap(px(14.0))
@@ -5290,6 +5289,7 @@ impl Render for TeaCodeApp {
                                     ),
                             ),
                     )
+                    .child(chat_bottom_fade())
                     .child(scrollbar(self.chat_scroll.clone(), self.chat_scrollbar.clone()))
                     .when(!at_bottom, |d| {
                         d.child(
@@ -5455,65 +5455,85 @@ fn rich_from_inlines(spans: &[InlineSpan]) -> (String, Vec<(Range<usize>, SpanSt
     let mut text = String::new();
     let mut styles = Vec::new();
     let mut links = Vec::new();
-    let mut push = |text: &mut String, s: &str, style: Option<SpanStyle>| -> Range<usize> {
-        let start = text.len();
-        text.push_str(s);
-        let r = start..text.len();
-        if let Some(st) = style {
-            if !r.is_empty() {
-                styles.push((r.clone(), st));
-            }
+    flatten_inlines(spans, false, &mut text, &mut styles, &mut links);
+    (text, styles, links)
+}
+
+fn push_span(
+    text: &mut String,
+    styles: &mut Vec<(Range<usize>, SpanStyle)>,
+    s: &str,
+    style: Option<SpanStyle>,
+) -> Range<usize> {
+    let start = text.len();
+    text.push_str(s);
+    let r = start..text.len();
+    if let Some(st) = style {
+        if !r.is_empty() {
+            styles.push((r.clone(), st));
         }
-        r
-    };
+    }
+    r
+}
+
+fn flatten_inlines(
+    spans: &[InlineSpan],
+    bold: bool,
+    text: &mut String,
+    styles: &mut Vec<(Range<usize>, SpanStyle)>,
+    links: &mut Vec<(Range<usize>, LinkAction)>,
+) {
+    let weight = if bold { Some(FontWeight::SEMIBOLD) } else { None };
     for span in spans {
         match span {
             InlineSpan::Text(t) => {
-                push(&mut text, t, None);
+                let st = weight.map(|w| SpanStyle { weight: Some(w), ..Default::default() });
+                push_span(text, styles, t, st);
             }
-            InlineSpan::Bold(t) => {
-                push(&mut text, t, Some(SpanStyle { weight: Some(FontWeight::SEMIBOLD), ..Default::default() }));
+            InlineSpan::Bold(inner) => {
+                flatten_inlines(inner, true, text, styles, links);
             }
             InlineSpan::Code(c) => {
-                push(&mut text, c, Some(SpanStyle {
+                push_span(text, styles, c, Some(SpanStyle {
                     mono: true,
                     background: Some(colors::BG_ACTIVE().into()),
                     color: Some(rgb_hsla(0xe4e4e7)),
+                    weight,
                     ..Default::default()
                 }));
             }
             InlineSpan::ScriptLink { label, script_path } => {
-                let r = push(&mut text, &format!("\u{a0}▶ {label}\u{a0}"), Some(SpanStyle {
+                let r = push_span(text, styles, &format!("\u{a0}▶ {label}\u{a0}"), Some(SpanStyle {
                     color: Some(colors::ACCENT_AMBER().into()),
                     background: Some(pill_bg(colors::ACCENT_AMBER()).into()),
-                    weight: Some(FontWeight::MEDIUM),
+                    weight: Some(if bold { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }),
                     ..Default::default()
                 }));
                 links.push((r, LinkAction::RunScript(script_path.clone())));
             }
             InlineSpan::QuotedReplyLink { label, reply_text } => {
-                let r = push(&mut text, &format!("\u{a0}↩ {label}\u{a0}"), Some(SpanStyle {
+                let r = push_span(text, styles, &format!("\u{a0}↩ {label}\u{a0}"), Some(SpanStyle {
                     color: Some(colors::ACCENT_BLUE().into()),
                     background: Some(pill_bg(colors::ACCENT_BLUE()).into()),
-                    weight: Some(FontWeight::MEDIUM),
+                    weight: Some(if bold { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }),
                     ..Default::default()
                 }));
                 links.push((r, LinkAction::Reply(reply_text.clone())));
             }
             InlineSpan::WebLink { label, url } => {
-                let r = push(&mut text, label, Some(SpanStyle {
+                let r = push_span(text, styles, label, Some(SpanStyle {
                     color: Some(colors::ACCENT_BLUE().into()),
                     underline: true,
+                    weight,
                     ..Default::default()
                 }));
                 links.push((r, LinkAction::Url(url.clone())));
             }
             InlineSpan::StreamingPending => {
-                push(&mut text, "…", Some(SpanStyle { color: Some(colors::TEXT_MUTED().into()), ..Default::default() }));
+                push_span(text, styles, "…", Some(SpanStyle { color: Some(colors::TEXT_MUTED().into()), ..Default::default() }));
             }
         }
     }
-    (text, styles, links)
 }
 
 fn rgb_hsla(hex: u32) -> gpui::Hsla {
@@ -5850,12 +5870,21 @@ mod tests {
             InlineSpan::Code("cargo".into()),
             InlineSpan::Text(" or ".into()),
             InlineSpan::WebLink { label: "docs".into(), url: "https://x".into() },
+            InlineSpan::Text(" and ".into()),
+            InlineSpan::Bold(vec![InlineSpan::WebLink {
+                label: "Instagram".into(),
+                url: "https://instagram.com/ottotorquay".into(),
+            }]),
         ];
         let (text, styles, links) = rich_from_inlines(&spans);
-        assert_eq!(text, "Run cargo or docs");
+        assert_eq!(text, "Run cargo or docs and Instagram");
         assert_eq!(&text[styles[0].0.clone()], "cargo");
         assert_eq!(&text[links[0].0.clone()], "docs");
         assert!(matches!(links[0].1, LinkAction::Url(ref u) if u == "https://x"));
+        assert_eq!(&text[links[1].0.clone()], "Instagram");
+        assert!(matches!(links[1].1, LinkAction::Url(ref u) if u == "https://instagram.com/ottotorquay"));
+        assert_eq!(styles[2].1.weight, Some(FontWeight::SEMIBOLD));
+        assert!(styles[2].1.underline);
     }
 
     #[test]
@@ -5882,6 +5911,13 @@ mod tests {
             command: None,
             log_path: None,
             image_path: Some("assets/diagram.png".into()),
+            parent_tool_id: None,
+            path: None,
+            diff: None,
+            added_lines: None,
+            removed_lines: None,
+            line_range: None,
+            detail: None,
             exit_code: Some(0),
             started_at: "2026-01-01T00:00:00Z".into(),
             finished_at: None,

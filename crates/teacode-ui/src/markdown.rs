@@ -4,7 +4,7 @@ use tree_sitter::{Node, Parser};
 pub enum InlineSpan {
     Text(String),
     Code(String),
-    Bold(String),
+    Bold(Vec<InlineSpan>),
     ScriptLink { label: String, script_path: String },
     QuotedReplyLink { label: String, reply_text: String },
     WebLink { label: String, url: String },
@@ -197,25 +197,38 @@ pub fn parse_inlines(input: &str, is_streaming_tail: bool) -> Vec<InlineSpan> {
                     if let Some(close_paren) = input[label_end + 2..].find(')') {
                         let target_start = label_end + 2;
                         let target_end = target_start + close_paren;
-                        let label = input[label_start..label_end].to_string();
+                        let raw_label = &input[label_start..label_end];
+                        let (label, bold_label) = if raw_label.len() > 4
+                            && raw_label.starts_with("**")
+                            && raw_label.ends_with("**")
+                        {
+                            (raw_label[2..raw_label.len() - 2].to_string(), true)
+                        } else {
+                            (raw_label.to_string(), false)
+                        };
                         let target = input[target_start..target_end].trim();
 
                         flush_buf(&mut buf, &mut spans);
-                        if target.starts_with('"') && target.ends_with('"') && target.len() >= 2 {
-                            spans.push(InlineSpan::QuotedReplyLink {
+                        let link_span = if target.starts_with('"') && target.ends_with('"') && target.len() >= 2 {
+                            InlineSpan::QuotedReplyLink {
                                 label,
                                 reply_text: target[1..target.len() - 1].to_string(),
-                            });
+                            }
                         } else if target.ends_with(".sh") {
-                            spans.push(InlineSpan::ScriptLink {
+                            InlineSpan::ScriptLink {
                                 label,
                                 script_path: target.to_string(),
-                            });
+                            }
                         } else {
-                            spans.push(InlineSpan::WebLink {
+                            InlineSpan::WebLink {
                                 label,
                                 url: target.to_string(),
-                            });
+                            }
+                        };
+                        if bold_label {
+                            spans.push(InlineSpan::Bold(vec![link_span]));
+                        } else {
+                            spans.push(link_span);
                         }
                         i = target_end + 1;
                         continue;
@@ -246,11 +259,12 @@ pub fn parse_inlines(input: &str, is_streaming_tail: bool) -> Vec<InlineSpan> {
             }
         }
 
-        // Bold: **text**
+        // Bold: **text** (recursively parse nested links/code)
         if input[i..].starts_with("**") {
             if let Some(end) = input[i + 2..].find("**") {
                 flush_buf(&mut buf, &mut spans);
-                spans.push(InlineSpan::Bold(input[i + 2..i + 2 + end].to_string()));
+                let inner = parse_inlines(&input[i + 2..i + 2 + end], false);
+                spans.push(InlineSpan::Bold(inner));
                 i = i + 2 + end + 2;
                 continue;
             } else if is_streaming_tail {
@@ -333,6 +347,33 @@ mod tests {
                 InlineSpan::Text("Click ".into()),
                 InlineSpan::StreamingPending,
             ]
+        );
+    }
+
+    #[test]
+    fn parses_links_nested_inside_bold_and_bold_labels() {
+        let spans = parse_inlines(
+            "**[Instagram (@ottotorquay)](https://www.instagram.com/ottotorquay/)**: best source",
+            false,
+        );
+        assert_eq!(
+            spans,
+            vec![
+                InlineSpan::Bold(vec![InlineSpan::WebLink {
+                    label: "Instagram (@ottotorquay)".into(),
+                    url: "https://www.instagram.com/ottotorquay/".into(),
+                }]),
+                InlineSpan::Text(": best source".into()),
+            ]
+        );
+
+        let bold_label = parse_inlines("[**Official site**](https://ottotorquay.co.uk/)", false);
+        assert_eq!(
+            bold_label,
+            vec![InlineSpan::Bold(vec![InlineSpan::WebLink {
+                label: "Official site".into(),
+                url: "https://ottotorquay.co.uk/".into(),
+            }])]
         );
     }
 }
