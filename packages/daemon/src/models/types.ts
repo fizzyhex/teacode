@@ -33,6 +33,7 @@ export type StreamChunk =
   | { type: "error"; message: string };
 
 export interface StreamRequest {
+  sessionKey?: string;
   model: ModelInfo;
   systemPrompt: string;
   messages: CanonicalMessage[];

@@ -2,11 +2,12 @@ import type { SessionLogEntry } from "../storage/session-store.ts";
 import type { CanonicalMessage, ToolDefinition } from "../models/types.ts";
 import { STATIC_SYSTEM_PROMPT } from "./system-prompt.ts";
 
-export function buildToolDefinitions(opts: {
-  delegateUnlocked: boolean;
-  allowedDelegateModels?: string[];
-}): ToolDefinition[] {
-  const tools: ToolDefinition[] = [
+/**
+ * Returns the strictly static minimal tool set (`shell` and `write`).
+ * Keeping this array invariant guarantees 100% prompt-cache prefix stability.
+ */
+export function buildToolDefinitions(): ToolDefinition[] {
+  return [
     {
       name: "shell",
       description: "chain a bash command.",
@@ -44,34 +45,6 @@ export function buildToolDefinitions(opts: {
       },
     },
   ];
-
-  if (opts.delegateUnlocked) {
-    const allowedDesc =
-      opts.allowedDelegateModels && opts.allowedDelegateModels.length > 0
-        ? `model to use. must be one mentioned by the user: ${opts.allowedDelegateModels.join(", ")}.`
-        : "model to use. must be one mentioned by the user.";
-
-    tools.push({
-      name: "delegate",
-      description: "delegate a task to another agent in a fresh context window.",
-      parameters: {
-        type: "object",
-        properties: {
-          prompt: {
-            type: "string",
-            description: "prompt for the agent.",
-          },
-          model: {
-            type: "string",
-            description: allowedDesc,
-          },
-        },
-        required: ["prompt", "model"],
-      },
-    });
-  }
-
-  return tools;
 }
 
 /**
@@ -107,7 +80,14 @@ export function buildMessagesFromLog(entries: SessionLogEntry[]): {
   for (let i = startIdx; i < entries.length; i++) {
     const e = entries[i]!;
     if (e.type === "user") {
-      messages.push({ role: "user", content: e.text });
+      // Merge with any preceding pending <note> user turn to preserve strict alternation
+      // and ensure single-turn transports (like ACP) receive both notes and the prompt.
+      const prev = messages[messages.length - 1];
+      if (prev && prev.role === "user") {
+        prev.content = `${prev.content}\n\n${e.text}`;
+      } else {
+        messages.push({ role: "user", content: e.text });
+      }
     } else if (e.type === "note") {
       // Notes are appended as user messages (or merged if immediately following a user message)
       // so earlier turns are never mutated.

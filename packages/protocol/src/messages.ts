@@ -99,7 +99,16 @@ export const SessionSummarySchema = z.object({
 });
 export type SessionSummary = z.infer<typeof SessionSummarySchema>;
 
+export const UserMessageSchema = z.object({
+  id: z.string(),
+  text: z.string(),
+  mentions: z.array(MentionSchema),
+  timestamp: z.string(),
+});
+export type UserMessage = z.infer<typeof UserMessageSchema>;
+
 export const SessionDetailSchema = SessionSummarySchema.extend({
+  messages: z.array(UserMessageSchema),
   sections: z.array(ChatSectionSchema),
   tools: z.array(ToolRunInfoSchema),
   hasInterruptedWork: z.boolean(),
@@ -223,6 +232,11 @@ export const DaemonEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("session.updated"),
     session: SessionSummarySchema,
+  }),
+  z.object({
+    type: z.literal("user.message"),
+    sessionId: z.string(),
+    message: UserMessageSchema,
   }),
   z.object({
     type: z.literal("turn.started"),

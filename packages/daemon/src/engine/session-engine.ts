@@ -265,10 +265,21 @@ export class SessionEngine {
     }
 
     await this.store.saveMeta(meta);
-    await this.store.appendLog(opts.sessionId, {
+    const userEntry = await this.store.appendLog(opts.sessionId, {
       type: "user",
       text: opts.text,
       mentions: mergedMentions,
+    });
+
+    this.emit({
+      type: "user.message",
+      sessionId: opts.sessionId,
+      message: {
+        id: userEntry.id,
+        text: opts.text,
+        mentions: mergedMentions,
+        timestamp: userEntry.timestamp,
+      },
     });
 
     this.emit({
@@ -424,14 +435,7 @@ export class SessionEngine {
         const { systemPrompt, messages } = buildMessagesFromLog(logEntries);
         const freshMeta = (await this.store.loadMeta(sessionId)) ?? meta;
 
-        const allowedDelegateModels = freshMeta.activeAgents
-          .map((m) => m.model ?? m.agent)
-          .filter(Boolean);
-
-        const tools = buildToolDefinitions({
-          delegateUnlocked: !opts.subagentId && freshMeta.delegateUnlocked,
-          allowedDelegateModels,
-        });
+        const tools = buildToolDefinitions();
 
         let assistantText = "";
         let assistantThinking = "";
@@ -455,6 +459,7 @@ export class SessionEngine {
         let plainTextSection: { id: string; path: string; displayPath: string } | null = null;
 
         for await (const chunk of this.registry.stream({
+          sessionKey: turnKey,
           model: resolved.model,
           systemPrompt,
           messages,

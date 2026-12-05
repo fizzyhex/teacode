@@ -15,6 +15,16 @@ interface JsonRpcMessage {
  * Official Agent Client Protocol (ACP) stdio client for Google Antigravity (`agy acp`).
  * Uses the sanctioned `agy acp` interface and extracts model catalog & usage limits.
  */
+function inferAgyAgentAlias(modelId: string, name?: string): string {
+  const lower = `${modelId} ${name ?? ""}`.toLowerCase();
+  if (lower.includes("claude")) return "Claude";
+  if (lower.includes("gemini")) return "Gemini";
+  if (lower.includes("gpt") || lower.includes("o1") || lower.includes("o3") || lower.includes("o4")) {
+    return "GPT";
+  }
+  return "Gemini";
+}
+
 export class AgyAcpClient {
   private proc: Subprocess<"pipe", "pipe", "pipe"> | null = null;
   private nextId = 1;
@@ -197,7 +207,7 @@ export class AgyAcpClient {
           provider: "agy",
           transport: "agy-acp",
           displayName: m.name ?? m.modelId,
-          agentAlias: "Gemini",
+          agentAlias: inferAgyAgentAlias(m.modelId, m.name),
           contextWindow: 1_000_000,
           supportsReasoning: true,
           defaultReasoning: "medium",
@@ -222,29 +232,67 @@ export class AgyAcpClient {
 
 /**
  * Streams turns through `agy acp` using the official Agent Client Protocol.
+ * Reuses a persistent ACP session per teacode session key so full conversation
+ * history and server-side prompt caching are preserved across turns.
  */
 export class AgyAcpProviderAdapter implements ModelProviderAdapter {
+  private readonly sessionMap = new Map<string, { acpSessionId: string; modelId: string }>();
+
   constructor(private readonly client: AgyAcpClient) {}
 
   async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
     await this.client.start();
-    const sessionRes = await this.client.request("session/new", {
-      cwd: req.cwd ?? process.cwd(),
-      mcpServers: [],
-    });
-    const acpSessionId = String(sessionRes.sessionId ?? "");
 
-    if (acpSessionId && req.model.id) {
+    const key = req.sessionKey ?? "default";
+    let existing = this.sessionMap.get(key);
+    let isFreshAcpSession = false;
+
+    if (!existing) {
+      const sessionRes = await this.client.request("session/new", {
+        cwd: req.cwd ?? process.cwd(),
+        mcpServers: [],
+      });
+      const acpSessionId = String(sessionRes.sessionId ?? "");
+      existing = { acpSessionId, modelId: "" };
+      if (acpSessionId) {
+        this.sessionMap.set(key, existing);
+      }
+      isFreshAcpSession = true;
+    }
+
+    const acpSessionId = existing.acpSessionId;
+
+    if (acpSessionId && req.model.id && existing.modelId !== req.model.id) {
       await this.client
         .request("session/set_model", { sessionId: acpSessionId, modelId: req.model.id }, 5_000)
+        .then(() => {
+          if (existing) existing.modelId = req.model.id;
+        })
         .catch(() => {
           // Some ACP servers set model via configOptions or default
         });
     }
 
-    // Build prompt text from the latest user/note context
-    const lastUser = [...req.messages].reverse().find((m) => m.role === "user");
-    const promptText = lastUser && lastUser.role === "user" ? lastUser.content : "";
+    // If this is a fresh ACP session with prior teacode history (e.g. after daemon restart),
+    // seed the conversation transcript so zero context is lost. Otherwise, send the latest
+    // user/note turn (which already includes any queued <note> entries).
+    let promptText = "";
+    if (isFreshAcpSession && req.messages.length > 1) {
+      const prior = req.messages
+        .slice(0, -1)
+        .map((m) => {
+          if (m.role === "user") return `[User]\n${m.content}`;
+          if (m.role === "assistant") return `[Assistant]\n${m.content}`;
+          return `[Tool:${m.toolName}]\n${m.content}`;
+        })
+        .join("\n\n");
+      const last = req.messages[req.messages.length - 1];
+      const latestText = last && last.role === "user" ? last.content : "";
+      promptText = `<prior_conversation>\n${prior}\n</prior_conversation>\n\n${latestText}`;
+    } else {
+      const lastUser = [...req.messages].reverse().find((m) => m.role === "user");
+      promptText = lastUser && lastUser.role === "user" ? lastUser.content : "";
+    }
 
     const queue: StreamChunk[] = [];
     let notify: (() => void) | null = null;

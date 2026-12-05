@@ -219,8 +219,18 @@ export class SessionStore {
     const hasInterruptedWork =
       Boolean(meta.inFlightTurnId) || tools.some((t) => t.status === "interrupted" || t.status === "running" || t.status === "backgrounded");
 
+    const messages = entries
+      .filter((e): e is Extract<SessionLogEntry, { type: "user" }> => e.type === "user")
+      .map((e) => ({
+        id: e.id,
+        text: e.text,
+        mentions: e.mentions,
+        timestamp: e.timestamp,
+      }));
+
     return {
       ...this.toSummary(meta, runningTools, runningSubagents),
+      messages,
       sections,
       tools,
       hasInterruptedWork,

@@ -1,0 +1,338 @@
+use tree_sitter::{Node, Parser};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InlineSpan {
+    Text(String),
+    Code(String),
+    Bold(String),
+    ScriptLink { label: String, script_path: String },
+    QuotedReplyLink { label: String, reply_text: String },
+    WebLink { label: String, url: String },
+    StreamingPending,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MdBlock {
+    Heading { level: u8, text: String },
+    Checkbox { line_index: usize, checked: bool, spans: Vec<InlineSpan> },
+    Bullet { spans: Vec<InlineSpan> },
+    CodeBlock { lang: String, code: String },
+    Paragraph { spans: Vec<InlineSpan> },
+    StreamingPending,
+}
+
+/// Parses GFM markdown using `tree-sitter-md` into renderable blocks.
+/// When `is_streaming` is true, unclosed fenced code blocks, unclosed HTML blocks,
+/// and unclosed trailing markdown tags/links collapse cleanly into `...` (`StreamingPending`)
+/// until the agent closes them or finishes the section.
+pub fn parse_markdown(input: &str, is_streaming: bool) -> Vec<MdBlock> {
+    let mut parser = Parser::new();
+    if parser.set_language(&tree_sitter_md::LANGUAGE.into()).is_err() {
+        return Vec::new();
+    }
+    let Some(tree) = parser.parse(input, None) else {
+        return Vec::new();
+    };
+
+    let root = tree.root_node();
+    let mut blocks = Vec::new();
+    collect_blocks(root, input, is_streaming, &mut blocks);
+    blocks
+}
+
+fn collect_blocks(node: Node, src: &str, is_streaming: bool, out: &mut Vec<MdBlock>) {
+    let mut cursor = node.walk();
+    let children: Vec<Node> = node.children(&mut cursor).collect();
+    let total = children.len();
+
+    for (idx, child) in children.into_iter().enumerate() {
+        let is_last = idx + 1 == total;
+        match child.kind() {
+            "section" | "document" => {
+                collect_blocks(child, src, is_streaming && is_last, out);
+            }
+            "atx_heading" => {
+                let raw = node_text(child, src).trim();
+                let level = raw.chars().take_while(|&c| c == '#').count().clamp(1, 3) as u8;
+                let text = raw.trim_start_matches('#').trim().to_string();
+                out.push(MdBlock::Heading { level, text });
+            }
+            "fenced_code_block" => {
+                let mut lang = String::new();
+                let mut code = String::new();
+                let mut delimiter_count = 0usize;
+
+                let mut c = child.walk();
+                for sub in child.children(&mut c) {
+                    match sub.kind() {
+                        "fenced_code_block_delimiter" => delimiter_count += 1,
+                        "info_string" => {
+                            lang = node_text(sub, src).trim().to_string();
+                        }
+                        "code_fence_content" => {
+                            code = node_text(sub, src)
+                                .trim_end_matches(&['\r', '\n'][..])
+                                .to_string();
+                        }
+                        _ => {}
+                    }
+                }
+
+                if delimiter_count < 2 && is_streaming {
+                    out.push(MdBlock::StreamingPending);
+                } else {
+                    out.push(MdBlock::CodeBlock { lang, code });
+                }
+            }
+            "html_block" => {
+                let raw = node_text(child, src);
+                let trimmed = raw.trim();
+                let closed = is_html_block_closed(trimmed);
+                if !closed && is_streaming {
+                    out.push(MdBlock::StreamingPending);
+                } else {
+                    out.push(MdBlock::CodeBlock {
+                        lang: "html".into(),
+                        code: trimmed.to_string(),
+                    });
+                }
+            }
+            "list" => {
+                let mut lc = child.walk();
+                let items: Vec<Node> = child.children(&mut lc).collect();
+                let item_total = items.len();
+                for (i_idx, item) in items.into_iter().enumerate() {
+                    if item.kind() != "list_item" {
+                        continue;
+                    }
+                    let item_is_last = is_last && (i_idx + 1 == item_total);
+                    let mut checkbox: Option<bool> = None;
+                    let mut text_parts = Vec::new();
+                    let mut ic = item.walk();
+                    for sub in item.children(&mut ic) {
+                        match sub.kind() {
+                            "task_list_marker_unchecked" => checkbox = Some(false),
+                            "task_list_marker_checked" => checkbox = Some(true),
+                            "paragraph" => text_parts.push(node_text(sub, src).trim().to_string()),
+                            _ => {}
+                        }
+                    }
+                    let joined = text_parts.join(" ");
+                    let spans = parse_inlines(&joined, is_streaming && item_is_last);
+                    if let Some(checked) = checkbox {
+                        out.push(MdBlock::Checkbox {
+                            line_index: item.start_position().row,
+                            checked,
+                            spans,
+                        });
+                    } else if !spans.is_empty() {
+                        out.push(MdBlock::Bullet { spans });
+                    }
+                }
+            }
+            "paragraph" => {
+                let raw = node_text(child, src).trim();
+                if raw.is_empty() {
+                    continue;
+                }
+                if is_streaming && is_last && raw.starts_with('<') && !is_html_block_closed(raw) {
+                    out.push(MdBlock::StreamingPending);
+                    continue;
+                }
+                out.push(MdBlock::Paragraph {
+                    spans: parse_inlines(raw, is_streaming && is_last),
+                });
+            }
+            _ => {
+                if (child.is_error() || child.is_missing()) && is_streaming {
+                    out.push(MdBlock::StreamingPending);
+                }
+            }
+        }
+    }
+}
+
+fn node_text<'a>(node: Node, src: &'a str) -> &'a str {
+    let range = node.byte_range();
+    src.get(range).unwrap_or("")
+}
+
+fn is_html_block_closed(trimmed: &str) -> bool {
+    if !trimmed.starts_with('<') || trimmed.starts_with("<!--") && trimmed.ends_with("-->") {
+        return true;
+    }
+    if trimmed.ends_with("/>") {
+        return true;
+    }
+    let after = &trimmed[1..];
+    let tag: String = after
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if tag.is_empty() {
+        return true;
+    }
+    trimmed.contains(&format!("</{}>", tag))
+}
+
+pub fn parse_inlines(input: &str, is_streaming_tail: bool) -> Vec<InlineSpan> {
+    let mut spans = Vec::new();
+    let mut buf = String::new();
+    let bytes = input.as_bytes();
+    let mut i = 0;
+
+    let flush_buf = |buf: &mut String, spans: &mut Vec<InlineSpan>| {
+        if !buf.is_empty() {
+            spans.push(InlineSpan::Text(std::mem::take(buf)));
+        }
+    };
+
+    while i < bytes.len() {
+        // Inline link: [label](target)
+        if bytes[i] == b'[' {
+            if let Some(close_bracket) = input[i + 1..].find(']') {
+                let label_start = i + 1;
+                let label_end = label_start + close_bracket;
+                if bytes.get(label_end + 1) == Some(&b'(') {
+                    if let Some(close_paren) = input[label_end + 2..].find(')') {
+                        let target_start = label_end + 2;
+                        let target_end = target_start + close_paren;
+                        let label = input[label_start..label_end].to_string();
+                        let target = input[target_start..target_end].trim();
+
+                        flush_buf(&mut buf, &mut spans);
+                        if target.starts_with('"') && target.ends_with('"') && target.len() >= 2 {
+                            spans.push(InlineSpan::QuotedReplyLink {
+                                label,
+                                reply_text: target[1..target.len() - 1].to_string(),
+                            });
+                        } else if target.ends_with(".sh") {
+                            spans.push(InlineSpan::ScriptLink {
+                                label,
+                                script_path: target.to_string(),
+                            });
+                        } else {
+                            spans.push(InlineSpan::WebLink {
+                                label,
+                                url: target.to_string(),
+                            });
+                        }
+                        i = target_end + 1;
+                        continue;
+                    } else if is_streaming_tail {
+                        flush_buf(&mut buf, &mut spans);
+                        spans.push(InlineSpan::StreamingPending);
+                        return spans;
+                    }
+                }
+            } else if is_streaming_tail {
+                flush_buf(&mut buf, &mut spans);
+                spans.push(InlineSpan::StreamingPending);
+                return spans;
+            }
+        }
+
+        // Inline code: `code`
+        if bytes[i] == b'`' {
+            if let Some(end) = input[i + 1..].find('`') {
+                flush_buf(&mut buf, &mut spans);
+                spans.push(InlineSpan::Code(input[i + 1..i + 1 + end].to_string()));
+                i = i + 1 + end + 1;
+                continue;
+            } else if is_streaming_tail {
+                flush_buf(&mut buf, &mut spans);
+                spans.push(InlineSpan::StreamingPending);
+                return spans;
+            }
+        }
+
+        // Bold: **text**
+        if input[i..].starts_with("**") {
+            if let Some(end) = input[i + 2..].find("**") {
+                flush_buf(&mut buf, &mut spans);
+                spans.push(InlineSpan::Bold(input[i + 2..i + 2 + end].to_string()));
+                i = i + 2 + end + 2;
+                continue;
+            } else if is_streaming_tail {
+                flush_buf(&mut buf, &mut spans);
+                spans.push(InlineSpan::StreamingPending);
+                return spans;
+            }
+        }
+
+        let ch = input[i..].chars().next().unwrap();
+        buf.push(ch);
+        i += ch.len_utf8();
+    }
+
+    flush_buf(&mut buf, &mut spans);
+    spans
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unclosed_code_fence_and_html_block_render_pending_while_streaming() {
+        let md = "# Status\n```rust\nfn main() {";
+        let blocks = parse_markdown(md, true);
+        assert_eq!(
+            blocks,
+            vec![
+                MdBlock::Heading {
+                    level: 1,
+                    text: "Status".into()
+                },
+                MdBlock::StreamingPending,
+            ]
+        );
+
+        let html = "<div>\n  <span>loading";
+        let html_blocks = parse_markdown(html, true);
+        assert_eq!(html_blocks, vec![MdBlock::StreamingPending]);
+
+        let html_closed = "<div>\n  <span>done</span>\n</div>";
+        let closed_blocks = parse_markdown(html_closed, true);
+        assert!(matches!(closed_blocks[0], MdBlock::CodeBlock { .. }));
+    }
+
+    #[test]
+    fn parses_script_links_quoted_reply_links_and_checkboxes() {
+        let md = "- [ ] [Run tests](scripts/test.sh)\n- [x] [Approve](\"Looks great, ship it!\")";
+        let blocks = parse_markdown(md, false);
+        assert_eq!(
+            blocks,
+            vec![
+                MdBlock::Checkbox {
+                    line_index: 0,
+                    checked: false,
+                    spans: vec![InlineSpan::ScriptLink {
+                        label: "Run tests".into(),
+                        script_path: "scripts/test.sh".into(),
+                    }],
+                },
+                MdBlock::Checkbox {
+                    line_index: 1,
+                    checked: true,
+                    spans: vec![InlineSpan::QuotedReplyLink {
+                        label: "Approve".into(),
+                        reply_text: "Looks great, ship it!".into(),
+                    }],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn unclosed_inline_link_at_streaming_tail_becomes_pending() {
+        let spans = parse_inlines("Click [here](scripts/run", true);
+        assert_eq!(
+            spans,
+            vec![
+                InlineSpan::Text("Click ".into()),
+                InlineSpan::StreamingPending,
+            ]
+        );
+    }
+}

@@ -1,0 +1,294 @@
+#![allow(dead_code)]
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningLevel {
+    None,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+}
+
+impl ReasoningLevel {
+    pub fn next(self) -> Self {
+        match self {
+            Self::None => Self::Low,
+            Self::Low => Self::Medium,
+            Self::Medium => Self::High,
+            Self::High => Self::Xhigh,
+            Self::Xhigh => Self::None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "off",
+            Self::Low => "low",
+            Self::Medium => "med",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageLimit {
+    pub label: String,
+    pub used: Option<f64>,
+    pub limit: Option<f64>,
+    pub remaining_percent: Option<f64>,
+    pub resets_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelInfo {
+    pub id: String,
+    pub provider: String,
+    pub transport: String,
+    pub display_name: String,
+    pub agent_alias: String,
+    pub context_window: u64,
+    pub max_output_tokens: Option<u64>,
+    pub supports_reasoning: bool,
+    pub default_reasoning: ReasoningLevel,
+    pub supports_prompt_cache: bool,
+    pub usage_limits: Option<Vec<UsageLimit>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Mention {
+    pub agent: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<ReasoningLevel>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheStats {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub cache_hit_rate: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatSection {
+    pub id: String,
+    pub path: String,
+    pub display_path: String,
+    pub content: String,
+    pub pinned: bool,
+    pub agent_id: Option<String>,
+    pub subagent_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolRunInfo {
+    pub id: String,
+    pub session_id: String,
+    pub tool: String,
+    pub title: String,
+    pub status: String,
+    pub command: Option<String>,
+    pub log_path: Option<String>,
+    pub exit_code: Option<i32>,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSummary {
+    pub id: String,
+    pub title: String,
+    pub cwd: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub pinned_sections: Vec<String>,
+    pub active_agents: Vec<Mention>,
+    pub delegate_unlocked: bool,
+    pub running_tools: u32,
+    pub running_subagents: u32,
+    pub cache_stats: Option<CacheStats>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserMessage {
+    pub id: String,
+    pub text: String,
+    pub mentions: Vec<Mention>,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDetail {
+    pub id: String,
+    pub title: String,
+    pub cwd: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub pinned_sections: Vec<String>,
+    pub active_agents: Vec<Mention>,
+    pub delegate_unlocked: bool,
+    pub running_tools: u32,
+    pub running_subagents: u32,
+    pub cache_stats: Option<CacheStats>,
+    #[serde(default)]
+    pub messages: Vec<UserMessage>,
+    pub sections: Vec<ChatSection>,
+    pub tools: Vec<ToolRunInfo>,
+    pub has_interrupted_work: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type")]
+pub enum DaemonEvent {
+    #[serde(rename = "session.updated")]
+    SessionUpdated { session: SessionSummary },
+
+    #[serde(rename = "user.message", rename_all = "camelCase")]
+    UserMessage {
+        session_id: String,
+        message: UserMessage,
+    },
+
+    #[serde(rename = "turn.started", rename_all = "camelCase")]
+    TurnStarted {
+        session_id: String,
+        turn_id: String,
+        agent: String,
+        model: String,
+        subagent_id: Option<String>,
+    },
+
+    #[serde(rename = "turn.finished", rename_all = "camelCase")]
+    TurnFinished {
+        session_id: String,
+        turn_id: String,
+        cache_stats: Option<CacheStats>,
+        usage_limits: Option<Vec<UsageLimit>>,
+        stopped: Option<bool>,
+        error: Option<String>,
+        subagent_id: Option<String>,
+    },
+
+    #[serde(rename = "thinking.delta", rename_all = "camelCase")]
+    ThinkingDelta {
+        session_id: String,
+        turn_id: String,
+        delta: String,
+        subagent_id: Option<String>,
+    },
+
+    #[serde(rename = "section.delta", rename_all = "camelCase")]
+    SectionDelta {
+        session_id: String,
+        section_id: String,
+        display_path: String,
+        delta: String,
+        subagent_id: Option<String>,
+    },
+
+    #[serde(rename = "section.updated", rename_all = "camelCase")]
+    SectionUpdated {
+        session_id: String,
+        section: ChatSection,
+    },
+
+    #[serde(rename = "section.pinned", rename_all = "camelCase")]
+    SectionPinned {
+        session_id: String,
+        section_path: String,
+        pinned: bool,
+    },
+
+    #[serde(rename = "tool.started", rename_all = "camelCase")]
+    ToolStarted {
+        session_id: String,
+        tool: ToolRunInfo,
+        subagent_id: Option<String>,
+    },
+
+    #[serde(rename = "tool.output", rename_all = "camelCase")]
+    ToolOutput {
+        session_id: String,
+        tool_id: String,
+        chunk: String,
+        subagent_id: Option<String>,
+    },
+
+    #[serde(rename = "tool.backgrounded", rename_all = "camelCase")]
+    ToolBackgrounded {
+        session_id: String,
+        tool_id: String,
+        log_path: String,
+        subagent_id: Option<String>,
+    },
+
+    #[serde(rename = "tool.finished", rename_all = "camelCase")]
+    ToolFinished {
+        session_id: String,
+        tool: ToolRunInfo,
+        subagent_id: Option<String>,
+    },
+
+    #[serde(rename = "subagent.spawned", rename_all = "camelCase")]
+    SubagentSpawned {
+        session_id: String,
+        subagent_id: String,
+        model: String,
+        prompt: String,
+    },
+
+    #[serde(rename = "subagent.finished", rename_all = "camelCase")]
+    SubagentFinished {
+        session_id: String,
+        subagent_id: String,
+        summary: String,
+        error: Option<String>,
+    },
+
+    #[serde(rename = "terminal.data", rename_all = "camelCase")]
+    TerminalData {
+        session_id: String,
+        terminal_id: String,
+        data: String,
+    },
+
+    #[serde(rename = "terminal.exit", rename_all = "camelCase")]
+    TerminalExit {
+        session_id: String,
+        terminal_id: String,
+        exit_code: Option<i32>,
+    },
+
+    #[serde(rename = "compaction.started", rename_all = "camelCase")]
+    CompactionStarted { session_id: String },
+
+    #[serde(rename = "compaction.finished", rename_all = "camelCase")]
+    CompactionFinished {
+        session_id: String,
+        compacted_entries: u32,
+        summary_preview: String,
+    },
+
+    #[serde(rename = "note.injected", rename_all = "camelCase")]
+    NoteInjected { session_id: String, note: String },
+}

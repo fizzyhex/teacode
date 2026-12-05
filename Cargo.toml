@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/teacode-ui"]
+resolver = "2"

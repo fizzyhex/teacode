@@ -1,0 +1,28 @@
+mod app;
+mod highlight;
+mod input;
+mod markdown;
+mod protocol;
+mod rpc;
+mod theme;
+
+use gpui::{px, size, AppContext, Application, Bounds, WindowBounds, WindowOptions};
+
+use crate::app::TeaCodeApp;
+
+fn main() {
+    let daemon_url =
+        std::env::var("TEACODE_URL").unwrap_or_else(|_| "ws://127.0.0.1:4789".to_string());
+
+    Application::new().run(move |cx| {
+        let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            },
+            move |_window, cx| cx.new(|cx| TeaCodeApp::new(daemon_url.clone(), cx)),
+        )
+        .expect("failed to open teacode window");
+    });
+}

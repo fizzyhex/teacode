@@ -137,46 +137,36 @@ describe("SessionEngine & DaemonRpcServer integration", () => {
     await engine.shutdown();
   });
 
-  test("unlocks delegate on 2+ @mentions and executes durable subagent over WS RPC", async () => {
+  test("preserves sessionKey across multi-turn conversations and streams over WS RPC", async () => {
+    const seenSessionKeys: string[] = [];
     const adapter = new ScriptedAdapter([
-      // Parent agent (@Claude) delegates to @Gemini
       (req) => {
-        expect(req.tools.some((t) => t.name === "delegate")).toBe(true);
+        seenSessionKeys.push(req.sessionKey ?? "");
         return [
           {
             type: "tool_call_done",
-            id: "tc-del",
-            name: "delegate",
-            arguments: { prompt: "Review the code", model: "Gemini" },
-          },
-          { type: "done", stopReason: "toolUse" },
-        ];
-      },
-      // Subagent (@Gemini) writes review
-      (req) => {
-        expect(req.model.id).toBe("gemini-test");
-        return [
-          {
-            type: "tool_call_done",
-            id: "tc-sub-w",
+            id: "tc-w1",
             name: "write",
-            arguments: { content: "LGTM from Gemini!" },
+            arguments: { content: "First answer from Claude." },
           },
           { type: "done", stopReason: "toolUse" },
         ];
       },
-      // Subagent finishes
       () => [{ type: "done", stopReason: "stop" }],
-      // Parent finishes after receiving delegate result
-      () => [
-        {
-          type: "tool_call_done",
-          id: "tc-par-w",
-          name: "write",
-          arguments: { content: "Gemini reviewed and approved." },
-        },
-        { type: "done", stopReason: "toolUse" },
-      ],
+      (req) => {
+        seenSessionKeys.push(req.sessionKey ?? "");
+        // Full prior history is preserved on turn 2
+        expect(req.messages.length).toBeGreaterThanOrEqual(3);
+        return [
+          {
+            type: "tool_call_done",
+            id: "tc-w2",
+            name: "write",
+            arguments: { content: "Second answer remembering turn 1." },
+          },
+          { type: "done", stopReason: "toolUse" },
+        ];
+      },
       () => [{ type: "done", stopReason: "stop" }],
     ]);
 
@@ -210,39 +200,44 @@ describe("SessionEngine & DaemonRpcServer integration", () => {
         });
 
       const receivedEvents: DaemonEvent[] = [];
-      let resolveDone!: () => void;
-      const donePromise = new Promise<void>((r) => {
-        resolveDone = r;
-      });
+      let turnResolve: (() => void) | null = null;
+      const waitForTurn = () =>
+        new Promise<void>((r) => {
+          turnResolve = r;
+        });
 
       ws.addEventListener("message", (ev) => {
         const msg = JSON.parse(String(ev.data));
         if (msg.method === "event") {
           receivedEvents.push(msg.params as DaemonEvent);
           if (msg.params.type === "turn.finished" && !msg.params.subagentId) {
-            resolveDone();
+            turnResolve?.();
+            turnResolve = null;
           }
         }
       });
 
       const created = await rpc<{ id: string }>("session.create", { cwd: root });
       await rpc("session.subscribe", { id: created.id });
-      await rpc("chat.send", {
-        sessionId: created.id,
-        text: "@Claude implement this, and handoff to @Gemini for review afterwards.",
-      });
 
-      await donePromise;
+      const t1 = waitForTurn();
+      await rpc("chat.send", { sessionId: created.id, text: "@Claude first message" });
+      await t1;
 
-      expect(receivedEvents.some((e) => e.type === "subagent.spawned")).toBe(true);
-      expect(receivedEvents.some((e) => e.type === "subagent.finished")).toBe(true);
+      const t2 = waitForTurn();
+      await rpc("chat.send", { sessionId: created.id, text: "do you remember my first message?" });
+      await t2;
 
-      const detail = await rpc<{ sections: Array<{ content: string; subagentId?: string }> }>(
-        "session.get",
-        { id: created.id },
-      );
-      expect(detail.sections.some((s) => s.subagentId && s.content.includes("LGTM from Gemini"))).toBe(true);
-      expect(detail.sections.some((s) => !s.subagentId && s.content.includes("Gemini reviewed"))).toBe(true);
+      expect(seenSessionKeys[0]).toBe(created.id);
+      expect(seenSessionKeys[1]).toBe(created.id);
+      expect(receivedEvents.some((e) => e.type === "user.message")).toBe(true);
+
+      const detail = await rpc<{
+        messages: Array<{ text: string }>;
+        sections: Array<{ content: string }>;
+      }>("session.get", { id: created.id });
+      expect(detail.messages).toHaveLength(2);
+      expect(detail.sections).toHaveLength(2);
 
       ws.close();
     } finally {

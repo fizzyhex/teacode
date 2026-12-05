@@ -34,15 +34,24 @@ describe("Prompt Cache & Compaction", () => {
     expect(built2.messages[2]?.role).toBe("user");
   });
 
-  test("delegate tool only appears when unlocked", () => {
-    const locked = buildToolDefinitions({ delegateUnlocked: false });
-    expect(locked.map((t) => t.name)).toEqual(["shell", "write"]);
+  test("tool definitions stay strictly static (shell and write)", () => {
+    const tools = buildToolDefinitions();
+    expect(tools.map((t) => t.name)).toEqual(["shell", "write"]);
+  });
 
-    const unlocked = buildToolDefinitions({
-      delegateUnlocked: true,
-      allowedDelegateModels: ["Claude", "Gemini"],
-    });
-    expect(unlocked.map((t) => t.name)).toEqual(["shell", "write", "delegate"]);
+  test("merges pending notes with the following user turn for strict alternation", () => {
+    const log: SessionLogEntry[] = [
+      makeEntry({ type: "user", text: "Write a todo list", mentions: [] }, 0),
+      makeEntry({ type: "assistant", agent: "Gemini", model: "agy/gemini", text: "- [ ] Task 1" }, 1),
+      makeEntry({ type: "note", note: "<note>\n the user checked \"Task 1\"\n</note>" }, 2),
+      makeEntry({ type: "user", text: "What did I check?", mentions: [] }, 3),
+    ];
+
+    const built = buildMessagesFromLog(log);
+    expect(built.messages).toHaveLength(3);
+    expect(built.messages[2]?.role).toBe("user");
+    expect(built.messages[2]?.role === "user" ? built.messages[2].content : "").toContain("the user checked");
+    expect(built.messages[2]?.role === "user" ? built.messages[2].content : "").toContain("What did I check?");
   });
 
   test("pi-core compaction never splits assistant tool calls from tool results", () => {
