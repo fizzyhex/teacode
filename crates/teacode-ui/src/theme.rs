@@ -23,6 +23,21 @@ pub mod colors {
     pub const ACCENT_BLUE: fn() -> Rgba = || rgb(0x60a5fa);
     pub const ACCENT_RED: fn() -> Rgba = || rgb(0xf87171);
     pub const ACCENT_PURPLE: fn() -> Rgba = || rgb(0xc084fc);
+
+    pub const SELECTION: fn() -> Rgba = || rgba(0x3b82f666);
+    pub const BG_POPOVER: fn() -> Rgba = || rgb(0x141416);
+}
+
+#[cfg(target_os = "windows")]
+pub const MONO_FONT: &str = "Consolas";
+#[cfg(target_os = "macos")]
+pub const MONO_FONT: &str = "Menlo";
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+pub const MONO_FONT: &str = "DejaVu Sans Mono";
+
+/// Same hue as `color` at an arbitrary alpha (for tinted fills and borders).
+pub fn tint(color: Rgba, a: f32) -> Rgba {
+    Rgba { a, ..color }
 }
 
 /// Renders a subtle hairline grid and ultra-fine monochrome grain dots over the

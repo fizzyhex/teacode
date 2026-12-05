@@ -1,0 +1,278 @@
+//! Dev-only UI automation for captures and smoke tests.
+//!
+//! Set `TEACODE_AUTOMATION=<script>` to replay a script of synthetic input
+//! against teacode's *own* window (events go through `Window::dispatch_event`,
+//! never the OS input queue) and capture the window with `PrintWindow`, which
+//! works even when other windows cover it.
+//!
+//! Script lines (coordinates are logical window pixels, `#` starts a comment):
+//!   wait <ms>
+//!   move <x> <y>
+//!   click <x> <y> [left|right] [count]
+//!   drag <x1> <y1> <x2> <y2>
+//!   type <text...>            (each char dispatched as a keystroke)
+//!   key <keystroke>           (gpui syntax, e.g. `enter`, `ctrl-a`, `shift-enter`)
+//!   shot <path.png>
+//!   quit
+
+use std::time::Duration;
+
+use gpui::{point, px, AnyWindowHandle, AsyncApp, Keystroke, Modifiers, MouseButton, Pixels, Point};
+
+pub fn spawn_if_requested(window: AnyWindowHandle, cx: &mut gpui::App) {
+    let Ok(path) = std::env::var("TEACODE_AUTOMATION") else {
+        return;
+    };
+    let Ok(script) = std::fs::read_to_string(&path) else {
+        eprintln!("[automation] cannot read {path}");
+        return;
+    };
+    cx.spawn(async move |cx| run(window, script, cx).await).detach();
+}
+
+async fn run(window: AnyWindowHandle, script: String, cx: &mut AsyncApp) {
+    let mut mouse: Point<Pixels> = point(px(0.), px(0.));
+    for (lineno, raw) in script.lines().enumerate() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (cmd, rest) = line.split_once(' ').unwrap_or((line, ""));
+        let args: Vec<&str> = rest.split_whitespace().collect();
+        let num = |i: usize| args.get(i).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+        match cmd {
+            "wait" => sleep(cx, num(0) as u64).await,
+            "move" => {
+                let to = point(px(num(0)), px(num(1)));
+                move_to(window, cx, &mut mouse, to, None, 6).await;
+            }
+            "click" => {
+                let to = point(px(num(0)), px(num(1)));
+                let button = match args.get(2) {
+                    Some(&"right") => MouseButton::Right,
+                    _ => MouseButton::Left,
+                };
+                let count = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1usize);
+                move_to(window, cx, &mut mouse, to, None, 4).await;
+                for n in 1..=count {
+                    press(window, cx, to, button, n, true);
+                    sleep(cx, 16).await;
+                    press(window, cx, to, button, n, false);
+                    sleep(cx, 30).await;
+                }
+            }
+            "drag" => {
+                let from = point(px(num(0)), px(num(1)));
+                let to = point(px(num(2)), px(num(3)));
+                move_to(window, cx, &mut mouse, from, None, 4).await;
+                press(window, cx, from, MouseButton::Left, 1, true);
+                move_to(window, cx, &mut mouse, to, Some(MouseButton::Left), 14).await;
+                press(window, cx, to, MouseButton::Left, 1, false);
+            }
+            "type" => {
+                for ch in rest.chars() {
+                    let key = if ch == ' ' { "space".to_string() } else { ch.to_lowercase().to_string() };
+                    let ks = Keystroke {
+                        modifiers: Modifiers { shift: ch.is_uppercase(), ..Default::default() },
+                        key,
+                        key_char: Some(ch.to_string()),
+                    };
+                    let _ = window.update(cx, |_, w, cx| w.dispatch_keystroke(ks, cx));
+                    sleep(cx, 12).await;
+                }
+            }
+            "key" => match Keystroke::parse(rest.trim()) {
+                Ok(ks) => {
+                    let _ = window.update(cx, |_, w, cx| w.dispatch_keystroke(ks, cx));
+                }
+                Err(e) => eprintln!("[automation] line {}: bad key: {e}", lineno + 1),
+            },
+            "shot" => {
+                sleep(cx, 120).await;
+                let path = rest.trim().to_string();
+                let res = window.update(cx, |_, w, _| capture::capture_window(w, &path));
+                match res {
+                    Ok(Ok(())) => eprintln!("[automation] saved {path}"),
+                    Ok(Err(e)) => eprintln!("[automation] capture failed: {e}"),
+                    Err(e) => eprintln!("[automation] window gone: {e}"),
+                }
+            }
+            "quit" => {
+                let _ = cx.update(|cx| cx.quit());
+                return;
+            }
+            other => eprintln!("[automation] line {}: unknown command `{other}`", lineno + 1),
+        }
+    }
+}
+
+async fn sleep(cx: &mut AsyncApp, ms: u64) {
+    cx.background_executor().timer(Duration::from_millis(ms)).await;
+}
+
+async fn move_to(
+    window: AnyWindowHandle,
+    cx: &mut AsyncApp,
+    mouse: &mut Point<Pixels>,
+    to: Point<Pixels>,
+    pressed: Option<MouseButton>,
+    steps: usize,
+) {
+    let from = *mouse;
+    for i in 1..=steps {
+        let t = i as f32 / steps as f32;
+        let p = point(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+        let wparam = match pressed {
+            Some(MouseButton::Left) => 0x1,
+            Some(MouseButton::Right) => 0x2,
+            _ => 0,
+        };
+        let _ = window.update(cx, |_, w, _| capture::post_mouse(w, 0x0200, wparam, p));
+        sleep(cx, 16).await;
+    }
+    *mouse = to;
+}
+
+fn press(
+    window: AnyWindowHandle,
+    cx: &mut AsyncApp,
+    at: Point<Pixels>,
+    button: MouseButton,
+    _click_count: usize,
+    down: bool,
+) {
+    let (msg, wparam) = match (button, down) {
+        (MouseButton::Right, true) => (0x0204, 0x2),
+        (MouseButton::Right, false) => (0x0205, 0x0),
+        (_, true) => (0x0201, 0x1),
+        (_, false) => (0x0202, 0x0),
+    };
+    let _ = window.update(cx, |_, w, _| capture::post_mouse(w, msg, wparam, at));
+}
+
+#[cfg(windows)]
+mod capture {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct Rect {
+        l: i32,
+        t: i32,
+        r: i32,
+        b: i32,
+    }
+    #[repr(C)]
+    struct BitmapInfoHeader {
+        size: u32,
+        width: i32,
+        height: i32,
+        planes: u16,
+        bit_count: u16,
+        compression: u32,
+        size_image: u32,
+        x_ppm: i32,
+        y_ppm: i32,
+        clr_used: u32,
+        clr_important: u32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetClientRect(h: isize, r: *mut Rect) -> i32;
+        fn GetDC(h: isize) -> isize;
+        fn ReleaseDC(h: isize, dc: isize) -> i32;
+        fn PrintWindow(h: isize, dc: isize, flags: u32) -> i32;
+    }
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateCompatibleDC(dc: isize) -> isize;
+        fn CreateCompatibleBitmap(dc: isize, w: i32, h: i32) -> isize;
+        fn SelectObject(dc: isize, obj: isize) -> isize;
+        fn DeleteObject(obj: isize) -> i32;
+        fn DeleteDC(dc: isize) -> i32;
+        fn GetDIBits(dc: isize, bmp: isize, start: u32, lines: u32, bits: *mut c_void, bi: *mut BitmapInfoHeader, usage: u32) -> i32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn PostMessageW(h: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+    }
+
+    fn hwnd_of(window: &gpui::Window) -> Option<isize> {
+        let handle = HasWindowHandle::window_handle(window).ok()?;
+        match handle.as_raw() {
+            RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+            _ => None,
+        }
+    }
+
+    /// Posts a mouse message to teacode's own window queue (never the global input stream).
+    pub fn post_mouse(window: &gpui::Window, msg: u32, wparam: usize, at: gpui::Point<gpui::Pixels>) {
+        let Some(hwnd) = hwnd_of(window) else { return };
+        let scale = window.scale_factor();
+        let x = (f32::from(at.x) * scale).round() as i32;
+        let y = (f32::from(at.y) * scale).round() as i32;
+        let lparam = (((y as u32 & 0xffff) << 16) | (x as u32 & 0xffff)) as isize;
+        unsafe {
+            PostMessageW(hwnd, msg, wparam, lparam);
+        }
+    }
+
+    const PW_CLIENTONLY: u32 = 0x1;
+    const PW_RENDERFULLCONTENT: u32 = 0x2;
+
+    pub fn capture_window(window: &gpui::Window, path: &str) -> Result<(), String> {
+        let handle = HasWindowHandle::window_handle(window).map_err(|e| e.to_string())?;
+        let RawWindowHandle::Win32(h) = handle.as_raw() else {
+            return Err("not a win32 window".into());
+        };
+        let hwnd = h.hwnd.get();
+        unsafe {
+            let mut rc = Rect { l: 0, t: 0, r: 0, b: 0 };
+            GetClientRect(hwnd, &mut rc);
+            let (w, hgt) = (rc.r - rc.l, rc.b - rc.t);
+            let screen = GetDC(hwnd);
+            let mem = CreateCompatibleDC(screen);
+            let bmp = CreateCompatibleBitmap(screen, w, hgt);
+            let old = SelectObject(mem, bmp);
+            let ok = PrintWindow(hwnd, mem, PW_CLIENTONLY | PW_RENDERFULLCONTENT);
+            let mut bi = BitmapInfoHeader {
+                size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                width: w,
+                height: -hgt, // top-down
+                planes: 1,
+                bit_count: 32,
+                compression: 0,
+                size_image: 0,
+                x_ppm: 0,
+                y_ppm: 0,
+                clr_used: 0,
+                clr_important: 0,
+            };
+            let mut buf = vec![0u8; (w * hgt * 4) as usize];
+            GetDIBits(mem, bmp, 0, hgt as u32, buf.as_mut_ptr() as *mut c_void, &mut bi, 0);
+            SelectObject(mem, old);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+            ReleaseDC(hwnd, screen);
+            if ok == 0 {
+                return Err("PrintWindow failed".into());
+            }
+            for px in buf.chunks_exact_mut(4) {
+                px.swap(0, 2); // BGRA -> RGBA
+                px[3] = 255;
+            }
+            image::save_buffer(path, &buf, w as u32, hgt as u32, image::ColorType::Rgba8)
+                .map_err(|e| e.to_string())
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod capture {
+    pub fn post_mouse(_: &gpui::Window, _: u32, _: usize, _: gpui::Point<gpui::Pixels>) {}
+    pub fn capture_window(_: &gpui::Window, _: &str) -> Result<(), String> {
+        Err("capture is only implemented on Windows".into())
+    }
+}

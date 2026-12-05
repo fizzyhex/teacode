@@ -1,10 +1,14 @@
 mod app;
+mod automation;
 mod highlight;
 mod input;
 mod markdown;
 mod protocol;
 mod rpc;
+mod selection;
 mod theme;
+mod util;
+mod widgets;
 
 use gpui::{px, size, AppContext, Application, Bounds, WindowBounds, WindowOptions};
 
@@ -16,7 +20,7 @@ fn main() {
 
     Application::new().run(move |cx| {
         let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
-        cx.open_window(
+        let window = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
@@ -24,5 +28,6 @@ fn main() {
             move |_window, cx| cx.new(|cx| TeaCodeApp::new(daemon_url.clone(), cx)),
         )
         .expect("failed to open teacode window");
+        automation::spawn_if_requested(window.into(), cx);
     });
 }

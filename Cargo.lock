@@ -5326,6 +5326,8 @@ dependencies = [
  "anyhow",
  "futures-util",
  "gpui",
+ "image",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "tokio",

@@ -1,23 +1,41 @@
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::ops::Range;
+use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, px, rgba, AppContext, ClipboardItem, Context, Entity, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
+    anchored, deferred, div, point, pulsating_between, px, Animation, AnimationExt, AnyElement,
+    AppContext, ClickEvent, ClipboardItem, Context, Corner, Entity, FocusHandle, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
+    Pixels, Point, Render, Rgba, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    Window,
 };
 use serde_json::json;
 
-use crate::highlight::{color_for_highlight, highlight_code};
-use crate::input::{TextInput, TextInputEvent};
+use crate::highlight::{color_for_highlight, highlight_code, HighlightSpan};
+use crate::input::{active_mention_query, mention_ranges, TextInput, TextInputEvent};
 use crate::markdown::{parse_markdown, InlineSpan, MdBlock};
 use crate::protocol::{
     CacheStats, ChatSection, DaemonEvent, Mention, ModelInfo, ReasoningLevel, SessionDetail,
     SessionSummary, ToolRunInfo, UsageLimit, UserMessage,
 };
 use crate::rpc::{DaemonClient, RpcInbox};
-use crate::theme::{backdrop_grid_and_noise, colors, pill_bg};
+use crate::selection::{drag_tracker, SelectableText, SelectionModel, SharedSelection, SpanStyle};
+use crate::theme::{backdrop_grid_and_noise, colors, pill_bg, tint, MONO_FONT};
+use crate::util::{
+    clock_utc, filter_models, format_tokens, relative_time, strip_ansi, unique_aliases,
+};
+use crate::widgets::{scrollbar, tooltip, ScrollbarState};
+
+const GROUP_CHAT: u8 = 0;
+const GROUP_POPOUT: u8 = 1;
+const GROUP_TERMINAL: u8 = 2;
+const CHAT_MAX_W: f32 = 880.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ActiveTab {
@@ -46,11 +64,86 @@ impl TimelineItem {
     }
 }
 
+#[derive(Clone)]
+enum LinkAction {
+    RunScript(String),
+    Reply(String),
+    Url(String),
+}
+
+#[derive(Clone)]
+enum MenuAction {
+    CopySelection,
+    SelectAllChat,
+    QuoteSelection,
+    CopyText(String, &'static str),
+    Pin(String),
+    Unpin(String),
+    Link(LinkAction),
+    InputUndo,
+    InputRedo,
+    InputCut,
+    InputCopy,
+    InputPaste,
+    InputSelectAll,
+    InsertMention,
+    OpenSession(String),
+    DeleteSession(String),
+    NewSession,
+    OpenToolTerminal(String),
+    ClearTerminal(String),
+    CloseTerminal(String),
+    ScrollToBottom,
+}
+
+enum MenuEntry {
+    Item {
+        label: SharedString,
+        hint: Option<&'static str>,
+        action: MenuAction,
+        disabled: bool,
+        danger: bool,
+    },
+    Separator,
+}
+
+fn item(label: impl Into<SharedString>, hint: Option<&'static str>, action: MenuAction) -> MenuEntry {
+    MenuEntry::Item { label: label.into(), hint, action, disabled: false, danger: false }
+}
+
+struct ContextMenu {
+    position: Point<Pixels>,
+    entries: Vec<MenuEntry>,
+    highlighted: Option<usize>,
+    input: Option<Entity<TextInput>>,
+}
+
+enum PickerMode {
+    /// Typing `@query` in the composer; choosing replaces `range`.
+    Insert { range: Range<usize> },
+    /// Changing the model behind an existing `@alias` (token `range` in the composer, if any).
+    Edit { range: Option<Range<usize>>, alias: String },
+}
+
+struct ModelPicker {
+    mode: PickerMode,
+    query: String,
+    highlighted: usize,
+    anchor: Point<Pixels>,
+}
+
+struct Toast {
+    id: u64,
+    text: String,
+    error: bool,
+}
+
 pub struct TeaCodeApp {
     client: DaemonClient,
     connected: bool,
     status_error: Option<String>,
-    toast_notice: Option<String>,
+    toasts: Vec<Toast>,
+    next_toast: u64,
 
     models: Vec<ModelInfo>,
     usage_limits: Vec<UsageLimit>,
@@ -59,48 +152,58 @@ pub struct TeaCodeApp {
     active_session_id: Option<String>,
     active_detail: Option<SessionDetail>,
 
-    // Live streaming buffers keyed by section_id
-    streaming_sections: HashMap<String, String>,
+    /// Live sections in arrival order: (section id, display path, buffer).
+    streaming_sections: Vec<(String, String, String)>,
     streaming_active: bool,
     active_thinking: String,
+    thinking_expanded: bool,
     last_cache_stats: Option<CacheStats>,
 
-    // Tileable tabs & popout pinned sections
     active_tab: ActiveTab,
     tiled_terminal_id: Option<String>,
     terminals: Vec<TerminalPane>,
     popout_section_path: Option<String>,
 
-    // Composer state
     search_input: Entity<TextInput>,
     chat_input: Entity<TextInput>,
     terminal_input: Entity<TextInput>,
     cwd_input: Entity<TextInput>,
     show_cwd_editor: bool,
     mention_overrides: HashMap<String, (String, ReasoningLevel)>,
+
+    focus_handle: FocusHandle,
+    selection: SharedSelection,
+    chat_scroll: ScrollHandle,
+    chat_scrollbar: ScrollbarState,
+    term_scroll: ScrollHandle,
+    md_cache: RefCell<HashMap<u64, Rc<Vec<MdBlock>>>>,
+    hl_cache: RefCell<HashMap<u64, Rc<(String, Vec<(Range<usize>, SpanStyle)>)>>>,
+    context_menu: Option<ContextMenu>,
+    picker: Option<ModelPicker>,
+    picker_dismissed_at: Option<usize>,
+    confirm_delete: Option<String>,
+    window_title: String,
+    did_initial_focus: bool,
 }
 
 impl TeaCodeApp {
     pub fn new(daemon_url: String, cx: &mut Context<Self>) -> Self {
         let (client, rx) = DaemonClient::spawn(daemon_url);
 
-        let search_input = cx.new(|cx| TextInput::new("Search sessions (Ctrl+K)...", false, cx));
+        let search_input = cx.new(|cx| TextInput::new("Search sessions", false, cx));
         let chat_input = cx.new(|cx| {
-            TextInput::new(
-                "Message agents... (@Claude, @Gemini · Shift+Enter for newline)",
-                true,
-                cx,
-            )
+            TextInput::new("Message the agents — type @ to mention a model", true, cx)
         });
-        let terminal_input = cx.new(|cx| TextInput::new("Type shell command + Enter...", false, cx));
-        let cwd_input = cx.new(|cx| TextInput::new("Optional working directory...", false, cx));
+        let terminal_input = cx.new(|cx| TextInput::new("Type a shell command and press Enter", false, cx));
+        let cwd_input = cx.new(|cx| TextInput::new("Working directory for new sessions (optional)", false, cx));
 
-        cx.subscribe(&search_input, |this, _input, ev, cx| match ev {
+        cx.subscribe(&search_input, |this, input, ev, cx| match ev {
             TextInputEvent::Changed(q) | TextInputEvent::Submit(q) => {
-                this.client
-                    .call("session.list", "session.list", json!({ "query": q }));
+                this.client.call("session.list", "session.list", json!({ "query": q }));
                 cx.notify();
             }
+            TextInputEvent::ContextMenu(pos) => this.open_input_menu(input, *pos, cx),
+            _ => {}
         })
         .detach();
 
@@ -113,13 +216,24 @@ impl TeaCodeApp {
                 }
             }
             TextInputEvent::Changed(_) => {
+                this.sync_picker_with_input(cx);
                 cx.notify();
             }
+            TextInputEvent::MentionClicked { range, alias, anchor } => {
+                this.picker = Some(ModelPicker {
+                    mode: PickerMode::Edit { range: Some(range.clone()), alias: alias.clone() },
+                    query: String::new(),
+                    highlighted: this.current_model_index(alias).unwrap_or(0),
+                    anchor: *anchor,
+                });
+                cx.notify();
+            }
+            TextInputEvent::ContextMenu(pos) => this.open_input_menu(input, *pos, cx),
         })
         .detach();
 
-        cx.subscribe(&terminal_input, |this, input, ev, cx| {
-            if let TextInputEvent::Submit(cmd) = ev {
+        cx.subscribe(&terminal_input, |this, input, ev, cx| match ev {
+            TextInputEvent::Submit(cmd) => {
                 if let Some(tid) = this.current_terminal_id() {
                     this.client.call(
                         "terminal.input",
@@ -129,6 +243,18 @@ impl TeaCodeApp {
                     input.update(cx, |i, cx| i.clear(cx));
                 }
             }
+            TextInputEvent::ContextMenu(pos) => this.open_input_menu(input, *pos, cx),
+            _ => {}
+        })
+        .detach();
+
+        cx.subscribe(&cwd_input, |this, input, ev, cx| match ev {
+            TextInputEvent::ContextMenu(pos) => this.open_input_menu(input, *pos, cx),
+            TextInputEvent::Submit(_) => {
+                this.show_cwd_editor = false;
+                cx.notify();
+            }
+            _ => cx.notify(),
         })
         .detach();
 
@@ -137,19 +263,25 @@ impl TeaCodeApp {
         })
         .detach();
 
+        let focus_handle = cx.focus_handle();
+        let selection = SelectionModel::new_shared();
+        selection.borrow_mut().focus = Some(focus_handle.clone());
+
         Self {
             client,
             connected: false,
             status_error: None,
-            toast_notice: None,
+            toasts: Vec::new(),
+            next_toast: 0,
             models: Vec::new(),
             usage_limits: Vec::new(),
             sessions: Vec::new(),
             active_session_id: None,
             active_detail: None,
-            streaming_sections: HashMap::new(),
+            streaming_sections: Vec::new(),
             streaming_active: false,
             active_thinking: String::new(),
+            thinking_expanded: false,
             last_cache_stats: None,
             active_tab: ActiveTab::Chat,
             tiled_terminal_id: None,
@@ -161,6 +293,19 @@ impl TeaCodeApp {
             cwd_input,
             show_cwd_editor: false,
             mention_overrides: HashMap::new(),
+            focus_handle,
+            selection,
+            chat_scroll: ScrollHandle::new(),
+            chat_scrollbar: ScrollbarState::default(),
+            term_scroll: ScrollHandle::new(),
+            md_cache: RefCell::new(HashMap::new()),
+            hl_cache: RefCell::new(HashMap::new()),
+            context_menu: None,
+            picker: None,
+            picker_dismissed_at: None,
+            confirm_delete: None,
+            window_title: String::new(),
+            did_initial_focus: false,
         }
     }
 
@@ -185,49 +330,194 @@ impl TeaCodeApp {
                     break;
                 }
             }
-            cx.background_executor()
-                .timer(Duration::from_millis(16))
-                .await;
+            cx.background_executor().timer(Duration::from_millis(16)).await;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Keyboard
+    // -----------------------------------------------------------------------
+
+    /// Capture phase: popovers and dialogs own the arrow/enter/escape keys
+    /// before the focused input sees them.
+    fn on_capture_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = ev.keystroke.key.as_str();
+
+        if let Some(id) = self.confirm_delete.clone() {
+            match key {
+                "escape" => self.confirm_delete = None,
+                "enter" => self.delete_session(id, cx),
+                _ => return,
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
+        if let Some(menu) = &mut self.context_menu {
+            let selectable: Vec<usize> = menu
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| matches!(e, MenuEntry::Item { disabled: false, .. }))
+                .map(|(i, _)| i)
+                .collect();
+            match key {
+                "up" | "down" => {
+                    if !selectable.is_empty() {
+                        let pos = menu.highlighted.and_then(|h| selectable.iter().position(|&i| i == h));
+                        let next = match (pos, key) {
+                            (None, "down") => 0,
+                            (None, _) => selectable.len() - 1,
+                            (Some(p), "down") => (p + 1) % selectable.len(),
+                            (Some(p), _) => (p + selectable.len() - 1) % selectable.len(),
+                        };
+                        menu.highlighted = Some(selectable[next]);
+                    }
+                }
+                "enter" => {
+                    if let Some(h) = menu.highlighted {
+                        self.activate_menu_entry(h, window, cx);
+                    }
+                }
+                "escape" => self.context_menu = None,
+                _ => {
+                    self.context_menu = None;
+                    cx.notify();
+                    return;
+                }
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
+        if self.picker.is_some() {
+            let count = self.picker_items().len();
+            if count == 0 && key != "escape" {
+                return;
+            }
+            let picker = self.picker.as_mut().expect("checked above");
+            match key {
+                "up" => picker.highlighted = (picker.highlighted + count - 1) % count,
+                "down" => picker.highlighted = (picker.highlighted + 1) % count,
+                "enter" | "tab" => {
+                    let items = self.picker_items();
+                    if let Some(&ix) = items.get(self.picker.as_ref().map(|p| p.highlighted).unwrap_or(0)) {
+                        self.choose_model(ix, window, cx);
+                    }
+                }
+                "escape" => self.dismiss_picker(),
+                _ => return,
+            }
+            cx.stop_propagation();
+            cx.notify();
         }
     }
 
     fn on_global_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let key = ev.keystroke.key.as_str();
-        let mods = ev.keystroke.modifiers;
-        let cmd = mods.control || mods.platform;
+        let ks = &ev.keystroke;
+        let key = ks.key.as_str();
+        let m = ks.modifiers;
+        let ctrl = m.control || m.platform;
 
-        if cmd && key == "n" {
-            self.create_session(cx);
-            cx.notify();
-        } else if cmd && key == "k" {
-            let handle = self.search_input.read(cx).focus_handle.clone();
-            handle.focus(window);
-            cx.notify();
-        } else if key == "escape" && self.streaming_active {
-            if let Some(sid) = &self.active_session_id {
-                self.client
-                    .call("chat.stop", "chat.stop", json!({ "sessionId": sid }));
+        let handled = if ctrl && !m.alt {
+            match key {
+                "n" => {
+                    self.create_session(cx);
+                    true
+                }
+                "k" => {
+                    let handle = self.search_input.read(cx).focus_handle.clone();
+                    handle.focus(window);
+                    self.search_input.update(cx, |i, cx| i.select_all(cx));
+                    true
+                }
+                "l" => {
+                    self.focus_composer(window, cx);
+                    true
+                }
+                "a" => {
+                    self.selection.borrow_mut().select_all(GROUP_CHAT);
+                    true
+                }
+                "c" => {
+                    self.copy_selection(cx);
+                    true
+                }
+                _ => false,
             }
+        } else if key == "escape" {
+            if self.streaming_active {
+                self.stop_turn();
+            } else {
+                self.selection.borrow_mut().clear();
+            }
+            true
+        } else if !m.alt
+            && self.focus_handle.is_focused(window)
+            && ks.key_char.as_ref().is_some_and(|c| !c.chars().any(char::is_control))
+        {
+            // Typing anywhere in the chat goes to the composer.
+            let ch = ks.key_char.clone().unwrap_or_default();
+            self.focus_composer(window, cx);
+            self.chat_input.update(cx, |i, cx| i.insert(&ch, cx));
+            true
+        } else {
+            false
+        };
+
+        if handled {
+            cx.stop_propagation();
+            cx.notify();
         }
     }
 
-    fn copy_with_toast(&mut self, text: String, label: &str, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.toast_notice = Some(format!("Copied {}", label));
+    fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = self.chat_input.read(cx).focus_handle.clone();
+        handle.focus(window);
+    }
+
+    // -----------------------------------------------------------------------
+    // Toasts, clipboard, selection
+    // -----------------------------------------------------------------------
+
+    fn toast(&mut self, text: impl Into<String>, error: bool, cx: &mut Context<Self>) {
+        let id = self.next_toast;
+        self.next_toast += 1;
+        self.toasts.push(Toast { id, text: text.into(), error });
+        if self.toasts.len() > 3 {
+            self.toasts.remove(0);
+        }
         cx.notify();
+        let ms = if error { 5000 } else { 1800 };
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(1400))
-                .await;
+            cx.background_executor().timer(Duration::from_millis(ms)).await;
             let _ = this.update(cx, |app, cx| {
-                app.toast_notice = None;
+                app.toasts.retain(|t| t.id != id);
                 cx.notify();
             });
         })
         .detach();
     }
 
-    fn handle_inbox(&mut self, msg: RpcInbox, _cx: &mut Context<Self>) {
+    fn copy_with_toast(&mut self, text: String, label: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.toast(format!("Copied {}", label), false, cx);
+    }
+
+    fn copy_selection(&mut self, cx: &mut Context<Self>) {
+        let text = self.selection.borrow().selected_text();
+        if let Some(text) = text {
+            self.copy_with_toast(text, "selection", cx);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Daemon events
+    // -----------------------------------------------------------------------
+
+    fn handle_inbox(&mut self, msg: RpcInbox, cx: &mut Context<Self>) {
         match msg {
             RpcInbox::Connected => {
                 self.connected = true;
@@ -236,6 +526,9 @@ impl TeaCodeApp {
                 self.client.call("session.list", "session.list", json!({}));
             }
             RpcInbox::Disconnected(reason) => {
+                if self.connected {
+                    self.toast("Lost connection to the daemon — reconnecting…", true, cx);
+                }
                 self.connected = false;
                 self.status_error = Some(reason);
             }
@@ -243,15 +536,17 @@ impl TeaCodeApp {
                 Ok(val) => match tag.as_str() {
                     "models.list" => {
                         if let Ok(models) = serde_json::from_value::<Vec<ModelInfo>>(val) {
-                            let limits: Vec<UsageLimit> = models
-                                .iter()
-                                .filter_map(|m| m.usage_limits.as_ref())
-                                .flatten()
-                                .cloned()
-                                .collect();
+                            let mut limits: Vec<UsageLimit> = Vec::new();
+                            for l in models.iter().filter_map(|m| m.usage_limits.as_ref()).flatten() {
+                                if !limits.iter().any(|x| x.label == l.label) {
+                                    limits.push(l.clone());
+                                }
+                            }
                             if !limits.is_empty() {
                                 self.usage_limits = limits;
                             }
+                            let aliases = unique_aliases(&models);
+                            self.chat_input.update(cx, |i, _| i.set_mention_aliases(aliases));
                             self.models = models;
                         }
                     }
@@ -278,37 +573,41 @@ impl TeaCodeApp {
                             self.last_cache_stats = detail.cache_stats.clone();
                             self.popout_section_path = detail.pinned_sections.first().cloned();
                             self.active_detail = Some(detail);
+                            self.chat_scroll.scroll_to_bottom();
                         }
                     }
                     "terminal.open" => {
                         if let Some(tid) = val.get("terminalId").and_then(|v| v.as_str()) {
-                            let buf = val
-                                .get("bufferedOutput")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
+                            let buf = val.get("bufferedOutput").and_then(|v| v.as_str()).unwrap_or("");
                             if !self.terminals.iter().any(|t| t.id == tid) {
                                 self.terminals.push(TerminalPane {
                                     id: tid.to_string(),
                                     title: tid.to_string(),
-                                    buffer: buf,
+                                    buffer: strip_ansi(buf),
                                     exited: None,
                                 });
                             }
                             self.tiled_terminal_id = Some(tid.to_string());
+                            self.term_scroll.scroll_to_bottom();
                         }
                     }
+                    "action.runScript" => self.toast("Script started", false, cx),
                     _ => {}
                 },
                 Err(err) => {
+                    self.toast(err.clone(), true, cx);
                     self.status_error = Some(err);
                 }
             },
-            RpcInbox::Event(ev) => self.handle_daemon_event(ev),
+            RpcInbox::Event(ev) => self.handle_daemon_event(ev, cx),
         }
     }
 
-    fn handle_daemon_event(&mut self, ev: DaemonEvent) {
+    fn is_active(&self, session_id: &str) -> bool {
+        self.active_session_id.as_deref() == Some(session_id)
+    }
+
+    fn handle_daemon_event(&mut self, ev: DaemonEvent, cx: &mut Context<Self>) {
         match ev {
             DaemonEvent::SessionUpdated { session } => {
                 if let Some(existing) = self.sessions.iter_mut().find(|s| s.id == session.id) {
@@ -316,7 +615,7 @@ impl TeaCodeApp {
                 } else {
                     self.sessions.insert(0, session.clone());
                 }
-                if self.active_session_id.as_deref() == Some(session.id.as_str()) {
+                if self.is_active(&session.id) {
                     if let Some(detail) = &mut self.active_detail {
                         detail.title = session.title;
                         detail.cwd = session.cwd;
@@ -327,11 +626,8 @@ impl TeaCodeApp {
                     }
                 }
             }
-            DaemonEvent::UserMessage {
-                session_id,
-                message,
-            } => {
-                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+            DaemonEvent::UserMessage { session_id, message } => {
+                if self.is_active(&session_id) {
                     if let Some(detail) = &mut self.active_detail {
                         if !detail.messages.iter().any(|m| m.id == message.id) {
                             detail.messages.push(message);
@@ -339,43 +635,33 @@ impl TeaCodeApp {
                     }
                 }
             }
-            DaemonEvent::TurnStarted { session_id, .. } => {
-                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+            DaemonEvent::TurnStarted { session_id, subagent_id, .. } => {
+                if self.is_active(&session_id) && subagent_id.is_none() {
                     self.streaming_active = true;
                     self.active_thinking.clear();
+                    self.thinking_expanded = false;
                     self.status_error = None;
                 }
             }
-            DaemonEvent::ThinkingDelta {
-                session_id, delta, ..
-            } => {
-                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+            DaemonEvent::ThinkingDelta { session_id, delta, subagent_id, .. } => {
+                if self.is_active(&session_id) && subagent_id.is_none() {
                     self.active_thinking.push_str(&delta);
                 }
             }
-            DaemonEvent::SectionDelta {
-                session_id,
-                section_id,
-                delta,
-                ..
-            } => {
-                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
-                    self.streaming_sections
-                        .entry(section_id)
-                        .or_default()
-                        .push_str(&delta);
+            DaemonEvent::SectionDelta { session_id, section_id, display_path, delta, .. } => {
+                if self.is_active(&session_id) {
+                    if let Some(s) = self.streaming_sections.iter_mut().find(|s| s.0 == section_id) {
+                        s.2.push_str(&delta);
+                    } else {
+                        self.streaming_sections.push((section_id, display_path, delta));
+                    }
                 }
             }
-            DaemonEvent::SectionUpdated {
-                session_id,
-                section,
-            } => {
-                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
-                    self.streaming_sections.remove(&section.id);
+            DaemonEvent::SectionUpdated { session_id, section } => {
+                if self.is_active(&session_id) {
+                    self.streaming_sections.retain(|s| s.0 != section.id);
                     if let Some(detail) = &mut self.active_detail {
-                        if let Some(existing) =
-                            detail.sections.iter_mut().find(|s| s.path == section.path)
-                        {
+                        if let Some(existing) = detail.sections.iter_mut().find(|s| s.path == section.path) {
                             *existing = section;
                         } else {
                             detail.sections.push(section);
@@ -383,26 +669,18 @@ impl TeaCodeApp {
                     }
                 }
             }
-            DaemonEvent::SectionPinned {
-                session_id,
-                section_path,
-                pinned,
-            } => {
-                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+            DaemonEvent::SectionPinned { session_id, section_path, pinned } => {
+                if self.is_active(&session_id) {
                     if pinned {
-                        self.popout_section_path = Some(section_path.clone());
+                        self.popout_section_path = Some(section_path);
                     } else if self.popout_section_path.as_deref() == Some(section_path.as_str()) {
                         self.popout_section_path = None;
                     }
                 }
             }
-            DaemonEvent::ToolStarted {
-                session_id, tool, ..
-            }
-            | DaemonEvent::ToolFinished {
-                session_id, tool, ..
-            } => {
-                if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+            DaemonEvent::ToolStarted { session_id, tool, .. }
+            | DaemonEvent::ToolFinished { session_id, tool, .. } => {
+                if self.is_active(&session_id) {
                     if let Some(detail) = &mut self.active_detail {
                         if let Some(existing) = detail.tools.iter_mut().find(|t| t.id == tool.id) {
                             *existing = tool;
@@ -412,39 +690,41 @@ impl TeaCodeApp {
                     }
                 }
             }
-            DaemonEvent::TerminalData {
-                terminal_id, data, ..
-            } => {
+            DaemonEvent::TerminalData { terminal_id, data, .. } => {
                 if let Some(term) = self.terminals.iter_mut().find(|t| t.id == terminal_id) {
-                    term.buffer.push_str(&data);
+                    term.buffer.push_str(&strip_ansi(&data));
                     if term.buffer.len() > 24_000 {
-                        let drain_to = term.buffer.len() - 20_000;
-                        term.buffer.drain(..drain_to);
+                        let mut cut = term.buffer.len() - 20_000;
+                        while !term.buffer.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        term.buffer.drain(..cut);
                     }
+                    self.term_scroll.scroll_to_bottom();
                 }
             }
-            DaemonEvent::TerminalExit {
-                terminal_id,
-                exit_code,
-                ..
-            } => {
+            DaemonEvent::TerminalExit { terminal_id, exit_code, .. } => {
                 if let Some(term) = self.terminals.iter_mut().find(|t| t.id == terminal_id) {
-                    term.exited = exit_code;
+                    term.exited = Some(exit_code.unwrap_or(0));
                 }
             }
-            DaemonEvent::TurnFinished {
-                session_id,
-                cache_stats,
-                usage_limits,
-                error,
-                subagent_id,
-                ..
-            } => {
-                if self.active_session_id.as_deref() == Some(session_id.as_str())
-                    && subagent_id.is_none()
-                {
+            DaemonEvent::CompactionStarted { session_id } if self.is_active(&session_id) => {
+                self.toast("Compacting context…", false, cx);
+            }
+            DaemonEvent::CompactionFinished { session_id, compacted_entries, .. } if self.is_active(&session_id) => {
+                self.toast(format!("Compacted {compacted_entries} entries"), false, cx);
+            }
+            DaemonEvent::SubagentFinished { session_id, subagent_id, error, .. } if self.is_active(&session_id) => {
+                match error {
+                    Some(e) => self.toast(format!("Sub-agent {subagent_id} failed: {e}"), true, cx),
+                    None => self.toast(format!("Sub-agent {subagent_id} finished"), false, cx),
+                }
+            }
+            DaemonEvent::TurnFinished { session_id, cache_stats, usage_limits, error, subagent_id, .. } => {
+                if self.is_active(&session_id) && subagent_id.is_none() {
                     self.streaming_active = false;
                     self.streaming_sections.clear();
+                    self.active_thinking.clear();
                     if let Some(stats) = cache_stats {
                         self.last_cache_stats = Some(stats);
                     }
@@ -454,6 +734,7 @@ impl TeaCodeApp {
                         }
                     }
                     if let Some(err) = error {
+                        self.toast(err.clone(), true, cx);
                         self.status_error = Some(err);
                     }
                 }
@@ -462,32 +743,53 @@ impl TeaCodeApp {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // Sessions & chat
+    // -----------------------------------------------------------------------
+
     fn select_session(&mut self, id: String) {
+        if self.active_session_id.as_deref() == Some(id.as_str()) {
+            return;
+        }
         if let Some(prev) = &self.active_session_id {
-            self.client.call(
-                "session.unsubscribe",
-                "session.unsubscribe",
-                json!({ "id": prev }),
-            );
+            self.client.call("session.unsubscribe", "session.unsubscribe", json!({ "id": prev }));
         }
         self.active_session_id = Some(id.clone());
+        self.active_detail = None;
         self.streaming_sections.clear();
         self.streaming_active = false;
+        self.active_thinking.clear();
         self.active_tab = ActiveTab::Chat;
-        self.client
-            .call("session.subscribe", "session.subscribe", json!({ "id": id }));
-        self.client
-            .call("session.get", "session.get", json!({ "id": id }));
+        self.selection.borrow_mut().clear();
+        self.client.call("session.subscribe", "session.subscribe", json!({ "id": id }));
+        self.client.call("session.get", "session.get", json!({ "id": id }));
     }
 
     fn create_session(&mut self, cx: &mut Context<Self>) {
         let cwd = self.cwd_input.read(cx).value().trim().to_string();
-        let params = if cwd.is_empty() {
-            json!({})
-        } else {
-            json!({ "cwd": cwd })
-        };
+        let params = if cwd.is_empty() { json!({}) } else { json!({ "cwd": cwd }) };
         self.client.call("session.create", "session.create", params);
+    }
+
+    fn delete_session(&mut self, id: String, cx: &mut Context<Self>) {
+        self.confirm_delete = None;
+        self.client.call("session.delete", "session.delete", json!({ "id": id }));
+        self.sessions.retain(|x| x.id != id);
+        if self.active_session_id.as_deref() == Some(id.as_str()) {
+            self.active_session_id = None;
+            self.active_detail = None;
+            self.streaming_sections.clear();
+            if let Some(next) = self.sessions.first().map(|s| s.id.clone()) {
+                self.select_session(next);
+            }
+        }
+        self.toast("Session deleted", false, cx);
+    }
+
+    fn stop_turn(&mut self) {
+        if let Some(sid) = &self.active_session_id {
+            self.client.call("chat.stop", "chat.stop", json!({ "sessionId": sid }));
+        }
     }
 
     fn current_terminal_id(&self) -> Option<String> {
@@ -497,42 +799,37 @@ impl TeaCodeApp {
         }
     }
 
+    fn mention_for(&self, alias: &str) -> (Option<&ModelInfo>, ReasoningLevel) {
+        let key = alias.to_lowercase();
+        if let Some((id, r)) = self.mention_overrides.get(&key) {
+            return (self.models.iter().find(|m| &m.id == id), *r);
+        }
+        let m = self.models.iter().find(|m| m.agent_alias.eq_ignore_ascii_case(alias));
+        (m, m.map(|m| m.default_reasoning).unwrap_or(ReasoningLevel::Medium))
+    }
+
+    fn current_model_index(&self, alias: &str) -> Option<usize> {
+        let (m, _) = self.mention_for(alias);
+        let id = m?.id.clone();
+        self.picker_items_for(&PickerMode::Edit { range: None, alias: alias.into() }, "")
+            .iter()
+            .position(|&i| self.models[i].id == id)
+    }
+
     fn extract_mentions_from_input(&self, text: &str) -> Vec<Mention> {
-        let mut out = Vec::new();
-        for token in text.split_whitespace() {
-            if let Some(raw) = token.strip_prefix('@') {
-                let alias: String = raw
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                    .collect();
-                if alias.is_empty() {
-                    continue;
-                }
-                if out
-                    .iter()
-                    .any(|m: &Mention| m.agent.eq_ignore_ascii_case(&alias))
-                {
-                    continue;
-                }
-                let key = alias.to_lowercase();
-                let (model, reasoning) = if let Some((m, r)) = self.mention_overrides.get(&key) {
-                    (Some(m.clone()), Some(*r))
-                } else if let Some(found) = self
-                    .models
-                    .iter()
-                    .find(|m| m.agent_alias.eq_ignore_ascii_case(&alias))
-                {
-                    (Some(found.id.clone()), Some(found.default_reasoning))
-                } else {
-                    (None, None)
-                };
-                out.push(Mention {
-                    agent: alias,
-                    provider: None,
-                    model,
-                    reasoning,
-                });
+        let aliases = unique_aliases(&self.models);
+        let mut out: Vec<Mention> = Vec::new();
+        for (_, alias) in mention_ranges(text, &aliases) {
+            if out.iter().any(|m| m.agent.eq_ignore_ascii_case(&alias)) {
+                continue;
             }
+            let (model, reasoning) = self.mention_for(&alias);
+            out.push(Mention {
+                agent: model.map(|m| m.agent_alias.clone()).unwrap_or(alias),
+                provider: model.map(|m| m.provider.clone()),
+                model: model.map(|m| m.id.clone()),
+                reasoning: Some(reasoning),
+            });
         }
         out
     }
@@ -540,66 +837,1015 @@ impl TeaCodeApp {
     fn send_chat_message(&mut self, text: String, cx: &mut Context<Self>) {
         let Some(session_id) = self.active_session_id.clone() else {
             self.create_session(cx);
+            self.toast("Created a new session — press Enter again to send", false, cx);
             return;
         };
         let mentions = self.extract_mentions_from_input(&text);
         let cwd = self.cwd_input.read(cx).value().trim().to_string();
-        let mut params = json!({
-            "sessionId": session_id,
-            "text": text,
-            "mentions": mentions,
-        });
+        let mut params = json!({ "sessionId": session_id, "text": text, "mentions": mentions });
         if !cwd.is_empty() {
             params["cwd"] = json!(cwd);
         }
         self.client.call("chat.send", "chat.send", params);
+        self.chat_scroll.scroll_to_bottom();
+        self.picker = None;
     }
 
-    fn cycle_mention_model(&mut self, alias: &str) {
-        let matching: Vec<&ModelInfo> = self
-            .models
-            .iter()
-            .filter(|m| m.agent_alias.eq_ignore_ascii_case(alias))
-            .collect();
-        if matching.is_empty() {
-            return;
+    fn run_link(&mut self, action: LinkAction, cx: &mut Context<Self>) {
+        match action {
+            LinkAction::RunScript(path) => {
+                if let Some(sid) = &self.active_session_id {
+                    self.client.call(
+                        "action.runScript",
+                        "action.runScript",
+                        json!({ "sessionId": sid, "scriptPath": path }),
+                    );
+                }
+            }
+            LinkAction::Reply(text) => self.send_chat_message(text, cx),
+            LinkAction::Url(url) => cx.open_url(&url),
         }
-        let key = alias.to_lowercase();
-        let current = self.mention_overrides.get(&key).cloned();
-        let next_idx = current
-            .as_ref()
-            .and_then(|(id, _)| matching.iter().position(|m| &m.id == id))
-            .map(|i| (i + 1) % matching.len())
-            .unwrap_or(0);
-        let chosen = matching[next_idx];
-        let reasoning = current
-            .map(|(_, r)| r)
-            .unwrap_or(chosen.default_reasoning);
-        self.mention_overrides
-            .insert(key, (chosen.id.clone(), reasoning));
-    }
-
-    fn cycle_mention_reasoning(&mut self, alias: &str) {
-        let key = alias.to_lowercase();
-        let default_model = self
-            .models
-            .iter()
-            .find(|m| m.agent_alias.eq_ignore_ascii_case(alias))
-            .map(|m| (m.id.clone(), m.default_reasoning))
-            .unwrap_or_else(|| (alias.to_string(), ReasoningLevel::Medium));
-        let entry = self.mention_overrides.entry(key).or_insert(default_model);
-        entry.1 = entry.1.next();
+        cx.notify();
     }
 
     // -----------------------------------------------------------------------
-    // Rendering Helpers
+    // Model picker
+    // -----------------------------------------------------------------------
+
+    fn picker_items_for(&self, mode: &PickerMode, query: &str) -> Vec<usize> {
+        let mut items = filter_models(&self.models, query);
+        if let PickerMode::Edit { alias, .. } = mode {
+            // Same-alias models first so swapping variants is one keystroke away.
+            items.sort_by_key(|&i| !self.models[i].agent_alias.eq_ignore_ascii_case(alias));
+        }
+        items
+    }
+
+    fn picker_items(&self) -> Vec<usize> {
+        match &self.picker {
+            Some(p) => self.picker_items_for(&p.mode, &p.query),
+            None => Vec::new(),
+        }
+    }
+
+    fn sync_picker_with_input(&mut self, cx: &mut Context<Self>) {
+        let input = self.chat_input.read(cx);
+        let active = active_mention_query(input.value(), input.cursor());
+        match active {
+            Some((range, query)) if self.picker_dismissed_at != Some(range.start) => {
+                let anchor = input
+                    .point_for_index(range.start)
+                    .or(self.picker.as_ref().map(|p| p.anchor))
+                    .unwrap_or(point(px(280.), px(780.)));
+                let keep = self.picker.as_ref().filter(|p| p.query == query).map(|p| p.highlighted);
+                self.picker = Some(ModelPicker {
+                    mode: PickerMode::Insert { range },
+                    query,
+                    highlighted: keep.unwrap_or(0),
+                    anchor,
+                });
+            }
+            Some(_) => {}
+            None => {
+                self.picker_dismissed_at = None;
+                if matches!(self.picker.as_ref().map(|p| &p.mode), Some(PickerMode::Insert { .. })) {
+                    self.picker = None;
+                }
+            }
+        }
+    }
+
+    fn dismiss_picker(&mut self) {
+        if let Some(ModelPicker { mode: PickerMode::Insert { range }, .. }) = &self.picker {
+            self.picker_dismissed_at = Some(range.start);
+        }
+        self.picker = None;
+    }
+
+    fn choose_model(&mut self, model_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.models.get(model_ix).cloned() else { return };
+        let Some(picker) = self.picker.take() else { return };
+        let key = model.agent_alias.to_lowercase();
+        let reasoning = self
+            .mention_overrides
+            .get(&key)
+            .filter(|(id, _)| *id == model.id)
+            .map(|(_, r)| *r)
+            .unwrap_or(model.default_reasoning);
+        self.mention_overrides.insert(key, (model.id.clone(), reasoning));
+
+        match picker.mode {
+            PickerMode::Insert { range } => {
+                let token = format!("@{} ", model.agent_alias);
+                self.chat_input.update(cx, |i, cx| i.replace_range(range, &token, cx));
+            }
+            PickerMode::Edit { range: Some(range), alias } if !alias.eq_ignore_ascii_case(&model.agent_alias) => {
+                let token = format!("@{}", model.agent_alias);
+                self.chat_input.update(cx, |i, cx| i.replace_range(range, &token, cx));
+            }
+            PickerMode::Edit { .. } => {}
+        }
+        self.picker = None;
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    fn set_reasoning(&mut self, alias: &str, level: ReasoningLevel) {
+        let (m, _) = self.mention_for(alias);
+        let id = m.map(|m| m.id.clone()).unwrap_or_else(|| alias.to_string());
+        self.mention_overrides.insert(alias.to_lowercase(), (id, level));
+    }
+
+    fn open_mention_editor(&mut self, alias: String, anchor: Point<Pixels>, cx: &mut Context<Self>) {
+        let text = self.chat_input.read(cx).value().to_string();
+        let aliases = unique_aliases(&self.models);
+        let range = mention_ranges(&text, &aliases)
+            .into_iter()
+            .find(|(_, a)| a.eq_ignore_ascii_case(&alias))
+            .map(|(r, _)| r);
+        self.picker = Some(ModelPicker {
+            highlighted: self.current_model_index(&alias).unwrap_or(0),
+            mode: PickerMode::Edit { range, alias },
+            query: String::new(),
+            anchor,
+        });
+        cx.notify();
+    }
+
+    /// The `@` button: insert an `@` at the caret, which opens the picker.
+    fn begin_mention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_composer(window, cx);
+        self.picker_dismissed_at = None;
+        let needs_space = {
+            let i = self.chat_input.read(cx);
+            i.value()[..i.cursor()].chars().next_back().is_some_and(|c| !c.is_whitespace())
+        };
+        self.chat_input.update(cx, |i, cx| i.insert(if needs_space { " @" } else { "@" }, cx));
+    }
+
+    // -----------------------------------------------------------------------
+    // Context menus
+    // -----------------------------------------------------------------------
+
+    fn open_menu(&mut self, position: Point<Pixels>, entries: Vec<MenuEntry>, input: Option<Entity<TextInput>>, cx: &mut Context<Self>) {
+        self.picker = None;
+        self.context_menu = Some(ContextMenu { position, entries, highlighted: None, input });
+        cx.notify();
+    }
+
+    fn open_input_menu(&mut self, input: Entity<TextInput>, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let (has_sel, empty) = {
+            let i = input.read(cx);
+            (i.has_selection(), i.value().is_empty())
+        };
+        let is_chat = input == self.chat_input;
+        let mut entries = vec![
+            item("Undo", Some("Ctrl+Z"), MenuAction::InputUndo),
+            item("Redo", Some("Ctrl+Y"), MenuAction::InputRedo),
+            MenuEntry::Separator,
+            disabled_if(item("Cut", Some("Ctrl+X"), MenuAction::InputCut), !has_sel),
+            disabled_if(item("Copy", Some("Ctrl+C"), MenuAction::InputCopy), !has_sel),
+            item("Paste", Some("Ctrl+V"), MenuAction::InputPaste),
+            MenuEntry::Separator,
+            disabled_if(item("Select All", Some("Ctrl+A"), MenuAction::InputSelectAll), empty),
+        ];
+        if is_chat {
+            entries.push(MenuEntry::Separator);
+            entries.push(item("Mention a model…", Some("@"), MenuAction::InsertMention));
+        }
+        self.open_menu(position, entries, Some(input), cx);
+    }
+
+    fn open_text_menu(&mut self, position: Point<Pixels>, section: Option<&ChatSection>, copy_label: &'static str, copy_text: String, cx: &mut Context<Self>) {
+        let has_sel = self.selection.borrow().has_selection();
+        let hit = self.selection.borrow_mut().context_hit.take();
+        let mut entries = vec![
+            disabled_if(item("Copy", Some("Ctrl+C"), MenuAction::CopySelection), !has_sel),
+            item("Select All", Some("Ctrl+A"), MenuAction::SelectAllChat),
+        ];
+        if has_sel {
+            entries.push(item("Quote in reply", None, MenuAction::QuoteSelection));
+        }
+        // Link-specific actions for the span under the pointer.
+        if let Some(h) = &hit {
+            if let (Some(_), Some(link)) = (h.link, self.link_at_hit(h)) {
+                entries.push(MenuEntry::Separator);
+                match &link {
+                    LinkAction::Url(u) => {
+                        entries.push(item("Open link", None, MenuAction::Link(link.clone())));
+                        entries.push(item("Copy link address", None, MenuAction::CopyText(u.clone(), "link")));
+                    }
+                    LinkAction::RunScript(p) => {
+                        entries.push(item("Run script", None, MenuAction::Link(link.clone())));
+                        entries.push(item("Copy script path", None, MenuAction::CopyText(p.clone(), "path")));
+                    }
+                    LinkAction::Reply(t) => {
+                        entries.push(item("Send this reply", None, MenuAction::Link(link.clone())));
+                        entries.push(item("Copy reply text", None, MenuAction::CopyText(t.clone(), "reply")));
+                    }
+                }
+            }
+        }
+        entries.push(MenuEntry::Separator);
+        entries.push(item(format!("Copy {copy_label}"), None, MenuAction::CopyText(copy_text, copy_label)));
+        if let Some(sec) = section {
+            entries.push(item("Copy file path", None, MenuAction::CopyText(sec.display_path.clone(), "path")));
+            let pinned = self.popout_section_path.as_deref() == Some(sec.display_path.as_str()) || sec.pinned;
+            entries.push(if pinned {
+                item("Unpin section", None, MenuAction::Unpin(sec.display_path.clone()))
+            } else {
+                item("Pop out section", None, MenuAction::Pin(sec.display_path.clone()))
+            });
+        }
+        self.open_menu(position, entries, None, cx);
+    }
+
+    /// Re-derives the link under a right-click from the block's text.
+    fn link_at_hit(&self, hit: &crate::selection::ContextHit) -> Option<LinkAction> {
+        let link_ix = hit.link?;
+        let key = hit.key.to_string();
+        let sec_id = key.split(":b").next()?.trim_start_matches("pop:").trim_start_matches("sec:");
+        let sections = &self.active_detail.as_ref()?.sections;
+        let content = sections.iter().find(|s| s.id == sec_id).map(|s| s.content.clone()).or_else(|| {
+            self.streaming_sections.iter().find(|s| s.0 == sec_id).map(|s| s.2.clone())
+        })?;
+        let text = self.selection.borrow().block_text(&key)?;
+        // Find the block whose flattened text matches, then index its links.
+        for block in parse_markdown(&content, false) {
+            let spans = match block {
+                MdBlock::Paragraph { spans } | MdBlock::Bullet { spans } | MdBlock::Checkbox { spans, .. } => spans,
+                _ => continue,
+            };
+            let (t, _, links) = rich_from_inlines(&spans);
+            if t == text.as_ref() {
+                return links.into_iter().nth(link_ix).map(|(_, a)| a);
+            }
+        }
+        None
+    }
+
+    fn activate_menu_entry(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.context_menu.take() else { return };
+        let Some(MenuEntry::Item { action, disabled: false, .. }) = menu.entries.into_iter().nth(ix) else {
+            return;
+        };
+        let input = menu.input;
+        match action {
+            MenuAction::CopySelection => self.copy_selection(cx),
+            MenuAction::SelectAllChat => self.selection.borrow_mut().select_all(GROUP_CHAT),
+            MenuAction::QuoteSelection => {
+                if let Some(t) = self.selection.borrow().selected_text() {
+                    let quoted: String = t.lines().map(|l| format!("> {l}\n")).collect();
+                    self.chat_input.update(cx, |i, cx| i.insert(&format!("{quoted}\n"), cx));
+                }
+                self.focus_composer(window, cx);
+            }
+            MenuAction::CopyText(text, label) => self.copy_with_toast(text, label, cx),
+            MenuAction::Pin(path) => self.set_pinned(path, true),
+            MenuAction::Unpin(path) => self.set_pinned(path, false),
+            MenuAction::Link(link) => self.run_link(link, cx),
+            MenuAction::InputUndo
+            | MenuAction::InputRedo
+            | MenuAction::InputCut
+            | MenuAction::InputCopy
+            | MenuAction::InputPaste
+            | MenuAction::InputSelectAll => {
+                if let Some(input) = input {
+                    let handle = input.read(cx).focus_handle.clone();
+                    handle.focus(window);
+                    input.update(cx, |i, cx| match action {
+                        MenuAction::InputUndo => i.undo(cx),
+                        MenuAction::InputRedo => i.redo(cx),
+                        MenuAction::InputCut => i.cut(cx),
+                        MenuAction::InputCopy => i.copy(cx),
+                        MenuAction::InputPaste => i.paste(cx),
+                        _ => i.select_all(cx),
+                    });
+                }
+            }
+            MenuAction::InsertMention => self.begin_mention(window, cx),
+            MenuAction::OpenSession(id) => self.select_session(id),
+            MenuAction::DeleteSession(id) => self.confirm_delete = Some(id),
+            MenuAction::NewSession => self.create_session(cx),
+            MenuAction::OpenToolTerminal(tool_id) => {
+                if let Some(sid) = &self.active_session_id {
+                    self.client.call("terminal.open", "terminal.open", json!({ "sessionId": sid, "shellId": tool_id }));
+                }
+            }
+            MenuAction::ClearTerminal(id) => {
+                if let Some(t) = self.terminals.iter_mut().find(|t| t.id == id) {
+                    t.buffer.clear();
+                }
+            }
+            MenuAction::CloseTerminal(id) => self.close_terminal(id),
+            MenuAction::ScrollToBottom => self.chat_scroll.scroll_to_bottom(),
+        }
+        cx.notify();
+    }
+
+    fn set_pinned(&mut self, path: String, pin: bool) {
+        let Some(sid) = self.active_session_id.clone() else { return };
+        let method = if pin { "section.pin" } else { "section.unpin" };
+        self.client.call(method, method, json!({ "sessionId": sid, "sectionPath": path }));
+        self.popout_section_path = pin.then_some(path);
+    }
+
+    fn close_terminal(&mut self, tid: String) {
+        self.client.call("terminal.close", "terminal.close", json!({ "terminalId": tid }));
+        self.terminals.retain(|t| t.id != tid);
+        if self.tiled_terminal_id.as_deref() == Some(tid.as_str()) {
+            self.tiled_terminal_id = None;
+        }
+        if self.active_tab == ActiveTab::Terminal(tid) {
+            self.active_tab = ActiveTab::Chat;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Caches
+    // -----------------------------------------------------------------------
+
+    fn parsed(&self, content: &str, streaming: bool) -> Rc<Vec<MdBlock>> {
+        let mut h = DefaultHasher::new();
+        content.hash(&mut h);
+        streaming.hash(&mut h);
+        let key = h.finish();
+        let mut cache = self.md_cache.borrow_mut();
+        if cache.len() > 512 {
+            cache.clear();
+        }
+        cache.entry(key).or_insert_with(|| Rc::new(parse_markdown(content, streaming))).clone()
+    }
+
+    fn highlighted(&self, lang: &str, code: &str) -> Rc<(String, Vec<(Range<usize>, SpanStyle)>)> {
+        let mut h = DefaultHasher::new();
+        lang.hash(&mut h);
+        code.hash(&mut h);
+        let key = h.finish();
+        let mut cache = self.hl_cache.borrow_mut();
+        if cache.len() > 256 {
+            cache.clear();
+        }
+        cache
+            .entry(key)
+            .or_insert_with(|| {
+                let lines: Vec<Vec<HighlightSpan>> = highlight_code(lang, code);
+                let mut text = String::with_capacity(code.len());
+                let mut spans = Vec::new();
+                for (i, line) in lines.iter().enumerate() {
+                    if i > 0 {
+                        text.push('\n');
+                    }
+                    for sp in line {
+                        let s = text.len();
+                        text.push_str(&sp.text);
+                        if sp.highlight_idx.is_some() && !sp.text.is_empty() {
+                            spans.push((s..text.len(), SpanStyle {
+                                color: Some(color_for_highlight(sp.highlight_idx).into()),
+                                ..Default::default()
+                            }));
+                        }
+                    }
+                }
+                if text != code.replace('\r', "") {
+                    return Rc::new((code.to_string(), Vec::new()));
+                }
+                Rc::new((text, spans))
+            })
+            .clone()
+    }
+
+    // -----------------------------------------------------------------------
+    // Rendering: content
+    // -----------------------------------------------------------------------
+
+    fn rich_text(&self, key: String, group: u8, spans: &[InlineSpan], cx: &mut Context<Self>) -> AnyElement {
+        let (text, styles, links) = rich_from_inlines(spans);
+        let st = SelectableText::new(&self.selection, key, group, text).spans(styles);
+        let el = if links.is_empty() {
+            st
+        } else {
+            let weak = cx.entity().downgrade();
+            let (ranges, actions): (Vec<_>, Vec<_>) = links.into_iter().unzip();
+            st.links(ranges, move |ix, _window, cx| {
+                if let Some(a) = actions.get(ix).cloned() {
+                    let _ = weak.update(cx, |this, cx| this.run_link(a, cx));
+                }
+            })
+        };
+        div().w_full().min_w_0().child(el).into_any_element()
+    }
+
+    fn render_markdown_blocks(
+        &self,
+        key_prefix: &str,
+        group: u8,
+        session_id: &str,
+        section_path: &str,
+        content: &str,
+        is_streaming: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let blocks = self.parsed(content, is_streaming);
+        let mut children: Vec<AnyElement> = Vec::with_capacity(blocks.len());
+        for (bidx, block) in blocks.iter().enumerate() {
+            let key = format!("{key_prefix}:b{bidx}");
+            let el = match block {
+                MdBlock::Heading { level, text } => {
+                    let size = match level {
+                        1 => px(18.0),
+                        2 => px(15.5),
+                        _ => px(14.0),
+                    };
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .when(bidx > 0, |d| d.mt(px(6.)))
+                        .text_size(size)
+                        .line_height(size * 1.4)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(colors::TEXT_PRIMARY())
+                        .child(SelectableText::new(&self.selection, key, group, text.clone()))
+                        .into_any_element()
+                }
+                MdBlock::Checkbox { line_index, checked, spans } => {
+                    let (sid, spath, line, checked) = (session_id.to_string(), section_path.to_string(), *line_index, *checked);
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .items_start()
+                        .gap(px(9.0))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("cb-{}-{}", spath, line)))
+                                .flex_shrink_0()
+                                .mt(px(2.0))
+                                .size(px(16.0))
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(if checked { colors::ACCENT_GREEN() } else { colors::BORDER_STRONG() })
+                                .bg(if checked { pill_bg(colors::ACCENT_GREEN()) } else { colors::BG_SURFACE() })
+                                .hover(|s| s.border_color(colors::ACCENT_GREEN()))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.0))
+                                .text_color(colors::ACCENT_GREEN())
+                                .cursor_pointer()
+                                .tooltip(tooltip(if checked { "Mark as not done" } else { "Mark as done" }, None))
+                                .on_click(cx.listener(move |this, _ev, _w, _cx| {
+                                    this.client.call(
+                                        "section.toggleCheckbox",
+                                        "section.toggleCheckbox",
+                                        json!({ "sessionId": sid, "sectionPath": spath, "line": line, "checked": !checked }),
+                                    );
+                                }))
+                                .child(if checked { "✓" } else { "" }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .when(checked, |d| d.text_color(colors::TEXT_SECONDARY()))
+                                .child(self.rich_text(key, group, spans, cx)),
+                        )
+                        .into_any_element()
+                }
+                MdBlock::Bullet { spans } => div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_start()
+                    .gap(px(9.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(16.0))
+                            .h(px(21.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(div().size(px(5.0)).rounded_full().bg(colors::TEXT_SECONDARY())),
+                    )
+                    .child(div().flex_1().min_w_0().child(self.rich_text(key, group, spans, cx)))
+                    .into_any_element(),
+                MdBlock::CodeBlock { lang, code } => self.render_code_block(key, group, lang, code, cx),
+                MdBlock::Paragraph { spans } => self.rich_text(key, group, spans, cx),
+                MdBlock::StreamingPending => typing_dots(SharedString::from(key)).into_any_element(),
+            };
+            children.push(el);
+        }
+
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .text_size(px(13.5))
+            .line_height(px(21.0))
+            .text_color(colors::TEXT_PRIMARY())
+            .children(children)
+    }
+
+    fn render_code_block(&self, key: String, group: u8, lang: &str, code: &str, cx: &mut Context<Self>) -> AnyElement {
+        let hl = self.highlighted(lang, code);
+        let code_for_copy = code.to_string();
+        let code_for_menu = code.to_string();
+        let st = SelectableText::new(&self.selection, key.clone(), group, hl.0.clone()).spans(hl.1.clone());
+        div()
+            .w_full()
+            .min_w_0()
+            .rounded(px(7.0))
+            .bg(colors::BG_VOID())
+            .border_1()
+            .border_color(colors::BORDER_SUBTLE())
+            .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                    this.open_text_menu(ev.position, None, "code", code_for_menu.clone(), cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .bg(colors::BG_SURFACE())
+                    .border_b_1()
+                    .border_color(colors::BORDER_SUBTLE())
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(colors::TEXT_MUTED())
+                            .child(if lang.is_empty() { "text".to_string() } else { lang.to_string() }),
+                    )
+                    .child(
+                        small_button(SharedString::from(format!("copy-{key}")), "Copy")
+                            .tooltip(tooltip("Copy code", None))
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                this.copy_with_toast(code_for_copy.clone(), "code", cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("code-scroll-{key}")))
+                    .w_full()
+                    .overflow_x_scroll()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .font_family(MONO_FONT)
+                    .text_size(px(12.5))
+                    .line_height(px(19.0))
+                    .text_color(rgb_hsla(0xe4e4e7))
+                    .whitespace_nowrap()
+                    .child(div().flex().child(div().flex_none().child(st))),
+            )
+            .into_any_element()
+    }
+
+    fn model_label(&self, mention: &Mention) -> String {
+        mention
+            .model
+            .as_ref()
+            .and_then(|id| self.models.iter().find(|m| &m.id == id))
+            .map(|m| m.display_name.clone())
+            .or_else(|| mention.model.clone())
+            .unwrap_or_else(|| "auto".into())
+    }
+
+    fn render_user_message(&self, msg: &UserMessage, cx: &mut Context<Self>) -> AnyElement {
+        let aliases = unique_aliases(&self.models);
+        let spans: Vec<(Range<usize>, SpanStyle)> = mention_ranges(&msg.text, &aliases)
+            .into_iter()
+            .map(|(r, _)| (r, SpanStyle { color: Some(colors::ACCENT_BLUE().into()), weight: Some(FontWeight::SEMIBOLD), ..Default::default() }))
+            .collect();
+        let text = msg.text.clone();
+        let text_for_menu = msg.text.clone();
+        div()
+            .w_full()
+            .flex()
+            .justify_end()
+            .child(
+                div()
+                    .max_w(relative_px(0.82))
+                    .min_w_0()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .rounded(px(10.0))
+                    .bg(tint(colors::ACCENT_BLUE(), 0.08))
+                    .border_1()
+                    .border_color(tint(colors::ACCENT_BLUE(), 0.22))
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                            this.open_text_menu(ev.position, None, "message", text_for_menu.clone(), cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(11.0))
+                            .text_color(colors::TEXT_MUTED())
+                            .child(div().font_weight(FontWeight::MEDIUM).text_color(colors::TEXT_SECONDARY()).child("You"))
+                            .child(clock_utc(&msg.timestamp)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(px(13.5))
+                            .line_height(px(21.0))
+                            .text_color(colors::TEXT_PRIMARY())
+                            .child(SelectableText::new(&self.selection, format!("msg:{}", msg.id), GROUP_CHAT, text).spans(spans)),
+                    )
+                    .when(!msg.mentions.is_empty(), |d| {
+                        d.child(div().flex().flex_wrap().gap(px(5.)).children(msg.mentions.iter().map(|m| {
+                            div()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(colors::BG_ELEVATED())
+                                .text_size(px(10.5))
+                                .text_color(colors::TEXT_SECONDARY())
+                                .child(format!(
+                                    "@{} · {} · {}",
+                                    m.agent,
+                                    self.model_label(m),
+                                    m.reasoning.unwrap_or(ReasoningLevel::Medium).label()
+                                ))
+                        })))
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// Who answered a section: its agent id if the daemon set one, else the
+    /// model mentioned by the latest user message before it, else the default.
+    fn section_author(&self, section: &ChatSection) -> (String, String) {
+        let by_alias = |alias: &str| {
+            let (m, _) = self.mention_for(alias);
+            (alias.to_string(), m.map(|m| m.display_name.clone()).unwrap_or_else(|| capitalize(alias)))
+        };
+        if let Some(a) = &section.agent_id {
+            return by_alias(a);
+        }
+        let mention = self.active_detail.as_ref().and_then(|d| {
+            d.messages
+                .iter()
+                .filter(|m| m.timestamp <= section.created_at && !m.mentions.is_empty())
+                .max_by(|a, b| a.timestamp.cmp(&b.timestamp))
+                .and_then(|m| m.mentions.first().cloned())
+        });
+        match mention {
+            Some(m) => (m.agent.clone(), self.model_label(&m)),
+            None => match self.models.first() {
+                Some(m) => (m.agent_alias.clone(), m.display_name.clone()),
+                None => ("agent".into(), "Agent".into()),
+            },
+        }
+    }
+
+    fn render_section_card(&self, session_id: &str, section: &ChatSection, is_popout: bool, cx: &mut Context<Self>) -> AnyElement {
+        let path_for_pin = section.display_path.clone();
+        let content_for_copy = section.content.clone();
+        let is_pinned = self.popout_section_path.as_deref() == Some(section.display_path.as_str()) || section.pinned;
+        let where_ = if is_popout { "pop" } else { "main" };
+        let group_name = SharedString::from(format!("sec-{}-{}", where_, section.id));
+        let key_prefix = format!("{}sec:{}", if is_popout { "pop:" } else { "" }, section.id);
+        let group = if is_popout { GROUP_POPOUT } else { GROUP_CHAT };
+        let sec_for_menu = section.clone();
+        let (agent, agent_label) = self.section_author(section);
+
+        div()
+            .id(SharedString::from(format!("card-{}-{}", where_, section.id)))
+            .group(group_name.clone())
+            .w_full()
+            .min_w_0()
+            .px(px(16.0))
+            .py(px(14.0))
+            .rounded(px(10.0))
+            .bg(colors::BG_ELEVATED())
+            .border_1()
+            .border_color(if is_pinned { tint(colors::ACCENT_AMBER(), 0.35) } else { colors::BORDER_SUBTLE() })
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                    let s = sec_for_menu.clone();
+                    this.open_text_menu(ev.position, Some(&s), "section", s.content.clone(), cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(agent_avatar(&agent))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors::TEXT_PRIMARY())
+                            .child(agent_label),
+                    )
+                    .when_some(section.subagent_id.clone(), |d, sub| {
+                        d.child(pill(format!("sub-agent {sub}"), colors::ACCENT_PURPLE()))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(MONO_FONT)
+                            .text_size(px(11.0))
+                            .text_color(colors::TEXT_MUTED())
+                            .child(section.display_path.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .opacity(if is_pinned { 1.0 } else { 0.0 })
+                            .group_hover(group_name, |s| s.opacity(1.0))
+                            .child(
+                                small_button(SharedString::from(format!("copy-sec-{}-{}", where_, section.id)), "Copy")
+                                    .tooltip(tooltip("Copy section markdown", None))
+                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                        this.copy_with_toast(content_for_copy.clone(), "section", cx);
+                                    })),
+                            )
+                            .child(
+                                small_button(
+                                    SharedString::from(format!("pin-{}-{}", where_, section.id)),
+                                    if is_pinned { "Unpin" } else { "Pop out" },
+                                )
+                                .when(is_pinned, |d| d.text_color(colors::ACCENT_AMBER()))
+                                .tooltip(tooltip(if is_pinned { "Close the side panel" } else { "Keep this section open beside the chat" }, None))
+                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                    this.set_pinned(path_for_pin.clone(), !is_pinned);
+                                    cx.notify();
+                                })),
+                            ),
+                    ),
+            )
+            .child(self.render_markdown_blocks(&key_prefix, group, session_id, &section.path, &section.content, false, cx))
+            .into_any_element()
+    }
+
+    fn render_streaming_card(&self, session_id: &str, sec_id: &str, display_path: &str, buf: &str, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .w_full()
+            .min_w_0()
+            .px(px(16.0))
+            .py(px(14.0))
+            .rounded(px(10.0))
+            .bg(colors::BG_ELEVATED())
+            .border_1()
+            .border_color(tint(colors::ACCENT_AMBER(), 0.3))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(pulse_dot(SharedString::from(format!("pulse-{sec_id}")), colors::ACCENT_AMBER()))
+                    .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(colors::TEXT_PRIMARY()).child("Writing"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(MONO_FONT)
+                            .text_size(px(11.0))
+                            .text_color(colors::TEXT_MUTED())
+                            .child(display_path.to_string()),
+                    ),
+            )
+            .child(self.render_markdown_blocks(&format!("sec:{sec_id}"), GROUP_CHAT, session_id, sec_id, buf, true, cx))
+            .into_any_element()
+    }
+
+    fn render_thinking(&self, cx: &mut Context<Self>) -> AnyElement {
+        let expanded = self.thinking_expanded;
+        let text = self.active_thinking.trim().to_string();
+        let preview: String = text.lines().last().unwrap_or("").chars().rev().take(140).collect::<Vec<_>>().into_iter().rev().collect();
+        div()
+            .w_full()
+            .min_w_0()
+            .px(px(14.0))
+            .py(px(10.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(colors::BORDER_SUBTLE())
+            .bg(tint(colors::ACCENT_PURPLE(), 0.04))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .id("thinking-toggle")
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.thinking_expanded = !this.thinking_expanded;
+                        cx.notify();
+                    }))
+                    .child(pulse_dot("thinking-pulse".into(), colors::ACCENT_PURPLE()))
+                    .child(div().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(colors::ACCENT_PURPLE()).child("Thinking"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .italic()
+                            .text_size(px(12.0))
+                            .text_color(colors::TEXT_MUTED())
+                            .when(!expanded, |d| d.child(preview)),
+                    )
+                    .child(div().text_size(px(11.0)).text_color(colors::TEXT_MUTED()).child(if expanded { "Hide" } else { "Show" })),
+            )
+            .when(expanded, |d| {
+                d.child(
+                    div()
+                        .italic()
+                        .text_size(px(12.5))
+                        .line_height(px(19.0))
+                        .text_color(colors::TEXT_SECONDARY())
+                        .child(SelectableText::new(&self.selection, "thinking", GROUP_CHAT, text)),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_tool_strip(&self, tools: &[ToolRunInfo], cx: &mut Context<Self>) -> impl IntoElement {
+        let sid = self.active_session_id.clone().unwrap_or_default();
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .gap(px(6.0))
+            .children(tools.iter().rev().take(8).map(|t| {
+                let tid = t.id.clone();
+                let s_id = sid.clone();
+                let color = match t.status.as_str() {
+                    "running" | "backgrounded" => colors::ACCENT_AMBER(),
+                    "completed" => colors::ACCENT_GREEN(),
+                    _ => colors::ACCENT_RED(),
+                };
+                let running = matches!(t.status.as_str(), "running" | "backgrounded");
+                let (menu_id, menu_cmd, menu_log) = (t.id.clone(), t.command.clone(), t.log_path.clone());
+                let tip = t.command.clone().unwrap_or_else(|| t.title.clone());
+                div()
+                    .id(SharedString::from(format!("tool-{}", t.id)))
+                    .px(px(9.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .bg(colors::BG_ELEVATED())
+                    .border_1()
+                    .border_color(colors::BORDER_SUBTLE())
+                    .hover(|s| s.bg(colors::BG_HOVER()).border_color(colors::BORDER_STRONG()))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .tooltip(tooltip(tip, Some("Open in terminal")))
+                    .on_click(cx.listener(move |this, _ev, _w, _cx| {
+                        this.client.call("terminal.open", "terminal.open", json!({ "sessionId": s_id, "shellId": tid }));
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                            let mut entries = vec![item("Open in terminal", None, MenuAction::OpenToolTerminal(menu_id.clone()))];
+                            if let Some(c) = &menu_cmd {
+                                entries.push(item("Copy command", None, MenuAction::CopyText(c.clone(), "command")));
+                            }
+                            if let Some(l) = &menu_log {
+                                entries.push(item("Copy log path", None, MenuAction::CopyText(l.clone(), "log path")));
+                            }
+                            this.open_menu(ev.position, entries, None, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(if running {
+                        pulse_dot(SharedString::from(format!("tp-{}", t.id)), color).into_any_element()
+                    } else {
+                        div().size(px(6.0)).rounded_full().bg(color).into_any_element()
+                    })
+                    .child(div().text_size(px(11.5)).text_color(colors::TEXT_PRIMARY()).child(t.title.clone()))
+                    .child(div().text_size(px(11.)).text_color(colors::TEXT_MUTED()).child(match t.exit_code {
+                        Some(c) if !running => format!("exit {c}"),
+                        _ => t.status.clone(),
+                    }))
+            }))
+    }
+
+    fn render_terminal_pane(&self, term: &TerminalPane, cx: &mut Context<Self>) -> impl IntoElement {
+        let (tid_close, tid_clear, tid_menu) = (term.id.clone(), term.id.clone(), term.id.clone());
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(colors::BG_VOID())
+            .border_l_1()
+            .border_color(colors::BORDER_SUBTLE())
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                    let has_sel = this.selection.borrow().has_selection();
+                    let entries = vec![
+                        disabled_if(item("Copy", Some("Ctrl+C"), MenuAction::CopySelection), !has_sel),
+                        MenuEntry::Separator,
+                        item("Clear output", None, MenuAction::ClearTerminal(tid_menu.clone())),
+                        MenuEntry::Item { label: "Close terminal".into(), hint: None, action: MenuAction::CloseTerminal(tid_menu.clone()), disabled: false, danger: true },
+                    ];
+                    this.open_menu(ev.position, entries, None, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .border_b_1()
+                    .border_color(colors::BORDER_SUBTLE())
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(div().size(px(7.)).rounded_full().bg(if term.exited.is_some() { colors::TEXT_MUTED() } else { colors::ACCENT_GREEN() }))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.0)).text_color(colors::TEXT_PRIMARY()).child(format!("Terminal · {}", term.title)))
+                    .when_some(term.exited, |d, code| d.child(pill(format!("exited {code}"), colors::TEXT_MUTED())))
+                    .child(small_button(SharedString::from(format!("clear-term-{}", term.id)), "Clear").on_click(cx.listener(move |this, _ev, _w, cx| {
+                        if let Some(t) = this.terminals.iter_mut().find(|t| t.id == tid_clear) {
+                            t.buffer.clear();
+                        }
+                        cx.notify();
+                    })))
+                    .child(
+                        danger_button(SharedString::from(format!("close-term-{}", term.id)), "Close")
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                this.close_terminal(tid_close.clone());
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("term-scroll-{}", term.id)))
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.term_scroll)
+                    .p(px(12.0))
+                    .font_family(MONO_FONT)
+                    .text_size(px(12.0))
+                    .line_height(px(18.0))
+                    .text_color(colors::TEXT_SECONDARY())
+                    .child(SelectableText::new(
+                        &self.selection,
+                        format!("term:{}", term.id),
+                        GROUP_TERMINAL,
+                        if term.buffer.is_empty() { "Shell ready.".to_string() } else { term.buffer.clone() },
+                    )),
+            )
+            .child(div().p(px(8.0)).w_full().min_w_0().border_t_1().border_color(colors::BORDER_SUBTLE()).child(self.terminal_input.clone()))
+    }
+
+    // -----------------------------------------------------------------------
+    // Rendering: chrome
     // -----------------------------------------------------------------------
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active_id = self.active_session_id.clone();
-
         div()
-            .w(px(248.0))
+            .w(px(260.0))
             .flex_shrink_0()
             .h_full()
             .flex()
@@ -614,58 +1860,45 @@ impl TeaCodeApp {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .border_b_1()
-                    .border_color(colors::BORDER_SUBTLE())
                     .child(
                         div()
+                            .id("conn-status")
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .child(
-                                div()
-                                    .w(px(8.0))
-                                    .h(px(8.0))
-                                    .rounded_full()
-                                    .bg(if self.connected {
-                                        colors::ACCENT_GREEN()
-                                    } else {
-                                        colors::ACCENT_RED()
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(colors::TEXT_PRIMARY())
-                                    .child("teacode"),
-                            ),
+                            .tooltip(tooltip(if self.connected { "Connected to daemon" } else { "Daemon unreachable — retrying" }, None))
+                            .child(div().size(px(8.0)).rounded_full().bg(if self.connected { colors::ACCENT_GREEN() } else { colors::ACCENT_RED() }))
+                            .child(div().text_size(px(14.5)).font_weight(FontWeight::SEMIBOLD).text_color(colors::TEXT_PRIMARY()).child("teacode")),
                     )
                     .child(
                         div()
                             .id("new-session-btn")
-                            .px(px(8.0))
+                            .px(px(9.0))
                             .py(px(4.0))
-                            .rounded(px(5.0))
+                            .rounded(px(6.0))
                             .bg(colors::BG_ELEVATED())
-                            .hover(|s| s.bg(colors::BG_HOVER()))
+                            .hover(|s| s.bg(colors::BG_HOVER()).border_color(colors::BORDER_STRONG()))
                             .border_1()
                             .border_color(colors::BORDER_SUBTLE())
                             .text_size(px(12.0))
                             .text_color(colors::TEXT_PRIMARY())
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _ev, _w, cx| {
-                                this.create_session(cx);
-                            }))
+                            .tooltip(tooltip("New session", Some("Ctrl+N")))
+                            .on_click(cx.listener(|this, _ev, _w, cx| this.create_session(cx)))
                             .child("+ New"),
                     ),
             )
+            .child(div().px(px(10.0)).pb(px(8.0)).w_full().min_w_0().child(self.search_input.clone()))
             .child(
                 div()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .w_full()
-                    .min_w_0()
-                    .child(self.search_input.clone()),
+                    .px(px(14.))
+                    .pb(px(4.))
+                    .flex()
+                    .justify_between()
+                    .text_size(px(10.5))
+                    .text_color(colors::TEXT_MUTED())
+                    .child("SESSIONS")
+                    .child(self.sessions.len().to_string()),
             )
             .child(
                 div()
@@ -674,41 +1907,58 @@ impl TeaCodeApp {
                     .min_w_0()
                     .overflow_y_scroll()
                     .px(px(8.0))
-                    .py(px(4.0))
+                    .py(px(2.0))
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(2.0))
+                    .when(self.sessions.is_empty(), |d| {
+                        d.child(div().px(px(8.)).py(px(12.)).text_size(px(12.)).text_color(colors::TEXT_MUTED()).child(if self.connected {
+                            "No sessions yet. Press Ctrl+N to start one."
+                        } else {
+                            "Waiting for the daemon…"
+                        }))
+                    })
                     .children(self.sessions.iter().map(|s| {
-                        let sid = s.id.clone();
-                        let sid_del = s.id.clone();
+                        let (sid, sid_del, sid_menu) = (s.id.clone(), s.id.clone(), s.id.clone());
+                        let cwd_menu = s.cwd.clone();
                         let is_active = active_id.as_deref() == Some(s.id.as_str());
+                        let group_name = SharedString::from(format!("sess-g-{}", s.id));
+                        let busy = s.running_tools > 0 || s.running_subagents > 0;
                         div()
                             .id(SharedString::from(format!("sess-{}", s.id)))
+                            .group(group_name.clone())
                             .w_full()
                             .min_w_0()
                             .px(px(10.0))
-                            .py(px(8.0))
-                            .rounded(px(6.0))
+                            .py(px(7.0))
+                            .rounded(px(7.0))
                             .cursor_pointer()
-                            .bg(if is_active {
-                                colors::BG_ACTIVE()
-                            } else {
-                                colors::BG_SURFACE()
-                            })
+                            .when(is_active, |d| d.bg(colors::BG_ACTIVE()))
                             .hover(|st| st.bg(colors::BG_HOVER()))
-                            .border_1()
-                            .border_color(if is_active {
-                                colors::BORDER_STRONG()
-                            } else {
-                                rgba(0x00000000)
-                            })
                             .on_click(cx.listener(move |this, _ev, _w, cx| {
                                 this.select_session(sid.clone());
                                 cx.notify();
                             }))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                    let mut entries = vec![
+                                        item("Open", None, MenuAction::OpenSession(sid_menu.clone())),
+                                        item("New session", Some("Ctrl+N"), MenuAction::NewSession),
+                                        MenuEntry::Separator,
+                                        item("Copy session ID", None, MenuAction::CopyText(sid_menu.clone(), "session ID")),
+                                    ];
+                                    if let Some(c) = &cwd_menu {
+                                        entries.push(item("Copy working directory", None, MenuAction::CopyText(c.clone(), "path")));
+                                    }
+                                    entries.push(MenuEntry::Separator);
+                                    entries.push(MenuEntry::Item { label: "Delete session…".into(), hint: None, action: MenuAction::DeleteSession(sid_menu.clone()), disabled: false, danger: true });
+                                    this.open_menu(ev.position, entries, None, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
                             .flex()
                             .items_center()
-                            .justify_between()
                             .gap(px(6.0))
                             .child(
                                 div()
@@ -716,54 +1966,45 @@ impl TeaCodeApp {
                                     .min_w_0()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(2.0))
-                                    .overflow_hidden()
+                                    .gap(px(1.0))
                                     .child(
                                         div()
                                             .w_full()
-                                            .min_w_0()
+                                            .truncate()
                                             .text_size(px(12.5))
-                                            .text_color(colors::TEXT_PRIMARY())
+                                            .text_color(if is_active { colors::TEXT_PRIMARY() } else { colors::TEXT_SECONDARY() })
                                             .child(s.title.clone()),
                                     )
                                     .child(
                                         div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.))
                                             .text_size(px(10.5))
                                             .text_color(colors::TEXT_MUTED())
-                                            .child(format!(
-                                                "{}{}",
-                                                s.id,
-                                                if s.running_tools > 0 {
-                                                    format!(" · {} running", s.running_tools)
-                                                } else {
-                                                    String::new()
-                                                }
-                                            )),
+                                            .when(busy, |d| d.child(pulse_dot(SharedString::from(format!("sp-{}", s.id)), colors::ACCENT_AMBER())))
+                                            .child(relative_time(&s.updated_at))
+                                            .when(s.running_tools > 0, |d| d.child(format!("· {} running", s.running_tools))),
                                     ),
                             )
                             .child(
                                 div()
                                     .id(SharedString::from(format!("del-{}", s.id)))
                                     .flex_shrink_0()
-                                    .px(px(5.0))
-                                    .py(px(2.0))
+                                    .size(px(20.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .rounded(px(4.0))
-                                    .text_size(px(11.0))
+                                    .text_size(px(13.0))
                                     .text_color(colors::TEXT_MUTED())
-                                    .hover(|st| st.text_color(colors::ACCENT_RED()))
+                                    .opacity(0.0)
+                                    .group_hover(group_name, |st| st.opacity(1.0))
+                                    .hover(|st| st.text_color(colors::ACCENT_RED()).bg(pill_bg(colors::ACCENT_RED())))
+                                    .tooltip(tooltip("Delete session", None))
                                     .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                        this.client.call(
-                                            "session.delete",
-                                            "session.delete",
-                                            json!({ "id": sid_del }),
-                                        );
-                                        this.sessions.retain(|x| x.id != sid_del);
-                                        if this.active_session_id.as_deref()
-                                            == Some(sid_del.as_str())
-                                        {
-                                            this.active_session_id = None;
-                                            this.active_detail = None;
-                                        }
+                                        this.confirm_delete = Some(sid_del.clone());
+                                        cx.stop_propagation();
                                         cx.notify();
                                     }))
                                     .child("×"),
@@ -772,911 +2013,981 @@ impl TeaCodeApp {
             )
             .child(
                 div()
-                    .px(px(12.0))
+                    .px(px(14.0))
                     .py(px(10.0))
                     .border_t_1()
                     .border_color(colors::BORDER_SUBTLE())
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(7.0))
                     .child(
                         div()
+                            .id("models-count")
+                            .flex()
+                            .items_center()
+                            .justify_between()
                             .text_size(px(11.0))
                             .text_color(colors::TEXT_SECONDARY())
-                            .child(format!("{} models detected", self.models.len())),
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(colors::TEXT_PRIMARY()))
+                            .tooltip(tooltip("Mention a model in the composer", Some("@")))
+                            .on_click(cx.listener(|this, _ev, window, cx| this.begin_mention(window, cx)))
+                            .child(format!("{} models available", self.models.len()))
+                            .child(div().text_color(colors::TEXT_MUTED()).child("@")),
                     )
-                    .children(self.usage_limits.iter().take(2).map(|u| {
+                    .children(self.usage_limits.iter().take(3).map(|u| {
+                        let pct = u.remaining_percent.unwrap_or(100.0).clamp(0.0, 100.0) as f32;
+                        let color = if pct < 15.0 { colors::ACCENT_RED() } else if pct < 40.0 { colors::ACCENT_AMBER() } else { colors::ACCENT_BLUE() };
                         div()
-                            .text_size(px(10.5))
-                            .text_color(colors::ACCENT_BLUE())
-                            .child(format!(
-                                "{} · {}% left",
-                                u.label,
-                                u.remaining_percent.map(|p| p.round() as i32).unwrap_or(100)
-                            ))
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_between()
+                                    .text_size(px(10.5))
+                                    .text_color(colors::TEXT_MUTED())
+                                    .child(u.label.clone())
+                                    .child(format!("{}% left", pct.round() as i32)),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(3.))
+                                    .rounded_full()
+                                    .bg(colors::BG_ACTIVE())
+                                    .child(div().h_full().rounded_full().bg(color).w(relative_px(pct / 100.0))),
+                            )
                     })),
             )
     }
 
-    fn render_markdown_blocks(
-        &self,
-        session_id: &str,
-        section_path: &str,
-        content: &str,
-        is_streaming: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let blocks = parse_markdown(content, is_streaming);
-        let sid_owned = session_id.to_string();
-        let path_owned = section_path.to_string();
-
+    fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = self.active_detail.as_ref().map(|d| d.title.clone());
         div()
             .w_full()
             .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(7.0))
-            .children(blocks.into_iter().enumerate().map(move |(bidx, block)| match block {
-                MdBlock::Heading { level, text } => {
-                    let size = match level {
-                        1 => px(17.0),
-                        2 => px(15.0),
-                        _ => px(13.5),
-                    };
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .text_size(size)
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(colors::TEXT_PRIMARY())
-                        .child(text)
-                        .into_any_element()
-                }
-                MdBlock::Checkbox {
-                    line_index,
-                    checked,
-                    spans,
-                } => {
-                    let sid = sid_owned.clone();
-                    let spath = path_owned.clone();
-                    let next_checked = !checked;
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .items_start()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("cb-{}-{}", spath, line_index)))
-                                .flex_shrink_0()
-                                .mt(px(2.0))
-                                .w(px(16.0))
-                                .h(px(16.0))
-                                .rounded(px(4.0))
-                                .border_1()
-                                .border_color(if checked {
-                                    colors::ACCENT_GREEN()
-                                } else {
-                                    colors::BORDER_STRONG()
-                                })
-                                .bg(if checked {
-                                    pill_bg(colors::ACCENT_GREEN())
-                                } else {
-                                    colors::BG_SURFACE()
-                                })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(11.0))
-                                .text_color(colors::ACCENT_GREEN())
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _ev, _w, _cx| {
-                                    this.client.call(
-                                        "section.toggleCheckbox",
-                                        "section.toggleCheckbox",
-                                        json!({
-                                            "sessionId": sid,
-                                            "sectionPath": spath,
-                                            "line": line_index,
-                                            "checked": next_checked,
-                                        }),
-                                    );
-                                }))
-                                .child(if checked { "✓" } else { "" }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(self.render_inlines(&sid_owned, bidx, spans, cx)),
-                        )
-                        .into_any_element()
-                }
-                MdBlock::Bullet { spans } => div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .items_start()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_color(colors::TEXT_MUTED())
-                            .child("•"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(self.render_inlines(&sid_owned, bidx, spans, cx)),
-                    )
-                    .into_any_element(),
-                MdBlock::CodeBlock { lang, code } => {
-                    let highlighted = highlight_code(&lang, &code);
-                    let code_for_copy = code.clone();
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .p(px(10.0))
-                        .rounded(px(6.0))
-                        .bg(colors::BG_VOID())
-                        .border_1()
-                        .border_color(colors::BORDER_SUBTLE())
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(colors::TEXT_MUTED())
-                                        .child(if lang.is_empty() {
-                                            "code".to_string()
-                                        } else {
-                                            lang
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "copy-code-{}-{}",
-                                            path_owned, bidx
-                                        )))
-                                        .px(px(6.0))
-                                        .py(px(1.0))
-                                        .rounded(px(4.0))
-                                        .bg(colors::BG_ELEVATED())
-                                        .hover(|s| s.bg(colors::BG_HOVER()))
-                                        .text_size(px(10.5))
-                                        .text_color(colors::TEXT_SECONDARY())
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                            this.copy_with_toast(
-                                                code_for_copy.clone(),
-                                                "code block",
-                                                cx,
-                                            );
-                                        }))
-                                        .child("Copy"),
-                                ),
-                        )
-                        .children(highlighted.into_iter().map(|line_spans| {
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .flex()
-                                .flex_wrap()
-                                .text_size(px(12.0))
-                                .children(line_spans.into_iter().map(|sp| {
-                                    div()
-                                        .min_w_0()
-                                        .text_color(color_for_highlight(sp.highlight_idx))
-                                        .child(sp.text)
-                                }))
-                        }))
-                        .into_any_element()
-                }
-                MdBlock::Paragraph { spans } => div()
-                    .w_full()
-                    .min_w_0()
-                    .child(self.render_inlines(&sid_owned, bidx, spans, cx))
-                    .into_any_element(),
-                MdBlock::StreamingPending => div()
-                    .text_size(px(13.0))
-                    .text_color(colors::TEXT_MUTED())
-                    .child("...")
-                    .into_any_element(),
-            }))
-    }
-
-    fn render_inlines(
-        &self,
-        session_id: &str,
-        block_idx: usize,
-        spans: Vec<InlineSpan>,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        // Fast path: pure text wraps natively at word boundaries inside a single div
-        if spans.len() == 1 {
-            if let InlineSpan::Text(t) = &spans[0] {
-                return div()
-                    .w_full()
-                    .min_w_0()
-                    .text_size(px(13.0))
-                    .text_color(colors::TEXT_PRIMARY())
-                    .child(t.clone())
-                    .into_any_element();
-            }
-        }
-
-        let sid = session_id.to_string();
-        div()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(4.0))
-            .text_size(px(13.0))
-            .text_color(colors::TEXT_PRIMARY())
-            .children(spans.into_iter().enumerate().map(move |(sidx, span)| match span {
-                InlineSpan::Text(t) => div().min_w_0().child(t).into_any_element(),
-                InlineSpan::Bold(t) => div()
-                    .min_w_0()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(t)
-                    .into_any_element(),
-                InlineSpan::Code(c) => div()
-                    .min_w_0()
-                    .px(px(5.0))
-                    .py(px(1.0))
-                    .rounded(px(4.0))
-                    .bg(colors::BG_ACTIVE())
-                    .text_size(px(12.0))
-                    .text_color(colors::TEXT_SECONDARY())
-                    .child(c)
-                    .into_any_element(),
-                InlineSpan::ScriptLink { label, script_path } => {
-                    let s_id = sid.clone();
-                    let script = script_path.clone();
-                    div()
-                        .id(SharedString::from(format!("sh-{}-{}", block_idx, sidx)))
-                        .px(px(7.0))
-                        .py(px(2.0))
-                        .rounded(px(5.0))
-                        .bg(pill_bg(colors::ACCENT_AMBER()))
-                        .border_1()
-                        .border_color(colors::ACCENT_AMBER())
-                        .text_size(px(12.0))
-                        .text_color(colors::ACCENT_AMBER())
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _ev, _w, _cx| {
-                            this.client.call(
-                                "action.runScript",
-                                "action.runScript",
-                                json!({ "sessionId": s_id, "scriptPath": script }),
-                            );
-                        }))
-                        .child(format!("▶ {} ({})", label, script_path))
-                        .into_any_element()
-                }
-                InlineSpan::QuotedReplyLink { label, reply_text } => {
-                    let reply = reply_text.clone();
-                    div()
-                        .id(SharedString::from(format!("qr-{}-{}", block_idx, sidx)))
-                        .px(px(7.0))
-                        .py(px(2.0))
-                        .rounded(px(5.0))
-                        .bg(pill_bg(colors::ACCENT_BLUE()))
-                        .border_1()
-                        .border_color(colors::ACCENT_BLUE())
-                        .text_size(px(12.0))
-                        .text_color(colors::ACCENT_BLUE())
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _ev, _w, cx| {
-                            this.send_chat_message(reply.clone(), cx);
-                        }))
-                        .child(format!("↩ {}", label))
-                        .into_any_element()
-                }
-                InlineSpan::WebLink { label, url } => div()
-                    .min_w_0()
-                    .text_color(colors::ACCENT_BLUE())
-                    .child(format!("{} ({})", label, url))
-                    .into_any_element(),
-                InlineSpan::StreamingPending => div()
-                    .text_color(colors::TEXT_MUTED())
-                    .child("...")
-                    .into_any_element(),
-            }))
-            .into_any_element()
-    }
-
-    fn render_user_message_card(&self, msg: &UserMessage) -> impl IntoElement {
-        div()
-            .w_full()
-            .min_w_0()
-            .px(px(14.0))
-            .py(px(10.0))
-            .rounded(px(8.0))
-            .bg(colors::BG_SURFACE())
-            .border_1()
+            .h(px(44.))
+            .flex_shrink_0()
+            .px(px(12.0))
+            .border_b_1()
             .border_color(colors::BORDER_SUBTLE())
+            .bg(colors::BG_SURFACE())
             .flex()
-            .flex_col()
-            .gap(px(4.0))
+            .items_center()
+            .gap(px(8.0))
             .child(
                 div()
-                    .text_size(px(10.5))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(colors::TEXT_MUTED())
-                    .child("You"),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .text_size(px(13.0))
-                    .text_color(colors::TEXT_PRIMARY())
-                    .child(msg.text.clone()),
-            )
-    }
-
-    fn render_section_card(
-        &self,
-        session_id: &str,
-        section: &ChatSection,
-        is_popout: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let sid = session_id.to_string();
-        let path_for_pin = section.display_path.clone();
-        let content_for_copy = section.content.clone();
-        let is_pinned = self.popout_section_path.as_deref() == Some(section.display_path.as_str())
-            || section.pinned;
-
-        div()
-            .w_full()
-            .min_w_0()
-            .p(px(14.0))
-            .rounded(px(8.0))
-            .bg(colors::BG_ELEVATED())
-            .border_1()
-            .border_color(if is_pinned {
-                colors::BORDER_STRONG()
-            } else {
-                colors::BORDER_SUBTLE()
-            })
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
+                    .gap(px(4.0))
+                    .child(tab_button("tab-chat", "Chat", self.active_tab == ActiveTab::Chat).on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.active_tab = ActiveTab::Chat;
+                        cx.notify();
+                    })))
+                    .children(self.terminals.iter().map(|t| {
+                        let (tid, tid_close) = (t.id.clone(), t.id.clone());
+                        let is_active = self.active_tab == ActiveTab::Terminal(t.id.clone());
+                        tab_button(SharedString::from(format!("tab-{}", t.id)), format!(">_ {}", short_id(&t.title)), is_active)
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                this.active_tab = ActiveTab::Terminal(tid.clone());
+                                cx.notify();
+                            }))
                             .child(
                                 div()
-                                    .min_w_0()
-                                    .text_size(px(11.0))
+                                    .id(SharedString::from(format!("tabx-{}", t.id)))
+                                    .ml(px(6.))
+                                    .px(px(3.))
+                                    .rounded(px(3.))
                                     .text_color(colors::TEXT_MUTED())
-                                    .child(section.display_path.clone()),
-                            )
-                            .when_some(section.subagent_id.clone(), |d, sub| {
-                                d.child(
-                                    div()
-                                        .px(px(6.0))
-                                        .py(px(1.0))
-                                        .rounded(px(4.0))
-                                        .bg(pill_bg(colors::ACCENT_PURPLE()))
-                                        .text_size(px(10.5))
-                                        .text_color(colors::ACCENT_PURPLE())
-                                        .child(format!("sub:{}", sub)),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "copy-sec-{}-{}",
-                                        if is_popout { "pop" } else { "main" },
-                                        section.id
-                                    )))
-                                    .px(px(7.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .bg(colors::BG_SURFACE())
-                                    .hover(|s| s.bg(colors::BG_HOVER()))
-                                    .border_1()
-                                    .border_color(colors::BORDER_SUBTLE())
-                                    .text_size(px(11.0))
-                                    .text_color(colors::TEXT_SECONDARY())
-                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(colors::ACCENT_RED()).bg(colors::BG_HOVER()))
                                     .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                        this.copy_with_toast(
-                                            content_for_copy.clone(),
-                                            "section",
-                                            cx,
-                                        );
-                                    }))
-                                    .child("Copy"),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "pin-{}-{}",
-                                        if is_popout { "pop" } else { "main" },
-                                        section.id
-                                    )))
-                                    .px(px(7.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .bg(colors::BG_SURFACE())
-                                    .hover(|s| s.bg(colors::BG_HOVER()))
-                                    .border_1()
-                                    .border_color(colors::BORDER_SUBTLE())
-                                    .text_size(px(11.0))
-                                    .text_color(if is_pinned {
-                                        colors::ACCENT_AMBER()
-                                    } else {
-                                        colors::TEXT_SECONDARY()
-                                    })
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                        if is_pinned {
-                                            this.client.call(
-                                                "section.unpin",
-                                                "section.unpin",
-                                                json!({
-                                                    "sessionId": sid,
-                                                    "sectionPath": path_for_pin
-                                                }),
-                                            );
-                                            this.popout_section_path = None;
-                                        } else {
-                                            this.client.call(
-                                                "section.pin",
-                                                "section.pin",
-                                                json!({
-                                                    "sessionId": sid,
-                                                    "sectionPath": path_for_pin
-                                                }),
-                                            );
-                                            this.popout_section_path = Some(path_for_pin.clone());
-                                        }
+                                        this.close_terminal(tid_close.clone());
+                                        cx.stop_propagation();
                                         cx.notify();
                                     }))
-                                    .child(if is_pinned { "Unpin" } else { "Pop out" }),
-                            ),
+                                    .child("×"),
+                            )
+                    }))
+                    .child(
+                        div()
+                            .id("open-term-btn")
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .hover(|s| s.bg(colors::BG_HOVER()))
+                            .text_size(px(12.0))
+                            .text_color(colors::TEXT_MUTED())
+                            .cursor_pointer()
+                            .tooltip(tooltip("Open a terminal in this session", None))
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                if let Some(sid) = &this.active_session_id {
+                                    this.client.call("terminal.open", "terminal.open", json!({ "sessionId": sid }));
+                                } else {
+                                    this.toast("Open a session first", false, cx);
+                                }
+                            }))
+                            .child("+ Terminal"),
                     ),
             )
-            .child(self.render_markdown_blocks(
-                session_id,
-                &section.path,
-                &section.content,
-                false,
-                cx,
-            ))
-    }
-
-    fn render_tool_strip(&self, tools: &[ToolRunInfo], cx: &mut Context<Self>) -> impl IntoElement {
-        let sid = self.active_session_id.clone().unwrap_or_default();
-        div()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_wrap()
-            .gap(px(6.0))
-            .children(tools.iter().rev().take(6).map(|t| {
-                let tid = t.id.clone();
-                let s_id = sid.clone();
-                let color = match t.status.as_str() {
-                    "running" | "backgrounded" => colors::ACCENT_AMBER(),
-                    "completed" => colors::ACCENT_GREEN(),
-                    _ => colors::ACCENT_RED(),
-                };
+            .child(
                 div()
-                    .id(SharedString::from(format!("tool-{}", t.id)))
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .rounded(px(5.0))
-                    .bg(colors::BG_ELEVATED())
-                    .border_1()
-                    .border_color(colors::BORDER_SUBTLE())
-                    .hover(|s| s.bg(colors::BG_HOVER()))
-                    .cursor_pointer()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.5))
+                    .text_color(colors::TEXT_SECONDARY())
+                    .flex()
+                    .justify_center()
+                    .children(title),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .on_click(cx.listener(move |this, _ev, _w, _cx| {
-                        this.client.call(
-                            "terminal.open",
-                            "terminal.open",
-                            json!({ "sessionId": s_id, "shellId": tid }),
-                        );
-                    }))
-                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(color))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(colors::TEXT_SECONDARY())
-                            .child(format!("{} · {}", t.title, t.status)),
-                    )
-            }))
+                    .when(self.streaming_active, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(pill_bg(colors::ACCENT_AMBER()))
+                                .text_size(px(11.0))
+                                .text_color(colors::ACCENT_AMBER())
+                                .child(pulse_dot("working-pulse".into(), colors::ACCENT_AMBER()))
+                                .child("Working"),
+                        )
+                    })
+                    .when_some(self.last_cache_stats.clone(), |d, stats| {
+                        d.child(
+                            div()
+                                .id("cache-pill")
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(pill_bg(colors::ACCENT_GREEN()))
+                                .text_size(px(11.0))
+                                .text_color(colors::ACCENT_GREEN())
+                                .tooltip(tooltip(
+                                    format!(
+                                        "in {} · out {} · cache read {} · write {}",
+                                        format_tokens(stats.input_tokens),
+                                        format_tokens(stats.output_tokens),
+                                        format_tokens(stats.cache_read_tokens),
+                                        format_tokens(stats.cache_write_tokens)
+                                    ),
+                                    None,
+                                ))
+                                .child(format!("cache {}%", (stats.cache_hit_rate * 100.0).round() as i32)),
+                        )
+                    })
+                    .when_some(self.status_error.clone(), |d, err| {
+                        d.child(
+                            div()
+                                .id("error-pill")
+                                .max_w(px(260.))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(pill_bg(colors::ACCENT_RED()))
+                                .text_size(px(11.0))
+                                .text_color(colors::ACCENT_RED())
+                                .tooltip(tooltip(err.clone(), None))
+                                .child(div().min_w_0().truncate().child(err))
+                                .child(
+                                    div()
+                                        .id("error-dismiss")
+                                        .cursor_pointer()
+                                        .hover(|s| s.text_color(colors::TEXT_PRIMARY()))
+                                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                                            this.status_error = None;
+                                            cx.notify();
+                                        }))
+                                        .child("×"),
+                                ),
+                        )
+                    }),
+            )
     }
 
-    fn render_terminal_pane(&self, term: &TerminalPane, cx: &mut Context<Self>) -> impl IntoElement {
-        let tid = term.id.clone();
+    fn render_empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let suggestions: Vec<String> = unique_aliases(&self.models)
+            .into_iter()
+            .take(3)
+            .zip(["summarise this repo", "find risky code paths", "write a test plan"])
+            .map(|(a, s)| format!("@{a} {s}"))
+            .collect();
         div()
-            .flex_1()
-            .min_w_0()
-            .h_full()
+            .w_full()
+            .pt(px(72.0))
             .flex()
             .flex_col()
-            .bg(colors::BG_VOID())
-            .border_l_1()
-            .border_color(colors::BORDER_SUBTLE())
-            .child(
+            .items_center()
+            .gap(px(10.0))
+            .child(div().text_size(px(22.0)).font_weight(FontWeight::SEMIBOLD).text_color(colors::TEXT_PRIMARY()).child("teacode"))
+            .child(div().text_size(px(13.0)).text_color(colors::TEXT_MUTED()).child(if self.active_session_id.is_some() {
+                "Start the conversation — mention a model with @ to pick who answers."
+            } else {
+                "Create a session to start chatting with your agents."
+            }))
+            .child(div().mt(px(10.)).flex().flex_wrap().justify_center().gap(px(8.0)).children(suggestions.into_iter().enumerate().map(|(i, s)| {
+                let text = s.clone();
                 div()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .border_b_1()
+                    .id(SharedString::from(format!("suggest-{i}")))
+                    .px(px(12.))
+                    .py(px(7.))
+                    .rounded(px(8.))
+                    .border_1()
                     .border_color(colors::BORDER_SUBTLE())
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(colors::TEXT_PRIMARY())
-                            .child(format!("Terminal · {}", term.title)),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("close-term-{}", term.id)))
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .text_size(px(11.0))
-                            .text_color(colors::TEXT_MUTED())
-                            .hover(|s| s.text_color(colors::ACCENT_RED()))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                this.client.call(
-                                    "terminal.close",
-                                    "terminal.close",
-                                    json!({ "terminalId": tid }),
-                                );
-                                this.terminals.retain(|t| t.id != tid);
-                                if this.tiled_terminal_id.as_deref() == Some(tid.as_str()) {
-                                    this.tiled_terminal_id = None;
-                                }
-                                if this.active_tab == ActiveTab::Terminal(tid.clone()) {
-                                    this.active_tab = ActiveTab::Chat;
-                                }
-                                cx.notify();
-                            }))
-                            .child("Close"),
-                    ),
-            )
-            .child(
-                div()
-                    .id(SharedString::from(format!("term-scroll-{}", term.id)))
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_y_scroll()
-                    .p(px(12.0))
-                    .text_size(px(12.0))
+                    .bg(colors::BG_SURFACE())
+                    .hover(|st| st.bg(colors::BG_HOVER()).border_color(colors::BORDER_STRONG()))
+                    .cursor_pointer()
+                    .text_size(px(12.5))
                     .text_color(colors::TEXT_SECONDARY())
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .child(if term.buffer.is_empty() {
-                                "Shell ready.".to_string()
-                            } else {
-                                term.buffer.clone()
-                            }),
-                    ),
-            )
+                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                        this.chat_input.update(cx, |i, cx| i.set_value(&text, cx));
+                        this.focus_composer(window, cx);
+                    }))
+                    .child(s)
+            })))
             .child(
                 div()
-                    .p(px(8.0))
-                    .w_full()
-                    .min_w_0()
-                    .border_t_1()
-                    .border_color(colors::BORDER_SUBTLE())
-                    .child(self.terminal_input.clone()),
+                    .mt(px(18.))
+                    .flex()
+                    .gap(px(18.))
+                    .text_size(px(11.5))
+                    .text_color(colors::TEXT_MUTED())
+                    .child(shortcut("Ctrl+N", "new session"))
+                    .child(shortcut("Ctrl+K", "search"))
+                    .child(shortcut("Ctrl+L", "focus composer"))
+                    .child(shortcut("@", "mention model"))
+                    .child(shortcut("Esc", "stop")),
             )
     }
 
     fn render_chat_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let draft = self.chat_input.read(cx).value().to_string();
         let mentions = self.extract_mentions_from_input(&draft);
-
-        let trailing_at = draft
-            .split_whitespace()
-            .last()
-            .and_then(|t| t.strip_prefix('@'))
-            .map(|s| s.to_lowercase());
-
-        let mut unique_aliases: Vec<String> = Vec::new();
-        for m in &self.models {
-            if !unique_aliases
-                .iter()
-                .any(|a| a.eq_ignore_ascii_case(&m.agent_alias))
-            {
-                unique_aliases.push(m.agent_alias.clone());
-            }
-        }
-        let filtered_aliases: Vec<String> = match &trailing_at {
-            Some(prefix) => unique_aliases
-                .into_iter()
-                .filter(|a| a.to_lowercase().starts_with(prefix))
-                .collect(),
-            None => Vec::new(),
-        };
+        let can_send = !draft.trim().is_empty();
+        let cwd = self.cwd_input.read(cx).value().trim().to_string();
+        let default_model = self.models.first().map(|m| m.display_name.clone());
 
         div()
             .w_full()
-            .min_w_0()
-            .p(px(12.0))
-            .border_t_1()
-            .border_color(colors::BORDER_SUBTLE())
-            .bg(colors::BG_SURFACE())
+            .flex_shrink_0()
+            .px(px(16.0))
+            .pb(px(14.0))
+            .pt(px(6.0))
             .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .when(!filtered_aliases.is_empty(), |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(6.0))
-                        .children(filtered_aliases.into_iter().map(|alias| {
-                            let insert = alias.clone();
+            .justify_center()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(CHAT_MAX_W + 40.))
+                    .min_w_0()
+                    .p(px(8.0))
+                    .rounded(px(12.0))
+                    .bg(colors::BG_ELEVATED())
+                    .border_1()
+                    .border_color(colors::BORDER_STRONG())
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .when(!mentions.is_empty(), |d| {
+                        d.child(div().flex().flex_wrap().gap(px(6.)).px(px(2.)).children(mentions.iter().map(|m| {
+                            let alias = m.agent.clone();
                             div()
-                                .id(SharedString::from(format!("ac-{}", alias)))
+                                .id(SharedString::from(format!("mchip-{}", m.agent)))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
                                 .px(px(8.0))
                                 .py(px(3.0))
-                                .rounded(px(5.0))
-                                .bg(colors::BG_ELEVATED())
-                                .hover(|s| s.bg(colors::BG_HOVER()))
+                                .rounded(px(6.0))
+                                .bg(pill_bg(colors::ACCENT_BLUE()))
                                 .border_1()
-                                .border_color(colors::BORDER_STRONG())
-                                .text_size(px(12.0))
-                                .text_color(colors::TEXT_PRIMARY())
+                                .border_color(tint(colors::ACCENT_BLUE(), 0.4))
+                                .hover(|s| s.border_color(colors::ACCENT_BLUE()))
                                 .cursor_pointer()
-                                .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                    this.chat_input.update(cx, |inp, cx| {
-                                        inp.replace_trailing_mention(&insert, cx);
-                                    });
-                                    cx.notify();
+                                .text_size(px(11.5))
+                                .tooltip(tooltip("Change model or reasoning", None))
+                                .on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
+                                    let p = ev.position();
+                                    this.open_mention_editor(alias.clone(), point(p.x, p.y - px(10.)), cx);
                                 }))
-                                .child(format!("@{}", alias))
-                        })),
-                )
-            })
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(6.0))
+                                .child(div().font_weight(FontWeight::SEMIBOLD).text_color(colors::ACCENT_BLUE()).child(format!("@{}", m.agent)))
+                                .child(div().text_color(colors::TEXT_PRIMARY()).child(self.model_label(m)))
+                                .child(div().text_color(colors::TEXT_MUTED()).child("·"))
+                                .child(div().text_color(colors::ACCENT_AMBER()).child(m.reasoning.unwrap_or(ReasoningLevel::Medium).label()))
+                                .child(div().text_color(colors::TEXT_MUTED()).child("▾"))
+                        })))
+                    })
+                    .when(self.show_cwd_editor, |d| d.child(self.cwd_input.clone()))
                     .child(
                         div()
-                            .id("toggle-cwd")
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(colors::BG_ELEVATED())
-                            .hover(|s| s.bg(colors::BG_HOVER()))
-                            .border_1()
-                            .border_color(colors::BORDER_SUBTLE())
-                            .text_size(px(11.0))
-                            .text_color(colors::TEXT_SECONDARY())
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _ev, _w, cx| {
-                                this.show_cwd_editor = !this.show_cwd_editor;
-                                cx.notify();
-                            }))
-                            .child({
-                                let cwd = self.cwd_input.read(cx).value().trim().to_string();
-                                if cwd.is_empty() {
-                                    "cwd: optional".to_string()
-                                } else {
-                                    format!("cwd: {}", cwd)
-                                }
-                            }),
+                            .w_full()
+                            .min_w_0()
+                            .child(self.chat_input.clone()),
                     )
-                    .children(mentions.iter().map(|m| {
-                        let a_model = m.agent.clone();
-                        let a_reason = m.agent.clone();
-                        let model_label = m.model.clone().unwrap_or_else(|| "auto".into());
-                        let reason_label = m
-                            .reasoning
-                            .unwrap_or(ReasoningLevel::Medium)
-                            .label();
+                    .child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded(px(5.0))
-                            .bg(pill_bg(colors::ACCENT_BLUE()))
-                            .border_1()
-                            .border_color(colors::ACCENT_BLUE())
-                            .text_size(px(11.0))
+                            .gap(px(6.0))
                             .child(
-                                div()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(colors::ACCENT_BLUE())
-                                    .child(format!("@{}", m.agent)),
+                                toolbar_button("at-btn", "@")
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .tooltip(tooltip("Mention a model", Some("@")))
+                                    .on_click(cx.listener(|this, _ev, window, cx| this.begin_mention(window, cx))),
                             )
                             .child(
-                                div()
-                                    .id(SharedString::from(format!("mdl-{}", m.agent)))
-                                    .cursor_pointer()
-                                    .text_color(colors::TEXT_PRIMARY())
-                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                        this.cycle_mention_model(&a_model);
+                                toolbar_button("toggle-cwd", if cwd.is_empty() { "cwd".to_string() } else { format!("cwd: {}", cwd) })
+                                    .max_w(px(260.))
+                                    .truncate()
+                                    .tooltip(tooltip("Working directory for new sessions", None))
+                                    .on_click(cx.listener(|this, _ev, window, cx| {
+                                        this.show_cwd_editor = !this.show_cwd_editor;
+                                        if this.show_cwd_editor {
+                                            let h = this.cwd_input.read(cx).focus_handle.clone();
+                                            h.focus(window);
+                                        }
                                         cx.notify();
-                                    }))
-                                    .child(model_label),
+                                    })),
                             )
-                            .child(div().text_color(colors::TEXT_MUTED()).child("·"))
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("rsn-{}", m.agent)))
-                                    .cursor_pointer()
-                                    .text_color(colors::ACCENT_AMBER())
-                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                        this.cycle_mention_reasoning(&a_reason);
-                                        cx.notify();
-                                    }))
-                                    .child(reason_label),
-                            )
-                    })),
-            )
-            .when(self.show_cwd_editor, |d| {
-                d.child(self.cwd_input.clone())
-            })
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(div().flex_1().min_w_0().child(self.chat_input.clone()))
-                    .when(self.streaming_active, |d| {
-                        d.child(
-                            div()
-                                .id("stop-btn")
-                                .flex_shrink_0()
-                                .px(px(12.0))
-                                .py(px(7.0))
-                                .rounded(px(6.0))
-                                .bg(pill_bg(colors::ACCENT_RED()))
-                                .border_1()
-                                .border_color(colors::ACCENT_RED())
-                                .text_size(px(12.5))
-                                .text_color(colors::ACCENT_RED())
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _ev, _w, _cx| {
-                                    if let Some(sid) = &this.active_session_id {
-                                        this.client.call(
-                                            "chat.stop",
-                                            "chat.stop",
-                                            json!({ "sessionId": sid }),
-                                        );
-                                    }
+                            .when(mentions.is_empty(), |d| {
+                                d.children(default_model.map(|name| {
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .text_color(colors::TEXT_MUTED())
+                                        .child(format!("→ {name} (default)"))
                                 }))
-                                .child("Stop"),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id("send-btn")
-                            .flex_shrink_0()
-                            .px(px(12.0))
-                            .py(px(7.0))
-                            .rounded(px(6.0))
-                            .bg(colors::BG_ACTIVE())
-                            .hover(|s| s.bg(colors::BG_HOVER()))
-                            .border_1()
-                            .border_color(colors::BORDER_STRONG())
-                            .text_size(px(12.5))
-                            .text_color(colors::TEXT_PRIMARY())
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _ev, _w, cx| {
-                                let text = this.chat_input.read(cx).value().trim().to_string();
-                                if !text.is_empty() {
-                                    this.send_chat_message(text, cx);
-                                    this.chat_input.update(cx, |i, cx| i.clear(cx));
-                                }
-                            }))
-                            .child("Send"),
+                            })
+                            .child(div().flex_1())
+                            .child(div().text_size(px(11.)).text_color(colors::TEXT_MUTED()).child("Enter to send · Shift+Enter for newline"))
+                            .when(self.streaming_active, |d| {
+                                d.child(
+                                    div()
+                                        .id("stop-btn")
+                                        .flex_shrink_0()
+                                        .px(px(12.0))
+                                        .py(px(5.0))
+                                        .rounded(px(7.0))
+                                        .bg(pill_bg(colors::ACCENT_RED()))
+                                        .border_1()
+                                        .border_color(tint(colors::ACCENT_RED(), 0.5))
+                                        .hover(|s| s.border_color(colors::ACCENT_RED()))
+                                        .text_size(px(12.5))
+                                        .text_color(colors::ACCENT_RED())
+                                        .cursor_pointer()
+                                        .tooltip(tooltip("Stop the agent", Some("Esc")))
+                                        .on_click(cx.listener(|this, _ev, _w, _cx| this.stop_turn()))
+                                        .child("Stop"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("send-btn")
+                                    .flex_shrink_0()
+                                    .px(px(14.0))
+                                    .py(px(5.0))
+                                    .rounded(px(7.0))
+                                    .text_size(px(12.5))
+                                    .when(can_send, |d| {
+                                        d.bg(colors::TEXT_PRIMARY())
+                                            .text_color(colors::BG_VOID())
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(colors::TEXT_SECONDARY()))
+                                    })
+                                    .when(!can_send, |d| d.bg(colors::BG_ACTIVE()).text_color(colors::TEXT_MUTED()))
+                                    .tooltip(tooltip("Send message", Some("Enter")))
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        let text = this.chat_input.read(cx).value().trim().to_string();
+                                        if !text.is_empty() {
+                                            this.send_chat_message(text, cx);
+                                            this.chat_input.update(cx, |i, cx| i.clear(cx));
+                                        }
+                                    }))
+                                    .child("Send"),
+                            ),
                     ),
             )
+    }
+
+    fn render_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let picker = self.picker.as_ref()?;
+        let items = self.picker_items();
+        let (title, edit_alias) = match &picker.mode {
+            PickerMode::Insert { .. } => ("Mention a model".to_string(), None),
+            PickerMode::Edit { alias, .. } => (format!("Model for @{alias}"), Some(alias.clone())),
+        };
+        let current_id = edit_alias.as_ref().and_then(|a| self.mention_for(a).0.map(|m| m.id.clone()));
+        let current_reasoning = edit_alias.as_ref().map(|a| self.mention_for(a).1);
+        let supports_reasoning = edit_alias.as_ref().and_then(|a| self.mention_for(a).0.map(|m| m.supports_reasoning)).unwrap_or(false);
+        let group_by_provider = picker.query.is_empty() && edit_alias.is_none();
+
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let mut last_provider: Option<String> = None;
+        for (pos, &ix) in items.iter().enumerate() {
+            let m = &self.models[ix];
+            if group_by_provider && last_provider.as_deref() != Some(m.provider.as_str()) {
+                last_provider = Some(m.provider.clone());
+                rows.push(
+                    div()
+                        .px(px(10.))
+                        .pt(px(if pos == 0 { 2. } else { 8. }))
+                        .pb(px(3.))
+                        .text_size(px(10.))
+                        .text_color(colors::TEXT_MUTED())
+                        .child(m.provider.to_uppercase())
+                        .into_any_element(),
+                );
+            }
+            let highlighted = pos == picker.highlighted;
+            let is_current = current_id.as_deref() == Some(m.id.as_str());
+            rows.push(
+                div()
+                    .id(SharedString::from(format!("pick-{}", m.id)))
+                    .mx(px(4.))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .when(highlighted, |d| d.bg(colors::BG_ACTIVE()))
+                    .hover(|s| s.bg(colors::BG_HOVER()))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .on_click(cx.listener(move |this, _ev, window, cx| this.choose_model(ix, window, cx)))
+                    .child(div().size(px(7.)).rounded_full().flex_shrink_0().bg(provider_color(&m.provider)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(div().truncate().text_size(px(12.5)).text_color(colors::TEXT_PRIMARY()).child(m.display_name.clone()))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(colors::TEXT_MUTED())
+                                    .child(format!("@{} · {} ctx · {}", m.agent_alias, format_tokens(m.context_window), m.id)),
+                            ),
+                    )
+                    .when(m.supports_reasoning, |d| d.child(pill(m.default_reasoning.label().to_string(), colors::ACCENT_AMBER())))
+                    .when(is_current, |d| d.child(div().text_color(colors::ACCENT_GREEN()).text_size(px(12.)).child("✓")))
+                    .into_any_element(),
+            );
+        }
+        if rows.is_empty() {
+            rows.push(
+                div()
+                    .px(px(12.))
+                    .py(px(14.))
+                    .text_size(px(12.))
+                    .text_color(colors::TEXT_MUTED())
+                    .child(if self.models.is_empty() {
+                        "No models detected — check the daemon".to_string()
+                    } else {
+                        format!("No models match “{}”", picker.query)
+                    })
+                    .into_any_element(),
+            );
+        }
+
+        let reasoning_row = match (edit_alias.clone(), current_reasoning) {
+            (Some(alias), Some(cur)) if supports_reasoning => Some(
+                div()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .border_t_1()
+                    .border_color(colors::BORDER_SUBTLE())
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().text_size(px(11.)).text_color(colors::TEXT_MUTED()).mr(px(4.)).child("Reasoning"))
+                    .children(
+                        [ReasoningLevel::None, ReasoningLevel::Low, ReasoningLevel::Medium, ReasoningLevel::High, ReasoningLevel::Xhigh]
+                            .into_iter()
+                            .map(|lvl| {
+                                let alias = alias.clone();
+                                let on = lvl == cur;
+                                div()
+                                    .id(SharedString::from(format!("rsn-{}", lvl.label())))
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .text_size(px(11.))
+                                    .when(on, |d| d.bg(pill_bg(colors::ACCENT_AMBER())).text_color(colors::ACCENT_AMBER()))
+                                    .when(!on, |d| d.text_color(colors::TEXT_SECONDARY()).hover(|s| s.bg(colors::BG_HOVER())))
+                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                        this.set_reasoning(&alias, lvl);
+                                        cx.notify();
+                                    }))
+                                    .child(lvl.label())
+                            }),
+                    ),
+            ),
+            _ => None,
+        };
+
+        let query_label = match &picker.mode {
+            PickerMode::Insert { .. } => format!("@{}", picker.query),
+            PickerMode::Edit { .. } => String::new(),
+        };
+
+        Some(
+            deferred(
+                anchored()
+                    .position(point(picker.anchor.x - px(6.), picker.anchor.y - px(6.)))
+                    .anchor(Corner::BottomLeft)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(
+                        div()
+                            .id("model-picker")
+                            .occlude()
+                            .w(px(360.))
+                            .rounded(px(10.))
+                            .bg(colors::BG_POPOVER())
+                            .border_1()
+                            .border_color(colors::BORDER_STRONG())
+                            .shadow_lg()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .on_mouse_down_out(cx.listener(|this, _ev, _w, cx| {
+                                this.dismiss_picker();
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .px(px(12.))
+                                    .py(px(8.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .border_b_1()
+                                    .border_color(colors::BORDER_SUBTLE())
+                                    .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(colors::TEXT_PRIMARY()).child(title))
+                                    .child(div().font_family(MONO_FONT).text_size(px(11.5)).text_color(colors::ACCENT_BLUE()).child(query_label)),
+                            )
+                            .child(
+                                div()
+                                    .id("model-picker-list")
+                                    .max_h(px(300.))
+                                    .overflow_y_scroll()
+                                    .py(px(4.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.))
+                                    .children(rows),
+                            )
+                            .children(reasoning_row)
+                            .child(
+                                div()
+                                    .px(px(12.))
+                                    .py(px(6.))
+                                    .border_t_1()
+                                    .border_color(colors::BORDER_SUBTLE())
+                                    .flex()
+                                    .gap(px(12.))
+                                    .text_size(px(10.5))
+                                    .text_color(colors::TEXT_MUTED())
+                                    .child("↑↓ navigate")
+                                    .child("↵ select")
+                                    .child("esc close"),
+                            ),
+                    ),
+            )
+            .with_priority(2)
+            .into_any_element(),
+        )
+    }
+
+    fn render_context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.context_menu.as_ref()?;
+        let rows: Vec<AnyElement> = menu
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| match e {
+                MenuEntry::Separator => div().my(px(4.)).h(px(1.)).bg(colors::BORDER_SUBTLE()).into_any_element(),
+                MenuEntry::Item { label, hint, disabled, danger, .. } => {
+                    let (disabled, danger) = (*disabled, *danger);
+                    let highlighted = menu.highlighted == Some(i);
+                    div()
+                        .id(SharedString::from(format!("menu-{i}")))
+                        .mx(px(4.))
+                        .px(px(9.))
+                        .py(px(5.))
+                        .rounded(px(5.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(24.))
+                        .text_size(px(12.5))
+                        .text_color(if disabled {
+                            colors::TEXT_MUTED()
+                        } else if danger {
+                            colors::ACCENT_RED()
+                        } else {
+                            colors::TEXT_PRIMARY()
+                        })
+                        .when(highlighted && !disabled, |d| d.bg(colors::BG_ACTIVE()))
+                        .when(!disabled, |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.bg(if danger { pill_bg(colors::ACCENT_RED()) } else { colors::BG_HOVER() }))
+                                .on_click(cx.listener(move |this, _ev, window, cx| this.activate_menu_entry(i, window, cx)))
+                        })
+                        .child(label.clone())
+                        .children(hint.map(|h| div().text_size(px(11.)).text_color(colors::TEXT_MUTED()).child(h)))
+                        .into_any_element()
+                }
+            })
+            .collect();
+        Some(
+            deferred(
+                anchored()
+                    .position(menu.position)
+                    .anchor(Corner::TopLeft)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(
+                        div()
+                            .id("context-menu")
+                            .occlude()
+                            .min_w(px(200.))
+                            .py(px(4.))
+                            .rounded(px(8.))
+                            .bg(colors::BG_POPOVER())
+                            .border_1()
+                            .border_color(colors::BORDER_STRONG())
+                            .shadow_lg()
+                            .flex()
+                            .flex_col()
+                            .on_mouse_down_out(cx.listener(|this, _ev, _w, cx| {
+                                this.context_menu = None;
+                                cx.notify();
+                            }))
+                            .children(rows),
+                    ),
+            )
+            .with_priority(3)
+            .into_any_element(),
+        )
+    }
+
+    fn render_confirm(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let id = self.confirm_delete.clone()?;
+        let title = self.sessions.iter().find(|s| s.id == id).map(|s| s.title.clone()).unwrap_or_else(|| id.clone());
+        Some(
+            deferred(
+                div()
+                    .id("confirm-overlay")
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .bg(gpui::rgba(0x000000a0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.confirm_delete = None;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .id("confirm-card")
+                            .w(px(380.))
+                            .p(px(18.))
+                            .rounded(px(12.))
+                            .bg(colors::BG_POPOVER())
+                            .border_1()
+                            .border_color(colors::BORDER_STRONG())
+                            .shadow_lg()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.))
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(colors::TEXT_PRIMARY()).child("Delete session?"))
+                            .child(div().text_size(px(12.5)).text_color(colors::TEXT_SECONDARY()).child(format!("“{title}” and its history will be removed. This can't be undone.")))
+                            .child(
+                                div()
+                                    .mt(px(6.))
+                                    .flex()
+                                    .justify_end()
+                                    .gap(px(8.))
+                                    .child(
+                                        toolbar_button("confirm-cancel", "Cancel")
+                                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                this.confirm_delete = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("confirm-delete")
+                                            .px(px(12.))
+                                            .py(px(5.))
+                                            .rounded(px(7.))
+                                            .bg(colors::ACCENT_RED())
+                                            .hover(|s| s.bg(gpui::rgb(0xef4444)))
+                                            .text_size(px(12.5))
+                                            .text_color(colors::BG_VOID())
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                                this.delete_session(id.clone(), cx);
+                                                cx.notify();
+                                            }))
+                                            .child("Delete"),
+                                    ),
+                            ),
+                    ),
+            )
+            .with_priority(4)
+            .into_any_element(),
+        )
     }
 }
 
 impl Render for TeaCodeApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let session_id = self.active_session_id.clone().unwrap_or_default();
-        let has_interrupted = self
-            .active_detail
-            .as_ref()
-            .map(|d| d.has_interrupted_work)
-            .unwrap_or(false);
-        let sections = self
-            .active_detail
-            .as_ref()
-            .map(|d| d.sections.clone())
-            .unwrap_or_default();
-        let user_messages = self
-            .active_detail
-            .as_ref()
-            .map(|d| d.messages.clone())
-            .unwrap_or_default();
-        let tools = self
-            .active_detail
-            .as_ref()
-            .map(|d| d.tools.clone())
-            .unwrap_or_default();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.selection.borrow_mut().begin_frame();
 
-        // Build chronological timeline interleaving user messages and agent Chat Sections
+        if !self.did_initial_focus {
+            self.did_initial_focus = true;
+            let h = self.chat_input.read(cx).focus_handle.clone();
+            h.focus(window);
+        }
+
+        let title = match &self.active_detail {
+            Some(d) => format!("{} — teacode", d.title),
+            None => "teacode".to_string(),
+        };
+        if title != self.window_title {
+            window.set_window_title(&title);
+            self.window_title = title;
+        }
+
+        // Stick to the bottom while the user is already there.
+        let max = self.chat_scroll.max_offset().height;
+        // A transient layout (e.g. the 0×0 first frame) can leave the offset past the end.
+        let off = self.chat_scroll.offset();
+        if -off.y > max {
+            self.chat_scroll.set_offset(point(off.x, -max));
+        }
+        let at_bottom = max <= px(1.) || -self.chat_scroll.offset().y >= max - px(32.);
+        if at_bottom && (self.streaming_active || !self.streaming_sections.is_empty()) {
+            self.chat_scroll.scroll_to_bottom();
+        }
+
+        let session_id = self.active_session_id.clone().unwrap_or_default();
+        let detail = self.active_detail.as_ref();
+        let has_interrupted = detail.map(|d| d.has_interrupted_work).unwrap_or(false);
+        let sections = detail.map(|d| d.sections.clone()).unwrap_or_default();
+        let user_messages = detail.map(|d| d.messages.clone()).unwrap_or_default();
+        let tools = detail.map(|d| d.tools.clone()).unwrap_or_default();
+
         let mut timeline: Vec<TimelineItem> = Vec::with_capacity(user_messages.len() + sections.len());
-        for m in user_messages {
-            timeline.push(TimelineItem::User(m));
-        }
-        for s in &sections {
-            timeline.push(TimelineItem::Section(s.clone()));
-        }
+        timeline.extend(user_messages.into_iter().map(TimelineItem::User));
+        timeline.extend(sections.iter().cloned().map(TimelineItem::Section));
         timeline.sort_by(|a, b| a.timestamp().cmp(b.timestamp()));
 
-        let popout_section = self.popout_section_path.as_ref().and_then(|p| {
-            sections
-                .iter()
-                .find(|s| &s.display_path == p || &s.path == p)
-                .cloned()
+        let popout_section = self
+            .popout_section_path
+            .as_ref()
+            .and_then(|p| sections.iter().find(|s| &s.display_path == p || &s.path == p).cloned());
+
+        let chat_area = match &self.active_tab {
+            ActiveTab::Terminal(tid) => match self.terminals.iter().find(|t| &t.id == tid) {
+                Some(term) => self.render_terminal_pane(term, cx).into_any_element(),
+                None => div().flex_1().into_any_element(),
+            },
+            ActiveTab::Chat => {
+                let sid_resume = session_id.clone();
+                let empty = timeline.is_empty() && self.streaming_sections.is_empty();
+                let mut items: Vec<AnyElement> = Vec::new();
+                for item in &timeline {
+                    items.push(match item {
+                        TimelineItem::User(msg) => self.render_user_message(msg, cx),
+                        TimelineItem::Section(sec) => self.render_section_card(&session_id, sec, false, cx),
+                    });
+                }
+                if self.streaming_active && !self.active_thinking.trim().is_empty() {
+                    items.push(self.render_thinking(cx));
+                }
+                for (sec_id, path, buf) in &self.streaming_sections {
+                    items.push(self.render_streaming_card(&session_id, sec_id, path, buf, cx));
+                }
+                if self.streaming_active && self.streaming_sections.is_empty() && self.active_thinking.trim().is_empty() {
+                    items.push(typing_dots("waiting-dots".into()).into_any_element());
+                }
+
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(
+                        div()
+                            .id("chat-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.chat_scroll)
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
+                                    let has_sel = this.selection.borrow().has_selection();
+                                    let entries = vec![
+                                        disabled_if(item("Copy", Some("Ctrl+C"), MenuAction::CopySelection), !has_sel),
+                                        item("Select All", Some("Ctrl+A"), MenuAction::SelectAllChat),
+                                        MenuEntry::Separator,
+                                        item("Scroll to bottom", None, MenuAction::ScrollToBottom),
+                                        item("New session", Some("Ctrl+N"), MenuAction::NewSession),
+                                    ];
+                                    this.open_menu(ev.position, entries, None, cx);
+                                }),
+                            )
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .px(px(20.0))
+                            .py(px(18.0))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .max_w(px(CHAT_MAX_W))
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(14.0))
+                                            .when(has_interrupted, |d| {
+                                                d.child(
+                                                    div()
+                                                        .w_full()
+                                                        .px(px(12.0))
+                                                        .py(px(8.0))
+                                                        .rounded(px(8.0))
+                                                        .bg(pill_bg(colors::ACCENT_AMBER()))
+                                                        .border_1()
+                                                        .border_color(tint(colors::ACCENT_AMBER(), 0.4))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .child(div().text_size(px(12.0)).text_color(colors::ACCENT_AMBER()).child("Interrupted work detected from a previous run."))
+                                                        .child(
+                                                            toolbar_button("resume-btn", "Resume").on_click(cx.listener(move |this, _ev, _w, _cx| {
+                                                                this.client.call("session.resume", "session.resume", json!({ "id": sid_resume }));
+                                                            })),
+                                                        ),
+                                                )
+                                            })
+                                            .when(!tools.is_empty(), |d| d.child(self.render_tool_strip(&tools, cx)))
+                                            .when(empty, |d| d.child(self.render_empty_state(cx)))
+                                            .children(items),
+                                    ),
+                    )
+                    .child(scrollbar(self.chat_scroll.clone(), self.chat_scrollbar.clone()))
+                    .when(!at_bottom, |d| {
+                        d.child(
+                            div().absolute().bottom(px(12.)).left_0().right_0().flex().justify_center().child(
+                                div()
+                                    .id("jump-latest")
+                                    .px(px(12.))
+                                    .py(px(5.))
+                                    .rounded_full()
+                                    .bg(colors::BG_POPOVER())
+                                    .border_1()
+                                    .border_color(colors::BORDER_STRONG())
+                                    .shadow_md()
+                                    .text_size(px(11.5))
+                                    .text_color(colors::TEXT_SECONDARY())
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(colors::TEXT_PRIMARY()))
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.chat_scroll.scroll_to_bottom();
+                                        cx.notify();
+                                    }))
+                                    .child("↓ Jump to latest"),
+                            ),
+                        )
+                    })
+                    .into_any_element()
+            }
+        };
+
+        let tiled_terminal = if self.active_tab == ActiveTab::Chat {
+            self.tiled_terminal_id
+                .as_ref()
+                .and_then(|tid| self.terminals.iter().find(|t| &t.id == tid))
+                .map(|term| div().w(px(400.0)).flex_shrink_0().min_w_0().h_full().flex().child(self.render_terminal_pane(term, cx)))
+        } else {
+            None
+        };
+
+        let popout = popout_section.map(|sec| {
+            div()
+                .id("popout-scroll")
+                .w(px(360.0))
+                .flex_shrink_0()
+                .min_w_0()
+                .h_full()
+                .p(px(12.0))
+                .bg(colors::BG_SURFACE())
+                .border_l_1()
+                .border_color(colors::BORDER_SUBTLE())
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(div().text_size(px(10.5)).text_color(colors::TEXT_MUTED()).child("PINNED"))
+                .child(self.render_section_card(&session_id, &sec, true, cx))
         });
 
+        let picker = self.render_picker(cx);
+        let menu = self.render_context_menu(cx);
+        let confirm = self.render_confirm(cx);
+
         div()
+            .id("teacode-root")
+            .track_focus(&self.focus_handle)
+            .key_context("TeaCode")
             .relative()
             .size_full()
             .min_w_0()
             .bg(colors::BG_VOID())
             .text_color(colors::TEXT_PRIMARY())
+            .capture_key_down(cx.listener(Self::on_capture_key))
             .on_key_down(cx.listener(Self::on_global_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, window, cx| {
+                    this.selection.borrow_mut().clear();
+                    if window.focused(cx).is_none() {
+                        this.focus_handle.focus(window);
+                    }
+                    cx.notify();
+                }),
+            )
             .flex()
             .child(backdrop_grid_and_noise())
+            .child(drag_tracker(self.selection.clone(), Some(self.chat_scroll.clone())))
             .child(self.render_sidebar(cx))
             .child(
                 div()
@@ -1686,328 +2997,316 @@ impl Render for TeaCodeApp {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    // Top Tab Bar
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .px(px(14.0))
-                            .py(px(9.0))
-                            .border_b_1()
-                            .border_color(colors::BORDER_SUBTLE())
-                            .bg(colors::BG_SURFACE())
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .id("tab-chat")
-                                            .px(px(10.0))
-                                            .py(px(4.0))
-                                            .rounded(px(5.0))
-                                            .cursor_pointer()
-                                            .bg(if self.active_tab == ActiveTab::Chat {
-                                                colors::BG_ACTIVE()
-                                            } else {
-                                                colors::BG_SURFACE()
-                                            })
-                                            .text_size(px(12.0))
-                                            .text_color(colors::TEXT_PRIMARY())
-                                            .on_click(cx.listener(|this, _ev, _w, cx| {
-                                                this.active_tab = ActiveTab::Chat;
-                                                cx.notify();
-                                            }))
-                                            .child("Agent Chat"),
-                                    )
-                                    .children(self.terminals.iter().map(|t| {
-                                        let tid = t.id.clone();
-                                        let is_active =
-                                            self.active_tab == ActiveTab::Terminal(t.id.clone());
-                                        div()
-                                            .id(SharedString::from(format!("tab-{}", t.id)))
-                                            .px(px(10.0))
-                                            .py(px(4.0))
-                                            .rounded(px(5.0))
-                                            .cursor_pointer()
-                                            .bg(if is_active {
-                                                colors::BG_ACTIVE()
-                                            } else {
-                                                colors::BG_SURFACE()
-                                            })
-                                            .text_size(px(12.0))
-                                            .text_color(colors::TEXT_SECONDARY())
-                                            .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                                this.active_tab =
-                                                    ActiveTab::Terminal(tid.clone());
-                                                cx.notify();
-                                            }))
-                                            .child(format!(">_ {}", t.title))
-                                    }))
-                                    .child(
-                                        div()
-                                            .id("open-term-btn")
-                                            .px(px(8.0))
-                                            .py(px(4.0))
-                                            .rounded(px(5.0))
-                                            .bg(colors::BG_ELEVATED())
-                                            .hover(|s| s.bg(colors::BG_HOVER()))
-                                            .border_1()
-                                            .border_color(colors::BORDER_SUBTLE())
-                                            .text_size(px(11.5))
-                                            .text_color(colors::TEXT_SECONDARY())
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _ev, _w, _cx| {
-                                                if let Some(sid) = &this.active_session_id {
-                                                    this.client.call(
-                                                        "terminal.open",
-                                                        "terminal.open",
-                                                        json!({ "sessionId": sid }),
-                                                    );
-                                                }
-                                            }))
-                                            .child("+ Terminal"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .when_some(self.toast_notice.clone(), |d, notice| {
-                                        d.child(
-                                            div()
-                                                .px(px(8.0))
-                                                .py(px(2.0))
-                                                .rounded(px(4.0))
-                                                .bg(pill_bg(colors::ACCENT_BLUE()))
-                                                .text_size(px(11.0))
-                                                .text_color(colors::ACCENT_BLUE())
-                                                .child(notice),
-                                        )
-                                    })
-                                    .when(self.streaming_active, |d| {
-                                        d.child(
-                                            div()
-                                                .px(px(8.0))
-                                                .py(px(2.0))
-                                                .rounded(px(4.0))
-                                                .bg(pill_bg(colors::ACCENT_AMBER()))
-                                                .text_size(px(11.0))
-                                                .text_color(colors::ACCENT_AMBER())
-                                                .child("Working..."),
-                                        )
-                                    })
-                                    .when_some(self.last_cache_stats.clone(), |d, stats| {
-                                        d.child(
-                                            div()
-                                                .px(px(8.0))
-                                                .py(px(2.0))
-                                                .rounded(px(4.0))
-                                                .bg(pill_bg(colors::ACCENT_GREEN()))
-                                                .text_size(px(11.0))
-                                                .text_color(colors::ACCENT_GREEN())
-                                                .child(format!(
-                                                    "cache {}%",
-                                                    (stats.cache_hit_rate * 100.0).round() as i32
-                                                )),
-                                        )
-                                    })
-                                    .when_some(self.status_error.clone(), |d, err| {
-                                        d.child(
-                                            div()
-                                                .text_size(px(11.0))
-                                                .text_color(colors::ACCENT_RED())
-                                                .child(err),
-                                        )
-                                    }),
-                            ),
-                    )
-                    // Main Tileable Split Area
+                    .child(self.render_top_bar(cx))
                     .child(
                         div()
                             .flex_1()
+                            .min_h_0()
                             .min_w_0()
                             .w_full()
                             .flex()
                             .overflow_hidden()
-                            .child(match &self.active_tab {
-                                ActiveTab::Terminal(tid) => {
-                                    if let Some(term) =
-                                        self.terminals.iter().find(|t| &t.id == tid)
-                                    {
-                                        self.render_terminal_pane(term, cx).into_any_element()
-                                    } else {
-                                        div().flex_1().min_w_0().into_any_element()
-                                    }
-                                }
-                                ActiveTab::Chat => {
-                                    let sid_resume = session_id.clone();
-                                    div()
-                                        .id("chat-scroll")
-                                        .flex_1()
-                                        .min_w_0()
-                                        .w_full()
-                                        .h_full()
-                                        .overflow_y_scroll()
-                                        .p(px(18.0))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(12.0))
-                                        .when(has_interrupted, |d| {
-                                            d.child(
-                                                div()
-                                                    .w_full()
-                                                    .px(px(12.0))
-                                                    .py(px(8.0))
-                                                    .rounded(px(6.0))
-                                                    .bg(pill_bg(colors::ACCENT_AMBER()))
-                                                    .border_1()
-                                                    .border_color(colors::ACCENT_AMBER())
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(12.0))
-                                                            .text_color(colors::ACCENT_AMBER())
-                                                            .child("Interrupted work detected from a previous run."),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .id("resume-btn")
-                                                            .px(px(8.0))
-                                                            .py(px(3.0))
-                                                            .rounded(px(4.0))
-                                                            .bg(colors::BG_SURFACE())
-                                                            .text_size(px(11.5))
-                                                            .text_color(colors::TEXT_PRIMARY())
-                                                            .cursor_pointer()
-                                                            .on_click(cx.listener(move |this, _ev, _w, _cx| {
-                                                                this.client.call(
-                                                                    "session.resume",
-                                                                    "session.resume",
-                                                                    json!({ "id": sid_resume }),
-                                                                );
-                                                            }))
-                                                            .child("Resume"),
-                                                    ),
-                                            )
-                                        })
-                                        .when(!tools.is_empty(), |d| {
-                                            d.child(self.render_tool_strip(&tools, cx))
-                                        })
-                                        .when(
-                                            timeline.is_empty() && self.streaming_sections.is_empty(),
-                                            |d| {
-                                                d.child(
-                                                    div()
-                                                        .py(px(48.0))
-                                                        .flex()
-                                                        .flex_col()
-                                                        .items_center()
-                                                        .gap(px(8.0))
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(16.0))
-                                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                                .text_color(colors::TEXT_PRIMARY())
-                                                                .child("teacode"),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(12.5))
-                                                                .text_color(colors::TEXT_MUTED())
-                                                                .child("Type a message below or press Ctrl+N for a new session."),
-                                                        ),
-                                                )
-                                            },
-                                        )
-                                        .children(timeline.iter().map(|item| match item {
-                                            TimelineItem::User(msg) => {
-                                                self.render_user_message_card(msg).into_any_element()
-                                            }
-                                            TimelineItem::Section(sec) => {
-                                                self.render_section_card(&session_id, sec, false, cx)
-                                                    .into_any_element()
-                                            }
-                                        }))
-                                        .children(self.streaming_sections.iter().map(
-                                            |(sec_id, buf)| {
-                                                div()
-                                                    .w_full()
-                                                    .min_w_0()
-                                                    .p(px(14.0))
-                                                    .rounded(px(8.0))
-                                                    .bg(colors::BG_ELEVATED())
-                                                    .border_1()
-                                                    .border_color(colors::BORDER_STRONG())
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(8.0))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(11.0))
-                                                            .text_color(colors::ACCENT_AMBER())
-                                                            .child(format!("{} · streaming", sec_id)),
-                                                    )
-                                                    .child(self.render_markdown_blocks(
-                                                        &session_id,
-                                                        sec_id,
-                                                        buf,
-                                                        true,
-                                                        cx,
-                                                    ))
-                                            },
-                                        ))
-                                        .into_any_element()
-                                }
-                            })
-                            .when(self.active_tab == ActiveTab::Chat, |d| {
-                                if let Some(tid) = &self.tiled_terminal_id {
-                                    if let Some(term) =
-                                        self.terminals.iter().find(|t| &t.id == tid)
-                                    {
-                                        return d.child(
-                                            div()
-                                                .w(px(380.0))
-                                                .flex_shrink_0()
-                                                .min_w_0()
-                                                .h_full()
-                                                .child(self.render_terminal_pane(term, cx)),
-                                        );
-                                    }
-                                }
-                                d
-                            })
-                            .when_some(popout_section, |d, sec| {
-                                d.child(
-                                    div()
-                                        .id("popout-scroll")
-                                        .w(px(340.0))
-                                        .flex_shrink_0()
-                                        .min_w_0()
-                                        .h_full()
-                                        .p(px(12.0))
-                                        .bg(colors::BG_SURFACE())
-                                        .border_l_1()
-                                        .border_color(colors::BORDER_SUBTLE())
-                                        .overflow_y_scroll()
-                                        .child(self.render_section_card(
-                                            &session_id,
-                                            &sec,
-                                            true,
-                                            cx,
-                                        )),
-                                )
-                            }),
+                            .child(chat_area)
+                            .children(tiled_terminal)
+                            .children(popout),
                     )
-                    .child(self.render_chat_bar(cx)),
+                    .when(self.active_tab == ActiveTab::Chat, |d| d.child(self.render_chat_bar(cx))),
             )
+            .when(!self.toasts.is_empty(), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom(px(132.))
+                        .left(px(260.))
+                        .right_0()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(6.))
+                        .children(self.toasts.iter().map(|t| {
+                            div()
+                                .px(px(12.))
+                                .py(px(6.))
+                                .rounded(px(8.))
+                                .bg(colors::BG_POPOVER())
+                                .border_1()
+                                .border_color(if t.error { tint(colors::ACCENT_RED(), 0.5) } else { colors::BORDER_STRONG() })
+                                .shadow_lg()
+                                .max_w(px(520.))
+                                .text_size(px(12.))
+                                .text_color(if t.error { colors::ACCENT_RED() } else { colors::TEXT_PRIMARY() })
+                                .child(t.text.clone())
+                        })),
+                )
+            })
+            .children(picker)
+            .children(menu)
+            .children(confirm)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Free helpers
+// ---------------------------------------------------------------------------
+
+/// Flattens inline markdown spans into one string with style and link ranges.
+fn rich_from_inlines(spans: &[InlineSpan]) -> (String, Vec<(Range<usize>, SpanStyle)>, Vec<(Range<usize>, LinkAction)>) {
+    let mut text = String::new();
+    let mut styles = Vec::new();
+    let mut links = Vec::new();
+    let mut push = |text: &mut String, s: &str, style: Option<SpanStyle>| -> Range<usize> {
+        let start = text.len();
+        text.push_str(s);
+        let r = start..text.len();
+        if let Some(st) = style {
+            if !r.is_empty() {
+                styles.push((r.clone(), st));
+            }
+        }
+        r
+    };
+    for span in spans {
+        match span {
+            InlineSpan::Text(t) => {
+                push(&mut text, t, None);
+            }
+            InlineSpan::Bold(t) => {
+                push(&mut text, t, Some(SpanStyle { weight: Some(FontWeight::SEMIBOLD), ..Default::default() }));
+            }
+            InlineSpan::Code(c) => {
+                push(&mut text, c, Some(SpanStyle {
+                    mono: true,
+                    background: Some(colors::BG_ACTIVE().into()),
+                    color: Some(rgb_hsla(0xe4e4e7)),
+                    ..Default::default()
+                }));
+            }
+            InlineSpan::ScriptLink { label, script_path } => {
+                let r = push(&mut text, &format!("\u{a0}▶ {label}\u{a0}"), Some(SpanStyle {
+                    color: Some(colors::ACCENT_AMBER().into()),
+                    background: Some(pill_bg(colors::ACCENT_AMBER()).into()),
+                    weight: Some(FontWeight::MEDIUM),
+                    ..Default::default()
+                }));
+                links.push((r, LinkAction::RunScript(script_path.clone())));
+            }
+            InlineSpan::QuotedReplyLink { label, reply_text } => {
+                let r = push(&mut text, &format!("\u{a0}↩ {label}\u{a0}"), Some(SpanStyle {
+                    color: Some(colors::ACCENT_BLUE().into()),
+                    background: Some(pill_bg(colors::ACCENT_BLUE()).into()),
+                    weight: Some(FontWeight::MEDIUM),
+                    ..Default::default()
+                }));
+                links.push((r, LinkAction::Reply(reply_text.clone())));
+            }
+            InlineSpan::WebLink { label, url } => {
+                let r = push(&mut text, label, Some(SpanStyle {
+                    color: Some(colors::ACCENT_BLUE().into()),
+                    underline: true,
+                    ..Default::default()
+                }));
+                links.push((r, LinkAction::Url(url.clone())));
+            }
+            InlineSpan::StreamingPending => {
+                push(&mut text, "…", Some(SpanStyle { color: Some(colors::TEXT_MUTED().into()), ..Default::default() }));
+            }
+        }
+    }
+    (text, styles, links)
+}
+
+fn rgb_hsla(hex: u32) -> gpui::Hsla {
+    gpui::rgb(hex).into()
+}
+
+fn relative_px(fraction: f32) -> gpui::DefiniteLength {
+    gpui::relative(fraction)
+}
+
+fn disabled_if(entry: MenuEntry, cond: bool) -> MenuEntry {
+    match entry {
+        MenuEntry::Item { label, hint, action, danger, .. } => MenuEntry::Item { label, hint, action, disabled: cond, danger },
+        s => s,
+    }
+}
+
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
+}
+
+fn short_id(s: &str) -> String {
+    if s.chars().count() > 14 { format!("{}…", s.chars().take(12).collect::<String>()) } else { s.to_string() }
+}
+
+fn provider_color(provider: &str) -> Rgba {
+    match provider.to_lowercase().as_str() {
+        "anthropic" => gpui::rgb(0xe5a06b),
+        "openai" => colors::ACCENT_GREEN(),
+        "agy" | "google" | "gemini" => colors::ACCENT_BLUE(),
+        "ollama" | "local" => colors::ACCENT_PURPLE(),
+        _ => colors::TEXT_SECONDARY(),
+    }
+}
+
+fn agent_avatar(agent: &str) -> impl IntoElement {
+    let color = match agent.to_lowercase().as_str() {
+        a if a.contains("claude") => gpui::rgb(0xe5a06b),
+        a if a.contains("gemini") => colors::ACCENT_BLUE(),
+        a if a.contains("gpt") => colors::ACCENT_GREEN(),
+        _ => colors::ACCENT_PURPLE(),
+    };
+    div()
+        .flex_shrink_0()
+        .size(px(20.))
+        .rounded(px(6.))
+        .bg(tint(color, 0.18))
+        .border_1()
+        .border_color(tint(color, 0.45))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(10.5))
+        .font_weight(FontWeight::BOLD)
+        .text_color(color)
+        .child(agent.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default())
+}
+
+fn pill(text: String, color: Rgba) -> impl IntoElement {
+    div()
+        .flex_shrink_0()
+        .px(px(6.0))
+        .py(px(1.0))
+        .rounded(px(4.0))
+        .bg(pill_bg(color))
+        .text_size(px(10.5))
+        .text_color(color)
+        .child(text)
+}
+
+fn pulse_dot(id: SharedString, color: Rgba) -> impl IntoElement {
+    div()
+        .flex_shrink_0()
+        .size(px(7.))
+        .rounded_full()
+        .bg(color)
+        .with_animation(id, Animation::new(Duration::from_millis(1100)).repeat().with_easing(pulsating_between(0.25, 1.0)), |d, t| d.opacity(t))
+}
+
+fn typing_dots(id: SharedString) -> impl IntoElement {
+    div()
+        .flex()
+        .gap(px(4.))
+        .py(px(6.))
+        .children((0..3).map(move |i| {
+            div()
+                .size(px(5.))
+                .rounded_full()
+                .bg(colors::TEXT_MUTED())
+                .with_animation(
+                    SharedString::from(format!("{id}-{i}")),
+                    Animation::new(Duration::from_millis(900 + i * 150)).repeat().with_easing(pulsating_between(0.2, 1.0)),
+                    |d, t| d.opacity(t),
+                )
+        }))
+}
+
+fn small_button(id: SharedString, label: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .px(px(7.0))
+        .py(px(2.0))
+        .rounded(px(5.0))
+        .hover(|s| s.bg(colors::BG_HOVER()).text_color(colors::TEXT_PRIMARY()))
+        .text_size(px(11.0))
+        .text_color(colors::TEXT_SECONDARY())
+        .cursor_pointer()
+        .child(label)
+}
+
+fn danger_button(id: SharedString, label: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .px(px(7.0))
+        .py(px(2.0))
+        .rounded(px(5.0))
+        .hover(|s| s.bg(pill_bg(colors::ACCENT_RED())).text_color(colors::ACCENT_RED()))
+        .text_size(px(11.0))
+        .text_color(colors::TEXT_SECONDARY())
+        .cursor_pointer()
+        .child(label)
+}
+
+fn toolbar_button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .px(px(8.0))
+        .py(px(3.0))
+        .rounded(px(6.0))
+        .bg(colors::BG_SURFACE())
+        .border_1()
+        .border_color(colors::BORDER_SUBTLE())
+        .hover(|s| s.bg(colors::BG_HOVER()).border_color(colors::BORDER_STRONG()))
+        .text_size(px(11.5))
+        .text_color(colors::TEXT_SECONDARY())
+        .cursor_pointer()
+        .child(label.into())
+}
+
+fn tab_button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, active: bool) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .px(px(10.0))
+        .py(px(4.0))
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .text_size(px(12.0))
+        .when(active, |d| d.bg(colors::BG_ACTIVE()).text_color(colors::TEXT_PRIMARY()))
+        .when(!active, |d| d.text_color(colors::TEXT_SECONDARY()).hover(|s| s.bg(colors::BG_HOVER())))
+        .child(label.into())
+}
+
+fn shortcut(keys: &'static str, label: &'static str) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .child(
+            div()
+                .px(px(5.))
+                .py(px(1.))
+                .rounded(px(4.))
+                .border_1()
+                .border_color(colors::BORDER_SUBTLE())
+                .bg(colors::BG_SURFACE())
+                .text_color(colors::TEXT_SECONDARY())
+                .child(keys),
+        )
+        .child(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rich_inlines_track_style_and_link_ranges() {
+        let spans = vec![
+            InlineSpan::Text("Run ".into()),
+            InlineSpan::Code("cargo".into()),
+            InlineSpan::Text(" or ".into()),
+            InlineSpan::WebLink { label: "docs".into(), url: "https://x".into() },
+        ];
+        let (text, styles, links) = rich_from_inlines(&spans);
+        assert_eq!(text, "Run cargo or docs");
+        assert_eq!(&text[styles[0].0.clone()], "cargo");
+        assert_eq!(&text[links[0].0.clone()], "docs");
+        assert!(matches!(links[0].1, LinkAction::Url(ref u) if u == "https://x"));
     }
 }

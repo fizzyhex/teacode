@@ -1,0 +1,148 @@
+//! Small reusable widgets: tooltips and an overlay scrollbar.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use gpui::{
+    canvas, div, fill, point, px, size, AnyView, App, AppContext, Bounds, Context, CursorStyle,
+    DispatchPhase, HitboxBehavior, Hsla, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, Render, ScrollHandle, SharedString, Styled, Window,
+};
+
+use crate::theme::colors;
+
+pub struct Tooltip {
+    text: SharedString,
+    hint: Option<SharedString>,
+}
+
+impl Render for Tooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .mt(px(6.))
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(5.))
+            .bg(colors::BG_POPOVER())
+            .border_1()
+            .border_color(colors::BORDER_STRONG())
+            .shadow_md()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .text_size(px(11.5))
+            .text_color(colors::TEXT_PRIMARY())
+            .child(self.text.clone())
+            .children(self.hint.clone().map(|h| {
+                div()
+                    .px(px(4.))
+                    .rounded(px(3.))
+                    .bg(colors::BG_ACTIVE())
+                    .text_size(px(10.5))
+                    .text_color(colors::TEXT_SECONDARY())
+                    .child(h)
+            }))
+    }
+}
+
+/// Builder for `.tooltip(...)`: a label plus an optional shortcut hint.
+pub fn tooltip(
+    text: impl Into<SharedString>,
+    hint: Option<&'static str>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |_, cx| {
+        let text = text.clone();
+        cx.new(|_| Tooltip { text, hint: hint.map(SharedString::from) }).into()
+    }
+}
+
+/// Grab offset of an in-progress thumb drag, shared across frames.
+#[derive(Clone, Default)]
+pub struct ScrollbarState(Rc<Cell<Option<Pixels>>>);
+
+/// A thin vertical scrollbar overlaid on the right edge of its (relative)
+/// parent, tracking `handle`. Drag the thumb or click the track to jump.
+pub fn scrollbar(handle: ScrollHandle, state: ScrollbarState) -> impl IntoElement {
+    canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |bounds, hitbox, window, _cx| {
+            let max = handle.max_offset().height;
+            if max <= px(1.) {
+                return;
+            }
+            let track_h = bounds.size.height;
+            let view_h = handle.bounds().size.height.max(px(1.));
+            let thumb_h = (track_h * (view_h / (view_h + max))).max(px(28.)).min(track_h);
+            let travel = (track_h - thumb_h).max(px(1.));
+            let progress = (-handle.offset().y / max).clamp(0., 1.);
+            let thumb = Bounds::new(
+                point(bounds.right() - px(8.), bounds.top() + travel * progress),
+                size(px(5.), thumb_h),
+            );
+            let dragging = state.0.get().is_some();
+            let hovered = hitbox.is_hovered(window);
+            let color: Hsla = if dragging || hovered {
+                crate::theme::tint(colors::TEXT_SECONDARY(), 0.55).into()
+            } else {
+                crate::theme::tint(colors::TEXT_SECONDARY(), 0.22).into()
+            };
+            window.paint_quad(fill(thumb, color).corner_radii(px(3.)));
+            window.set_cursor_style(CursorStyle::Arrow, &hitbox);
+
+            let set_from_y = {
+                let handle = handle.clone();
+                move |y: Pixels, grab: Pixels| {
+                    let p = ((y - grab - bounds.top()) / travel).clamp(0., 1.);
+                    let mut off = handle.offset();
+                    off.y = -(max * p);
+                    handle.set_offset(off);
+                }
+            };
+
+            window.on_mouse_event({
+                let state = state.clone();
+                let set = set_from_y.clone();
+                move |ev: &MouseDownEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left || !hitbox.is_hovered(window) {
+                        return;
+                    }
+                    let grab = if thumb.contains(&ev.position) { ev.position.y - thumb.top() } else { thumb_h / 2. };
+                    state.0.set(Some(grab));
+                    set(ev.position.y, grab);
+                    cx.stop_propagation();
+                    window.refresh();
+                }
+            });
+            window.on_mouse_event({
+                let state = state.clone();
+                move |ev: &MouseMoveEvent, phase, window, _| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    if let Some(grab) = state.0.get() {
+                        if ev.pressed_button == Some(MouseButton::Left) {
+                            set_from_y(ev.position.y, grab);
+                        } else {
+                            state.0.set(None);
+                        }
+                        window.refresh();
+                    }
+                }
+            });
+            window.on_mouse_event({
+                let state = state.clone();
+                move |_: &MouseUpEvent, phase, window, _| {
+                    if phase == DispatchPhase::Capture && state.0.take().is_some() {
+                        window.refresh();
+                    }
+                }
+            });
+        },
+    )
+    .absolute()
+    .top_0()
+    .right_0()
+    .w(px(12.))
+    .h_full()
+}
