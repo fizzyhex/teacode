@@ -1,0 +1,47 @@
+import type { CacheStats, ModelInfo, ReasoningLevel, UsageLimit } from "@teacode/protocol";
+
+export interface ToolDefinition {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>; // JSON Schema
+}
+
+export type CanonicalMessage =
+  | { role: "user"; content: string }
+  | {
+      role: "assistant";
+      content: string;
+      thinking?: string;
+      toolCalls?: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
+    }
+  | {
+      role: "toolResult";
+      toolCallId: string;
+      toolName: string;
+      content: string;
+      isError?: boolean;
+    };
+
+export type StreamChunk =
+  | { type: "thinking_delta"; delta: string }
+  | { type: "text_delta"; delta: string }
+  | { type: "tool_call_start"; id: string; name: string }
+  | { type: "tool_call_delta"; id: string; name: string; partialArgs: string }
+  | { type: "tool_call_done"; id: string; name: string; arguments: Record<string, unknown> }
+  | { type: "usage"; cacheStats: CacheStats; usageLimits?: UsageLimit[] }
+  | { type: "done"; stopReason?: string }
+  | { type: "error"; message: string };
+
+export interface StreamRequest {
+  model: ModelInfo;
+  systemPrompt: string;
+  messages: CanonicalMessage[];
+  tools: ToolDefinition[];
+  reasoning: ReasoningLevel;
+  cwd?: string;
+  signal?: AbortSignal;
+}
+
+export interface ModelProviderAdapter {
+  stream(req: StreamRequest): AsyncIterable<StreamChunk>;
+}

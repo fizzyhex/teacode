@@ -1,0 +1,205 @@
+import {
+  createModels,
+  getSupportedThinkingLevels,
+  type Api,
+  type AssistantMessage,
+  type Context,
+  type Message,
+  type Model,
+  type MutableModels,
+  type ThinkingLevel,
+  type Tool,
+} from "@earendil-works/pi-ai";
+import type { ModelInfo, ReasoningLevel } from "@teacode/protocol";
+import type { CanonicalMessage, ModelProviderAdapter, StreamChunk, StreamRequest } from "./types.ts";
+
+function inferAgentAlias(provider: string, modelId: string): string {
+  const lower = `${provider}/${modelId}`.toLowerCase();
+  if (lower.includes("claude") || provider === "anthropic") return "Claude";
+  if (lower.includes("gemini") || provider === "google" || provider === "google-vertex") return "Gemini";
+  if (lower.includes("gpt") || lower.includes("o1") || lower.includes("o3") || lower.includes("o4") || provider === "openai" || provider === "openai-codex") {
+    return "GPT";
+  }
+  if (lower.includes("deepseek")) return "DeepSeek";
+  if (lower.includes("mistral")) return "Mistral";
+  if (lower.includes("grok") || provider === "xai") return "Grok";
+  return provider.charAt(0).toUpperCase() + provider.slice(1);
+}
+
+function toPiThinkingLevel(level: ReasoningLevel): ThinkingLevel | undefined {
+  if (level === "none") return undefined;
+  return level as ThinkingLevel;
+}
+
+function toPiMessages(messages: CanonicalMessage[], model: Model<Api>): Message[] {
+  const out: Message[] = [];
+  const now = Date.now();
+
+  for (const msg of messages) {
+    if (msg.role === "user") {
+      out.push({
+        role: "user",
+        content: msg.content,
+        timestamp: now,
+      });
+    } else if (msg.role === "assistant") {
+      const content: AssistantMessage["content"] = [];
+      if (msg.thinking) {
+        content.push({ type: "thinking", thinking: msg.thinking });
+      }
+      if (msg.content) {
+        content.push({ type: "text", text: msg.content });
+      }
+      if (msg.toolCalls) {
+        for (const tc of msg.toolCalls) {
+          content.push({
+            type: "toolCall",
+            id: tc.id,
+            name: tc.name,
+            arguments: tc.arguments as Record<string, never>,
+          });
+        }
+      }
+      out.push({
+        role: "assistant",
+        content,
+        api: model.api,
+        provider: model.provider,
+        model: model.id,
+        usage: {
+          input: 0,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        },
+        stopReason: msg.toolCalls && msg.toolCalls.length > 0 ? "toolUse" : "stop",
+        timestamp: now,
+      });
+    } else if (msg.role === "toolResult") {
+      out.push({
+        role: "toolResult",
+        toolCallId: msg.toolCallId,
+        toolName: msg.toolName,
+        content: [{ type: "text", text: msg.content }],
+        isError: Boolean(msg.isError),
+        timestamp: now,
+      });
+    }
+  }
+
+  return out;
+}
+
+export class PiAiProviderAdapter implements ModelProviderAdapter {
+  readonly models: MutableModels;
+
+  constructor(models?: MutableModels) {
+    this.models = models ?? createModels();
+  }
+
+  async detectAvailableModels(): Promise<ModelInfo[]> {
+    const available = await this.models.getAvailable();
+    return available.map((m) => {
+      const supported = getSupportedThinkingLevels(m);
+      return {
+        id: m.id,
+        provider: String(m.provider),
+        transport: "pi-ai" as const,
+        displayName: m.name || m.id,
+        agentAlias: inferAgentAlias(String(m.provider), m.id),
+        contextWindow: m.contextWindow ?? 128_000,
+        maxOutputTokens: m.maxTokens,
+        supportsReasoning: supported.length > 0,
+        defaultReasoning: supported.length > 0 ? "medium" : "none",
+        supportsPromptCache: true,
+      };
+    });
+  }
+
+  async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+    const piModel = this.models.getModel(req.model.provider, req.model.id);
+    if (!piModel) {
+      yield {
+        type: "error",
+        message: `Model ${req.model.provider}/${req.model.id} not found in pi-ai registry`,
+      };
+      return;
+    }
+
+    const piTools: Tool[] = req.tools.map((t) => ({
+      name: t.name,
+      description: t.description,
+      parameters: t.parameters,
+    }));
+
+    const context: Context = {
+      systemPrompt: req.systemPrompt,
+      messages: toPiMessages(req.messages, piModel),
+      tools: piTools,
+    };
+
+    const eventStream = this.models.streamSimple(piModel, context, {
+      reasoning: toPiThinkingLevel(req.reasoning),
+      cacheRetention: "long",
+      signal: req.signal,
+    });
+
+    const activeToolCalls = new Map<number, { id: string; name: string }>();
+
+    for await (const ev of eventStream) {
+      if (ev.type === "thinking_delta") {
+        yield { type: "thinking_delta", delta: ev.delta };
+      } else if (ev.type === "text_delta") {
+        yield { type: "text_delta", delta: ev.delta };
+      } else if (ev.type === "toolcall_start") {
+        const block = ev.partial.content[ev.contentIndex];
+        if (block && block.type === "toolCall") {
+          activeToolCalls.set(ev.contentIndex, { id: block.id, name: block.name });
+          yield { type: "tool_call_start", id: block.id, name: block.name };
+        }
+      } else if (ev.type === "toolcall_delta") {
+        const info = activeToolCalls.get(ev.contentIndex);
+        if (info) {
+          yield {
+            type: "tool_call_delta",
+            id: info.id,
+            name: info.name,
+            partialArgs: ev.delta,
+          };
+        }
+      } else if (ev.type === "toolcall_end") {
+        yield {
+          type: "tool_call_done",
+          id: ev.toolCall.id,
+          name: ev.toolCall.name,
+          arguments: (ev.toolCall.arguments ?? {}) as Record<string, unknown>,
+        };
+      } else if (ev.type === "done") {
+        const usage = ev.message.usage;
+        const inputTokens = usage.input ?? 0;
+        const outputTokens = usage.output ?? 0;
+        const cacheReadTokens = usage.cacheRead ?? 0;
+        const cacheWriteTokens = usage.cacheWrite ?? 0;
+        const totalIn = inputTokens + cacheReadTokens;
+        yield {
+          type: "usage",
+          cacheStats: {
+            inputTokens,
+            outputTokens,
+            cacheReadTokens,
+            cacheWriteTokens,
+            cacheHitRate: totalIn > 0 ? cacheReadTokens / totalIn : 0,
+          },
+        };
+        yield { type: "done", stopReason: ev.reason };
+      } else if (ev.type === "error") {
+        yield {
+          type: "error",
+          message: ev.error.errorMessage ?? `Stream terminated with ${ev.reason}`,
+        };
+      }
+    }
+  }
+}

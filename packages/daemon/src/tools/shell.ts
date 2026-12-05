@@ -1,0 +1,364 @@
+import { spawn, type Subprocess } from "bun";
+import { existsSync } from "node:fs";
+import { appendFile, mkdir } from "node:fs/promises";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import type { ToolRunInfo } from "@teacode/protocol";
+import { getSessionTmpDir, toDisplayPath } from "../storage/paths.ts";
+import type { SessionStore } from "../storage/session-store.ts";
+import { longToolResultNote, shellYieldNote } from "../context/system-prompt.ts";
+
+export const MAX_INLINE_TOOL_OUTPUT = 2048;
+
+export interface ResolvedShell {
+  binary: string;
+  argsPrefix: string[];
+}
+
+export function resolveBashExecutable(): ResolvedShell {
+  if (process.env.TEACODE_BASH && existsSync(process.env.TEACODE_BASH)) {
+    return { binary: process.env.TEACODE_BASH, argsPrefix: ["-c"] };
+  }
+
+  if (process.platform === "win32") {
+    const candidates = [
+      "C:\\Program Files\\Git\\usr\\bin\\bash.exe",
+      "C:\\Program Files\\Git\\bin\\bash.exe",
+      "C:\\Program Files (x86)\\Git\\bin\\bash.exe",
+    ];
+    for (const c of candidates) {
+      if (existsSync(c)) {
+        return { binary: c, argsPrefix: ["-c"] };
+      }
+    }
+    const foundBash = Bun.which("bash");
+    if (foundBash) {
+      return { binary: foundBash, argsPrefix: ["-c"] };
+    }
+    const foundWsl = Bun.which("wsl");
+    if (foundWsl) {
+      return { binary: foundWsl, argsPrefix: ["bash", "-c"] };
+    }
+    return { binary: "cmd.exe", argsPrefix: ["/c"] };
+  }
+
+  if (existsSync("/bin/bash")) return { binary: "/bin/bash", argsPrefix: ["-c"] };
+  const whichBash = Bun.which("bash");
+  if (whichBash) return { binary: whichBash, argsPrefix: ["-c"] };
+  return { binary: "/bin/sh", argsPrefix: ["-c"] };
+}
+
+export interface ShellRunResult {
+  tool: ToolRunInfo;
+  backgrounded: boolean;
+  outputForAgent: string;
+  logDisplayPath: string;
+}
+
+interface ActiveProcess {
+  id: string;
+  sessionId: string;
+  proc: Subprocess<"pipe", "pipe", "pipe">;
+  info: ToolRunInfo;
+  logPath: string;
+  logDisplayPath: string;
+  outputBuffer: string;
+  listeners: Set<(chunk: string) => void>;
+}
+
+export interface ShellManagerCallbacks {
+  onStarted?: (sessionId: string, tool: ToolRunInfo, subagentId?: string) => void;
+  onOutput?: (sessionId: string, toolId: string, chunk: string, subagentId?: string) => void;
+  onBackgrounded?: (sessionId: string, toolId: string, logDisplayPath: string, subagentId?: string) => void;
+  onFinished?: (
+    sessionId: string,
+    tool: ToolRunInfo,
+    preview: string,
+    logDisplayPath: string,
+    wasBackgrounded: boolean,
+    subagentId?: string,
+  ) => void;
+}
+
+export class ShellManager {
+  private readonly active = new Map<string, ActiveProcess>();
+  private readonly shell = resolveBashExecutable();
+
+  constructor(
+    private readonly store: SessionStore,
+    private readonly callbacks: ShellManagerCallbacks = {},
+  ) {}
+
+  getRunningCount(sessionId: string): number {
+    let count = 0;
+    for (const p of this.active.values()) {
+      if (p.sessionId === sessionId) count++;
+    }
+    return count;
+  }
+
+  async runShell(opts: {
+    sessionId: string;
+    command: string;
+    yieldSeconds: number;
+    title: string;
+    cwd?: string;
+    subagentId?: string;
+  }): Promise<ShellRunResult> {
+    const id = `sh-${randomUUID().slice(0, 8)}`;
+    const tmpDir = getSessionTmpDir(this.store.paths, opts.sessionId, opts.subagentId);
+    await mkdir(tmpDir, { recursive: true });
+    const logPath = join(tmpDir, `${id}.log`);
+    const logDisplayPath = toDisplayPath(this.store.paths, logPath);
+
+    const startedAt = new Date().toISOString();
+    const info: ToolRunInfo = {
+      id,
+      sessionId: opts.sessionId,
+      tool: "shell",
+      title: opts.title,
+      status: "running",
+      command: opts.command,
+      logPath: logDisplayPath,
+      startedAt,
+    };
+
+    await this.store.appendLog(opts.sessionId, { type: "tool_state", tool: info }, opts.subagentId);
+    this.callbacks.onStarted?.(opts.sessionId, info, opts.subagentId);
+
+    const proc = spawn([this.shell.binary, ...this.shell.argsPrefix, opts.command], {
+      cwd: opts.cwd || process.cwd(),
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env, TERM: "xterm-256color" },
+    });
+
+    const entry: ActiveProcess = {
+      id,
+      sessionId: opts.sessionId,
+      proc,
+      info,
+      logPath,
+      logDisplayPath,
+      outputBuffer: "",
+      listeners: new Set(),
+    };
+    this.active.set(id, entry);
+
+    let wasBackgrounded = false;
+
+    const pump = async (stream: ReadableStream<Uint8Array>) => {
+      const reader = stream.getReader();
+      const decoder = new TextDecoder();
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          const chunk = decoder.decode(value, { stream: true });
+          if (!chunk) continue;
+          entry.outputBuffer += chunk;
+          await appendFile(logPath, chunk, "utf8").catch(() => {});
+          this.callbacks.onOutput?.(opts.sessionId, id, chunk, opts.subagentId);
+          for (const listener of entry.listeners) listener(chunk);
+        }
+      } catch {
+        // Stream closed
+      }
+    };
+
+    const pumpsDone = Promise.all([pump(proc.stdout), pump(proc.stderr)]);
+
+    const exitPromise = proc.exited.then(async (exitCode) => {
+      await pumpsDone;
+      this.active.delete(id);
+      const finished: ToolRunInfo = {
+        ...entry.info,
+        status: exitCode === 0 ? "completed" : "failed",
+        exitCode,
+        finishedAt: new Date().toISOString(),
+      };
+      entry.info = finished;
+      await this.store.appendLog(
+        opts.sessionId,
+        { type: "tool_state", tool: finished },
+        opts.subagentId,
+      );
+
+      const preview = this.formatOutputForAgent(entry.outputBuffer, logDisplayPath);
+      this.callbacks.onFinished?.(
+        opts.sessionId,
+        finished,
+        preview,
+        logDisplayPath,
+        wasBackgrounded,
+        opts.subagentId,
+      );
+      return finished;
+    });
+
+    // Immediate backgrounding if yield <= 0
+    if (opts.yieldSeconds <= 0) {
+      wasBackgrounded = true;
+      entry.info = { ...entry.info, status: "backgrounded" };
+      await this.store.appendLog(
+        opts.sessionId,
+        { type: "tool_state", tool: entry.info },
+        opts.subagentId,
+      );
+      this.callbacks.onBackgrounded?.(opts.sessionId, id, logDisplayPath, opts.subagentId);
+      return {
+        tool: entry.info,
+        backgrounded: true,
+        outputForAgent: `Started background shell \`${id}\` (${opts.title}).\n${shellYieldNote()}`,
+        logDisplayPath,
+      };
+    }
+
+    // Race completion against yield timeout
+    const yieldMs = Math.max(50, opts.yieldSeconds * 1000);
+    const raceResult = await Promise.race([
+      exitPromise.then((tool) => ({ done: true as const, tool })),
+      new Promise<{ done: false }>((resolve) =>
+        setTimeout(() => resolve({ done: false }), yieldMs),
+      ),
+    ]);
+
+    if (raceResult.done) {
+      return {
+        tool: raceResult.tool,
+        backgrounded: false,
+        outputForAgent: this.formatOutputForAgent(
+          entry.outputBuffer,
+          logDisplayPath,
+          raceResult.tool.exitCode,
+        ),
+        logDisplayPath,
+      };
+    }
+
+    // Still running after yield timeout -> transition to background
+    wasBackgrounded = true;
+    entry.info = { ...entry.info, status: "backgrounded" };
+    await this.store.appendLog(
+      opts.sessionId,
+      { type: "tool_state", tool: entry.info },
+      opts.subagentId,
+    );
+    this.callbacks.onBackgrounded?.(opts.sessionId, id, logDisplayPath, opts.subagentId);
+
+    const partial = this.formatOutputForAgent(entry.outputBuffer, logDisplayPath);
+    return {
+      tool: entry.info,
+      backgrounded: true,
+      outputForAgent: `${partial}\n\n${shellYieldNote()}`.trim(),
+      logDisplayPath,
+    };
+  }
+
+  /**
+   * Opens a standalone interactive terminal tab (or attaches to an existing running shell).
+   */
+  openTerminal(opts: {
+    sessionId: string;
+    shellId?: string;
+    cwd?: string;
+    onData: (data: string) => void;
+    onExit: (exitCode: number | null) => void;
+  }): { terminalId: string; bufferedOutput: string } {
+    if (opts.shellId && this.active.has(opts.shellId)) {
+      const existing = this.active.get(opts.shellId)!;
+      existing.listeners.add(opts.onData);
+      existing.proc.exited.then((code) => opts.onExit(code));
+      return { terminalId: existing.id, bufferedOutput: existing.outputBuffer };
+    }
+
+    const terminalId = `term-${randomUUID().slice(0, 8)}`;
+    const proc = spawn([this.shell.binary], {
+      cwd: opts.cwd || process.cwd(),
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env, TERM: "xterm-256color" },
+    });
+
+    const entry: ActiveProcess = {
+      id: terminalId,
+      sessionId: opts.sessionId,
+      proc,
+      info: {
+        id: terminalId,
+        sessionId: opts.sessionId,
+        tool: "shell",
+        title: "Interactive terminal",
+        status: "running",
+        startedAt: new Date().toISOString(),
+      },
+      logPath: "",
+      logDisplayPath: "",
+      outputBuffer: "",
+      listeners: new Set([opts.onData]),
+    };
+    this.active.set(terminalId, entry);
+
+    const pump = async (stream: ReadableStream<Uint8Array>) => {
+      const reader = stream.getReader();
+      const decoder = new TextDecoder();
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          const chunk = decoder.decode(value, { stream: true });
+          entry.outputBuffer += chunk;
+          for (const listener of entry.listeners) listener(chunk);
+        }
+      } catch {
+        // closed
+      }
+    };
+
+    void Promise.all([pump(proc.stdout), pump(proc.stderr)]);
+    proc.exited.then((code) => {
+      this.active.delete(terminalId);
+      opts.onExit(code);
+    });
+
+    return { terminalId, bufferedOutput: "" };
+  }
+
+  writeTerminalInput(terminalId: string, data: string): boolean {
+    const entry = this.active.get(terminalId);
+    if (!entry) return false;
+    entry.proc.stdin.write(data);
+    return true;
+  }
+
+  killProcess(id: string): boolean {
+    const entry = this.active.get(id);
+    if (!entry) return false;
+    entry.proc.kill();
+    this.active.delete(id);
+    return true;
+  }
+
+  killAll(): void {
+    for (const entry of this.active.values()) {
+      entry.proc.kill();
+    }
+    this.active.clear();
+  }
+
+  private formatOutputForAgent(
+    output: string,
+    logDisplayPath: string,
+    exitCode?: number | null,
+  ): string {
+    const header = exitCode !== undefined && exitCode !== null ? `[exit ${exitCode}]\n` : "";
+    if (output.length > MAX_INLINE_TOOL_OUTPUT) {
+      const head = output.slice(0, 1024);
+      const tail = output.slice(-512);
+      return `${header}${head}\n...[truncated]...\n${tail}\n\n${longToolResultNote(logDisplayPath)}`;
+    }
+    return `${header}${output}`.trim();
+  }
+}

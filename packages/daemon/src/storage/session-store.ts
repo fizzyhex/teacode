@@ -1,0 +1,446 @@
+import { mkdir, readdir, readFile, rm, stat, writeFile, appendFile } from "node:fs/promises";
+import { basename, join } from "node:path";
+import { randomUUID } from "node:crypto";
+import type {
+  CacheStats,
+  ChatSection,
+  Mention,
+  SessionDetail,
+  SessionSummary,
+  ToolRunInfo,
+} from "@teacode/protocol";
+import {
+  getDefaultStoragePaths,
+  getSessionChatDir,
+  getSessionTmpDir,
+  toDisplayPath,
+  type StoragePaths,
+} from "./paths.ts";
+
+// ---------------------------------------------------------------------------
+// Append-Only Session Log Entries (pi-core tree-structured style)
+// ---------------------------------------------------------------------------
+
+export type SessionLogEntry =
+  | {
+      id: string;
+      parentId: string | null;
+      timestamp: string;
+      type: "user";
+      text: string;
+      mentions: Mention[];
+    }
+  | {
+      id: string;
+      parentId: string | null;
+      timestamp: string;
+      type: "assistant";
+      agent: string;
+      model: string;
+      text: string;
+      thinking?: string;
+      toolCalls?: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
+      usage?: CacheStats;
+    }
+  | {
+      id: string;
+      parentId: string | null;
+      timestamp: string;
+      type: "tool_result";
+      toolCallId: string;
+      toolName: string;
+      content: string;
+      isError?: boolean;
+      logPath?: string;
+    }
+  | {
+      id: string;
+      parentId: string | null;
+      timestamp: string;
+      type: "note";
+      note: string;
+    }
+  | {
+      id: string;
+      parentId: string | null;
+      timestamp: string;
+      type: "compaction";
+      summary: string;
+      compactedUpToId: string;
+      compactedCount: number;
+    }
+  | {
+      id: string;
+      parentId: string | null;
+      timestamp: string;
+      type: "tool_state";
+      tool: ToolRunInfo;
+    };
+
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
+export type NewSessionLogEntry = DistributiveOmit<SessionLogEntry, "id" | "parentId" | "timestamp">;
+
+export interface SessionMeta {
+  id: string;
+  title: string;
+  cwd?: string;
+  createdAt: string;
+  updatedAt: string;
+  pinnedSections: string[];
+  activeAgents: Mention[];
+  delegateUnlocked: boolean;
+  checkboxTipSent: boolean;
+  nextResponseSeq: number;
+  lastCacheStats?: CacheStats;
+  /** Non-null if a turn was in flight when the daemon last persisted state */
+  inFlightTurnId?: string | null;
+}
+
+export class SessionStore {
+  readonly paths: StoragePaths;
+
+  constructor(paths: StoragePaths = getDefaultStoragePaths()) {
+    this.paths = paths;
+  }
+
+  async ensureRoots(): Promise<void> {
+    await mkdir(this.paths.chatRoot, { recursive: true });
+    await mkdir(this.paths.tmpRoot, { recursive: true });
+  }
+
+  async createSession(opts: { cwd?: string; title?: string; id?: string } = {}): Promise<SessionMeta> {
+    await this.ensureRoots();
+    const id = opts.id ?? randomUUID().slice(0, 8);
+    const now = new Date().toISOString();
+    const chatDir = getSessionChatDir(this.paths, id);
+    const tmpDir = getSessionTmpDir(this.paths, id);
+
+    await mkdir(chatDir, { recursive: true });
+    await mkdir(tmpDir, { recursive: true });
+
+    const meta: SessionMeta = {
+      id,
+      title: opts.title?.trim() || "New Session",
+      cwd: opts.cwd,
+      createdAt: now,
+      updatedAt: now,
+      pinnedSections: [],
+      activeAgents: [],
+      delegateUnlocked: false,
+      checkboxTipSent: false,
+      nextResponseSeq: 1,
+      inFlightTurnId: null,
+    };
+
+    await this.saveMeta(meta);
+    return meta;
+  }
+
+  async createSubagentDir(sessionId: string, subagentId: string): Promise<string> {
+    const chatDir = getSessionChatDir(this.paths, sessionId, subagentId);
+    const tmpDir = getSessionTmpDir(this.paths, sessionId, subagentId);
+    await mkdir(chatDir, { recursive: true });
+    await mkdir(tmpDir, { recursive: true });
+    return chatDir;
+  }
+
+  async saveMeta(meta: SessionMeta): Promise<void> {
+    meta.updatedAt = new Date().toISOString();
+    const metaPath = join(getSessionChatDir(this.paths, meta.id), "meta.json");
+    await writeFile(metaPath, JSON.stringify(meta, null, 2), "utf8");
+  }
+
+  async loadMeta(sessionId: string): Promise<SessionMeta | null> {
+    const metaPath = join(getSessionChatDir(this.paths, sessionId), "meta.json");
+    try {
+      const raw = await readFile(metaPath, "utf8");
+      return JSON.parse(raw) as SessionMeta;
+    } catch {
+      return null;
+    }
+  }
+
+  async deleteSession(sessionId: string): Promise<void> {
+    await rm(getSessionChatDir(this.paths, sessionId), { recursive: true, force: true });
+    await rm(getSessionTmpDir(this.paths, sessionId), { recursive: true, force: true });
+  }
+
+  async listSessions(query?: string): Promise<SessionSummary[]> {
+    await this.ensureRoots();
+    let dirs: string[] = [];
+    try {
+      dirs = await readdir(this.paths.chatRoot);
+    } catch {
+      return [];
+    }
+
+    const summaries: SessionSummary[] = [];
+    const q = query?.trim().toLowerCase();
+
+    for (const dir of dirs) {
+      const meta = await this.loadMeta(dir);
+      if (!meta) continue;
+      if (q && !meta.title.toLowerCase().includes(q) && !meta.id.toLowerCase().includes(q) && !(meta.cwd?.toLowerCase().includes(q))) {
+        continue;
+      }
+      summaries.push(this.toSummary(meta, 0, 0));
+    }
+
+    summaries.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return summaries;
+  }
+
+  toSummary(meta: SessionMeta, runningTools: number, runningSubagents: number): SessionSummary {
+    return {
+      id: meta.id,
+      title: meta.title,
+      cwd: meta.cwd,
+      createdAt: meta.createdAt,
+      updatedAt: meta.updatedAt,
+      pinnedSections: [...meta.pinnedSections],
+      activeAgents: [...meta.activeAgents],
+      delegateUnlocked: meta.delegateUnlocked,
+      runningTools,
+      runningSubagents,
+      cacheStats: meta.lastCacheStats,
+    };
+  }
+
+  async getSessionDetail(
+    sessionId: string,
+    runningTools = 0,
+    runningSubagents = 0,
+  ): Promise<SessionDetail | null> {
+    const meta = await this.loadMeta(sessionId);
+    if (!meta) return null;
+    const sections = await this.listSections(sessionId, meta.pinnedSections);
+    const entries = await this.readLog(sessionId);
+    const tools = this.reconstructTools(entries);
+    const hasInterruptedWork =
+      Boolean(meta.inFlightTurnId) || tools.some((t) => t.status === "interrupted" || t.status === "running" || t.status === "backgrounded");
+
+    return {
+      ...this.toSummary(meta, runningTools, runningSubagents),
+      sections,
+      tools,
+      hasInterruptedWork,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Append-Only JSONL Log
+  // -------------------------------------------------------------------------
+
+  async appendLog(
+    sessionId: string,
+    entry: NewSessionLogEntry,
+    subagentId?: string,
+  ): Promise<SessionLogEntry> {
+    const logPath = join(getSessionChatDir(this.paths, sessionId, subagentId), "session.jsonl");
+    const existing = await this.readLog(sessionId, subagentId);
+    const parentId = existing.length > 0 ? existing[existing.length - 1]!.id : null;
+
+    const fullEntry = {
+      ...entry,
+      id: randomUUID().slice(0, 12),
+      parentId,
+      timestamp: new Date().toISOString(),
+    } as SessionLogEntry;
+
+    await appendFile(logPath, JSON.stringify(fullEntry) + "\n", "utf8");
+    return fullEntry;
+  }
+
+  async readLog(sessionId: string, subagentId?: string): Promise<SessionLogEntry[]> {
+    const logPath = join(getSessionChatDir(this.paths, sessionId, subagentId), "session.jsonl");
+    try {
+      const raw = await readFile(logPath, "utf8");
+      const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
+      const entries: SessionLogEntry[] = [];
+      for (const line of lines) {
+        try {
+          entries.push(JSON.parse(line) as SessionLogEntry);
+        } catch {
+          // Ignore trailing partial line after an abrupt crash
+        }
+      }
+      return entries;
+    } catch {
+      return [];
+    }
+  }
+
+  reconstructTools(entries: SessionLogEntry[]): ToolRunInfo[] {
+    const map = new Map<string, ToolRunInfo>();
+    for (const entry of entries) {
+      if (entry.type === "tool_state") {
+        map.set(entry.tool.id, entry.tool);
+      }
+    }
+    return Array.from(map.values());
+  }
+
+  /**
+   * Detects any tools or turns left in-flight from a previous daemon crash/restart
+   * and marks running tools as "interrupted" while surfacing partial log paths.
+   */
+  async recoverInterruptedSession(sessionId: string): Promise<{
+    interruptedTools: ToolRunInfo[];
+    wasInFlight: boolean;
+  }> {
+    const meta = await this.loadMeta(sessionId);
+    if (!meta) return { interruptedTools: [], wasInFlight: false };
+
+    const entries = await this.readLog(sessionId);
+    const tools = this.reconstructTools(entries);
+    const interruptedTools: ToolRunInfo[] = [];
+
+    for (const tool of tools) {
+      if (tool.status === "running" || tool.status === "backgrounded") {
+        const updated: ToolRunInfo = {
+          ...tool,
+          status: "interrupted",
+          finishedAt: new Date().toISOString(),
+        };
+        await this.appendLog(sessionId, { type: "tool_state", tool: updated });
+        interruptedTools.push(updated);
+      }
+    }
+
+    const wasInFlight = Boolean(meta.inFlightTurnId);
+    if (wasInFlight) {
+      meta.inFlightTurnId = null;
+      await this.saveMeta(meta);
+    }
+
+    return { interruptedTools, wasInFlight };
+  }
+
+  // -------------------------------------------------------------------------
+  // Chat Sections (response-0000N.md)
+  // -------------------------------------------------------------------------
+
+  async allocateNextSectionPath(
+    sessionId: string,
+    subagentId?: string,
+  ): Promise<{ id: string; path: string; displayPath: string }> {
+    const dir = getSessionChatDir(this.paths, sessionId, subagentId);
+    await mkdir(dir, { recursive: true });
+
+    let seq = 1;
+    if (!subagentId) {
+      const meta = await this.loadMeta(sessionId);
+      if (meta) {
+        seq = meta.nextResponseSeq;
+        meta.nextResponseSeq += 1;
+        await this.saveMeta(meta);
+      }
+    } else {
+      const files = await readdir(dir).catch(() => []);
+      const existingSeqs = files
+        .map((f) => /^response-(\d+)\.md$/.exec(f))
+        .filter((m): m is RegExpExecArray => m !== null)
+        .map((m) => Number.parseInt(m[1]!, 10));
+      seq = existingSeqs.length > 0 ? Math.max(...existingSeqs) + 1 : 1;
+    }
+
+    const id = `response-${String(seq).padStart(5, "0")}`;
+    const path = join(dir, `${id}.md`);
+    return {
+      id,
+      path,
+      displayPath: toDisplayPath(this.paths, path),
+    };
+  }
+
+  async writeSection(
+    sessionId: string,
+    content: string,
+    opts: { subagentId?: string; agentId?: string; preallocated?: { id: string; path: string; displayPath: string } } = {},
+  ): Promise<ChatSection> {
+    const target = opts.preallocated ?? (await this.allocateNextSectionPath(sessionId, opts.subagentId));
+    await writeFile(target.path, content, "utf8");
+    const now = new Date().toISOString();
+    return {
+      id: target.id,
+      path: target.path,
+      displayPath: target.displayPath,
+      content,
+      pinned: false,
+      agentId: opts.agentId,
+      subagentId: opts.subagentId,
+      createdAt: now,
+      updatedAt: now,
+    };
+  }
+
+  async listSections(sessionId: string, pinnedPaths: string[] = []): Promise<ChatSection[]> {
+    const dir = getSessionChatDir(this.paths, sessionId);
+    const sections: ChatSection[] = [];
+    const pinnedSet = new Set(pinnedPaths);
+
+    const readDirSections = async (targetDir: string, subagentId?: string) => {
+      const entries = await readdir(targetDir, { withFileTypes: true }).catch(() => []);
+      for (const ent of entries) {
+        const fullPath = join(targetDir, ent.name);
+        if (ent.isDirectory() && ent.name.startsWith("sub-") && !subagentId) {
+          await readDirSections(fullPath, ent.name.slice(4));
+        } else if (ent.isFile() && ent.name.endsWith(".md")) {
+          const content = await readFile(fullPath, "utf8").catch(() => "");
+          const info = await stat(fullPath).catch(() => null);
+          const displayPath = toDisplayPath(this.paths, fullPath);
+          sections.push({
+            id: basename(ent.name, ".md"),
+            path: fullPath,
+            displayPath,
+            content,
+            pinned: pinnedSet.has(fullPath) || pinnedSet.has(displayPath),
+            subagentId,
+            createdAt: info ? info.birthtime.toISOString() : new Date().toISOString(),
+            updatedAt: info ? info.mtime.toISOString() : new Date().toISOString(),
+          });
+        }
+      }
+    };
+
+    await readDirSections(dir);
+    sections.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+    return sections;
+  }
+
+  async toggleCheckbox(
+    sectionPath: string,
+    lineIndex: number,
+    checked: boolean,
+  ): Promise<{ updatedContent: string; itemText: string } | null> {
+    const content = await readFile(sectionPath, "utf8");
+    const lines = content.split(/\r?\n/);
+    if (lineIndex < 0 || lineIndex >= lines.length) return null;
+
+    const line = lines[lineIndex]!;
+    const match = /^(\s*[-*+]\s+\[)([ xX])(\]\s*)(.*)$/.exec(line);
+    if (!match) return null;
+
+    const mark = checked ? "x" : " ";
+    lines[lineIndex] = `${match[1]}${mark}${match[3]}${match[4]}`;
+    const updatedContent = lines.join("\n");
+    await writeFile(sectionPath, updatedContent, "utf8");
+    return { updatedContent, itemText: match[4]!.trim() };
+  }
+
+  async writeTmpSpill(
+    sessionId: string,
+    filename: string,
+    content: string,
+    subagentId?: string,
+  ): Promise<{ path: string; displayPath: string }> {
+    const dir = getSessionTmpDir(this.paths, sessionId, subagentId);
+    await mkdir(dir, { recursive: true });
+    const path = join(dir, filename);
+    await writeFile(path, content, "utf8");
+    return {
+      path,
+      displayPath: toDisplayPath(this.paths, path),
+    };
+  }
+}

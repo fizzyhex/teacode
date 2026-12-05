@@ -1,0 +1,14 @@
+{
+  "name": "@teacode/daemon",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@earendil-works/pi-ai": "latest",
+    "@teacode/protocol": "workspace:*",
+    "chokidar": "^4.0.3",
+    "zod": "^3.24.2"
+  }
+}

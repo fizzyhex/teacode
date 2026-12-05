@@ -1,0 +1,346 @@
+import { z } from "zod";
+
+// ---------------------------------------------------------------------------
+// Core Domain Types
+// ---------------------------------------------------------------------------
+
+export const ReasoningLevelSchema = z.enum(["none", "low", "medium", "high", "xhigh"]);
+export type ReasoningLevel = z.infer<typeof ReasoningLevelSchema>;
+
+export const UsageLimitSchema = z.object({
+  label: z.string(),
+  used: z.number().optional(),
+  limit: z.number().optional(),
+  remainingPercent: z.number().min(0).max(100).optional(),
+  resetsAt: z.string().optional(),
+});
+export type UsageLimit = z.infer<typeof UsageLimitSchema>;
+
+export const ModelInfoSchema = z.object({
+  id: z.string(),
+  provider: z.string(),
+  transport: z.enum(["pi-ai", "agy-acp"]),
+  displayName: z.string(),
+  agentAlias: z.string(), // e.g. "Claude", "Gemini", "GPT"
+  contextWindow: z.number(),
+  maxOutputTokens: z.number().optional(),
+  supportsReasoning: z.boolean(),
+  defaultReasoning: ReasoningLevelSchema,
+  supportsPromptCache: z.boolean(),
+  usageLimits: z.array(UsageLimitSchema).optional(),
+});
+export type ModelInfo = z.infer<typeof ModelInfoSchema>;
+
+export const MentionSchema = z.object({
+  agent: z.string(), // e.g. "Claude", "Gemini"
+  provider: z.string().optional(),
+  model: z.string().optional(),
+  reasoning: ReasoningLevelSchema.optional(),
+});
+export type Mention = z.infer<typeof MentionSchema>;
+
+export const CacheStatsSchema = z.object({
+  inputTokens: z.number(),
+  outputTokens: z.number(),
+  cacheReadTokens: z.number(),
+  cacheWriteTokens: z.number(),
+  cacheHitRate: z.number(), // 0..1
+});
+export type CacheStats = z.infer<typeof CacheStatsSchema>;
+
+export const ChatSectionSchema = z.object({
+  id: z.string(), // e.g. "response-00001"
+  path: z.string(), // absolute path on disk
+  displayPath: z.string(), // e.g. "~/.chat/<id>/response-00001.md"
+  content: z.string(),
+  pinned: z.boolean(),
+  agentId: z.string().optional(),
+  subagentId: z.string().optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type ChatSection = z.infer<typeof ChatSectionSchema>;
+
+export const ToolRunStatusSchema = z.enum([
+  "running",
+  "backgrounded",
+  "completed",
+  "failed",
+  "interrupted",
+]);
+export type ToolRunStatus = z.infer<typeof ToolRunStatusSchema>;
+
+export const ToolRunInfoSchema = z.object({
+  id: z.string(),
+  sessionId: z.string(),
+  tool: z.enum(["shell", "write", "delegate"]),
+  title: z.string(),
+  status: ToolRunStatusSchema,
+  command: z.string().optional(),
+  logPath: z.string().optional(),
+  exitCode: z.number().nullable().optional(),
+  startedAt: z.string(),
+  finishedAt: z.string().optional(),
+});
+export type ToolRunInfo = z.infer<typeof ToolRunInfoSchema>;
+
+export const SessionSummarySchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  cwd: z.string().optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  pinnedSections: z.array(z.string()),
+  activeAgents: z.array(MentionSchema),
+  delegateUnlocked: z.boolean(),
+  runningTools: z.number(),
+  runningSubagents: z.number(),
+  cacheStats: CacheStatsSchema.optional(),
+});
+export type SessionSummary = z.infer<typeof SessionSummarySchema>;
+
+export const SessionDetailSchema = SessionSummarySchema.extend({
+  sections: z.array(ChatSectionSchema),
+  tools: z.array(ToolRunInfoSchema),
+  hasInterruptedWork: z.boolean(),
+});
+export type SessionDetail = z.infer<typeof SessionDetailSchema>;
+
+// ---------------------------------------------------------------------------
+// JSON-RPC 2.0 Envelope
+// ---------------------------------------------------------------------------
+
+export const RpcRequestSchema = z.object({
+  jsonrpc: z.literal("2.0"),
+  id: z.union([z.string(), z.number()]),
+  method: z.string(),
+  params: z.unknown().optional(),
+});
+export type RpcRequest = z.infer<typeof RpcRequestSchema>;
+
+export const RpcResponseSchema = z.object({
+  jsonrpc: z.literal("2.0"),
+  id: z.union([z.string(), z.number()]),
+  result: z.unknown().optional(),
+  error: z
+    .object({
+      code: z.number(),
+      message: z.string(),
+      data: z.unknown().optional(),
+    })
+    .optional(),
+});
+export type RpcResponse = z.infer<typeof RpcResponseSchema>;
+
+// ---------------------------------------------------------------------------
+// Client -> Daemon RPC Params
+// ---------------------------------------------------------------------------
+
+export const RpcMethods = {
+  "session.create": z.object({
+    cwd: z.string().optional(),
+    title: z.string().optional(),
+  }),
+  "session.list": z.object({
+    query: z.string().optional(),
+  }),
+  "session.get": z.object({
+    id: z.string(),
+  }),
+  "session.delete": z.object({
+    id: z.string(),
+  }),
+  "session.resume": z.object({
+    id: z.string(),
+  }),
+  "session.subscribe": z.object({
+    id: z.string(),
+  }),
+  "session.unsubscribe": z.object({
+    id: z.string(),
+  }),
+  "chat.send": z.object({
+    sessionId: z.string(),
+    text: z.string(),
+    mentions: z.array(MentionSchema).default([]),
+    cwd: z.string().optional(),
+  }),
+  "chat.stop": z.object({
+    sessionId: z.string(),
+    subagentId: z.string().optional(),
+  }),
+  "section.pin": z.object({
+    sessionId: z.string(),
+    sectionPath: z.string(),
+  }),
+  "section.unpin": z.object({
+    sessionId: z.string(),
+    sectionPath: z.string(),
+  }),
+  "section.toggleCheckbox": z.object({
+    sessionId: z.string(),
+    sectionPath: z.string(),
+    line: z.number().int().min(0),
+    checked: z.boolean(),
+  }),
+  "action.runScript": z.object({
+    sessionId: z.string(),
+    scriptPath: z.string(),
+  }),
+  "terminal.open": z.object({
+    sessionId: z.string(),
+    shellId: z.string().optional(),
+    cwd: z.string().optional(),
+  }),
+  "terminal.input": z.object({
+    terminalId: z.string(),
+    data: z.string(),
+  }),
+  "terminal.resize": z.object({
+    terminalId: z.string(),
+    cols: z.number().int().positive(),
+    rows: z.number().int().positive(),
+  }),
+  "terminal.close": z.object({
+    terminalId: z.string(),
+  }),
+  "models.list": z.object({
+    refresh: z.boolean().optional(),
+  }),
+  "compaction.run": z.object({
+    sessionId: z.string(),
+    instructions: z.string().optional(),
+  }),
+} as const;
+
+export type RpcMethodName = keyof typeof RpcMethods;
+
+// ---------------------------------------------------------------------------
+// Daemon -> Client Streamed Events (JSON-RPC Notifications)
+// ---------------------------------------------------------------------------
+
+export const DaemonEventSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("session.updated"),
+    session: SessionSummarySchema,
+  }),
+  z.object({
+    type: z.literal("turn.started"),
+    sessionId: z.string(),
+    turnId: z.string(),
+    agent: z.string(),
+    model: z.string(),
+    subagentId: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("turn.finished"),
+    sessionId: z.string(),
+    turnId: z.string(),
+    cacheStats: CacheStatsSchema.optional(),
+    usageLimits: z.array(UsageLimitSchema).optional(),
+    stopped: z.boolean().optional(),
+    error: z.string().optional(),
+    subagentId: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("thinking.delta"),
+    sessionId: z.string(),
+    turnId: z.string(),
+    delta: z.string(),
+    subagentId: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("section.delta"),
+    sessionId: z.string(),
+    sectionId: z.string(),
+    displayPath: z.string(),
+    delta: z.string(),
+    subagentId: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("section.updated"),
+    sessionId: z.string(),
+    section: ChatSectionSchema,
+  }),
+  z.object({
+    type: z.literal("section.pinned"),
+    sessionId: z.string(),
+    sectionPath: z.string(),
+    pinned: z.boolean(),
+  }),
+  z.object({
+    type: z.literal("tool.started"),
+    sessionId: z.string(),
+    tool: ToolRunInfoSchema,
+    subagentId: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("tool.output"),
+    sessionId: z.string(),
+    toolId: z.string(),
+    chunk: z.string(),
+    subagentId: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("tool.backgrounded"),
+    sessionId: z.string(),
+    toolId: z.string(),
+    logPath: z.string(),
+    subagentId: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("tool.finished"),
+    sessionId: z.string(),
+    tool: ToolRunInfoSchema,
+    subagentId: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("subagent.spawned"),
+    sessionId: z.string(),
+    subagentId: z.string(),
+    model: z.string(),
+    prompt: z.string(),
+  }),
+  z.object({
+    type: z.literal("subagent.finished"),
+    sessionId: z.string(),
+    subagentId: z.string(),
+    summary: z.string(),
+    error: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("terminal.data"),
+    sessionId: z.string(),
+    terminalId: z.string(),
+    data: z.string(),
+  }),
+  z.object({
+    type: z.literal("terminal.exit"),
+    sessionId: z.string(),
+    terminalId: z.string(),
+    exitCode: z.number().nullable(),
+  }),
+  z.object({
+    type: z.literal("compaction.started"),
+    sessionId: z.string(),
+  }),
+  z.object({
+    type: z.literal("compaction.finished"),
+    sessionId: z.string(),
+    compactedEntries: z.number(),
+    summaryPreview: z.string(),
+  }),
+  z.object({
+    type: z.literal("note.injected"),
+    sessionId: z.string(),
+    note: z.string(),
+  }),
+]);
+export type DaemonEvent = z.infer<typeof DaemonEventSchema>;
+
+export const RpcNotificationSchema = z.object({
+  jsonrpc: z.literal("2.0"),
+  method: z.literal("event"),
+  params: DaemonEventSchema,
+});
+export type RpcNotification = z.infer<typeof RpcNotificationSchema>;

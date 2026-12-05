@@ -1,0 +1,340 @@
+import { spawn, type Subprocess } from "bun";
+import type { ModelInfo, UsageLimit } from "@teacode/protocol";
+import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "./types.ts";
+
+interface JsonRpcMessage {
+  jsonrpc?: "2.0";
+  id?: number | string;
+  method?: string;
+  params?: Record<string, unknown>;
+  result?: Record<string, unknown>;
+  error?: { code: number; message: string; data?: unknown };
+}
+
+/**
+ * Official Agent Client Protocol (ACP) stdio client for Google Antigravity (`agy acp`).
+ * Uses the sanctioned `agy acp` interface and extracts model catalog & usage limits.
+ */
+export class AgyAcpClient {
+  private proc: Subprocess<"pipe", "pipe", "pipe"> | null = null;
+  private nextId = 1;
+  private pending = new Map<
+    number,
+    { resolve: (val: Record<string, unknown>) => void; reject: (err: Error) => void }
+  >();
+  private notificationHandlers = new Set<(method: string, params: Record<string, unknown>) => void>();
+  private readLoopStarted = false;
+  private initialized = false;
+  private lastUsageLimits: UsageLimit[] = [];
+
+  constructor(private readonly agyBinary = "agy") {}
+
+  async start(): Promise<void> {
+    if (this.proc) return;
+    this.proc = spawn([this.agyBinary, "acp"], {
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    this.startReadLoop();
+
+    if (!this.initialized) {
+      await this.request("initialize", {
+        protocolVersion: 1,
+        clientCapabilities: {
+          fs: { readTextFile: false, writeTextFile: false },
+          terminal: false,
+        },
+        clientInfo: { name: "teacode", version: "0.1.0" },
+      });
+      this.initialized = true;
+    }
+  }
+
+  private startReadLoop(): void {
+    if (this.readLoopStarted || !this.proc) return;
+    this.readLoopStarted = true;
+
+    const reader = this.proc.stdout.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+
+    (async () => {
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          let nl: number;
+          while ((nl = buffer.indexOf("\n")) !== -1) {
+            const line = buffer.slice(0, nl).trim();
+            buffer = buffer.slice(nl + 1);
+            if (!line) continue;
+            try {
+              const msg = JSON.parse(line) as JsonRpcMessage;
+              this.handleMessage(msg);
+            } catch {
+              // Ignore non-JSON log lines
+            }
+          }
+        }
+      } catch {
+        // Process exited
+      } finally {
+        for (const [, waiter] of this.pending) {
+          waiter.reject(new Error("agy acp process closed"));
+        }
+        this.pending.clear();
+        this.proc = null;
+        this.initialized = false;
+        this.readLoopStarted = false;
+      }
+    })();
+  }
+
+  private handleMessage(msg: JsonRpcMessage): void {
+    if (msg.id !== undefined && (msg.result !== undefined || msg.error !== undefined)) {
+      const waiter = this.pending.get(Number(msg.id));
+      if (!waiter) return;
+      this.pending.delete(Number(msg.id));
+      if (msg.error) {
+        waiter.reject(new Error(`ACP error ${msg.error.code}: ${msg.error.message}`));
+      } else {
+        waiter.resolve(msg.result ?? {});
+      }
+      return;
+    }
+
+    if (msg.method && msg.params) {
+      this.extractUsageLimits(msg.params);
+      for (const handler of this.notificationHandlers) {
+        handler(msg.method, msg.params);
+      }
+    }
+  }
+
+  private extractUsageLimits(payload: Record<string, unknown>): void {
+    const meta = (payload._meta ?? payload.meta ?? payload) as Record<string, unknown>;
+    const rawLimits = (meta.usageLimits ?? meta.quotas ?? meta.limits) as unknown;
+    if (!Array.isArray(rawLimits)) return;
+
+    const parsed: UsageLimit[] = [];
+    for (const item of rawLimits) {
+      if (!item || typeof item !== "object") continue;
+      const obj = item as Record<string, unknown>;
+      parsed.push({
+        label: String(obj.label ?? obj.model ?? obj.name ?? "Gemini"),
+        used: typeof obj.used === "number" ? obj.used : undefined,
+        limit: typeof obj.limit === "number" ? obj.limit : undefined,
+        remainingPercent:
+          typeof obj.remainingPercent === "number"
+            ? obj.remainingPercent
+            : typeof obj.remainingFraction === "number"
+              ? Math.round(obj.remainingFraction * 100)
+              : undefined,
+        resetsAt: typeof obj.resetsAt === "string" ? obj.resetsAt : undefined,
+      });
+    }
+    if (parsed.length > 0) {
+      this.lastUsageLimits = parsed;
+    }
+  }
+
+  getUsageLimits(): UsageLimit[] {
+    return [...this.lastUsageLimits];
+  }
+
+  async request(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs = 15_000,
+  ): Promise<Record<string, unknown>> {
+    if (!this.proc) await this.start();
+    const id = this.nextId++;
+    const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n";
+
+    return new Promise<Record<string, unknown>>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`ACP request '${method}' timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      this.pending.set(id, {
+        resolve: (val) => {
+          clearTimeout(timer);
+          this.extractUsageLimits(val);
+          resolve(val);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
+
+      this.proc!.stdin.write(payload);
+    });
+  }
+
+  onNotification(handler: (method: string, params: Record<string, unknown>) => void): () => void {
+    this.notificationHandlers.add(handler);
+    return () => this.notificationHandlers.delete(handler);
+  }
+
+  async probeModels(cwd = process.cwd()): Promise<{ models: ModelInfo[]; usageLimits: UsageLimit[] }> {
+    await this.start();
+    const res = await this.request("session/new", { cwd, mcpServers: [] }, 8_000);
+    const modelsBlock = res.models as
+      | { availableModels?: Array<{ modelId: string; name?: string; description?: string }> }
+      | undefined;
+
+    const detected: ModelInfo[] = [];
+    if (modelsBlock?.availableModels && Array.isArray(modelsBlock.availableModels)) {
+      for (const m of modelsBlock.availableModels) {
+        detected.push({
+          id: m.modelId,
+          provider: "agy",
+          transport: "agy-acp",
+          displayName: m.name ?? m.modelId,
+          agentAlias: "Gemini",
+          contextWindow: 1_000_000,
+          supportsReasoning: true,
+          defaultReasoning: "medium",
+          supportsPromptCache: true,
+          usageLimits: this.lastUsageLimits.length > 0 ? this.lastUsageLimits : undefined,
+        });
+      }
+    }
+
+    return { models: detected, usageLimits: this.getUsageLimits() };
+  }
+
+  stop(): void {
+    if (this.proc) {
+      this.proc.kill();
+      this.proc = null;
+      this.initialized = false;
+      this.readLoopStarted = false;
+    }
+  }
+}
+
+/**
+ * Streams turns through `agy acp` using the official Agent Client Protocol.
+ */
+export class AgyAcpProviderAdapter implements ModelProviderAdapter {
+  constructor(private readonly client: AgyAcpClient) {}
+
+  async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+    await this.client.start();
+    const sessionRes = await this.client.request("session/new", {
+      cwd: req.cwd ?? process.cwd(),
+      mcpServers: [],
+    });
+    const acpSessionId = String(sessionRes.sessionId ?? "");
+
+    if (acpSessionId && req.model.id) {
+      await this.client
+        .request("session/set_model", { sessionId: acpSessionId, modelId: req.model.id }, 5_000)
+        .catch(() => {
+          // Some ACP servers set model via configOptions or default
+        });
+    }
+
+    // Build prompt text from the latest user/note context
+    const lastUser = [...req.messages].reverse().find((m) => m.role === "user");
+    const promptText = lastUser && lastUser.role === "user" ? lastUser.content : "";
+
+    const queue: StreamChunk[] = [];
+    let notify: (() => void) | null = null;
+    let finished = false;
+
+    const push = (chunk: StreamChunk) => {
+      queue.push(chunk);
+      if (notify) {
+        const fn = notify;
+        notify = null;
+        fn();
+      }
+    };
+
+    const unsub = this.client.onNotification((method, params) => {
+      if (method !== "session/update") return;
+      if (params.sessionId && params.sessionId !== acpSessionId) return;
+      const update = (params.update ?? params) as Record<string, unknown>;
+      const kind = String(update.sessionUpdate ?? update.type ?? "");
+
+      if (kind === "agent_message_chunk") {
+        const content = update.content as { text?: string } | undefined;
+        if (content?.text) push({ type: "text_delta", delta: content.text });
+      } else if (kind === "agent_thought_chunk") {
+        const content = update.content as { text?: string } | undefined;
+        if (content?.text) push({ type: "thinking_delta", delta: content.text });
+      }
+    });
+
+    const onAbort = () => {
+      if (acpSessionId) {
+        void this.client.request("session/cancel", { sessionId: acpSessionId }, 3_000).catch(() => {});
+      }
+    };
+    req.signal?.addEventListener("abort", onAbort, { once: true });
+
+    const promptPromise = this.client
+      .request(
+        "session/prompt",
+        {
+          sessionId: acpSessionId,
+          prompt: [{ type: "text", text: promptText }],
+        },
+        300_000,
+      )
+      .then((res) => {
+        const usage = (res.usage ?? {}) as Record<string, number>;
+        const inputTokens = usage.inputTokens ?? 0;
+        const outputTokens = usage.outputTokens ?? 0;
+        const cacheReadTokens = usage.cacheReadTokens ?? 0;
+        const cacheWriteTokens = usage.cacheWriteTokens ?? 0;
+        const totalIn = inputTokens + cacheReadTokens;
+        push({
+          type: "usage",
+          cacheStats: {
+            inputTokens,
+            outputTokens,
+            cacheReadTokens,
+            cacheWriteTokens,
+            cacheHitRate: totalIn > 0 ? cacheReadTokens / totalIn : 0,
+          },
+          usageLimits: this.client.getUsageLimits(),
+        });
+        push({ type: "done", stopReason: String(res.stopReason ?? "end_turn") });
+      })
+      .catch((err: unknown) => {
+        push({ type: "error", message: err instanceof Error ? err.message : String(err) });
+      })
+      .finally(() => {
+        finished = true;
+        unsub();
+        req.signal?.removeEventListener("abort", onAbort);
+        if (notify) {
+          const fn = notify;
+          notify = null;
+          fn();
+        }
+      });
+
+    while (!finished || queue.length > 0) {
+      if (queue.length === 0) {
+        await new Promise<void>((r) => {
+          notify = r;
+        });
+      }
+      while (queue.length > 0) {
+        yield queue.shift()!;
+      }
+    }
+
+    await promptPromise;
+  }
+}

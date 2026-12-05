@@ -1,0 +1,281 @@
+import type { Server, ServerWebSocket } from "bun";
+import {
+  RpcMethods,
+  RpcRequestSchema,
+  type DaemonEvent,
+  type RpcMethodName,
+  type RpcResponse,
+} from "@teacode/protocol";
+import type { SessionEngine } from "../engine/session-engine.ts";
+
+interface ClientState {
+  subscribedSessions: Set<string>;
+}
+
+export interface RpcServerOptions {
+  port?: number;
+  hostname?: string;
+}
+
+export class DaemonRpcServer {
+  private server: Server<ClientState> | null = null;
+  private readonly clients = new Set<ServerWebSocket<ClientState>>();
+  private unsubscribeEngine: (() => void) | null = null;
+
+  constructor(
+    private readonly engine: SessionEngine,
+    private readonly opts: RpcServerOptions = {},
+  ) {}
+
+  start(): { port: number; url: string } {
+    const port = this.opts.port ?? Number(process.env.TEACODE_PORT ?? 4789);
+    const hostname = this.opts.hostname ?? process.env.TEACODE_HOST ?? "127.0.0.1";
+
+    this.unsubscribeEngine = this.engine.onEvent((event) => {
+      this.broadcastEvent(event);
+    });
+
+    this.server = Bun.serve<ClientState>({
+      port,
+      hostname,
+      fetch(req, server) {
+        const url = new URL(req.url);
+        if (url.pathname === "/health") {
+          return Response.json({ ok: true, service: "teacode-daemon" });
+        }
+        if (server.upgrade(req, { data: { subscribedSessions: new Set<string>() } })) {
+          return undefined;
+        }
+        return new Response("teacode daemon — connect via WebSocket", { status: 200 });
+      },
+      websocket: {
+        open: (ws) => {
+          this.clients.add(ws);
+        },
+        close: (ws) => {
+          this.clients.delete(ws);
+        },
+        message: async (ws, message) => {
+          const text = typeof message === "string" ? message : new TextDecoder().decode(message);
+          await this.handleMessage(ws, text);
+        },
+      },
+    });
+
+    const boundPort = this.server.port ?? port;
+    return { port: boundPort, url: `ws://${hostname}:${boundPort}` };
+  }
+
+  private broadcastEvent(event: DaemonEvent): void {
+    const payload = JSON.stringify({
+      jsonrpc: "2.0",
+      method: "event",
+      params: event,
+    });
+
+    const eventSessionId = "sessionId" in event ? event.sessionId : event.session.id;
+
+    for (const ws of this.clients) {
+      // Broadcast session.updated globally (for sidebar); scope other events to subscribers
+      if (
+        event.type === "session.updated" ||
+        ws.data.subscribedSessions.size === 0 ||
+        ws.data.subscribedSessions.has(eventSessionId)
+      ) {
+        ws.send(payload);
+      }
+    }
+  }
+
+  private async handleMessage(ws: ServerWebSocket<ClientState>, raw: string): Promise<void> {
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(raw);
+    } catch {
+      ws.send(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 0,
+          error: { code: -32700, message: "Parse error" },
+        } satisfies RpcResponse),
+      );
+      return;
+    }
+
+    const reqParsed = RpcRequestSchema.safeParse(parsedJson);
+    if (!reqParsed.success) {
+      ws.send(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 0,
+          error: { code: -32600, message: "Invalid JSON-RPC request" },
+        } satisfies RpcResponse),
+      );
+      return;
+    }
+
+    const req = reqParsed.data;
+    const method = req.method as RpcMethodName;
+    const schema = RpcMethods[method];
+
+    if (!schema) {
+      ws.send(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: req.id,
+          error: { code: -32601, message: `Method not found: ${req.method}` },
+        } satisfies RpcResponse),
+      );
+      return;
+    }
+
+    const paramsParsed = schema.safeParse(req.params ?? {});
+    if (!paramsParsed.success) {
+      ws.send(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: req.id,
+          error: {
+            code: -32602,
+            message: "Invalid params",
+            data: paramsParsed.error.flatten(),
+          },
+        } satisfies RpcResponse),
+      );
+      return;
+    }
+
+    try {
+      const result = await this.dispatch(ws, method, paramsParsed.data);
+      ws.send(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: req.id,
+          result,
+        } satisfies RpcResponse),
+      );
+    } catch (err: unknown) {
+      ws.send(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: req.id,
+          error: {
+            code: -32000,
+            message: err instanceof Error ? err.message : String(err),
+          },
+        } satisfies RpcResponse),
+      );
+    }
+  }
+
+  private async dispatch(
+    ws: ServerWebSocket<ClientState>,
+    method: RpcMethodName,
+    params: Record<string, unknown>,
+  ): Promise<unknown> {
+    switch (method) {
+      case "session.create":
+        return this.engine.createSession(params as { cwd?: string; title?: string });
+      case "session.list":
+        return this.engine.listSessions(params.query as string | undefined);
+      case "session.get":
+        return this.engine.getSession(params.id as string);
+      case "session.delete":
+        await this.engine.deleteSession(params.id as string);
+        return { ok: true };
+      case "session.resume":
+        return this.engine.resumeSession(params.id as string);
+      case "session.subscribe":
+        ws.data.subscribedSessions.add(params.id as string);
+        return { ok: true };
+      case "session.unsubscribe":
+        ws.data.subscribedSessions.delete(params.id as string);
+        return { ok: true };
+      case "chat.send": {
+        // Fire-and-forget turn execution so RPC returns immediately while events stream
+        void this.engine.sendMessage(
+          params as { sessionId: string; text: string; mentions?: []; cwd?: string },
+        ).catch(() => {});
+        return { accepted: true };
+      }
+      case "chat.stop":
+        return {
+          stopped: this.engine.stopSession(
+            params.sessionId as string,
+            params.subagentId as string | undefined,
+          ),
+        };
+      case "section.pin":
+        await this.engine.pinSection(params.sessionId as string, params.sectionPath as string);
+        return { ok: true };
+      case "section.unpin":
+        await this.engine.unpinSection(params.sessionId as string, params.sectionPath as string);
+        return { ok: true };
+      case "section.toggleCheckbox":
+        return {
+          ok: await this.engine.toggleCheckbox(
+            params.sessionId as string,
+            params.sectionPath as string,
+            params.line as number,
+            params.checked as boolean,
+          ),
+        };
+      case "action.runScript":
+        await this.engine.runScriptAction(params.sessionId as string, params.scriptPath as string);
+        return { ok: true };
+      case "terminal.open": {
+        const sessionId = params.sessionId as string;
+        const opened = this.engine.shells.openTerminal({
+          sessionId,
+          shellId: params.shellId as string | undefined,
+          cwd: params.cwd as string | undefined,
+          onData: (data) => {
+            this.broadcastEvent({
+              type: "terminal.data",
+              sessionId,
+              terminalId: opened.terminalId,
+              data,
+            });
+          },
+          onExit: (exitCode) => {
+            this.broadcastEvent({
+              type: "terminal.exit",
+              sessionId,
+              terminalId: opened.terminalId,
+              exitCode,
+            });
+          },
+        });
+        return opened;
+      }
+      case "terminal.input":
+        return {
+          ok: this.engine.shells.writeTerminalInput(
+            params.terminalId as string,
+            params.data as string,
+          ),
+        };
+      case "terminal.resize":
+        return { ok: true };
+      case "terminal.close":
+        return { ok: this.engine.shells.killProcess(params.terminalId as string) };
+      case "models.list":
+        return this.engine.registry.detect(Boolean(params.refresh));
+      case "compaction.run":
+        return this.engine.compactSession(
+          params.sessionId as string,
+          params.instructions as string | undefined,
+        );
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.unsubscribeEngine?.();
+    this.unsubscribeEngine = null;
+    if (this.server) {
+      this.server.stop(true);
+      this.server = null;
+    }
+    this.clients.clear();
+  }
+}
