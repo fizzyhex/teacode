@@ -5,8 +5,11 @@ import type {
   CacheStats,
   ChatSection,
   Mention,
+  ReasoningLevel,
   SessionDetail,
   SessionSummary,
+  SubagentDetail,
+  SubagentStatus,
   ToolRunInfo,
 } from "@teacode/protocol";
 import {
@@ -28,7 +31,9 @@ export type SessionLogEntry =
       timestamp: string;
       type: "user";
       text: string;
+      agentText?: string;
       mentions: Mention[];
+      sender?: "user" | "parent";
     }
   | {
       id: string;
@@ -89,11 +94,25 @@ export interface SessionMeta {
   pinnedSections: string[];
   activeAgents: Mention[];
   delegateUnlocked: boolean;
+  delegateTipSent?: boolean;
   checkboxTipSent: boolean;
   nextResponseSeq: number;
   lastCacheStats?: CacheStats;
   /** Non-null if a turn was in flight when the daemon last persisted state */
   inFlightTurnId?: string | null;
+}
+
+export interface SubagentMeta {
+  id: string;
+  sessionId: string;
+  title: string;
+  model: string;
+  displayName?: string;
+  effort?: ReasoningLevel;
+  prompt: string;
+  status: SubagentStatus;
+  createdAt: string;
+  finishedAt?: string;
 }
 
 export class SessionStore {
@@ -142,6 +161,65 @@ export class SessionStore {
     await mkdir(chatDir, { recursive: true });
     await mkdir(tmpDir, { recursive: true });
     return chatDir;
+  }
+
+  async saveSubagentMeta(meta: SubagentMeta): Promise<void> {
+    const dir = getSessionChatDir(this.paths, meta.sessionId, meta.id);
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "meta.json"), JSON.stringify(meta, null, 2), "utf8");
+  }
+
+  async loadSubagentMeta(sessionId: string, subagentId: string): Promise<SubagentMeta | null> {
+    const metaPath = join(getSessionChatDir(this.paths, sessionId, subagentId), "meta.json");
+    try {
+      const raw = await readFile(metaPath, "utf8");
+      return JSON.parse(raw) as SubagentMeta;
+    } catch {
+      return null;
+    }
+  }
+
+  async listSubagentDetails(sessionId: string, allSections: ChatSection[]): Promise<SubagentDetail[]> {
+    const dir = getSessionChatDir(this.paths, sessionId);
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    const out: SubagentDetail[] = [];
+
+    for (const ent of entries) {
+      if (!ent.isDirectory() || !ent.name.startsWith("sub-")) continue;
+      const subagentId = ent.name.slice(4);
+      const subMeta = await this.loadSubagentMeta(sessionId, subagentId);
+      if (!subMeta) continue;
+      const subLog = await this.readLog(sessionId, subagentId);
+      const subTools = this.reconstructTools(subLog);
+      const subMessages = subLog
+        .filter((e): e is Extract<SessionLogEntry, { type: "user" }> => e.type === "user")
+        .map((e) => ({
+          id: e.id,
+          text: e.text,
+          mentions: e.mentions,
+          timestamp: e.timestamp,
+          sender: e.sender,
+        }));
+      const subSections = allSections.filter((s) => s.subagentId === subagentId);
+      out.push({
+        id: subMeta.id,
+        sessionId: subMeta.sessionId,
+        title: subMeta.title,
+        model: subMeta.model,
+        displayName: subMeta.displayName,
+        effort: subMeta.effort,
+        prompt: subMeta.prompt,
+        status: subMeta.status,
+        createdAt: subMeta.createdAt,
+        finishedAt: subMeta.finishedAt,
+        messages: subMessages,
+        sections: subSections,
+        tools: subTools,
+      });
+    }
+
+    out.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    return out;
   }
 
   async saveMeta(meta: SessionMeta): Promise<void> {
@@ -221,7 +299,9 @@ export class SessionStore {
   ): Promise<SessionDetail | null> {
     const meta = await this.loadMeta(sessionId);
     if (!meta) return null;
-    const sections = await this.listSections(sessionId, meta.pinnedSections);
+    const allSections = await this.listSections(sessionId, meta.pinnedSections);
+    const sections = allSections.filter((s) => !s.subagentId);
+    const subagents = await this.listSubagentDetails(sessionId, allSections);
     const entries = await this.readLog(sessionId);
     const tools = this.reconstructTools(entries);
     const hasInterruptedWork =
@@ -240,6 +320,7 @@ export class SessionStore {
         text: e.text,
         mentions: e.mentions,
         timestamp: e.timestamp,
+        sender: e.sender,
       }));
 
     return {
@@ -247,6 +328,7 @@ export class SessionStore {
       messages,
       sections,
       tools,
+      subagents,
       hasInterruptedWork,
     };
   }

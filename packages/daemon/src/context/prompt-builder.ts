@@ -3,14 +3,15 @@ import type { CanonicalMessage, ToolDefinition } from "../models/types.ts";
 import { STATIC_SYSTEM_PROMPT } from "./system-prompt.ts";
 
 /**
- * Returns the strictly static minimal tool set (`shell` and `write`).
+ * Returns the strictly static minimal tool set (`bash`).
  * Keeping this array invariant guarantees 100% prompt-cache prefix stability.
  */
 export function buildToolDefinitions(): ToolDefinition[] {
   return [
     {
-      name: "shell",
-      description: "chain a bash command.",
+      name: "bash",
+      description:
+        "Run a bash command (or chained commands). The `teacode` (alias `tc`) CLI is on PATH; run `tc --help` for file/session tools.",
       parameters: {
         type: "object",
         properties: {
@@ -20,28 +21,14 @@ export function buildToolDefinitions(): ToolDefinition[] {
           },
           yield: {
             type: "number",
-            description: "max time in seconds you'll wait for this to finish - pick 0 to run it in the background.",
+            description: "Maximum seconds you'll wait for this to finish - pick 0 to run it in the background.",
           },
           title: {
             type: "string",
-            description: "why? 2-12 words.",
+            description: "Why? 2-12 words.",
           },
         },
         required: ["command", "yield", "title"],
-      },
-    },
-    {
-      name: "write",
-      description: "responds in markdown to the user.",
-      parameters: {
-        type: "object",
-        properties: {
-          content: {
-            type: "string",
-            description: "Markdown content to write to the next chat section file.",
-          },
-        },
-        required: ["content"],
       },
     },
   ];
@@ -82,11 +69,12 @@ export function buildMessagesFromLog(entries: SessionLogEntry[]): {
     if (e.type === "user") {
       // Merge with any preceding pending <note> user turn to preserve strict alternation
       // and ensure single-turn transports (like ACP) receive both notes and the prompt.
+      const text = e.agentText ?? e.text;
       const prev = messages[messages.length - 1];
       if (prev && prev.role === "user") {
-        prev.content = `${prev.content}\n\n${e.text}`;
+        prev.content = `${prev.content}\n\n${text}`;
       } else {
-        messages.push({ role: "user", content: e.text });
+        messages.push({ role: "user", content: text });
       }
     } else if (e.type === "note") {
       // Notes are appended as user messages (or merged if immediately following a user message)

@@ -35,13 +35,84 @@ export class DaemonRpcServer {
       this.broadcastEvent(event);
     });
 
+    const engine = this.engine;
     this.server = Bun.serve<ClientState>({
       port,
       hostname,
-      fetch(req, server) {
+      async fetch(req, server) {
         const url = new URL(req.url);
         if (url.pathname === "/health") {
           return Response.json({ ok: true, service: "teacode-daemon" });
+        }
+        if (req.method === "POST" && url.pathname.startsWith("/api/")) {
+          try {
+            const body = (await req.json()) as Record<string, unknown>;
+            if (url.pathname === "/api/tool-event") {
+              const info = await engine.reportCliToolEvent({
+                sessionId: String(body.sessionId ?? ""),
+                subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
+                parentToolId: typeof body.parentToolId === "string" ? body.parentToolId : undefined,
+                tool: String(body.tool ?? "tool"),
+                title: String(body.title ?? ""),
+                status: (body.status === "failed" || body.status === "running" ? body.status : "completed"),
+                path: typeof body.path === "string" ? body.path : undefined,
+                diff: typeof body.diff === "string" ? body.diff : undefined,
+                addedLines: typeof body.addedLines === "number" ? body.addedLines : undefined,
+                removedLines: typeof body.removedLines === "number" ? body.removedLines : undefined,
+                lineRange: typeof body.lineRange === "string" ? body.lineRange : undefined,
+                detail: typeof body.detail === "string" ? body.detail : undefined,
+                imagePath: typeof body.imagePath === "string" ? body.imagePath : undefined,
+                output: typeof body.output === "string" ? body.output : undefined,
+              });
+              return Response.json({ ok: true, id: info.id });
+            }
+            if (url.pathname === "/api/notify") {
+              await engine.notifyAgent({
+                sessionId: String(body.sessionId ?? ""),
+                message: String(body.message ?? ""),
+                subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
+                parentToolId: typeof body.parentToolId === "string" ? body.parentToolId : undefined,
+              });
+              return Response.json({ ok: true });
+            }
+            if (url.pathname === "/api/user-send") {
+              const result = await engine.sendUserMessage({
+                sessionId: String(body.sessionId ?? ""),
+                content: String(body.content ?? ""),
+                subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
+                parentToolId: typeof body.parentToolId === "string" ? body.parentToolId : undefined,
+              });
+              return Response.json({ ok: true, ...result });
+            }
+            if (url.pathname === "/api/bash") {
+              const result = await engine.runBashFromMcp({
+                sessionId: String(body.sessionId ?? ""),
+                command: String(body.command ?? ""),
+                yieldSeconds: Number(body.yield ?? 10),
+                title: String(body.title ?? "Run bash command"),
+                subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
+              });
+              return Response.json(result);
+            }
+            if (url.pathname === "/api/delegate") {
+              const result = await engine.delegateSubagent({
+                sessionId: String(body.sessionId ?? ""),
+                prompt: String(body.prompt ?? ""),
+                model: typeof body.model === "string" ? body.model : undefined,
+                effort: typeof body.effort === "string" ? body.effort : undefined,
+                title: typeof body.title === "string" ? body.title : undefined,
+                subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
+                parentToolId: typeof body.parentToolId === "string" ? body.parentToolId : undefined,
+              });
+              return Response.json(result);
+            }
+            return Response.json({ error: `Unknown API route: ${url.pathname}` }, { status: 404 });
+          } catch (err) {
+            return Response.json(
+              { error: err instanceof Error ? err.message : String(err) },
+              { status: 500 },
+            );
+          }
         }
         if (server.upgrade(req, { data: { subscribedSessions: new Set<string>() } })) {
           return undefined;
@@ -63,6 +134,7 @@ export class DaemonRpcServer {
     });
 
     const boundPort = this.server.port ?? port;
+    this.engine.setDaemonHttpUrl(`http://${hostname}:${boundPort}`);
     return { port: boundPort, url: `ws://${hostname}:${boundPort}` };
   }
 
@@ -199,7 +271,7 @@ export class DaemonRpcServer {
       case "chat.send": {
         // Fire-and-forget turn execution so RPC returns immediately while events stream
         void this.engine.sendMessage(
-          params as { sessionId: string; text: string; mentions?: []; cwd?: string | null },
+          params as { sessionId: string; text: string; mentions?: []; cwd?: string | null; subagentId?: string },
         ).catch(() => {});
         return { accepted: true };
       }
@@ -210,6 +282,11 @@ export class DaemonRpcServer {
             params.subagentId as string | undefined,
           ),
         };
+      case "subagent.close":
+        return this.engine.closeSubagent(
+          params.sessionId as string,
+          params.subagentId as string,
+        );
       case "section.pin":
         await this.engine.pinSection(params.sessionId as string, params.sectionPath as string);
         return { ok: true };

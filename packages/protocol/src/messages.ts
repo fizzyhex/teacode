@@ -79,6 +79,13 @@ export const ToolRunInfoSchema = z.object({
   command: z.string().optional(),
   logPath: z.string().optional(),
   imagePath: z.string().optional(),
+  parentToolId: z.string().optional(),
+  path: z.string().optional(),
+  diff: z.string().optional(),
+  addedLines: z.number().optional(),
+  removedLines: z.number().optional(),
+  lineRange: z.string().optional(),
+  detail: z.string().optional(),
   exitCode: z.number().nullable().optional(),
   startedAt: z.string(),
   finishedAt: z.string().optional(),
@@ -106,13 +113,35 @@ export const UserMessageSchema = z.object({
   text: z.string(),
   mentions: z.array(MentionSchema),
   timestamp: z.string(),
+  sender: z.enum(["user", "parent"]).optional(),
 });
 export type UserMessage = z.infer<typeof UserMessageSchema>;
+
+export const SubagentStatusSchema = z.enum(["running", "completed", "failed", "stopped"]);
+export type SubagentStatus = z.infer<typeof SubagentStatusSchema>;
+
+export const SubagentDetailSchema = z.object({
+  id: z.string(),
+  sessionId: z.string(),
+  title: z.string(),
+  model: z.string(),
+  displayName: z.string().optional(),
+  effort: ReasoningLevelSchema.optional(),
+  prompt: z.string(),
+  status: SubagentStatusSchema,
+  createdAt: z.string(),
+  finishedAt: z.string().optional(),
+  messages: z.array(UserMessageSchema).default([]),
+  sections: z.array(ChatSectionSchema).default([]),
+  tools: z.array(ToolRunInfoSchema).default([]),
+});
+export type SubagentDetail = z.infer<typeof SubagentDetailSchema>;
 
 export const SessionDetailSchema = SessionSummarySchema.extend({
   messages: z.array(UserMessageSchema),
   sections: z.array(ChatSectionSchema),
   tools: z.array(ToolRunInfoSchema),
+  subagents: z.array(SubagentDetailSchema).default([]),
   hasInterruptedWork: z.boolean(),
 });
 export type SessionDetail = z.infer<typeof SessionDetailSchema>;
@@ -179,10 +208,15 @@ export const RpcMethods = {
     text: z.string(),
     mentions: z.array(MentionSchema).default([]),
     cwd: z.string().nullable().optional(),
+    subagentId: z.string().optional(),
   }),
   "chat.stop": z.object({
     sessionId: z.string(),
     subagentId: z.string().optional(),
+  }),
+  "subagent.close": z.object({
+    sessionId: z.string(),
+    subagentId: z.string(),
   }),
   "section.pin": z.object({
     sessionId: z.string(),
@@ -254,6 +288,7 @@ export const DaemonEventSchema = z.discriminatedUnion("type", [
     type: z.literal("user.message"),
     sessionId: z.string(),
     message: UserMessageSchema,
+    subagentId: z.string().optional(),
   }),
   z.object({
     type: z.literal("turn.started"),
@@ -329,7 +364,10 @@ export const DaemonEventSchema = z.discriminatedUnion("type", [
     type: z.literal("subagent.spawned"),
     sessionId: z.string(),
     subagentId: z.string(),
+    title: z.string().optional(),
     model: z.string(),
+    displayName: z.string().optional(),
+    effort: ReasoningLevelSchema.optional(),
     prompt: z.string(),
   }),
   z.object({
@@ -337,6 +375,8 @@ export const DaemonEventSchema = z.discriminatedUnion("type", [
     sessionId: z.string(),
     subagentId: z.string(),
     summary: z.string(),
+    stopped: z.boolean().optional(),
+    closedByUser: z.boolean().optional(),
     error: z.string().optional(),
   }),
   z.object({

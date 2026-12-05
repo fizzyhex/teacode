@@ -1,12 +1,13 @@
 import { spawn, type Subprocess } from "bun";
 import { existsSync } from "node:fs";
 import { appendFile, mkdir, readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { ToolRunInfo } from "@teacode/protocol";
 import { getSessionTmpDir, resolveCwd, toDisplayPath } from "../storage/paths.ts";
 import type { SessionStore } from "../storage/session-store.ts";
 import { longToolResultNote, shellYieldNote } from "../context/system-prompt.ts";
+import { ensureTeacodeBinShims } from "./bin-shims.ts";
 
 export const MAX_INLINE_TOOL_OUTPUT = 2048;
 
@@ -129,11 +130,41 @@ export class ShellManager {
   private readonly active = new Map<string, ActiveProcess>();
   private readonly shell = resolveBashExecutable();
   private readonly powershell = resolvePowerShellExecutable();
+  private readonly binDir: string;
+  private daemonHttpUrl?: string;
 
   constructor(
     private readonly store: SessionStore,
     private readonly callbacks: ShellManagerCallbacks = {},
-  ) {}
+  ) {
+    this.binDir = ensureTeacodeBinShims(join(this.store.paths.tmpRoot, "bin"));
+  }
+
+  setDaemonHttpUrl(url: string): void {
+    this.daemonHttpUrl = url;
+  }
+
+  private buildChildEnv(extra: Record<string, string | undefined> = {}): Record<string, string> {
+    const env: Record<string, string> = {};
+    let existingPath = "";
+    for (const [k, v] of Object.entries(process.env)) {
+      if (v === undefined) continue;
+      if (k.toUpperCase() === "PATH") {
+        existingPath = existingPath ? `${existingPath}${delimiter}${v}` : v;
+      } else {
+        env[k] = v;
+      }
+    }
+    env.PATH = existingPath ? `${this.binDir}${delimiter}${existingPath}` : this.binDir;
+    env.TERM = "xterm-256color";
+    if (this.daemonHttpUrl) {
+      env.TEACODE_DAEMON_HTTP = this.daemonHttpUrl;
+    }
+    for (const [k, v] of Object.entries(extra)) {
+      if (v !== undefined) env[k] = v;
+    }
+    return env;
+  }
 
   getRunningCount(sessionId: string): number {
     let count = 0;
@@ -165,7 +196,7 @@ export class ShellManager {
     const info: ToolRunInfo = {
       id,
       sessionId: opts.sessionId,
-      tool: "shell",
+      tool: "bash",
       title: opts.title,
       status: "running",
       command: opts.command,
@@ -181,7 +212,11 @@ export class ShellManager {
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
-      env: { ...process.env, TERM: "xterm-256color" },
+      env: this.buildChildEnv({
+        TEACODE_SESSION_ID: opts.sessionId,
+        TEACODE_SUBAGENT_ID: opts.subagentId,
+        TEACODE_PARENT_TOOL_ID: id,
+      }),
     });
 
     const entry: ActiveProcess = {
@@ -364,7 +399,9 @@ export class ShellManager {
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
-      env: { ...process.env, TERM: "xterm-256color" },
+      env: this.buildChildEnv({
+        TEACODE_SESSION_ID: opts.sessionId,
+      }),
     });
 
     const entry: ActiveProcess = {
@@ -374,7 +411,7 @@ export class ShellManager {
       info: {
         id: terminalId,
         sessionId: opts.sessionId,
-        tool: "shell",
+        tool: "bash",
         title: "Interactive terminal",
         status: "running",
         startedAt: new Date().toISOString(),
@@ -449,7 +486,9 @@ export class ShellManager {
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
-      env: { ...process.env, TERM: "xterm-256color" },
+      env: this.buildChildEnv({
+        TEACODE_SESSION_ID: opts.sessionId,
+      }),
     });
 
     const entry: ActiveProcess = {

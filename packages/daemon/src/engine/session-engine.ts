@@ -20,6 +20,8 @@ import { ModelRegistry } from "../models/registry.ts";
 import { buildMessagesFromLog, buildToolDefinitions } from "../context/prompt-builder.ts";
 import { planCompaction, summarizeEntries } from "../context/compaction.ts";
 import {
+  delegateHelpNote,
+  formatNote,
   interruptedToolsNote,
   sectionPinnedNote,
   sectionUnpinnedNote,
@@ -41,6 +43,8 @@ export class SessionEngine {
   private readonly listeners = new Set<EventListener>();
   private readonly activeTurns = new Map<string, AbortController>();
   private readonly activeSubagents = new Map<string, Set<string>>();
+  private readonly activeModels = new Map<string, { model: ModelInfo; reasoning: ReasoningLevel }>();
+  private readonly closedSubagents = new Set<string>();
 
   constructor(opts: { store?: SessionStore; registry?: ModelRegistry } = {}) {
     this.store = opts.store ?? new SessionStore();
@@ -85,6 +89,140 @@ export class SessionEngine {
   onEvent(listener: EventListener): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  setDaemonHttpUrl(url: string): void {
+    this.shells.setDaemonHttpUrl(url);
+    this.registry.setDaemonHttpUrl(url);
+  }
+
+  async reportCliToolEvent(opts: {
+    sessionId: string;
+    subagentId?: string;
+    parentToolId?: string;
+    tool: string;
+    title: string;
+    status: "running" | "completed" | "failed";
+    path?: string;
+    diff?: string;
+    addedLines?: number;
+    removedLines?: number;
+    lineRange?: string;
+    detail?: string;
+    imagePath?: string;
+    output?: string;
+  }): Promise<ToolRunInfo> {
+    const id = `tc-${randomUUID().slice(0, 8)}`;
+    const tmpDir = getSessionTmpDir(this.store.paths, opts.sessionId, opts.subagentId);
+    await mkdir(tmpDir, { recursive: true });
+    const logPath = join(tmpDir, `${id}.log`);
+    const logDisplayPath = toDisplayPath(this.store.paths, logPath);
+    if (opts.output) {
+      await writeFile(logPath, opts.output, "utf8").catch(() => {});
+    }
+
+    const now = new Date().toISOString();
+    const info: ToolRunInfo = {
+      id,
+      sessionId: opts.sessionId,
+      tool: opts.tool,
+      title: opts.title,
+      status: opts.status,
+      command: opts.path,
+      logPath: logDisplayPath,
+      imagePath: opts.imagePath,
+      parentToolId: opts.parentToolId,
+      path: opts.path,
+      diff: opts.diff,
+      addedLines: opts.addedLines,
+      removedLines: opts.removedLines,
+      lineRange: opts.lineRange,
+      detail: opts.detail,
+      exitCode: opts.status === "failed" ? 1 : 0,
+      startedAt: now,
+      finishedAt: now,
+    };
+
+    await this.store.appendLog(opts.sessionId, { type: "tool_state", tool: info }, opts.subagentId);
+    this.emit({ type: "tool.finished", sessionId: opts.sessionId, tool: info, subagentId: opts.subagentId });
+    return info;
+  }
+
+  async notifyAgent(opts: {
+    sessionId: string;
+    message: string;
+    subagentId?: string;
+    parentToolId?: string;
+  }): Promise<void> {
+    const preview = opts.message.split(/\r?\n/)[0]?.trim().slice(0, 80) || "Agent notification";
+    await this.reportCliToolEvent({
+      sessionId: opts.sessionId,
+      subagentId: opts.subagentId,
+      parentToolId: opts.parentToolId,
+      tool: "notify",
+      title: preview,
+      status: "completed",
+      detail: preview,
+      output: opts.message,
+    });
+    await this.injectNote(opts.sessionId, formatNote(opts.message), opts.subagentId);
+    const turnKey = opts.subagentId ? `${opts.sessionId}:${opts.subagentId}` : opts.sessionId;
+    if (!this.activeTurns.has(turnKey)) {
+      void this.runAgentLoop(opts.sessionId, { subagentId: opts.subagentId }).catch(() => {});
+    }
+  }
+
+  async sendUserMessage(opts: {
+    sessionId: string;
+    content: string;
+    subagentId?: string;
+    parentToolId?: string;
+  }): Promise<{ toolResultText: string; displayPath: string }> {
+    const meta = await this.store.loadMeta(opts.sessionId);
+    const agentId = meta?.activeAgents[0]?.agent ?? "Agent";
+    const res = await executeWriteTool({
+      store: this.store,
+      sessionId: opts.sessionId,
+      content: opts.content,
+      agentId,
+      subagentId: opts.subagentId,
+    });
+    this.emit({ type: "section.updated", sessionId: opts.sessionId, section: res.section });
+    const preview = opts.content.split(/\r?\n/)[0]?.trim().slice(0, 80) || "Message sent to user";
+    await this.reportCliToolEvent({
+      sessionId: opts.sessionId,
+      subagentId: opts.subagentId,
+      parentToolId: opts.parentToolId,
+      tool: "user_send",
+      title: preview,
+      status: "completed",
+      path: res.section.displayPath,
+      detail: `${opts.content.length} chars`,
+      output: opts.content,
+    });
+    return { toolResultText: res.toolResultText, displayPath: res.section.displayPath };
+  }
+
+  async runBashFromMcp(opts: {
+    sessionId: string;
+    command: string;
+    yieldSeconds: number;
+    title: string;
+    subagentId?: string;
+  }): Promise<{ outputForAgent: string; isError: boolean }> {
+    const meta = await this.store.loadMeta(opts.sessionId);
+    const res = await this.shells.runShell({
+      sessionId: opts.sessionId,
+      command: opts.command,
+      yieldSeconds: Number.isFinite(opts.yieldSeconds) ? opts.yieldSeconds : 10,
+      title: opts.title || "Run bash command",
+      cwd: meta?.cwd,
+      subagentId: opts.subagentId,
+    });
+    return {
+      outputForAgent: res.outputForAgent,
+      isError: res.tool.status === "failed",
+    };
   }
 
   private emit(event: DaemonEvent): void {
@@ -266,10 +404,68 @@ export class SessionEngine {
     text: string;
     mentions?: Mention[];
     cwd?: string | null;
+    subagentId?: string;
   }): Promise<void> {
     const meta = await this.store.loadMeta(opts.sessionId);
     if (!meta) throw new Error(`Session ${opts.sessionId} not found`);
     this.watcher.watchSession(opts.sessionId);
+    await this.registry.detect();
+
+    if (opts.subagentId) {
+      const subMeta = await this.store.loadSubagentMeta(opts.sessionId, opts.subagentId);
+      const mergedMentions = this.mergeMentions(opts.text, opts.mentions ?? []);
+      const agentText = this.formatAgentFacingText(opts.text, opts.mentions ?? [], mergedMentions);
+      const userEntry = await this.store.appendLog(
+        opts.sessionId,
+        {
+          type: "user",
+          text: opts.text,
+          agentText,
+          mentions: mergedMentions,
+          sender: "user",
+        },
+        opts.subagentId,
+      );
+
+      this.emit({
+        type: "user.message",
+        sessionId: opts.sessionId,
+        subagentId: opts.subagentId,
+        message: {
+          id: userEntry.id,
+          text: opts.text,
+          mentions: mergedMentions,
+          timestamp: userEntry.timestamp,
+          sender: "user",
+        },
+      });
+
+      const resolvedSub =
+        (mergedMentions[0] ? this.registry.resolveMention(mergedMentions[0]) : null) ??
+        (subMeta ? this.resolveDelegateTarget(opts.sessionId, subMeta.model, subMeta.effort) : null);
+
+      if (subMeta) {
+        subMeta.status = "running";
+        subMeta.finishedAt = undefined;
+        await this.store.saveSubagentMeta(subMeta);
+      }
+
+      await this.runAgentLoop(opts.sessionId, {
+        subagentId: opts.subagentId,
+        overrideModel: resolvedSub?.model,
+        overrideReasoning: resolvedSub?.reasoning,
+      });
+
+      if (subMeta) {
+        const latest = await this.store.loadSubagentMeta(opts.sessionId, opts.subagentId);
+        if (latest && latest.status === "running") {
+          latest.status = "completed";
+          latest.finishedAt = new Date().toISOString();
+          await this.store.saveSubagentMeta(latest);
+        }
+      }
+      return;
+    }
 
     if (opts.cwd !== undefined) {
       const trimmed = opts.cwd?.trim();
@@ -301,16 +497,19 @@ export class SessionEngine {
       meta.activeAgents = ordered;
     }
 
-    // Unlock `delegate` permanently for this session once 2+ agents are mentioned
-    if (meta.activeAgents.length >= 2 && !meta.delegateUnlocked) {
-      meta.delegateUnlocked = true;
+    let agentText = this.formatAgentFacingText(opts.text, opts.mentions ?? [], mergedMentions);
+    if (!meta.delegateTipSent && agentText.includes("<AGENT ")) {
+      meta.delegateTipSent = true;
+      agentText = `${agentText}\n\n${delegateHelpNote()}`;
     }
 
     await this.store.saveMeta(meta);
     const userEntry = await this.store.appendLog(opts.sessionId, {
       type: "user",
       text: opts.text,
+      agentText,
       mentions: mergedMentions,
+      sender: "user",
     });
 
     this.emit({
@@ -321,6 +520,7 @@ export class SessionEngine {
         text: opts.text,
         mentions: mergedMentions,
         timestamp: userEntry.timestamp,
+        sender: "user",
       },
     });
 
@@ -336,6 +536,55 @@ export class SessionEngine {
 
     const primaryMention = mergedMentions[0] ?? meta.activeAgents[0];
     await this.runAgentLoop(opts.sessionId, { primaryMention });
+  }
+
+  /**
+   * Expands inline `@Agent` mentions into explicit `<AGENT model=..., effort=...>` tags
+   * for the agent-facing prompt, while stripping a leading `@Agent` addressee prefix.
+   */
+  formatAgentFacingText(rawText: string, explicitMentions: Mention[], mergedMentions: Mention[]): string {
+    const byAlias = new Map<string, Mention>();
+    for (const m of [...mergedMentions, ...explicitMentions]) {
+      byAlias.set(m.agent.toLowerCase(), m);
+    }
+
+    // Queue of explicit mentions in order (supports multiple mentions of the same alias with different picks)
+    const mentionQueue = [...explicitMentions];
+    const consumeMention = (alias: string): Mention | undefined => {
+      const idx = mentionQueue.findIndex((m) => m.agent.toLowerCase() === alias.toLowerCase());
+      if (idx !== -1) {
+        return mentionQueue.splice(idx, 1)[0];
+      }
+      return byAlias.get(alias.toLowerCase());
+    };
+
+    const resolveTag = (alias: string, m: Mention | undefined): string | null => {
+      const target = m ?? byAlias.get(alias.toLowerCase());
+      if (!target) return null;
+      const resolved = this.registry.resolveMention(target);
+      const modelId = resolved?.model.id ?? target.model ?? target.agent;
+      const effort = resolved?.reasoning ?? target.reasoning ?? "medium";
+      return `<AGENT model=${modelId}, effort=${effort}>`;
+    };
+
+    let text = rawText;
+    // Strip a leading `@Agent` (or `@Agent #N`) addressee prefix if followed by content
+    const leading = /^\s*@([A-Za-z][A-Za-z0-9._-]*)(?:\s+#\d+)?(?:\s+([\s\S]+))$/.exec(text);
+    if (leading) {
+      const leadAlias = leading[1]!;
+      if (byAlias.has(leadAlias.toLowerCase())) {
+        consumeMention(leadAlias);
+        text = leading[2]!;
+      }
+    }
+
+    // Expand remaining `@Agent` (including numbered `@Agent #1`, `@Agent #2`) mentions into `<AGENT model=..., effort=...>`
+    return text.replace(/(^|[\s(])@([A-Za-z][A-Za-z0-9._-]*)(?:\s+#\d+)?/g, (full, prefix: string, alias: string) => {
+      if (!byAlias.has(alias.toLowerCase())) return full;
+      const consumed = consumeMention(alias);
+      const tag = resolveTag(alias, consumed);
+      return tag ? `${prefix}${tag}` : full;
+    });
   }
 
   stopSession(sessionId: string, subagentId?: string): boolean {
@@ -423,6 +672,7 @@ export class SessionEngine {
     const turnKey = opts.subagentId ? `${sessionId}:${opts.subagentId}` : sessionId;
     const abortController = new AbortController();
     this.activeTurns.set(turnKey, abortController);
+    this.activeModels.set(turnKey, resolved);
 
     const turnId = randomUUID().slice(0, 8);
     if (!opts.subagentId) {
@@ -518,6 +768,8 @@ export class SessionEngine {
 
         for await (const chunk of this.registry.stream({
           sessionKey: turnKey,
+          sessionId,
+          subagentId: opts.subagentId,
           model: resolved.model,
           systemPrompt,
           messages,
@@ -725,10 +977,10 @@ export class SessionEngine {
               },
               opts.subagentId,
             );
-          } else if (call.name === "shell") {
+          } else if (call.name === "bash" || call.name === "shell") {
             const command = String(call.arguments.command ?? "");
             const yieldSec = Number(call.arguments.yield ?? 10);
-            const title = String(call.arguments.title ?? "Run shell command");
+            const title = String(call.arguments.title ?? "Run bash command");
             const res = await this.shells.runShell({
               sessionId,
               command,
@@ -742,7 +994,7 @@ export class SessionEngine {
               {
                 type: "tool_result",
                 toolCallId: call.id,
-                toolName: "shell",
+                toolName: "bash",
                 content: res.outputForAgent,
                 isError: res.tool.status === "failed",
                 logPath: res.logDisplayPath,
@@ -821,99 +1073,275 @@ export class SessionEngine {
     return finalSummaryText;
   }
 
-  private async executeDelegate(
+  private resolveDelegateTarget(
     sessionId: string,
-    prompt: string,
-    requestedModel: string,
-    activeAgents: Mention[],
-  ): Promise<{ content: string; isError?: boolean }> {
-    const matchedMention = activeAgents.find(
-      (a) =>
-        a.agent.toLowerCase() === requestedModel.toLowerCase() ||
-        a.model?.toLowerCase() === requestedModel.toLowerCase() ||
-        `${a.provider}/${a.model}`.toLowerCase() === requestedModel.toLowerCase(),
-    );
+    requestedModel?: string,
+    requestedEffort?: ReasoningLevel,
+    parentSubagentId?: string,
+  ): { model: ModelInfo; reasoning: ReasoningLevel } | null {
+    const parentKey = parentSubagentId ? `${sessionId}:${parentSubagentId}` : sessionId;
+    const parent = this.activeModels.get(parentKey);
+    const detected = this.registry.list();
 
-    if (!matchedMention) {
-      const allowed = activeAgents.map((a) => a.model ?? a.agent).join(", ");
-      return {
-        content: `Delegate error: model "${requestedModel}" was not mentioned by the user. Allowed: ${allowed || "none"}`,
-        isError: true,
-      };
+    let model: ModelInfo | undefined;
+    const req = requestedModel?.trim();
+    if (req) {
+      // Exact match, provider/id match, or base-model + effort suffix match (e.g. gemini-4-neon + medium -> gemini-4-neon-medium)
+      const desiredEffort = requestedEffort ?? "medium";
+      model =
+        detected.find(
+          (m) =>
+            m.id.toLowerCase() === req.toLowerCase() ||
+            `${m.provider}/${m.id}`.toLowerCase() === req.toLowerCase(),
+        ) ??
+        detected.find((m) => m.id.toLowerCase() === `${req.toLowerCase()}-${desiredEffort}`) ??
+        detected.find(
+          (m) =>
+            m.id.toLowerCase().startsWith(`${req.toLowerCase()}-`) ||
+            m.agentAlias.toLowerCase() === req.toLowerCase() ||
+            m.displayName.toLowerCase() === req.toLowerCase(),
+        );
+    } else {
+      model = parent?.model ?? this.registry.resolveMention()?.model;
     }
 
-    const resolved = this.registry.resolveMention(matchedMention);
+    if (!model) return null;
+
+    // Effort defaults to medium if available, else parent's effort (or model default)
+    let reasoning: ReasoningLevel;
+    if (requestedEffort) {
+      reasoning = model.supportsReasoning ? requestedEffort : "none";
+    } else if (model.supportsReasoning) {
+      reasoning = "medium";
+    } else {
+      reasoning = parent?.reasoning ?? model.defaultReasoning;
+    }
+
+    return { model, reasoning };
+  }
+
+  async delegateSubagent(opts: {
+    sessionId: string;
+    prompt: string;
+    model?: string;
+    effort?: string;
+    title?: string;
+    subagentId?: string;
+    parentToolId?: string;
+  }): Promise<{ content: string; subagentId?: string; isError?: boolean }> {
+    await this.registry.detect();
+    const validEfforts = new Set<ReasoningLevel>(["none", "low", "medium", "high", "xhigh"]);
+    const parsedEffort =
+      opts.effort && validEfforts.has(opts.effort.toLowerCase() as ReasoningLevel)
+        ? (opts.effort.toLowerCase() as ReasoningLevel)
+        : undefined;
+
+    const resolved = this.resolveDelegateTarget(
+      opts.sessionId,
+      opts.model,
+      parsedEffort,
+      opts.subagentId,
+    );
     if (!resolved) {
       return {
-        content: `Delegate error: could not resolve model for "${requestedModel}".`,
+        content: `Delegate error: could not resolve model${opts.model ? ` "${opts.model}"` : ""}.`,
         isError: true,
       };
     }
 
     const subagentId = randomUUID().slice(0, 6);
-    await this.store.createSubagentDir(sessionId, subagentId);
+    const subKey = `${opts.sessionId}:${subagentId}`;
+    this.closedSubagents.delete(subKey);
+    await this.store.createSubagentDir(opts.sessionId, subagentId);
 
-    let subs = this.activeSubagents.get(sessionId);
+    const firstLine = opts.prompt.split(/\r?\n/)[0]?.trim() || "Subagent";
+    const title = opts.title?.trim() || (firstLine.length > 44 ? `${firstLine.slice(0, 42)}…` : firstLine);
+    const modelFull = `${resolved.model.provider}/${resolved.model.id}`;
+    const now = new Date().toISOString();
+
+    await this.store.saveSubagentMeta({
+      id: subagentId,
+      sessionId: opts.sessionId,
+      title,
+      model: modelFull,
+      displayName: resolved.model.displayName,
+      effort: resolved.reasoning,
+      prompt: opts.prompt,
+      status: "running",
+      createdAt: now,
+    });
+
+    let subs = this.activeSubagents.get(opts.sessionId);
     if (!subs) {
       subs = new Set();
-      this.activeSubagents.set(sessionId, subs);
+      this.activeSubagents.set(opts.sessionId, subs);
     }
     subs.add(subagentId);
 
     this.emit({
       type: "subagent.spawned",
-      sessionId,
+      sessionId: opts.sessionId,
       subagentId,
-      model: `${resolved.model.provider}/${resolved.model.id}`,
-      prompt,
+      title,
+      model: modelFull,
+      displayName: resolved.model.displayName,
+      effort: resolved.reasoning,
+      prompt: opts.prompt,
     });
 
-    await this.store.appendLog(
-      sessionId,
+    const promptEntry = await this.store.appendLog(
+      opts.sessionId,
       {
         type: "user",
-        text: prompt,
-        mentions: [matchedMention],
+        text: opts.prompt,
+        mentions: [],
+        sender: "parent",
       },
       subagentId,
     );
 
+    this.emit({
+      type: "user.message",
+      sessionId: opts.sessionId,
+      subagentId,
+      message: {
+        id: promptEntry.id,
+        text: opts.prompt,
+        mentions: [],
+        timestamp: promptEntry.timestamp,
+        sender: "parent",
+      },
+    });
+
     try {
-      const summary = await this.runAgentLoop(sessionId, {
+      const summary = await this.runAgentLoop(opts.sessionId, {
         subagentId,
         overrideModel: resolved.model,
         overrideReasoning: resolved.reasoning,
       });
-      this.emit({
-        type: "subagent.finished",
-        sessionId,
-        subagentId,
-        summary,
+
+      const wasClosedByUser = this.closedSubagents.has(subKey);
+      const subMeta = await this.store.loadSubagentMeta(opts.sessionId, subagentId);
+      if (subMeta) {
+        subMeta.status = wasClosedByUser ? "stopped" : "completed";
+        subMeta.finishedAt = new Date().toISOString();
+        await this.store.saveSubagentMeta(subMeta);
+      }
+
+      const resultText = wasClosedByUser
+        ? `Subagent "${title}" (${subagentId}) was stopped because the user closed its tab.`
+        : summary || `Subagent (${resolved.model.displayName}) finished with no written output.`;
+
+      await this.reportCliToolEvent({
+        sessionId: opts.sessionId,
+        subagentId: opts.subagentId,
+        parentToolId: opts.parentToolId,
+        tool: "delegate",
+        title,
+        status: wasClosedByUser ? "failed" : "completed",
+        path: subagentId,
+        detail: `${resolved.model.id} (${resolved.reasoning})`,
+        output: resultText,
       });
-      return {
-        content: summary || `Subagent (${resolved.model.displayName}) finished with no written output.`,
-      };
+
+      if (!wasClosedByUser) {
+        this.emit({
+          type: "subagent.finished",
+          sessionId: opts.sessionId,
+          subagentId,
+          summary,
+        });
+      }
+
+      return { content: resultText, subagentId };
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
+      const subMeta = await this.store.loadSubagentMeta(opts.sessionId, subagentId);
+      if (subMeta) {
+        subMeta.status = "failed";
+        subMeta.finishedAt = new Date().toISOString();
+        await this.store.saveSubagentMeta(subMeta);
+      }
+      await this.reportCliToolEvent({
+        sessionId: opts.sessionId,
+        subagentId: opts.subagentId,
+        parentToolId: opts.parentToolId,
+        tool: "delegate",
+        title,
+        status: "failed",
+        path: subagentId,
+        detail: msg,
+        output: msg,
+      });
+      this.emit({
+        type: "subagent.finished",
+        sessionId: opts.sessionId,
+        subagentId,
+        summary: "",
+        error: msg,
+      });
+      return { content: `Subagent failed: ${msg}`, subagentId, isError: true };
+    } finally {
+      this.activeSubagents.get(opts.sessionId)?.delete(subagentId);
+    }
+  }
+
+  async closeSubagent(sessionId: string, subagentId: string): Promise<{ stopped: boolean }> {
+    const subKey = `${sessionId}:${subagentId}`;
+    this.closedSubagents.add(subKey);
+    const wasRunning = this.stopSession(sessionId, subagentId);
+    const subMeta = await this.store.loadSubagentMeta(sessionId, subagentId);
+    const title = subMeta?.title ?? subagentId;
+
+    if (subMeta && (wasRunning || subMeta.status === "running")) {
+      subMeta.status = "stopped";
+      subMeta.finishedAt = new Date().toISOString();
+      await this.store.saveSubagentMeta(subMeta);
+    }
+
+    if (wasRunning) {
       this.emit({
         type: "subagent.finished",
         sessionId,
         subagentId,
         summary: "",
-        error: msg,
+        stopped: true,
+        closedByUser: true,
       });
-      return { content: `Subagent failed: ${msg}`, isError: true };
-    } finally {
-      this.activeSubagents.get(sessionId)?.delete(subagentId);
+      await this.injectNote(
+        sessionId,
+        formatNote(`Subagent "${title}" (${subagentId}) was stopped because the user closed its tab.`),
+      );
+      if (!this.activeTurns.has(sessionId)) {
+        void this.runAgentLoop(sessionId).catch(() => {});
+      }
     }
+
+    return { stopped: wasRunning };
+  }
+
+  private async executeDelegate(
+    sessionId: string,
+    prompt: string,
+    requestedModel: string,
+    _activeAgents: Mention[],
+  ): Promise<{ content: string; isError?: boolean }> {
+    return this.delegateSubagent({
+      sessionId,
+      prompt,
+      model: requestedModel || undefined,
+    });
   }
 
   private mergeMentions(text: string, explicit: Mention[]): Mention[] {
     const map = new Map<string, Mention>();
     for (const m of explicit) {
-      map.set(m.agent.toLowerCase(), m);
+      const base = m.agent.replace(/\s+#\d+$/, "");
+      if (!map.has(base.toLowerCase())) {
+        map.set(base.toLowerCase(), { ...m, agent: base });
+      }
     }
-    const regex = /(?:^|\s)@([A-Za-z][A-Za-z0-9._-]*)/g;
+    const regex = /(?:^|\s)@([A-Za-z][A-Za-z0-9._-]*)(?:\s+#\d+)?/g;
     let match: RegExpExecArray | null;
     while ((match = regex.exec(text)) !== null) {
       const agent = match[1]!;

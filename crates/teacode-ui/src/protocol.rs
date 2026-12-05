@@ -108,6 +108,20 @@ pub struct ToolRunInfo {
     pub log_path: Option<String>,
     #[serde(default)]
     pub image_path: Option<String>,
+    #[serde(default)]
+    pub parent_tool_id: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub diff: Option<String>,
+    #[serde(default)]
+    pub added_lines: Option<u32>,
+    #[serde(default)]
+    pub removed_lines: Option<u32>,
+    #[serde(default)]
+    pub line_range: Option<String>,
+    #[serde(default)]
+    pub detail: Option<String>,
     pub exit_code: Option<i32>,
     pub started_at: String,
     pub finished_at: Option<String>,
@@ -138,6 +152,32 @@ pub struct UserMessage {
     pub text: String,
     pub mentions: Vec<Mention>,
     pub timestamp: String,
+    #[serde(default)]
+    pub sender: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentDetail {
+    pub id: String,
+    pub session_id: String,
+    pub title: String,
+    pub model: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub effort: Option<ReasoningLevel>,
+    pub prompt: String,
+    pub status: String,
+    pub created_at: String,
+    #[serde(default)]
+    pub finished_at: Option<String>,
+    #[serde(default)]
+    pub messages: Vec<UserMessage>,
+    #[serde(default)]
+    pub sections: Vec<ChatSection>,
+    #[serde(default)]
+    pub tools: Vec<ToolRunInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,6 +200,8 @@ pub struct SessionDetail {
     pub messages: Vec<UserMessage>,
     pub sections: Vec<ChatSection>,
     pub tools: Vec<ToolRunInfo>,
+    #[serde(default)]
+    pub subagents: Vec<SubagentDetail>,
     pub has_interrupted_work: bool,
 }
 
@@ -173,6 +215,8 @@ pub enum DaemonEvent {
     UserMessage {
         session_id: String,
         message: UserMessage,
+        #[serde(default)]
+        subagent_id: Option<String>,
     },
 
     #[serde(rename = "turn.started", rename_all = "camelCase")]
@@ -259,7 +303,13 @@ pub enum DaemonEvent {
     SubagentSpawned {
         session_id: String,
         subagent_id: String,
+        #[serde(default)]
+        title: Option<String>,
         model: String,
+        #[serde(default)]
+        display_name: Option<String>,
+        #[serde(default)]
+        effort: Option<ReasoningLevel>,
         prompt: String,
     },
 
@@ -268,6 +318,10 @@ pub enum DaemonEvent {
         session_id: String,
         subagent_id: String,
         summary: String,
+        #[serde(default)]
+        stopped: Option<bool>,
+        #[serde(default)]
+        closed_by_user: Option<bool>,
         error: Option<String>,
     },
 

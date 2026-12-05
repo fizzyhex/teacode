@@ -152,6 +152,10 @@ export class ModelRegistry {
     return this.piAdapter.stream(req);
   }
 
+  setDaemonHttpUrl(url: string): void {
+    this.agyAdapter.setDaemonHttpUrl(url);
+  }
+
   shutdown(): void {
     this.agyClient.stop();
   }

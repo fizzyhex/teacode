@@ -46,6 +46,8 @@ export type StreamChunk =
 
 export interface StreamRequest {
   sessionKey?: string;
+  sessionId?: string;
+  subagentId?: string;
   model: ModelInfo;
   systemPrompt: string;
   messages: CanonicalMessage[];

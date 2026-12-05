@@ -260,7 +260,22 @@ pub fn mention_ranges(text: &str, aliases: &[String]) -> Vec<(Range<usize>, Stri
                 .sum();
             let alias = &rest[..len];
             if !alias.is_empty() && aliases.iter().any(|a| a.eq_ignore_ascii_case(alias)) {
-                out.push((i..i + 1 + len, alias.to_string()));
+                let mut end = i + 1 + len;
+                let mut label = alias.to_string();
+                let after = &text[end..];
+                if let Some(after_hash) = after.strip_prefix(" #") {
+                    let num_len: usize = after_hash
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .map(char::len_utf8)
+                        .sum();
+                    if num_len > 0 {
+                        let num = &after_hash[..num_len];
+                        end += 2 + num_len;
+                        label = format!("{alias} #{num}");
+                    }
+                }
+                out.push((i..end, label));
             }
         }
         prev = Some(c);

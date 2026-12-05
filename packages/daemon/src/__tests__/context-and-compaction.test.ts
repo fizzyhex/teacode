@@ -34,9 +34,9 @@ describe("Prompt Cache & Compaction", () => {
     expect(built2.messages[2]?.role).toBe("user");
   });
 
-  test("tool definitions stay strictly static (shell and write)", () => {
+  test("tool definitions stay strictly static (bash)", () => {
     const tools = buildToolDefinitions();
-    expect(tools.map((t) => t.name)).toEqual(["shell", "write"]);
+    expect(tools.map((t) => t.name)).toEqual(["bash"]);
   });
 
   test("merges pending notes with the following user turn for strict alternation", () => {

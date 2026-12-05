@@ -1,8 +1,52 @@
 import { spawn, type Subprocess } from "bun";
-import { isAbsolute, resolve } from "node:path";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ModelInfo, UsageLimit } from "@teacode/protocol";
+import { STATIC_SYSTEM_PROMPT } from "../context/system-prompt.ts";
 import { resolveCwd } from "../storage/paths.ts";
 import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "./types.ts";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const MCP_BASH_SERVER_PATH = resolve(__dirname, "../tools/mcp-bash-server.ts");
+const TEACODE_AGY_AGENT_NAME = "teacode";
+
+/**
+ * Ensures the custom `teacode` AGY agent definition exists globally with all
+ * built-in AGY tools disabled (`tools: []`), so AGY only uses our MCP `bash`
+ * tool and never invokes default tools like `update_steps`.
+ */
+export function ensureTeacodeAgyAgent(): string {
+  const agentDir = join(homedir(), ".gemini", "config", "agents", TEACODE_AGY_AGENT_NAME);
+  mkdirSync(agentDir, { recursive: true });
+  const agentFile = join(agentDir, "agent.md");
+  const content = `---
+name: ${TEACODE_AGY_AGENT_NAME}
+description: TeaCode minimal bash-only agent with default tools disabled.
+tools: []
+mainAgent: true
+subagent: false
+---
+
+${STATIC_SYSTEM_PROMPT}
+`;
+  writeFileSync(agentFile, content, "utf8");
+  return agentFile;
+}
+
+function isTeacodeMcpBashTool(name: string): boolean {
+  const lower = name.toLowerCase();
+  return (
+    lower === "bash" ||
+    lower === "teacode__bash" ||
+    lower === "teacode:bash" ||
+    lower === "teacode/bash" ||
+    lower === "mcp_teacode_bash" ||
+    lower.endsWith("__bash") ||
+    lower.endsWith("/bash")
+  );
+}
 
 const IMAGE_EXTENSIONS = new Set([
   ".png",
@@ -74,11 +118,23 @@ export class AgyAcpClient {
 
   async start(): Promise<void> {
     if (this.proc) return;
-    this.proc = spawn([this.agyBinary, "acp"], {
-      stdin: "pipe",
-      stdout: "pipe",
-      stderr: "pipe",
-    });
+    ensureTeacodeAgyAgent();
+    this.proc = spawn(
+      [
+        this.agyBinary,
+        "acp",
+        "--agent",
+        TEACODE_AGY_AGENT_NAME,
+        "--include-default-customizations=false",
+        "--dangerously-skip-permissions",
+        "--process-per-session",
+      ],
+      {
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
 
     this.startReadLoop();
 
@@ -313,8 +369,13 @@ export class AgyAcpClient {
  */
 export class AgyAcpProviderAdapter implements ModelProviderAdapter {
   private readonly sessionMap = new Map<string, { acpSessionId: string; modelId: string }>();
+  private daemonHttpUrl?: string;
 
   constructor(private readonly client: AgyAcpClient) {}
+
+  setDaemonHttpUrl(url: string): void {
+    this.daemonHttpUrl = url;
+  }
 
   async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
     await this.client.start();
@@ -324,9 +385,27 @@ export class AgyAcpProviderAdapter implements ModelProviderAdapter {
     let isFreshAcpSession = false;
 
     if (!existing) {
+      const mcpServers =
+        this.daemonHttpUrl && req.sessionId
+          ? [
+              {
+                name: "teacode",
+                command: process.execPath || "bun",
+                args: ["run", MCP_BASH_SERVER_PATH],
+                env: [
+                  { name: "TEACODE_DAEMON_HTTP", value: this.daemonHttpUrl },
+                  { name: "TEACODE_SESSION_ID", value: req.sessionId },
+                  ...(req.subagentId
+                    ? [{ name: "TEACODE_SUBAGENT_ID", value: req.subagentId }]
+                    : []),
+                ],
+              },
+            ]
+          : [];
+
       const sessionRes = await this.client.request("session/new", {
         cwd: resolveCwd(req.cwd),
-        mcpServers: [],
+        mcpServers,
       });
       const acpSessionId = String(sessionRes.sessionId ?? "");
       existing = { acpSessionId, modelId: "" };
@@ -399,6 +478,10 @@ export class AgyAcpProviderAdapter implements ModelProviderAdapter {
         const toolCallId = String(update.toolCallId ?? "");
         if (!toolCallId) return;
         const name = String(update.name ?? update.kind ?? "tool");
+        if (isTeacodeMcpBashTool(name)) {
+          // ShellManager already emits live ToolRunInfo events for our MCP `bash` tool
+          return;
+        }
         const args = (update.args ?? update.rawInput ?? {}) as Record<string, unknown>;
         const rawTitle =
           (typeof args.toolSummary === "string" && args.toolSummary.trim()) ||

@@ -34,7 +34,7 @@ describe("ShellManager", () => {
     });
 
     expect(res.backgrounded).toBe(false);
-    expect(res.outputForAgent).toContain("tool result >2048 chars");
+    expect(res.outputForAgent.toLowerCase()).toContain("tool result >2048 chars");
     expect(res.outputForAgent).toContain(`~/.tmp/${meta.id}/`);
 
     const rawLog = await readFile(join(root, "tmp", meta.id, `${res.tool.id}.log`), "utf8");

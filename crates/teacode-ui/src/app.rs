@@ -25,7 +25,7 @@ use crate::input::{active_mention_query, mention_ranges, TextInput, TextInputEve
 use crate::markdown::{parse_markdown, InlineSpan, MdBlock};
 use crate::protocol::{
     CacheStats, ChatSection, DaemonEvent, Mention, ModelInfo, ReasoningLevel, SessionDetail,
-    SessionSummary, ToolRunInfo, UsageLimit, UserMessage,
+    SessionSummary, SubagentDetail, ToolRunInfo, UsageLimit, UserMessage,
 };
 use crate::rpc::{DaemonClient, RpcInbox};
 use crate::selection::{drag_tracker, SelectableText, SelectionModel, SharedSelection, SpanStyle};
@@ -44,12 +44,14 @@ const CHAT_MAX_W: f32 = 880.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ActiveTab {
-    Session(String),
+    Chat,
+    Subagent(String),
     Terminal(String),
 }
 
 struct TerminalPane {
     id: String,
+    session_id: String,
     title: String,
     buffer: String,
     exited: Option<i32>,
@@ -113,7 +115,7 @@ enum MenuAction {
     InputSelectAll,
     InsertMention,
     OpenSession(String),
-    CloseSessionTab(String),
+    CloseSubagentTab(String),
     DeleteSession(String),
     NewSession,
     NewTerminalTab,
@@ -220,10 +222,10 @@ pub struct TeaCodeApp {
     usage_limits: Vec<UsageLimit>,
 
     sessions: Vec<SessionSummary>,
-    open_session_tabs: Vec<String>,
     active_session_id: Option<String>,
     session_details: HashMap<String, SessionDetail>,
     drafts: HashMap<String, String>,
+    closed_subagent_tabs: std::collections::HashSet<(String, String)>,
 
     /// Per-session live streaming state so switching sessions never discards or kills active work.
     live_sessions: HashMap<String, SessionLiveState>,
@@ -356,10 +358,10 @@ impl TeaCodeApp {
             models: Vec::new(),
             usage_limits: Vec::new(),
             sessions: Vec::new(),
-            open_session_tabs: Vec::new(),
             active_session_id: None,
             session_details: HashMap::new(),
             drafts: HashMap::new(),
+            closed_subagent_tabs: std::collections::HashSet::new(),
             live_sessions: HashMap::new(),
             last_cache_stats: None,
             active_tab: None,
@@ -596,8 +598,8 @@ impl TeaCodeApp {
                         self.close_terminal(tid);
                         true
                     }
-                    Some(ActiveTab::Session(sid)) if self.open_session_tabs.len() > 1 => {
-                        self.close_session_tab(sid, cx);
+                    Some(ActiveTab::Subagent(sub_id)) => {
+                        self.close_subagent_tab(sub_id, cx);
                         true
                     }
                     _ => false,
@@ -784,6 +786,7 @@ impl TeaCodeApp {
                                 });
                                 self.terminals.push(TerminalPane {
                                     id: tid.to_string(),
+                                    session_id: self.active_session_id.clone().unwrap_or_default(),
                                     title,
                                     buffer: strip_ansi(buf),
                                     exited,
@@ -824,6 +827,7 @@ impl TeaCodeApp {
                             } else {
                                 self.terminals.push(TerminalPane {
                                     id: tid.to_string(),
+                                    session_id: self.active_session_id.clone().unwrap_or_default(),
                                     title,
                                     buffer: strip_ansi(buf),
                                     exited: None,
@@ -869,7 +873,26 @@ impl TeaCodeApp {
     }
 
     fn is_chat_tab_active(&self) -> bool {
-        matches!(self.active_tab, Some(ActiveTab::Session(_)) | None)
+        matches!(self.active_tab, Some(ActiveTab::Chat) | Some(ActiveTab::Subagent(_)) | None)
+    }
+
+    fn active_subagent_id(&self) -> Option<&str> {
+        match &self.active_tab {
+            Some(ActiveTab::Subagent(id)) => Some(id.as_str()),
+            _ => None,
+        }
+    }
+
+    fn live_key(session_id: &str, subagent_id: Option<&str>) -> String {
+        match subagent_id {
+            Some(sub) if !sub.is_empty() => format!("{session_id}:{sub}"),
+            _ => session_id.to_string(),
+        }
+    }
+
+    fn active_live_key(&self) -> Option<String> {
+        let sid = self.active_session_id.as_deref()?;
+        Some(Self::live_key(sid, self.active_subagent_id()))
     }
 
     fn session_is_busy(&self, session_id: &str) -> bool {
@@ -900,7 +923,8 @@ impl TeaCodeApp {
     }
 
     fn active_live(&self) -> Option<&SessionLiveState> {
-        self.active_session_id.as_deref().and_then(|id| self.live_sessions.get(id))
+        let key = self.active_live_key()?;
+        self.live_sessions.get(&key)
     }
 
     fn is_session_streaming(&self, session_id: &str) -> bool {
@@ -946,32 +970,37 @@ impl TeaCodeApp {
                     self.sync_cwd_from_session(updated_cwd.as_deref(), cx);
                 }
             }
-            DaemonEvent::UserMessage { session_id, message } => {
+            DaemonEvent::UserMessage { session_id, message, subagent_id } => {
                 if let Some(detail) = self.session_details.get_mut(&session_id) {
-                    if !detail.messages.iter().any(|m| m.id == message.id) {
+                    if let Some(sub_id) = subagent_id {
+                        if let Some(sub) = detail.subagents.iter_mut().find(|s| s.id == sub_id) {
+                            if !sub.messages.iter().any(|m| m.id == message.id) {
+                                sub.messages.push(message);
+                            }
+                        }
+                    } else if !detail.messages.iter().any(|m| m.id == message.id) {
                         detail.messages.push(message);
                     }
                 }
             }
             DaemonEvent::TurnStarted { session_id, model, subagent_id, .. } => {
-                if subagent_id.is_none() {
-                    let live = self.live_sessions.entry(session_id.clone()).or_default();
-                    live.streaming_active = true;
-                    live.active_model = Some(model);
-                    live.active_thinking.clear();
-                    live.thinking_expanded = false;
-                    if self.is_active(&session_id) {
-                        self.status_error = None;
-                    }
+                let key = Self::live_key(&session_id, subagent_id.as_deref());
+                let live = self.live_sessions.entry(key).or_default();
+                live.streaming_active = true;
+                live.active_model = Some(model);
+                live.active_thinking.clear();
+                live.thinking_expanded = false;
+                if subagent_id.is_none() && self.is_active(&session_id) {
+                    self.status_error = None;
                 }
             }
             DaemonEvent::ThinkingDelta { session_id, delta, subagent_id, .. } => {
-                if subagent_id.is_none() {
-                    self.live_sessions.entry(session_id).or_default().active_thinking.push_str(&delta);
-                }
+                let key = Self::live_key(&session_id, subagent_id.as_deref());
+                self.live_sessions.entry(key).or_default().active_thinking.push_str(&delta);
             }
-            DaemonEvent::SectionDelta { session_id, section_id, display_path, delta, .. } => {
-                let live = self.live_sessions.entry(session_id).or_default();
+            DaemonEvent::SectionDelta { session_id, section_id, display_path, delta, subagent_id } => {
+                let key = Self::live_key(&session_id, subagent_id.as_deref());
+                let live = self.live_sessions.entry(key).or_default();
                 if let Some(s) = live.streaming_sections.iter_mut().find(|s| s.0 == section_id) {
                     s.2.push_str(&delta);
                 } else {
@@ -979,11 +1008,20 @@ impl TeaCodeApp {
                 }
             }
             DaemonEvent::SectionUpdated { session_id, section } => {
-                if let Some(live) = self.live_sessions.get_mut(&session_id) {
+                let key = Self::live_key(&session_id, section.subagent_id.as_deref());
+                if let Some(live) = self.live_sessions.get_mut(&key) {
                     live.streaming_sections.retain(|s| s.0 != section.id);
                 }
                 if let Some(detail) = self.session_details.get_mut(&session_id) {
-                    if let Some(existing) = detail.sections.iter_mut().find(|s| s.path == section.path) {
+                    if let Some(sub_id) = section.subagent_id.as_deref() {
+                        if let Some(sub) = detail.subagents.iter_mut().find(|s| s.id == sub_id) {
+                            if let Some(existing) = sub.sections.iter_mut().find(|s| s.path == section.path) {
+                                *existing = section;
+                            } else {
+                                sub.sections.push(section);
+                            }
+                        }
+                    } else if let Some(existing) = detail.sections.iter_mut().find(|s| s.path == section.path) {
                         *existing = section;
                     } else {
                         detail.sections.push(section);
@@ -999,8 +1037,8 @@ impl TeaCodeApp {
                     }
                 }
             }
-            DaemonEvent::ToolStarted { session_id, tool, .. }
-            | DaemonEvent::ToolFinished { session_id, tool, .. } => {
+            DaemonEvent::ToolStarted { session_id, tool, subagent_id }
+            | DaemonEvent::ToolFinished { session_id, tool, subagent_id } => {
                 let tid = tool.id.clone();
                 let exited = if matches!(tool.status.as_str(), "completed" | "failed" | "interrupted") {
                     Some(tool.exit_code.unwrap_or(if tool.status == "failed" { 1 } else { 0 }))
@@ -1015,16 +1053,25 @@ impl TeaCodeApp {
                     }
                 }
                 if let Some(detail) = self.session_details.get_mut(&session_id) {
-                    if let Some(existing) = detail.tools.iter_mut().find(|t| t.id == tool.id) {
+                    if let Some(sub_id) = subagent_id.as_deref() {
+                        if let Some(sub) = detail.subagents.iter_mut().find(|s| s.id == sub_id) {
+                            if let Some(existing) = sub.tools.iter_mut().find(|t| t.id == tool.id) {
+                                *existing = tool;
+                            } else {
+                                sub.tools.push(tool);
+                            }
+                        }
+                    } else if let Some(existing) = detail.tools.iter_mut().find(|t| t.id == tool.id) {
                         *existing = tool;
                     } else {
                         detail.tools.push(tool);
                     }
                 }
             }
-            DaemonEvent::ToolOutput { session_id, tool_id, chunk, .. } => {
+            DaemonEvent::ToolOutput { session_id, tool_id, chunk, subagent_id } => {
                 let clean = strip_ansi(&chunk);
-                let live = self.live_sessions.entry(session_id).or_default();
+                let key = Self::live_key(&session_id, subagent_id.as_deref());
+                let live = self.live_sessions.entry(key).or_default();
                 let buf = live.tool_outputs.entry(tool_id.clone()).or_default();
                 buf.push_str(&clean);
                 if buf.len() > 8_000 {
@@ -1073,19 +1120,66 @@ impl TeaCodeApp {
             DaemonEvent::CompactionFinished { session_id, compacted_entries, .. } if self.is_active(&session_id) => {
                 self.toast(format!("Compacted {compacted_entries} entries"), false, cx);
             }
-            DaemonEvent::SubagentFinished { session_id, subagent_id, error, .. } if self.is_active(&session_id) => {
-                match error {
-                    Some(e) => self.toast(format!("Sub-agent {subagent_id} failed: {e}"), true, cx),
-                    None => self.toast(format!("Sub-agent {subagent_id} finished"), false, cx),
+            DaemonEvent::SubagentSpawned {
+                session_id,
+                subagent_id,
+                title,
+                model,
+                display_name,
+                effort,
+                prompt,
+            } => {
+                self.closed_subagent_tabs.remove(&(session_id.clone(), subagent_id.clone()));
+                if let Some(detail) = self.session_details.get_mut(&session_id) {
+                    if !detail.subagents.iter().any(|s| s.id == subagent_id) {
+                        detail.subagents.push(SubagentDetail {
+                            id: subagent_id.clone(),
+                            session_id: session_id.clone(),
+                            title: title.unwrap_or_else(|| subagent_id.clone()),
+                            model,
+                            display_name,
+                            effort,
+                            prompt,
+                            status: "running".to_string(),
+                            created_at: String::new(),
+                            finished_at: None,
+                            messages: Vec::new(),
+                            sections: Vec::new(),
+                            tools: Vec::new(),
+                        });
+                    }
+                }
+            }
+            DaemonEvent::SubagentFinished { session_id, subagent_id, stopped, closed_by_user, error, .. } => {
+                if let Some(detail) = self.session_details.get_mut(&session_id) {
+                    if let Some(sub) = detail.subagents.iter_mut().find(|s| s.id == subagent_id) {
+                        sub.status = if error.is_some() {
+                            "failed".to_string()
+                        } else if stopped.unwrap_or(false) {
+                            "stopped".to_string()
+                        } else {
+                            "completed".to_string()
+                        };
+                    }
+                }
+                if self.is_active(&session_id) && !closed_by_user.unwrap_or(false) {
+                    match error {
+                        Some(e) => self.toast(format!("Sub-agent {subagent_id} failed: {e}"), true, cx),
+                        None if stopped.unwrap_or(false) => {
+                            self.toast(format!("Sub-agent {subagent_id} stopped"), false, cx);
+                        }
+                        None => self.toast(format!("Sub-agent {subagent_id} finished"), false, cx),
+                    }
                 }
             }
             DaemonEvent::TurnFinished { session_id, cache_stats, usage_limits, error, subagent_id, .. } => {
+                let key = Self::live_key(&session_id, subagent_id.as_deref());
+                if let Some(live) = self.live_sessions.get_mut(&key) {
+                    live.streaming_active = false;
+                    live.streaming_sections.clear();
+                    live.active_thinking.clear();
+                }
                 if subagent_id.is_none() {
-                    if let Some(live) = self.live_sessions.get_mut(&session_id) {
-                        live.streaming_active = false;
-                        live.streaming_sections.clear();
-                        live.active_thinking.clear();
-                    }
                     if let Some(limits) = usage_limits {
                         if !limits.is_empty() {
                             self.usage_limits = limits;
@@ -1122,12 +1216,9 @@ impl TeaCodeApp {
             self.chat_input.update(cx, |i, cx| i.set_value(&next_draft, cx));
         }
 
-        if !self.open_session_tabs.iter().any(|s| s == &id) {
-            self.open_session_tabs.push(id.clone());
-        }
         // Keep background sessions running and subscribed — never unsubscribe or clear their live state.
         self.active_session_id = Some(id.clone());
-        self.active_tab = Some(ActiveTab::Session(id.clone()));
+        self.active_tab = Some(ActiveTab::Chat);
         self.selection.borrow_mut().clear();
         if let Some(detail) = self.session_details.get(&id).cloned() {
             self.last_cache_stats = detail.cache_stats.clone();
@@ -1142,25 +1233,18 @@ impl TeaCodeApp {
         self.client.call("session.get", "session.get", json!({ "id": id }));
     }
 
-    fn close_session_tab(&mut self, id: String, cx: &mut Context<Self>) {
-        let pos = self.open_session_tabs.iter().position(|s| s == &id);
-        self.open_session_tabs.retain(|s| s != &id);
-        if self.active_tab == Some(ActiveTab::Session(id.clone())) {
-            let next = match pos {
-                Some(i) if i < self.open_session_tabs.len() => Some(self.open_session_tabs[i].clone()),
-                Some(i) if i > 0 => Some(self.open_session_tabs[i - 1].clone()),
-                _ => self.open_session_tabs.first().cloned(),
-            };
-            if let Some(next_id) = next {
-                self.select_session(next_id, cx);
-            } else if let Some(first_term) = self.terminals.first().map(|t| t.id.clone()) {
-                self.active_session_id = None;
-                self.active_tab = Some(ActiveTab::Terminal(first_term));
-            } else {
-                self.active_session_id = None;
-                self.active_tab = None;
-            }
+    fn close_subagent_tab(&mut self, subagent_id: String, cx: &mut Context<Self>) {
+        let Some(sid) = self.active_session_id.clone() else { return };
+        self.closed_subagent_tabs.insert((sid.clone(), subagent_id.clone()));
+        self.client.call(
+            "subagent.close",
+            "subagent.close",
+            json!({ "sessionId": sid, "subagentId": subagent_id }),
+        );
+        if self.active_tab == Some(ActiveTab::Subagent(subagent_id)) {
+            self.active_tab = Some(ActiveTab::Chat);
         }
+        cx.notify();
     }
 
     fn create_session(&mut self, _cx: &mut Context<Self>) {
@@ -1178,7 +1262,11 @@ impl TeaCodeApp {
         self.live_sessions.remove(&id);
         self.session_details.remove(&id);
         self.drafts.remove(&id);
-        self.close_session_tab(id, cx);
+        self.terminals.retain(|t| t.session_id != id);
+        if self.active_session_id.as_deref() == Some(id.as_str()) {
+            self.active_session_id = None;
+            self.active_tab = None;
+        }
         if self.active_session_id.is_none() {
             if let Some(next) = self.sessions.first().map(|s| s.id.clone()) {
                 self.select_session(next, cx);
@@ -1189,7 +1277,11 @@ impl TeaCodeApp {
 
     fn stop_turn(&mut self) {
         if let Some(sid) = &self.active_session_id {
-            self.client.call("chat.stop", "chat.stop", json!({ "sessionId": sid }));
+            let mut params = json!({ "sessionId": sid });
+            if let Some(sub_id) = self.active_subagent_id() {
+                params["subagentId"] = json!(sub_id);
+            }
+            self.client.call("chat.stop", "chat.stop", params);
         }
     }
 
@@ -1200,12 +1292,23 @@ impl TeaCodeApp {
         }
     }
 
+    fn base_alias(alias: &str) -> &str {
+        alias.split(" #").next().unwrap_or(alias)
+    }
+
     fn mention_for(&self, alias: &str) -> (Option<&ModelInfo>, ReasoningLevel) {
         let key = alias.to_lowercase();
         if let Some((id, r)) = self.mention_overrides.get(&key) {
             return (self.models.iter().find(|m| &m.id == id), *r);
         }
-        let m = self.models.iter().find(|m| m.agent_alias.eq_ignore_ascii_case(alias));
+        let base = Self::base_alias(alias);
+        let base_key = base.to_lowercase();
+        if base_key != key {
+            if let Some((id, r)) = self.mention_overrides.get(&base_key) {
+                return (self.models.iter().find(|m| &m.id == id), *r);
+            }
+        }
+        let m = self.models.iter().find(|m| m.agent_alias.eq_ignore_ascii_case(base));
         (m, m.map(|m| m.default_reasoning).unwrap_or(ReasoningLevel::Medium))
     }
 
@@ -1221,9 +1324,6 @@ impl TeaCodeApp {
         let aliases = unique_aliases(&self.models);
         let mut out: Vec<Mention> = Vec::new();
         for (_, alias) in mention_ranges(text, &aliases) {
-            if out.iter().any(|m| m.agent.eq_ignore_ascii_case(&alias)) {
-                continue;
-            }
             let (model, reasoning) = self.mention_for(&alias);
             out.push(Mention {
                 agent: model.map(|m| m.agent_alias.clone()).unwrap_or(alias),
@@ -1243,6 +1343,9 @@ impl TeaCodeApp {
         };
         let mentions = self.extract_mentions_from_input(&text);
         let mut params = json!({ "sessionId": session_id, "text": text, "mentions": mentions });
+        if let Some(sub_id) = self.active_subagent_id() {
+            params["subagentId"] = json!(sub_id);
+        }
         if let Some(cwd) = self.active_cwd.clone().filter(|c| !c.is_empty()) {
             self.cwd_history.record(&cwd);
             self.cwd_history.save();
@@ -1330,25 +1433,57 @@ impl TeaCodeApp {
     fn choose_model(&mut self, model_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(model) = self.models.get(model_ix).cloned() else { return };
         let Some(picker) = self.picker.take() else { return };
-        let key = model.agent_alias.to_lowercase();
-        let reasoning = self
-            .mention_overrides
-            .get(&key)
-            .filter(|(id, _)| *id == model.id)
-            .map(|(_, r)| *r)
-            .unwrap_or(model.default_reasoning);
-        self.mention_overrides.insert(key, (model.id.clone(), reasoning));
 
         match picker.mode {
             PickerMode::Insert { range } => {
-                let token = format!("@{} ", model.agent_alias);
+                let text = self.chat_input.read(cx).value().to_string();
+                let aliases = unique_aliases(&self.models);
+                let existing_count = mention_ranges(&text, &aliases)
+                    .into_iter()
+                    .filter(|(r, a)| {
+                        !(r.start < range.end && range.start < r.end)
+                            && Self::base_alias(a).eq_ignore_ascii_case(&model.agent_alias)
+                    })
+                    .count();
+                let label = if existing_count == 0 {
+                    model.agent_alias.clone()
+                } else {
+                    format!("{} #{}", model.agent_alias, existing_count + 1)
+                };
+                let key = label.to_lowercase();
+                let reasoning = self
+                    .mention_overrides
+                    .get(&key)
+                    .filter(|(id, _)| *id == model.id)
+                    .map(|(_, r)| *r)
+                    .unwrap_or(model.default_reasoning);
+                self.mention_overrides.insert(key, (model.id.clone(), reasoning));
+                let token = format!("@{} ", label);
                 self.chat_input.update(cx, |i, cx| i.replace_range(range, &token, cx));
             }
-            PickerMode::Edit { range: Some(range), alias } if !alias.eq_ignore_ascii_case(&model.agent_alias) => {
-                let token = format!("@{}", model.agent_alias);
-                self.chat_input.update(cx, |i, cx| i.replace_range(range, &token, cx));
+            PickerMode::Edit { range, alias } => {
+                let base = Self::base_alias(&alias);
+                let suffix = alias.strip_prefix(base).unwrap_or("");
+                let new_label = if base.eq_ignore_ascii_case(&model.agent_alias) {
+                    alias.clone()
+                } else {
+                    format!("{}{}", model.agent_alias, suffix)
+                };
+                let key = new_label.to_lowercase();
+                let reasoning = self
+                    .mention_overrides
+                    .get(&key)
+                    .filter(|(id, _)| *id == model.id)
+                    .map(|(_, r)| *r)
+                    .unwrap_or(model.default_reasoning);
+                self.mention_overrides.insert(key, (model.id.clone(), reasoning));
+                if let Some(r) = range {
+                    if !new_label.eq_ignore_ascii_case(&alias) {
+                        let token = format!("@{}", new_label);
+                        self.chat_input.update(cx, |i, cx| i.replace_range(r, &token, cx));
+                    }
+                }
             }
-            PickerMode::Edit { .. } => {}
         }
         self.picker = None;
         self.focus_composer(window, cx);
@@ -1673,7 +1808,7 @@ impl TeaCodeApp {
             }
             MenuAction::InsertMention => self.begin_mention(window, cx),
             MenuAction::OpenSession(id) => self.select_session(id, cx),
-            MenuAction::CloseSessionTab(id) => self.close_session_tab(id, cx),
+            MenuAction::CloseSubagentTab(sub_id) => self.close_subagent_tab(sub_id, cx),
             MenuAction::DeleteSession(id) => self.confirm_delete = Some(id),
             MenuAction::NewSession => self.create_session(cx),
             MenuAction::NewTerminalTab => self.open_new_terminal_tab(cx),
@@ -1727,14 +1862,19 @@ impl TeaCodeApp {
             self.tiled_terminal_id = None;
         }
         if self.active_tab == Some(ActiveTab::Terminal(tid)) {
+            let sid = self.active_session_id.as_deref().unwrap_or("");
+            let session_terms: Vec<String> = self
+                .terminals
+                .iter()
+                .filter(|t| t.session_id == sid)
+                .map(|t| t.id.clone())
+                .collect();
             self.active_tab = match pos {
-                Some(i) if i < self.terminals.len() => Some(ActiveTab::Terminal(self.terminals[i].id.clone())),
-                Some(i) if i > 0 => Some(ActiveTab::Terminal(self.terminals[i - 1].id.clone())),
-                _ => self
-                    .active_session_id
-                    .clone()
-                    .or_else(|| self.open_session_tabs.first().cloned())
-                    .map(ActiveTab::Session),
+                Some(i) if i < session_terms.len() => Some(ActiveTab::Terminal(session_terms[i].clone())),
+                Some(i) if i > 0 && i - 1 < session_terms.len() => {
+                    Some(ActiveTab::Terminal(session_terms[i - 1].clone()))
+                }
+                _ => Some(ActiveTab::Chat),
             };
         }
     }
@@ -2353,7 +2493,16 @@ impl TeaCodeApp {
                             .gap(px(6.))
                             .text_size(px(11.0))
                             .text_color(colors::TEXT_MUTED())
-                            .child(div().font_weight(FontWeight::MEDIUM).text_color(colors::TEXT_SECONDARY()).child("You"))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(colors::TEXT_SECONDARY())
+                                    .child(if msg.sender.as_deref() == Some("parent") {
+                                        "Parent Agent"
+                                    } else {
+                                        "You"
+                                    }),
+                            )
                             .child(clock_utc(&msg.timestamp)),
                     )
                     .child(
@@ -2365,21 +2514,38 @@ impl TeaCodeApp {
                             .child(SelectableText::new(&self.selection, format!("msg:{}", msg.id), GROUP_CHAT, text).spans(spans)),
                     )
                     .when(!msg.mentions.is_empty(), |d| {
-                        d.child(div().flex().flex_wrap().gap(px(5.)).children(msg.mentions.iter().map(|m| {
-                            div()
-                                .px(px(6.))
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .bg(colors::BG_ELEVATED())
-                                .text_size(px(10.5))
-                                .text_color(colors::TEXT_SECONDARY())
-                                .child(format!(
-                                    "@{} · {} · {}",
-                                    m.agent,
-                                    self.model_label(m),
-                                    m.reasoning.unwrap_or(ReasoningLevel::Medium).label()
-                                ))
-                        })))
+                        let mut seen_counts: HashMap<String, usize> = HashMap::new();
+                        let pills: Vec<AnyElement> = msg
+                            .mentions
+                            .iter()
+                            .map(|m| {
+                                let base = Self::base_alias(&m.agent).to_string();
+                                let count = seen_counts
+                                    .entry(base.to_lowercase())
+                                    .and_modify(|c| *c += 1)
+                                    .or_insert(1);
+                                let display_alias = if *count == 1 {
+                                    base
+                                } else {
+                                    format!("{} #{}", base, *count)
+                                };
+                                div()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(colors::BG_ELEVATED())
+                                    .text_size(px(10.5))
+                                    .text_color(colors::TEXT_SECONDARY())
+                                    .child(format!(
+                                        "@{} · {} · {}",
+                                        display_alias,
+                                        self.model_label(m),
+                                        m.reasoning.unwrap_or(ReasoningLevel::Medium).label()
+                                    ))
+                                    .into_any_element()
+                            })
+                            .collect();
+                        d.child(div().flex().flex_wrap().gap(px(5.)).children(pills))
                     }),
             )
             .into_any_element()
@@ -2608,7 +2774,99 @@ impl TeaCodeApp {
             .into_any_element()
     }
 
-    fn render_tool_card(&self, session_id: &str, t: &ToolRunInfo, cx: &mut Context<Self>) -> AnyElement {
+    fn tool_icon(name: &str) -> Icon {
+        match name {
+            "edit" => Icon::PencilSimple,
+            "read" => Icon::FileText,
+            "write" => Icon::FilePlus,
+            "notify" => Icon::Bell,
+            "user_send" => Icon::ChatCircle,
+            "delegate" => Icon::Sparkle,
+            _ => Icon::Terminal,
+        }
+    }
+
+    fn is_single_teacode_command(cmd: Option<&str>) -> bool {
+        let Some(raw) = cmd else { return false };
+        let first_line = raw.lines().map(|l| l.trim()).find(|l| !l.is_empty()).unwrap_or("");
+        if !(first_line.starts_with("teacode ") || first_line.starts_with("tc ")) {
+            return false;
+        }
+        // Treat heredocs as a single command, but reject explicit command chaining on the first line
+        !(first_line.contains("&&")
+            || first_line.contains("||")
+            || first_line.contains(';')
+            || first_line.contains('|'))
+    }
+
+    fn render_diff_preview(&self, diff: &str) -> AnyElement {
+        let max_lines = 12usize;
+        let all_lines: Vec<&str> = diff.lines().collect();
+        let truncated = all_lines.len() > max_lines;
+        let shown = &all_lines[..all_lines.len().min(max_lines)];
+
+        let mut box_el = div()
+            .w_full()
+            .min_w_0()
+            .px(px(8.0))
+            .py(px(6.0))
+            .rounded(px(6.0))
+            .bg(colors::BG_VOID())
+            .border_1()
+            .border_color(colors::BORDER_SUBTLE())
+            .flex()
+            .flex_col()
+            .gap(px(1.0));
+
+        for line in shown {
+            let (bg, fg) = if line.starts_with("@@") {
+                (None, colors::ACCENT_BLUE())
+            } else if line.starts_with('+') {
+                (Some(tint(colors::ACCENT_GREEN(), 0.12)), colors::ACCENT_GREEN())
+            } else if line.starts_with('-') {
+                (Some(tint(colors::ACCENT_RED(), 0.12)), colors::ACCENT_RED())
+            } else {
+                (None, colors::TEXT_MUTED())
+            };
+
+            let mut row = div()
+                .w_full()
+                .min_w_0()
+                .px(px(4.0))
+                .rounded(px(3.0))
+                .truncate()
+                .font_family(MONO_FONT)
+                .text_size(px(11.0))
+                .line_height(px(16.0))
+                .text_color(fg)
+                .child(line.to_string());
+            if let Some(bg_col) = bg {
+                row = row.bg(bg_col);
+            }
+            box_el = box_el.child(row);
+        }
+
+        if truncated {
+            box_el = box_el.child(
+                div()
+                    .px(px(4.0))
+                    .pt(px(2.0))
+                    .text_size(px(10.5))
+                    .text_color(colors::TEXT_MUTED())
+                    .child(format!("… {} more diff lines (click to open)", all_lines.len() - max_lines)),
+            );
+        }
+
+        box_el.into_any_element()
+    }
+
+    fn render_tool_card(
+        &self,
+        session_id: &str,
+        t: &ToolRunInfo,
+        children: &[ToolRunInfo],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let tid = t.id.clone();
         let s_id = session_id.to_string();
         let running = matches!(t.status.as_str(), "running" | "backgrounded");
@@ -2620,24 +2878,36 @@ impl TeaCodeApp {
         } else {
             colors::ACCENT_GREEN()
         };
+        let kind_icon = Self::tool_icon(&t.tool);
         let status_label = match t.exit_code {
+            Some(c) if !running && c != 0 => format!("exit {c}"),
+            Some(0) if !running && matches!(t.tool.as_str(), "read" | "edit" | "write" | "notify" | "user_send") => {
+                t.line_range
+                    .clone()
+                    .or_else(|| t.detail.clone())
+                    .unwrap_or_else(|| "done".to_string())
+            }
             Some(c) if !running => format!("exit {c}"),
             _ => t.status.clone(),
         };
-        let live_output = self
-            .live_sessions
-            .get(session_id)
-            .and_then(|l| l.tool_outputs.get(&t.id))
-            .map(|s| {
-                let lines: Vec<&str> = s.trim_end().lines().collect();
-                let start = lines.len().saturating_sub(4);
-                lines[start..].join("\n")
-            })
-            .filter(|s| !s.trim().is_empty());
+        let live_output = if t.diff.is_some() || !children.is_empty() {
+            None
+        } else {
+            self.live_sessions
+                .get(session_id)
+                .and_then(|l| l.tool_outputs.get(&t.id))
+                .map(|s| {
+                    let lines: Vec<&str> = s.trim_end().lines().collect();
+                    let start = lines.len().saturating_sub(4);
+                    lines[start..].join("\n")
+                })
+                .filter(|s| !s.trim().is_empty())
+        };
 
         let show_cmd = t
-            .command
+            .path
             .as_deref()
+            .or(t.command.as_deref())
             .filter(|c| !c.trim().is_empty() && c.trim() != t.title.trim())
             .map(|c| {
                 let first_line = c.lines().next().unwrap_or(c).trim();
@@ -2653,6 +2923,11 @@ impl TeaCodeApp {
             if line.is_empty() { t.tool.clone() } else { line.to_string() }
         };
         let (menu_id, menu_cmd, menu_log) = (t.id.clone(), t.command.clone(), t.log_path.clone());
+        let diff_counts = match (t.added_lines, t.removed_lines) {
+            (Some(a), Some(r)) if a > 0 || r > 0 => Some((a, r)),
+            (Some(a), None) if a > 0 && t.tool == "edit" => Some((a, 0)),
+            _ => None,
+        };
 
         div()
             .id(SharedString::from(format!("tool-card-{}", t.id)))
@@ -2670,14 +2945,33 @@ impl TeaCodeApp {
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .tooltip(tooltip("Open tool output in terminal tab", None))
-            .on_click(cx.listener(move |this, _ev, _w, _cx| {
-                this.client.call(
-                    "terminal.open.tab",
-                    "terminal.open",
-                    json!({ "sessionId": s_id, "shellId": tid }),
-                );
-            }))
+            .tooltip(tooltip(
+                if t.tool == "delegate" {
+                    "Open subagent tab"
+                } else {
+                    "Open tool output in terminal tab"
+                },
+                None,
+            ))
+            .on_click({
+                let is_delegate = t.tool == "delegate";
+                let sub_id_opt = t.path.clone();
+                cx.listener(move |this, _ev, _w, cx| {
+                    if is_delegate {
+                        if let Some(sub_id) = &sub_id_opt {
+                            this.closed_subagent_tabs.remove(&(s_id.clone(), sub_id.clone()));
+                            this.active_tab = Some(ActiveTab::Subagent(sub_id.clone()));
+                            cx.notify();
+                            return;
+                        }
+                    }
+                    this.client.call(
+                        "terminal.open.tab",
+                        "terminal.open",
+                        json!({ "sessionId": s_id, "shellId": tid }),
+                    );
+                })
+            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
@@ -2709,7 +3003,7 @@ impl TeaCodeApp {
                     } else if failed {
                         icon(Icon::X, 12.0, accent).into_any_element()
                     } else {
-                        icon(Icon::Check, 12.0, accent).into_any_element()
+                        icon(kind_icon, 13.0, accent).into_any_element()
                     })
                     .child(pill(t.tool.clone(), colors::ACCENT_BLUE()))
                     .child(
@@ -2722,8 +3016,18 @@ impl TeaCodeApp {
                             .text_color(colors::TEXT_PRIMARY())
                             .child(display_title),
                     )
-                    .child(pill(status_label, accent))
-                    .child(icon(Icon::Terminal, 13.0, colors::TEXT_MUTED())),
+                    .when_some(diff_counts, |d, (added, removed)| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(pill(format!("+{added}"), colors::ACCENT_GREEN()))
+                                .child(pill(format!("-{removed}"), colors::ACCENT_RED())),
+                        )
+                    })
+                    .when(diff_counts.is_none(), |d| d.child(pill(status_label, accent)))
+                    .child(icon(kind_icon, 13.0, colors::TEXT_MUTED())),
             )
             .when_some(show_cmd, |d, cmd| {
                 d.child(
@@ -2736,6 +3040,84 @@ impl TeaCodeApp {
                         .text_color(colors::TEXT_MUTED())
                         .child(cmd),
                 )
+            })
+            .when_some(
+                t.diff.as_deref().filter(|d| !d.trim().is_empty()),
+                |d, diff| d.child(self.render_diff_preview(diff)),
+            )
+            .when(!children.is_empty(), |d| {
+                let mut list = div()
+                    .w_full()
+                    .min_w_0()
+                    .pt(px(2.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0));
+                for child in children {
+                    let c_failed = matches!(child.status.as_str(), "failed" | "interrupted");
+                    let c_accent = if c_failed { colors::ACCENT_RED() } else { colors::ACCENT_GREEN() };
+                    let c_icon = Self::tool_icon(&child.tool);
+                    let c_label = child.path.as_deref().unwrap_or(&child.title).to_string();
+                    let c_diff_counts = match (child.added_lines, child.removed_lines) {
+                        (Some(a), Some(r)) if a > 0 || r > 0 => Some((a, r)),
+                        _ => None,
+                    };
+                    let mut sub = div()
+                        .w_full()
+                        .min_w_0()
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .bg(colors::BG_VOID())
+                        .border_1()
+                        .border_color(colors::BORDER_SUBTLE())
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(icon(c_icon, 12.0, c_accent))
+                                .child(pill(child.tool.clone(), colors::ACCENT_BLUE()))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(11.5))
+                                        .text_color(colors::TEXT_PRIMARY())
+                                        .child(c_label),
+                                )
+                                .when_some(c_diff_counts, |r, (a, rm)| {
+                                    r.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(3.0))
+                                            .child(pill(format!("+{a}"), colors::ACCENT_GREEN()))
+                                            .child(pill(format!("-{rm}"), colors::ACCENT_RED())),
+                                    )
+                                })
+                                .when(c_diff_counts.is_none(), |r| {
+                                    let meta = child
+                                        .line_range
+                                        .clone()
+                                        .or_else(|| child.detail.clone())
+                                        .unwrap_or_else(|| child.status.clone());
+                                    r.child(pill(meta, c_accent))
+                                }),
+                        );
+                    if let Some(cdiff) = child.diff.as_deref().filter(|s| !s.trim().is_empty()) {
+                        sub = sub.child(self.render_diff_preview(cdiff));
+                    }
+                    list = list.child(sub);
+                }
+                d.child(list)
             })
             .when_some(live_output, |d, out| {
                 d.child(
@@ -3219,7 +3601,29 @@ impl TeaCodeApp {
         let streaming = self.is_active_streaming();
         let new_tab_open = self.context_menu.as_ref().map(|m| m.is_new_tab).unwrap_or(false);
         let has_status_pills = streaming || self.last_cache_stats.is_some() || self.status_error.is_some();
-        let can_close_session_tab = self.open_session_tabs.len() > 1 || !self.terminals.is_empty();
+        let active_sid = self.active_session_id.clone().unwrap_or_default();
+        let session_busy = !active_sid.is_empty() && self.session_is_busy(&active_sid);
+        let chat_title = if active_sid.is_empty() {
+            "Chat".to_string()
+        } else {
+            self.session_tab_title(&active_sid)
+        };
+        let chat_active = matches!(self.active_tab, Some(ActiveTab::Chat) | None);
+        let open_subagents: Vec<SubagentDetail> = self
+            .active_detail()
+            .map(|d| {
+                d.subagents
+                    .iter()
+                    .filter(|s| !self.closed_subagent_tabs.contains(&(active_sid.clone(), s.id.clone())))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let session_terminals: Vec<&TerminalPane> = self
+            .terminals
+            .iter()
+            .filter(|t| t.session_id == active_sid || t.session_id.is_empty())
+            .collect();
 
         div()
             .w_full()
@@ -3237,85 +3641,124 @@ impl TeaCodeApp {
                     .h_full()
                     .flex()
                     .overflow_hidden()
-                    .children(self.open_session_tabs.iter().map(|sid| {
-                        let (sid_click, sid_close, sid_mid, sid_menu) =
-                            (sid.clone(), sid.clone(), sid.clone(), sid.clone());
-                        let is_active = self.active_tab == Some(ActiveTab::Session(sid.clone()));
-                        let busy = self.session_is_busy(sid);
-                        let title = self.session_tab_title(sid);
-                        let group_name = SharedString::from(format!("stab-g-{sid}"));
-                        let icon_color = if busy {
+                    .child({
+                        let icon_color = if session_busy {
                             colors::ACCENT_AMBER()
-                        } else if is_active {
+                        } else if chat_active {
                             colors::TEXT_PRIMARY()
                         } else {
                             colors::TEXT_MUTED()
                         };
                         tab_item(
-                            SharedString::from(format!("stab-{sid}")),
+                            SharedString::from("stab-main-chat"),
                             Icon::ChatCircle,
                             icon_color,
-                            title,
-                            is_active,
+                            chat_title,
+                            chat_active,
                         )
-                        .group(group_name.clone())
-                        .on_click(cx.listener(move |this, _ev, _w, cx| {
-                            this.select_session(sid_click.clone(), cx);
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.active_tab = Some(ActiveTab::Chat);
                             cx.notify();
                         }))
                         .on_mouse_down(
-                            MouseButton::Middle,
-                            cx.listener(move |this, _ev, _w, cx| {
-                                if this.open_session_tabs.len() > 1 || !this.terminals.is_empty() {
-                                    this.close_session_tab(sid_mid.clone(), cx);
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }
-                            }),
-                        )
-                        .on_mouse_down(
                             MouseButton::Right,
-                            cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                            cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
                                 let entries = vec![
-                                    icon_item(Icon::Plus, "New session tab", Some("Ctrl+N"), MenuAction::NewSession),
+                                    icon_item(Icon::Plus, "New session", Some("Ctrl+N"), MenuAction::NewSession),
                                     icon_item(Icon::Terminal, "New terminal tab", None, MenuAction::NewTerminalTab),
-                                    MenuEntry::Separator,
-                                    disabled_if(
-                                        icon_item(Icon::X, "Close tab", Some("Ctrl+W"), MenuAction::CloseSessionTab(sid_menu.clone())),
-                                        this.open_session_tabs.len() <= 1 && this.terminals.is_empty(),
-                                    ),
                                 ];
                                 this.open_menu(ev.position, entries, None, cx);
                                 cx.stop_propagation();
                             }),
                         )
-                        .when(busy, |d| {
-                            d.child(pulse_dot(SharedString::from(format!("stab-p-{sid}")), colors::ACCENT_AMBER()))
+                        .when(session_busy, |d| {
+                            d.child(pulse_dot(SharedString::from("stab-p-main"), colors::ACCENT_AMBER()))
                         })
-                        .when(can_close_session_tab, |d| {
-                            d.child(
-                                div()
-                                    .id(SharedString::from(format!("stabx-{sid}")))
-                                    .size(px(18.))
-                                    .flex_shrink_0()
-                                    .rounded(px(4.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .opacity(if is_active { 1.0 } else { 0.0 })
-                                    .group_hover(group_name, |s| s.opacity(1.0))
-                                    .text_color(colors::TEXT_MUTED())
-                                    .hover(|s| s.text_color(colors::TEXT_PRIMARY()).bg(colors::BG_HOVER()))
-                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                        this.close_session_tab(sid_close.clone(), cx);
-                                        cx.stop_propagation();
-                                        cx.notify();
-                                    }))
-                                    .child(icon(Icon::X, 11.0, colors::TEXT_MUTED())),
-                            )
+                    })
+                    .children(open_subagents.into_iter().map(|sub| {
+                        let (sub_click, sub_mid, sub_menu, sub_close) =
+                            (sub.id.clone(), sub.id.clone(), sub.id.clone(), sub.id.clone());
+                        let is_active = self.active_tab == Some(ActiveTab::Subagent(sub.id.clone()));
+                        let live_key = Self::live_key(&active_sid, Some(&sub.id));
+                        let running = sub.status == "running"
+                            || self.live_sessions.get(&live_key).map(|l| l.streaming_active).unwrap_or(false);
+                        let group_name = SharedString::from(format!("subtab-g-{}", sub.id));
+                        let icon_color = if running {
+                            colors::ACCENT_AMBER()
+                        } else if sub.status == "failed" {
+                            colors::ACCENT_RED()
+                        } else if is_active {
+                            colors::ACCENT_BLUE()
+                        } else {
+                            colors::TEXT_MUTED()
+                        };
+                        tab_item(
+                            SharedString::from(format!("subtab-{}", sub.id)),
+                            Icon::Sparkle,
+                            icon_color,
+                            sub.title.clone(),
+                            is_active,
+                        )
+                        .group(group_name.clone())
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.active_tab = Some(ActiveTab::Subagent(sub_click.clone()));
+                            cx.notify();
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Middle,
+                            cx.listener(move |this, _ev, _w, cx| {
+                                this.close_subagent_tab(sub_mid.clone(), cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                let label = if running {
+                                    "Stop & close subagent tab"
+                                } else {
+                                    "Close subagent tab"
+                                };
+                                let entries = vec![MenuEntry::Item {
+                                    icon: Some(Icon::X),
+                                    label: label.into(),
+                                    hint: Some("Ctrl+W"),
+                                    action: MenuAction::CloseSubagentTab(sub_menu.clone()),
+                                    disabled: false,
+                                    danger: running,
+                                }];
+                                this.open_menu(ev.position, entries, None, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .when(running, |d| {
+                            d.child(pulse_dot(SharedString::from(format!("subtab-p-{}", sub.id)), colors::ACCENT_AMBER()))
                         })
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("subtabx-{}", sub.id)))
+                                .size(px(18.))
+                                .flex_shrink_0()
+                                .rounded(px(4.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .opacity(if is_active { 1.0 } else { 0.0 })
+                                .group_hover(group_name, |s| s.opacity(1.0))
+                                .text_color(colors::TEXT_MUTED())
+                                .hover(|s| s.text_color(colors::TEXT_PRIMARY()).bg(colors::BG_HOVER()))
+                                .tooltip(tooltip(
+                                    if running { "Stop & close subagent" } else { "Close tab" },
+                                    None,
+                                ))
+                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                    this.close_subagent_tab(sub_close.clone(), cx);
+                                    cx.stop_propagation();
+                                }))
+                                .child(icon(Icon::X, 11.0, colors::TEXT_MUTED())),
+                        )
                     }))
-                    .children(self.terminals.iter().map(|t| {
+                    .children(session_terminals.into_iter().map(|t| {
                         let (tid, tid_close, tid_mid, tid_menu) =
                             (t.id.clone(), t.id.clone(), t.id.clone(), t.id.clone());
                         let is_active = self.active_tab == Some(ActiveTab::Terminal(t.id.clone()));
@@ -4620,15 +5063,50 @@ impl Render for TeaCodeApp {
 
         let session_id = self.active_session_id.clone().unwrap_or_default();
         let detail = self.active_detail();
-        let has_interrupted = detail.map(|d| d.has_interrupted_work).unwrap_or(false);
-        let sections = detail.map(|d| d.sections.clone()).unwrap_or_default();
-        let user_messages = detail.map(|d| d.messages.clone()).unwrap_or_default();
-        let tools = detail.map(|d| d.tools.clone()).unwrap_or_default();
+        let active_sub = self
+            .active_subagent_id()
+            .and_then(|sub_id| detail.and_then(|d| d.subagents.iter().find(|s| s.id == sub_id)));
+        let has_interrupted = active_sub.is_none() && detail.map(|d| d.has_interrupted_work).unwrap_or(false);
+        let (sections, user_messages, tools) = if let Some(sub) = active_sub {
+            (sub.sections.clone(), sub.messages.clone(), sub.tools.clone())
+        } else {
+            (
+                detail.map(|d| d.sections.clone()).unwrap_or_default(),
+                detail.map(|d| d.messages.clone()).unwrap_or_default(),
+                detail.map(|d| d.tools.clone()).unwrap_or_default(),
+            )
+        };
+
+        let tool_ids: std::collections::HashSet<&str> =
+            tools.iter().map(|t| t.id.as_str()).collect();
+        let mut children_by_parent: HashMap<String, Vec<ToolRunInfo>> = HashMap::new();
+        for t in &tools {
+            if let Some(pid) = t.parent_tool_id.as_deref() {
+                if tool_ids.contains(pid) {
+                    children_by_parent.entry(pid.to_string()).or_default().push(t.clone());
+                }
+            }
+        }
 
         let mut timeline: Vec<TimelineItem> = Vec::with_capacity(user_messages.len() + sections.len() + tools.len());
         timeline.extend(user_messages.into_iter().map(TimelineItem::User));
         timeline.extend(sections.iter().cloned().map(TimelineItem::Section));
-        timeline.extend(tools.iter().cloned().map(TimelineItem::Tool));
+        for t in &tools {
+            if let Some(pid) = t.parent_tool_id.as_deref() {
+                if tool_ids.contains(pid) {
+                    continue;
+                }
+            }
+            if let Some(children) = children_by_parent.get(&t.id) {
+                if children.len() == 1 && Self::is_single_teacode_command(t.command.as_deref()) {
+                    let mut promoted = children[0].clone();
+                    promoted.started_at = t.started_at.clone();
+                    timeline.push(TimelineItem::Tool(promoted));
+                    continue;
+                }
+            }
+            timeline.push(TimelineItem::Tool(t.clone()));
+        }
         timeline.sort_by(|a, b| a.timestamp().cmp(b.timestamp()));
 
         let popout_section = self
@@ -4643,7 +5121,7 @@ impl Render for TeaCodeApp {
                 Some(term) => self.render_terminal_pane(term, cx).into_any_element(),
                 None => div().flex_1().into_any_element(),
             },
-            Some(ActiveTab::Session(_)) | None => {
+            Some(ActiveTab::Chat) | Some(ActiveTab::Subagent(_)) | None => {
                 let sid_resume = session_id.clone();
                 let session_cwd = detail.and_then(|d| d.cwd.as_deref());
                 let empty = timeline.is_empty() && streaming_sections.is_empty();
@@ -4671,7 +5149,13 @@ impl Render for TeaCodeApp {
                     items.push(match &timeline[ti] {
                         TimelineItem::User(msg) => self.render_user_message(msg, cx),
                         TimelineItem::Section(sec) => self.render_section_card(&session_id, sec, false, cx),
-                        TimelineItem::Tool(tool) => self.render_tool_card(&session_id, tool, cx),
+                        TimelineItem::Tool(tool) => {
+                            let children = children_by_parent
+                                .get(&tool.id)
+                                .map(|v| v.as_slice())
+                                .unwrap_or(&[]);
+                            self.render_tool_card(&session_id, tool, children, cx)
+                        }
                     });
                     ti += 1;
                 }
