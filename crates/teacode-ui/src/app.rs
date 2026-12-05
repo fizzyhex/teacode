@@ -5244,21 +5244,33 @@ impl Render for TeaCodeApp {
                                     this.open_menu(ev.position, entries, None, cx);
                                 }),
                             )
-                            .child(
+                            .child({
+                                // Compute the clamped column width explicitly so Taffy's column-flex
+                                // flex-basis pass measures wrapped text at the final width instead of
+                                // the unclamped 100% viewport width (which under-measures scroll height
+                                // when the window is wider than CHAT_MAX_W).
+                                let scroll_w = f32::from(self.chat_scroll.bounds().size.width);
+                                let col_w = if scroll_w > 40.0 {
+                                    Some(px((scroll_w - 40.0).min(CHAT_MAX_W)))
+                                } else {
+                                    None
+                                };
                                 div()
                                     .w_full()
                                     .min_w_0()
                                     .flex_shrink_0()
                                     .flex()
-                                    .justify_center()
+                                    .flex_col()
+                                    .items_center()
                                     .px(px(20.0))
                                     .pt(px(18.0))
                                     .pb(px(40.0))
                                     .child(
                                         div()
-                                            .w_full()
-                                            .max_w(px(CHAT_MAX_W))
+                                            .when_some(col_w, |d, w| d.w(w))
+                                            .when(col_w.is_none(), |d| d.w_full().max_w(px(CHAT_MAX_W)))
                                             .min_w_0()
+                                            .flex_shrink_0()
                                             .flex()
                                             .flex_col()
                                             .gap(px(14.0))
@@ -5286,8 +5298,8 @@ impl Render for TeaCodeApp {
                                             })
                                             .when(empty, |d| d.child(self.render_empty_state(cx)))
                                             .children(items),
-                                    ),
-                            ),
+                                    )
+                            }),
                     )
                     .child(chat_bottom_fade())
                     .child(scrollbar(self.chat_scroll.clone(), self.chat_scrollbar.clone()))
