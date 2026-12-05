@@ -13,9 +13,9 @@ use gpui::{
     anchored, deferred, div, img, point, pulsating_between, px, rgba, Animation, AnimationExt,
     AnyElement, AppContext, ClickEvent, ClipboardItem, Context, Corner, Entity, FocusHandle,
     FontWeight, Image, ImageFormat, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Point, Render,
-    Rgba, ScrollDelta, ScrollHandle, ScrollWheelEvent, SharedString, StatefulInteractiveElement,
-    Styled, StyledImage, Window,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, PathPromptOptions,
+    Pixels, Point, Render, Rgba, ScrollDelta, ScrollHandle, ScrollWheelEvent, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, Window,
 };
 use serde_json::json;
 
@@ -31,7 +31,9 @@ use crate::rpc::{DaemonClient, RpcInbox};
 use crate::selection::{drag_tracker, SelectableText, SelectionModel, SharedSelection, SpanStyle};
 use crate::theme::{backdrop_grid_and_noise, colors, pill_bg, tint, MONO_FONT};
 use crate::util::{
-    clock_utc, filter_models, format_tokens, relative_time, strip_ansi, unique_aliases,
+    clock_utc, complete_directories, cwd_folder_label, ensure_trailing_sep, filter_models,
+    format_tokens, is_existing_dir, normalize_cwd_key, relative_time, strip_ansi, unique_aliases,
+    CwdHistory,
 };
 use crate::widgets::{scrollbar, tooltip, ScrollbarState};
 
@@ -178,6 +180,17 @@ struct ModelPicker {
     anchor: Point<Pixels>,
 }
 
+struct CwdPicker {
+    anchor: Point<Pixels>,
+    highlighted: usize,
+}
+
+#[derive(Clone)]
+struct CwdSuggestionItem {
+    path: String,
+    is_recent: bool,
+}
+
 struct Toast {
     id: u64,
     text: String,
@@ -189,6 +202,7 @@ struct SessionLiveState {
     /// Live sections in arrival order: (section id, display path, buffer).
     streaming_sections: Vec<(String, String, String)>,
     streaming_active: bool,
+    active_model: Option<String>,
     active_thinking: String,
     thinking_expanded: bool,
     /// Live streamed tool output per tool id so inline cards can preview output in real time.
@@ -226,7 +240,9 @@ pub struct TeaCodeApp {
     chat_input: Entity<TextInput>,
     terminal_input: Entity<TextInput>,
     cwd_input: Entity<TextInput>,
-    show_cwd_editor: bool,
+    cwd_picker: Option<CwdPicker>,
+    cwd_history: CwdHistory,
+    active_cwd: Option<String>,
     mention_overrides: HashMap<String, (String, ReasoningLevel)>,
 
     focus_handle: FocusHandle,
@@ -253,7 +269,7 @@ impl TeaCodeApp {
         let search_input = cx.new(|cx| TextInput::new("Search", false, cx).with_leading_icon(Icon::MagnifyingGlass));
         let chat_input = cx.new(|cx| TextInput::new("Message…", true, cx));
         let terminal_input = cx.new(|cx| TextInput::new("Run command…", false, cx));
-        let cwd_input = cx.new(|cx| TextInput::new("Working directory", false, cx));
+        let cwd_input = cx.new(|cx| TextInput::new("Type path (e.g. ~/projects) or browse…", false, cx));
 
         cx.subscribe(&search_input, |this, input, ev, cx| match ev {
             TextInputEvent::Changed(q) | TextInputEvent::Submit(q) => {
@@ -308,9 +324,15 @@ impl TeaCodeApp {
 
         cx.subscribe(&cwd_input, |this, input, ev, cx| match ev {
             TextInputEvent::ContextMenu(pos) => this.open_input_menu(input, *pos, cx),
-            TextInputEvent::Submit(_) => {
-                this.show_cwd_editor = false;
+            TextInputEvent::Changed(_) => {
+                if let Some(p) = &mut this.cwd_picker {
+                    p.highlighted = 0;
+                }
                 cx.notify();
+            }
+            TextInputEvent::Submit(val) => {
+                let trimmed = val.trim().to_string();
+                this.apply_cwd(if trimmed.is_empty() { None } else { Some(trimmed) }, cx);
             }
             _ => cx.notify(),
         })
@@ -350,7 +372,9 @@ impl TeaCodeApp {
             chat_input,
             terminal_input,
             cwd_input,
-            show_cwd_editor: false,
+            cwd_picker: None,
+            cwd_history: CwdHistory::load(),
+            active_cwd: None,
             mention_overrides: HashMap::new(),
             focus_handle,
             selection,
@@ -459,6 +483,58 @@ impl TeaCodeApp {
                 "+" | "=" => self.adjust_lightbox_zoom(1.25),
                 "-" | "_" => self.adjust_lightbox_zoom(0.8),
                 "0" => self.set_lightbox_zoom(1.0),
+                _ => return,
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
+        if self.cwd_picker.is_some() {
+            let entries = self.cwd_picker_entries(cx);
+            let count = entries.len();
+            match key {
+                "up" if count > 0 => {
+                    if let Some(p) = &mut self.cwd_picker {
+                        p.highlighted = (p.highlighted + count - 1) % count;
+                    }
+                }
+                "down" if count > 0 => {
+                    if let Some(p) = &mut self.cwd_picker {
+                        p.highlighted = (p.highlighted + 1) % count;
+                    }
+                }
+                "tab" if count > 0 => {
+                    let hi = self.cwd_picker.as_ref().map(|p| p.highlighted).unwrap_or(0);
+                    if let Some(entry) = entries.get(hi) {
+                        let next = ensure_trailing_sep(&entry.path);
+                        self.cwd_input.update(cx, |i, cx| i.set_value(&next, cx));
+                        if let Some(p) = &mut self.cwd_picker {
+                            p.highlighted = 0;
+                        }
+                    }
+                }
+                "enter" => {
+                    let typed = self.cwd_input.read(cx).value().trim().to_string();
+                    let hi = self.cwd_picker.as_ref().map(|p| p.highlighted).unwrap_or(0);
+                    let chosen = if typed.is_empty() {
+                        entries.get(hi).map(|e| e.path.clone())
+                    } else if let Some(entry) = entries.get(hi) {
+                        if !is_existing_dir(&typed) || normalize_cwd_key(&entry.path) == normalize_cwd_key(&typed) {
+                            Some(entry.path.clone())
+                        } else {
+                            Some(typed)
+                        }
+                    } else {
+                        Some(typed)
+                    };
+                    self.apply_cwd(chosen, cx);
+                    self.focus_composer(window, cx);
+                }
+                "escape" => {
+                    self.cwd_picker = None;
+                    self.focus_composer(window, cx);
+                }
                 _ => return,
             }
             cx.stop_propagation();
@@ -668,6 +744,7 @@ impl TeaCodeApp {
                             if self.is_active(&id) {
                                 self.last_cache_stats = detail.cache_stats.clone();
                                 self.popout_section_path = detail.pinned_sections.first().cloned();
+                                self.sync_cwd_from_session(detail.cwd.as_deref(), cx);
                                 self.chat_scroll.scroll_to_bottom();
                             }
                             self.session_details.insert(id, detail);
@@ -854,6 +931,8 @@ impl TeaCodeApp {
                 } else {
                     self.sessions.insert(0, session.clone());
                 }
+                let is_active = self.is_active(&session.id);
+                let updated_cwd = session.cwd.clone();
                 if let Some(detail) = self.session_details.get_mut(&session.id) {
                     detail.title = session.title;
                     detail.cwd = session.cwd;
@@ -863,6 +942,9 @@ impl TeaCodeApp {
                     detail.running_subagents = session.running_subagents;
                     detail.active_turn = session.active_turn;
                 }
+                if is_active {
+                    self.sync_cwd_from_session(updated_cwd.as_deref(), cx);
+                }
             }
             DaemonEvent::UserMessage { session_id, message } => {
                 if let Some(detail) = self.session_details.get_mut(&session_id) {
@@ -871,10 +953,11 @@ impl TeaCodeApp {
                     }
                 }
             }
-            DaemonEvent::TurnStarted { session_id, subagent_id, .. } => {
+            DaemonEvent::TurnStarted { session_id, model, subagent_id, .. } => {
                 if subagent_id.is_none() {
                     let live = self.live_sessions.entry(session_id.clone()).or_default();
                     live.streaming_active = true;
+                    live.active_model = Some(model);
                     live.active_thinking.clear();
                     live.thinking_expanded = false;
                     if self.is_active(&session_id) {
@@ -1046,12 +1129,15 @@ impl TeaCodeApp {
         self.active_session_id = Some(id.clone());
         self.active_tab = Some(ActiveTab::Session(id.clone()));
         self.selection.borrow_mut().clear();
-        if let Some(detail) = self.session_details.get(&id) {
+        if let Some(detail) = self.session_details.get(&id).cloned() {
             self.last_cache_stats = detail.cache_stats.clone();
             self.popout_section_path = detail.pinned_sections.first().cloned();
+            self.sync_cwd_from_session(detail.cwd.as_deref(), cx);
         } else {
             self.last_cache_stats = None;
             self.popout_section_path = None;
+            let summary_cwd = self.sessions.iter().find(|s| s.id == id).and_then(|s| s.cwd.clone());
+            self.sync_cwd_from_session(summary_cwd.as_deref(), cx);
         }
         self.client.call("session.get", "session.get", json!({ "id": id }));
     }
@@ -1077,9 +1163,11 @@ impl TeaCodeApp {
         }
     }
 
-    fn create_session(&mut self, cx: &mut Context<Self>) {
-        let cwd = self.cwd_input.read(cx).value().trim().to_string();
-        let params = if cwd.is_empty() { json!({}) } else { json!({ "cwd": cwd }) };
+    fn create_session(&mut self, _cx: &mut Context<Self>) {
+        let params = match &self.active_cwd {
+            Some(cwd) if !cwd.is_empty() => json!({ "cwd": cwd }),
+            _ => json!({}),
+        };
         self.client.call("session.create", "session.create", params);
     }
 
@@ -1154,14 +1242,18 @@ impl TeaCodeApp {
             return;
         };
         let mentions = self.extract_mentions_from_input(&text);
-        let cwd = self.cwd_input.read(cx).value().trim().to_string();
         let mut params = json!({ "sessionId": session_id, "text": text, "mentions": mentions });
-        if !cwd.is_empty() {
+        if let Some(cwd) = self.active_cwd.clone().filter(|c| !c.is_empty()) {
+            self.cwd_history.record(&cwd);
+            self.cwd_history.save();
             params["cwd"] = json!(cwd);
+        } else {
+            params["cwd"] = json!(null);
         }
         self.client.call("chat.send", "chat.send", params);
         self.chat_scroll.scroll_to_bottom();
         self.picker = None;
+        self.cwd_picker = None;
     }
 
     fn run_link(&mut self, action: LinkAction, cx: &mut Context<Self>) {
@@ -1297,6 +1389,121 @@ impl TeaCodeApp {
     }
 
     // -----------------------------------------------------------------------
+    // Working directory picker
+    // -----------------------------------------------------------------------
+
+    fn sync_cwd_from_session(&mut self, cwd: Option<&str>, cx: &mut Context<Self>) {
+        let next = cwd
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != "~");
+        if let Some(ref p) = next {
+            self.cwd_history.record(p);
+        }
+        self.active_cwd = next.clone();
+        if self.cwd_picker.is_none() {
+            let val = next.as_deref().unwrap_or("");
+            if self.cwd_input.read(cx).value() != val {
+                self.cwd_input.update(cx, |i, cx| i.set_value(val, cx));
+            }
+        }
+    }
+
+    fn apply_cwd(&mut self, raw: Option<String>, cx: &mut Context<Self>) {
+        let next = raw
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != "~");
+        self.active_cwd = next.clone();
+        let val = next.as_deref().unwrap_or("");
+        self.cwd_input.update(cx, |i, cx| i.set_value(val, cx));
+        if let Some(ref p) = next {
+            self.cwd_history.record(p);
+            self.cwd_history.save();
+        }
+        if let Some(sid) = self.active_session_id.clone() {
+            if let Some(detail) = self.session_details.get_mut(&sid) {
+                detail.cwd = next.clone();
+            }
+            if let Some(summary) = self.sessions.iter_mut().find(|s| s.id == sid) {
+                summary.cwd = next.clone();
+            }
+            self.client.call(
+                "session.setCwd",
+                "session.setCwd",
+                json!({ "sessionId": sid, "cwd": next }),
+            );
+        }
+        self.cwd_picker = None;
+        cx.notify();
+    }
+
+    fn open_cwd_picker(&mut self, anchor: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker = None;
+        self.context_menu = None;
+        let current = self.active_cwd.as_deref().unwrap_or("");
+        self.cwd_input.update(cx, |i, cx| i.set_value(current, cx));
+        self.cwd_picker = Some(CwdPicker { anchor, highlighted: 0 });
+        let h = self.cwd_input.read(cx).focus_handle.clone();
+        h.focus(window);
+        cx.notify();
+    }
+
+    fn browse_cwd_folder(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select working directory".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let chosen = path.to_string_lossy().to_string();
+                    let _ = this.update(cx, |app, cx| {
+                        app.apply_cwd(Some(chosen), cx);
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn remove_cwd_suggestion(&mut self, path: String, cx: &mut Context<Self>) {
+        self.cwd_history.remove(&path);
+        self.cwd_history.save();
+        if let Some(p) = &mut self.cwd_picker {
+            p.highlighted = 0;
+        }
+        cx.notify();
+    }
+
+    fn cwd_picker_entries(&self, cx: &Context<Self>) -> Vec<CwdSuggestionItem> {
+        let query = self.cwd_input.read(cx).value().trim().to_string();
+        let session_cwds: Vec<String> = self
+            .sessions
+            .iter()
+            .filter_map(|s| s.cwd.clone())
+            .collect();
+
+        let recent = self.cwd_history.suggestions(&session_cwds, &query);
+        let mut seen: Vec<String> = Vec::new();
+        let mut out: Vec<CwdSuggestionItem> = Vec::new();
+
+        for path in recent {
+            seen.push(normalize_cwd_key(&path));
+            out.push(CwdSuggestionItem { path, is_recent: true });
+        }
+
+        for path in complete_directories(&query, 12) {
+            let key = normalize_cwd_key(&path);
+            if !seen.iter().any(|s| s == &key) {
+                seen.push(key);
+                out.push(CwdSuggestionItem { path, is_recent: false });
+            }
+        }
+        out
+    }
+
+    // -----------------------------------------------------------------------
     // Context menus
     // -----------------------------------------------------------------------
 
@@ -1324,7 +1531,11 @@ impl TeaCodeApp {
 
     fn open_new_terminal_tab(&mut self, cx: &mut Context<Self>) {
         if let Some(sid) = &self.active_session_id {
-            self.client.call("terminal.open.tab", "terminal.open", json!({ "sessionId": sid }));
+            let mut params = json!({ "sessionId": sid });
+            if let Some(cwd) = self.active_cwd.as_deref().filter(|c| !c.is_empty()) {
+                params["cwd"] = json!(cwd);
+            }
+            self.client.call("terminal.open.tab", "terminal.open", params);
         } else {
             self.toast("Open a session first", false, cx);
         }
@@ -1552,7 +1763,6 @@ impl TeaCodeApp {
             },
         );
 
-        let cwd = self.cwd_input.read(cx).value().trim().to_string();
         let mut params = json!({
             "sessionId": session_id,
             "code": code,
@@ -1561,7 +1771,7 @@ impl TeaCodeApp {
         if let Some(tid) = idle_tid {
             params["terminalId"] = json!(tid);
         }
-        if !cwd.is_empty() {
+        if let Some(cwd) = self.active_cwd.as_deref().filter(|c| !c.is_empty()) {
             params["cwd"] = json!(cwd);
         }
 
@@ -1876,6 +2086,7 @@ impl TeaCodeApp {
         div()
             .w_full()
             .min_w_0()
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -2074,7 +2285,31 @@ impl TeaCodeApp {
             .and_then(|id| self.models.iter().find(|m| &m.id == id))
             .map(|m| m.display_name.clone())
             .or_else(|| mention.model.clone())
+            .or_else(|| self.mention_for(&mention.agent).0.map(|m| m.display_name.clone()))
             .unwrap_or_else(|| "auto".into())
+    }
+
+    fn active_default_model_label(&self) -> Option<String> {
+        let active_mention = self
+            .active_detail()
+            .and_then(|d| d.active_agents.first())
+            .or_else(|| {
+                self.active_session_id
+                    .as_ref()
+                    .and_then(|id| self.sessions.iter().find(|s| &s.id == id))
+                    .and_then(|s| s.active_agents.first())
+            });
+        if let Some(m) = active_mention {
+            return Some(self.model_label(m));
+        }
+        if let Some(raw) = self.active_live().and_then(|l| l.active_model.as_deref()) {
+            let trimmed = raw.rsplit('/').next().unwrap_or(raw);
+            if let Some(found) = self.models.iter().find(|m| m.id == raw || m.id == trimmed) {
+                return Some(found.display_name.clone());
+            }
+            return Some(trimmed.to_string());
+        }
+        self.models.first().map(|m| m.display_name.clone())
     }
 
     fn render_user_message(&self, msg: &UserMessage, cx: &mut Context<Self>) -> AnyElement {
@@ -2087,6 +2322,8 @@ impl TeaCodeApp {
         let text_for_menu = msg.text.clone();
         div()
             .w_full()
+            .min_w_0()
+            .flex_shrink_0()
             .flex()
             .justify_end()
             .child(
@@ -2190,6 +2427,7 @@ impl TeaCodeApp {
             .group(group_name.clone())
             .w_full()
             .min_w_0()
+            .flex_shrink_0()
             .px(px(16.0))
             .py(px(14.0))
             .rounded(px(10.0))
@@ -2274,6 +2512,7 @@ impl TeaCodeApp {
         div()
             .w_full()
             .min_w_0()
+            .flex_shrink_0()
             .px(px(16.0))
             .py(px(14.0))
             .rounded(px(10.0))
@@ -2312,6 +2551,7 @@ impl TeaCodeApp {
         div()
             .w_full()
             .min_w_0()
+            .flex_shrink_0()
             .px(px(14.0))
             .py(px(10.0))
             .rounded(px(10.0))
@@ -2418,6 +2658,7 @@ impl TeaCodeApp {
             .id(SharedString::from(format!("tool-card-{}", t.id)))
             .w_full()
             .min_w_0()
+            .flex_shrink_0()
             .px(px(13.0))
             .py(px(9.0))
             .rounded(px(9.0))
@@ -2521,6 +2762,7 @@ impl TeaCodeApp {
         div()
             .w_full()
             .min_w_0()
+            .flex_shrink_0()
             .flex()
             .flex_row()
             .flex_wrap()
@@ -3303,8 +3545,8 @@ impl TeaCodeApp {
         let draft = self.chat_input.read(cx).value().to_string();
         let mentions = self.extract_mentions_from_input(&draft);
         let can_send = !draft.trim().is_empty();
-        let cwd = self.cwd_input.read(cx).value().trim().to_string();
-        let default_model = self.models.first().map(|m| m.display_name.clone());
+        let active_cwd = self.active_cwd.clone();
+        let default_model = self.active_default_model_label();
 
         div()
             .w_full()
@@ -3357,7 +3599,6 @@ impl TeaCodeApp {
                                 .child(icon(Icon::CaretDown, 11.0, colors::TEXT_MUTED()))
                         })))
                     })
-                    .when(self.show_cwd_editor, |d| d.child(self.cwd_input.clone()))
                     .child(
                         div()
                             .w_full()
@@ -3376,23 +3617,81 @@ impl TeaCodeApp {
                                     .tooltip(tooltip("Mention model", Some("@")))
                                     .on_click(cx.listener(|this, _ev, window, cx| this.begin_mention(window, cx))),
                             )
-                            .child(
-                                toolbar_icon_button(
-                                    "toggle-cwd",
-                                    Icon::Folder,
-                                    if cwd.is_empty() { Some(SharedString::from("cwd")) } else { Some(SharedString::from(cwd)) },
-                                )
-                                .max_w(px(260.))
-                                .tooltip(tooltip("Working directory", None))
-                                .on_click(cx.listener(|this, _ev, window, cx| {
-                                    this.show_cwd_editor = !this.show_cwd_editor;
-                                    if this.show_cwd_editor {
-                                        let h = this.cwd_input.read(cx).focus_handle.clone();
-                                        h.focus(window);
-                                    }
-                                    cx.notify();
-                                })),
-                            )
+                            .child({
+                                let has_cwd = active_cwd.is_some();
+                                let cwd_label = active_cwd
+                                    .as_deref()
+                                    .map(cwd_folder_label)
+                                    .unwrap_or_else(|| "~".to_string());
+                                let cwd_tooltip = match &active_cwd {
+                                    Some(full) => format!("{full} — Click to change"),
+                                    None => "Working directory (~ default)".to_string(),
+                                };
+                                let picker_open = self.cwd_picker.is_some();
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(6.0))
+                                    .bg(if picker_open { colors::BG_ACTIVE() } else { colors::BG_SURFACE() })
+                                    .border_1()
+                                    .border_color(if picker_open || has_cwd {
+                                        colors::BORDER_STRONG()
+                                    } else {
+                                        colors::BORDER_SUBTLE()
+                                    })
+                                    .child(
+                                        div()
+                                            .id("toggle-cwd")
+                                            .h(px(26.0))
+                                            .max_w(px(220.0))
+                                            .px(px(8.0))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .cursor_pointer()
+                                            .hover(|s| s.text_color(colors::TEXT_PRIMARY()))
+                                            .text_size(px(12.0))
+                                            .text_color(if has_cwd { colors::TEXT_PRIMARY() } else { colors::TEXT_SECONDARY() })
+                                            .tooltip(tooltip(cwd_tooltip, None))
+                                            .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
+                                                if this.cwd_picker.is_some() {
+                                                    this.cwd_picker = None;
+                                                    this.focus_composer(window, cx);
+                                                    cx.notify();
+                                                } else {
+                                                    let p = ev.position();
+                                                    this.open_cwd_picker(point(p.x, p.y - px(16.)), window, cx);
+                                                }
+                                            }))
+                                            .child(icon(
+                                                Icon::Folder,
+                                                13.0,
+                                                if has_cwd { colors::ACCENT_BLUE() } else { colors::TEXT_SECONDARY() },
+                                            ))
+                                            .child(div().min_w_0().truncate().child(cwd_label)),
+                                    )
+                                    .when(has_cwd, |d| {
+                                        d.child(
+                                            div()
+                                                .id("clear-cwd-btn")
+                                                .h(px(26.0))
+                                                .px(px(5.0))
+                                                .border_l_1()
+                                                .border_color(colors::BORDER_SUBTLE())
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(colors::BG_HOVER()))
+                                                .tooltip(tooltip("Clear working directory (default to ~)", None))
+                                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                    this.apply_cwd(None, cx);
+                                                }))
+                                                .child(icon(Icon::X, 11.0, colors::TEXT_MUTED())),
+                                        )
+                                    })
+                            })
                             .when(mentions.is_empty(), |d| {
                                 d.children(default_model.map(|name| {
                                     div()
@@ -3449,6 +3748,278 @@ impl TeaCodeApp {
                             }),
                     ),
             )
+    }
+
+    fn render_cwd_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let picker = self.cwd_picker.as_ref()?;
+        let entries = self.cwd_picker_entries(cx);
+        let query = self.cwd_input.read(cx).value().trim().to_string();
+        let active_key = self.active_cwd.as_deref().map(normalize_cwd_key);
+
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let mut shown_recent_header = false;
+        let mut shown_folders_header = false;
+
+        for (pos, entry) in entries.iter().enumerate() {
+            if entry.is_recent && !shown_recent_header {
+                shown_recent_header = true;
+                rows.push(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(10.))
+                        .pt(px(2.))
+                        .pb(px(3.))
+                        .text_size(px(10.))
+                        .text_color(colors::TEXT_MUTED())
+                        .child("RECENT")
+                        .into_any_element(),
+                );
+            } else if !entry.is_recent && !shown_folders_header {
+                shown_folders_header = true;
+                rows.push(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(10.))
+                        .pt(px(if shown_recent_header { 8. } else { 2. }))
+                        .pb(px(3.))
+                        .text_size(px(10.))
+                        .text_color(colors::TEXT_MUTED())
+                        .child("FOLDERS")
+                        .into_any_element(),
+                );
+            }
+
+            let highlighted = pos == picker.highlighted;
+            let is_current = active_key.as_deref() == Some(normalize_cwd_key(&entry.path).as_str());
+            let label = cwd_folder_label(&entry.path);
+            let path_for_pick = entry.path.clone();
+            let path_for_remove = entry.path.clone();
+            let group_name = SharedString::from(format!("cwd-row-{pos}"));
+
+            rows.push(
+                div()
+                    .id(SharedString::from(format!("cwd-pick-{pos}")))
+                    .group(group_name.clone())
+                    .flex_shrink_0()
+                    .mx(px(4.))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .when(highlighted, |d| d.bg(colors::BG_ACTIVE()))
+                    .hover(|s| s.bg(colors::BG_HOVER()))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                        this.apply_cwd(Some(path_for_pick.clone()), cx);
+                        this.focus_composer(window, cx);
+                    }))
+                    .child(icon(
+                        Icon::Folder,
+                        13.0,
+                        if is_current { colors::ACCENT_BLUE() } else { colors::TEXT_SECONDARY() },
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(colors::TEXT_PRIMARY())
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(10.5))
+                                    .text_color(colors::TEXT_MUTED())
+                                    .child(entry.path.clone()),
+                            ),
+                    )
+                    .when(is_current, |d| d.child(icon(Icon::Check, 13.0, colors::ACCENT_GREEN())))
+                    .when(entry.is_recent, |d| {
+                        d.child(
+                            div()
+                                .id(SharedString::from(format!("cwd-rem-{pos}")))
+                                .flex_shrink_0()
+                                .size(px(20.))
+                                .rounded(px(4.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .opacity(0.0)
+                                .group_hover(group_name, |s| s.opacity(1.0))
+                                .hover(|s| s.bg(colors::BG_ACTIVE()))
+                                .cursor_pointer()
+                                .tooltip(tooltip("Remove suggestion", None))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.remove_cwd_suggestion(path_for_remove.clone(), cx);
+                                }))
+                                .child(icon(Icon::X, 11.0, colors::TEXT_MUTED())),
+                        )
+                    })
+                    .into_any_element(),
+            );
+        }
+
+        if rows.is_empty() {
+            rows.push(
+                div()
+                    .px(px(12.))
+                    .py(px(14.))
+                    .text_size(px(12.))
+                    .text_color(colors::TEXT_MUTED())
+                    .child(if query.is_empty() {
+                        "No recent directories yet — type a path or click Browse…".to_string()
+                    } else {
+                        format!("No matching folders for “{query}” — press Enter to use as-is")
+                    })
+                    .into_any_element(),
+            );
+        }
+
+        Some(
+            deferred(
+                anchored()
+                    .position(point(picker.anchor.x - px(6.), picker.anchor.y - px(6.)))
+                    .anchor(Corner::BottomLeft)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(
+                        div()
+                            .id("cwd-picker")
+                            .occlude()
+                            .w(px(420.))
+                            .rounded(px(10.))
+                            .bg(colors::BG_POPOVER())
+                            .border_1()
+                            .border_color(colors::BORDER_STRONG())
+                            .shadow_lg()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .on_mouse_down_out(cx.listener(|this, _ev, _w, cx| {
+                                this.cwd_picker = None;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .px(px(12.))
+                                    .py(px(8.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .border_b_1()
+                                    .border_color(colors::BORDER_SUBTLE())
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(colors::TEXT_PRIMARY())
+                                            .child("Working directory"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("cwd-browse-btn")
+                                            .px(px(8.))
+                                            .py(px(3.))
+                                            .rounded(px(5.))
+                                            .bg(colors::BG_SURFACE())
+                                            .border_1()
+                                            .border_color(colors::BORDER_SUBTLE())
+                                            .hover(|s| s.bg(colors::BG_HOVER()).border_color(colors::BORDER_STRONG()))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .text_size(px(11.5))
+                                            .text_color(colors::TEXT_PRIMARY())
+                                            .tooltip(tooltip("Select folder in File Explorer", None))
+                                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                this.browse_cwd_folder(cx);
+                                            }))
+                                            .child(icon(Icon::Folder, 12.0, colors::ACCENT_BLUE()))
+                                            .child("Browse…"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px(px(10.))
+                                    .py(px(8.))
+                                    .border_b_1()
+                                    .border_color(colors::BORDER_SUBTLE())
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(div().flex_1().min_w_0().child(self.cwd_input.clone()))
+                                    .when(!query.is_empty(), |d| {
+                                        d.child(
+                                            icon_button("cwd-input-clear".into(), Icon::X, 11.0)
+                                                .tooltip(tooltip("Clear input", None))
+                                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                    this.cwd_input.update(cx, |i, cx| i.clear(cx));
+                                                    if let Some(p) = &mut this.cwd_picker {
+                                                        p.highlighted = 0;
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("cwd-picker-list")
+                                    .max_h(px(260.))
+                                    .overflow_y_scroll()
+                                    .py(px(4.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.))
+                                    .children(rows),
+                            )
+                            .child(
+                                div()
+                                    .px(px(10.))
+                                    .py(px(6.))
+                                    .border_t_1()
+                                    .border_color(colors::BORDER_SUBTLE())
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_size(px(10.5))
+                                    .text_color(colors::TEXT_MUTED())
+                                    .child("↑↓ navigate · Tab complete · Enter select")
+                                    .when(self.active_cwd.is_some(), |d| {
+                                        d.child(
+                                            div()
+                                                .id("cwd-reset-home")
+                                                .px(px(6.))
+                                                .py(px(2.))
+                                                .rounded(px(4.))
+                                                .cursor_pointer()
+                                                .text_color(colors::TEXT_SECONDARY())
+                                                .hover(|s| s.bg(colors::BG_HOVER()).text_color(colors::TEXT_PRIMARY()))
+                                                .on_click(cx.listener(|this, _ev, window, cx| {
+                                                    this.apply_cwd(None, cx);
+                                                    this.focus_composer(window, cx);
+                                                }))
+                                                .child("Reset to ~"),
+                                        )
+                                    }),
+                            ),
+                    ),
+            )
+            .with_priority(2)
+            .into_any_element(),
+        )
     }
 
     fn render_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -4139,16 +4710,22 @@ impl Render for TeaCodeApp {
                                     this.open_menu(ev.position, entries, None, cx);
                                 }),
                             )
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .px(px(20.0))
-                            .py(px(18.0))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .px(px(20.0))
+                                    .py(px(18.0))
                                     .child(
                                         div()
                                             .w_full()
                                             .max_w(px(CHAT_MAX_W))
                                             .min_w_0()
+                                            .flex_shrink_0()
                                             .flex()
                                             .flex_col()
                                             .gap(px(14.0))
@@ -4156,6 +4733,7 @@ impl Render for TeaCodeApp {
                                                 d.child(
                                                     div()
                                                         .w_full()
+                                                        .flex_shrink_0()
                                                         .px(px(12.0))
                                                         .py(px(8.0))
                                                         .rounded(px(8.0))
@@ -4176,6 +4754,7 @@ impl Render for TeaCodeApp {
                                             .when(empty, |d| d.child(self.render_empty_state(cx)))
                                             .children(items),
                                     ),
+                            ),
                     )
                     .child(scrollbar(self.chat_scroll.clone(), self.chat_scrollbar.clone()))
                     .when(!at_bottom, |d| {
@@ -4226,19 +4805,26 @@ impl Render for TeaCodeApp {
                 .flex_shrink_0()
                 .min_w_0()
                 .h_full()
-                .p(px(12.0))
                 .bg(colors::BG_SURFACE())
                 .border_l_1()
                 .border_color(colors::BORDER_SUBTLE())
                 .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(div().text_size(px(10.5)).text_color(colors::TEXT_MUTED()).child("PINNED"))
-                .child(self.render_section_card(&session_id, &sec, true, cx))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .p(px(12.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(div().flex_shrink_0().text_size(px(10.5)).text_color(colors::TEXT_MUTED()).child("PINNED"))
+                        .child(self.render_section_card(&session_id, &sec, true, cx)),
+                )
         });
 
         let picker = self.render_picker(cx);
+        let cwd_picker = self.render_cwd_picker(cx);
         let lightbox = self.render_lightbox(window, cx);
         let menu = self.render_context_menu(cx);
         let confirm = self.render_confirm(cx);
@@ -4319,6 +4905,7 @@ impl Render for TeaCodeApp {
                 )
             })
             .children(picker)
+            .children(cwd_picker)
             .children(lightbox)
             .children(menu)
             .children(confirm)

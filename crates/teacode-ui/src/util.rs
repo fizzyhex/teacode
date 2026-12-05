@@ -1,6 +1,9 @@
 //! Pure helpers with no GPUI dependency.
 
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
 
 use crate::protocol::ModelInfo;
 
@@ -145,6 +148,261 @@ pub fn strip_ansi(s: &str) -> String {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Working directory helpers, autocomplete, and persisted CWD history
+// ---------------------------------------------------------------------------
+
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+}
+
+pub fn expand_tilde(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        if let Some(h) = home_dir() {
+            return h;
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        if let Some(h) = home_dir() {
+            return h.join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+/// Canonical comparison key for deduplicating working directory paths.
+pub fn normalize_cwd_key(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    if cfg!(windows) {
+        s = s.replace('/', "\\");
+    }
+    while s.len() > 1 && (s.ends_with('/') || s.ends_with('\\')) {
+        // Keep drive roots like "C:\"
+        if s.len() == 3 && s.as_bytes()[1] == b':' {
+            break;
+        }
+        s.pop();
+    }
+    if cfg!(windows) {
+        s.to_lowercase()
+    } else {
+        s
+    }
+}
+
+/// Short display label for a working directory (e.g. `E:\Dev\GitHub\teacode` -> `teacode`).
+pub fn cwd_folder_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "~" {
+        return "~".to_string();
+    }
+    if let Some(h) = home_dir() {
+        if normalize_cwd_key(trimmed) == normalize_cwd_key(&h.to_string_lossy()) {
+            return "~".to_string();
+        }
+    }
+    let mut cleaned = trimmed.to_string();
+    while cleaned.len() > 1 && (cleaned.ends_with('/') || cleaned.ends_with('\\')) {
+        if cleaned.len() == 3 && cleaned.as_bytes()[1] == b':' {
+            break;
+        }
+        cleaned.pop();
+    }
+    if cleaned == "/" || (cleaned.len() == 3 && cleaned.as_bytes()[1] == b':') {
+        return cleaned;
+    }
+    cleaned
+        .rsplit(|c| c == '/' || c == '\\')
+        .find(|seg| !seg.is_empty())
+        .unwrap_or(&cleaned)
+        .to_string()
+}
+
+/// Lists matching subdirectories on disk for path autocomplete.
+pub fn complete_directories(query: &str, limit: usize) -> Vec<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+
+    let expanded = expand_tilde(trimmed);
+    let expanded_str = expanded.to_string_lossy();
+    let ends_with_sep = trimmed.ends_with('/') || trimmed.ends_with('\\') || trimmed == "~";
+
+    let (parent, prefix) = if ends_with_sep {
+        (expanded.clone(), String::new())
+    } else if let Some(pos) = expanded_str.rfind(|c| c == '/' || c == '\\') {
+        let dir_part = if pos == 0 {
+            &expanded_str[..1]
+        } else if pos == 2 && expanded_str.as_bytes().get(1) == Some(&b':') {
+            &expanded_str[..3]
+        } else {
+            &expanded_str[..pos]
+        };
+        (PathBuf::from(dir_part), expanded_str[pos + 1..].to_string())
+    } else {
+        return Vec::new();
+    };
+
+    let Ok(entries) = std::fs::read_dir(&parent) else {
+        return Vec::new();
+    };
+
+    let prefix_lower = prefix.to_lowercase();
+    let show_hidden = prefix.starts_with('.');
+    let mut matches: Vec<(String, PathBuf)> = Vec::new();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) || path.is_dir();
+        if !is_dir {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !show_hidden && name.starts_with('.') {
+            continue;
+        }
+        if !prefix_lower.is_empty() && !name.to_lowercase().starts_with(&prefix_lower) {
+            continue;
+        }
+        matches.push((name.to_lowercase(), path));
+    }
+
+    matches.sort_by(|a, b| a.0.cmp(&b.0));
+    matches
+        .into_iter()
+        .take(limit)
+        .map(|(_, p)| p.to_string_lossy().to_string())
+        .collect()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CwdHistory {
+    #[serde(default)]
+    pub recent: Vec<String>,
+    #[serde(default)]
+    pub dismissed: Vec<String>,
+}
+
+impl CwdHistory {
+    pub fn storage_path() -> Option<PathBuf> {
+        let chat_root = std::env::var_os("TEACODE_CHAT_DIR")
+            .map(PathBuf::from)
+            .or_else(|| home_dir().map(|h| h.join(".chat")))?;
+        Some(chat_root.join("cwd-history.json"))
+    }
+
+    pub fn load() -> Self {
+        let Some(path) = Self::storage_path() else {
+            return Self::default();
+        };
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let Some(path) = Self::storage_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+
+    pub fn record(&mut self, cwd: &str) {
+        let trimmed = cwd.trim();
+        if trimmed.is_empty() || trimmed == "~" {
+            return;
+        }
+        let key = normalize_cwd_key(trimmed);
+        self.dismissed.retain(|d| normalize_cwd_key(d) != key);
+        self.recent.retain(|r| normalize_cwd_key(r) != key);
+        self.recent.insert(0, trimmed.to_string());
+        self.recent.truncate(50);
+    }
+
+    pub fn remove(&mut self, cwd: &str) {
+        let key = normalize_cwd_key(cwd);
+        self.recent.retain(|r| normalize_cwd_key(r) != key);
+        if !self.dismissed.iter().any(|d| normalize_cwd_key(d) == key) {
+            self.dismissed.push(key);
+        }
+    }
+
+    pub fn suggestions(&self, session_cwds: &[String], query: &str) -> Vec<String> {
+        let q = query.trim().to_lowercase();
+        let mut seen: Vec<String> = Vec::new();
+        let mut combined: Vec<String> = Vec::new();
+
+        for raw in self.recent.iter().chain(session_cwds.iter()) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed == "~" {
+                continue;
+            }
+            let key = normalize_cwd_key(trimmed);
+            if self.dismissed.iter().any(|d| normalize_cwd_key(d) == key) {
+                continue;
+            }
+            if seen.iter().any(|s| s == &key) {
+                continue;
+            }
+            seen.push(key);
+            combined.push(trimmed.to_string());
+        }
+
+        if q.is_empty() {
+            return combined;
+        }
+
+        let mut scored: Vec<(u8, usize, String)> = combined
+            .into_iter()
+            .enumerate()
+            .filter_map(|(ix, path)| {
+                let label = cwd_folder_label(&path).to_lowercase();
+                let full = path.to_lowercase();
+                let score = if label.starts_with(&q) {
+                    0
+                } else if label.contains(&q) {
+                    1
+                } else if full.contains(&q) {
+                    2
+                } else {
+                    return None;
+                };
+                Some((score, ix, path))
+            })
+            .collect();
+        scored.sort_by_key(|(s, ix, _)| (*s, *ix));
+        scored.into_iter().map(|(_, _, p)| p).collect()
+    }
+}
+
+pub fn ensure_trailing_sep(path: &str) -> String {
+    if path.ends_with('/') || path.ends_with('\\') {
+        path.to_string()
+    } else if cfg!(windows) {
+        format!("{path}\\")
+    } else {
+        format!("{path}/")
+    }
+}
+
+pub fn is_existing_dir(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let p = expand_tilde(trimmed);
+    Path::new(&p).is_dir()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,5 +454,56 @@ mod tests {
     fn strips_ansi_sequences() {
         assert_eq!(strip_ansi("\u{1b}[31mred\u{1b}[0m\r\n"), "red\n");
         assert_eq!(strip_ansi("\u{1b}]0;title\u{7}ok"), "ok");
+    }
+
+    #[test]
+    fn formats_cwd_folder_labels() {
+        assert_eq!(cwd_folder_label(""), "~");
+        assert_eq!(cwd_folder_label("~"), "~");
+        assert_eq!(cwd_folder_label(r"E:\Dev\GitHub\teacode"), "teacode");
+        assert_eq!(cwd_folder_label(r"E:\Dev\GitHub\teacode\"), "teacode");
+        assert_eq!(cwd_folder_label("/home/alice/projects/app/"), "app");
+        assert_eq!(cwd_folder_label("/"), "/");
+    }
+
+    #[test]
+    fn cwd_history_records_dedupes_and_removes() {
+        let mut h = CwdHistory::default();
+        h.record(r"E:\Dev\GitHub\teacode");
+        h.record(r"E:\Dev\GitHub\other");
+        let sessions = vec![r"E:\Dev\GitHub\teacode\".to_string(), r"E:\Dev\GitHub\third".to_string()];
+        let all = h.suggestions(&sessions, "");
+        assert_eq!(all.len(), 3);
+        assert_eq!(cwd_folder_label(&all[0]), "other");
+        assert_eq!(cwd_folder_label(&all[1]), "teacode");
+        assert_eq!(cwd_folder_label(&all[2]), "third");
+
+        h.remove(r"E:\Dev\GitHub\third");
+        let after = h.suggestions(&sessions, "");
+        assert_eq!(after.len(), 2);
+        assert!(!after.iter().any(|p| p.contains("third")));
+
+        // Re-recording a previously removed path un-dismisses it
+        h.record(r"E:\Dev\GitHub\third");
+        let restored = h.suggestions(&sessions, "thi");
+        assert_eq!(restored.len(), 1);
+    }
+
+    #[test]
+    fn completes_existing_directories() {
+        let root = std::env::temp_dir().join(format!("teacode-cwd-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("alpha")).unwrap();
+        std::fs::create_dir_all(root.join("alpine")).unwrap();
+        std::fs::create_dir_all(root.join("beta")).unwrap();
+        std::fs::write(root.join("almanac.txt"), "file").unwrap();
+
+        let query = format!("{}{}al", root.to_string_lossy(), std::path::MAIN_SEPARATOR);
+        let hits = complete_directories(&query, 10);
+        assert_eq!(hits.len(), 2);
+        assert!(hits[0].ends_with("alpha"));
+        assert!(hits[1].ends_with("alpine"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

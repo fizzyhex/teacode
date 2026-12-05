@@ -170,11 +170,15 @@ export const RpcMethods = {
   "session.unsubscribe": z.object({
     id: z.string(),
   }),
+  "session.setCwd": z.object({
+    sessionId: z.string(),
+    cwd: z.string().nullable(),
+  }),
   "chat.send": z.object({
     sessionId: z.string(),
     text: z.string(),
     mentions: z.array(MentionSchema).default([]),
-    cwd: z.string().optional(),
+    cwd: z.string().nullable().optional(),
   }),
   "chat.stop": z.object({
     sessionId: z.string(),

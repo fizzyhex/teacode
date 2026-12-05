@@ -245,17 +245,36 @@ export class SessionEngine {
   // Chat & Multi-Agent Loop
   // -------------------------------------------------------------------------
 
+  async setSessionCwd(sessionId: string, cwd: string | null): Promise<SessionSummary> {
+    const meta = await this.store.loadMeta(sessionId);
+    if (!meta) throw new Error(`Session ${sessionId} not found`);
+    const trimmed = cwd?.trim();
+    meta.cwd = trimmed ? trimmed : undefined;
+    await this.store.saveMeta(meta);
+    const summary = this.store.toSummary(
+      meta,
+      this.shells.getRunningCount(sessionId),
+      this.activeSubagents.get(sessionId)?.size ?? 0,
+      this.activeTurns.has(sessionId),
+    );
+    this.emit({ type: "session.updated", session: summary });
+    return summary;
+  }
+
   async sendMessage(opts: {
     sessionId: string;
     text: string;
     mentions?: Mention[];
-    cwd?: string;
+    cwd?: string | null;
   }): Promise<void> {
     const meta = await this.store.loadMeta(opts.sessionId);
     if (!meta) throw new Error(`Session ${opts.sessionId} not found`);
     this.watcher.watchSession(opts.sessionId);
 
-    if (opts.cwd) meta.cwd = opts.cwd;
+    if (opts.cwd !== undefined) {
+      const trimmed = opts.cwd?.trim();
+      meta.cwd = trimmed ? trimmed : undefined;
+    }
     if (meta.title === "New Session" && opts.text.trim().length > 0) {
       meta.title = opts.text.trim().slice(0, 60);
     }
@@ -263,11 +282,23 @@ export class SessionEngine {
     // Merge explicit mentions + any `@Word` mentions in the text
     const mergedMentions = this.mergeMentions(opts.text, opts.mentions ?? []);
     if (mergedMentions.length > 0) {
-      const existing = new Map(meta.activeAgents.map((a) => [a.agent.toLowerCase(), a]));
+      const seen = new Set<string>();
+      const ordered: Mention[] = [];
       for (const m of mergedMentions) {
-        existing.set(m.agent.toLowerCase(), m);
+        const key = m.agent.toLowerCase();
+        if (!seen.has(key)) {
+          seen.add(key);
+          ordered.push(m);
+        }
       }
-      meta.activeAgents = Array.from(existing.values());
+      for (const a of meta.activeAgents) {
+        const key = a.agent.toLowerCase();
+        if (!seen.has(key)) {
+          seen.add(key);
+          ordered.push(a);
+        }
+      }
+      meta.activeAgents = ordered;
     }
 
     // Unlock `delegate` permanently for this session once 2+ agents are mentioned

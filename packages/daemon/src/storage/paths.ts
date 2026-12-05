@@ -28,7 +28,22 @@ export function getSessionTmpDir(paths: StoragePaths, sessionId: string, subagen
   return subagentId ? join(base, `sub-${subagentId}`) : base;
 }
 
+export function resolveCwd(cwd?: string | null): string {
+  const trimmed = cwd?.trim();
+  if (!trimmed || trimmed === "~") {
+    return homedir();
+  }
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return join(homedir(), trimmed.slice(2));
+  }
+  return trimmed;
+}
+
 export function toDisplayPath(paths: StoragePaths, absolutePath: string): string {
+  const normalizedInput = absolutePath.replace(/\\/g, "/");
+  if (normalizedInput.startsWith("~/.chat/") || normalizedInput.startsWith("~/.tmp/")) {
+    return normalizedInput;
+  }
   const normAbs = resolve(absolutePath);
   const normChat = resolve(paths.chatRoot);
   const normTmp = resolve(paths.tmpRoot);

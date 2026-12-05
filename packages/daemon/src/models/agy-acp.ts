@@ -1,6 +1,7 @@
 import { spawn, type Subprocess } from "bun";
 import { isAbsolute, resolve } from "node:path";
 import type { ModelInfo, UsageLimit } from "@teacode/protocol";
+import { resolveCwd } from "../storage/paths.ts";
 import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "./types.ts";
 
 const IMAGE_EXTENSIONS = new Set([
@@ -324,7 +325,7 @@ export class AgyAcpProviderAdapter implements ModelProviderAdapter {
 
     if (!existing) {
       const sessionRes = await this.client.request("session/new", {
-        cwd: req.cwd ?? process.cwd(),
+        cwd: resolveCwd(req.cwd),
         mcpServers: [],
       });
       const acpSessionId = String(sessionRes.sessionId ?? "");
@@ -431,7 +432,7 @@ export class AgyAcpProviderAdapter implements ModelProviderAdapter {
         if (candidatePath && isImagePath(candidatePath) && isReadLikeTool(name, String(update.kind ?? ""))) {
           imagePath = isAbsolute(candidatePath)
             ? candidatePath
-            : resolve(req.cwd ?? process.cwd(), candidatePath);
+            : resolve(resolveCwd(req.cwd), candidatePath);
         }
 
         const rawStatus = String(update.status ?? "in_progress").toLowerCase();

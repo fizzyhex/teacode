@@ -191,10 +191,15 @@ export class DaemonRpcServer {
       case "session.unsubscribe":
         ws.data.subscribedSessions.delete(params.id as string);
         return { ok: true };
+      case "session.setCwd":
+        return this.engine.setSessionCwd(
+          params.sessionId as string,
+          (params.cwd as string | null) ?? null,
+        );
       case "chat.send": {
         // Fire-and-forget turn execution so RPC returns immediately while events stream
         void this.engine.sendMessage(
-          params as { sessionId: string; text: string; mentions?: []; cwd?: string },
+          params as { sessionId: string; text: string; mentions?: []; cwd?: string | null },
         ).catch(() => {});
         return { accepted: true };
       }
@@ -225,10 +230,12 @@ export class DaemonRpcServer {
         return { ok: true };
       case "terminal.open": {
         const sessionId = params.sessionId as string;
+        const meta = await this.engine.store.loadMeta(sessionId);
+        const cwd = (params.cwd as string | undefined) || meta?.cwd;
         const opened = await this.engine.shells.openTerminal({
           sessionId,
           shellId: params.shellId as string | undefined,
-          cwd: params.cwd as string | undefined,
+          cwd,
           onData: (data) => {
             this.broadcastEvent({
               type: "terminal.data",

@@ -4,7 +4,7 @@ import { appendFile, mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { ToolRunInfo } from "@teacode/protocol";
-import { getSessionTmpDir, toDisplayPath } from "../storage/paths.ts";
+import { getSessionTmpDir, resolveCwd, toDisplayPath } from "../storage/paths.ts";
 import type { SessionStore } from "../storage/session-store.ts";
 import { longToolResultNote, shellYieldNote } from "../context/system-prompt.ts";
 
@@ -177,7 +177,7 @@ export class ShellManager {
     this.callbacks.onStarted?.(opts.sessionId, info, opts.subagentId);
 
     const proc = spawn([this.shell.binary, ...this.shell.argsPrefix, opts.command], {
-      cwd: opts.cwd || process.cwd(),
+      cwd: resolveCwd(opts.cwd),
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
@@ -360,7 +360,7 @@ export class ShellManager {
 
     const terminalId = `term-${randomUUID().slice(0, 8)}`;
     const proc = spawn([this.shell.binary], {
-      cwd: opts.cwd || process.cwd(),
+      cwd: resolveCwd(opts.cwd),
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
@@ -445,7 +445,7 @@ export class ShellManager {
     const header = `${canReuse ? "\n" : ""}${promptPrefix} ${opts.code.trimEnd()}\n`;
 
     const proc = spawn([resolved.binary, ...resolved.argsPrefix, opts.code], {
-      cwd: opts.cwd || process.cwd(),
+      cwd: resolveCwd(opts.cwd),
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
