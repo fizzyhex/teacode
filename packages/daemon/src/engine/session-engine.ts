@@ -112,6 +112,7 @@ export class SessionEngine {
       ...s,
       runningTools: this.shells.getRunningCount(s.id),
       runningSubagents: this.activeSubagents.get(s.id)?.size ?? 0,
+      activeTurn: this.activeTurns.has(s.id),
     }));
   }
 
@@ -121,6 +122,8 @@ export class SessionEngine {
       id,
       this.shells.getRunningCount(id),
       this.activeSubagents.get(id)?.size ?? 0,
+      this.activeTurns.has(id),
+      (shellId) => this.shells.isRunning(shellId),
     );
   }
 
@@ -132,7 +135,10 @@ export class SessionEngine {
 
   async resumeSession(id: string): Promise<SessionDetail | null> {
     this.watcher.watchSession(id);
-    const { interruptedTools, wasInFlight } = await this.store.recoverInterruptedSession(id);
+    const { interruptedTools, wasInFlight } = await this.store.recoverInterruptedSession(id, {
+      activeTurn: this.activeTurns.has(id),
+      isShellRunning: (shellId) => this.shells.isRunning(shellId),
+    });
     if (interruptedTools.length > 0) {
       const note = interruptedToolsNote(
         interruptedTools.map((t) => ({
@@ -175,6 +181,7 @@ export class SessionEngine {
           meta,
           this.shells.getRunningCount(sessionId),
           this.activeSubagents.get(sessionId)?.size ?? 0,
+          this.activeTurns.has(sessionId),
         ),
       });
     }
@@ -198,6 +205,7 @@ export class SessionEngine {
           meta,
           this.shells.getRunningCount(sessionId),
           this.activeSubagents.get(sessionId)?.size ?? 0,
+          this.activeTurns.has(sessionId),
         ),
       });
     }
@@ -288,6 +296,7 @@ export class SessionEngine {
         meta,
         this.shells.getRunningCount(opts.sessionId),
         this.activeSubagents.get(opts.sessionId)?.size ?? 0,
+        this.activeTurns.has(opts.sessionId),
       ),
     });
 
@@ -385,6 +394,15 @@ export class SessionEngine {
     if (!opts.subagentId) {
       meta.inFlightTurnId = turnId;
       await this.store.saveMeta(meta);
+      this.emit({
+        type: "session.updated",
+        session: this.store.toSummary(
+          meta,
+          this.shells.getRunningCount(sessionId),
+          this.activeSubagents.get(sessionId)?.size ?? 0,
+          true,
+        ),
+      });
     }
 
     this.emit({
@@ -660,6 +678,15 @@ export class SessionEngine {
           latestMeta.inFlightTurnId = null;
           if (lastCacheStats) latestMeta.lastCacheStats = lastCacheStats;
           await this.store.saveMeta(latestMeta);
+          this.emit({
+            type: "session.updated",
+            session: this.store.toSummary(
+              latestMeta,
+              this.shells.getRunningCount(sessionId),
+              this.activeSubagents.get(sessionId)?.size ?? 0,
+              false,
+            ),
+          });
         }
       }
 

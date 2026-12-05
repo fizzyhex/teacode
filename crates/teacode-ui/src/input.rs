@@ -14,6 +14,7 @@ use gpui::{
     Style, Styled, UTF16Selection, Window,
 };
 
+use crate::icons::{icon, Icon};
 use crate::selection::{build_runs, word_range, Shaped, SpanStyle, TextLines};
 use crate::theme::{colors, pill_bg};
 
@@ -298,6 +299,7 @@ pub struct TextInput {
     reveal_cursor: bool,
     preferred_x: Option<Pixels>,
     max_height: Pixels,
+    leading_icon: Option<Icon>,
     id: SharedString,
 }
 
@@ -318,8 +320,14 @@ impl TextInput {
             reveal_cursor: false,
             preferred_x: None,
             max_height: if multiline { px(220.) } else { px(22.) },
+            leading_icon: None,
             id: SharedString::from(format!("text-input-{n}")),
         }
+    }
+
+    pub fn with_leading_icon(mut self, which: Icon) -> Self {
+        self.leading_icon = Some(which);
+        self
     }
 
     pub fn value(&self) -> &str {
@@ -735,10 +743,15 @@ impl Render for TextInput {
             .text_size(px(13.0))
             .line_height(px(20.0))
             .text_color(colors::TEXT_PRIMARY())
+            .flex()
+            .items_center()
+            .gap(px(7.0))
+            .children(self.leading_icon.map(|ic| icon(ic, 13.0, colors::TEXT_MUTED())))
             .child(
                 div()
                     .id(SharedString::from(format!("{}-scroll", self.id)))
-                    .w_full()
+                    .flex_1()
+                    .min_w_0()
                     .max_h(self.max_height)
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)

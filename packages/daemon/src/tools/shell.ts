@@ -97,6 +97,10 @@ export class ShellManager {
     return count;
   }
 
+  isRunning(shellId: string): boolean {
+    return this.active.has(shellId);
+  }
+
   async runShell(opts: {
     sessionId: string;
     command: string;

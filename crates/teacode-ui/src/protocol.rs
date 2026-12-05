@@ -124,6 +124,8 @@ pub struct SessionSummary {
     pub delegate_unlocked: bool,
     pub running_tools: u32,
     pub running_subagents: u32,
+    #[serde(default)]
+    pub active_turn: bool,
     pub cache_stats: Option<CacheStats>,
 }
 
@@ -149,6 +151,8 @@ pub struct SessionDetail {
     pub delegate_unlocked: bool,
     pub running_tools: u32,
     pub running_subagents: u32,
+    #[serde(default)]
+    pub active_turn: bool,
     pub cache_stats: Option<CacheStats>,
     #[serde(default)]
     pub messages: Vec<UserMessage>,

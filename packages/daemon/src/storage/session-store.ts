@@ -190,7 +190,12 @@ export class SessionStore {
     return summaries;
   }
 
-  toSummary(meta: SessionMeta, runningTools: number, runningSubagents: number): SessionSummary {
+  toSummary(
+    meta: SessionMeta,
+    runningTools: number,
+    runningSubagents: number,
+    activeTurn = false,
+  ): SessionSummary {
     return {
       id: meta.id,
       title: meta.title,
@@ -202,6 +207,7 @@ export class SessionStore {
       delegateUnlocked: meta.delegateUnlocked,
       runningTools,
       runningSubagents,
+      activeTurn,
       cacheStats: meta.lastCacheStats,
     };
   }
@@ -210,6 +216,8 @@ export class SessionStore {
     sessionId: string,
     runningTools = 0,
     runningSubagents = 0,
+    activeTurn = false,
+    isShellRunning?: (id: string) => boolean,
   ): Promise<SessionDetail | null> {
     const meta = await this.loadMeta(sessionId);
     if (!meta) return null;
@@ -217,7 +225,13 @@ export class SessionStore {
     const entries = await this.readLog(sessionId);
     const tools = this.reconstructTools(entries);
     const hasInterruptedWork =
-      Boolean(meta.inFlightTurnId) || tools.some((t) => t.status === "interrupted" || t.status === "running" || t.status === "backgrounded");
+      (Boolean(meta.inFlightTurnId) && !activeTurn) ||
+      tools.some(
+        (t) =>
+          t.status === "interrupted" ||
+          ((t.status === "running" || t.status === "backgrounded") &&
+            !(isShellRunning?.(t.id) ?? false)),
+      );
 
     const messages = entries
       .filter((e): e is Extract<SessionLogEntry, { type: "user" }> => e.type === "user")
@@ -229,7 +243,7 @@ export class SessionStore {
       }));
 
     return {
-      ...this.toSummary(meta, runningTools, runningSubagents),
+      ...this.toSummary(meta, runningTools, runningSubagents, activeTurn),
       messages,
       sections,
       tools,
@@ -294,7 +308,10 @@ export class SessionStore {
    * Detects any tools or turns left in-flight from a previous daemon crash/restart
    * and marks running tools as "interrupted" while surfacing partial log paths.
    */
-  async recoverInterruptedSession(sessionId: string): Promise<{
+  async recoverInterruptedSession(
+    sessionId: string,
+    opts: { activeTurn?: boolean; isShellRunning?: (id: string) => boolean } = {},
+  ): Promise<{
     interruptedTools: ToolRunInfo[];
     wasInFlight: boolean;
   }> {
@@ -306,7 +323,10 @@ export class SessionStore {
     const interruptedTools: ToolRunInfo[] = [];
 
     for (const tool of tools) {
-      if (tool.status === "running" || tool.status === "backgrounded") {
+      if (
+        (tool.status === "running" || tool.status === "backgrounded") &&
+        !(opts.isShellRunning?.(tool.id) ?? false)
+      ) {
         const updated: ToolRunInfo = {
           ...tool,
           status: "interrupted",
@@ -317,7 +337,7 @@ export class SessionStore {
       }
     }
 
-    const wasInFlight = Boolean(meta.inFlightTurnId);
+    const wasInFlight = Boolean(meta.inFlightTurnId) && !opts.activeTurn;
     if (wasInFlight) {
       meta.inFlightTurnId = null;
       await this.saveMeta(meta);

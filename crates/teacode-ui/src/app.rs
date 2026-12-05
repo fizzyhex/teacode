@@ -18,6 +18,7 @@ use gpui::{
 use serde_json::json;
 
 use crate::highlight::{color_for_highlight, highlight_code, HighlightSpan};
+use crate::icons::{icon, Icon};
 use crate::input::{active_mention_query, mention_ranges, TextInput, TextInputEvent};
 use crate::markdown::{parse_markdown, InlineSpan, MdBlock};
 use crate::protocol::{
@@ -138,6 +139,15 @@ struct Toast {
     error: bool,
 }
 
+#[derive(Default)]
+struct SessionLiveState {
+    /// Live sections in arrival order: (section id, display path, buffer).
+    streaming_sections: Vec<(String, String, String)>,
+    streaming_active: bool,
+    active_thinking: String,
+    thinking_expanded: bool,
+}
+
 pub struct TeaCodeApp {
     client: DaemonClient,
     connected: bool,
@@ -152,11 +162,8 @@ pub struct TeaCodeApp {
     active_session_id: Option<String>,
     active_detail: Option<SessionDetail>,
 
-    /// Live sections in arrival order: (section id, display path, buffer).
-    streaming_sections: Vec<(String, String, String)>,
-    streaming_active: bool,
-    active_thinking: String,
-    thinking_expanded: bool,
+    /// Per-session live streaming state so switching sessions never discards or kills active work.
+    live_sessions: HashMap<String, SessionLiveState>,
     last_cache_stats: Option<CacheStats>,
 
     active_tab: ActiveTab,
@@ -190,12 +197,10 @@ impl TeaCodeApp {
     pub fn new(daemon_url: String, cx: &mut Context<Self>) -> Self {
         let (client, rx) = DaemonClient::spawn(daemon_url);
 
-        let search_input = cx.new(|cx| TextInput::new("Search sessions", false, cx));
-        let chat_input = cx.new(|cx| {
-            TextInput::new("Message the agents — type @ to mention a model", true, cx)
-        });
-        let terminal_input = cx.new(|cx| TextInput::new("Type a shell command and press Enter", false, cx));
-        let cwd_input = cx.new(|cx| TextInput::new("Working directory for new sessions (optional)", false, cx));
+        let search_input = cx.new(|cx| TextInput::new("Search", false, cx).with_leading_icon(Icon::MagnifyingGlass));
+        let chat_input = cx.new(|cx| TextInput::new("Message…", true, cx));
+        let terminal_input = cx.new(|cx| TextInput::new("Run command…", false, cx));
+        let cwd_input = cx.new(|cx| TextInput::new("Working directory", false, cx));
 
         cx.subscribe(&search_input, |this, input, ev, cx| match ev {
             TextInputEvent::Changed(q) | TextInputEvent::Submit(q) => {
@@ -278,10 +283,7 @@ impl TeaCodeApp {
             sessions: Vec::new(),
             active_session_id: None,
             active_detail: None,
-            streaming_sections: Vec::new(),
-            streaming_active: false,
-            active_thinking: String::new(),
-            thinking_expanded: false,
+            live_sessions: HashMap::new(),
             last_cache_stats: None,
             active_tab: ActiveTab::Chat,
             tiled_terminal_id: None,
@@ -448,7 +450,7 @@ impl TeaCodeApp {
                 _ => false,
             }
         } else if key == "escape" {
-            if self.streaming_active {
+            if self.is_active_streaming() {
                 self.stop_turn();
             } else {
                 self.selection.borrow_mut().clear();
@@ -570,10 +572,21 @@ impl TeaCodeApp {
                     }
                     "session.get" | "session.resume" => {
                         if let Ok(detail) = serde_json::from_value::<SessionDetail>(val) {
-                            self.last_cache_stats = detail.cache_stats.clone();
-                            self.popout_section_path = detail.pinned_sections.first().cloned();
-                            self.active_detail = Some(detail);
-                            self.chat_scroll.scroll_to_bottom();
+                            let live = self.live_sessions.entry(detail.id.clone()).or_default();
+                            live.streaming_active = detail.active_turn;
+                            if !detail.active_turn {
+                                live.streaming_sections.clear();
+                                live.active_thinking.clear();
+                            } else {
+                                live.streaming_sections
+                                    .retain(|(sid, _, _)| !detail.sections.iter().any(|s| &s.id == sid));
+                            }
+                            if self.is_active(&detail.id) {
+                                self.last_cache_stats = detail.cache_stats.clone();
+                                self.popout_section_path = detail.pinned_sections.first().cloned();
+                                self.active_detail = Some(detail);
+                                self.chat_scroll.scroll_to_bottom();
+                            }
                         }
                     }
                     "terminal.open" => {
@@ -607,6 +620,30 @@ impl TeaCodeApp {
         self.active_session_id.as_deref() == Some(session_id)
     }
 
+    fn active_live(&self) -> Option<&SessionLiveState> {
+        self.active_session_id.as_deref().and_then(|id| self.live_sessions.get(id))
+    }
+
+    fn is_session_streaming(&self, session_id: &str) -> bool {
+        self.live_sessions.get(session_id).map(|l| l.streaming_active).unwrap_or(false)
+    }
+
+    fn is_active_streaming(&self) -> bool {
+        self.active_live().map(|l| l.streaming_active).unwrap_or(false)
+    }
+
+    fn active_streaming_sections(&self) -> &[(String, String, String)] {
+        self.active_live().map(|l| l.streaming_sections.as_slice()).unwrap_or(&[])
+    }
+
+    fn active_thinking_text(&self) -> &str {
+        self.active_live().map(|l| l.active_thinking.as_str()).unwrap_or("")
+    }
+
+    fn active_thinking_expanded(&self) -> bool {
+        self.active_live().map(|l| l.thinking_expanded).unwrap_or(false)
+    }
+
     fn handle_daemon_event(&mut self, ev: DaemonEvent, cx: &mut Context<Self>) {
         match ev {
             DaemonEvent::SessionUpdated { session } => {
@@ -623,6 +660,7 @@ impl TeaCodeApp {
                         detail.active_agents = session.active_agents;
                         detail.running_tools = session.running_tools;
                         detail.running_subagents = session.running_subagents;
+                        detail.active_turn = session.active_turn;
                     }
                 }
             }
@@ -636,30 +674,34 @@ impl TeaCodeApp {
                 }
             }
             DaemonEvent::TurnStarted { session_id, subagent_id, .. } => {
-                if self.is_active(&session_id) && subagent_id.is_none() {
-                    self.streaming_active = true;
-                    self.active_thinking.clear();
-                    self.thinking_expanded = false;
-                    self.status_error = None;
-                }
-            }
-            DaemonEvent::ThinkingDelta { session_id, delta, subagent_id, .. } => {
-                if self.is_active(&session_id) && subagent_id.is_none() {
-                    self.active_thinking.push_str(&delta);
-                }
-            }
-            DaemonEvent::SectionDelta { session_id, section_id, display_path, delta, .. } => {
-                if self.is_active(&session_id) {
-                    if let Some(s) = self.streaming_sections.iter_mut().find(|s| s.0 == section_id) {
-                        s.2.push_str(&delta);
-                    } else {
-                        self.streaming_sections.push((section_id, display_path, delta));
+                if subagent_id.is_none() {
+                    let live = self.live_sessions.entry(session_id.clone()).or_default();
+                    live.streaming_active = true;
+                    live.active_thinking.clear();
+                    live.thinking_expanded = false;
+                    if self.is_active(&session_id) {
+                        self.status_error = None;
                     }
                 }
             }
+            DaemonEvent::ThinkingDelta { session_id, delta, subagent_id, .. } => {
+                if subagent_id.is_none() {
+                    self.live_sessions.entry(session_id).or_default().active_thinking.push_str(&delta);
+                }
+            }
+            DaemonEvent::SectionDelta { session_id, section_id, display_path, delta, .. } => {
+                let live = self.live_sessions.entry(session_id).or_default();
+                if let Some(s) = live.streaming_sections.iter_mut().find(|s| s.0 == section_id) {
+                    s.2.push_str(&delta);
+                } else {
+                    live.streaming_sections.push((section_id, display_path, delta));
+                }
+            }
             DaemonEvent::SectionUpdated { session_id, section } => {
+                if let Some(live) = self.live_sessions.get_mut(&session_id) {
+                    live.streaming_sections.retain(|s| s.0 != section.id);
+                }
                 if self.is_active(&session_id) {
-                    self.streaming_sections.retain(|s| s.0 != section.id);
                     if let Some(detail) = &mut self.active_detail {
                         if let Some(existing) = detail.sections.iter_mut().find(|s| s.path == section.path) {
                             *existing = section;
@@ -721,21 +763,25 @@ impl TeaCodeApp {
                 }
             }
             DaemonEvent::TurnFinished { session_id, cache_stats, usage_limits, error, subagent_id, .. } => {
-                if self.is_active(&session_id) && subagent_id.is_none() {
-                    self.streaming_active = false;
-                    self.streaming_sections.clear();
-                    self.active_thinking.clear();
-                    if let Some(stats) = cache_stats {
-                        self.last_cache_stats = Some(stats);
+                if subagent_id.is_none() {
+                    if let Some(live) = self.live_sessions.get_mut(&session_id) {
+                        live.streaming_active = false;
+                        live.streaming_sections.clear();
+                        live.active_thinking.clear();
                     }
                     if let Some(limits) = usage_limits {
                         if !limits.is_empty() {
                             self.usage_limits = limits;
                         }
                     }
-                    if let Some(err) = error {
-                        self.toast(err.clone(), true, cx);
-                        self.status_error = Some(err);
+                    if self.is_active(&session_id) {
+                        if let Some(stats) = cache_stats {
+                            self.last_cache_stats = Some(stats);
+                        }
+                        if let Some(err) = error {
+                            self.toast(err.clone(), true, cx);
+                            self.status_error = Some(err);
+                        }
                     }
                 }
             }
@@ -751,17 +797,11 @@ impl TeaCodeApp {
         if self.active_session_id.as_deref() == Some(id.as_str()) {
             return;
         }
-        if let Some(prev) = &self.active_session_id {
-            self.client.call("session.unsubscribe", "session.unsubscribe", json!({ "id": prev }));
-        }
+        // Keep background sessions running and subscribed — never unsubscribe or clear their live state.
         self.active_session_id = Some(id.clone());
         self.active_detail = None;
-        self.streaming_sections.clear();
-        self.streaming_active = false;
-        self.active_thinking.clear();
         self.active_tab = ActiveTab::Chat;
         self.selection.borrow_mut().clear();
-        self.client.call("session.subscribe", "session.subscribe", json!({ "id": id }));
         self.client.call("session.get", "session.get", json!({ "id": id }));
     }
 
@@ -775,10 +815,10 @@ impl TeaCodeApp {
         self.confirm_delete = None;
         self.client.call("session.delete", "session.delete", json!({ "id": id }));
         self.sessions.retain(|x| x.id != id);
+        self.live_sessions.remove(&id);
         if self.active_session_id.as_deref() == Some(id.as_str()) {
             self.active_session_id = None;
             self.active_detail = None;
-            self.streaming_sections.clear();
             if let Some(next) = self.sessions.first().map(|s| s.id.clone()) {
                 self.select_session(next);
             }
@@ -1067,7 +1107,7 @@ impl TeaCodeApp {
         let sec_id = key.split(":b").next()?.trim_start_matches("pop:").trim_start_matches("sec:");
         let sections = &self.active_detail.as_ref()?.sections;
         let content = sections.iter().find(|s| s.id == sec_id).map(|s| s.content.clone()).or_else(|| {
-            self.streaming_sections.iter().find(|s| s.0 == sec_id).map(|s| s.2.clone())
+            self.active_streaming_sections().iter().find(|s| s.0 == sec_id).map(|s| s.2.clone())
         })?;
         let text = self.selection.borrow().block_text(&key)?;
         // Find the block whose flattened text matches, then index its links.
@@ -1290,10 +1330,8 @@ impl TeaCodeApp {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_size(px(11.0))
                                 .text_color(colors::ACCENT_GREEN())
                                 .cursor_pointer()
-                                .tooltip(tooltip(if checked { "Mark as not done" } else { "Mark as done" }, None))
                                 .on_click(cx.listener(move |this, _ev, _w, _cx| {
                                     this.client.call(
                                         "section.toggleCheckbox",
@@ -1301,7 +1339,7 @@ impl TeaCodeApp {
                                         json!({ "sessionId": sid, "sectionPath": spath, "line": line, "checked": !checked }),
                                     );
                                 }))
-                                .child(if checked { "✓" } else { "" }),
+                                .when(checked, |d| d.child(icon(Icon::Check, 11.0, colors::ACCENT_GREEN()))),
                         )
                         .child(
                             div()
@@ -1387,8 +1425,8 @@ impl TeaCodeApp {
                             .child(if lang.is_empty() { "text".to_string() } else { lang.to_string() }),
                     )
                     .child(
-                        small_button(SharedString::from(format!("copy-{key}")), "Copy")
-                            .tooltip(tooltip("Copy code", None))
+                        icon_button(SharedString::from(format!("copy-{key}")), Icon::Copy, 13.0)
+                            .tooltip(tooltip("Copy", None))
                             .on_click(cx.listener(move |this, _ev, _w, cx| {
                                 this.copy_with_toast(code_for_copy.clone(), "code", cx);
                             })),
@@ -1589,19 +1627,20 @@ impl TeaCodeApp {
                             .opacity(if is_pinned { 1.0 } else { 0.0 })
                             .group_hover(group_name, |s| s.opacity(1.0))
                             .child(
-                                small_button(SharedString::from(format!("copy-sec-{}-{}", where_, section.id)), "Copy")
-                                    .tooltip(tooltip("Copy section markdown", None))
+                                icon_button(SharedString::from(format!("copy-sec-{}-{}", where_, section.id)), Icon::Copy, 13.0)
+                                    .tooltip(tooltip("Copy", None))
                                     .on_click(cx.listener(move |this, _ev, _w, cx| {
                                         this.copy_with_toast(content_for_copy.clone(), "section", cx);
                                     })),
                             )
                             .child(
-                                small_button(
+                                icon_button_colored(
                                     SharedString::from(format!("pin-{}-{}", where_, section.id)),
-                                    if is_pinned { "Unpin" } else { "Pop out" },
+                                    if is_pinned { Icon::PushPinFill } else { Icon::PushPin },
+                                    13.0,
+                                    if is_pinned { colors::ACCENT_AMBER() } else { colors::TEXT_SECONDARY() },
                                 )
-                                .when(is_pinned, |d| d.text_color(colors::ACCENT_AMBER()))
-                                .tooltip(tooltip(if is_pinned { "Close the side panel" } else { "Keep this section open beside the chat" }, None))
+                                .tooltip(tooltip(if is_pinned { "Unpin" } else { "Pin" }, None))
                                 .on_click(cx.listener(move |this, _ev, _w, cx| {
                                     this.set_pinned(path_for_pin.clone(), !is_pinned);
                                     cx.notify();
@@ -1649,8 +1688,8 @@ impl TeaCodeApp {
     }
 
     fn render_thinking(&self, cx: &mut Context<Self>) -> AnyElement {
-        let expanded = self.thinking_expanded;
-        let text = self.active_thinking.trim().to_string();
+        let expanded = self.active_thinking_expanded();
+        let text = self.active_thinking_text().trim().to_string();
         let preview: String = text.lines().last().unwrap_or("").chars().rev().take(140).collect::<Vec<_>>().into_iter().rev().collect();
         div()
             .w_full()
@@ -1672,7 +1711,10 @@ impl TeaCodeApp {
                     .gap(px(8.0))
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _ev, _w, cx| {
-                        this.thinking_expanded = !this.thinking_expanded;
+                        if let Some(sid) = this.active_session_id.clone() {
+                            let live = this.live_sessions.entry(sid).or_default();
+                            live.thinking_expanded = !live.thinking_expanded;
+                        }
                         cx.notify();
                     }))
                     .child(pulse_dot("thinking-pulse".into(), colors::ACCENT_PURPLE()))
@@ -1687,7 +1729,13 @@ impl TeaCodeApp {
                             .text_color(colors::TEXT_MUTED())
                             .when(!expanded, |d| d.child(preview)),
                     )
-                    .child(div().text_size(px(11.0)).text_color(colors::TEXT_MUTED()).child(if expanded { "Hide" } else { "Show" })),
+                    .child(
+                        icon(
+                            if expanded { Icon::CaretUp } else { Icon::CaretDown },
+                            13.0,
+                            colors::TEXT_MUTED(),
+                        ),
+                    ),
             )
             .when(expanded, |d| {
                 d.child(
@@ -1799,17 +1847,33 @@ impl TeaCodeApp {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(div().size(px(7.)).rounded_full().bg(if term.exited.is_some() { colors::TEXT_MUTED() } else { colors::ACCENT_GREEN() }))
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.0)).text_color(colors::TEXT_PRIMARY()).child(format!("Terminal · {}", term.title)))
-                    .when_some(term.exited, |d, code| d.child(pill(format!("exited {code}"), colors::TEXT_MUTED())))
-                    .child(small_button(SharedString::from(format!("clear-term-{}", term.id)), "Clear").on_click(cx.listener(move |this, _ev, _w, cx| {
-                        if let Some(t) = this.terminals.iter_mut().find(|t| t.id == tid_clear) {
-                            t.buffer.clear();
-                        }
-                        cx.notify();
-                    })))
                     .child(
-                        danger_button(SharedString::from(format!("close-term-{}", term.id)), "Close")
+                        icon(
+                            Icon::Terminal,
+                            13.0,
+                            if term.exited.is_some() {
+                                colors::TEXT_MUTED()
+                            } else {
+                                colors::ACCENT_GREEN()
+                            },
+                        ),
+                    )
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.0)).text_color(colors::TEXT_PRIMARY()).child(term.title.clone()))
+                    .when_some(term.exited, |d, code| d.child(pill(format!("exit {code}"), colors::TEXT_MUTED())))
+                    .child(
+                        icon_button(SharedString::from(format!("clear-term-{}", term.id)), Icon::Eraser, 13.0)
+                            .tooltip(tooltip("Clear", None))
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                if let Some(t) = this.terminals.iter_mut().find(|t| t.id == tid_clear) {
+                                    t.buffer.clear();
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        icon_button(SharedString::from(format!("close-term-{}", term.id)), Icon::X, 13.0)
+                            .hover(|s| s.bg(pill_bg(colors::ACCENT_RED())).text_color(colors::ACCENT_RED()))
+                            .tooltip(tooltip("Close", None))
                             .on_click(cx.listener(move |this, _ev, _w, cx| {
                                 this.close_terminal(tid_close.clone());
                                 cx.notify();
@@ -1832,7 +1896,7 @@ impl TeaCodeApp {
                         &self.selection,
                         format!("term:{}", term.id),
                         GROUP_TERMINAL,
-                        if term.buffer.is_empty() { "Shell ready.".to_string() } else { term.buffer.clone() },
+                        term.buffer.clone(),
                     )),
             )
             .child(div().p(px(8.0)).w_full().min_w_0().border_t_1().border_color(colors::BORDER_SUBTLE()).child(self.terminal_input.clone()))
@@ -1880,12 +1944,16 @@ impl TeaCodeApp {
                             .hover(|s| s.bg(colors::BG_HOVER()).border_color(colors::BORDER_STRONG()))
                             .border_1()
                             .border_color(colors::BORDER_SUBTLE())
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
                             .text_size(px(12.0))
                             .text_color(colors::TEXT_PRIMARY())
                             .cursor_pointer()
                             .tooltip(tooltip("New session", Some("Ctrl+N")))
                             .on_click(cx.listener(|this, _ev, _w, cx| this.create_session(cx)))
-                            .child("+ New"),
+                            .child(icon(Icon::Plus, 12.0, colors::TEXT_SECONDARY()))
+                            .child("New"),
                     ),
             )
             .child(div().px(px(10.0)).pb(px(8.0)).w_full().min_w_0().child(self.search_input.clone()))
@@ -1913,9 +1981,9 @@ impl TeaCodeApp {
                     .gap(px(2.0))
                     .when(self.sessions.is_empty(), |d| {
                         d.child(div().px(px(8.)).py(px(12.)).text_size(px(12.)).text_color(colors::TEXT_MUTED()).child(if self.connected {
-                            "No sessions yet. Press Ctrl+N to start one."
+                            "No sessions"
                         } else {
-                            "Waiting for the daemon…"
+                            "Connecting…"
                         }))
                     })
                     .children(self.sessions.iter().map(|s| {
@@ -1923,7 +1991,10 @@ impl TeaCodeApp {
                         let cwd_menu = s.cwd.clone();
                         let is_active = active_id.as_deref() == Some(s.id.as_str());
                         let group_name = SharedString::from(format!("sess-g-{}", s.id));
-                        let busy = s.running_tools > 0 || s.running_subagents > 0;
+                        let busy = s.running_tools > 0
+                            || s.running_subagents > 0
+                            || s.active_turn
+                            || self.is_session_streaming(&s.id);
                         div()
                             .id(SharedString::from(format!("sess-{}", s.id)))
                             .group(group_name.clone())
@@ -1991,23 +2062,22 @@ impl TeaCodeApp {
                                 div()
                                     .id(SharedString::from(format!("del-{}", s.id)))
                                     .flex_shrink_0()
-                                    .size(px(20.))
+                                    .size(px(22.))
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .rounded(px(4.0))
-                                    .text_size(px(13.0))
                                     .text_color(colors::TEXT_MUTED())
                                     .opacity(0.0)
                                     .group_hover(group_name, |st| st.opacity(1.0))
                                     .hover(|st| st.text_color(colors::ACCENT_RED()).bg(pill_bg(colors::ACCENT_RED())))
-                                    .tooltip(tooltip("Delete session", None))
+                                    .tooltip(tooltip("Delete", None))
                                     .on_click(cx.listener(move |this, _ev, _w, cx| {
                                         this.confirm_delete = Some(sid_del.clone());
                                         cx.stop_propagation();
                                         cx.notify();
                                     }))
-                                    .child("×"),
+                                    .child(icon(Icon::Trash, 13.0, colors::TEXT_MUTED())),
                             )
                     })),
             )
@@ -2030,10 +2100,17 @@ impl TeaCodeApp {
                             .text_color(colors::TEXT_SECONDARY())
                             .cursor_pointer()
                             .hover(|s| s.text_color(colors::TEXT_PRIMARY()))
-                            .tooltip(tooltip("Mention a model in the composer", Some("@")))
+                            .tooltip(tooltip("Models", Some("@")))
                             .on_click(cx.listener(|this, _ev, window, cx| this.begin_mention(window, cx)))
-                            .child(format!("{} models available", self.models.len()))
-                            .child(div().text_color(colors::TEXT_MUTED()).child("@")),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(icon(Icon::Sparkle, 12.0, colors::TEXT_MUTED()))
+                                    .child(format!("{} models", self.models.len())),
+                            )
+                            .child(icon(Icon::At, 12.0, colors::TEXT_MUTED())),
                     )
                     .children(self.usage_limits.iter().take(3).map(|u| {
                         let pct = u.remaining_percent.unwrap_or(100.0).clamp(0.0, 100.0) as f32;
@@ -2049,7 +2126,7 @@ impl TeaCodeApp {
                                     .text_size(px(10.5))
                                     .text_color(colors::TEXT_MUTED())
                                     .child(u.label.clone())
-                                    .child(format!("{}% left", pct.round() as i32)),
+                                    .child(format!("{}%", pct.round() as i32)),
                             )
                             .child(
                                 div()
@@ -2082,33 +2159,45 @@ impl TeaCodeApp {
                     .flex()
                     .items_center()
                     .gap(px(4.0))
-                    .child(tab_button("tab-chat", "Chat", self.active_tab == ActiveTab::Chat).on_click(cx.listener(|this, _ev, _w, cx| {
-                        this.active_tab = ActiveTab::Chat;
-                        cx.notify();
-                    })))
+                    .child(
+                        tab_button("tab-chat", Icon::ChatCircle, "Chat", self.active_tab == ActiveTab::Chat).on_click(
+                            cx.listener(|this, _ev, _w, cx| {
+                                this.active_tab = ActiveTab::Chat;
+                                cx.notify();
+                            }),
+                        ),
+                    )
                     .children(self.terminals.iter().map(|t| {
                         let (tid, tid_close) = (t.id.clone(), t.id.clone());
                         let is_active = self.active_tab == ActiveTab::Terminal(t.id.clone());
-                        tab_button(SharedString::from(format!("tab-{}", t.id)), format!(">_ {}", short_id(&t.title)), is_active)
-                            .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                this.active_tab = ActiveTab::Terminal(tid.clone());
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("tabx-{}", t.id)))
-                                    .ml(px(6.))
-                                    .px(px(3.))
-                                    .rounded(px(3.))
-                                    .text_color(colors::TEXT_MUTED())
-                                    .hover(|s| s.text_color(colors::ACCENT_RED()).bg(colors::BG_HOVER()))
-                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                        this.close_terminal(tid_close.clone());
-                                        cx.stop_propagation();
-                                        cx.notify();
-                                    }))
-                                    .child("×"),
-                            )
+                        tab_button(
+                            SharedString::from(format!("tab-{}", t.id)),
+                            Icon::Terminal,
+                            short_id(&t.title),
+                            is_active,
+                        )
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.active_tab = ActiveTab::Terminal(tid.clone());
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("tabx-{}", t.id)))
+                                .ml(px(4.))
+                                .p(px(2.))
+                                .rounded(px(3.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(colors::TEXT_MUTED())
+                                .hover(|s| s.text_color(colors::ACCENT_RED()).bg(colors::BG_HOVER()))
+                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                    this.close_terminal(tid_close.clone());
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }))
+                                .child(icon(Icon::X, 11.0, colors::TEXT_MUTED())),
+                        )
                     }))
                     .child(
                         div()
@@ -2116,11 +2205,14 @@ impl TeaCodeApp {
                             .px(px(8.0))
                             .py(px(4.0))
                             .rounded(px(6.0))
-                            .hover(|s| s.bg(colors::BG_HOVER()))
+                            .hover(|s| s.bg(colors::BG_HOVER()).text_color(colors::TEXT_PRIMARY()))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
                             .text_size(px(12.0))
                             .text_color(colors::TEXT_MUTED())
                             .cursor_pointer()
-                            .tooltip(tooltip("Open a terminal in this session", None))
+                            .tooltip(tooltip("New terminal", None))
                             .on_click(cx.listener(|this, _ev, _w, cx| {
                                 if let Some(sid) = &this.active_session_id {
                                     this.client.call("terminal.open", "terminal.open", json!({ "sessionId": sid }));
@@ -2128,7 +2220,8 @@ impl TeaCodeApp {
                                     this.toast("Open a session first", false, cx);
                                 }
                             }))
-                            .child("+ Terminal"),
+                            .child(icon(Icon::Plus, 12.0, colors::TEXT_MUTED()))
+                            .child("Terminal"),
                     ),
             )
             .child(
@@ -2148,7 +2241,7 @@ impl TeaCodeApp {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .when(self.streaming_active, |d| {
+                    .when(self.is_active_streaming(), |d| {
                         d.child(
                             div()
                                 .flex()
@@ -2206,13 +2299,15 @@ impl TeaCodeApp {
                                 .child(
                                     div()
                                         .id("error-dismiss")
+                                        .flex()
+                                        .items_center()
                                         .cursor_pointer()
                                         .hover(|s| s.text_color(colors::TEXT_PRIMARY()))
                                         .on_click(cx.listener(|this, _ev, _w, cx| {
                                             this.status_error = None;
                                             cx.notify();
                                         }))
-                                        .child("×"),
+                                        .child(icon(Icon::X, 11.0, colors::ACCENT_RED())),
                                 ),
                         )
                     }),
@@ -2228,50 +2323,34 @@ impl TeaCodeApp {
             .collect();
         div()
             .w_full()
-            .pt(px(72.0))
+            .pt(px(88.0))
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(10.0))
+            .gap(px(14.0))
             .child(div().text_size(px(22.0)).font_weight(FontWeight::SEMIBOLD).text_color(colors::TEXT_PRIMARY()).child("teacode"))
-            .child(div().text_size(px(13.0)).text_color(colors::TEXT_MUTED()).child(if self.active_session_id.is_some() {
-                "Start the conversation — mention a model with @ to pick who answers."
-            } else {
-                "Create a session to start chatting with your agents."
-            }))
-            .child(div().mt(px(10.)).flex().flex_wrap().justify_center().gap(px(8.0)).children(suggestions.into_iter().enumerate().map(|(i, s)| {
-                let text = s.clone();
-                div()
-                    .id(SharedString::from(format!("suggest-{i}")))
-                    .px(px(12.))
-                    .py(px(7.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(colors::BORDER_SUBTLE())
-                    .bg(colors::BG_SURFACE())
-                    .hover(|st| st.bg(colors::BG_HOVER()).border_color(colors::BORDER_STRONG()))
-                    .cursor_pointer()
-                    .text_size(px(12.5))
-                    .text_color(colors::TEXT_SECONDARY())
-                    .on_click(cx.listener(move |this, _ev, window, cx| {
-                        this.chat_input.update(cx, |i, cx| i.set_value(&text, cx));
-                        this.focus_composer(window, cx);
-                    }))
-                    .child(s)
-            })))
-            .child(
-                div()
-                    .mt(px(18.))
-                    .flex()
-                    .gap(px(18.))
-                    .text_size(px(11.5))
-                    .text_color(colors::TEXT_MUTED())
-                    .child(shortcut("Ctrl+N", "new session"))
-                    .child(shortcut("Ctrl+K", "search"))
-                    .child(shortcut("Ctrl+L", "focus composer"))
-                    .child(shortcut("@", "mention model"))
-                    .child(shortcut("Esc", "stop")),
-            )
+            .when(!suggestions.is_empty(), |d| {
+                d.child(div().flex().flex_wrap().justify_center().gap(px(8.0)).children(suggestions.into_iter().enumerate().map(|(i, s)| {
+                    let text = s.clone();
+                    div()
+                        .id(SharedString::from(format!("suggest-{i}")))
+                        .px(px(12.))
+                        .py(px(7.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(colors::BORDER_SUBTLE())
+                        .bg(colors::BG_SURFACE())
+                        .hover(|st| st.bg(colors::BG_HOVER()).border_color(colors::BORDER_STRONG()))
+                        .cursor_pointer()
+                        .text_size(px(12.5))
+                        .text_color(colors::TEXT_SECONDARY())
+                        .on_click(cx.listener(move |this, _ev, window, cx| {
+                            this.chat_input.update(cx, |i, cx| i.set_value(&text, cx));
+                            this.focus_composer(window, cx);
+                        }))
+                        .child(s)
+                })))
+            })
     }
 
     fn render_chat_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2329,7 +2408,7 @@ impl TeaCodeApp {
                                 .child(div().text_color(colors::TEXT_PRIMARY()).child(self.model_label(m)))
                                 .child(div().text_color(colors::TEXT_MUTED()).child("·"))
                                 .child(div().text_color(colors::ACCENT_AMBER()).child(m.reasoning.unwrap_or(ReasoningLevel::Medium).label()))
-                                .child(div().text_color(colors::TEXT_MUTED()).child("▾"))
+                                .child(icon(Icon::CaretDown, 11.0, colors::TEXT_MUTED()))
                         })))
                     })
                     .when(self.show_cwd_editor, |d| d.child(self.cwd_input.clone()))
@@ -2347,82 +2426,81 @@ impl TeaCodeApp {
                             .items_center()
                             .gap(px(6.0))
                             .child(
-                                toolbar_button("at-btn", "@")
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .tooltip(tooltip("Mention a model", Some("@")))
+                                toolbar_icon_button("at-btn", Icon::At, None)
+                                    .tooltip(tooltip("Mention model", Some("@")))
                                     .on_click(cx.listener(|this, _ev, window, cx| this.begin_mention(window, cx))),
                             )
                             .child(
-                                toolbar_button("toggle-cwd", if cwd.is_empty() { "cwd".to_string() } else { format!("cwd: {}", cwd) })
-                                    .max_w(px(260.))
-                                    .truncate()
-                                    .tooltip(tooltip("Working directory for new sessions", None))
-                                    .on_click(cx.listener(|this, _ev, window, cx| {
-                                        this.show_cwd_editor = !this.show_cwd_editor;
-                                        if this.show_cwd_editor {
-                                            let h = this.cwd_input.read(cx).focus_handle.clone();
-                                            h.focus(window);
-                                        }
-                                        cx.notify();
-                                    })),
+                                toolbar_icon_button(
+                                    "toggle-cwd",
+                                    Icon::Folder,
+                                    if cwd.is_empty() { Some(SharedString::from("cwd")) } else { Some(SharedString::from(cwd)) },
+                                )
+                                .max_w(px(260.))
+                                .tooltip(tooltip("Working directory", None))
+                                .on_click(cx.listener(|this, _ev, window, cx| {
+                                    this.show_cwd_editor = !this.show_cwd_editor;
+                                    if this.show_cwd_editor {
+                                        let h = this.cwd_input.read(cx).focus_handle.clone();
+                                        h.focus(window);
+                                    }
+                                    cx.notify();
+                                })),
                             )
                             .when(mentions.is_empty(), |d| {
                                 d.children(default_model.map(|name| {
                                     div()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(px(11.))
+                                        .text_size(px(11.5))
                                         .text_color(colors::TEXT_MUTED())
-                                        .child(format!("→ {name} (default)"))
+                                        .child(name)
                                 }))
                             })
                             .child(div().flex_1())
-                            .child(div().text_size(px(11.)).text_color(colors::TEXT_MUTED()).child("Enter to send · Shift+Enter for newline"))
-                            .when(self.streaming_active, |d| {
-                                d.child(
-                                    div()
-                                        .id("stop-btn")
-                                        .flex_shrink_0()
-                                        .px(px(12.0))
-                                        .py(px(5.0))
-                                        .rounded(px(7.0))
-                                        .bg(pill_bg(colors::ACCENT_RED()))
-                                        .border_1()
-                                        .border_color(tint(colors::ACCENT_RED(), 0.5))
-                                        .hover(|s| s.border_color(colors::ACCENT_RED()))
-                                        .text_size(px(12.5))
-                                        .text_color(colors::ACCENT_RED())
-                                        .cursor_pointer()
-                                        .tooltip(tooltip("Stop the agent", Some("Esc")))
-                                        .on_click(cx.listener(|this, _ev, _w, _cx| this.stop_turn()))
-                                        .child("Stop"),
-                                )
-                            })
-                            .child(
+                            .child({
+                                let streaming = self.is_active_streaming();
                                 div()
-                                    .id("send-btn")
+                                    .id("send-stop-btn")
                                     .flex_shrink_0()
-                                    .px(px(14.0))
-                                    .py(px(5.0))
+                                    .size(px(30.0))
                                     .rounded(px(7.0))
-                                    .text_size(px(12.5))
-                                    .when(can_send, |d| {
-                                        d.bg(colors::TEXT_PRIMARY())
-                                            .text_color(colors::BG_VOID())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(streaming, |d| {
+                                        d.bg(pill_bg(colors::ACCENT_RED()))
+                                            .border_1()
+                                            .border_color(tint(colors::ACCENT_RED(), 0.5))
+                                            .text_color(colors::ACCENT_RED())
                                             .cursor_pointer()
-                                            .hover(|s| s.bg(colors::TEXT_SECONDARY()))
+                                            .hover(|s| s.border_color(colors::ACCENT_RED()).bg(tint(colors::ACCENT_RED(), 0.22)))
+                                            .tooltip(tooltip("Stop", Some("Esc")))
+                                            .on_click(cx.listener(|this, _ev, _w, _cx| this.stop_turn()))
+                                            .child(icon(Icon::StopFill, 14.0, colors::ACCENT_RED()))
                                     })
-                                    .when(!can_send, |d| d.bg(colors::BG_ACTIVE()).text_color(colors::TEXT_MUTED()))
-                                    .tooltip(tooltip("Send message", Some("Enter")))
-                                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                                        let text = this.chat_input.read(cx).value().trim().to_string();
-                                        if !text.is_empty() {
-                                            this.send_chat_message(text, cx);
-                                            this.chat_input.update(cx, |i, cx| i.clear(cx));
-                                        }
-                                    }))
-                                    .child("Send"),
-                            ),
+                                    .when(!streaming, |d| {
+                                        d.when(can_send, |d| {
+                                            d.bg(colors::TEXT_PRIMARY())
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(colors::TEXT_SECONDARY()))
+                                        })
+                                        .when(!can_send, |d| d.bg(colors::BG_ACTIVE()))
+                                        .tooltip(tooltip("Send", Some("Enter")))
+                                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                                            let text = this.chat_input.read(cx).value().trim().to_string();
+                                            if !text.is_empty() {
+                                                this.send_chat_message(text, cx);
+                                                this.chat_input.update(cx, |i, cx| i.clear(cx));
+                                            }
+                                        }))
+                                        .child(icon(
+                                            Icon::PaperPlaneRightFill,
+                                            14.0,
+                                            if can_send { colors::BG_VOID() } else { colors::TEXT_MUTED() },
+                                        ))
+                                    })
+                            }),
                     ),
             )
     }
@@ -2489,7 +2567,7 @@ impl TeaCodeApp {
                             ),
                     )
                     .when(m.supports_reasoning, |d| d.child(pill(m.default_reasoning.label().to_string(), colors::ACCENT_AMBER())))
-                    .when(is_current, |d| d.child(div().text_color(colors::ACCENT_GREEN()).text_size(px(12.)).child("✓")))
+                    .when(is_current, |d| d.child(icon(Icon::Check, 13.0, colors::ACCENT_GREEN())))
                     .into_any_element(),
             );
         }
@@ -2597,21 +2675,7 @@ impl TeaCodeApp {
                                     .gap(px(1.))
                                     .children(rows),
                             )
-                            .children(reasoning_row)
-                            .child(
-                                div()
-                                    .px(px(12.))
-                                    .py(px(6.))
-                                    .border_t_1()
-                                    .border_color(colors::BORDER_SUBTLE())
-                                    .flex()
-                                    .gap(px(12.))
-                                    .text_size(px(10.5))
-                                    .text_color(colors::TEXT_MUTED())
-                                    .child("↑↓ navigate")
-                                    .child("↵ select")
-                                    .child("esc close"),
-                            ),
+                            .children(reasoning_row),
                     ),
             )
             .with_priority(2)
@@ -2726,7 +2790,7 @@ impl TeaCodeApp {
                             .gap(px(10.))
                             .on_click(|_, _, cx| cx.stop_propagation())
                             .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(colors::TEXT_PRIMARY()).child("Delete session?"))
-                            .child(div().text_size(px(12.5)).text_color(colors::TEXT_SECONDARY()).child(format!("“{title}” and its history will be removed. This can't be undone.")))
+                            .child(div().text_size(px(12.5)).text_color(colors::TEXT_SECONDARY()).child(format!("Permanently delete “{title}”?")))
                             .child(
                                 div()
                                     .mt(px(6.))
@@ -2793,7 +2857,10 @@ impl Render for TeaCodeApp {
             self.chat_scroll.set_offset(point(off.x, -max));
         }
         let at_bottom = max <= px(1.) || -self.chat_scroll.offset().y >= max - px(32.);
-        if at_bottom && (self.streaming_active || !self.streaming_sections.is_empty()) {
+        let streaming_active = self.is_active_streaming();
+        let streaming_sections = self.active_streaming_sections().to_vec();
+        let active_thinking_nonempty = !self.active_thinking_text().trim().is_empty();
+        if at_bottom && (streaming_active || !streaming_sections.is_empty()) {
             self.chat_scroll.scroll_to_bottom();
         }
 
@@ -2821,7 +2888,7 @@ impl Render for TeaCodeApp {
             },
             ActiveTab::Chat => {
                 let sid_resume = session_id.clone();
-                let empty = timeline.is_empty() && self.streaming_sections.is_empty();
+                let empty = timeline.is_empty() && streaming_sections.is_empty();
                 let mut items: Vec<AnyElement> = Vec::new();
                 for item in &timeline {
                     items.push(match item {
@@ -2829,13 +2896,13 @@ impl Render for TeaCodeApp {
                         TimelineItem::Section(sec) => self.render_section_card(&session_id, sec, false, cx),
                     });
                 }
-                if self.streaming_active && !self.active_thinking.trim().is_empty() {
+                if streaming_active && active_thinking_nonempty {
                     items.push(self.render_thinking(cx));
                 }
-                for (sec_id, path, buf) in &self.streaming_sections {
+                for (sec_id, path, buf) in &streaming_sections {
                     items.push(self.render_streaming_card(&session_id, sec_id, path, buf, cx));
                 }
-                if self.streaming_active && self.streaming_sections.is_empty() && self.active_thinking.trim().is_empty() {
+                if streaming_active && streaming_sections.is_empty() && !active_thinking_nonempty {
                     items.push(typing_dots("waiting-dots".into()).into_any_element());
                 }
 
@@ -2890,9 +2957,9 @@ impl Render for TeaCodeApp {
                                                         .flex()
                                                         .items_center()
                                                         .justify_between()
-                                                        .child(div().text_size(px(12.0)).text_color(colors::ACCENT_AMBER()).child("Interrupted work detected from a previous run."))
+                                                        .child(div().text_size(px(12.0)).text_color(colors::ACCENT_AMBER()).child("Previous run interrupted"))
                                                         .child(
-                                                            toolbar_button("resume-btn", "Resume").on_click(cx.listener(move |this, _ev, _w, _cx| {
+                                                            toolbar_icon_button("resume-btn", Icon::PlayFill, Some("Resume".into())).on_click(cx.listener(move |this, _ev, _w, _cx| {
                                                                 this.client.call("session.resume", "session.resume", json!({ "id": sid_resume }));
                                                             })),
                                                         ),
@@ -2909,13 +2976,16 @@ impl Render for TeaCodeApp {
                             div().absolute().bottom(px(12.)).left_0().right_0().flex().justify_center().child(
                                 div()
                                     .id("jump-latest")
-                                    .px(px(12.))
+                                    .px(px(11.))
                                     .py(px(5.))
                                     .rounded_full()
                                     .bg(colors::BG_POPOVER())
                                     .border_1()
                                     .border_color(colors::BORDER_STRONG())
                                     .shadow_md()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
                                     .text_size(px(11.5))
                                     .text_color(colors::TEXT_SECONDARY())
                                     .cursor_pointer()
@@ -2924,7 +2994,8 @@ impl Render for TeaCodeApp {
                                         this.chat_scroll.scroll_to_bottom();
                                         cx.notify();
                                     }))
-                                    .child("↓ Jump to latest"),
+                                    .child(icon(Icon::ArrowDown, 12.0, colors::TEXT_SECONDARY()))
+                                    .child("Latest"),
                             ),
                         )
                     })
@@ -3214,30 +3285,26 @@ fn typing_dots(id: SharedString) -> impl IntoElement {
         }))
 }
 
-fn small_button(id: SharedString, label: &'static str) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .px(px(7.0))
-        .py(px(2.0))
-        .rounded(px(5.0))
-        .hover(|s| s.bg(colors::BG_HOVER()).text_color(colors::TEXT_PRIMARY()))
-        .text_size(px(11.0))
-        .text_color(colors::TEXT_SECONDARY())
-        .cursor_pointer()
-        .child(label)
+fn icon_button(id: SharedString, which: Icon, size_px: f32) -> gpui::Stateful<gpui::Div> {
+    icon_button_colored(id, which, size_px, colors::TEXT_SECONDARY())
 }
 
-fn danger_button(id: SharedString, label: &'static str) -> gpui::Stateful<gpui::Div> {
+fn icon_button_colored(
+    id: SharedString,
+    which: Icon,
+    size_px: f32,
+    color: Rgba,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
-        .px(px(7.0))
-        .py(px(2.0))
+        .size(px(24.0))
         .rounded(px(5.0))
-        .hover(|s| s.bg(pill_bg(colors::ACCENT_RED())).text_color(colors::ACCENT_RED()))
-        .text_size(px(11.0))
-        .text_color(colors::TEXT_SECONDARY())
+        .flex()
+        .items_center()
+        .justify_center()
+        .hover(|s| s.bg(colors::BG_HOVER()))
         .cursor_pointer()
-        .child(label)
+        .child(icon(which, size_px, color))
 }
 
 fn toolbar_button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
@@ -3257,38 +3324,54 @@ fn toolbar_button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>
         .child(label.into())
 }
 
-fn tab_button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, active: bool) -> gpui::Stateful<gpui::Div> {
+fn toolbar_icon_button(
+    id: impl Into<gpui::ElementId>,
+    which: Icon,
+    label: Option<SharedString>,
+) -> gpui::Stateful<gpui::Div> {
+    let has_label = label.is_some();
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .h(px(26.0))
+        .px(px(if has_label { 8.0 } else { 6.0 }))
+        .rounded(px(6.0))
+        .bg(colors::BG_SURFACE())
+        .border_1()
+        .border_color(colors::BORDER_SUBTLE())
+        .hover(|s| s.bg(colors::BG_HOVER()).border_color(colors::BORDER_STRONG()).text_color(colors::TEXT_PRIMARY()))
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .text_size(px(11.5))
+        .text_color(colors::TEXT_SECONDARY())
+        .cursor_pointer()
+        .child(icon(which, 13.0, colors::TEXT_SECONDARY()))
+        .children(label.map(|l| div().min_w_0().truncate().child(l)))
+}
+
+fn tab_button(
+    id: impl Into<gpui::ElementId>,
+    which: Icon,
+    label: impl Into<SharedString>,
+    active: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let fg = if active { colors::TEXT_PRIMARY() } else { colors::TEXT_SECONDARY() };
     div()
         .id(id)
         .flex()
         .items_center()
+        .gap(px(6.0))
         .px(px(10.0))
         .py(px(4.0))
         .rounded(px(6.0))
         .cursor_pointer()
         .text_size(px(12.0))
-        .when(active, |d| d.bg(colors::BG_ACTIVE()).text_color(colors::TEXT_PRIMARY()))
-        .when(!active, |d| d.text_color(colors::TEXT_SECONDARY()).hover(|s| s.bg(colors::BG_HOVER())))
+        .text_color(fg)
+        .when(active, |d| d.bg(colors::BG_ACTIVE()))
+        .when(!active, |d| d.hover(|s| s.bg(colors::BG_HOVER())))
+        .child(icon(which, 13.0, fg))
         .child(label.into())
-}
-
-fn shortcut(keys: &'static str, label: &'static str) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(5.))
-        .child(
-            div()
-                .px(px(5.))
-                .py(px(1.))
-                .rounded(px(4.))
-                .border_1()
-                .border_color(colors::BORDER_SUBTLE())
-                .bg(colors::BG_SURFACE())
-                .text_color(colors::TEXT_SECONDARY())
-                .child(keys),
-        )
-        .child(label)
 }
 
 #[cfg(test)]

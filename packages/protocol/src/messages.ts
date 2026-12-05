@@ -95,6 +95,7 @@ export const SessionSummarySchema = z.object({
   delegateUnlocked: z.boolean(),
   runningTools: z.number(),
   runningSubagents: z.number(),
+  activeTurn: z.boolean().optional(),
   cacheStats: CacheStatsSchema.optional(),
 });
 export type SessionSummary = z.infer<typeof SessionSummarySchema>;

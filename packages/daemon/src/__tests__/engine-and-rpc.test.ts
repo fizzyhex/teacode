@@ -245,4 +245,62 @@ describe("SessionEngine & DaemonRpcServer integration", () => {
       await engine.shutdown();
     }
   });
+
+  test("switching sessions does not kill or falsely mark an active turn as interrupted", async () => {
+    let releaseStream!: () => void;
+    const gate = new Promise<void>((r) => {
+      releaseStream = r;
+    });
+    let streamStarted!: () => void;
+    const startedPromise = new Promise<void>((r) => {
+      streamStarted = r;
+    });
+
+    const slowAdapter: ModelProviderAdapter = {
+      async *stream(_req: StreamRequest): AsyncIterable<StreamChunk> {
+        yield { type: "text_delta", delta: "Working..." };
+        streamStarted();
+        await gate;
+        yield { type: "text_delta", delta: " Done!" };
+        yield { type: "done", stopReason: "stop" };
+      },
+    };
+
+    const registry = new ModelRegistry({
+      enableAgyProbe: false,
+      customAdapters: new Map([["mock", slowAdapter]]),
+    });
+    registry.registerModels(TEST_MODELS);
+
+    const engine = new SessionEngine({ store, registry });
+    try {
+      const s1 = await engine.createSession({ cwd: root, title: "First" });
+      const s2 = await engine.createSession({ cwd: root, title: "Second" });
+
+      const sendPromise = engine.sendMessage({ sessionId: s1.id, text: "@Claude keep running" });
+      await startedPromise;
+
+      // Switch to s2 and inspect it
+      const detail2 = await engine.getSession(s2.id);
+      expect(detail2?.activeTurn).toBe(false);
+      expect(detail2?.hasInterruptedWork).toBe(false);
+
+      // Switch back to s1 while its turn is still running
+      const detail1During = await engine.getSession(s1.id);
+      expect(detail1During?.activeTurn).toBe(true);
+      expect(detail1During?.hasInterruptedWork).toBe(false);
+
+      // Let s1 complete
+      releaseStream();
+      await sendPromise;
+
+      const detail1After = await engine.getSession(s1.id);
+      expect(detail1After?.activeTurn).toBe(false);
+      expect(detail1After?.hasInterruptedWork).toBe(false);
+      expect(detail1After?.sections).toHaveLength(1);
+      expect(detail1After?.sections[0]?.content).toBe("Working... Done!");
+    } finally {
+      await engine.shutdown();
+    }
+  });
 });

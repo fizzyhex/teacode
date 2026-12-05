@@ -1,6 +1,7 @@
 mod app;
 mod automation;
 mod highlight;
+mod icons;
 mod input;
 mod markdown;
 mod protocol;
@@ -18,7 +19,7 @@ fn main() {
     let daemon_url =
         std::env::var("TEACODE_URL").unwrap_or_else(|_| "ws://127.0.0.1:4789".to_string());
 
-    Application::new().run(move |cx| {
+    Application::new().with_assets(icons::Assets).run(move |cx| {
         let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
         let window = cx.open_window(
             WindowOptions {
