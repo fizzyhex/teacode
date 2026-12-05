@@ -91,6 +91,7 @@ enum MenuAction {
     OpenSession(String),
     DeleteSession(String),
     NewSession,
+    NewTerminalTab,
     OpenToolTerminal(String),
     ClearTerminal(String),
     CloseTerminal(String),
@@ -99,6 +100,7 @@ enum MenuAction {
 
 enum MenuEntry {
     Item {
+        icon: Option<Icon>,
         label: SharedString,
         hint: Option<&'static str>,
         action: MenuAction,
@@ -109,7 +111,11 @@ enum MenuEntry {
 }
 
 fn item(label: impl Into<SharedString>, hint: Option<&'static str>, action: MenuAction) -> MenuEntry {
-    MenuEntry::Item { label: label.into(), hint, action, disabled: false, danger: false }
+    MenuEntry::Item { icon: None, label: label.into(), hint, action, disabled: false, danger: false }
+}
+
+fn icon_item(icon: Icon, label: impl Into<SharedString>, hint: Option<&'static str>, action: MenuAction) -> MenuEntry {
+    MenuEntry::Item { icon: Some(icon), label: label.into(), hint, action, disabled: false, danger: false }
 }
 
 struct ContextMenu {
@@ -117,6 +123,7 @@ struct ContextMenu {
     entries: Vec<MenuEntry>,
     highlighted: Option<usize>,
     input: Option<Entity<TextInput>>,
+    is_new_tab: bool,
 }
 
 enum PickerMode {
@@ -169,6 +176,7 @@ pub struct TeaCodeApp {
     active_tab: ActiveTab,
     tiled_terminal_id: Option<String>,
     terminals: Vec<TerminalPane>,
+    next_terminal_number: usize,
     popout_section_path: Option<String>,
 
     search_input: Entity<TextInput>,
@@ -186,6 +194,7 @@ pub struct TeaCodeApp {
     md_cache: RefCell<HashMap<u64, Rc<Vec<MdBlock>>>>,
     hl_cache: RefCell<HashMap<u64, Rc<(String, Vec<(Range<usize>, SpanStyle)>)>>>,
     context_menu: Option<ContextMenu>,
+    suppress_new_tab_click: bool,
     picker: Option<ModelPicker>,
     picker_dismissed_at: Option<usize>,
     confirm_delete: Option<String>,
@@ -288,6 +297,7 @@ impl TeaCodeApp {
             active_tab: ActiveTab::Chat,
             tiled_terminal_id: None,
             terminals: Vec::new(),
+            next_terminal_number: 1,
             popout_section_path: None,
             search_input,
             chat_input,
@@ -303,6 +313,7 @@ impl TeaCodeApp {
             md_cache: RefCell::new(HashMap::new()),
             hl_cache: RefCell::new(HashMap::new()),
             context_menu: None,
+            suppress_new_tab_click: false,
             picker: None,
             picker_dismissed_at: None,
             confirm_delete: None,
@@ -442,6 +453,14 @@ impl TeaCodeApp {
                 "a" => {
                     self.selection.borrow_mut().select_all(GROUP_CHAT);
                     true
+                }
+                "w" => {
+                    if let ActiveTab::Terminal(tid) = self.active_tab.clone() {
+                        self.close_terminal(tid);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 "c" => {
                     self.copy_selection(cx);
@@ -589,18 +608,30 @@ impl TeaCodeApp {
                             }
                         }
                     }
-                    "terminal.open" => {
+                    "terminal.open" | "terminal.open.tab" => {
                         if let Some(tid) = val.get("terminalId").and_then(|v| v.as_str()) {
                             let buf = val.get("bufferedOutput").and_then(|v| v.as_str()).unwrap_or("");
+                            let as_tab = tag == "terminal.open.tab";
                             if !self.terminals.iter().any(|t| t.id == tid) {
+                                let title = if as_tab {
+                                    let n = self.next_terminal_number;
+                                    self.next_terminal_number += 1;
+                                    format!("Terminal {n}")
+                                } else {
+                                    short_id(tid)
+                                };
                                 self.terminals.push(TerminalPane {
                                     id: tid.to_string(),
-                                    title: tid.to_string(),
+                                    title,
                                     buffer: strip_ansi(buf),
                                     exited: None,
                                 });
                             }
-                            self.tiled_terminal_id = Some(tid.to_string());
+                            if as_tab {
+                                self.active_tab = ActiveTab::Terminal(tid.to_string());
+                            } else {
+                                self.tiled_terminal_id = Some(tid.to_string());
+                            }
                             self.term_scroll.scroll_to_bottom();
                         }
                     }
@@ -1029,8 +1060,32 @@ impl TeaCodeApp {
 
     fn open_menu(&mut self, position: Point<Pixels>, entries: Vec<MenuEntry>, input: Option<Entity<TextInput>>, cx: &mut Context<Self>) {
         self.picker = None;
-        self.context_menu = Some(ContextMenu { position, entries, highlighted: None, input });
+        self.context_menu = Some(ContextMenu { position, entries, highlighted: None, input, is_new_tab: false });
         cx.notify();
+    }
+
+    fn open_new_tab_menu(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.picker = None;
+        let entries = vec![
+            icon_item(Icon::ChatCircle, "Chat", Some("Ctrl+N"), MenuAction::NewSession),
+            icon_item(Icon::Terminal, "Terminal", None, MenuAction::NewTerminalTab),
+        ];
+        self.context_menu = Some(ContextMenu {
+            position,
+            entries,
+            highlighted: None,
+            input: None,
+            is_new_tab: true,
+        });
+        cx.notify();
+    }
+
+    fn open_new_terminal_tab(&mut self, cx: &mut Context<Self>) {
+        if let Some(sid) = &self.active_session_id {
+            self.client.call("terminal.open.tab", "terminal.open", json!({ "sessionId": sid }));
+        } else {
+            self.toast("Open a session first", false, cx);
+        }
     }
 
     fn open_input_menu(&mut self, input: Entity<TextInput>, position: Point<Pixels>, cx: &mut Context<Self>) {
@@ -1167,6 +1222,7 @@ impl TeaCodeApp {
             MenuAction::OpenSession(id) => self.select_session(id),
             MenuAction::DeleteSession(id) => self.confirm_delete = Some(id),
             MenuAction::NewSession => self.create_session(cx),
+            MenuAction::NewTerminalTab => self.open_new_terminal_tab(cx),
             MenuAction::OpenToolTerminal(tool_id) => {
                 if let Some(sid) = &self.active_session_id {
                     self.client.call("terminal.open", "terminal.open", json!({ "sessionId": sid, "shellId": tool_id }));
@@ -1192,12 +1248,17 @@ impl TeaCodeApp {
 
     fn close_terminal(&mut self, tid: String) {
         self.client.call("terminal.close", "terminal.close", json!({ "terminalId": tid }));
+        let pos = self.terminals.iter().position(|t| t.id == tid);
         self.terminals.retain(|t| t.id != tid);
         if self.tiled_terminal_id.as_deref() == Some(tid.as_str()) {
             self.tiled_terminal_id = None;
         }
         if self.active_tab == ActiveTab::Terminal(tid) {
-            self.active_tab = ActiveTab::Chat;
+            self.active_tab = match pos {
+                Some(i) if i < self.terminals.len() => ActiveTab::Terminal(self.terminals[i].id.clone()),
+                Some(i) if i > 0 => ActiveTab::Terminal(self.terminals[i - 1].id.clone()),
+                _ => ActiveTab::Chat,
+            };
         }
     }
 
@@ -1832,7 +1893,7 @@ impl TeaCodeApp {
                         disabled_if(item("Copy", Some("Ctrl+C"), MenuAction::CopySelection), !has_sel),
                         MenuEntry::Separator,
                         item("Clear output", None, MenuAction::ClearTerminal(tid_menu.clone())),
-                        MenuEntry::Item { label: "Close terminal".into(), hint: None, action: MenuAction::CloseTerminal(tid_menu.clone()), disabled: false, danger: true },
+                        MenuEntry::Item { icon: None, label: "Close terminal".into(), hint: None, action: MenuAction::CloseTerminal(tid_menu.clone()), disabled: false, danger: true },
                     ];
                     this.open_menu(ev.position, entries, None, cx);
                     cx.stop_propagation();
@@ -1871,13 +1932,21 @@ impl TeaCodeApp {
                             })),
                     )
                     .child(
-                        icon_button(SharedString::from(format!("close-term-{}", term.id)), Icon::X, 13.0)
+                        div()
+                            .id(SharedString::from(format!("close-term-{}", term.id)))
+                            .size(px(24.0))
+                            .rounded(px(5.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
                             .hover(|s| s.bg(pill_bg(colors::ACCENT_RED())).text_color(colors::ACCENT_RED()))
                             .tooltip(tooltip("Close", None))
                             .on_click(cx.listener(move |this, _ev, _w, cx| {
                                 this.close_terminal(tid_close.clone());
                                 cx.notify();
-                            })),
+                            }))
+                            .child(icon(Icon::X, 13.0, colors::TEXT_SECONDARY())),
                     ),
             )
             .child(
@@ -2023,7 +2092,7 @@ impl TeaCodeApp {
                                         entries.push(item("Copy working directory", None, MenuAction::CopyText(c.clone(), "path")));
                                     }
                                     entries.push(MenuEntry::Separator);
-                                    entries.push(MenuEntry::Item { label: "Delete session…".into(), hint: None, action: MenuAction::DeleteSession(sid_menu.clone()), disabled: false, danger: true });
+                                    entries.push(MenuEntry::Item { icon: None, label: "Delete session…".into(), hint: None, action: MenuAction::DeleteSession(sid_menu.clone()), disabled: false, danger: true });
                                     this.open_menu(ev.position, entries, None, cx);
                                     cx.stop_propagation();
                                 }),
@@ -2141,56 +2210,117 @@ impl TeaCodeApp {
     }
 
     fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = self.active_detail.as_ref().map(|d| d.title.clone());
+        let chat_title = self
+            .active_detail
+            .as_ref()
+            .map(|d| d.title.trim())
+            .filter(|t| !t.is_empty())
+            .unwrap_or("Chat")
+            .to_string();
+        let streaming = self.is_active_streaming();
+        let chat_active = self.active_tab == ActiveTab::Chat;
+        let new_tab_open = self.context_menu.as_ref().map(|m| m.is_new_tab).unwrap_or(false);
+        let has_status_pills = streaming || self.last_cache_stats.is_some() || self.status_error.is_some();
+
         div()
             .w_full()
             .min_w_0()
-            .h(px(44.))
+            .h(px(40.))
             .flex_shrink_0()
-            .px(px(12.0))
             .border_b_1()
             .border_color(colors::BORDER_SUBTLE())
             .bg(colors::BG_SURFACE())
             .flex()
-            .items_center()
-            .gap(px(8.0))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
                     .flex()
-                    .items_center()
-                    .gap(px(4.0))
+                    .overflow_hidden()
                     .child(
-                        tab_button("tab-chat", Icon::ChatCircle, "Chat", self.active_tab == ActiveTab::Chat).on_click(
-                            cx.listener(|this, _ev, _w, cx| {
-                                this.active_tab = ActiveTab::Chat;
-                                cx.notify();
-                            }),
-                        ),
+                        tab_item(
+                            "tab-chat",
+                            Icon::ChatCircle,
+                            if streaming {
+                                colors::ACCENT_AMBER()
+                            } else if chat_active {
+                                colors::TEXT_PRIMARY()
+                            } else {
+                                colors::TEXT_MUTED()
+                            },
+                            chat_title,
+                            chat_active,
+                        )
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.active_tab = ActiveTab::Chat;
+                            cx.notify();
+                        })),
                     )
                     .children(self.terminals.iter().map(|t| {
-                        let (tid, tid_close) = (t.id.clone(), t.id.clone());
+                        let (tid, tid_close, tid_mid, tid_menu) =
+                            (t.id.clone(), t.id.clone(), t.id.clone(), t.id.clone());
                         let is_active = self.active_tab == ActiveTab::Terminal(t.id.clone());
-                        tab_button(
+                        let group_name = SharedString::from(format!("tab-g-{}", t.id));
+                        let icon_color = if t.exited.is_some() {
+                            colors::TEXT_MUTED()
+                        } else if is_active {
+                            colors::ACCENT_GREEN()
+                        } else {
+                            tint(colors::ACCENT_GREEN(), 0.65)
+                        };
+                        tab_item(
                             SharedString::from(format!("tab-{}", t.id)),
                             Icon::Terminal,
-                            short_id(&t.title),
+                            icon_color,
+                            t.title.clone(),
                             is_active,
                         )
+                        .group(group_name.clone())
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
                             this.active_tab = ActiveTab::Terminal(tid.clone());
                             cx.notify();
                         }))
+                        .on_mouse_down(
+                            MouseButton::Middle,
+                            cx.listener(move |this, _ev, _w, cx| {
+                                this.close_terminal(tid_mid.clone());
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                let entries = vec![
+                                    icon_item(Icon::Eraser, "Clear output", None, MenuAction::ClearTerminal(tid_menu.clone())),
+                                    MenuEntry::Separator,
+                                    MenuEntry::Item {
+                                        icon: Some(Icon::X),
+                                        label: "Close tab".into(),
+                                        hint: Some("Ctrl+W"),
+                                        action: MenuAction::CloseTerminal(tid_menu.clone()),
+                                        disabled: false,
+                                        danger: true,
+                                    },
+                                ];
+                                this.open_menu(ev.position, entries, None, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
                         .child(
                             div()
                                 .id(SharedString::from(format!("tabx-{}", t.id)))
-                                .ml(px(4.))
-                                .p(px(2.))
-                                .rounded(px(3.))
+                                .size(px(18.))
+                                .flex_shrink_0()
+                                .rounded(px(4.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
+                                .opacity(if is_active { 1.0 } else { 0.0 })
+                                .group_hover(group_name, |s| s.opacity(1.0))
                                 .text_color(colors::TEXT_MUTED())
-                                .hover(|s| s.text_color(colors::ACCENT_RED()).bg(colors::BG_HOVER()))
+                                .hover(|s| s.text_color(colors::TEXT_PRIMARY()).bg(colors::BG_HOVER()))
                                 .on_click(cx.listener(move |this, _ev, _w, cx| {
                                     this.close_terminal(tid_close.clone());
                                     cx.stop_propagation();
@@ -2201,117 +2331,117 @@ impl TeaCodeApp {
                     }))
                     .child(
                         div()
-                            .id("open-term-btn")
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(6.0))
-                            .hover(|s| s.bg(colors::BG_HOVER()).text_color(colors::TEXT_PRIMARY()))
+                            .id("new-tab-btn")
+                            .h_full()
+                            .w(px(36.0))
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
-                            .text_size(px(12.0))
-                            .text_color(colors::TEXT_MUTED())
+                            .justify_center()
                             .cursor_pointer()
-                            .tooltip(tooltip("New terminal", None))
-                            .on_click(cx.listener(|this, _ev, _w, cx| {
-                                if let Some(sid) = &this.active_session_id {
-                                    this.client.call("terminal.open", "terminal.open", json!({ "sessionId": sid }));
-                                } else {
-                                    this.toast("Open a session first", false, cx);
+                            .when(new_tab_open, |d| d.bg(colors::BG_ELEVATED()))
+                            .hover(|s| s.bg(colors::BG_HOVER()))
+                            .tooltip(tooltip("New tab", None))
+                            .on_click(cx.listener(|this, ev: &ClickEvent, _w, cx| {
+                                if std::mem::take(&mut this.suppress_new_tab_click) {
+                                    return;
                                 }
+                                if this.context_menu.as_ref().map(|m| m.is_new_tab).unwrap_or(false) {
+                                    this.context_menu = None;
+                                    cx.notify();
+                                    return;
+                                }
+                                let p = ev.position();
+                                this.open_new_tab_menu(point(p.x - px(16.), px(42.0)), cx);
                             }))
-                            .child(icon(Icon::Plus, 12.0, colors::TEXT_MUTED()))
-                            .child("Terminal"),
+                            .child(icon(
+                                Icon::Plus,
+                                13.5,
+                                if new_tab_open { colors::TEXT_PRIMARY() } else { colors::TEXT_SECONDARY() },
+                            )),
                     ),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(12.5))
-                    .text_color(colors::TEXT_SECONDARY())
-                    .flex()
-                    .justify_center()
-                    .children(title),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .when(self.is_active_streaming(), |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .px(px(8.0))
-                                .py(px(2.0))
-                                .rounded(px(5.0))
-                                .bg(pill_bg(colors::ACCENT_AMBER()))
-                                .text_size(px(11.0))
-                                .text_color(colors::ACCENT_AMBER())
-                                .child(pulse_dot("working-pulse".into(), colors::ACCENT_AMBER()))
-                                .child("Working"),
-                        )
-                    })
-                    .when_some(self.last_cache_stats.clone(), |d, stats| {
-                        d.child(
-                            div()
-                                .id("cache-pill")
-                                .px(px(8.0))
-                                .py(px(2.0))
-                                .rounded(px(5.0))
-                                .bg(pill_bg(colors::ACCENT_GREEN()))
-                                .text_size(px(11.0))
-                                .text_color(colors::ACCENT_GREEN())
-                                .tooltip(tooltip(
-                                    format!(
-                                        "in {} · out {} · cache read {} · write {}",
-                                        format_tokens(stats.input_tokens),
-                                        format_tokens(stats.output_tokens),
-                                        format_tokens(stats.cache_read_tokens),
-                                        format_tokens(stats.cache_write_tokens)
+            .when(has_status_pills, |d| {
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .h_full()
+                        .px(px(10.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when(streaming, |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(pill_bg(colors::ACCENT_AMBER()))
+                                    .text_size(px(11.0))
+                                    .text_color(colors::ACCENT_AMBER())
+                                    .child(pulse_dot("working-pulse".into(), colors::ACCENT_AMBER()))
+                                    .child("Working"),
+                            )
+                        })
+                        .when_some(self.last_cache_stats.clone(), |d, stats| {
+                            d.child(
+                                div()
+                                    .id("cache-pill")
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(pill_bg(colors::ACCENT_GREEN()))
+                                    .text_size(px(11.0))
+                                    .text_color(colors::ACCENT_GREEN())
+                                    .tooltip(tooltip(
+                                        format!(
+                                            "in {} · out {} · cache read {} · write {}",
+                                            format_tokens(stats.input_tokens),
+                                            format_tokens(stats.output_tokens),
+                                            format_tokens(stats.cache_read_tokens),
+                                            format_tokens(stats.cache_write_tokens)
+                                        ),
+                                        None,
+                                    ))
+                                    .child(format!("cache {}%", (stats.cache_hit_rate * 100.0).round() as i32)),
+                            )
+                        })
+                        .when_some(self.status_error.clone(), |d, err| {
+                            d.child(
+                                div()
+                                    .id("error-pill")
+                                    .max_w(px(260.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(pill_bg(colors::ACCENT_RED()))
+                                    .text_size(px(11.0))
+                                    .text_color(colors::ACCENT_RED())
+                                    .tooltip(tooltip(err.clone(), None))
+                                    .child(div().min_w_0().truncate().child(err))
+                                    .child(
+                                        div()
+                                            .id("error-dismiss")
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .hover(|s| s.text_color(colors::TEXT_PRIMARY()))
+                                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                this.status_error = None;
+                                                cx.notify();
+                                            }))
+                                            .child(icon(Icon::X, 11.0, colors::ACCENT_RED())),
                                     ),
-                                    None,
-                                ))
-                                .child(format!("cache {}%", (stats.cache_hit_rate * 100.0).round() as i32)),
-                        )
-                    })
-                    .when_some(self.status_error.clone(), |d, err| {
-                        d.child(
-                            div()
-                                .id("error-pill")
-                                .max_w(px(260.))
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .px(px(8.0))
-                                .py(px(2.0))
-                                .rounded(px(5.0))
-                                .bg(pill_bg(colors::ACCENT_RED()))
-                                .text_size(px(11.0))
-                                .text_color(colors::ACCENT_RED())
-                                .tooltip(tooltip(err.clone(), None))
-                                .child(div().min_w_0().truncate().child(err))
-                                .child(
-                                    div()
-                                        .id("error-dismiss")
-                                        .flex()
-                                        .items_center()
-                                        .cursor_pointer()
-                                        .hover(|s| s.text_color(colors::TEXT_PRIMARY()))
-                                        .on_click(cx.listener(|this, _ev, _w, cx| {
-                                            this.status_error = None;
-                                            cx.notify();
-                                        }))
-                                        .child(icon(Icon::X, 11.0, colors::ACCENT_RED())),
-                                ),
-                        )
-                    }),
-            )
+                            )
+                        }),
+                )
+            })
     }
 
     fn render_empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2691,9 +2821,23 @@ impl TeaCodeApp {
             .enumerate()
             .map(|(i, e)| match e {
                 MenuEntry::Separator => div().my(px(4.)).h(px(1.)).bg(colors::BORDER_SUBTLE()).into_any_element(),
-                MenuEntry::Item { label, hint, disabled, danger, .. } => {
+                MenuEntry::Item { icon: entry_icon, label, hint, disabled, danger, .. } => {
                     let (disabled, danger) = (*disabled, *danger);
                     let highlighted = menu.highlighted == Some(i);
+                    let fg = if disabled {
+                        colors::TEXT_MUTED()
+                    } else if danger {
+                        colors::ACCENT_RED()
+                    } else {
+                        colors::TEXT_PRIMARY()
+                    };
+                    let icon_fg = if disabled {
+                        colors::TEXT_MUTED()
+                    } else if danger {
+                        colors::ACCENT_RED()
+                    } else {
+                        colors::TEXT_SECONDARY()
+                    };
                     div()
                         .id(SharedString::from(format!("menu-{i}")))
                         .mx(px(4.))
@@ -2705,20 +2849,21 @@ impl TeaCodeApp {
                         .justify_between()
                         .gap(px(24.))
                         .text_size(px(12.5))
-                        .text_color(if disabled {
-                            colors::TEXT_MUTED()
-                        } else if danger {
-                            colors::ACCENT_RED()
-                        } else {
-                            colors::TEXT_PRIMARY()
-                        })
+                        .text_color(fg)
                         .when(highlighted && !disabled, |d| d.bg(colors::BG_ACTIVE()))
                         .when(!disabled, |d| {
                             d.cursor_pointer()
                                 .hover(|s| s.bg(if danger { pill_bg(colors::ACCENT_RED()) } else { colors::BG_HOVER() }))
                                 .on_click(cx.listener(move |this, _ev, window, cx| this.activate_menu_entry(i, window, cx)))
                         })
-                        .child(label.clone())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .children(entry_icon.map(|ic| icon(ic, 13.5, icon_fg)))
+                                .child(label.clone()),
+                        )
                         .children(hint.map(|h| div().text_size(px(11.)).text_color(colors::TEXT_MUTED()).child(h)))
                         .into_any_element()
                 }
@@ -2743,8 +2888,15 @@ impl TeaCodeApp {
                             .shadow_lg()
                             .flex()
                             .flex_col()
-                            .on_mouse_down_out(cx.listener(|this, _ev, _w, cx| {
-                                this.context_menu = None;
+                            .on_mouse_down_out(cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
+                                if let Some(m) = this.context_menu.take() {
+                                    if m.is_new_tab
+                                        && ev.position.y <= px(42.)
+                                        && (ev.position.x - (m.position.x + px(16.))).abs() <= px(28.)
+                                    {
+                                        this.suppress_new_tab_click = true;
+                                    }
+                                }
                                 cx.notify();
                             }))
                             .children(rows),
@@ -3196,7 +3348,7 @@ fn relative_px(fraction: f32) -> gpui::DefiniteLength {
 
 fn disabled_if(entry: MenuEntry, cond: bool) -> MenuEntry {
     match entry {
-        MenuEntry::Item { label, hint, action, danger, .. } => MenuEntry::Item { label, hint, action, disabled: cond, danger },
+        MenuEntry::Item { icon, label, hint, action, danger, .. } => MenuEntry::Item { icon, label, hint, action, disabled: cond, danger },
         s => s,
     }
 }
@@ -3350,28 +3502,49 @@ fn toolbar_icon_button(
         .children(label.map(|l| div().min_w_0().truncate().child(l)))
 }
 
-fn tab_button(
+fn tab_item(
     id: impl Into<gpui::ElementId>,
     which: Icon,
+    icon_color: Rgba,
     label: impl Into<SharedString>,
     active: bool,
 ) -> gpui::Stateful<gpui::Div> {
     let fg = if active { colors::TEXT_PRIMARY() } else { colors::TEXT_SECONDARY() };
     div()
         .id(id)
+        .relative()
+        .h_full()
+        .w(px(184.0))
+        .min_w(px(108.0))
+        .flex_shrink()
         .flex()
         .items_center()
-        .gap(px(6.0))
-        .px(px(10.0))
-        .py(px(4.0))
-        .rounded(px(6.0))
+        .gap(px(8.0))
+        .px(px(12.0))
+        .border_r_1()
+        .border_color(colors::BORDER_SUBTLE())
         .cursor_pointer()
-        .text_size(px(12.0))
+        .text_size(px(12.5))
         .text_color(fg)
-        .when(active, |d| d.bg(colors::BG_ACTIVE()))
-        .when(!active, |d| d.hover(|s| s.bg(colors::BG_HOVER())))
-        .child(icon(which, 13.0, fg))
-        .child(label.into())
+        .when(active, |d| {
+            d.bg(colors::BG_ELEVATED())
+                .font_weight(FontWeight::MEDIUM)
+                .child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(2.0))
+                        .bg(tint(colors::TEXT_PRIMARY(), 0.85)),
+                )
+        })
+        .when(!active, |d| {
+            d.bg(colors::BG_SURFACE())
+                .hover(|s| s.bg(colors::BG_HOVER()).text_color(colors::TEXT_PRIMARY()))
+        })
+        .child(icon(which, 13.5, icon_color))
+        .child(div().flex_1().min_w_0().truncate().child(label.into()))
 }
 
 #[cfg(test)]
