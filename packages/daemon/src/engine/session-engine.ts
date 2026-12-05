@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { parseStreamingJson } from "@earendil-works/pi-ai";
 import type {
   CacheStats,
@@ -8,10 +10,11 @@ import type {
   ReasoningLevel,
   SessionDetail,
   SessionSummary,
+  ToolRunInfo,
   UsageLimit,
 } from "@teacode/protocol";
 import { SessionStore } from "../storage/session-store.ts";
-import { toDisplayPath } from "../storage/paths.ts";
+import { getSessionTmpDir, toDisplayPath } from "../storage/paths.ts";
 import { SectionWatcher } from "../watcher/section-watcher.ts";
 import { ModelRegistry } from "../models/registry.ts";
 import { buildMessagesFromLog, buildToolDefinitions } from "../context/prompt-builder.ts";
@@ -476,6 +479,12 @@ export class SessionEngine {
         // Track plain text fallback section (e.g. from agy-acp)
         let plainTextSection: { id: string; path: string; displayPath: string } | null = null;
 
+        // Track ACP-executed external tool calls so they stream into tool cards & terminal logs
+        const externalTools = new Map<
+          string,
+          { info: ToolRunInfo; logPath: string; emittedOutputLen: number; finished: boolean }
+        >();
+
         for await (const chunk of this.registry.stream({
           sessionKey: turnKey,
           model: resolved.model,
@@ -545,6 +554,62 @@ export class SessionEngine {
               name: chunk.name,
               arguments: chunk.arguments,
             });
+          } else if (chunk.type === "external_tool_update") {
+            let ext = externalTools.get(chunk.id);
+            if (!ext) {
+              const tmpDir = getSessionTmpDir(this.store.paths, sessionId, opts.subagentId);
+              await mkdir(tmpDir, { recursive: true });
+              const safeId = chunk.id.replace(/[^a-zA-Z0-9._-]/g, "_");
+              const logPath = join(tmpDir, `${safeId}.log`);
+              const logDisplayPath = toDisplayPath(this.store.paths, logPath);
+              const info: ToolRunInfo = {
+                id: chunk.id,
+                sessionId,
+                tool: chunk.name,
+                title: chunk.title,
+                status: chunk.status,
+                command: chunk.command,
+                logPath: logDisplayPath,
+                exitCode: chunk.exitCode,
+                startedAt: new Date().toISOString(),
+              };
+              ext = { info, logPath, emittedOutputLen: 0, finished: false };
+              externalTools.set(chunk.id, ext);
+              await this.store.appendLog(sessionId, { type: "tool_state", tool: info }, opts.subagentId);
+              this.emit({ type: "tool.started", sessionId, tool: info, subagentId: opts.subagentId });
+            } else {
+              ext.info.title = chunk.title || ext.info.title;
+              if (chunk.command) ext.info.command = chunk.command;
+              if (chunk.exitCode !== undefined) ext.info.exitCode = chunk.exitCode;
+            }
+
+            if (chunk.output && chunk.output.length > ext.emittedOutputLen) {
+              const delta = chunk.output.slice(ext.emittedOutputLen);
+              ext.emittedOutputLen = chunk.output.length;
+              await writeFile(ext.logPath, chunk.output, "utf8").catch(() => {});
+              this.emit({
+                type: "tool.output",
+                sessionId,
+                toolId: chunk.id,
+                chunk: delta,
+                subagentId: opts.subagentId,
+              });
+            }
+
+            if ((chunk.status === "completed" || chunk.status === "failed") && !ext.finished) {
+              ext.finished = true;
+              ext.info = {
+                ...ext.info,
+                status: chunk.status,
+                exitCode: chunk.exitCode ?? (chunk.status === "failed" ? 1 : 0),
+                finishedAt: new Date().toISOString(),
+              };
+              if (chunk.output) {
+                await writeFile(ext.logPath, chunk.output, "utf8").catch(() => {});
+              }
+              await this.store.appendLog(sessionId, { type: "tool_state", tool: ext.info }, opts.subagentId);
+              this.emit({ type: "tool.finished", sessionId, tool: ext.info, subagentId: opts.subagentId });
+            }
           } else if (chunk.type === "usage") {
             lastCacheStats = chunk.cacheStats;
             if (chunk.usageLimits) lastUsageLimits = chunk.usageLimits;

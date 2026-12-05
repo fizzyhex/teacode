@@ -73,7 +73,7 @@ export type ToolRunStatus = z.infer<typeof ToolRunStatusSchema>;
 export const ToolRunInfoSchema = z.object({
   id: z.string(),
   sessionId: z.string(),
-  tool: z.enum(["shell", "write", "delegate"]),
+  tool: z.string(),
   title: z.string(),
   status: ToolRunStatusSchema,
   command: z.string().optional(),

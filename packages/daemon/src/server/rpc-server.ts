@@ -225,7 +225,7 @@ export class DaemonRpcServer {
         return { ok: true };
       case "terminal.open": {
         const sessionId = params.sessionId as string;
-        const opened = this.engine.shells.openTerminal({
+        const opened = await this.engine.shells.openTerminal({
           sessionId,
           shellId: params.shellId as string | undefined,
           cwd: params.cwd as string | undefined,

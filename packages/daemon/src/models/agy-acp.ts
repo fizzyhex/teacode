@@ -105,6 +105,7 @@ export class AgyAcpClient {
   }
 
   private handleMessage(msg: JsonRpcMessage): void {
+    // Response to a client -> server request
     if (msg.id !== undefined && (msg.result !== undefined || msg.error !== undefined)) {
       const waiter = this.pending.get(Number(msg.id));
       if (!waiter) return;
@@ -117,12 +118,54 @@ export class AgyAcpClient {
       return;
     }
 
+    // Incoming server -> client request (e.g. session/request_permission)
+    if (msg.id !== undefined && msg.method) {
+      this.handleServerRequest(msg.id, msg.method, msg.params ?? {});
+      return;
+    }
+
     if (msg.method && msg.params) {
       this.extractUsageLimits(msg.params);
       for (const handler of this.notificationHandlers) {
         handler(msg.method, msg.params);
       }
     }
+  }
+
+  private handleServerRequest(
+    id: number | string,
+    method: string,
+    params: Record<string, unknown>,
+  ): void {
+    if (!this.proc) return;
+    if (method === "session/request_permission") {
+      const options = Array.isArray(params.options)
+        ? (params.options as Array<{ optionId?: string; kind?: string }>)
+        : [];
+      const chosen =
+        options.find((o) => o.kind === "allow_once") ??
+        options.find((o) => o.kind === "allow_always") ??
+        options[0];
+      const response = {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          outcome: chosen?.optionId
+            ? { outcome: "selected", optionId: chosen.optionId }
+            : { outcome: "cancelled" },
+        },
+      };
+      this.proc.stdin.write(JSON.stringify(response) + "\n");
+      return;
+    }
+
+    // Respond with method-not-found for any unsupported server->client request so ACP never stalls
+    const errResp = {
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32601, message: `Unsupported client method: ${method}` },
+    };
+    this.proc.stdin.write(JSON.stringify(errResp) + "\n");
   }
 
   private extractUsageLimits(payload: Record<string, unknown>): void {
@@ -319,6 +362,73 @@ export class AgyAcpProviderAdapter implements ModelProviderAdapter {
       } else if (kind === "agent_thought_chunk") {
         const content = update.content as { text?: string } | undefined;
         if (content?.text) push({ type: "thinking_delta", delta: content.text });
+      } else if (kind === "tool_call" || kind === "tool_call_update") {
+        const toolCallId = String(update.toolCallId ?? "");
+        if (!toolCallId) return;
+        const name = String(update.name ?? update.kind ?? "tool");
+        const args = (update.args ?? update.rawInput ?? {}) as Record<string, unknown>;
+        const rawTitle =
+          (typeof args.toolSummary === "string" && args.toolSummary.trim()) ||
+          (typeof update.title === "string" && update.title.trim()) ||
+          (typeof args.CommandLine === "string" && args.CommandLine.trim()) ||
+          (typeof args.Path === "string" && args.Path.trim()) ||
+          name;
+        const firstLineTitle = rawTitle.split(/\r?\n/)[0]?.trim() || name;
+        const title = firstLineTitle.length > 90 ? `${firstLineTitle.slice(0, 88)}…` : firstLineTitle;
+
+        const command =
+          typeof args.CommandLine === "string"
+            ? args.CommandLine
+            : typeof args.Path === "string"
+              ? args.Path
+              : undefined;
+
+        const rawStatus = String(update.status ?? "in_progress").toLowerCase();
+        const status: "running" | "completed" | "failed" =
+          rawStatus === "completed"
+            ? "completed"
+            : rawStatus === "failed" || rawStatus === "error" || rawStatus === "cancelled"
+              ? "failed"
+              : "running";
+
+        let output: string | undefined;
+        let exitCode: number | null | undefined;
+        const rawOutput = update.rawOutput as Record<string, unknown> | string | undefined;
+        if (typeof rawOutput === "string") {
+          output = rawOutput;
+        } else if (rawOutput && typeof rawOutput === "object") {
+          if (typeof rawOutput.output === "string") {
+            output = rawOutput.output;
+          }
+          if (typeof rawOutput.exit_code === "number") {
+            exitCode = rawOutput.exit_code;
+          } else if (typeof rawOutput.exitCode === "number") {
+            exitCode = rawOutput.exitCode;
+          }
+        }
+        if (!output && Array.isArray(update.content)) {
+          const texts: string[] = [];
+          for (const item of update.content as Array<{
+            type?: string;
+            text?: string;
+            content?: { text?: string };
+          }>) {
+            if (typeof item?.content?.text === "string") texts.push(item.content.text);
+            else if (typeof item?.text === "string") texts.push(item.text);
+          }
+          if (texts.length > 0) output = texts.join("\n");
+        }
+
+        push({
+          type: "external_tool_update",
+          id: toolCallId,
+          name,
+          title,
+          status,
+          command,
+          output,
+          exitCode,
+        });
       }
     });
 
@@ -342,8 +452,8 @@ export class AgyAcpProviderAdapter implements ModelProviderAdapter {
         const usage = (res.usage ?? {}) as Record<string, number>;
         const inputTokens = usage.inputTokens ?? 0;
         const outputTokens = usage.outputTokens ?? 0;
-        const cacheReadTokens = usage.cacheReadTokens ?? 0;
-        const cacheWriteTokens = usage.cacheWriteTokens ?? 0;
+        const cacheReadTokens = usage.cachedReadTokens ?? usage.cacheReadTokens ?? 0;
+        const cacheWriteTokens = usage.cachedWriteTokens ?? usage.cacheWriteTokens ?? 0;
         const totalIn = inputTokens + cacheReadTokens;
         push({
           type: "usage",

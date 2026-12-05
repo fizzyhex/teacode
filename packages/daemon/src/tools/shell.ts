@@ -1,6 +1,6 @@
 import { spawn, type Subprocess } from "bun";
 import { existsSync } from "node:fs";
-import { appendFile, mkdir } from "node:fs/promises";
+import { appendFile, mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { ToolRunInfo } from "@teacode/protocol";
@@ -64,6 +64,7 @@ interface ActiveProcess {
   logDisplayPath: string;
   outputBuffer: string;
   listeners: Set<(chunk: string) => void>;
+  isInteractive?: boolean;
 }
 
 export interface ShellManagerCallbacks {
@@ -92,7 +93,7 @@ export class ShellManager {
   getRunningCount(sessionId: string): number {
     let count = 0;
     for (const p of this.active.values()) {
-      if (p.sessionId === sessionId) count++;
+      if (p.sessionId === sessionId && !p.isInteractive) count++;
     }
     return count;
   }
@@ -261,20 +262,55 @@ export class ShellManager {
   }
 
   /**
-   * Opens a standalone interactive terminal tab (or attaches to an existing running shell).
+   * Opens a standalone interactive terminal tab, attaches to an active running shell,
+   * or replays a completed tool run's captured output log.
    */
-  openTerminal(opts: {
+  async openTerminal(opts: {
     sessionId: string;
     shellId?: string;
     cwd?: string;
     onData: (data: string) => void;
     onExit: (exitCode: number | null) => void;
-  }): { terminalId: string; bufferedOutput: string } {
+  }): Promise<{ terminalId: string; bufferedOutput: string; title?: string; exited?: number | null }> {
     if (opts.shellId && this.active.has(opts.shellId)) {
       const existing = this.active.get(opts.shellId)!;
       existing.listeners.add(opts.onData);
       existing.proc.exited.then((code) => opts.onExit(code));
-      return { terminalId: existing.id, bufferedOutput: existing.outputBuffer };
+      return {
+        terminalId: existing.id,
+        bufferedOutput: existing.outputBuffer,
+        title: existing.info.title,
+      };
+    }
+
+    if (opts.shellId) {
+      // Completed/historical tool run (either local shell or ACP tool call): replay its saved log.
+      const detail = await this.store.getSessionDetail(opts.sessionId, 0, 0, false);
+      const tool = detail?.tools.find((t) => t.id === opts.shellId);
+      const tmpDir = getSessionTmpDir(this.store.paths, opts.sessionId);
+      const safeId = opts.shellId.replace(/[^a-zA-Z0-9._-]/g, "_");
+      const candidateLog = join(tmpDir, `${safeId}.log`);
+      let logText = "";
+      if (existsSync(candidateLog)) {
+        logText = await readFile(candidateLog, "utf8").catch(() => "");
+      }
+      const headerLines: string[] = [];
+      if (tool?.command) headerLines.push(`$ ${tool.command}`);
+      else if (tool?.title) headerLines.push(`# ${tool.tool}: ${tool.title}`);
+      const bufferedOutput =
+        headerLines.length > 0
+          ? `${headerLines.join("\n")}\n\n${logText || "(no output captured)"}`
+          : logText || "(no output captured)";
+      const exited =
+        tool?.status === "running" || tool?.status === "backgrounded"
+          ? null
+          : (tool?.exitCode ?? (tool?.status === "failed" ? 1 : 0));
+      return {
+        terminalId: opts.shellId,
+        bufferedOutput,
+        title: tool?.title ?? opts.shellId,
+        exited,
+      };
     }
 
     const terminalId = `term-${randomUUID().slice(0, 8)}`;
@@ -302,6 +338,7 @@ export class ShellManager {
       logDisplayPath: "",
       outputBuffer: "",
       listeners: new Set([opts.onData]),
+      isInteractive: true,
     };
     this.active.set(terminalId, entry);
 

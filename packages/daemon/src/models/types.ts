@@ -28,6 +28,16 @@ export type StreamChunk =
   | { type: "tool_call_start"; id: string; name: string }
   | { type: "tool_call_delta"; id: string; name: string; partialArgs: string }
   | { type: "tool_call_done"; id: string; name: string; arguments: Record<string, unknown> }
+  | {
+      type: "external_tool_update";
+      id: string;
+      name: string;
+      title: string;
+      status: "running" | "completed" | "failed";
+      command?: string;
+      output?: string;
+      exitCode?: number | null;
+    }
   | { type: "usage"; cacheStats: CacheStats; usageLimits?: UsageLimit[] }
   | { type: "done"; stopReason?: string }
   | { type: "error"; message: string };
