@@ -71,4 +71,74 @@ describe("ShellManager", () => {
     expect(completedBg).toBe(true);
     manager.killAll();
   });
+
+  test("runCodeBlockInTerminal reuses idle terminal, opens new terminal if busy, and stops cleanly", async () => {
+    const meta = await store.createSession({ cwd: root });
+    const manager = new ShellManager(store);
+
+    // 1. Run a quick command -> exits cleanly
+    let firstOut = "";
+    let resolveFirst!: (code: number | null) => void;
+    const firstDone = new Promise<number | null>((r) => {
+      resolveFirst = r;
+    });
+    const r1 = manager.runCodeBlockInTerminal({
+      sessionId: meta.id,
+      code: "echo hello-inline",
+      shell: "bash",
+      cwd: root,
+      onData: (_tid, chunk) => {
+        firstOut += chunk;
+      },
+      onExit: (_tid, code) => resolveFirst(code),
+    });
+    expect(r1.reused).toBe(false);
+    expect(await firstDone).toBe(0);
+    expect(firstOut).toContain("hello-inline");
+
+    // 2. Previous terminal is now idle -> requesting it reuses the same terminalId
+    let resolveSecond!: (code: number | null) => void;
+    const secondDone = new Promise<number | null>((r) => {
+      resolveSecond = r;
+    });
+    const r2 = manager.runCodeBlockInTerminal({
+      sessionId: meta.id,
+      code: "sleep 15",
+      shell: "bash",
+      terminalId: r1.terminalId,
+      cwd: root,
+      onData: () => {},
+      onExit: (_tid, code) => resolveSecond(code),
+    });
+    expect(r2.reused).toBe(true);
+    expect(r2.terminalId).toBe(r1.terminalId);
+
+    // 3. While r2 is busy, requesting r1.terminalId opens a NEW terminal instead
+    let thirdOut = "";
+    let resolveThird!: (code: number | null) => void;
+    const thirdDone = new Promise<number | null>((r) => {
+      resolveThird = r;
+    });
+    const r3 = manager.runCodeBlockInTerminal({
+      sessionId: meta.id,
+      code: "Write-Output 'ps-inline-ok'",
+      shell: "powershell",
+      terminalId: r1.terminalId,
+      cwd: root,
+      onData: (_tid, chunk) => {
+        thirdOut += chunk;
+      },
+      onExit: (_tid, code) => resolveThird(code),
+    });
+    expect(r3.reused).toBe(false);
+    expect(r3.terminalId).not.toBe(r1.terminalId);
+    expect(await thirdDone).toBe(0);
+    expect(thirdOut).toContain("ps-inline-ok");
+
+    // 4. Stop the busy r2 terminal cleanly
+    expect(manager.killProcess(r2.terminalId)).toBe(true);
+    await secondDone;
+    expect(manager.isRunning(r2.terminalId)).toBe(false);
+    manager.killAll();
+  });
 });

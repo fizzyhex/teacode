@@ -259,6 +259,38 @@ export class DaemonRpcServer {
         return { ok: true };
       case "terminal.close":
         return { ok: this.engine.shells.killProcess(params.terminalId as string) };
+      case "terminal.run": {
+        const sessionId = params.sessionId as string;
+        const meta = await this.engine.store.loadMeta(sessionId);
+        const cwd = (params.cwd as string | undefined) || meta?.cwd;
+        return this.engine.shells.runCodeBlockInTerminal({
+          sessionId,
+          code: params.code as string,
+          shell: (params.shell as "bash" | "powershell" | undefined) ?? "bash",
+          terminalId: params.terminalId as string | undefined,
+          cwd,
+          title: params.title as string | undefined,
+          onData: (terminalId, data) => {
+            this.broadcastEvent({
+              type: "terminal.data",
+              sessionId,
+              terminalId,
+              data,
+            });
+          },
+          onExit: (terminalId, exitCode, runId) => {
+            this.broadcastEvent({
+              type: "terminal.exit",
+              sessionId,
+              terminalId,
+              exitCode,
+              runId,
+            });
+          },
+        });
+      }
+      case "terminal.stop":
+        return { ok: this.engine.shells.killProcess(params.terminalId as string) };
       case "models.list":
         return this.engine.registry.detect(Boolean(params.refresh));
       case "compaction.run":

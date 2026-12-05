@@ -556,10 +556,28 @@ export class SessionEngine {
             });
           } else if (chunk.type === "external_tool_update") {
             let ext = externalTools.get(chunk.id);
-            if (!ext) {
-              const tmpDir = getSessionTmpDir(this.store.paths, sessionId, opts.subagentId);
+            const tmpDir = getSessionTmpDir(this.store.paths, sessionId, opts.subagentId);
+            const safeId = chunk.id.replace(/[^a-zA-Z0-9._-]/g, "_");
+            let resolvedImagePath = chunk.imagePath;
+            if (!resolvedImagePath && chunk.imageData) {
               await mkdir(tmpDir, { recursive: true });
-              const safeId = chunk.id.replace(/[^a-zA-Z0-9._-]/g, "_");
+              const extMap: Record<string, string> = {
+                "image/png": "png",
+                "image/jpeg": "jpg",
+                "image/jpg": "jpg",
+                "image/gif": "gif",
+                "image/webp": "webp",
+                "image/bmp": "bmp",
+                "image/svg+xml": "svg",
+              };
+              const fileExt = extMap[chunk.imageData.mimeType.toLowerCase()] ?? "png";
+              const imgFile = join(tmpDir, `${safeId}.${fileExt}`);
+              await writeFile(imgFile, Buffer.from(chunk.imageData.base64, "base64")).catch(() => {});
+              resolvedImagePath = imgFile;
+            }
+
+            if (!ext) {
+              await mkdir(tmpDir, { recursive: true });
               const logPath = join(tmpDir, `${safeId}.log`);
               const logDisplayPath = toDisplayPath(this.store.paths, logPath);
               const info: ToolRunInfo = {
@@ -570,6 +588,7 @@ export class SessionEngine {
                 status: chunk.status,
                 command: chunk.command,
                 logPath: logDisplayPath,
+                imagePath: resolvedImagePath,
                 exitCode: chunk.exitCode,
                 startedAt: new Date().toISOString(),
               };
@@ -580,6 +599,7 @@ export class SessionEngine {
             } else {
               ext.info.title = chunk.title || ext.info.title;
               if (chunk.command) ext.info.command = chunk.command;
+              if (resolvedImagePath && !ext.info.imagePath) ext.info.imagePath = resolvedImagePath;
               if (chunk.exitCode !== undefined) ext.info.exitCode = chunk.exitCode;
             }
 

@@ -1,6 +1,38 @@
 import { spawn, type Subprocess } from "bun";
+import { isAbsolute, resolve } from "node:path";
 import type { ModelInfo, UsageLimit } from "@teacode/protocol";
 import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "./types.ts";
+
+const IMAGE_EXTENSIONS = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".webp",
+  ".bmp",
+  ".ico",
+  ".tiff",
+  ".tif",
+  ".svg",
+]);
+
+function isImagePath(p: string): boolean {
+  const lower = p.trim().toLowerCase();
+  const dot = lower.lastIndexOf(".");
+  if (dot < 0) return false;
+  return IMAGE_EXTENSIONS.has(lower.slice(dot));
+}
+
+function isReadLikeTool(name: string, kind: string): boolean {
+  const lower = `${name} ${kind}`.toLowerCase();
+  return (
+    lower.includes("read") ||
+    lower.includes("view") ||
+    lower.includes("image") ||
+    lower.includes("open_file") ||
+    lower.includes("inspect")
+  );
+}
 
 interface JsonRpcMessage {
   jsonrpc?: "2.0";
@@ -376,12 +408,31 @@ export class AgyAcpProviderAdapter implements ModelProviderAdapter {
         const firstLineTitle = rawTitle.split(/\r?\n/)[0]?.trim() || name;
         const title = firstLineTitle.length > 90 ? `${firstLineTitle.slice(0, 88)}…` : firstLineTitle;
 
+        const candidatePath =
+          (typeof args.Path === "string" && args.Path.trim()) ||
+          (typeof args.path === "string" && args.path.trim()) ||
+          (typeof args.file_path === "string" && args.file_path.trim()) ||
+          (typeof args.filePath === "string" && args.filePath.trim()) ||
+          (typeof args.AbsolutePath === "string" && args.AbsolutePath.trim()) ||
+          (typeof args.absolutePath === "string" && args.absolutePath.trim()) ||
+          (Array.isArray(update.locations) &&
+          typeof (update.locations[0] as { path?: unknown } | undefined)?.path === "string"
+            ? String((update.locations[0] as { path: string }).path).trim()
+            : undefined);
+
         const command =
           typeof args.CommandLine === "string"
             ? args.CommandLine
-            : typeof args.Path === "string"
-              ? args.Path
-              : undefined;
+            : candidatePath;
+
+        let imagePath: string | undefined;
+        let imageData: { base64: string; mimeType: string } | undefined;
+
+        if (candidatePath && isImagePath(candidatePath) && isReadLikeTool(name, String(update.kind ?? ""))) {
+          imagePath = isAbsolute(candidatePath)
+            ? candidatePath
+            : resolve(req.cwd ?? process.cwd(), candidatePath);
+        }
 
         const rawStatus = String(update.status ?? "in_progress").toLowerCase();
         const status: "running" | "completed" | "failed" =
@@ -406,17 +457,40 @@ export class AgyAcpProviderAdapter implements ModelProviderAdapter {
             exitCode = rawOutput.exitCode;
           }
         }
-        if (!output && Array.isArray(update.content)) {
+        if (Array.isArray(update.content)) {
           const texts: string[] = [];
           for (const item of update.content as Array<{
             type?: string;
             text?: string;
-            content?: { text?: string };
+            data?: string;
+            mimeType?: string;
+            uri?: string;
+            content?: { type?: string; text?: string; data?: string; mimeType?: string };
           }>) {
-            if (typeof item?.content?.text === "string") texts.push(item.content.text);
-            else if (typeof item?.text === "string") texts.push(item.text);
+            const inner = item?.content ?? item;
+            if (inner?.type === "image" && typeof inner.data === "string" && !imageData) {
+              imageData = {
+                base64: inner.data,
+                mimeType: typeof inner.mimeType === "string" ? inner.mimeType : "image/png",
+              };
+            } else if (typeof item?.uri === "string" && item.uri.startsWith("file://") && !imagePath) {
+              try {
+                const parsed = decodeURIComponent(new URL(item.uri).pathname);
+                const normalized =
+                  process.platform === "win32" && /^\/[a-zA-Z]:/.test(parsed)
+                    ? parsed.slice(1)
+                    : parsed;
+                if (isImagePath(normalized)) imagePath = normalized;
+              } catch {
+                // ignore malformed URI
+              }
+            }
+            if (!output) {
+              if (typeof item?.content?.text === "string") texts.push(item.content.text);
+              else if (typeof item?.text === "string") texts.push(item.text);
+            }
           }
-          if (texts.length > 0) output = texts.join("\n");
+          if (!output && texts.length > 0) output = texts.join("\n");
         }
 
         push({
@@ -426,6 +500,8 @@ export class AgyAcpProviderAdapter implements ModelProviderAdapter {
           title,
           status,
           command,
+          imagePath,
+          imageData,
           output,
           exitCode,
         });

@@ -35,6 +35,8 @@ export type StreamChunk =
       title: string;
       status: "running" | "completed" | "failed";
       command?: string;
+      imagePath?: string;
+      imageData?: { base64: string; mimeType: string };
       output?: string;
       exitCode?: number | null;
     }

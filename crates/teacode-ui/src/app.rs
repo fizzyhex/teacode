@@ -3,17 +3,19 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    anchored, deferred, div, point, pulsating_between, px, Animation, AnimationExt, AnyElement,
-    AppContext, ClickEvent, ClipboardItem, Context, Corner, Entity, FocusHandle, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
-    Pixels, Point, Render, Rgba, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    Window,
+    anchored, deferred, div, img, point, pulsating_between, px, rgba, Animation, AnimationExt,
+    AnyElement, AppContext, ClickEvent, ClipboardItem, Context, Corner, Entity, FocusHandle,
+    FontWeight, Image, ImageFormat, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Point, Render,
+    Rgba, ScrollDelta, ScrollHandle, ScrollWheelEvent, SharedString, StatefulInteractiveElement,
+    Styled, StyledImage, Window,
 };
 use serde_json::json;
 
@@ -49,6 +51,24 @@ struct TerminalPane {
     title: String,
     buffer: String,
     exited: Option<i32>,
+    busy: bool,
+}
+
+#[derive(Clone)]
+struct CodeBlockRun {
+    terminal_id: String,
+    run_id: String,
+}
+
+struct ImageLightbox {
+    path: PathBuf,
+    title: String,
+    tool_id: Option<String>,
+    zoom: f32,
+    natural_size: Option<(u32, u32)>,
+    pan: Point<Pixels>,
+    drag_start: Option<(Point<Pixels>, Point<Pixels>)>,
+    dragged: bool,
 }
 
 enum TimelineItem {
@@ -98,6 +118,21 @@ enum MenuAction {
     OpenToolTerminal(String),
     ClearTerminal(String),
     CloseTerminal(String),
+    RunCodeBlock {
+        session_id: String,
+        run_key: String,
+        shell: &'static str,
+        code: String,
+    },
+    StopCodeBlock(String),
+    OpenImageLightbox {
+        path: PathBuf,
+        title: String,
+        tool_id: Option<String>,
+    },
+    CopyImage(PathBuf),
+    OpenPathExternal(PathBuf),
+    RevealInFolder(PathBuf),
     ScrollToBottom,
 }
 
@@ -183,6 +218,7 @@ pub struct TeaCodeApp {
     active_tab: Option<ActiveTab>,
     tiled_terminal_id: Option<String>,
     terminals: Vec<TerminalPane>,
+    running_codeblocks: HashMap<String, CodeBlockRun>,
     next_terminal_number: usize,
     popout_section_path: Option<String>,
 
@@ -205,6 +241,7 @@ pub struct TeaCodeApp {
     picker: Option<ModelPicker>,
     picker_dismissed_at: Option<usize>,
     confirm_delete: Option<String>,
+    lightbox: Option<ImageLightbox>,
     window_title: String,
     did_initial_focus: bool,
 }
@@ -306,6 +343,7 @@ impl TeaCodeApp {
             active_tab: None,
             tiled_terminal_id: None,
             terminals: Vec::new(),
+            running_codeblocks: HashMap::new(),
             next_terminal_number: 1,
             popout_section_path: None,
             search_input,
@@ -326,6 +364,7 @@ impl TeaCodeApp {
             picker: None,
             picker_dismissed_at: None,
             confirm_delete: None,
+            lightbox: None,
             window_title: String::new(),
             did_initial_focus: false,
         }
@@ -408,6 +447,19 @@ impl TeaCodeApp {
                     cx.notify();
                     return;
                 }
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
+        if self.lightbox.is_some() {
+            match key {
+                "escape" => self.lightbox = None,
+                "+" | "=" => self.adjust_lightbox_zoom(1.25),
+                "-" | "_" => self.adjust_lightbox_zoom(0.8),
+                "0" => self.set_lightbox_zoom(1.0),
+                _ => return,
             }
             cx.stop_propagation();
             cx.notify();
@@ -641,6 +693,7 @@ impl TeaCodeApp {
                                 }
                                 if exited.is_some() {
                                     existing.exited = exited;
+                                    existing.busy = false;
                                 }
                             } else {
                                 let title = server_title.unwrap_or_else(|| {
@@ -657,6 +710,7 @@ impl TeaCodeApp {
                                     title,
                                     buffer: strip_ansi(buf),
                                     exited,
+                                    busy: exited.is_none(),
                                 });
                             }
                             if as_tab {
@@ -668,9 +722,59 @@ impl TeaCodeApp {
                         }
                     }
                     "action.runScript" => self.toast("Script started", false, cx),
+                    other if other.starts_with("terminal.run:") => {
+                        let run_key = other.trim_start_matches("terminal.run:").to_string();
+                        if let Some(tid) = val.get("terminalId").and_then(|v| v.as_str()) {
+                            let run_id = val.get("runId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            let reused = val.get("reused").and_then(|v| v.as_bool()).unwrap_or(false);
+                            let buf = val.get("bufferedOutput").and_then(|v| v.as_str()).unwrap_or("");
+                            let title = val
+                                .get("title")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| short_id(tid));
+
+                            if let Some(existing) = self.terminals.iter_mut().find(|t| t.id == tid) {
+                                if reused && !buf.is_empty() {
+                                    existing.buffer.push_str(&strip_ansi(buf));
+                                } else if !buf.is_empty() && existing.buffer.is_empty() {
+                                    existing.buffer = strip_ansi(buf);
+                                }
+                                existing.title = title;
+                                existing.exited = None;
+                                existing.busy = true;
+                            } else {
+                                self.terminals.push(TerminalPane {
+                                    id: tid.to_string(),
+                                    title,
+                                    buffer: strip_ansi(buf),
+                                    exited: None,
+                                    busy: true,
+                                });
+                            }
+
+                            if self.running_codeblocks.contains_key(&run_key) {
+                                self.running_codeblocks.insert(
+                                    run_key,
+                                    CodeBlockRun {
+                                        terminal_id: tid.to_string(),
+                                        run_id,
+                                    },
+                                );
+                            }
+                            self.tiled_terminal_id = Some(tid.to_string());
+                            self.term_scroll.scroll_to_bottom();
+                        } else {
+                            self.running_codeblocks.remove(&run_key);
+                        }
+                    }
                     _ => {}
                 },
                 Err(err) => {
+                    if let Some(run_key) = tag.strip_prefix("terminal.run:") {
+                        self.running_codeblocks.remove(run_key);
+                    }
                     self.toast(err.clone(), true, cx);
                     self.status_error = Some(err);
                 }
@@ -824,6 +928,7 @@ impl TeaCodeApp {
                     term.title = tool.title.clone();
                     if exited.is_some() {
                         term.exited = exited;
+                        term.busy = false;
                     }
                 }
                 if let Some(detail) = self.session_details.get_mut(&session_id) {
@@ -864,10 +969,20 @@ impl TeaCodeApp {
                     self.term_scroll.scroll_to_bottom();
                 }
             }
-            DaemonEvent::TerminalExit { terminal_id, exit_code, .. } => {
+            DaemonEvent::TerminalExit { terminal_id, exit_code, run_id, .. } => {
                 if let Some(term) = self.terminals.iter_mut().find(|t| t.id == terminal_id) {
                     term.exited = Some(exit_code.unwrap_or(0));
+                    term.busy = false;
                 }
+                self.running_codeblocks.retain(|_, run| {
+                    if run.terminal_id != terminal_id {
+                        return true;
+                    }
+                    match &run_id {
+                        Some(rid) if !run.run_id.is_empty() => run.run_id != *rid,
+                        _ => false,
+                    }
+                });
             }
             DaemonEvent::CompactionStarted { session_id } if self.is_active(&session_id) => {
                 self.toast("Compacting context…", false, cx);
@@ -1362,6 +1477,24 @@ impl TeaCodeApp {
                 }
             }
             MenuAction::CloseTerminal(id) => self.close_terminal(id),
+            MenuAction::RunCodeBlock { session_id, run_key, shell, code } => {
+                self.run_codeblock(session_id, run_key, shell, code, cx);
+            }
+            MenuAction::StopCodeBlock(run_key) => self.stop_codeblock(&run_key, cx),
+            MenuAction::OpenImageLightbox { path, title, tool_id } => {
+                self.open_image_lightbox(path, title, tool_id, cx);
+            }
+            MenuAction::CopyImage(path) => self.copy_image_to_clipboard(&path, cx),
+            MenuAction::OpenPathExternal(path) => {
+                if let Err(err) = open_path_external(&path) {
+                    self.toast(format!("Could not open file: {err}"), true, cx);
+                }
+            }
+            MenuAction::RevealInFolder(path) => {
+                if let Err(err) = reveal_in_folder(&path) {
+                    self.toast(format!("Could not reveal file: {err}"), true, cx);
+                }
+            }
             MenuAction::ScrollToBottom => self.chat_scroll.scroll_to_bottom(),
         }
         cx.notify();
@@ -1376,6 +1509,7 @@ impl TeaCodeApp {
 
     fn close_terminal(&mut self, tid: String) {
         self.client.call("terminal.close", "terminal.close", json!({ "terminalId": tid }));
+        self.running_codeblocks.retain(|_, run| run.terminal_id != tid);
         let pos = self.terminals.iter().position(|t| t.id == tid);
         self.terminals.retain(|t| t.id != tid);
         if self.tiled_terminal_id.as_deref() == Some(tid.as_str()) {
@@ -1392,6 +1526,177 @@ impl TeaCodeApp {
                     .map(ActiveTab::Session),
             };
         }
+    }
+
+    fn run_codeblock(
+        &mut self,
+        session_id: String,
+        run_key: String,
+        shell: &'static str,
+        code: String,
+        cx: &mut Context<Self>,
+    ) {
+        if session_id.is_empty() {
+            return;
+        }
+        // Reuse the current terminal if it exists and is idle; otherwise open a new one.
+        let idle_tid = self
+            .current_terminal_id()
+            .filter(|tid| self.terminals.iter().any(|t| &t.id == tid && !t.busy));
+
+        self.running_codeblocks.insert(
+            run_key.clone(),
+            CodeBlockRun {
+                terminal_id: idle_tid.clone().unwrap_or_default(),
+                run_id: String::new(),
+            },
+        );
+
+        let cwd = self.cwd_input.read(cx).value().trim().to_string();
+        let mut params = json!({
+            "sessionId": session_id,
+            "code": code,
+            "shell": shell,
+        });
+        if let Some(tid) = idle_tid {
+            params["terminalId"] = json!(tid);
+        }
+        if !cwd.is_empty() {
+            params["cwd"] = json!(cwd);
+        }
+
+        self.client.call(format!("terminal.run:{run_key}"), "terminal.run", params);
+        cx.notify();
+    }
+
+    fn stop_codeblock(&mut self, run_key: &str, cx: &mut Context<Self>) {
+        if let Some(run) = self.running_codeblocks.remove(run_key) {
+            if !run.terminal_id.is_empty() {
+                self.client.call(
+                    "terminal.stop",
+                    "terminal.stop",
+                    json!({ "terminalId": run.terminal_id }),
+                );
+            }
+            cx.notify();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Image viewing, context menu & clipboard
+    // -----------------------------------------------------------------------
+
+    fn open_image_lightbox(
+        &mut self,
+        path: PathBuf,
+        title: String,
+        tool_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let natural_size = image::image_dimensions(&path).ok();
+        self.context_menu = None;
+        self.picker = None;
+        self.lightbox = Some(ImageLightbox {
+            path,
+            title,
+            tool_id,
+            zoom: 1.0,
+            natural_size,
+            pan: point(px(0.), px(0.)),
+            drag_start: None,
+            dragged: false,
+        });
+        cx.notify();
+    }
+
+    fn adjust_lightbox_zoom(&mut self, factor: f32) {
+        if let Some(lb) = &mut self.lightbox {
+            let next = (lb.zoom * factor).clamp(0.25, 5.0);
+            lb.zoom = (next * 100.0).round() / 100.0;
+            if lb.zoom <= 1.0 {
+                lb.pan = point(px(0.), px(0.));
+            }
+        }
+    }
+
+    fn set_lightbox_zoom(&mut self, zoom: f32) {
+        if let Some(lb) = &mut self.lightbox {
+            lb.zoom = zoom.clamp(0.25, 5.0);
+            if lb.zoom <= 1.0 {
+                lb.pan = point(px(0.), px(0.));
+            }
+        }
+    }
+
+    fn copy_image_to_clipboard(&mut self, path: &Path, cx: &mut Context<Self>) {
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                let fmt = image_format_for_path(path).unwrap_or(ImageFormat::Png);
+                let image = Image::from_bytes(fmt, bytes);
+                cx.write_to_clipboard(ClipboardItem::new_image(&image));
+                self.toast("Copied image", false, cx);
+            }
+            Err(err) => {
+                self.toast(format!("Failed to read image: {err}"), true, cx);
+            }
+        }
+    }
+
+    fn open_image_menu(
+        &mut self,
+        position: Point<Pixels>,
+        path: PathBuf,
+        title: String,
+        tool_id: Option<String>,
+        in_lightbox: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let path_str = path.to_string_lossy().to_string();
+        #[cfg(target_os = "windows")]
+        let reveal_label = "Reveal in Explorer";
+        #[cfg(target_os = "macos")]
+        let reveal_label = "Reveal in Finder";
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let reveal_label = "Open containing folder";
+
+        let mut entries = Vec::new();
+        if !in_lightbox {
+            entries.push(icon_item(
+                Icon::MagnifyingGlass,
+                "View fullscreen",
+                None,
+                MenuAction::OpenImageLightbox {
+                    path: path.clone(),
+                    title,
+                    tool_id: tool_id.clone(),
+                },
+            ));
+        }
+        entries.push(icon_item(Icon::Copy, "Copy image", None, MenuAction::CopyImage(path.clone())));
+        entries.push(icon_item(
+            Icon::Copy,
+            "Copy file path",
+            None,
+            MenuAction::CopyText(path_str, "path"),
+        ));
+        entries.push(MenuEntry::Separator);
+        entries.push(item("Open in default app", None, MenuAction::OpenPathExternal(path.clone())));
+        entries.push(icon_item(
+            Icon::Folder,
+            reveal_label,
+            None,
+            MenuAction::RevealInFolder(path),
+        ));
+        if let Some(tid) = tool_id {
+            entries.push(MenuEntry::Separator);
+            entries.push(icon_item(
+                Icon::Terminal,
+                "Open tool log in terminal",
+                None,
+                MenuAction::OpenToolTerminal(tid),
+            ));
+        }
+        self.open_menu(position, entries, None, cx);
     }
 
     // -----------------------------------------------------------------------
@@ -1561,7 +1866,7 @@ impl TeaCodeApp {
                     )
                     .child(div().flex_1().min_w_0().child(self.rich_text(key, group, spans, cx)))
                     .into_any_element(),
-                MdBlock::CodeBlock { lang, code } => self.render_code_block(key, group, lang, code, cx),
+                MdBlock::CodeBlock { lang, code } => self.render_code_block(session_id, key, group, lang, code, cx),
                 MdBlock::Paragraph { spans } => self.rich_text(key, group, spans, cx),
                 MdBlock::StreamingPending => typing_dots(SharedString::from(key)).into_any_element(),
             };
@@ -1580,10 +1885,20 @@ impl TeaCodeApp {
             .children(children)
     }
 
-    fn render_code_block(&self, key: String, group: u8, lang: &str, code: &str, cx: &mut Context<Self>) -> AnyElement {
+    fn render_code_block(&self, session_id: &str, key: String, group: u8, lang: &str, code: &str, cx: &mut Context<Self>) -> AnyElement {
         let hl = self.highlighted(lang, code);
         let code_for_copy = code.to_string();
         let code_for_menu = code.to_string();
+        let code_for_run = code.to_string();
+        let run_shell = runnable_codeblock_shell(lang);
+        let run_key = format!("{session_id}:{}", key.trim_start_matches("pop:"));
+        let active_run = self.running_codeblocks.get(&run_key).cloned();
+        let is_running = active_run.is_some();
+        let sid_for_run = session_id.to_string();
+        let run_key_for_btn = run_key.clone();
+        let run_key_for_menu = run_key.clone();
+        let sid_for_menu = session_id.to_string();
+        let code_for_menu_run = code.to_string();
         let st = SelectableText::new(&self.selection, key.clone(), group, hl.0.clone()).spans(hl.1.clone());
         div()
             .w_full()
@@ -1591,12 +1906,46 @@ impl TeaCodeApp {
             .rounded(px(7.0))
             .bg(colors::BG_VOID())
             .border_1()
-            .border_color(colors::BORDER_SUBTLE())
+            .border_color(if is_running { tint(colors::ACCENT_AMBER(), 0.45) } else { colors::BORDER_SUBTLE() })
             .overflow_hidden()
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-                    this.open_text_menu(ev.position, None, "code", code_for_menu.clone(), cx);
+                    if let Some(shell) = run_shell {
+                        let has_sel = this.selection.borrow().has_selection();
+                        let running_now = this.running_codeblocks.contains_key(&run_key_for_menu);
+                        let mut entries = vec![
+                            if running_now {
+                                MenuEntry::Item {
+                                    icon: Some(Icon::StopFill),
+                                    label: "Stop running".into(),
+                                    hint: None,
+                                    action: MenuAction::StopCodeBlock(run_key_for_menu.clone()),
+                                    disabled: false,
+                                    danger: true,
+                                }
+                            } else {
+                                icon_item(
+                                    Icon::PlayFill,
+                                    "Run in terminal",
+                                    None,
+                                    MenuAction::RunCodeBlock {
+                                        session_id: sid_for_menu.clone(),
+                                        run_key: run_key_for_menu.clone(),
+                                        shell,
+                                        code: code_for_menu_run.clone(),
+                                    },
+                                )
+                            },
+                            MenuEntry::Separator,
+                            disabled_if(item("Copy", Some("Ctrl+C"), MenuAction::CopySelection), !has_sel),
+                            icon_item(Icon::Copy, "Copy code", None, MenuAction::CopyText(code_for_menu.clone(), "code")),
+                        ];
+                        entries.push(item("Select All", Some("Ctrl+A"), MenuAction::SelectAllChat));
+                        this.open_menu(ev.position, entries, None, cx);
+                    } else {
+                        this.open_text_menu(ev.position, None, "code", code_for_menu.clone(), cx);
+                    }
                     cx.stop_propagation();
                 }),
             )
@@ -1613,16 +1962,92 @@ impl TeaCodeApp {
                     .border_color(colors::BORDER_SUBTLE())
                     .child(
                         div()
-                            .text_size(px(11.0))
-                            .text_color(colors::TEXT_MUTED())
-                            .child(if lang.is_empty() { "text".to_string() } else { lang.to_string() }),
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(colors::TEXT_MUTED())
+                                    .child(if lang.is_empty() { "text".to_string() } else { lang.to_string() }),
+                            )
+                            .when_some(active_run.clone(), |d, run| {
+                                let tid = run.terminal_id.clone();
+                                d.child(
+                                    div()
+                                        .id(SharedString::from(format!("run-badge-{key}")))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(pill_bg(colors::ACCENT_AMBER()))
+                                        .text_size(px(10.5))
+                                        .text_color(colors::ACCENT_AMBER())
+                                        .when(!tid.is_empty(), |el| {
+                                            el.cursor_pointer()
+                                                .tooltip(tooltip("Focus terminal", None))
+                                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                                    this.tiled_terminal_id = Some(tid.clone());
+                                                    cx.notify();
+                                                }))
+                                        })
+                                        .child(pulse_dot(SharedString::from(format!("cb-p-{key}")), colors::ACCENT_AMBER()))
+                                        .child("Running"),
+                                )
+                            }),
                     )
                     .child(
-                        icon_button(SharedString::from(format!("copy-{key}")), Icon::Copy, 13.0)
-                            .tooltip(tooltip("Copy", None))
-                            .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                this.copy_with_toast(code_for_copy.clone(), "code", cx);
-                            })),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .when_some(run_shell, |d, shell| {
+                                if is_running {
+                                    d.child(
+                                        icon_button_colored(
+                                            SharedString::from(format!("stop-{key}")),
+                                            Icon::StopFill,
+                                            12.5,
+                                            colors::ACCENT_RED(),
+                                        )
+                                        .bg(pill_bg(colors::ACCENT_RED()))
+                                        .hover(|s| s.bg(tint(colors::ACCENT_RED(), 0.25)))
+                                        .tooltip(tooltip("Stop", None))
+                                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                            this.stop_codeblock(&run_key_for_btn, cx);
+                                        })),
+                                    )
+                                } else {
+                                    d.child(
+                                        icon_button_colored(
+                                            SharedString::from(format!("run-{key}")),
+                                            Icon::PlayFill,
+                                            12.5,
+                                            colors::ACCENT_GREEN(),
+                                        )
+                                        .hover(|s| s.bg(pill_bg(colors::ACCENT_GREEN())))
+                                        .tooltip(tooltip("Run in terminal", None))
+                                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                            this.run_codeblock(
+                                                sid_for_run.clone(),
+                                                run_key_for_btn.clone(),
+                                                shell,
+                                                code_for_run.clone(),
+                                                cx,
+                                            );
+                                        })),
+                                    )
+                                }
+                            })
+                            .child(
+                                icon_button(SharedString::from(format!("copy-{key}")), Icon::Copy, 13.0)
+                                    .tooltip(tooltip("Copy", None))
+                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                        this.copy_with_toast(code_for_copy.clone(), "code", cx);
+                                    })),
+                            ),
                     ),
             )
             .child(
@@ -2089,6 +2514,127 @@ impl TeaCodeApp {
                         .child(out),
                 )
             })
+            .into_any_element()
+    }
+
+    fn render_image_row(&self, images: &[(&ToolRunInfo, PathBuf)], cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_start()
+            .gap(px(10.0))
+            .children(images.iter().map(|(tool, path)| {
+                let file_name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| tool.title.clone());
+                let running = matches!(tool.status.as_str(), "running" | "backgrounded");
+                let path_for_click = path.clone();
+                let title_for_click = file_name.clone();
+                let tid_for_click = tool.id.clone();
+                let path_for_menu = path.clone();
+                let title_for_menu = file_name.clone();
+                let tid_for_menu = tool.id.clone();
+                let path_for_tip = path.to_string_lossy().to_string();
+
+                div()
+                    .id(SharedString::from(format!("img-tile-{}", tool.id)))
+                    .w(px(210.0))
+                    .rounded(px(9.0))
+                    .bg(colors::BG_SURFACE())
+                    .border_1()
+                    .border_color(if running {
+                        tint(colors::ACCENT_AMBER(), 0.4)
+                    } else {
+                        colors::BORDER_SUBTLE()
+                    })
+                    .hover(|s| s.border_color(colors::BORDER_STRONG()).bg(colors::BG_ELEVATED()))
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .tooltip(tooltip(format!("{path_for_tip} · Click to fullscreen"), None))
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        this.open_image_lightbox(
+                            path_for_click.clone(),
+                            title_for_click.clone(),
+                            Some(tid_for_click.clone()),
+                            cx,
+                        );
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                            this.open_image_menu(
+                                ev.position,
+                                path_for_menu.clone(),
+                                title_for_menu.clone(),
+                                Some(tid_for_menu.clone()),
+                                false,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(144.0))
+                            .bg(colors::BG_VOID())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .overflow_hidden()
+                            .child(
+                                img(path.clone())
+                                    .w_full()
+                                    .h_full()
+                                    .object_fit(ObjectFit::Contain)
+                                    .with_fallback(|| {
+                                        div()
+                                            .size_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(11.0))
+                                            .text_color(colors::TEXT_MUTED())
+                                            .child("Image unavailable")
+                                            .into_any_element()
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .px(px(9.0))
+                            .py(px(6.0))
+                            .border_t_1()
+                            .border_color(colors::BORDER_SUBTLE())
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when(running, |d| {
+                                d.child(pulse_dot(
+                                    SharedString::from(format!("img-p-{}", tool.id)),
+                                    colors::ACCENT_AMBER(),
+                                ))
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(11.0))
+                                    .text_color(colors::TEXT_SECONDARY())
+                                    .child(file_name),
+                            ),
+                    )
+            }))
             .into_any_element()
     }
 
@@ -3172,7 +3718,222 @@ impl TeaCodeApp {
                             .children(rows),
                     ),
             )
-            .with_priority(3)
+            .with_priority(6)
+            .into_any_element(),
+        )
+    }
+
+    fn render_lightbox(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let lb = self.lightbox.as_ref()?;
+        let viewport = window.viewport_size();
+        let max_w = (f32::from(viewport.width) - 96.0).max(240.0);
+        let max_h = (f32::from(viewport.height) - 148.0).max(200.0);
+        let (base_w, base_h) = match lb.natural_size {
+            Some((nw, nh)) if nw > 0 && nh > 0 => {
+                let scale = (max_w / nw as f32).min(max_h / nh as f32).min(1.0);
+                (nw as f32 * scale, nh as f32 * scale)
+            }
+            _ => (max_w * 0.78, max_h * 0.78),
+        };
+        let disp_w = (base_w * lb.zoom).max(48.0);
+        let disp_h = (base_h * lb.zoom).max(48.0);
+        let zoom_pct = (lb.zoom * 100.0).round() as i32;
+        let dim_label = lb
+            .natural_size
+            .map(|(w, h)| format!("{w}×{h}"))
+            .unwrap_or_default();
+
+        let path_for_img = lb.path.clone();
+        let path_for_copy = lb.path.clone();
+        let path_for_menu = lb.path.clone();
+        let title_for_menu = lb.title.clone();
+        let tid_for_menu = lb.tool_id.clone();
+        let pan = lb.pan;
+        let is_zoomed = lb.zoom > 1.01;
+
+        Some(
+            deferred(
+                div()
+                    .id("image-lightbox")
+                    .occlude()
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(0x000000cc))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .overflow_hidden()
+                    .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _w, cx| {
+                        let dy = match ev.delta {
+                            ScrollDelta::Lines(p) => p.y,
+                            ScrollDelta::Pixels(p) => f32::from(p.y) / 40.0,
+                        };
+                        if dy > 0.0 {
+                            this.adjust_lightbox_zoom(1.15);
+                        } else if dy < 0.0 {
+                            this.adjust_lightbox_zoom(1.0 / 1.15);
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
+                        if let Some(lb) = &mut this.lightbox {
+                            if let Some((start_mouse, start_pan)) = lb.drag_start {
+                                if ev.pressed_button == Some(MouseButton::Left) {
+                                    let dx = ev.position.x - start_mouse.x;
+                                    let dy = ev.position.y - start_mouse.y;
+                                    if f32::from(dx).abs() > 2.0 || f32::from(dy).abs() > 2.0 {
+                                        lb.dragged = true;
+                                    }
+                                    lb.pan = point(start_pan.x + dx, start_pan.y + dy);
+                                    cx.notify();
+                                } else {
+                                    lb.drag_start = None;
+                                }
+                            }
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
+                            if let Some(lb) = &mut this.lightbox {
+                                lb.drag_start = None;
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        if this.lightbox.as_ref().is_some_and(|lb| lb.dragged) {
+                            if let Some(lb) = &mut this.lightbox {
+                                lb.dragged = false;
+                            }
+                            return;
+                        }
+                        this.lightbox = None;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .id("lightbox-image-frame")
+                            .relative()
+                            .left(pan.x)
+                            .top(pan.y)
+                            .when(is_zoomed, |d| d.cursor_grab())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
+                                    if let Some(lb) = &mut this.lightbox {
+                                        lb.dragged = false;
+                                        if lb.zoom > 1.01 {
+                                            lb.drag_start = Some((ev.position, lb.pan));
+                                        }
+                                    }
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                    this.open_image_menu(
+                                        ev.position,
+                                        path_for_menu.clone(),
+                                        title_for_menu.clone(),
+                                        tid_for_menu.clone(),
+                                        true,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(
+                                img(path_for_img)
+                                    .w(px(disp_w))
+                                    .h(px(disp_h))
+                                    .object_fit(ObjectFit::Contain)
+                                    .rounded(px(6.0))
+                                    .shadow_lg(),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("lightbox-toolbar")
+                            .absolute()
+                            .top(px(16.0))
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(10.0))
+                            .bg(colors::BG_POPOVER())
+                            .border_1()
+                            .border_color(colors::BORDER_STRONG())
+                            .shadow_lg()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                div()
+                                    .max_w(px(260.0))
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(colors::TEXT_PRIMARY())
+                                    .child(lb.title.clone()),
+                            )
+                            .when(!dim_label.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(11.0))
+                                        .text_color(colors::TEXT_MUTED())
+                                        .child(dim_label),
+                                )
+                            })
+                            .child(div().w(px(1.0)).h(px(16.0)).bg(colors::BORDER_SUBTLE()))
+                            .child(
+                                toolbar_button("lb-zoom-out", "−")
+                                    .tooltip(tooltip("Zoom out", Some("-")))
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.adjust_lightbox_zoom(0.8);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                toolbar_button("lb-zoom-reset", format!("{zoom_pct}%"))
+                                    .tooltip(tooltip("Reset zoom", Some("0")))
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.set_lightbox_zoom(1.0);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                toolbar_button("lb-zoom-in", "+")
+                                    .tooltip(tooltip("Zoom in", Some("+")))
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.adjust_lightbox_zoom(1.25);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(div().w(px(1.0)).h(px(16.0)).bg(colors::BORDER_SUBTLE()))
+                            .child(
+                                icon_button("lb-copy-img".into(), Icon::Copy, 13.0)
+                                    .tooltip(tooltip("Copy image", None))
+                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                        this.copy_image_to_clipboard(&path_for_copy, cx);
+                                    })),
+                            )
+                            .child(
+                                icon_button("lb-close".into(), Icon::X, 13.0)
+                                    .tooltip(tooltip("Close", Some("Esc")))
+                                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.lightbox = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .with_priority(4)
             .into_any_element(),
         )
     }
@@ -3246,7 +4007,7 @@ impl TeaCodeApp {
                             ),
                     ),
             )
-            .with_priority(4)
+            .with_priority(5)
             .into_any_element(),
         )
     }
@@ -3313,14 +4074,35 @@ impl Render for TeaCodeApp {
             },
             Some(ActiveTab::Session(_)) | None => {
                 let sid_resume = session_id.clone();
+                let session_cwd = detail.and_then(|d| d.cwd.as_deref());
                 let empty = timeline.is_empty() && streaming_sections.is_empty();
                 let mut items: Vec<AnyElement> = Vec::new();
-                for item in &timeline {
-                    items.push(match item {
+                let mut ti = 0;
+                while ti < timeline.len() {
+                    if let TimelineItem::Tool(tool) = &timeline[ti] {
+                        if let Some(first_path) = resolve_tool_image_path(tool, session_cwd) {
+                            let mut image_row: Vec<(&ToolRunInfo, PathBuf)> = vec![(tool, first_path)];
+                            ti += 1;
+                            while ti < timeline.len() {
+                                if let TimelineItem::Tool(next_tool) = &timeline[ti] {
+                                    if let Some(next_path) = resolve_tool_image_path(next_tool, session_cwd) {
+                                        image_row.push((next_tool, next_path));
+                                        ti += 1;
+                                        continue;
+                                    }
+                                }
+                                break;
+                            }
+                            items.push(self.render_image_row(&image_row, cx));
+                            continue;
+                        }
+                    }
+                    items.push(match &timeline[ti] {
                         TimelineItem::User(msg) => self.render_user_message(msg, cx),
                         TimelineItem::Section(sec) => self.render_section_card(&session_id, sec, false, cx),
                         TimelineItem::Tool(tool) => self.render_tool_card(&session_id, tool, cx),
                     });
+                    ti += 1;
                 }
                 if streaming_active && active_thinking_nonempty {
                     items.push(self.render_thinking(cx));
@@ -3457,6 +4239,7 @@ impl Render for TeaCodeApp {
         });
 
         let picker = self.render_picker(cx);
+        let lightbox = self.render_lightbox(window, cx);
         let menu = self.render_context_menu(cx);
         let confirm = self.render_confirm(cx);
 
@@ -3536,6 +4319,7 @@ impl Render for TeaCodeApp {
                 )
             })
             .children(picker)
+            .children(lightbox)
             .children(menu)
             .children(confirm)
     }
@@ -3631,6 +4415,120 @@ fn capitalize(s: &str) -> String {
     match c.next() {
         Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
         None => String::new(),
+    }
+}
+
+fn runnable_codeblock_shell(lang: &str) -> Option<&'static str> {
+    let token = lang.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    match token.as_str() {
+        "sh" | "bash" | "shell" | "zsh" | "fish" | "console" | "terminal" => Some("bash"),
+        "powershell" | "ps" | "ps1" | "pwsh" => Some("powershell"),
+        _ => None,
+    }
+}
+
+fn is_image_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tiff" | "tif" | "svg"
+    )
+}
+
+fn image_format_for_path(path: &Path) -> Option<ImageFormat> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some(ImageFormat::Png),
+        "jpg" | "jpeg" => Some(ImageFormat::Jpeg),
+        "webp" => Some(ImageFormat::Webp),
+        "gif" => Some(ImageFormat::Gif),
+        "svg" => Some(ImageFormat::Svg),
+        "bmp" => Some(ImageFormat::Bmp),
+        "tif" | "tiff" => Some(ImageFormat::Tiff),
+        _ => None,
+    }
+}
+
+fn resolve_candidate_path(raw: &str, cwd: Option<&str>) -> PathBuf {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    let p = PathBuf::from(trimmed);
+    if p.is_absolute() {
+        p
+    } else if let Some(base) = cwd {
+        Path::new(base).join(p)
+    } else {
+        p
+    }
+}
+
+fn resolve_tool_image_path(tool: &ToolRunInfo, cwd: Option<&str>) -> Option<PathBuf> {
+    if let Some(raw) = tool.image_path.as_deref().filter(|s| !s.trim().is_empty()) {
+        return Some(resolve_candidate_path(raw, cwd));
+    }
+    let tool_lower = tool.tool.to_ascii_lowercase();
+    let is_read = tool_lower.contains("read")
+        || tool_lower.contains("view")
+        || tool_lower.contains("image")
+        || tool_lower.contains("open_file")
+        || tool_lower.contains("inspect");
+    if !is_read {
+        return None;
+    }
+    let candidate = tool
+        .command
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| (!tool.title.trim().is_empty()).then_some(tool.title.as_str()))?;
+    let resolved = resolve_candidate_path(candidate, cwd);
+    if is_image_extension(&resolved) && resolved.exists() {
+        Some(resolved)
+    } else {
+        None
+    }
+}
+
+fn open_path_external(path: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", &path.to_string_lossy()])
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(path).spawn()?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open").arg(path).spawn()?;
+        Ok(())
+    }
+}
+
+fn reveal_in_folder(path: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(format!("/select,{}", path.to_string_lossy()))
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .args(["-R", &path.to_string_lossy()])
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let dir = path.parent().unwrap_or(path);
+        std::process::Command::new("xdg-open").arg(dir).spawn()?;
+        Ok(())
     }
 }
 
@@ -3837,5 +4735,49 @@ mod tests {
         assert_eq!(&text[styles[0].0.clone()], "cargo");
         assert_eq!(&text[links[0].0.clone()], "docs");
         assert!(matches!(links[0].1, LinkAction::Url(ref u) if u == "https://x"));
+    }
+
+    #[test]
+    fn detects_runnable_shell_and_powershell_codeblocks() {
+        assert_eq!(runnable_codeblock_shell("bash"), Some("bash"));
+        assert_eq!(runnable_codeblock_shell("sh"), Some("bash"));
+        assert_eq!(runnable_codeblock_shell("ZSH title=demo"), Some("bash"));
+        assert_eq!(runnable_codeblock_shell("powershell"), Some("powershell"));
+        assert_eq!(runnable_codeblock_shell("pwsh"), Some("powershell"));
+        assert_eq!(runnable_codeblock_shell("ps1"), Some("powershell"));
+        assert_eq!(runnable_codeblock_shell("rust"), None);
+        assert_eq!(runnable_codeblock_shell("json"), None);
+        assert_eq!(runnable_codeblock_shell(""), None);
+    }
+
+    #[test]
+    fn resolves_image_read_tool_paths_and_formats() {
+        let tool_explicit = ToolRunInfo {
+            id: "t1".into(),
+            session_id: "s1".into(),
+            tool: "read_file".into(),
+            title: "Read diagram".into(),
+            status: "completed".into(),
+            command: None,
+            log_path: None,
+            image_path: Some("assets/diagram.png".into()),
+            exit_code: Some(0),
+            started_at: "2026-01-01T00:00:00Z".into(),
+            finished_at: None,
+        };
+        let resolved = resolve_tool_image_path(&tool_explicit, Some("/repo")).unwrap();
+        assert_eq!(resolved, PathBuf::from("/repo").join("assets/diagram.png"));
+
+        let tool_non_image = ToolRunInfo {
+            image_path: None,
+            command: Some("src/main.rs".into()),
+            ..tool_explicit
+        };
+        assert_eq!(resolve_tool_image_path(&tool_non_image, Some("/repo")), None);
+
+        assert_eq!(image_format_for_path(Path::new("a.PNG")), Some(ImageFormat::Png));
+        assert_eq!(image_format_for_path(Path::new("a.jpeg")), Some(ImageFormat::Jpeg));
+        assert_eq!(image_format_for_path(Path::new("a.webp")), Some(ImageFormat::Webp));
+        assert_eq!(image_format_for_path(Path::new("a.txt")), None);
     }
 }

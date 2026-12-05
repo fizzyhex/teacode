@@ -106,6 +106,8 @@ pub struct ToolRunInfo {
     pub status: String,
     pub command: Option<String>,
     pub log_path: Option<String>,
+    #[serde(default)]
+    pub image_path: Option<String>,
     pub exit_code: Option<i32>,
     pub started_at: String,
     pub finished_at: Option<String>,
@@ -281,6 +283,8 @@ pub enum DaemonEvent {
         session_id: String,
         terminal_id: String,
         exit_code: Option<i32>,
+        #[serde(default)]
+        run_id: Option<String>,
     },
 
     #[serde(rename = "compaction.started", rename_all = "camelCase")]

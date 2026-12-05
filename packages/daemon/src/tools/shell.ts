@@ -48,6 +48,49 @@ export function resolveBashExecutable(): ResolvedShell {
   return { binary: "/bin/sh", argsPrefix: ["-c"] };
 }
 
+export function resolvePowerShellExecutable(): ResolvedShell {
+  if (process.env.TEACODE_POWERSHELL && existsSync(process.env.TEACODE_POWERSHELL)) {
+    return { binary: process.env.TEACODE_POWERSHELL, argsPrefix: ["-NoProfile", "-Command"] };
+  }
+
+  const foundPwsh = Bun.which("pwsh");
+  if (foundPwsh) {
+    return { binary: foundPwsh, argsPrefix: ["-NoProfile", "-Command"] };
+  }
+
+  if (process.platform === "win32") {
+    const foundPs = Bun.which("powershell");
+    if (foundPs) {
+      return { binary: foundPs, argsPrefix: ["-NoProfile", "-Command"] };
+    }
+    const winPs = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+    if (existsSync(winPs)) {
+      return { binary: winPs, argsPrefix: ["-NoProfile", "-Command"] };
+    }
+  }
+
+  return resolveBashExecutable();
+}
+
+function killProcessTree(proc: Subprocess<"pipe", "pipe", "pipe">): void {
+  if (process.platform === "win32" && typeof proc.pid === "number" && proc.pid > 0) {
+    try {
+      Bun.spawnSync(["taskkill", "/PID", String(proc.pid), "/T", "/F"], {
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+    } catch {
+      // Fallback to direct kill below
+    }
+  }
+  try {
+    proc.kill();
+  } catch {
+    // Already exited
+  }
+}
+
 export interface ShellRunResult {
   tool: ToolRunInfo;
   backgrounded: boolean;
@@ -57,6 +100,7 @@ export interface ShellRunResult {
 
 interface ActiveProcess {
   id: string;
+  runId?: string;
   sessionId: string;
   proc: Subprocess<"pipe", "pipe", "pipe">;
   info: ToolRunInfo;
@@ -84,6 +128,7 @@ export interface ShellManagerCallbacks {
 export class ShellManager {
   private readonly active = new Map<string, ActiveProcess>();
   private readonly shell = resolveBashExecutable();
+  private readonly powershell = resolvePowerShellExecutable();
 
   constructor(
     private readonly store: SessionStore,
@@ -367,6 +412,97 @@ export class ShellManager {
     return { terminalId, bufferedOutput: "" };
   }
 
+  /**
+   * Runs a shell or PowerShell codeblock in an existing idle terminal (if provided
+   * and not currently busy) or spawns a new terminal if none is provided or the
+   * requested terminal is busy.
+   */
+  runCodeBlockInTerminal(opts: {
+    sessionId: string;
+    code: string;
+    shell: "bash" | "powershell";
+    terminalId?: string;
+    cwd?: string;
+    title?: string;
+    onData: (terminalId: string, data: string) => void;
+    onExit: (terminalId: string, exitCode: number | null, runId: string) => void;
+  }): { terminalId: string; runId: string; reused: boolean; title: string; bufferedOutput: string } {
+    const canReuse = Boolean(opts.terminalId && !this.active.has(opts.terminalId));
+    const terminalId = canReuse ? opts.terminalId! : `term-${randomUUID().slice(0, 8)}`;
+    const runId = `run-${randomUUID().slice(0, 8)}`;
+
+    const resolved = opts.shell === "powershell" ? this.powershell : this.shell;
+    const firstLine =
+      opts.code
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find((l) => l.length > 0) ?? opts.shell;
+    const title =
+      opts.title?.trim() ||
+      (firstLine.length > 36 ? `${firstLine.slice(0, 35)}…` : firstLine);
+
+    const promptPrefix = opts.shell === "powershell" ? "PS>" : "$";
+    const header = `${canReuse ? "\n" : ""}${promptPrefix} ${opts.code.trimEnd()}\n`;
+
+    const proc = spawn([resolved.binary, ...resolved.argsPrefix, opts.code], {
+      cwd: opts.cwd || process.cwd(),
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env, TERM: "xterm-256color" },
+    });
+
+    const entry: ActiveProcess = {
+      id: terminalId,
+      runId,
+      sessionId: opts.sessionId,
+      proc,
+      info: {
+        id: terminalId,
+        sessionId: opts.sessionId,
+        tool: opts.shell,
+        title,
+        status: "running",
+        command: opts.code,
+        startedAt: new Date().toISOString(),
+      },
+      logPath: "",
+      logDisplayPath: "",
+      outputBuffer: header,
+      listeners: new Set([(chunk) => opts.onData(terminalId, chunk)]),
+      isInteractive: true,
+    };
+    this.active.set(terminalId, entry);
+
+    const pump = async (stream: ReadableStream<Uint8Array>) => {
+      const reader = stream.getReader();
+      const decoder = new TextDecoder();
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          const chunk = decoder.decode(value, { stream: true });
+          if (!chunk) continue;
+          entry.outputBuffer += chunk;
+          for (const listener of entry.listeners) listener(chunk);
+        }
+      } catch {
+        // closed
+      }
+    };
+
+    const pumpsDone = Promise.all([pump(proc.stdout), pump(proc.stderr)]);
+    proc.exited.then(async (code) => {
+      await pumpsDone.catch(() => {});
+      if (this.active.get(terminalId)?.runId === runId) {
+        this.active.delete(terminalId);
+      }
+      opts.onExit(terminalId, code, runId);
+    });
+
+    return { terminalId, runId, reused: canReuse, title, bufferedOutput: header };
+  }
+
   writeTerminalInput(terminalId: string, data: string): boolean {
     const entry = this.active.get(terminalId);
     if (!entry) return false;
@@ -377,14 +513,14 @@ export class ShellManager {
   killProcess(id: string): boolean {
     const entry = this.active.get(id);
     if (!entry) return false;
-    entry.proc.kill();
+    killProcessTree(entry.proc);
     this.active.delete(id);
     return true;
   }
 
   killAll(): void {
     for (const entry of this.active.values()) {
-      entry.proc.kill();
+      killProcessTree(entry.proc);
     }
     this.active.clear();
   }

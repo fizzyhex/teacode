@@ -78,6 +78,7 @@ export const ToolRunInfoSchema = z.object({
   status: ToolRunStatusSchema,
   command: z.string().optional(),
   logPath: z.string().optional(),
+  imagePath: z.string().optional(),
   exitCode: z.number().nullable().optional(),
   startedAt: z.string(),
   finishedAt: z.string().optional(),
@@ -214,6 +215,17 @@ export const RpcMethods = {
   "terminal.close": z.object({
     terminalId: z.string(),
   }),
+  "terminal.run": z.object({
+    sessionId: z.string(),
+    code: z.string(),
+    shell: z.enum(["bash", "powershell"]).default("bash"),
+    terminalId: z.string().optional(),
+    cwd: z.string().optional(),
+    title: z.string().optional(),
+  }),
+  "terminal.stop": z.object({
+    terminalId: z.string(),
+  }),
   "models.list": z.object({
     refresh: z.boolean().optional(),
   }),
@@ -334,6 +346,7 @@ export const DaemonEventSchema = z.discriminatedUnion("type", [
     sessionId: z.string(),
     terminalId: z.string(),
     exitCode: z.number().nullable(),
+    runId: z.string().optional(),
   }),
   z.object({
     type: z.literal("compaction.started"),
