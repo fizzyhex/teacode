@@ -140,10 +140,47 @@ export class PiAiProviderAdapter implements ModelProviderAdapter {
       tools: piTools,
     };
 
+    const onPayload =
+      req.role === "researcher" &&
+      (req.researchBackend === "pi-native-anthropic" || req.researchBackend === "pi-native-openai")
+        ? (payload: unknown) => {
+            if (!payload || typeof payload !== "object") return payload;
+            const obj = payload as Record<string, unknown>;
+            const existingTools = Array.isArray(obj.tools) ? [...obj.tools] : [];
+            if (req.researchBackend === "pi-native-anthropic") {
+              const hasSearch = existingTools.some(
+                (t) =>
+                  t &&
+                  typeof t === "object" &&
+                  String((t as Record<string, unknown>).type ?? "").startsWith("web_search"),
+              );
+              if (!hasSearch) {
+                existingTools.push({
+                  type: "web_search_20250305",
+                  name: "web_search",
+                  max_uses: 5,
+                });
+              }
+            } else if (req.researchBackend === "pi-native-openai") {
+              const hasSearch = existingTools.some(
+                (t) =>
+                  t &&
+                  typeof t === "object" &&
+                  String((t as Record<string, unknown>).type ?? "").startsWith("web_search"),
+              );
+              if (!hasSearch) {
+                existingTools.push({ type: "web_search_preview" });
+              }
+            }
+            return { ...obj, tools: existingTools };
+          }
+        : undefined;
+
     const eventStream = this.models.streamSimple(piModel, context, {
       reasoning: toPiThinkingLevel(req.reasoning),
       cacheRetention: "long",
       signal: req.signal,
+      ...(onPayload ? { onPayload } : {}),
     });
 
     const activeToolCalls = new Map<number, { id: string; name: string }>();

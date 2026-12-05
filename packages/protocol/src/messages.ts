@@ -7,6 +7,9 @@ import { z } from "zod";
 export const ReasoningLevelSchema = z.enum(["none", "low", "medium", "high", "xhigh"]);
 export type ReasoningLevel = z.infer<typeof ReasoningLevelSchema>;
 
+export const AgentRoleSchema = z.enum(["default", "researcher"]);
+export type AgentRole = z.infer<typeof AgentRoleSchema>;
+
 export const UsageLimitSchema = z.object({
   label: z.string(),
   used: z.number().optional(),
@@ -28,6 +31,7 @@ export const ModelInfoSchema = z.object({
   defaultReasoning: ReasoningLevelSchema,
   supportsPromptCache: z.boolean(),
   usageLimits: z.array(UsageLimitSchema).optional(),
+  role: AgentRoleSchema.optional(),
 });
 export type ModelInfo = z.infer<typeof ModelInfoSchema>;
 
@@ -127,6 +131,7 @@ export const SubagentDetailSchema = z.object({
   model: z.string(),
   displayName: z.string().optional(),
   effort: ReasoningLevelSchema.optional(),
+  role: AgentRoleSchema.optional(),
   prompt: z.string(),
   status: SubagentStatusSchema,
   createdAt: z.string(),

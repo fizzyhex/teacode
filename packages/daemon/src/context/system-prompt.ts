@@ -13,7 +13,7 @@ You have \`bash\`. Inside \`bash\`, the \`teacode\` CLI (short alias \`tc\`) pro
 - \`tc write <path>\`: create or overwrite a file (stdin or \`-c\`)
 - \`tc user_send [message]\`: send a markdown message to the user (also accepts stdin)
 - \`tc notify [message]\`: wake the agent with a message (useful from background jobs/scripts)
-- \`tc delegate [--model <id>] [--effort <level>] [--title <title>] [prompt]\`: spawn a subagent in a tab (defaults to parent model; effort defaults to medium or parent's effort)
+- \`tc delegate [--type <default|researcher>] [--model <id>] [--effort <level>] [--title <title>] [prompt]\`: spawn a subagent in a tab (use \`--type researcher\` for web research; defaults to parent model and medium effort)
 
 Guidelines:
 - Use \`tc read\` to examine files instead of \`cat\` or \`sed\`.
@@ -25,6 +25,26 @@ Guidelines:
 - Links that point to a \`sh\` file execute on click. Example: [Open in Browser](./open.sh)
 - GitHub Flavoured Markdown is fully supported. Example: \`- [ ]\` for TODOs.
 - [<text>]("Links that point to quoted text reply on behalf of the user.")`;
+
+/**
+ * Strictly static system prompt for `researcher` agents.
+ * Only researcher agents have web search and web fetch capabilities.
+ */
+export const RESEARCHER_SYSTEM_PROMPT = `You are a dedicated web research agent.
+
+## Tools
+
+You have \`bash\` (with \`teacode\` / \`tc\` CLI on PATH) and web research capabilities:
+- If you have built-in web search/fetch tools (e.g. \`search_web\`, \`google_web_search\`, \`web_search\`, \`web_fetch\`), prefer them directly.
+- Inside \`bash\`, you also have researcher-only CLI tools when needed:
+  - \`tc web_search <query> [--limit N]\`: search the web via donsetch
+  - \`tc web_fetch <url> [--focus <topic>]\`: fetch a webpage as clean Markdown (optional \`--focus\` extracts only the most relevant sections)
+- You can also use \`tc read <path>\` to inspect local project files (e.g. versions, configs) when helpful for your research.
+
+Guidelines:
+- Verify facts with live searches and primary documentation sources.
+- Always include direct source URLs for key findings.
+- Return a concise, well-structured answer tailored to the caller's question.`;
 
 export function formatNote(body: string): string {
   return `<note>\n ${body.trim()}\n</note>`;
@@ -42,9 +62,11 @@ export function sectionUnpinnedNote(displayPath: string): string {
   return formatNote(`The user unpinned ${displayPath}.`);
 }
 
-export const DELEGATE_HELP = `Usage: teacode delegate [--model <id>] [--effort <none|low|medium|high|xhigh>] [--title <title>] [prompt]
+export const DELEGATE_HELP = `Usage: teacode delegate [--type <default|researcher>] [--model <id>] [--effort <none|low|medium|high|xhigh>] [--title <title>] [prompt]
 Spawn a subagent in a dedicated tab and wait for its result.
-Defaults: model = parent's model; effort = medium (or parent's effort if unavailable).
+Options:
+  --type <default|researcher>  Agent type. \`researcher\` gets web_search & web_fetch and picks the contextual researcher model for the parent's provider.
+Defaults: model = parent's model (or contextual researcher for --type researcher); effort = medium (low for Gemini researcher).
 Reads prompt from stdin if no positional prompt is given.`;
 
 export function delegateHelpNote(): string {

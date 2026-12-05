@@ -91,6 +91,7 @@ export class DaemonRpcServer {
                 yieldSeconds: Number(body.yield ?? 10),
                 title: String(body.title ?? "Run bash command"),
                 subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
+                agentRole: body.agentRole === "researcher" ? "researcher" : undefined,
               });
               return Response.json(result);
             }
@@ -98,6 +99,7 @@ export class DaemonRpcServer {
               const result = await engine.delegateSubagent({
                 sessionId: String(body.sessionId ?? ""),
                 prompt: String(body.prompt ?? ""),
+                type: typeof body.type === "string" ? body.type : undefined,
                 model: typeof body.model === "string" ? body.model : undefined,
                 effort: typeof body.effort === "string" ? body.effort : undefined,
                 title: typeof body.title === "string" ? body.title : undefined,
@@ -105,6 +107,26 @@ export class DaemonRpcServer {
                 parentToolId: typeof body.parentToolId === "string" ? body.parentToolId : undefined,
               });
               return Response.json(result);
+            }
+            if (url.pathname === "/api/web-search") {
+              const result = await engine.runWebSearch({
+                sessionId: String(body.sessionId ?? ""),
+                query: String(body.query ?? ""),
+                limit: typeof body.limit === "number" ? body.limit : undefined,
+                subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
+                parentToolId: typeof body.parentToolId === "string" ? body.parentToolId : undefined,
+              });
+              return Response.json(result, { status: result.statusCode ?? 200 });
+            }
+            if (url.pathname === "/api/web-fetch") {
+              const result = await engine.runWebFetch({
+                sessionId: String(body.sessionId ?? ""),
+                url: String(body.url ?? ""),
+                focus: typeof body.focus === "string" ? body.focus : undefined,
+                subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
+                parentToolId: typeof body.parentToolId === "string" ? body.parentToolId : undefined,
+              });
+              return Response.json(result, { status: result.statusCode ?? 200 });
             }
             return Response.json({ error: `Unknown API route: ${url.pathname}` }, { status: 404 });
           } catch (err) {

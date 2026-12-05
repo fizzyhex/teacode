@@ -18,6 +18,7 @@ interface JsonRpcReq {
 const DAEMON_HTTP = process.env.TEACODE_DAEMON_HTTP ?? "";
 const SESSION_ID = process.env.TEACODE_SESSION_ID ?? "";
 const SUBAGENT_ID = process.env.TEACODE_SUBAGENT_ID || undefined;
+const AGENT_ROLE = process.env.TEACODE_AGENT_ROLE === "researcher" ? "researcher" : undefined;
 
 function send(msg: Record<string, unknown>): void {
   process.stdout.write(JSON.stringify(msg) + "\n");
@@ -119,6 +120,7 @@ async function handleRequest(req: JsonRpcReq): Promise<void> {
         body: JSON.stringify({
           sessionId: SESSION_ID,
           subagentId: SUBAGENT_ID,
+          agentRole: AGENT_ROLE,
           command: String(args.command ?? ""),
           yield: Number(args.yield ?? 10),
           title: String(args.title ?? "Run bash command"),

@@ -2,6 +2,7 @@ import { mkdir, readdir, readFile, rm, stat, writeFile, appendFile } from "node:
 import { basename, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type {
+  AgentRole,
   CacheStats,
   ChatSection,
   Mention,
@@ -109,6 +110,7 @@ export interface SubagentMeta {
   model: string;
   displayName?: string;
   effort?: ReasoningLevel;
+  role?: AgentRole;
   prompt: string;
   status: SubagentStatus;
   createdAt: string;
@@ -208,6 +210,7 @@ export class SessionStore {
         model: subMeta.model,
         displayName: subMeta.displayName,
         effort: subMeta.effort,
+        role: subMeta.role,
         prompt: subMeta.prompt,
         status: subMeta.status,
         createdAt: subMeta.createdAt,

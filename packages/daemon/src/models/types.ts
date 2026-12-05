@@ -1,4 +1,10 @@
-import type { CacheStats, ModelInfo, ReasoningLevel, UsageLimit } from "@teacode/protocol";
+import type { AgentRole, CacheStats, ModelInfo, ReasoningLevel, UsageLimit } from "@teacode/protocol";
+
+export type ResearchBackendKind =
+  | "agy-native"
+  | "pi-native-anthropic"
+  | "pi-native-openai"
+  | "donsetch";
 
 export interface ToolDefinition {
   name: string;
@@ -48,6 +54,8 @@ export interface StreamRequest {
   sessionKey?: string;
   sessionId?: string;
   subagentId?: string;
+  role?: AgentRole;
+  researchBackend?: ResearchBackendKind;
   model: ModelInfo;
   systemPrompt: string;
   messages: CanonicalMessage[];

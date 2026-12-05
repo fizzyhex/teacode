@@ -49,6 +49,22 @@ enum ActiveTab {
     Terminal(String),
 }
 
+impl ActiveTab {
+    /// Stable, debug-friendly Tab ID identifying the session, tab kind, and target ID.
+    /// Formats:
+    /// - `<session_id>:chat`
+    /// - `<session_id>:sub:<subagent_id>`
+    /// - `<session_id>:term:<terminal_id>`
+    fn tab_id(&self, session_id: &str) -> String {
+        let prefix = if session_id.is_empty() { "none" } else { session_id };
+        match self {
+            Self::Chat => format!("{}:chat", prefix),
+            Self::Subagent(sub_id) => format!("{}:sub:{}", prefix, sub_id),
+            Self::Terminal(term_id) => format!("{}:term:{}", prefix, term_id),
+        }
+    }
+}
+
 struct TerminalPane {
     id: String,
     session_id: String,
@@ -3649,6 +3665,9 @@ impl TeaCodeApp {
                         } else {
                             colors::TEXT_MUTED()
                         };
+                        let chat_tab_id = ActiveTab::Chat.tab_id(&active_sid);
+                        let chat_tab_id_menu = chat_tab_id.clone();
+                        let chat_tooltip = format!("{} [{}]", chat_title, chat_tab_id);
                         tab_item(
                             SharedString::from("stab-main-chat"),
                             Icon::ChatCircle,
@@ -3656,14 +3675,22 @@ impl TeaCodeApp {
                             chat_title,
                             chat_active,
                         )
+                        .tooltip(tooltip(chat_tooltip, None))
                         .on_click(cx.listener(|this, _ev, _w, cx| {
                             this.active_tab = Some(ActiveTab::Chat);
                             cx.notify();
                         }))
                         .on_mouse_down(
                             MouseButton::Right,
-                            cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
+                            cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
                                 let entries = vec![
+                                    icon_item(
+                                        Icon::Copy,
+                                        "Copy Tab ID",
+                                        None,
+                                        MenuAction::CopyText(chat_tab_id_menu.clone(), "Tab ID"),
+                                    ),
+                                    MenuEntry::Separator,
                                     icon_item(Icon::Plus, "New session", Some("Ctrl+N"), MenuAction::NewSession),
                                     icon_item(Icon::Terminal, "New terminal tab", None, MenuAction::NewTerminalTab),
                                 ];
@@ -3692,6 +3719,9 @@ impl TeaCodeApp {
                         } else {
                             colors::TEXT_MUTED()
                         };
+                        let sub_tab_id = ActiveTab::Subagent(sub.id.clone()).tab_id(&active_sid);
+                        let sub_tab_id_menu = sub_tab_id.clone();
+                        let sub_tooltip = format!("{} [{}]", sub.title, sub_tab_id);
                         tab_item(
                             SharedString::from(format!("subtab-{}", sub.id)),
                             Icon::Sparkle,
@@ -3699,6 +3729,7 @@ impl TeaCodeApp {
                             sub.title.clone(),
                             is_active,
                         )
+                        .tooltip(tooltip(sub_tooltip, None))
                         .group(group_name.clone())
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
                             this.active_tab = Some(ActiveTab::Subagent(sub_click.clone()));
@@ -3719,14 +3750,23 @@ impl TeaCodeApp {
                                 } else {
                                     "Close subagent tab"
                                 };
-                                let entries = vec![MenuEntry::Item {
-                                    icon: Some(Icon::X),
-                                    label: label.into(),
-                                    hint: Some("Ctrl+W"),
-                                    action: MenuAction::CloseSubagentTab(sub_menu.clone()),
-                                    disabled: false,
-                                    danger: running,
-                                }];
+                                let entries = vec![
+                                    icon_item(
+                                        Icon::Copy,
+                                        "Copy Tab ID",
+                                        None,
+                                        MenuAction::CopyText(sub_tab_id_menu.clone(), "Tab ID"),
+                                    ),
+                                    MenuEntry::Separator,
+                                    MenuEntry::Item {
+                                        icon: Some(Icon::X),
+                                        label: label.into(),
+                                        hint: Some("Ctrl+W"),
+                                        action: MenuAction::CloseSubagentTab(sub_menu.clone()),
+                                        disabled: false,
+                                        danger: running,
+                                    },
+                                ];
                                 this.open_menu(ev.position, entries, None, cx);
                                 cx.stop_propagation();
                             }),
@@ -3770,6 +3810,9 @@ impl TeaCodeApp {
                         } else {
                             tint(colors::ACCENT_GREEN(), 0.65)
                         };
+                        let term_tab_id = ActiveTab::Terminal(t.id.clone()).tab_id(&active_sid);
+                        let term_tab_id_menu = term_tab_id.clone();
+                        let term_tooltip = format!("{} [{}]", t.title, term_tab_id);
                         tab_item(
                             SharedString::from(format!("tab-{}", t.id)),
                             Icon::Terminal,
@@ -3777,6 +3820,7 @@ impl TeaCodeApp {
                             t.title.clone(),
                             is_active,
                         )
+                        .tooltip(tooltip(term_tooltip, None))
                         .group(group_name.clone())
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
                             this.active_tab = Some(ActiveTab::Terminal(tid.clone()));
@@ -3794,6 +3838,12 @@ impl TeaCodeApp {
                             MouseButton::Right,
                             cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
                                 let entries = vec![
+                                    icon_item(
+                                        Icon::Copy,
+                                        "Copy Tab ID",
+                                        None,
+                                        MenuAction::CopyText(term_tab_id_menu.clone(), "Tab ID"),
+                                    ),
                                     icon_item(Icon::Eraser, "Clear output", None, MenuAction::ClearTerminal(tid_menu.clone())),
                                     MenuEntry::Separator,
                                     MenuEntry::Item {

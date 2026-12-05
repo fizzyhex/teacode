@@ -1,0 +1,201 @@
+import { spawn } from "bun";
+
+export interface WebSearchOptions {
+  query: string;
+  limit?: number;
+  timeoutMs?: number;
+}
+
+export interface WebSearchResult {
+  backend: "donsetch";
+  output: string;
+}
+
+export interface WebFetchOptions {
+  url: string;
+  focus?: string;
+  maxChars?: number;
+  timeoutMs?: number;
+}
+
+export interface WebFetchResult {
+  backend: "donsetch" | "fetch";
+  url: string;
+  output: string;
+}
+
+export function resolveDonsetchBinary(): string | null {
+  const override = process.env.TEACODE_DONSETCH_BIN?.trim();
+  if (override) return override;
+  return Bun.which("donsetch");
+}
+
+async function runSubprocess(
+  cmd: string[],
+  timeoutMs: number,
+): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  const proc = spawn(cmd, {
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try {
+      proc.kill();
+    } catch {
+      // already exited
+    }
+  }, timeoutMs);
+
+  try {
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    if (timedOut) {
+      throw new Error(`Command timed out after ${timeoutMs}ms: ${cmd[0]}`);
+    }
+    return { exitCode, stdout, stderr };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function executeWebSearch(opts: WebSearchOptions): Promise<WebSearchResult> {
+  const query = opts.query.trim();
+  if (!query) {
+    throw new Error("Missing search query.");
+  }
+
+  const bin = resolveDonsetchBinary();
+  if (!bin) {
+    throw new Error(
+      "donsetch is not installed on PATH. Install donsetch (https://github.com/dondai44423/donsetch) for keyless web search, or use @Gemini Researcher.",
+    );
+  }
+
+  const args = [bin, "search", query];
+  if (typeof opts.limit === "number" && Number.isFinite(opts.limit) && opts.limit > 0) {
+    args.push("--limit", String(Math.floor(opts.limit)));
+  }
+
+  const res = await runSubprocess(args, opts.timeoutMs ?? 30_000);
+  if (res.exitCode !== 0) {
+    const errText = (res.stderr || res.stdout).trim() || `exit code ${res.exitCode}`;
+    throw new Error(`donsetch search failed: ${errText}`);
+  }
+
+  return {
+    backend: "donsetch",
+    output: res.stdout.trim() || "(no search results)",
+  };
+}
+
+function validateHttpUrl(rawUrl: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error(`Invalid URL: ${rawUrl}`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Unsupported URL protocol "${parsed.protocol}". Only http:// and https:// are allowed.`);
+  }
+  return parsed;
+}
+
+/**
+ * Lightweight HTML-to-Markdown/text fallback when `donsetch` is not installed.
+ */
+export function htmlToReadableText(html: string): string {
+  let text = html
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "\n")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "\n")
+    .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, "\n")
+    .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, "\n")
+    .replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_m, lvl: string, inner: string) => {
+      return `\n${"#".repeat(Number(lvl))} ${inner.replace(/<[^>]+>/g, "").trim()}\n`;
+    })
+    .replace(/<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_m, href: string, inner: string) => {
+      const label = inner.replace(/<[^>]+>/g, "").trim();
+      return label ? `[${label}](${href})` : href;
+    })
+    .replace(/<li\b[^>]*>/gi, "\n- ")
+    .replace(/<(?:p|div|section|article|br|tr|blockquote|pre)\b[^>]*>/gi, "\n")
+    .replace(/<\/(?:p|div|section|article|tr|blockquote|pre)>/gi, "\n")
+    .replace(/<[^>]+>/g, "");
+
+  text = text
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+  return text;
+}
+
+export async function executeWebFetch(opts: WebFetchOptions): Promise<WebFetchResult> {
+  const parsed = validateHttpUrl(opts.url);
+  const url = parsed.toString();
+  const maxChars = opts.maxChars ?? 24_000;
+  const timeoutMs = opts.timeoutMs ?? 30_000;
+
+  // 1. Prefer `donsetch fetch` when installed (supports `--focus` and stealth escalation)
+  const bin = resolveDonsetchBinary();
+  if (bin) {
+    const args = [bin, "fetch", url];
+    if (opts.focus?.trim()) {
+      args.push("--focus", opts.focus.trim());
+    }
+    try {
+      const res = await runSubprocess(args, timeoutMs);
+      if (res.exitCode === 0 && res.stdout.trim().length > 0) {
+        const out = res.stdout.trim();
+        return {
+          backend: "donsetch",
+          url,
+          output: out.length > maxChars ? `${out.slice(0, maxChars)}\n\n[truncated]` : out,
+        };
+      }
+    } catch {
+      // Fall through to native fetch fallback
+    }
+  }
+
+  // 2. Native Bun fetch fallback
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        "user-agent": "TeaCode-Researcher/0.1 (+https://github.com/teacode)",
+        accept: "text/markdown, text/plain, text/html;q=0.9, */*;q=0.8",
+      },
+      redirect: "follow",
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} ${res.statusText} fetching ${url}`);
+    }
+    const contentType = res.headers.get("content-type") ?? "";
+    const raw = await res.text();
+    const cleaned = contentType.toLowerCase().includes("html") ? htmlToReadableText(raw) : raw.trim();
+    const output = cleaned.length > maxChars ? `${cleaned.slice(0, maxChars)}\n\n[truncated]` : cleaned;
+    return {
+      backend: "fetch",
+      url,
+      output: output || "(empty response)",
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}

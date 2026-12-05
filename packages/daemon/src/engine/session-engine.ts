@@ -3,6 +3,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { parseStreamingJson } from "@earendil-works/pi-ai";
 import type {
+  AgentRole,
   CacheStats,
   DaemonEvent,
   Mention,
@@ -17,6 +18,8 @@ import { SessionStore } from "../storage/session-store.ts";
 import { getSessionTmpDir, toDisplayPath } from "../storage/paths.ts";
 import { SectionWatcher } from "../watcher/section-watcher.ts";
 import { ModelRegistry } from "../models/registry.ts";
+import { isResearcherModelRef, resolveResearcherTarget } from "../models/researcher.ts";
+import type { ResearchBackendKind } from "../models/types.ts";
 import { buildMessagesFromLog, buildToolDefinitions } from "../context/prompt-builder.ts";
 import { planCompaction, summarizeEntries } from "../context/compaction.ts";
 import {
@@ -29,6 +32,7 @@ import {
   userCheckboxToggledNote,
 } from "../context/system-prompt.ts";
 import { ShellManager } from "../tools/shell.ts";
+import { executeWebFetch, executeWebSearch } from "../tools/web-tools.ts";
 import { executeWriteTool } from "../tools/write.ts";
 
 export type EventListener = (event: DaemonEvent) => void;
@@ -43,7 +47,10 @@ export class SessionEngine {
   private readonly listeners = new Set<EventListener>();
   private readonly activeTurns = new Map<string, AbortController>();
   private readonly activeSubagents = new Map<string, Set<string>>();
-  private readonly activeModels = new Map<string, { model: ModelInfo; reasoning: ReasoningLevel }>();
+  private readonly activeModels = new Map<
+    string,
+    { model: ModelInfo; reasoning: ReasoningLevel; role?: AgentRole; researchBackend?: ResearchBackendKind }
+  >();
   private readonly closedSubagents = new Set<string>();
 
   constructor(opts: { store?: SessionStore; registry?: ModelRegistry } = {}) {
@@ -203,14 +210,132 @@ export class SessionEngine {
     return { toolResultText: res.toolResultText, displayPath: res.section.displayPath };
   }
 
+  async isResearcherTurn(sessionId: string, subagentId?: string): Promise<boolean> {
+    const key = subagentId ? `${sessionId}:${subagentId}` : sessionId;
+    if (this.activeModels.get(key)?.role === "researcher") {
+      return true;
+    }
+    if (subagentId) {
+      const subMeta = await this.store.loadSubagentMeta(sessionId, subagentId);
+      if (subMeta?.role === "researcher") return true;
+    }
+    return false;
+  }
+
+  async runWebSearch(opts: {
+    sessionId: string;
+    query: string;
+    limit?: number;
+    subagentId?: string;
+    parentToolId?: string;
+  }): Promise<{ output: string; backend?: string; isError?: boolean; statusCode?: number }> {
+    const allowed = await this.isResearcherTurn(opts.sessionId, opts.subagentId);
+    if (!allowed) {
+      return {
+        output:
+          "web_search is only available to researcher agents. Spawn one with `tc delegate --type researcher <prompt>`.",
+        isError: true,
+        statusCode: 403,
+      };
+    }
+
+    const title = opts.query.trim().slice(0, 80) || "web_search";
+    try {
+      const res = await executeWebSearch({ query: opts.query, limit: opts.limit });
+      await this.reportCliToolEvent({
+        sessionId: opts.sessionId,
+        subagentId: opts.subagentId,
+        parentToolId: opts.parentToolId,
+        tool: "web_search",
+        title,
+        status: "completed",
+        detail: res.backend,
+        output: res.output,
+      });
+      return { output: res.output, backend: res.backend };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await this.reportCliToolEvent({
+        sessionId: opts.sessionId,
+        subagentId: opts.subagentId,
+        parentToolId: opts.parentToolId,
+        tool: "web_search",
+        title,
+        status: "failed",
+        detail: msg,
+        output: msg,
+      });
+      return { output: msg, isError: true };
+    }
+  }
+
+  async runWebFetch(opts: {
+    sessionId: string;
+    url: string;
+    focus?: string;
+    subagentId?: string;
+    parentToolId?: string;
+  }): Promise<{ output: string; backend?: string; isError?: boolean; statusCode?: number }> {
+    const allowed = await this.isResearcherTurn(opts.sessionId, opts.subagentId);
+    if (!allowed) {
+      return {
+        output:
+          "web_fetch is only available to researcher agents. Spawn one with `tc delegate --type researcher <prompt>`.",
+        isError: true,
+        statusCode: 403,
+      };
+    }
+
+    let title = opts.url.trim();
+    try {
+      const u = new URL(opts.url.trim());
+      title = `${u.hostname}${u.pathname === "/" ? "" : u.pathname}`.slice(0, 80);
+    } catch {
+      title = opts.url.trim().slice(0, 80) || "web_fetch";
+    }
+
+    try {
+      const res = await executeWebFetch({ url: opts.url, focus: opts.focus });
+      await this.reportCliToolEvent({
+        sessionId: opts.sessionId,
+        subagentId: opts.subagentId,
+        parentToolId: opts.parentToolId,
+        tool: "web_fetch",
+        title,
+        path: res.url,
+        status: "completed",
+        detail: opts.focus ? `${res.backend} (${opts.focus})` : res.backend,
+        output: res.output,
+      });
+      return { output: res.output, backend: res.backend };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await this.reportCliToolEvent({
+        sessionId: opts.sessionId,
+        subagentId: opts.subagentId,
+        parentToolId: opts.parentToolId,
+        tool: "web_fetch",
+        title,
+        path: opts.url,
+        status: "failed",
+        detail: msg,
+        output: msg,
+      });
+      return { output: msg, isError: true };
+    }
+  }
+
   async runBashFromMcp(opts: {
     sessionId: string;
     command: string;
     yieldSeconds: number;
     title: string;
     subagentId?: string;
+    agentRole?: AgentRole;
   }): Promise<{ outputForAgent: string; isError: boolean }> {
     const meta = await this.store.loadMeta(opts.sessionId);
+    const isResearcher =
+      opts.agentRole === "researcher" || (await this.isResearcherTurn(opts.sessionId, opts.subagentId));
     const res = await this.shells.runShell({
       sessionId: opts.sessionId,
       command: opts.command,
@@ -218,6 +343,7 @@ export class SessionEngine {
       title: opts.title || "Run bash command",
       cwd: meta?.cwd,
       subagentId: opts.subagentId,
+      agentRole: isResearcher ? "researcher" : "default",
     });
     return {
       outputForAgent: res.outputForAgent,
@@ -442,7 +568,16 @@ export class SessionEngine {
 
       const resolvedSub =
         (mergedMentions[0] ? this.registry.resolveMention(mergedMentions[0]) : null) ??
-        (subMeta ? this.resolveDelegateTarget(opts.sessionId, subMeta.model, subMeta.effort) : null);
+        (subMeta
+          ? subMeta.role === "researcher"
+            ? resolveResearcherTarget({
+                detected: this.registry.list(),
+                parentModel: this.activeModels.get(opts.sessionId)?.model,
+                requestedModel: subMeta.model,
+                requestedEffort: subMeta.effort,
+              })
+            : this.resolveDelegateTarget(opts.sessionId, subMeta.model, subMeta.effort)
+          : null);
 
       if (subMeta) {
         subMeta.status = "running";
@@ -450,10 +585,20 @@ export class SessionEngine {
         await this.store.saveSubagentMeta(subMeta);
       }
 
+      const subRole: AgentRole =
+        subMeta?.role === "researcher" || resolvedSub?.model.role === "researcher"
+          ? "researcher"
+          : "default";
+
       await this.runAgentLoop(opts.sessionId, {
         subagentId: opts.subagentId,
         overrideModel: resolvedSub?.model,
         overrideReasoning: resolvedSub?.reasoning,
+        role: subRole,
+        researchBackend:
+          resolvedSub && "backend" in resolvedSub
+            ? (resolvedSub.backend as ResearchBackendKind)
+            : undefined,
       });
 
       if (subMeta) {
@@ -568,8 +713,8 @@ export class SessionEngine {
     };
 
     let text = rawText;
-    // Strip a leading `@Agent` (or `@Agent #N`) addressee prefix if followed by content
-    const leading = /^\s*@([A-Za-z][A-Za-z0-9._-]*)(?:\s+#\d+)?(?:\s+([\s\S]+))$/.exec(text);
+    // Strip a leading `@Agent` (including `@Gemini Researcher` or `@Agent #N`) addressee prefix if followed by content
+    const leading = /^\s*@([A-Za-z][A-Za-z0-9._-]*(?:\s+Researcher)?)(?:\s+#\d+)?(?:\s+([\s\S]+))$/i.exec(text);
     if (leading) {
       const leadAlias = leading[1]!;
       if (byAlias.has(leadAlias.toLowerCase())) {
@@ -578,13 +723,16 @@ export class SessionEngine {
       }
     }
 
-    // Expand remaining `@Agent` (including numbered `@Agent #1`, `@Agent #2`) mentions into `<AGENT model=..., effort=...>`
-    return text.replace(/(^|[\s(])@([A-Za-z][A-Za-z0-9._-]*)(?:\s+#\d+)?/g, (full, prefix: string, alias: string) => {
-      if (!byAlias.has(alias.toLowerCase())) return full;
-      const consumed = consumeMention(alias);
-      const tag = resolveTag(alias, consumed);
-      return tag ? `${prefix}${tag}` : full;
-    });
+    // Expand remaining `@Agent` (including `@Gemini Researcher`, `@Agent #1`, `@Agent #2`) mentions into `<AGENT model=..., effort=...>`
+    return text.replace(
+      /(^|[\s(])@([A-Za-z][A-Za-z0-9._-]*(?:\s+Researcher)?)(?:\s+#\d+)?/gi,
+      (full, prefix: string, alias: string) => {
+        if (!byAlias.has(alias.toLowerCase())) return full;
+        const consumed = consumeMention(alias);
+        const tag = resolveTag(alias, consumed);
+        return tag ? `${prefix}${tag}` : full;
+      },
+    );
   }
 
   stopSession(sessionId: string, subagentId?: string): boolean {
@@ -650,18 +798,42 @@ export class SessionEngine {
       subagentId?: string;
       overrideModel?: ModelInfo;
       overrideReasoning?: ReasoningLevel;
+      role?: AgentRole;
+      researchBackend?: ResearchBackendKind;
     } = {},
   ): Promise<string> {
     const meta = await this.store.loadMeta(sessionId);
     if (!meta) throw new Error(`Session ${sessionId} not found`);
 
     await this.registry.detect();
-    const resolved = opts.overrideModel
+    const turnKey = opts.subagentId ? `${sessionId}:${opts.subagentId}` : sessionId;
+    const previousActive = this.activeModels.get(sessionId)?.model;
+
+    let resolved = opts.overrideModel
       ? {
           model: opts.overrideModel,
           reasoning: opts.overrideReasoning ?? opts.overrideModel.defaultReasoning,
         }
       : this.registry.resolveMention(opts.primaryMention ?? meta.activeAgents[0]);
+
+    let effectiveRole: AgentRole = opts.role ?? "default";
+    let effectiveResearchBackend: ResearchBackendKind | undefined = opts.researchBackend;
+
+    if (resolved && (resolved.model.role === "researcher" || effectiveRole === "researcher")) {
+      effectiveRole = "researcher";
+      if (resolved.model.role === "researcher" || !effectiveResearchBackend) {
+        const resResearcher = resolveResearcherTarget({
+          detected: this.registry.list(),
+          parentModel: previousActive,
+          requestedModel: resolved.model.id,
+          requestedEffort: opts.overrideReasoning ?? opts.primaryMention?.reasoning,
+        });
+        if (resResearcher) {
+          resolved = { model: resResearcher.model, reasoning: resResearcher.reasoning };
+          effectiveResearchBackend = resResearcher.backend;
+        }
+      }
+    }
 
     if (!resolved) {
       throw new Error(
@@ -669,10 +841,13 @@ export class SessionEngine {
       );
     }
 
-    const turnKey = opts.subagentId ? `${sessionId}:${opts.subagentId}` : sessionId;
     const abortController = new AbortController();
     this.activeTurns.set(turnKey, abortController);
-    this.activeModels.set(turnKey, resolved);
+    this.activeModels.set(turnKey, {
+      ...resolved,
+      role: effectiveRole,
+      researchBackend: effectiveResearchBackend,
+    });
 
     const turnId = randomUUID().slice(0, 8);
     if (!opts.subagentId) {
@@ -734,7 +909,7 @@ export class SessionEngine {
         }
 
         const logEntries = await this.store.readLog(sessionId, opts.subagentId);
-        const { systemPrompt, messages } = buildMessagesFromLog(logEntries);
+        const { systemPrompt, messages } = buildMessagesFromLog(logEntries, effectiveRole);
         const freshMeta = (await this.store.loadMeta(sessionId)) ?? meta;
 
         const tools = buildToolDefinitions();
@@ -770,6 +945,8 @@ export class SessionEngine {
           sessionKey: turnKey,
           sessionId,
           subagentId: opts.subagentId,
+          role: effectiveRole,
+          researchBackend: effectiveResearchBackend,
           model: resolved.model,
           systemPrompt,
           messages,
@@ -988,6 +1165,7 @@ export class SessionEngine {
               title,
               cwd: freshMeta.cwd,
               subagentId: opts.subagentId,
+              agentRole: effectiveRole,
             });
             await this.store.appendLog(
               sessionId,
@@ -1123,6 +1301,7 @@ export class SessionEngine {
   async delegateSubagent(opts: {
     sessionId: string;
     prompt: string;
+    type?: string;
     model?: string;
     effort?: string;
     title?: string;
@@ -1130,18 +1309,54 @@ export class SessionEngine {
     parentToolId?: string;
   }): Promise<{ content: string; subagentId?: string; isError?: boolean }> {
     await this.registry.detect();
+
+    if (opts.subagentId && (await this.isResearcherTurn(opts.sessionId, opts.subagentId))) {
+      return {
+        content: "Delegate error: researcher subagents cannot spawn nested subagents.",
+        isError: true,
+      };
+    }
+
     const validEfforts = new Set<ReasoningLevel>(["none", "low", "medium", "high", "xhigh"]);
     const parsedEffort =
       opts.effort && validEfforts.has(opts.effort.toLowerCase() as ReasoningLevel)
         ? (opts.effort.toLowerCase() as ReasoningLevel)
         : undefined;
 
-    const resolved = this.resolveDelegateTarget(
-      opts.sessionId,
-      opts.model,
-      parsedEffort,
-      opts.subagentId,
-    );
+    const requestedType = opts.type?.trim().toLowerCase();
+    const role: AgentRole =
+      requestedType === "researcher" || isResearcherModelRef(opts.model)
+        ? "researcher"
+        : "default";
+
+    const parentKey = opts.subagentId ? `${opts.sessionId}:${opts.subagentId}` : opts.sessionId;
+    const parent = this.activeModels.get(parentKey);
+
+    let resolved: {
+      model: ModelInfo;
+      reasoning: ReasoningLevel;
+      researchBackend?: ResearchBackendKind;
+    } | null = null;
+
+    if (role === "researcher") {
+      const r = resolveResearcherTarget({
+        detected: this.registry.list(),
+        parentModel: parent?.model,
+        requestedModel: opts.model,
+        requestedEffort: parsedEffort,
+      });
+      if (r) {
+        resolved = { model: r.model, reasoning: r.reasoning, researchBackend: r.backend };
+      }
+    } else {
+      resolved = this.resolveDelegateTarget(
+        opts.sessionId,
+        opts.model,
+        parsedEffort,
+        opts.subagentId,
+      );
+    }
+
     if (!resolved) {
       return {
         content: `Delegate error: could not resolve model${opts.model ? ` "${opts.model}"` : ""}.`,
@@ -1154,7 +1369,7 @@ export class SessionEngine {
     this.closedSubagents.delete(subKey);
     await this.store.createSubagentDir(opts.sessionId, subagentId);
 
-    const firstLine = opts.prompt.split(/\r?\n/)[0]?.trim() || "Subagent";
+    const firstLine = opts.prompt.split(/\r?\n/)[0]?.trim() || (role === "researcher" ? "Researcher" : "Subagent");
     const title = opts.title?.trim() || (firstLine.length > 44 ? `${firstLine.slice(0, 42)}…` : firstLine);
     const modelFull = `${resolved.model.provider}/${resolved.model.id}`;
     const now = new Date().toISOString();
@@ -1164,8 +1379,9 @@ export class SessionEngine {
       sessionId: opts.sessionId,
       title,
       model: modelFull,
-      displayName: resolved.model.displayName,
+      displayName: role === "researcher" ? `${resolved.model.displayName} (Researcher)` : resolved.model.displayName,
       effort: resolved.reasoning,
+      role,
       prompt: opts.prompt,
       status: "running",
       createdAt: now,
@@ -1218,6 +1434,8 @@ export class SessionEngine {
         subagentId,
         overrideModel: resolved.model,
         overrideReasoning: resolved.reasoning,
+        role,
+        researchBackend: resolved.researchBackend,
       });
 
       const wasClosedByUser = this.closedSubagents.has(subKey);
@@ -1341,7 +1559,7 @@ export class SessionEngine {
         map.set(base.toLowerCase(), { ...m, agent: base });
       }
     }
-    const regex = /(?:^|\s)@([A-Za-z][A-Za-z0-9._-]*)(?:\s+#\d+)?/g;
+    const regex = /(?:^|\s)@([A-Za-z][A-Za-z0-9._-]*(?:\s+Researcher)?)(?:\s+#\d+)?/gi;
     let match: RegExpExecArray | null;
     while ((match = regex.exec(text)) !== null) {
       const agent = match[1]!;

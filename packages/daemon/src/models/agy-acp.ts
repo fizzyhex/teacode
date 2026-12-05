@@ -4,13 +4,14 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ModelInfo, UsageLimit } from "@teacode/protocol";
-import { STATIC_SYSTEM_PROMPT } from "../context/system-prompt.ts";
+import { RESEARCHER_SYSTEM_PROMPT, STATIC_SYSTEM_PROMPT } from "../context/system-prompt.ts";
 import { resolveCwd } from "../storage/paths.ts";
 import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "./types.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const MCP_BASH_SERVER_PATH = resolve(__dirname, "../tools/mcp-bash-server.ts");
 const TEACODE_AGY_AGENT_NAME = "teacode";
+const TEACODE_AGY_RESEARCHER_AGENT_NAME = "teacode-researcher";
 
 /**
  * Ensures the custom `teacode` AGY agent definition exists globally with all
@@ -30,6 +31,30 @@ subagent: false
 ---
 
 ${STATIC_SYSTEM_PROMPT}
+`;
+  writeFileSync(agentFile, content, "utf8");
+  return agentFile;
+}
+
+/**
+ * Ensures the custom `teacode-researcher` AGY agent definition exists globally
+ * with only AGY's built-in `search_web` tool enabled (plus our MCP `bash` tool,
+ * which provides `tc web_fetch` via donsetch / native fetch).
+ */
+export function ensureTeacodeResearcherAgyAgent(): string {
+  const agentDir = join(homedir(), ".gemini", "config", "agents", TEACODE_AGY_RESEARCHER_AGENT_NAME);
+  mkdirSync(agentDir, { recursive: true });
+  const agentFile = join(agentDir, "agent.md");
+  const content = `---
+name: ${TEACODE_AGY_RESEARCHER_AGENT_NAME}
+description: TeaCode web researcher agent with built-in web search enabled.
+tools:
+  - search_web
+mainAgent: true
+subagent: false
+---
+
+${RESEARCHER_SYSTEM_PROMPT}
 `;
   writeFileSync(agentFile, content, "utf8");
   return agentFile;
@@ -114,17 +139,21 @@ export class AgyAcpClient {
   private initialized = false;
   private lastUsageLimits: UsageLimit[] = [];
 
-  constructor(private readonly agyBinary = "agy") {}
+  constructor(
+    private readonly agyBinary = "agy",
+    private readonly agentName = TEACODE_AGY_AGENT_NAME,
+    private readonly ensureAgentFn: () => string = ensureTeacodeAgyAgent,
+  ) {}
 
   async start(): Promise<void> {
     if (this.proc) return;
-    ensureTeacodeAgyAgent();
+    this.ensureAgentFn();
     this.proc = spawn(
       [
         this.agyBinary,
         "acp",
         "--agent",
-        TEACODE_AGY_AGENT_NAME,
+        this.agentName,
         "--include-default-customizations=false",
         "--dangerously-skip-permissions",
         "--process-per-session",
@@ -371,16 +400,21 @@ export class AgyAcpProviderAdapter implements ModelProviderAdapter {
   private readonly sessionMap = new Map<string, { acpSessionId: string; modelId: string }>();
   private daemonHttpUrl?: string;
 
-  constructor(private readonly client: AgyAcpClient) {}
+  constructor(
+    private readonly client: AgyAcpClient,
+    private readonly researcherClient?: AgyAcpClient,
+  ) {}
 
   setDaemonHttpUrl(url: string): void {
     this.daemonHttpUrl = url;
   }
 
   async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
-    await this.client.start();
+    const isResearcher = req.role === "researcher";
+    const activeClient = isResearcher && this.researcherClient ? this.researcherClient : this.client;
+    await activeClient.start();
 
-    const key = req.sessionKey ?? "default";
+    const key = `${req.sessionKey ?? "default"}:${isResearcher ? "researcher" : "default"}`;
     let existing = this.sessionMap.get(key);
     let isFreshAcpSession = false;
 
@@ -398,12 +432,15 @@ export class AgyAcpProviderAdapter implements ModelProviderAdapter {
                   ...(req.subagentId
                     ? [{ name: "TEACODE_SUBAGENT_ID", value: req.subagentId }]
                     : []),
+                  ...(isResearcher
+                    ? [{ name: "TEACODE_AGENT_ROLE", value: "researcher" }]
+                    : []),
                 ],
               },
             ]
           : [];
 
-      const sessionRes = await this.client.request("session/new", {
+      const sessionRes = await activeClient.request("session/new", {
         cwd: resolveCwd(req.cwd),
         mcpServers,
       });
@@ -418,7 +455,7 @@ export class AgyAcpProviderAdapter implements ModelProviderAdapter {
     const acpSessionId = existing.acpSessionId;
 
     if (acpSessionId && req.model.id && existing.modelId !== req.model.id) {
-      await this.client
+      await activeClient
         .request("session/set_model", { sessionId: acpSessionId, modelId: req.model.id }, 5_000)
         .then(() => {
           if (existing) existing.modelId = req.model.id;
@@ -462,7 +499,7 @@ export class AgyAcpProviderAdapter implements ModelProviderAdapter {
       }
     };
 
-    const unsub = this.client.onNotification((method, params) => {
+    const unsub = activeClient.onNotification((method, params) => {
       if (method !== "session/update") return;
       if (params.sessionId && params.sessionId !== acpSessionId) return;
       const update = (params.update ?? params) as Record<string, unknown>;
@@ -594,12 +631,12 @@ export class AgyAcpProviderAdapter implements ModelProviderAdapter {
 
     const onAbort = () => {
       if (acpSessionId) {
-        void this.client.request("session/cancel", { sessionId: acpSessionId }, 3_000).catch(() => {});
+        void activeClient.request("session/cancel", { sessionId: acpSessionId }, 3_000).catch(() => {});
       }
     };
     req.signal?.addEventListener("abort", onAbort, { once: true });
 
-    const promptPromise = this.client
+    const promptPromise = activeClient
       .request(
         "session/prompt",
         {
@@ -624,7 +661,7 @@ export class AgyAcpProviderAdapter implements ModelProviderAdapter {
             cacheWriteTokens,
             cacheHitRate: totalIn > 0 ? cacheReadTokens / totalIn : 0,
           },
-          usageLimits: this.client.getUsageLimits(),
+          usageLimits: activeClient.getUsageLimits(),
         });
         push({ type: "done", stopReason: String(res.stopReason ?? "end_turn") });
       })

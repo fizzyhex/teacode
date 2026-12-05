@@ -1,6 +1,11 @@
 import type { Mention, ModelInfo, ReasoningLevel } from "@teacode/protocol";
-import { AgyAcpClient, AgyAcpProviderAdapter } from "./agy-acp.ts";
+import {
+  AgyAcpClient,
+  AgyAcpProviderAdapter,
+  ensureTeacodeResearcherAgyAgent,
+} from "./agy-acp.ts";
 import { PiAiProviderAdapter } from "./pi-provider.ts";
+import { buildSyntheticResearcherModels } from "./researcher.ts";
 import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "./types.ts";
 
 export interface ModelRegistryOptions {
@@ -18,6 +23,7 @@ export class ModelRegistry {
   private detected: ModelInfo[] = [];
   private readonly piAdapter: PiAiProviderAdapter;
   private readonly agyClient: AgyAcpClient;
+  private readonly agyResearcherClient: AgyAcpClient;
   private readonly agyAdapter: AgyAcpProviderAdapter;
   private readonly customAdapters: Map<string, ModelProviderAdapter>;
   private readonly enableAgyProbe: boolean;
@@ -25,17 +31,31 @@ export class ModelRegistry {
   constructor(opts: ModelRegistryOptions = {}) {
     this.piAdapter = opts.piAdapter ?? new PiAiProviderAdapter();
     this.agyClient = new AgyAcpClient();
-    this.agyAdapter = new AgyAcpProviderAdapter(this.agyClient);
+    this.agyResearcherClient = new AgyAcpClient(
+      "agy",
+      "teacode-researcher",
+      ensureTeacodeResearcherAgyAgent,
+    );
+    this.agyAdapter = new AgyAcpProviderAdapter(this.agyClient, this.agyResearcherClient);
     this.customAdapters = opts.customAdapters ?? new Map();
     this.enableAgyProbe = opts.enableAgyProbe ?? true;
   }
 
+  private withSyntheticResearchers(concrete: ModelInfo[]): ModelInfo[] {
+    const base = concrete.filter((m) => m.role !== "researcher");
+    return [...base, ...buildSyntheticResearcherModels(base)];
+  }
+
   registerModels(models: ModelInfo[]): void {
-    const map = new Map(this.detected.map((m) => [`${m.provider}/${m.id}`, m]));
+    const map = new Map(
+      this.detected
+        .filter((m) => m.role !== "researcher")
+        .map((m) => [`${m.provider}/${m.id}`, m]),
+    );
     for (const m of models) {
       map.set(`${m.provider}/${m.id}`, m);
     }
-    this.detected = Array.from(map.values());
+    this.detected = this.withSyntheticResearchers(Array.from(map.values()));
   }
 
   async detect(refresh = false): Promise<ModelInfo[]> {
@@ -88,7 +108,7 @@ export class ModelRegistry {
       }
     }
 
-    this.detected = found;
+    this.detected = this.withSyntheticResearchers(found);
     return this.detected;
   }
 
@@ -104,7 +124,7 @@ export class ModelRegistry {
     if (this.detected.length === 0) return null;
 
     if (!mention) {
-      const first = this.detected[0]!;
+      const first = this.detected.find((m) => m.role !== "researcher") ?? this.detected[0]!;
       return { model: first, reasoning: first.defaultReasoning };
     }
 
@@ -128,14 +148,21 @@ export class ModelRegistry {
       }
     }
 
-    // Match by agentAlias (e.g. "Claude", "Gemini", "GPT")
+    // Match by agentAlias (e.g. "Claude", "Gemini", "GPT", "Researcher", "Gemini Researcher")
     const alias = mention.agent.toLowerCase();
-    const byAlias = this.detected.find(
-      (m) =>
-        m.agentAlias.toLowerCase() === alias ||
-        m.provider.toLowerCase() === alias ||
-        m.id.toLowerCase().includes(alias),
-    );
+    const aliasNorm = alias.replace(/[\s_-]+/g, " ");
+    const byAlias =
+      this.detected.find(
+        (m) =>
+          m.agentAlias.toLowerCase() === alias ||
+          m.agentAlias.toLowerCase().replace(/[\s_-]+/g, " ") === aliasNorm ||
+          m.displayName.toLowerCase() === alias,
+      ) ??
+      this.detected.find(
+        (m) =>
+          m.role !== "researcher" &&
+          (m.provider.toLowerCase() === alias || m.id.toLowerCase().includes(alias)),
+      );
     if (byAlias) {
       return { model: byAlias, reasoning: mention.reasoning ?? byAlias.defaultReasoning };
     }
@@ -158,5 +185,6 @@ export class ModelRegistry {
 
   shutdown(): void {
     this.agyClient.stop();
+    this.agyResearcherClient.stop();
   }
 }

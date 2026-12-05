@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { appendFile, mkdir, readFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import { randomUUID } from "node:crypto";
-import type { ToolRunInfo } from "@teacode/protocol";
+import type { AgentRole, ToolRunInfo } from "@teacode/protocol";
 import { getSessionTmpDir, resolveCwd, toDisplayPath } from "../storage/paths.ts";
 import type { SessionStore } from "../storage/session-store.ts";
 import { longToolResultNote, shellYieldNote } from "../context/system-prompt.ts";
@@ -185,6 +185,7 @@ export class ShellManager {
     title: string;
     cwd?: string;
     subagentId?: string;
+    agentRole?: AgentRole;
   }): Promise<ShellRunResult> {
     const id = `sh-${randomUUID().slice(0, 8)}`;
     const tmpDir = getSessionTmpDir(this.store.paths, opts.sessionId, opts.subagentId);
@@ -216,6 +217,7 @@ export class ShellManager {
         TEACODE_SESSION_ID: opts.sessionId,
         TEACODE_SUBAGENT_ID: opts.subagentId,
         TEACODE_PARENT_TOOL_ID: id,
+        TEACODE_AGENT_ROLE: opts.agentRole === "researcher" ? "researcher" : undefined,
       }),
     });
 

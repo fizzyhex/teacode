@@ -1,6 +1,7 @@
+import type { AgentRole } from "@teacode/protocol";
 import type { SessionLogEntry } from "../storage/session-store.ts";
 import type { CanonicalMessage, ToolDefinition } from "../models/types.ts";
-import { STATIC_SYSTEM_PROMPT } from "./system-prompt.ts";
+import { RESEARCHER_SYSTEM_PROMPT, STATIC_SYSTEM_PROMPT } from "./system-prompt.ts";
 
 /**
  * Returns the strictly static minimal tool set (`bash`).
@@ -39,7 +40,10 @@ export function buildToolDefinitions(): ToolDefinition[] {
  * Respects the latest `compaction` boundary while preserving 100% prefix stability
  * for all entries after it.
  */
-export function buildMessagesFromLog(entries: SessionLogEntry[]): {
+export function buildMessagesFromLog(
+  entries: SessionLogEntry[],
+  role: AgentRole = "default",
+): {
   systemPrompt: string;
   messages: CanonicalMessage[];
 } {
@@ -104,7 +108,7 @@ export function buildMessagesFromLog(entries: SessionLogEntry[]): {
   }
 
   return {
-    systemPrompt: STATIC_SYSTEM_PROMPT,
+    systemPrompt: role === "researcher" ? RESEARCHER_SYSTEM_PROMPT : STATIC_SYSTEM_PROMPT,
     messages,
   };
 }
