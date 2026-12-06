@@ -27,6 +27,8 @@ use crate::markdown::{parse_markdown, InlineSpan, MdBlock};
 use crate::media::{
     base64_encode, format_bytes, next_attachment_name, PastedMedia, PendingAttachment,
 };
+use crate::prompt_bubble::{ColorBubbleState, ColorBubbleTarget, PromptBubbleState};
+use crate::prompt_link::{default_text, find_colors, insert_swatches, Rgba8};
 use crate::protocol::{
     CacheStats, ChatSection, DaemonEvent, MediaAttachment, MediaKind, Mention, ModelInfo,
     ReasoningLevel, SessionDetail, SessionSummary, SubagentDetail, ToolRunInfo, UsageLimit,
@@ -128,6 +130,8 @@ impl TimelineItem {
 enum LinkAction {
     RunScript(String),
     Reply(String),
+    Prompt { label: String, template: String },
+    Color { color: Rgba8, raw: String },
     Url(String),
 }
 
@@ -193,7 +197,7 @@ fn icon_item(icon: Icon, label: impl Into<SharedString>, hint: Option<&'static s
     MenuEntry::Item { icon: Some(icon), label: label.into(), hint, action, disabled: false, danger: false }
 }
 
-struct ContextMenu {
+pub(crate) struct ContextMenu {
     position: Point<Pixels>,
     entries: Vec<MenuEntry>,
     highlighted: Option<usize>,
@@ -272,7 +276,7 @@ pub struct TeaCodeApp {
     popout_section_path: Option<String>,
 
     search_input: Entity<TextInput>,
-    chat_input: Entity<TextInput>,
+    pub(crate) chat_input: Entity<TextInput>,
     pending_attachments: Vec<PendingAttachment>,
     draft_attachments: HashMap<String, Vec<PendingAttachment>>,
     terminal_input: Entity<TextInput>,
@@ -296,7 +300,9 @@ pub struct TeaCodeApp {
     svg_cache: RefCell<HashMap<u64, SvgCacheEntry>>,
     paused_animations: std::collections::HashSet<String>,
     dismissed_link_embeds: std::collections::HashSet<String>,
-    context_menu: Option<ContextMenu>,
+    pub(crate) context_menu: Option<ContextMenu>,
+    pub(crate) prompt_bubble: Option<PromptBubbleState>,
+    pub(crate) color_bubble: Option<ColorBubbleState>,
     suppress_new_tab_click: bool,
     picker: Option<ModelPicker>,
     picker_dismissed_at: Option<usize>,
@@ -311,7 +317,11 @@ impl TeaCodeApp {
         let (client, rx) = DaemonClient::spawn(daemon_url);
 
         let search_input = cx.new(|cx| TextInput::new("Search", false, cx).with_leading_icon(Icon::MagnifyingGlass));
-        let chat_input = cx.new(|cx| TextInput::new("Message…", true, cx).with_media_paste(true));
+        let chat_input = cx.new(|cx| {
+            TextInput::new("Message…", true, cx)
+                .with_media_paste(true)
+                .with_color_swatches(true)
+        });
         let terminal_input = cx.new(|cx| TextInput::new("Run command…", false, cx));
         let cwd_input = cx.new(|cx| TextInput::new("Type path (e.g. ~/projects) or browse…", false, cx));
 
@@ -352,6 +362,14 @@ impl TeaCodeApp {
             }
             TextInputEvent::MediaClicked { name } => {
                 this.open_pending_attachment_preview(name, cx);
+            }
+            TextInputEvent::ColorClicked { range, color, anchor } => {
+                this.open_color_bubble(
+                    *color,
+                    point(anchor.x, anchor.y + px(22.)),
+                    ColorBubbleTarget::ChatInput { range: range.clone() },
+                    cx,
+                );
             }
             TextInputEvent::ContextMenu(pos) => this.open_input_menu(input, *pos, cx),
         })
@@ -444,6 +462,8 @@ impl TeaCodeApp {
             paused_animations: std::collections::HashSet::new(),
             dismissed_link_embeds: std::collections::HashSet::new(),
             context_menu: None,
+            prompt_bubble: None,
+            color_bubble: None,
             suppress_new_tab_click: false,
             picker: None,
             picker_dismissed_at: None,
@@ -497,6 +517,33 @@ impl TeaCodeApp {
             cx.stop_propagation();
             cx.notify();
             return;
+        }
+
+        if self.color_bubble.is_some() && key == "escape" {
+            self.color_bubble = None;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
+        if self.prompt_bubble.is_some() {
+            if key == "escape" {
+                self.prompt_bubble = None;
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if key == "enter" && !ev.keystroke.modifiers.shift {
+                let text_focused = self.prompt_bubble.as_ref().is_some_and(|b| {
+                    b.text_input.read(cx).focus_handle.is_focused(window)
+                        || b.color_picker.text_input.read(cx).focus_handle.is_focused(window)
+                });
+                if !text_focused {
+                    self.submit_prompt_bubble(false, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+            }
         }
 
         if let Some(menu) = &mut self.context_menu {
@@ -722,7 +769,7 @@ impl TeaCodeApp {
         .detach();
     }
 
-    fn copy_with_toast(&mut self, text: String, label: &str, cx: &mut Context<Self>) {
+    pub(crate) fn copy_with_toast(&mut self, text: String, label: &str, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.toast(format!("Copied {}", label), false, cx);
     }
@@ -1539,7 +1586,7 @@ impl TeaCodeApp {
             .map(|m| m.agent_alias.clone())
     }
 
-    fn send_chat_message(&mut self, text: String, cx: &mut Context<Self>) {
+    pub(crate) fn send_chat_message(&mut self, text: String, cx: &mut Context<Self>) {
         let Some(session_id) = self.active_session_id.clone() else {
             self.create_session(cx);
             self.toast("Created a new session — press Enter again to send", false, cx);
@@ -1589,7 +1636,8 @@ impl TeaCodeApp {
         self.cwd_picker = None;
     }
 
-    fn run_link(&mut self, action: LinkAction, cx: &mut Context<Self>) {
+    fn run_link(&mut self, action: LinkAction, anchor: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        let fallback = point(px(320.), px(220.));
         match action {
             LinkAction::RunScript(path) => {
                 if let Some(sid) = &self.active_session_id {
@@ -1601,6 +1649,19 @@ impl TeaCodeApp {
                 }
             }
             LinkAction::Reply(text) => self.send_chat_message(text, cx),
+            LinkAction::Prompt { label, template } => {
+                self.open_prompt_bubble(label, template, anchor.unwrap_or(fallback), cx);
+                return;
+            }
+            LinkAction::Color { color, raw } => {
+                self.open_color_bubble(
+                    color,
+                    anchor.unwrap_or(fallback),
+                    ColorBubbleTarget::ReadOnly { original: raw },
+                    cx,
+                );
+                return;
+            }
             LinkAction::Url(url) => {
                 if let Some((subagent_id, section_id)) = self.find_target_section(&url) {
                     self.jump_to_section(subagent_id, section_id, cx);
@@ -2065,6 +2126,14 @@ impl TeaCodeApp {
                         entries.push(item("Send this reply", None, MenuAction::Link(link.clone())));
                         entries.push(item("Copy reply text", None, MenuAction::CopyText(t.clone(), "reply")));
                     }
+                    LinkAction::Prompt { template, .. } => {
+                        entries.push(item("Customise & send…", None, MenuAction::Link(link.clone())));
+                        entries.push(item("Copy prompt", None, MenuAction::CopyText(default_text(template), "prompt")));
+                    }
+                    LinkAction::Color { raw, .. } => {
+                        entries.push(item("Open colour picker", None, MenuAction::Link(link.clone())));
+                        entries.push(item("Copy colour", None, MenuAction::CopyText(raw.clone(), "colour")));
+                    }
                 }
             }
         }
@@ -2108,6 +2177,7 @@ impl TeaCodeApp {
 
     fn activate_menu_entry(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(menu) = self.context_menu.take() else { return };
+        let menu_pos = menu.position;
         let Some(MenuEntry::Item { action, disabled: false, .. }) = menu.entries.into_iter().nth(ix) else {
             return;
         };
@@ -2125,7 +2195,7 @@ impl TeaCodeApp {
             MenuAction::CopyText(text, label) => self.copy_with_toast(text, label, cx),
             MenuAction::Pin(path) => self.set_pinned(path, true),
             MenuAction::Unpin(path) => self.set_pinned(path, false),
-            MenuAction::Link(link) => self.run_link(link, cx),
+            MenuAction::Link(link) => self.run_link(link, Some(menu_pos), cx),
             MenuAction::InputUndo
             | MenuAction::InputRedo
             | MenuAction::InputCut
@@ -2476,9 +2546,9 @@ impl TeaCodeApp {
         } else {
             let weak = cx.entity().downgrade();
             let (ranges, actions): (Vec<_>, Vec<_>) = links.into_iter().unzip();
-            st.links(ranges, move |ix, _window, cx| {
+            st.links(ranges, move |ix, anchor, _window, cx| {
                 if let Some(a) = actions.get(ix).cloned() {
-                    let _ = weak.update(cx, |this, cx| this.run_link(a, cx));
+                    let _ = weak.update(cx, |this, cx| this.run_link(a, Some(anchor), cx));
                 }
             })
         };
@@ -2754,7 +2824,7 @@ impl TeaCodeApp {
                 .text_color(colors::ACCENT_BLUE())
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _ev, _w, cx| {
-                    this.run_link(LinkAction::Url(url.clone()), cx);
+                    this.run_link(LinkAction::Url(url.clone()), None, cx);
                 }))
                 .child(label)
                 .into_any_element();
@@ -3324,7 +3394,16 @@ impl TeaCodeApp {
             }
         }
         spans.sort_by_key(|(r, _)| r.start);
-        let text = msg.text.clone();
+        let skip: Vec<Range<usize>> = spans.iter().map(|(r, _)| r.clone()).collect();
+        let (text, mut spans, swatches) = insert_swatches(&msg.text, &spans, &skip);
+        let mut color_links: Vec<(Range<usize>, LinkAction)> = Vec::new();
+        for (full_r, sw_len, c) in swatches {
+            let sw_r = full_r.start..full_r.start + sw_len;
+            let raw = text[full_r.start + sw_len..full_r.end].to_string();
+            spans.push((sw_r, SpanStyle { color: Some(rgba(c.to_u32()).into()), ..Default::default() }));
+            color_links.push((full_r, LinkAction::Color { color: c, raw }));
+        }
+        spans.sort_by_key(|(r, _)| r.start);
         let text_for_menu = msg.text.clone();
         div()
             .w_full()
@@ -3377,7 +3456,20 @@ impl TeaCodeApp {
                             .text_size(px(13.5))
                             .line_height(px(21.0))
                             .text_color(colors::TEXT_PRIMARY())
-                            .child(SelectableText::new(&self.selection, format!("msg:{}", msg.id), GROUP_CHAT, text).spans(spans)),
+                            .child({
+                                let st = SelectableText::new(&self.selection, format!("msg:{}", msg.id), GROUP_CHAT, text).spans(spans);
+                                if color_links.is_empty() {
+                                    st
+                                } else {
+                                    let weak = cx.entity().downgrade();
+                                    let (ranges, actions): (Vec<_>, Vec<_>) = color_links.into_iter().unzip();
+                                    st.links(ranges, move |ix, anchor, _window, cx| {
+                                        if let Some(a) = actions.get(ix).cloned() {
+                                            let _ = weak.update(cx, |this, cx| this.run_link(a, Some(anchor), cx));
+                                        }
+                                    })
+                                }
+                            }),
                     )
                     .when(!msg.mentions.is_empty(), |d| {
                         let mut seen_counts: HashMap<String, usize> = HashMap::new();
@@ -5037,6 +5129,7 @@ impl TeaCodeApp {
 
     fn render_chat_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let draft = self.chat_input.read(cx).value().to_string();
+        let draft_colors = find_colors(&draft);
         let mentions = self.extract_mentions_from_input(&draft);
         let can_send = !draft.trim().is_empty() || !self.pending_attachments.is_empty();
         let active_cwd = self.active_cwd.clone();
@@ -5065,6 +5158,65 @@ impl TeaCodeApp {
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
+                    .when(!draft_colors.is_empty(), |d| {
+                        let chips: Vec<AnyElement> = draft_colors
+                            .iter()
+                            .enumerate()
+                            .map(|(ci, (range, c))| {
+                                let lit = draft.get(range.clone()).unwrap_or("").to_string();
+                                let range = range.clone();
+                                let col = *c;
+                                div()
+                                    .id(SharedString::from(format!("chat-color-chip-{ci}")))
+                                    .px(px(7.))
+                                    .py(px(2.5))
+                                    .rounded(px(6.))
+                                    .bg(colors::BG_SURFACE())
+                                    .border_1()
+                                    .border_color(colors::BORDER_SUBTLE())
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(11.))
+                                    .text_color(colors::TEXT_SECONDARY())
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(colors::BG_HOVER())
+                                            .border_color(colors::BORDER_STRONG())
+                                            .text_color(colors::TEXT_PRIMARY())
+                                    })
+                                    .on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
+                                        let pos = ev.position();
+                                        let anchor = point(pos.x, (pos.y - px(290.)).max(px(12.)));
+                                        this.open_color_bubble(
+                                            col,
+                                            anchor,
+                                            ColorBubbleTarget::ChatInput { range: range.clone() },
+                                            cx,
+                                        );
+                                    }))
+                                    .child(
+                                        div()
+                                            .size(px(11.))
+                                            .rounded(px(3.))
+                                            .bg(rgba(col.to_u32()))
+                                            .border_1()
+                                            .border_color(rgba(0xffffff44)),
+                                    )
+                                    .child(lit)
+                                    .into_any_element()
+                            })
+                            .collect();
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(5.))
+                                .children(chips),
+                        )
+                    })
                     .when(!self.pending_attachments.is_empty(), |d| {
                         let chips: Vec<AnyElement> = self
                             .pending_attachments
@@ -6793,6 +6945,8 @@ impl Render for TeaCodeApp {
 
         let picker = self.render_picker(cx);
         let cwd_picker = self.render_cwd_picker(cx);
+        let prompt_bubble = self.render_prompt_bubble(cx);
+        let color_bubble = self.render_color_bubble(cx);
         let lightbox = self.render_lightbox(window, cx);
         let menu = self.render_context_menu(cx);
         let confirm = self.render_confirm(cx);
@@ -6874,6 +7028,8 @@ impl Render for TeaCodeApp {
             })
             .children(picker)
             .children(cwd_picker)
+            .children(prompt_bubble)
+            .children(color_bubble)
             .children(lightbox)
             .children(menu)
             .children(confirm)
@@ -6884,12 +7040,46 @@ impl Render for TeaCodeApp {
 // Free helpers
 // ---------------------------------------------------------------------------
 
-/// Flattens inline markdown spans into one string with style and link ranges.
+/// Flattens inline markdown spans into one string with style and link ranges,
+/// inserting colour swatches (`■`) next to hex/rgba literals in non-link text/code.
 fn rich_from_inlines(spans: &[InlineSpan]) -> (String, Vec<(Range<usize>, SpanStyle)>, Vec<(Range<usize>, LinkAction)>) {
     let mut text = String::new();
     let mut styles = Vec::new();
     let mut links = Vec::new();
     flatten_inlines(spans, false, &mut text, &mut styles, &mut links);
+
+    #[derive(Clone)]
+    enum RichItem {
+        Style(SpanStyle),
+        Link(LinkAction),
+    }
+
+    let link_ranges: Vec<Range<usize>> = links.iter().map(|(r, _)| r.clone()).collect();
+    let mut combined: Vec<(Range<usize>, RichItem)> = Vec::with_capacity(styles.len() + links.len());
+    for (r, s) in styles {
+        combined.push((r, RichItem::Style(s)));
+    }
+    for (r, l) in links {
+        combined.push((r, RichItem::Link(l)));
+    }
+
+    let (text, remapped, swatches) = insert_swatches(&text, &combined, &link_ranges);
+    let mut styles = Vec::new();
+    let mut links = Vec::new();
+    for (r, item) in remapped {
+        match item {
+            RichItem::Style(s) => styles.push((r, s)),
+            RichItem::Link(l) => links.push((r, l)),
+        }
+    }
+    for (full_r, sw_len, c) in swatches {
+        let sw_r = full_r.start..full_r.start + sw_len;
+        let raw = text[full_r.start + sw_len..full_r.end].to_string();
+        styles.push((sw_r, SpanStyle { color: Some(rgba(c.to_u32()).into()), ..Default::default() }));
+        links.push((full_r, LinkAction::Color { color: c, raw }));
+    }
+    styles.sort_by_key(|(r, _)| r.start);
+    links.sort_by_key(|(r, _)| r.start);
     (text, styles, links)
 }
 
@@ -6953,6 +7143,15 @@ fn flatten_inlines(
                     ..Default::default()
                 }));
                 links.push((r, LinkAction::Reply(reply_text.clone())));
+            }
+            InlineSpan::PromptLink { label, template } => {
+                let r = push_span(text, styles, &format!("\u{a0}✦ {label} ▾\u{a0}"), Some(SpanStyle {
+                    color: Some(colors::ACCENT_PURPLE().into()),
+                    background: Some(pill_bg(colors::ACCENT_PURPLE()).into()),
+                    weight: Some(if bold { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }),
+                    ..Default::default()
+                }));
+                links.push((r, LinkAction::Prompt { label: label.clone(), template: template.clone() }));
             }
             InlineSpan::WebLink { label, url } => {
                 let r = push_span(text, styles, label, Some(SpanStyle {

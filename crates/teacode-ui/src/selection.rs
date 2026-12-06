@@ -340,7 +340,8 @@ impl SelectionModel {
                 out.push('\n');
             }
         }
-        (!out.is_empty()).then_some(out)
+        let clean = crate::prompt_link::strip_swatches(&out);
+        (!clean.is_empty()).then_some(clean)
     }
 
     pub fn block_text(&self, key: &str) -> Option<SharedString> {
@@ -424,7 +425,7 @@ pub fn word_range(text: &str, offset: usize) -> Range<usize> {
 // SelectableText element
 // ---------------------------------------------------------------------------
 
-type LinkHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+type LinkHandler = Rc<dyn Fn(usize, Point<Pixels>, &mut Window, &mut App)>;
 
 pub struct SelectableText {
     model: SharedSelection,
@@ -498,7 +499,7 @@ impl SelectableText {
         self
     }
 
-    pub fn links(mut self, links: Vec<Range<usize>>, on_link: impl Fn(usize, &mut Window, &mut App) + 'static) -> Self {
+    pub fn links(mut self, links: Vec<Range<usize>>, on_link: impl Fn(usize, Point<Pixels>, &mut Window, &mut App) + 'static) -> Self {
         self.links = links;
         self.on_link = Some(Rc::new(on_link));
         self
@@ -689,7 +690,14 @@ impl Element for SelectableText {
                 m.clear();
                 drop(m);
                 if let Some(cb) = &on_link {
-                    cb(plink, window, cx);
+                    let anchor = links
+                        .get(plink)
+                        .map(|r| {
+                            let p = lines.position_for_index(r.start);
+                            point(p.x, p.y + lines.line_height + px(6.))
+                        })
+                        .unwrap_or(ev.position);
+                    cb(plink, anchor, window, cx);
                 }
             }
         });

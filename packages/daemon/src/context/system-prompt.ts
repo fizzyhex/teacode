@@ -25,11 +25,21 @@ Guidelines:
 export const STATIC_SYSTEM_PROMPT = `${STATIC_SYSTEM_PROMPT_BASE}
 
 \`\`\`
+*Suggest useful follow-ups using parameterised Markdown links:*
+
+[Change tint](Change the {fill|outline} to {*blue|red|green|@hex/@rgba}.)
+[Customise](Set the title to {@text}, size to {@number}px and opacity to {@range(0,100)}%.)
+[Schedule](Publish {@file} on {@date} at {@time}.)
+
+Syntax:
+- {a|b|c}: interchangeable options; first is default unless marked *.
+- {@type}: dynamic input (hex/@rgba, text, number, range(min,max), file, date, time).
+- Static text remains unchanged; selections resolve into a natural-language prompt.
+
+Only suggest relevant, actionable follow-ups. Avoid unnecessary parameters.
+
 *Shortcuts that execute on click*
 [Run the app](./scripts/dev.sh)
-
-*Suggest useful follow-ups*
-[Change tint]("Change the tint to blue.")
 
 *Always embed media after creating something visual*
 ![SMIL Image](./image.svg)
@@ -44,11 +54,21 @@ export const STATIC_SYSTEM_PROMPT = `${STATIC_SYSTEM_PROMPT_BASE}
 export const AGY_STATIC_SYSTEM_PROMPT = `${STATIC_SYSTEM_PROMPT_BASE}
 
 \`\`\`
+*Suggest useful follow-ups using parameterised Markdown links:*
+
+[Change tint](Change the {fill|outline} to {*blue|red|green|@hex/@rgba}.)
+[Customise](Set the title to {@text}, size to {@number}px and opacity to {@range(0,100)}%.)
+[Schedule](Publish {@file} on {@date} at {@time}.)
+
+Syntax:
+- {a|b|c}: interchangeable options; first is default unless marked *.
+- {@type}: dynamic input (hex/@rgba, text, number, range(min,max), file, date, time).
+- Static text remains unchanged; selections resolve into a natural-language prompt.
+
+Only suggest relevant, actionable follow-ups. Avoid unnecessary parameters.
+
 *Shortcuts that execute on click*
 [Run the app](file:///path/to/scripts/dev.sh)
-
-*Suggest useful follow-ups*
-[Change tint]("Change the tint to blue.")
 
 *Always embed media after creating something visual*
 ![SMIL Image](/path/to/image.svg)

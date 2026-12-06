@@ -7,6 +7,8 @@ pub enum InlineSpan {
     Bold(Vec<InlineSpan>),
     ScriptLink { label: String, script_path: String },
     QuotedReplyLink { label: String, reply_text: String },
+    /// Parameterised follow-up: `[Label](Set {a|*b} to {@hex}.)`.
+    PromptLink { label: String, template: String },
     WebLink { label: String, url: String },
     StreamingPending,
 }
@@ -281,7 +283,7 @@ pub fn parse_inlines(input: &str, is_streaming_tail: bool) -> Vec<InlineSpan> {
                 let label_start = i + 1;
                 let label_end = label_start + close_bracket;
                 if bytes.get(label_end + 1) == Some(&b'(') {
-                    if let Some(close_paren) = input[label_end + 2..].find(')') {
+                    if let Some(close_paren) = find_target_close(&input[label_end + 2..]) {
                         let target_start = label_end + 2;
                         let target_end = target_start + close_paren;
                         let raw_label = &input[label_start..label_end];
@@ -301,10 +303,20 @@ pub fn parse_inlines(input: &str, is_streaming_tail: bool) -> Vec<InlineSpan> {
                                 label,
                                 reply_text: target[1..target.len() - 1].to_string(),
                             }
+                        } else if crate::prompt_link::is_template(target) {
+                            InlineSpan::PromptLink {
+                                label,
+                                template: target.to_string(),
+                            }
                         } else if target.ends_with(".sh") {
                             InlineSpan::ScriptLink {
                                 label,
                                 script_path: target.to_string(),
+                            }
+                        } else if is_prose_target(target) {
+                            InlineSpan::QuotedReplyLink {
+                                label,
+                                reply_text: target.to_string(),
                             }
                         } else {
                             InlineSpan::WebLink {
@@ -370,9 +382,61 @@ pub fn parse_inlines(input: &str, is_streaming_tail: bool) -> Vec<InlineSpan> {
     spans
 }
 
+/// Finds the `)` closing a link target, balancing nested `()` and `{}` so
+/// targets like `Set opacity to {@range(0,100)}%.` parse as one link.
+fn find_target_close(s: &str) -> Option<usize> {
+    let mut paren = 0i32;
+    let mut brace = 0i32;
+    for (i, c) in s.char_indices() {
+        match c {
+            '\n' if brace == 0 => return None,
+            '{' => brace += 1,
+            '}' => brace = (brace - 1).max(0),
+            '(' => paren += 1,
+            ')' if paren == 0 && brace == 0 => return Some(i),
+            ')' => paren = (paren - 1).max(0),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Bare natural-language targets (`[Retry](Try again with more detail.)`) act as
+/// follow-up replies rather than URLs or paths.
+fn is_prose_target(t: &str) -> bool {
+    let t = t.trim();
+    if !t.contains(' ') || t.contains("://") || t.starts_with('/') || t.starts_with("./") || t.starts_with("../") || t.starts_with('#') || t.starts_with('<') {
+        return false;
+    }
+    // `path "title"` style markdown titles are not prose.
+    !t.ends_with('"')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_parameterised_and_prose_links() {
+        let spans = parse_inlines(
+            "[Customise](Set opacity to {@range(0,100)}%.) or [Retry](Try again.)",
+            false,
+        );
+        assert_eq!(
+            spans,
+            vec![
+                InlineSpan::PromptLink {
+                    label: "Customise".into(),
+                    template: "Set opacity to {@range(0,100)}%.".into(),
+                },
+                InlineSpan::Text(" or ".into()),
+                InlineSpan::QuotedReplyLink {
+                    label: "Retry".into(),
+                    reply_text: "Try again.".into(),
+                },
+            ]
+        );
+    }
 
     #[test]
     fn unclosed_code_fence_and_html_block_render_pending_while_streaming() {
