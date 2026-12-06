@@ -28,6 +28,8 @@ pub enum TextInputEvent {
     MediaPasted(Vec<PastedMedia>),
     /// An inline media token (e.g. `[image #1]`) was clicked.
     MediaClicked { name: String },
+    /// A hex/rgba colour literal in the input was clicked.
+    ColorClicked { range: Range<usize>, color: crate::prompt_link::Rgba8, anchor: Point<Pixels> },
     /// An inline Tab ID token (e.g. `s-abc:browser:b-1`) was clicked.
     TabLinkClicked { tab_id: String },
     ContextMenu(Point<Pixels>),
@@ -380,6 +382,7 @@ pub struct TextInput {
     mention_aliases: Vec<String>,
     media_tokens: Vec<String>,
     accepts_media: bool,
+    highlight_colors: bool,
     scroll: ScrollHandle,
     reveal_cursor: bool,
     preferred_x: Option<Pixels>,
@@ -403,6 +406,7 @@ impl TextInput {
             mention_aliases: Vec::new(),
             media_tokens: Vec::new(),
             accepts_media: false,
+            highlight_colors: false,
             scroll: ScrollHandle::new(),
             reveal_cursor: false,
             preferred_x: None,
@@ -419,6 +423,11 @@ impl TextInput {
 
     pub fn with_media_paste(mut self, enabled: bool) -> Self {
         self.accepts_media = enabled;
+        self
+    }
+
+    pub fn with_color_swatches(mut self, enabled: bool) -> Self {
+        self.highlight_colors = enabled;
         self
     }
 
@@ -696,6 +705,14 @@ impl TextInput {
                                         .find(|(r, _)| ix >= r.start && ix < r.end);
                                     if let Some((_, tab_id)) = tab_hit {
                                         cx.emit(TextInputEvent::TabLinkClicked { tab_id });
+                                    } else if self.highlight_colors {
+                                        let color_hit = crate::prompt_link::find_colors(&self.ed.text)
+                                            .into_iter()
+                                            .find(|(r, _)| ix >= r.start && ix < r.end);
+                                        if let Some((range, color)) = color_hit {
+                                            let anchor = self.point_for_index(range.start).unwrap_or(ev.position);
+                                            cx.emit(TextInputEvent::ColorClicked { range, color, anchor });
+                                    }
                                     }
                                 }
                             }
@@ -1037,6 +1054,11 @@ impl Element for InputElement {
         let cursor = input.ed.cursor();
         let empty = input.ed.text.is_empty();
         let caret_visible = focused && input.ed.sel.is_empty();
+        let color_hits = if input.highlight_colors && !empty {
+            crate::prompt_link::find_colors(&input.ed.text)
+        } else {
+            Vec::new()
+        };
 
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.input.clone()), cx);
 
@@ -1048,6 +1070,17 @@ impl Element for InputElement {
             }
         }
         lines.paint(window, cx, false);
+
+        for (range, c) in color_hits {
+            let col: Hsla = gpui::rgba(c.to_u32()).into();
+            for r in lines.selection_rects(range) {
+                let bar = Bounds::new(
+                    point(r.origin.x, r.origin.y + r.size.height - px(2.5)),
+                    size(r.size.width, px(2.5)),
+                );
+                window.paint_quad(fill(bar, col));
+            }
+        }
 
         if caret_visible {
             let p = if empty { bounds.origin } else { lines.position_for_index(cursor) };

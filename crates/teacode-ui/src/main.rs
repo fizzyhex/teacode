@@ -6,6 +6,8 @@ mod icons;
 mod input;
 mod markdown;
 mod media;
+mod prompt_bubble;
+mod prompt_link;
 mod protocol;
 mod rpc;
 mod selection;

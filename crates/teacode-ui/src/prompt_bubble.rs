@@ -1,0 +1,2275 @@
+//! Interactive floating bubbles for parameterised follow-up links and colour swatches.
+
+use std::cell::RefCell;
+use std::ops::Range;
+use std::rc::Rc;
+
+use gpui::prelude::FluentBuilder;
+use gpui::{
+    anchored, canvas, deferred, div, fill, point, px, rgba, size, Anchor as Corner, AnyElement, AppContext, Bounds,
+    Context, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions, Pixels, Point,
+    SharedString, StatefulInteractiveElement, Styled,
+};
+
+use crate::app::TeaCodeApp;
+use crate::icons::{icon, Icon};
+use crate::input::{TextInput, TextInputEvent};
+use crate::prompt_link::{
+    civil_from_days, days_from_civil, days_in_month, fmt_num, format_date, hsv_to_rgb,
+    param_value, parse_color, parse_color_or_name, parse_date, parse_template, parse_time,
+    resolve, rgb_to_hsv, today_days, weekday, InputKind, Param, ParamOption, ParamState, Rgba8,
+    Segment, MONTHS,
+};
+use crate::theme::{colors, pill_bg, tint, MONO_FONT};
+
+// ---------------------------------------------------------------------------
+// Colour picker state & rendering
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorFormat {
+    Hex,
+    Rgba,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorDrag {
+    Sv,
+    Hue,
+    Alpha,
+}
+
+pub struct ColorPickerState {
+    pub hue: f32,
+    pub sat: f32,
+    pub val: f32,
+    pub alpha: f32,
+    pub allow_alpha: bool,
+    pub format: ColorFormat,
+    pub dragging: Option<ColorDrag>,
+    pub sv_bounds: Rc<RefCell<Bounds<Pixels>>>,
+    pub hue_bounds: Rc<RefCell<Bounds<Pixels>>>,
+    pub alpha_bounds: Rc<RefCell<Bounds<Pixels>>>,
+    pub text_input: Entity<TextInput>,
+    pub suppress_sync: bool,
+}
+
+const PRESET_COLORS: &[u32] = &[
+    0xef4444ff, 0xf97316ff, 0xf59e0bff, 0xeab308ff, 0x22c55eff, 0x14b8a6ff, 0x06b6d4ff,
+    0x3b82f6ff, 0x6366f1ff, 0xa855f7ff, 0xec4899ff, 0xf4f4f5ff, 0x18181bff,
+];
+
+impl ColorPickerState {
+    pub fn new(
+        initial: Rgba8,
+        allow_alpha: bool,
+        prefer_rgba: bool,
+        text_input: Entity<TextInput>,
+        cx: &mut Context<TeaCodeApp>,
+    ) -> Self {
+        let (h, s, v) = rgb_to_hsv(initial.r, initial.g, initial.b);
+        let format = if prefer_rgba || (allow_alpha && initial.a < 0.999) {
+            ColorFormat::Rgba
+        } else {
+            ColorFormat::Hex
+        };
+        let mut st = Self {
+            hue: h,
+            sat: s,
+            val: v,
+            alpha: if allow_alpha { initial.a } else { 1.0 },
+            allow_alpha,
+            format,
+            dragging: None,
+            sv_bounds: Rc::new(RefCell::new(Bounds::default())),
+            hue_bounds: Rc::new(RefCell::new(Bounds::default())),
+            alpha_bounds: Rc::new(RefCell::new(Bounds::default())),
+            text_input,
+            suppress_sync: false,
+        };
+        st.sync_text_from_hsv(cx);
+        st
+    }
+
+    pub fn rgba(&self) -> Rgba8 {
+        let (r, g, b) = hsv_to_rgb(self.hue, self.sat, self.val);
+        Rgba8 { r, g, b, a: if self.allow_alpha { self.alpha } else { 1.0 } }
+    }
+
+    pub fn formatted(&self) -> String {
+        let c = self.rgba();
+        match self.format {
+            ColorFormat::Hex => c.hex(),
+            ColorFormat::Rgba => c.rgba_css(),
+        }
+    }
+
+    pub fn set_from_rgba(&mut self, c: Rgba8, cx: &mut Context<TeaCodeApp>) {
+        let (h, s, v) = rgb_to_hsv(c.r, c.g, c.b);
+        if s > 0.001 {
+            self.hue = h;
+        }
+        self.sat = s;
+        self.val = v;
+        self.alpha = if self.allow_alpha { c.a } else { 1.0 };
+        self.sync_text_from_hsv(cx);
+    }
+
+    pub fn sync_text_from_hsv(&mut self, cx: &mut Context<TeaCodeApp>) {
+        let s = self.formatted();
+        self.suppress_sync = true;
+        self.text_input.update(cx, |i, cx| {
+            if i.value() != s {
+                i.set_value(&s, cx);
+            }
+        });
+        self.suppress_sync = false;
+    }
+
+    pub fn apply_text(&mut self, raw: &str) -> bool {
+        if self.suppress_sync {
+            return false;
+        }
+        let Some(c) = parse_color(raw) else { return false };
+        let (h, s, v) = rgb_to_hsv(c.r, c.g, c.b);
+        if s > 0.001 {
+            self.hue = h;
+        }
+        self.sat = s;
+        self.val = v;
+        if self.allow_alpha {
+            self.alpha = c.a;
+        }
+        if raw.trim().to_ascii_lowercase().starts_with("rgb") {
+            self.format = ColorFormat::Rgba;
+        } else if raw.trim().starts_with('#') {
+            self.format = ColorFormat::Hex;
+        }
+        true
+    }
+
+    pub fn apply_drag(&mut self, pos: Point<Pixels>, cx: &mut Context<TeaCodeApp>) -> bool {
+        let Some(drag) = self.dragging else { return false };
+        match drag {
+            ColorDrag::Sv => {
+                let b = *self.sv_bounds.borrow();
+                let w = f32::from(b.size.width).max(1.0);
+                let h = f32::from(b.size.height).max(1.0);
+                let x = ((f32::from(pos.x - b.origin.x)) / w).clamp(0.0, 1.0);
+                let y = ((f32::from(pos.y - b.origin.y)) / h).clamp(0.0, 1.0);
+                self.sat = x;
+                self.val = 1.0 - y;
+            }
+            ColorDrag::Hue => {
+                let b = *self.hue_bounds.borrow();
+                let w = f32::from(b.size.width).max(1.0);
+                let x = ((f32::from(pos.x - b.origin.x)) / w).clamp(0.0, 0.9999);
+                self.hue = x * 360.0;
+            }
+            ColorDrag::Alpha => {
+                let b = *self.alpha_bounds.borrow();
+                let w = f32::from(b.size.width).max(1.0);
+                let x = ((f32::from(pos.x - b.origin.x)) / w).clamp(0.0, 1.0);
+                self.alpha = (x * 100.0).round() / 100.0;
+            }
+        }
+        self.sync_text_from_hsv(cx);
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Standalone colour swatch bubble (from responses or chat box)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub enum ColorBubbleTarget {
+    /// Clicked a colour literal in an assistant response or user message.
+    ReadOnly { original: String },
+    /// Clicked a colour literal inside the chat composer; edits update it live.
+    ChatInput { range: Range<usize> },
+}
+
+pub struct ColorBubbleState {
+    pub anchor: Point<Pixels>,
+    pub picker: ColorPickerState,
+    pub target: ColorBubbleTarget,
+}
+
+// ---------------------------------------------------------------------------
+// Parameterised prompt link bubble
+// ---------------------------------------------------------------------------
+
+pub struct PromptBubbleState {
+    pub label: String,
+    pub segments: Vec<Segment>,
+    pub states: Vec<ParamState>,
+    pub active_param: usize,
+    pub anchor: Point<Pixels>,
+    pub text_input: Entity<TextInput>,
+    pub color_picker: ColorPickerState,
+    pub range_bounds: Rc<RefCell<Bounds<Pixels>>>,
+    pub dragging_range: bool,
+    pub cal_year: i64,
+    pub cal_month: u32,
+    pub suppress_text_sync: bool,
+}
+
+impl PromptBubbleState {
+    pub fn param_at(&self, idx: usize) -> Option<&Param> {
+        self.segments
+            .iter()
+            .filter_map(|s| match s {
+                Segment::Param(p) => Some(p),
+                _ => None,
+            })
+            .nth(idx)
+    }
+
+    pub fn active_input_kind(&self) -> Option<InputKind> {
+        let p = self.param_at(self.active_param)?;
+        let st = self.states.get(self.active_param)?;
+        match p.options.get(st.selected)? {
+            ParamOption::Input(k) => Some(k.clone()),
+            ParamOption::Literal(_) => None,
+        }
+    }
+
+    pub fn resolved(&self) -> Option<String> {
+        resolve(&self.segments, &self.states)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TeaCodeApp methods for opening, updating, and rendering both bubbles
+// ---------------------------------------------------------------------------
+
+impl TeaCodeApp {
+    pub fn open_prompt_bubble(
+        &mut self,
+        label: String,
+        template: String,
+        anchor: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.color_bubble = None;
+        self.context_menu = None;
+
+        let segments = parse_template(&template);
+        let states: Vec<ParamState> = segments
+            .iter()
+            .filter_map(|s| match s {
+                Segment::Param(p) => Some(ParamState::new(p)),
+                _ => None,
+            })
+            .collect();
+
+        // Pick the first unfilled input param as active, otherwise the first param.
+        let mut active_param = 0;
+        let mut pi = 0;
+        for s in &segments {
+            if let Segment::Param(p) = s {
+                if param_value(p, &states[pi]).is_none() {
+                    active_param = pi;
+                    break;
+                }
+                pi += 1;
+            }
+        }
+
+        let text_input = cx.new(|cx| TextInput::new("Value…", false, cx));
+        let color_input = cx.new(|cx| TextInput::new("#3b82f6", false, cx));
+
+        cx.subscribe(&text_input, |this, _, ev, cx| match ev {
+            TextInputEvent::Changed(val) => {
+                if let Some(b) = &mut this.prompt_bubble {
+                    if !b.suppress_text_sync {
+                        let pi = b.active_param;
+                        if let Some(st) = b.states.get_mut(pi) {
+                            let sel = st.selected;
+                            if let Some(slot) = st.values.get_mut(sel) {
+                                *slot = val.clone();
+                            }
+                        }
+                        cx.notify();
+                    }
+                }
+            }
+            TextInputEvent::Submit(_) => {
+                this.submit_prompt_bubble(false, cx);
+            }
+            _ => {}
+        })
+        .detach();
+
+        cx.subscribe(&color_input, |this, _, ev, cx| match ev {
+            TextInputEvent::Changed(val) => {
+                if let Some(b) = &mut this.prompt_bubble {
+                    if b.color_picker.apply_text(val) {
+                        let pi = b.active_param;
+                        if let Some(st) = b.states.get_mut(pi) {
+                            let sel = st.selected;
+                            if let Some(slot) = st.values.get_mut(sel) {
+                                *slot = val.trim().to_string();
+                            }
+                        }
+                        cx.notify();
+                    }
+                }
+            }
+            TextInputEvent::Submit(_) => {
+                this.submit_prompt_bubble(false, cx);
+            }
+            _ => {}
+        })
+        .detach();
+
+        let (cal_year, cal_month, _) = civil_from_days(today_days());
+        let color_picker = ColorPickerState::new(
+            Rgba8 { r: 59, g: 130, b: 246, a: 1.0 },
+            true,
+            false,
+            color_input,
+            cx,
+        );
+
+        self.prompt_bubble = Some(PromptBubbleState {
+            label,
+            segments,
+            states,
+            active_param,
+            anchor,
+            text_input,
+            color_picker,
+            range_bounds: Rc::new(RefCell::new(Bounds::default())),
+            dragging_range: false,
+            cal_year,
+            cal_month,
+            suppress_text_sync: false,
+        });
+        self.sync_prompt_bubble_editor(cx);
+        cx.notify();
+    }
+
+    pub fn open_color_bubble(
+        &mut self,
+        color: Rgba8,
+        anchor: Point<Pixels>,
+        target: ColorBubbleTarget,
+        cx: &mut Context<Self>,
+    ) {
+        self.prompt_bubble = None;
+        self.context_menu = None;
+
+        let prefer_rgba = match &target {
+            ColorBubbleTarget::ReadOnly { original } => {
+                original.trim().to_ascii_lowercase().starts_with("rgb")
+            }
+            ColorBubbleTarget::ChatInput { range } => self
+                .chat_input
+                .read(cx)
+                .value()
+                .get(range.clone())
+                .is_some_and(|s| s.trim().to_ascii_lowercase().starts_with("rgb")),
+        };
+
+        let color_input = cx.new(|cx| TextInput::new("#3b82f6", false, cx));
+        cx.subscribe(&color_input, |this, _, ev, cx| match ev {
+            TextInputEvent::Changed(val) => {
+                let mut updated = None;
+                if let Some(cb) = &mut this.color_bubble {
+                    if cb.picker.apply_text(val) {
+                        updated = Some(val.trim().to_string());
+                    }
+                }
+                if let Some(new_str) = updated {
+                    this.apply_color_bubble_to_chat(&new_str, cx);
+                    cx.notify();
+                }
+            }
+            TextInputEvent::Submit(_) => {
+                this.color_bubble = None;
+                cx.notify();
+            }
+            _ => {}
+        })
+        .detach();
+
+        let picker = ColorPickerState::new(color, true, prefer_rgba, color_input, cx);
+        self.color_bubble = Some(ColorBubbleState { anchor, picker, target });
+        cx.notify();
+    }
+
+    fn apply_color_bubble_to_chat(&mut self, formatted: &str, cx: &mut Context<Self>) {
+        let Some(cb) = &mut self.color_bubble else { return };
+        let ColorBubbleTarget::ChatInput { range } = &mut cb.target else { return };
+        let old = range.clone();
+        let new_end = old.start + formatted.len();
+        let text_len = self.chat_input.read(cx).value().len();
+        if old.start <= old.end && old.end <= text_len {
+            self.chat_input.update(cx, |i, cx| i.replace_range(old, formatted, cx));
+            *range = range.start..new_end;
+        }
+    }
+
+    fn sync_prompt_bubble_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(b) = &mut self.prompt_bubble else { return };
+        let Some(p) = b.param_at(b.active_param).cloned() else { return };
+        let Some(st) = b.states.get_mut(b.active_param) else { return };
+        let sel = st.selected;
+        let current_val = st.values.get(sel).cloned().unwrap_or_default();
+
+        if let Some(ParamOption::Input(kind)) = p.options.get(sel) {
+            match kind {
+                InputKind::Color { alpha, prefer_rgba } => {
+                    b.color_picker.allow_alpha = *alpha;
+                    b.color_picker.format = if *prefer_rgba {
+                        ColorFormat::Rgba
+                    } else {
+                        ColorFormat::Hex
+                    };
+                    let parsed = parse_color(&current_val)
+                        .unwrap_or(Rgba8 { r: 59, g: 130, b: 246, a: 1.0 });
+                    b.color_picker.set_from_rgba(parsed, cx);
+                    if current_val.is_empty() {
+                        st.values[sel] = b.color_picker.formatted();
+                    }
+                }
+                InputKind::Text(name) => {
+                    let ph = format!("Enter {name}…");
+                    b.suppress_text_sync = true;
+                    b.text_input.update(cx, |i, cx| {
+                        i.placeholder = ph.into();
+                        i.set_value(&current_val, cx);
+                    });
+                    b.suppress_text_sync = false;
+                }
+                InputKind::Number => {
+                    b.suppress_text_sync = true;
+                    b.text_input.update(cx, |i, cx| {
+                        i.placeholder = "0".into();
+                        i.set_value(&current_val, cx);
+                    });
+                    b.suppress_text_sync = false;
+                }
+                InputKind::File => {
+                    b.suppress_text_sync = true;
+                    b.text_input.update(cx, |i, cx| {
+                        i.placeholder = "Path to file…".into();
+                        i.set_value(&current_val, cx);
+                    });
+                    b.suppress_text_sync = false;
+                }
+                InputKind::Date => {
+                    let d = parse_date(&current_val).unwrap_or_else(today_days);
+                    let (y, m, _) = civil_from_days(d);
+                    b.cal_year = y;
+                    b.cal_month = m;
+                    if current_val.is_empty() {
+                        st.values[sel] = format_date(d);
+                    }
+                }
+                InputKind::Time => {
+                    if current_val.is_empty() {
+                        st.values[sel] = "09:00".into();
+                    }
+                }
+                InputKind::Range(lo, hi) => {
+                    if current_val.is_empty() {
+                        st.values[sel] = fmt_num(((lo + hi) / 2.0).round());
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn submit_prompt_bubble(&mut self, insert_only: bool, cx: &mut Context<Self>) {
+        let Some(resolved) = self.prompt_bubble.as_ref().and_then(|b| b.resolved()) else {
+            return;
+        };
+        self.prompt_bubble = None;
+        if insert_only {
+            self.chat_input.update(cx, |i, cx| i.insert(&resolved, cx));
+        } else {
+            self.send_chat_message(resolved, cx);
+        }
+        cx.notify();
+    }
+
+    fn browse_prompt_file(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select a file".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let _ = this.update(cx, |app, cx| {
+                let s = path.to_string_lossy().to_string();
+                if let Some(b) = &mut app.prompt_bubble {
+                    let pi = b.active_param;
+                    if let Some(st) = b.states.get_mut(pi) {
+                        let sel = st.selected;
+                        if let Some(slot) = st.values.get_mut(sel) {
+                            *slot = s.clone();
+                        }
+                    }
+                    b.suppress_text_sync = true;
+                    b.text_input.update(cx, |i, cx| i.set_value(&s, cx));
+                    b.suppress_text_sync = false;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn update_prompt_range_from_pos(&mut self, pos: Point<Pixels>, lo: f64, hi: f64) {
+        let Some(b) = &mut self.prompt_bubble else { return };
+        let bounds = *b.range_bounds.borrow();
+        let w = f32::from(bounds.size.width).max(1.0);
+        let frac = ((f32::from(pos.x - bounds.origin.x)) / w).clamp(0.0, 1.0) as f64;
+        let val = lo + frac * (hi - lo);
+        let rounded = if (hi - lo) >= 10.0 {
+            val.round()
+        } else {
+            (val * 10.0).round() / 10.0
+        };
+        let pi = b.active_param;
+        if let Some(st) = b.states.get_mut(pi) {
+            let sel = st.selected;
+            if let Some(slot) = st.values.get_mut(sel) {
+                *slot = fmt_num(rounded);
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Rendering: Prompt Bubble
+    // -----------------------------------------------------------------------
+
+    pub fn render_prompt_bubble(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let b = self.prompt_bubble.as_ref()?;
+        let resolved = b.resolved();
+        let ready = resolved.is_some();
+
+        // Build inline interactive sentence preview
+        let mut sentence_els: Vec<AnyElement> = Vec::new();
+        let mut pi = 0usize;
+        for seg in &b.segments {
+            match seg {
+                Segment::Text(t) => {
+                    // Split on spaces so prose wraps naturally around chips.
+                    for part in t.split_inclusive(' ') {
+                        if !part.is_empty() {
+                            sentence_els.push(
+                                div()
+                                    .text_size(px(13.))
+                                    .line_height(px(22.))
+                                    .text_color(colors::TEXT_PRIMARY())
+                                    .child(part.to_string())
+                                    .into_any_element(),
+                            );
+                        }
+                    }
+                }
+                Segment::Param(p) => {
+                    let idx = pi;
+                    pi += 1;
+                    let st = &b.states[idx];
+                    let active = idx == b.active_param;
+                    let val = param_value(p, st);
+                    let display = val.clone().unwrap_or_else(|| match &p.options[st.selected] {
+                        ParamOption::Literal(l) => l.clone(),
+                        ParamOption::Input(k) => k.placeholder(),
+                    });
+                    let missing = val.is_none();
+                    let swatch_col = val.as_deref().and_then(parse_color_or_name);
+
+                    let chip_bg = if active {
+                        tint(colors::ACCENT_BLUE(), 0.22)
+                    } else if missing {
+                        tint(colors::ACCENT_AMBER(), 0.12)
+                    } else {
+                        colors::BG_ACTIVE()
+                    };
+                    let chip_border = if active {
+                        colors::ACCENT_BLUE()
+                    } else if missing {
+                        tint(colors::ACCENT_AMBER(), 0.55)
+                    } else {
+                        colors::BORDER_STRONG()
+                    };
+                    let chip_fg = if active {
+                        colors::TEXT_PRIMARY()
+                    } else if missing {
+                        colors::ACCENT_AMBER()
+                    } else {
+                        colors::ACCENT_BLUE()
+                    };
+
+                    sentence_els.push(
+                        div()
+                            .id(SharedString::from(format!("pb-chip-{idx}")))
+                            .mx(px(2.))
+                            .my(px(1.))
+                            .px(px(7.))
+                            .py(px(1.5))
+                            .rounded(px(6.))
+                            .bg(chip_bg)
+                            .border_1()
+                            .border_color(chip_border)
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(chip_fg)
+                            .cursor_pointer()
+                            .hover(|s| s.border_color(colors::ACCENT_BLUE()))
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                if let Some(b) = &mut this.prompt_bubble {
+                                    b.active_param = idx;
+                                }
+                                this.sync_prompt_bubble_editor(cx);
+                                cx.notify();
+                            }))
+                            .when_some(swatch_col, |d, c| {
+                                d.child(
+                                    div()
+                                        .size(px(10.))
+                                        .rounded(px(3.))
+                                        .bg(rgba(c.to_u32()))
+                                        .border_1()
+                                        .border_color(rgba(0xffffff40)),
+                                )
+                            })
+                            .child(display)
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+
+        // Active parameter editor panel
+        let editor_panel = self.render_active_param_editor(b, cx);
+
+        Some(
+            deferred(
+                anchored()
+                    .position(b.anchor)
+                    .anchor(Corner::TopLeft)
+                    .snap_to_window_with_margin(px(10.))
+                    .child(
+                        div()
+                            .id("prompt-bubble")
+                            .occlude()
+                            .w(px(340.))
+                            .rounded(px(12.))
+                            .bg(colors::BG_POPOVER())
+                            .border_1()
+                            .border_color(colors::BORDER_STRONG())
+                            .shadow_lg()
+                            .flex()
+                            .flex_col()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down_out(cx.listener(|this, _ev, _w, cx| {
+                                this.prompt_bubble = None;
+                                cx.notify();
+                            }))
+                            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
+                                let mut changed = false;
+                                if let Some(b) = &mut this.prompt_bubble {
+                                    if b.color_picker.dragging.is_some() {
+                                        if ev.pressed_button == Some(MouseButton::Left) {
+                                            if b.color_picker.apply_drag(ev.position, cx) {
+                                                let formatted = b.color_picker.formatted();
+                                                let pi = b.active_param;
+                                                if let Some(st) = b.states.get_mut(pi) {
+                                                    let sel = st.selected;
+                                                    if let Some(slot) = st.values.get_mut(sel) {
+                                                        *slot = formatted;
+                                                    }
+                                                }
+                                                changed = true;
+                                            }
+                                        } else {
+                                            b.color_picker.dragging = None;
+                                        }
+                                    } else if b.dragging_range {
+                                        if ev.pressed_button == Some(MouseButton::Left) {
+                                            if let Some(InputKind::Range(lo, hi)) =
+                                                b.active_input_kind()
+                                            {
+                                                this.update_prompt_range_from_pos(
+                                                    ev.position,
+                                                    lo,
+                                                    hi,
+                                                );
+                                                changed = true;
+                                            }
+                                        } else {
+                                            b.dragging_range = false;
+                                        }
+                                    }
+                                }
+                                if changed {
+                                    cx.notify();
+                                }
+                            }))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev: &MouseUpEvent, _w, _cx| {
+                                    if let Some(b) = &mut this.prompt_bubble {
+                                        b.color_picker.dragging = None;
+                                        b.dragging_range = false;
+                                    }
+                                }),
+                            )
+                            // Header
+                            .child(
+                                div()
+                                    .px(px(12.))
+                                    .pt(px(10.))
+                                    .pb(px(8.))
+                                    .border_b_1()
+                                    .border_color(colors::BORDER_SUBTLE())
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(icon(Icon::Sparkle, 13., colors::ACCENT_BLUE()))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(colors::TEXT_PRIMARY())
+                                                    .child(b.label.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("pb-close")
+                                            .size(px(22.))
+                                            .rounded(px(5.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(colors::BG_HOVER()))
+                                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                this.prompt_bubble = None;
+                                                cx.notify();
+                                            }))
+                                            .child(icon(Icon::X, 12., colors::TEXT_SECONDARY())),
+                                    ),
+                            )
+                            // Interactive sentence preview
+                            .child(
+                                div()
+                                    .px(px(12.))
+                                    .py(px(10.))
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .children(sentence_els),
+                            )
+                            // Active parameter editor
+                            .when_some(editor_panel, |d, panel| {
+                                d.child(
+                                    div()
+                                        .mx(px(10.))
+                                        .mb(px(10.))
+                                        .p(px(10.))
+                                        .rounded(px(8.))
+                                        .bg(colors::BG_SURFACE())
+                                        .border_1()
+                                        .border_color(colors::BORDER_SUBTLE())
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(8.))
+                                        .child(panel),
+                                )
+                            })
+                            // Footer
+                            .child(
+                                div()
+                                    .px(px(12.))
+                                    .py(px(9.))
+                                    .border_t_1()
+                                    .border_color(colors::BORDER_SUBTLE())
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(if ready {
+                                                colors::TEXT_MUTED()
+                                            } else {
+                                                colors::ACCENT_AMBER()
+                                            })
+                                            .child(if ready {
+                                                "Enter to send · Esc"
+                                            } else {
+                                                "Fill highlighted fields"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .id("pb-insert")
+                                                    .px(px(9.))
+                                                    .py(px(4.5))
+                                                    .rounded(px(6.))
+                                                    .bg(colors::BG_ELEVATED())
+                                                    .border_1()
+                                                    .border_color(colors::BORDER_SUBTLE())
+                                                    .text_size(px(11.5))
+                                                    .text_color(if ready {
+                                                        colors::TEXT_SECONDARY()
+                                                    } else {
+                                                        colors::TEXT_MUTED()
+                                                    })
+                                                    .when(ready, |d| {
+                                                        d.cursor_pointer()
+                                                            .hover(|s| {
+                                                                s.bg(colors::BG_HOVER())
+                                                                    .text_color(
+                                                                        colors::TEXT_PRIMARY(),
+                                                                    )
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                |this, _ev, _w, cx| {
+                                                                    this.submit_prompt_bubble(
+                                                                        true, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                    })
+                                                    .child("Insert"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("pb-send")
+                                                    .px(px(11.))
+                                                    .py(px(4.5))
+                                                    .rounded(px(6.))
+                                                    .bg(if ready {
+                                                        colors::ACCENT_BLUE()
+                                                    } else {
+                                                        colors::BG_ACTIVE()
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.))
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(if ready {
+                                                        colors::BG_VOID()
+                                                    } else {
+                                                        colors::TEXT_MUTED()
+                                                    })
+                                                    .when(ready, |d| {
+                                                        d.cursor_pointer()
+                                                            .hover(|s| {
+                                                                s.bg(tint(
+                                                                    colors::ACCENT_BLUE(),
+                                                                    0.85,
+                                                                ))
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                |this, _ev, _w, cx| {
+                                                                    this.submit_prompt_bubble(
+                                                                        false, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                    })
+                                                    .child(icon(
+                                                        Icon::PaperPlaneRightFill,
+                                                        11.,
+                                                        if ready {
+                                                            colors::BG_VOID()
+                                                        } else {
+                                                            colors::TEXT_MUTED()
+                                                        },
+                                                    ))
+                                                    .child("Send"),
+                                            ),
+                                    ),
+                            ),
+                    ),
+            )
+            .with_priority(7)
+            .into_any_element(),
+        )
+    }
+
+    fn render_active_param_editor(
+        &self,
+        b: &PromptBubbleState,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let p = b.param_at(b.active_param)?;
+        let st = b.states.get(b.active_param)?;
+        let pi = b.active_param;
+
+        let mut parts: Vec<AnyElement> = Vec::new();
+
+        // Option pills when there are multiple choices (`{a|b|c|@hex}`).
+        if p.options.len() > 1 {
+            let pills: Vec<AnyElement> = p
+                .options
+                .iter()
+                .enumerate()
+                .map(|(oi, opt)| {
+                    let selected = oi == st.selected;
+                    let (label, swatch) = match opt {
+                        ParamOption::Literal(l) => (l.clone(), parse_color_or_name(l)),
+                        ParamOption::Input(InputKind::Color { .. }) => {
+                            let c = parse_color(&st.values[oi])
+                                .unwrap_or_else(|| b.color_picker.rgba());
+                            ("Custom".into(), Some(c))
+                        }
+                        ParamOption::Input(k) => (format!("Custom {}", k.placeholder()), None),
+                    };
+                    div()
+                        .id(SharedString::from(format!("pb-opt-{pi}-{oi}")))
+                        .px(px(9.))
+                        .py(px(4.))
+                        .rounded(px(6.))
+                        .bg(if selected {
+                            pill_bg(colors::ACCENT_BLUE())
+                        } else {
+                            colors::BG_ELEVATED()
+                        })
+                        .border_1()
+                        .border_color(if selected {
+                            colors::ACCENT_BLUE()
+                        } else {
+                            colors::BORDER_SUBTLE()
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .text_size(px(12.))
+                        .font_weight(if selected {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if selected {
+                            colors::ACCENT_BLUE()
+                        } else {
+                            colors::TEXT_SECONDARY()
+                        })
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.bg(colors::BG_HOVER()).text_color(colors::TEXT_PRIMARY())
+                        })
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            if let Some(b) = &mut this.prompt_bubble {
+                                if let Some(st) = b.states.get_mut(pi) {
+                                    st.selected = oi;
+                                }
+                            }
+                            this.sync_prompt_bubble_editor(cx);
+                            cx.notify();
+                        }))
+                        .when_some(swatch, |d, c| {
+                            d.child(
+                                div()
+                                    .size(px(10.))
+                                    .rounded(px(3.))
+                                    .bg(rgba(c.to_u32()))
+                                    .border_1()
+                                    .border_color(rgba(0xffffff38)),
+                            )
+                        })
+                        .child(label)
+                        .into_any_element()
+                })
+                .collect();
+
+            parts.push(div().flex().flex_wrap().gap(px(5.)).children(pills).into_any_element());
+        }
+
+        // Dynamic input control for the currently selected option.
+        if let Some(ParamOption::Input(kind)) = p.options.get(st.selected) {
+            let cur_val = st.values.get(st.selected).cloned().unwrap_or_default();
+            let sel = st.selected;
+            let control = match kind {
+                InputKind::Color { .. } => self.render_color_picker_body(
+                    &b.color_picker,
+                    "pb-cp",
+                    false,
+                    cx,
+                ),
+                InputKind::Text(_) => div()
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(5.))
+                    .rounded(px(6.))
+                    .bg(colors::BG_ELEVATED())
+                    .border_1()
+                    .border_color(colors::BORDER_STRONG())
+                    .text_size(px(12.5))
+                    .child(b.text_input.clone())
+                    .into_any_element(),
+                InputKind::Number => {
+                    let cur_num: f64 = cur_val.trim().parse().unwrap_or(0.0);
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .id("pb-num-dec")
+                                .size(px(26.))
+                                .rounded(px(6.))
+                                .bg(colors::BG_ELEVATED())
+                                .border_1()
+                                .border_color(colors::BORDER_SUBTLE())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(14.))
+                                .text_color(colors::TEXT_SECONDARY())
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(colors::BG_HOVER()).text_color(colors::TEXT_PRIMARY())
+                                })
+                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                    let next = fmt_num(cur_num - 1.0);
+                                    if let Some(b) = &mut this.prompt_bubble {
+                                        if let Some(st) = b.states.get_mut(pi) {
+                                            st.values[sel] = next.clone();
+                                        }
+                                        b.suppress_text_sync = true;
+                                        b.text_input.update(cx, |i, cx| i.set_value(&next, cx));
+                                        b.suppress_text_sync = false;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("−"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .px(px(8.))
+                                .py(px(4.5))
+                                .rounded(px(6.))
+                                .bg(colors::BG_ELEVATED())
+                                .border_1()
+                                .border_color(colors::BORDER_STRONG())
+                                .text_size(px(12.5))
+                                .child(b.text_input.clone()),
+                        )
+                        .child(
+                            div()
+                                .id("pb-num-inc")
+                                .size(px(26.))
+                                .rounded(px(6.))
+                                .bg(colors::BG_ELEVATED())
+                                .border_1()
+                                .border_color(colors::BORDER_SUBTLE())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(14.))
+                                .text_color(colors::TEXT_SECONDARY())
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(colors::BG_HOVER()).text_color(colors::TEXT_PRIMARY())
+                                })
+                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                    let next = fmt_num(cur_num + 1.0);
+                                    if let Some(b) = &mut this.prompt_bubble {
+                                        if let Some(st) = b.states.get_mut(pi) {
+                                            st.values[sel] = next.clone();
+                                        }
+                                        b.suppress_text_sync = true;
+                                        b.text_input.update(cx, |i, cx| i.set_value(&next, cx));
+                                        b.suppress_text_sync = false;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("+"),
+                        )
+                        .into_any_element()
+                }
+                InputKind::Range(lo, hi) => {
+                    let (lo, hi) = (*lo, *hi);
+                    let val: f64 = cur_val
+                        .trim()
+                        .parse()
+                        .unwrap_or((lo + hi) / 2.0)
+                        .clamp(lo, hi);
+                    let frac = ((val - lo) / (hi - lo).max(1e-9)).clamp(0.0, 1.0) as f32;
+                    let bounds_ref = b.range_bounds.clone();
+
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_size(px(11.))
+                                .text_color(colors::TEXT_MUTED())
+                                .child(fmt_num(lo))
+                                .child(
+                                    div()
+                                        .px(px(7.))
+                                        .py(px(1.5))
+                                        .rounded(px(5.))
+                                        .bg(pill_bg(colors::ACCENT_BLUE()))
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors::ACCENT_BLUE())
+                                        .child(fmt_num(val)),
+                                )
+                                .child(fmt_num(hi)),
+                        )
+                        .child(
+                            div()
+                                .id("pb-range-track")
+                                .w_full()
+                                .h(px(20.))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                        if let Some(b) = &mut this.prompt_bubble {
+                                            b.dragging_range = true;
+                                        }
+                                        this.update_prompt_range_from_pos(ev.position, lo, hi);
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    canvas(
+                                        move |bounds, _, _| {
+                                            *bounds_ref.borrow_mut() = bounds;
+                                            bounds
+                                        },
+                                        move |bounds, _, window, _| {
+                                            let track_h = px(5.);
+                                            let cy = bounds.origin.y + bounds.size.height / 2.0;
+                                            let track = Bounds::new(
+                                                point(bounds.origin.x, cy - track_h / 2.0),
+                                                size(bounds.size.width, track_h),
+                                            );
+                                            window.paint_quad(
+                                                fill(track, colors::BG_ACTIVE())
+                                                    .corner_radii(px(3.)),
+                                            );
+                                            let fill_w = bounds.size.width * frac;
+                                            let filled = Bounds::new(
+                                                track.origin,
+                                                size(fill_w.max(px(4.)), track_h),
+                                            );
+                                            window.paint_quad(
+                                                fill(filled, colors::ACCENT_BLUE())
+                                                    .corner_radii(px(3.)),
+                                            );
+                                            let thumb = px(13.);
+                                            let tx = bounds.origin.x
+                                                + (bounds.size.width - thumb) * frac;
+                                            let tb = Bounds::new(
+                                                point(tx, cy - thumb / 2.0),
+                                                size(thumb, thumb),
+                                            );
+                                            window.paint_quad(
+                                                fill(tb, colors::TEXT_PRIMARY())
+                                                    .corner_radii(px(7.)),
+                                            );
+                                        },
+                                    )
+                                    .size_full(),
+                                ),
+                        )
+                        .into_any_element()
+                }
+                InputKind::File => div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px(px(8.))
+                            .py(px(4.5))
+                            .rounded(px(6.))
+                            .bg(colors::BG_ELEVATED())
+                            .border_1()
+                            .border_color(colors::BORDER_STRONG())
+                            .text_size(px(12.))
+                            .child(b.text_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("pb-browse-file")
+                            .px(px(9.))
+                            .py(px(5.))
+                            .rounded(px(6.))
+                            .bg(colors::BG_ELEVATED())
+                            .border_1()
+                            .border_color(colors::BORDER_STRONG())
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .text_size(px(11.5))
+                            .text_color(colors::TEXT_PRIMARY())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(colors::BG_HOVER()))
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                this.browse_prompt_file(cx);
+                            }))
+                            .child(icon(Icon::Folder, 12.5, colors::ACCENT_BLUE()))
+                            .child("Browse"),
+                    )
+                    .into_any_element(),
+                InputKind::Date => self.render_date_picker(b, pi, sel, &cur_val, cx),
+                InputKind::Time => self.render_time_picker(pi, sel, &cur_val, cx),
+            };
+            parts.push(control);
+        }
+
+        if parts.is_empty() {
+            None
+        } else {
+            Some(div().flex().flex_col().gap(px(8.)).children(parts).into_any_element())
+        }
+    }
+
+    fn render_date_picker(
+        &self,
+        b: &PromptBubbleState,
+        pi: usize,
+        sel: usize,
+        cur_val: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let today = today_days();
+        let selected_day = parse_date(cur_val);
+        let (y, m) = (b.cal_year, b.cal_month);
+        let first_wd = weekday(days_from_civil(y, m, 1)) as usize;
+        let dim = days_in_month(y, m);
+        let month_name = MONTHS[(m as usize).saturating_sub(1).min(11)];
+
+        let quick: [(&str, i64); 3] = [
+            ("Today", today),
+            ("Tomorrow", today + 1),
+            ("+7 days", today + 7),
+        ];
+
+        let mut cells: Vec<AnyElement> = Vec::with_capacity(42);
+        for _ in 0..first_wd {
+            cells.push(div().w(px(36.)).h(px(24.)).into_any_element());
+        }
+        for day in 1..=dim {
+            let d = days_from_civil(y, m, day);
+            let is_sel = selected_day == Some(d);
+            let is_today = d == today;
+            let formatted = format_date(d);
+            cells.push(
+                div()
+                    .id(SharedString::from(format!("pb-day-{y}-{m}-{day}")))
+                    .w(px(36.))
+                    .h(px(24.))
+                    .rounded(px(5.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.5))
+                    .when(is_sel, |el| {
+                        el.bg(colors::ACCENT_BLUE())
+                            .text_color(colors::BG_VOID())
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!is_sel && is_today, |el| {
+                        el.border_1()
+                            .border_color(colors::ACCENT_BLUE())
+                            .text_color(colors::ACCENT_BLUE())
+                    })
+                    .when(!is_sel && !is_today, |el| el.text_color(colors::TEXT_PRIMARY()))
+                    .cursor_pointer()
+                    .hover(|s| {
+                        if is_sel {
+                            s
+                        } else {
+                            s.bg(colors::BG_HOVER())
+                        }
+                    })
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        if let Some(b) = &mut this.prompt_bubble {
+                            if let Some(st) = b.states.get_mut(pi) {
+                                st.values[sel] = formatted.clone();
+                            }
+                        }
+                        cx.notify();
+                    }))
+                    .child(day.to_string())
+                    .into_any_element(),
+            );
+        }
+
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for chunk in cells.chunks(7) {
+            // Drain via index isn't possible on slice of AnyElement; build rows directly below.
+            let _ = chunk;
+        }
+        // Group cells into rows of 7
+        let mut cell_iter = cells.into_iter();
+        loop {
+            let row: Vec<AnyElement> = cell_iter.by_ref().take(7).collect();
+            if row.is_empty() {
+                break;
+            }
+            rows.push(div().flex().items_center().gap(px(2.)).children(row).into_any_element());
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            // Quick presets
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .children(quick.into_iter().map(|(lbl, d)| {
+                        let fmt = format_date(d);
+                        let active = selected_day == Some(d);
+                        div()
+                            .id(SharedString::from(format!("pb-qdate-{lbl}")))
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded(px(5.))
+                            .bg(if active {
+                                pill_bg(colors::ACCENT_BLUE())
+                            } else {
+                                colors::BG_ELEVATED()
+                            })
+                            .border_1()
+                            .border_color(if active {
+                                colors::ACCENT_BLUE()
+                            } else {
+                                colors::BORDER_SUBTLE()
+                            })
+                            .text_size(px(11.))
+                            .text_color(if active {
+                                colors::ACCENT_BLUE()
+                            } else {
+                                colors::TEXT_SECONDARY()
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(colors::BG_HOVER()))
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                let (ny, nm, _) = civil_from_days(d);
+                                if let Some(b) = &mut this.prompt_bubble {
+                                    b.cal_year = ny;
+                                    b.cal_month = nm;
+                                    if let Some(st) = b.states.get_mut(pi) {
+                                        st.values[sel] = fmt.clone();
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                            .child(lbl)
+                    })),
+            )
+            // Month header
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(2.))
+                    .child(
+                        div()
+                            .id("pb-cal-prev")
+                            .px(px(7.))
+                            .py(px(2.))
+                            .rounded(px(5.))
+                            .text_size(px(12.))
+                            .text_color(colors::TEXT_SECONDARY())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(colors::BG_HOVER()).text_color(colors::TEXT_PRIMARY()))
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                if let Some(b) = &mut this.prompt_bubble {
+                                    if b.cal_month == 1 {
+                                        b.cal_month = 12;
+                                        b.cal_year -= 1;
+                                    } else {
+                                        b.cal_month -= 1;
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                            .child("‹"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(colors::TEXT_PRIMARY())
+                            .child(format!("{month_name} {y}")),
+                    )
+                    .child(
+                        div()
+                            .id("pb-cal-next")
+                            .px(px(7.))
+                            .py(px(2.))
+                            .rounded(px(5.))
+                            .text_size(px(12.))
+                            .text_color(colors::TEXT_SECONDARY())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(colors::BG_HOVER()).text_color(colors::TEXT_PRIMARY()))
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                if let Some(b) = &mut this.prompt_bubble {
+                                    if b.cal_month == 12 {
+                                        b.cal_month = 1;
+                                        b.cal_year += 1;
+                                    } else {
+                                        b.cal_month += 1;
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                            .child("›"),
+                    ),
+            )
+            // Weekday headers
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .children(["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"].into_iter().map(|w| {
+                        div()
+                            .w(px(36.))
+                            .flex()
+                            .justify_center()
+                            .text_size(px(10.5))
+                            .text_color(colors::TEXT_MUTED())
+                            .child(w)
+                    })),
+            )
+            // Calendar rows
+            .child(div().flex().flex_col().gap(px(2.)).children(rows))
+            .into_any_element()
+    }
+
+    fn render_time_picker(
+        &self,
+        pi: usize,
+        sel: usize,
+        cur_val: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (h, m) = parse_time(cur_val).unwrap_or((9, 0));
+        let presets = ["09:00", "12:00", "15:00", "18:00", "21:00"];
+
+        let stepper = |id_prefix: &'static str,
+                       val: u32,
+                       max: u32,
+                       step: u32,
+                       is_hour: bool,
+                       cx: &mut Context<Self>| {
+            let dec = (val + max - step) % max;
+            let inc = (val + step) % max;
+            let dec_s = if is_hour {
+                format!("{dec:02}:{m:02}")
+            } else {
+                format!("{h:02}:{dec:02}")
+            };
+            let inc_s = if is_hour {
+                format!("{inc:02}:{m:02}")
+            } else {
+                format!("{h:02}:{inc:02}")
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-dec")))
+                        .size(px(24.))
+                        .rounded(px(5.))
+                        .bg(colors::BG_ELEVATED())
+                        .border_1()
+                        .border_color(colors::BORDER_SUBTLE())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(13.))
+                        .text_color(colors::TEXT_SECONDARY())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(colors::BG_HOVER()).text_color(colors::TEXT_PRIMARY()))
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            if let Some(b) = &mut this.prompt_bubble {
+                                if let Some(st) = b.states.get_mut(pi) {
+                                    st.values[sel] = dec_s.clone();
+                                }
+                            }
+                            cx.notify();
+                        }))
+                        .child("−"),
+                )
+                .child(
+                    div()
+                        .w(px(36.))
+                        .py(px(3.))
+                        .rounded(px(5.))
+                        .bg(colors::BG_ELEVATED())
+                        .border_1()
+                        .border_color(colors::BORDER_STRONG())
+                        .flex()
+                        .justify_center()
+                        .font_family(MONO_FONT)
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(colors::TEXT_PRIMARY())
+                        .child(format!("{val:02}")),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-inc")))
+                        .size(px(24.))
+                        .rounded(px(5.))
+                        .bg(colors::BG_ELEVATED())
+                        .border_1()
+                        .border_color(colors::BORDER_SUBTLE())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(13.))
+                        .text_color(colors::TEXT_SECONDARY())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(colors::BG_HOVER()).text_color(colors::TEXT_PRIMARY()))
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            if let Some(b) = &mut this.prompt_bubble {
+                                if let Some(st) = b.states.get_mut(pi) {
+                                    st.values[sel] = inc_s.clone();
+                                }
+                            }
+                            cx.notify();
+                        }))
+                        .child("+"),
+                )
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.))
+                    .child(stepper("pb-hr", h, 24, 1, true, cx))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(colors::TEXT_SECONDARY())
+                            .child(":"),
+                    )
+                    .child(stepper("pb-min", m, 60, 5, false, cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_center()
+                    .gap(px(5.))
+                    .children(presets.into_iter().map(|t| {
+                        let active = cur_val.trim() == t;
+                        div()
+                            .id(SharedString::from(format!("pb-qtime-{t}")))
+                            .px(px(7.))
+                            .py(px(2.5))
+                            .rounded(px(5.))
+                            .bg(if active {
+                                pill_bg(colors::ACCENT_BLUE())
+                            } else {
+                                colors::BG_ELEVATED()
+                            })
+                            .border_1()
+                            .border_color(if active {
+                                colors::ACCENT_BLUE()
+                            } else {
+                                colors::BORDER_SUBTLE()
+                            })
+                            .font_family(MONO_FONT)
+                            .text_size(px(11.))
+                            .text_color(if active {
+                                colors::ACCENT_BLUE()
+                            } else {
+                                colors::TEXT_SECONDARY()
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(colors::BG_HOVER()))
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                if let Some(b) = &mut this.prompt_bubble {
+                                    if let Some(st) = b.states.get_mut(pi) {
+                                        st.values[sel] = t.to_string();
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                            .child(t)
+                    })),
+            )
+            .into_any_element()
+    }
+
+    // -----------------------------------------------------------------------
+    // Rendering: Standalone Colour Bubble
+    // -----------------------------------------------------------------------
+
+    pub fn render_color_bubble(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let cb = self.color_bubble.as_ref()?;
+        let c = cb.picker.rgba();
+        let formatted = cb.picker.formatted();
+        let hsl = c.hsl_css();
+        let is_chat = matches!(cb.target, ColorBubbleTarget::ChatInput { .. });
+
+        Some(
+            deferred(
+                anchored()
+                    .position(cb.anchor)
+                    .anchor(Corner::TopLeft)
+                    .snap_to_window_with_margin(px(10.))
+                    .child(
+                        div()
+                            .id("color-bubble")
+                            .occlude()
+                            .w(px(268.))
+                            .rounded(px(12.))
+                            .bg(colors::BG_POPOVER())
+                            .border_1()
+                            .border_color(colors::BORDER_STRONG())
+                            .shadow_lg()
+                            .flex()
+                            .flex_col()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down_out(cx.listener(|this, _ev, _w, cx| {
+                                this.color_bubble = None;
+                                cx.notify();
+                            }))
+                            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
+                                let mut next_val = None;
+                                if let Some(cb) = &mut this.color_bubble {
+                                    if cb.picker.dragging.is_some() {
+                                        if ev.pressed_button == Some(MouseButton::Left) {
+                                            if cb.picker.apply_drag(ev.position, cx) {
+                                                next_val = Some(cb.picker.formatted());
+                                            }
+                                        } else {
+                                            cb.picker.dragging = None;
+                                        }
+                                    }
+                                }
+                                if let Some(v) = next_val {
+                                    this.apply_color_bubble_to_chat(&v, cx);
+                                    cx.notify();
+                                }
+                            }))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev: &MouseUpEvent, _w, _cx| {
+                                    if let Some(cb) = &mut this.color_bubble {
+                                        cb.picker.dragging = None;
+                                    }
+                                }),
+                            )
+                            // Header
+                            .child(
+                                div()
+                                    .px(px(12.))
+                                    .pt(px(9.))
+                                    .pb(px(7.))
+                                    .border_b_1()
+                                    .border_color(colors::BORDER_SUBTLE())
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(7.))
+                                            .child(
+                                                div()
+                                                    .size(px(13.))
+                                                    .rounded(px(4.))
+                                                    .bg(rgba(c.to_u32()))
+                                                    .border_1()
+                                                    .border_color(rgba(0xffffff44)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(colors::TEXT_PRIMARY())
+                                                    .child(if is_chat {
+                                                        "Edit colour"
+                                                    } else {
+                                                        "Colour"
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("cb-close")
+                                            .size(px(20.))
+                                            .rounded(px(5.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(colors::BG_HOVER()))
+                                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                this.color_bubble = None;
+                                                cx.notify();
+                                            }))
+                                            .child(icon(Icon::X, 11.5, colors::TEXT_SECONDARY())),
+                                    ),
+                            )
+                            // Picker body
+                            .child(div().p(px(10.)).child(self.render_color_picker_body(
+                                &cb.picker,
+                                "cb-cp",
+                                true,
+                                cx,
+                            )))
+                            // HSL readout + action footer
+                            .child(
+                                div()
+                                    .px(px(10.))
+                                    .py(px(8.))
+                                    .border_t_1()
+                                    .border_color(colors::BORDER_SUBTLE())
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(10.5))
+                                            .text_color(colors::TEXT_MUTED())
+                                            .child(hsl),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .child({
+                                                let copy_val = formatted.clone();
+                                                div()
+                                                    .id("cb-copy")
+                                                    .px(px(8.))
+                                                    .py(px(3.5))
+                                                    .rounded(px(5.))
+                                                    .bg(colors::BG_ELEVATED())
+                                                    .border_1()
+                                                    .border_color(colors::BORDER_SUBTLE())
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .text_size(px(11.))
+                                                    .text_color(colors::TEXT_SECONDARY())
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(colors::BG_HOVER())
+                                                            .text_color(colors::TEXT_PRIMARY())
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _ev, _w, cx| {
+                                                            this.copy_with_toast(
+                                                                copy_val.clone(),
+                                                                "colour",
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(icon(
+                                                        Icon::Copy,
+                                                        11.,
+                                                        colors::TEXT_SECONDARY(),
+                                                    ))
+                                                    .child("Copy")
+                                            })
+                                            .when(!is_chat, |d| {
+                                                let insert_val = formatted.clone();
+                                                d.child(
+                                                    div()
+                                                        .id("cb-insert")
+                                                        .px(px(8.))
+                                                        .py(px(3.5))
+                                                        .rounded(px(5.))
+                                                        .bg(colors::ACCENT_BLUE())
+                                                        .text_size(px(11.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(colors::BG_VOID())
+                                                        .cursor_pointer()
+                                                        .hover(|s| {
+                                                            s.bg(tint(colors::ACCENT_BLUE(), 0.85))
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _ev, _w, cx| {
+                                                                this.chat_input.update(
+                                                                    cx,
+                                                                    |i, cx| {
+                                                                        i.insert(&insert_val, cx)
+                                                                    },
+                                                                );
+                                                                this.color_bubble = None;
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child("Insert"),
+                                                )
+                                            }),
+                                    ),
+                            ),
+                    ),
+            )
+            .with_priority(7)
+            .into_any_element(),
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // Shared Colour Picker Widget (used by both PromptBubble and ColorBubble)
+    // -----------------------------------------------------------------------
+
+    fn render_color_picker_body(
+        &self,
+        cp: &ColorPickerState,
+        id_prefix: &'static str,
+        is_standalone: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let hue = cp.hue;
+        let sat = cp.sat;
+        let val = cp.val;
+        let alpha = cp.alpha;
+        let allow_alpha = cp.allow_alpha;
+        let cur_rgba = cp.rgba();
+        let sv_bounds = cp.sv_bounds.clone();
+        let hue_bounds = cp.hue_bounds.clone();
+        let alpha_bounds = cp.alpha_bounds.clone();
+
+        let sv_square = div()
+            .id(SharedString::from(format!("{id_prefix}-sv")))
+            .w_full()
+            .h(px(118.))
+            .rounded(px(7.))
+            .overflow_hidden()
+            .border_1()
+            .border_color(colors::BORDER_SUBTLE())
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                    this.start_color_drag(is_standalone, ColorDrag::Sv, ev.position, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        *sv_bounds.borrow_mut() = bounds;
+                        bounds
+                    },
+                    move |bounds, _, window, _| {
+                        let cols = 24usize;
+                        let rows = 14usize;
+                        let cw = bounds.size.width / cols as f32;
+                        let ch = bounds.size.height / rows as f32;
+                        for r in 0..rows {
+                            let v = 1.0 - (r as f32 + 0.5) / rows as f32;
+                            for c in 0..cols {
+                                let s = (c as f32 + 0.5) / cols as f32;
+                                let (rr, gg, bb) = hsv_to_rgb(hue, s, v);
+                                let col: Hsla =
+                                    rgba(((rr as u32) << 24) | ((gg as u32) << 16) | ((bb as u32) << 8) | 0xff).into();
+                                let cell = Bounds::new(
+                                    point(
+                                        bounds.origin.x + cw * c as f32,
+                                        bounds.origin.y + ch * r as f32,
+                                    ),
+                                    size(cw + px(0.75), ch + px(0.75)),
+                                );
+                                window.paint_quad(fill(cell, col));
+                            }
+                        }
+                        // Crisp crosshair thumb
+                        let cx_pos = bounds.origin.x + bounds.size.width * sat;
+                        let cy_pos = bounds.origin.y + bounds.size.height * (1.0 - val);
+                        let outer = px(12.);
+                        let inner = px(8.);
+                        window.paint_quad(
+                            fill(
+                                Bounds::new(
+                                    point(cx_pos - outer / 2.0, cy_pos - outer / 2.0),
+                                    size(outer, outer),
+                                ),
+                                rgba(0x000000aa),
+                            )
+                            .corner_radii(px(6.)),
+                        );
+                        window.paint_quad(
+                            fill(
+                                Bounds::new(
+                                    point(cx_pos - inner / 2.0, cy_pos - inner / 2.0),
+                                    size(inner, inner),
+                                ),
+                                rgba(0xffffffff),
+                            )
+                            .corner_radii(px(4.)),
+                        );
+                    },
+                )
+                .size_full(),
+            );
+
+        let hue_bar = div()
+            .id(SharedString::from(format!("{id_prefix}-hue")))
+            .w_full()
+            .h(px(14.))
+            .rounded(px(7.))
+            .overflow_hidden()
+            .border_1()
+            .border_color(colors::BORDER_SUBTLE())
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                    this.start_color_drag(is_standalone, ColorDrag::Hue, ev.position, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        *hue_bounds.borrow_mut() = bounds;
+                        bounds
+                    },
+                    move |bounds, _, window, _| {
+                        let segs = 36usize;
+                        let sw = bounds.size.width / segs as f32;
+                        for i in 0..segs {
+                            let h = (i as f32 + 0.5) / segs as f32 * 360.0;
+                            let (rr, gg, bb) = hsv_to_rgb(h, 1.0, 1.0);
+                            let col: Hsla =
+                                rgba(((rr as u32) << 24) | ((gg as u32) << 16) | ((bb as u32) << 8) | 0xff).into();
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(bounds.origin.x + sw * i as f32, bounds.origin.y),
+                                    size(sw + px(0.75), bounds.size.height),
+                                ),
+                                col,
+                            ));
+                        }
+                        let frac = (hue / 360.0).clamp(0.0, 1.0);
+                        let tw = px(6.);
+                        let tx = bounds.origin.x + (bounds.size.width - tw) * frac;
+                        window.paint_quad(
+                            fill(
+                                Bounds::new(point(tx, bounds.origin.y), size(tw, bounds.size.height)),
+                                rgba(0xffffffff),
+                            )
+                            .corner_radii(px(3.)),
+                        );
+                    },
+                )
+                .size_full(),
+            );
+
+        let alpha_bar = allow_alpha.then(|| {
+            let (rr, gg, bb) = hsv_to_rgb(hue, sat, val);
+            div()
+                .id(SharedString::from(format!("{id_prefix}-alpha")))
+                .w_full()
+                .h(px(14.))
+                .rounded(px(7.))
+                .overflow_hidden()
+                .border_1()
+                .border_color(colors::BORDER_SUBTLE())
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                        this.start_color_drag(is_standalone, ColorDrag::Alpha, ev.position, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            *alpha_bounds.borrow_mut() = bounds;
+                            bounds
+                        },
+                        move |bounds, _, window, _| {
+                            // Checkerboard backdrop
+                            let sq = px(7.);
+                            let cols = (f32::from(bounds.size.width) / 7.0).ceil() as usize;
+                            for r in 0..2 {
+                                for c in 0..cols {
+                                    let light = (r + c) % 2 == 0;
+                                    let bg = if light { rgba(0x3a3a40ff) } else { rgba(0x1f1f24ff) };
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(
+                                                bounds.origin.x + sq * c as f32,
+                                                bounds.origin.y + sq * r as f32,
+                                            ),
+                                            size(sq, sq),
+                                        ),
+                                        bg,
+                                    ));
+                                }
+                            }
+                            // Alpha gradient overlay
+                            let segs = 24usize;
+                            let sw = bounds.size.width / segs as f32;
+                            for i in 0..segs {
+                                let a = ((i as f32 + 0.5) / segs as f32 * 255.0).round() as u32;
+                                let col: Hsla =
+                                    rgba(((rr as u32) << 24) | ((gg as u32) << 16) | ((bb as u32) << 8) | a).into();
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(bounds.origin.x + sw * i as f32, bounds.origin.y),
+                                        size(sw + px(0.75), bounds.size.height),
+                                    ),
+                                    col,
+                                ));
+                            }
+                            let tw = px(6.);
+                            let tx = bounds.origin.x + (bounds.size.width - tw) * alpha.clamp(0.0, 1.0);
+                            window.paint_quad(
+                                fill(
+                                    Bounds::new(
+                                        point(tx, bounds.origin.y),
+                                        size(tw, bounds.size.height),
+                                    ),
+                                    rgba(0xffffffff),
+                                )
+                                .corner_radii(px(3.)),
+                            );
+                        },
+                    )
+                    .size_full(),
+                )
+        });
+
+        let presets_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(3.))
+            .children(PRESET_COLORS.iter().enumerate().map(|(i, &u)| {
+                let c = Rgba8 {
+                    r: ((u >> 24) & 0xff) as u8,
+                    g: ((u >> 16) & 0xff) as u8,
+                    b: ((u >> 8) & 0xff) as u8,
+                    a: 1.0,
+                };
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-pre-{i}")))
+                    .size(px(15.))
+                    .rounded(px(4.))
+                    .bg(rgba(u))
+                    .border_1()
+                    .border_color(rgba(0xffffff28))
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(rgba(0xffffffff)))
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        this.pick_preset_color(is_standalone, c, cx);
+                    }))
+            }));
+
+        let fmt_label = match cp.format {
+            ColorFormat::Hex => "HEX",
+            ColorFormat::Rgba => "RGBA",
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(sv_square)
+            .child(hue_bar)
+            .children(alpha_bar)
+            .child(presets_row)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .size(px(26.))
+                            .flex_shrink_0()
+                            .rounded(px(6.))
+                            .bg(rgba(cur_rgba.to_u32()))
+                            .border_1()
+                            .border_color(rgba(0xffffff40)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px(px(7.))
+                            .py(px(3.5))
+                            .rounded(px(6.))
+                            .bg(colors::BG_ELEVATED())
+                            .border_1()
+                            .border_color(colors::BORDER_STRONG())
+                            .font_family(MONO_FONT)
+                            .text_size(px(11.5))
+                            .child(cp.text_input.clone()),
+                    )
+                    .when(allow_alpha, |d| {
+                        d.child(
+                            div()
+                                .id(SharedString::from(format!("{id_prefix}-fmt")))
+                                .px(px(7.))
+                                .py(px(4.))
+                                .rounded(px(5.))
+                                .bg(colors::BG_ELEVATED())
+                                .border_1()
+                                .border_color(colors::BORDER_SUBTLE())
+                                .font_family(MONO_FONT)
+                                .text_size(px(10.5))
+                                .text_color(colors::TEXT_SECONDARY())
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(colors::BG_HOVER()).text_color(colors::TEXT_PRIMARY())
+                                })
+                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                    this.toggle_color_format(is_standalone, cx);
+                                }))
+                                .child(fmt_label),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn start_color_drag(
+        &mut self,
+        is_standalone: bool,
+        drag: ColorDrag,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if is_standalone {
+            let mut next_val = None;
+            if let Some(cb) = &mut self.color_bubble {
+                cb.picker.dragging = Some(drag);
+                if cb.picker.apply_drag(pos, cx) {
+                    next_val = Some(cb.picker.formatted());
+                }
+            }
+            if let Some(v) = next_val {
+                self.apply_color_bubble_to_chat(&v, cx);
+            }
+        } else if let Some(b) = &mut self.prompt_bubble {
+            b.color_picker.dragging = Some(drag);
+            if b.color_picker.apply_drag(pos, cx) {
+                let formatted = b.color_picker.formatted();
+                let pi = b.active_param;
+                if let Some(st) = b.states.get_mut(pi) {
+                    let sel = st.selected;
+                    if let Some(slot) = st.values.get_mut(sel) {
+                        *slot = formatted;
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn pick_preset_color(&mut self, is_standalone: bool, c: Rgba8, cx: &mut Context<Self>) {
+        if is_standalone {
+            let mut next_val = None;
+            if let Some(cb) = &mut self.color_bubble {
+                cb.picker.set_from_rgba(c, cx);
+                next_val = Some(cb.picker.formatted());
+            }
+            if let Some(v) = next_val {
+                self.apply_color_bubble_to_chat(&v, cx);
+            }
+        } else if let Some(b) = &mut self.prompt_bubble {
+            b.color_picker.set_from_rgba(c, cx);
+            let formatted = b.color_picker.formatted();
+            let pi = b.active_param;
+            if let Some(st) = b.states.get_mut(pi) {
+                let sel = st.selected;
+                if let Some(slot) = st.values.get_mut(sel) {
+                    *slot = formatted;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_color_format(&mut self, is_standalone: bool, cx: &mut Context<Self>) {
+        if is_standalone {
+            let mut next_val = None;
+            if let Some(cb) = &mut self.color_bubble {
+                cb.picker.format = match cb.picker.format {
+                    ColorFormat::Hex => ColorFormat::Rgba,
+                    ColorFormat::Rgba => ColorFormat::Hex,
+                };
+                cb.picker.sync_text_from_hsv(cx);
+                next_val = Some(cb.picker.formatted());
+            }
+            if let Some(v) = next_val {
+                self.apply_color_bubble_to_chat(&v, cx);
+            }
+        } else if let Some(b) = &mut self.prompt_bubble {
+            b.color_picker.format = match b.color_picker.format {
+                ColorFormat::Hex => ColorFormat::Rgba,
+                ColorFormat::Rgba => ColorFormat::Hex,
+            };
+            b.color_picker.sync_text_from_hsv(cx);
+            let formatted = b.color_picker.formatted();
+            let pi = b.active_param;
+            if let Some(st) = b.states.get_mut(pi) {
+                let sel = st.selected;
+                if let Some(slot) = st.values.get_mut(sel) {
+                    *slot = formatted;
+                }
+            }
+        }
+        cx.notify();
+    }
+}
