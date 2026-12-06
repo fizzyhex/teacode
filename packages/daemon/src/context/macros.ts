@@ -18,7 +18,7 @@ export interface MacroDefinition {
   resolve(ctx: MacroResolveContext): string | null | Promise<string | null>;
 }
 
-const MACRO_TOKEN_RE = /(^|[\s(["'])\$([A-Za-z][A-Za-z0-9_-]*)/g;
+const MACRO_TOKEN_RE = /(^|[\s(["'])\$([A-Za-z][A-Za-z0-9_:-]*)/g;
 
 export class MacroRegistry {
   private readonly definitions = new Map<string, MacroDefinition>();
@@ -44,25 +44,36 @@ export class MacroRegistry {
       name: d.name,
       aliases: d.aliases,
       description: d.description,
+      kind: "builtin",
     }));
   }
 
-  find(token: string): MacroDefinition | undefined {
-    return this.aliasLookup.get(token.toLowerCase());
+  find(token: string, extra?: readonly MacroDefinition[]): MacroDefinition | undefined {
+    const key = token.toLowerCase();
+    const builtIn = this.aliasLookup.get(key);
+    if (builtIn) return builtIn;
+    if (extra) {
+      for (const def of extra) {
+        if (def.name.toLowerCase() === key || def.aliases.some((a) => a.toLowerCase() === key)) {
+          return def;
+        }
+      }
+    }
+    return undefined;
   }
 
   /**
    * Returns deduplicated recognized macro definitions referenced in `text`
    * via `$name` or `$alias`, in order of first appearance.
    */
-  extractMacros(text: string): MacroDefinition[] {
+  extractMacros(text: string, extra?: readonly MacroDefinition[]): MacroDefinition[] {
     const found: MacroDefinition[] = [];
     const seen = new Set<string>();
     MACRO_TOKEN_RE.lastIndex = 0;
     let match: RegExpExecArray | null;
     while ((match = MACRO_TOKEN_RE.exec(text)) !== null) {
       const token = match[2]!;
-      const def = this.find(token);
+      const def = this.find(token, extra);
       if (def && !seen.has(def.id)) {
         seen.add(def.id);
         found.push(def);
@@ -76,9 +87,9 @@ export class MacroRegistry {
    * reads naturally to the model (e.g. `with interesting $tuneables.` ->
    * `with interesting tuneables.`), leaving unknown `$VARS` untouched.
    */
-  stripMacroPrefixes(text: string): string {
+  stripMacroPrefixes(text: string, extra?: readonly MacroDefinition[]): string {
     return text.replace(MACRO_TOKEN_RE, (full, prefix: string, token: string) => {
-      if (!this.find(token)) return full;
+      if (!this.find(token, extra)) return full;
       return `${prefix}${token}`;
     });
   }
@@ -91,8 +102,9 @@ export class MacroRegistry {
     text: string,
     alreadyInjected: ReadonlySet<string>,
     ctx: MacroResolveContext,
+    extra?: readonly MacroDefinition[],
   ): Promise<{ notes: string[]; newlyInjectedIds: string[] }> {
-    const macros = this.extractMacros(text);
+    const macros = this.extractMacros(text, extra);
     const notes: string[] = [];
     const newlyInjectedIds: string[] = [];
 

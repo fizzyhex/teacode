@@ -9,6 +9,7 @@ import type {
   BrowserTabInfo,
   CacheStats,
   DaemonEvent,
+  MacroInfo,
   MediaAttachment,
   MediaAttachmentInput,
   MediaKind,
@@ -22,7 +23,7 @@ import type {
   UsageLimit,
 } from "@teacode/protocol";
 import { SessionStore } from "../storage/session-store.ts";
-import { getSessionTmpDir, toDisplayPath } from "../storage/paths.ts";
+import { getSessionTmpDir, resolveCwd, toDisplayPath } from "../storage/paths.ts";
 import { SectionWatcher } from "../watcher/section-watcher.ts";
 import { ModelRegistry } from "../models/registry.ts";
 import {
@@ -33,7 +34,8 @@ import {
 import { isResearcherModelRef, resolveResearcherTarget } from "../models/researcher.ts";
 import type { ResearchBackendKind, ToolResultMedia } from "../models/types.ts";
 import { buildMessagesFromLog, buildToolDefinitions } from "../context/prompt-builder.ts";
-import { MacroRegistry } from "../context/macros.ts";
+import { MacroRegistry, type MacroDefinition } from "../context/macros.ts";
+import { SKILL_INDEX_MACRO_ID, SkillRegistry } from "../context/skills.ts";
 import { planCompaction, summarizeEntries } from "../context/compaction.ts";
 import {
   browserHelpNote,
@@ -64,6 +66,7 @@ export class SessionEngine {
   readonly store: SessionStore;
   readonly registry: ModelRegistry;
   readonly macros: MacroRegistry;
+  readonly skills: SkillRegistry;
   readonly shells: ShellManager;
   private readonly watcher: SectionWatcher;
   private readonly listeners = new Set<EventListener>();
@@ -89,10 +92,11 @@ export class SessionEngine {
   /** Debounce timestamps for user-driven browser navigation notes, keyed by tabId. */
   private readonly lastUserNavNoteAt = new Map<string, number>();
 
-  constructor(opts: { store?: SessionStore; registry?: ModelRegistry; macros?: MacroRegistry } = {}) {
+  constructor(opts: { store?: SessionStore; registry?: ModelRegistry; macros?: MacroRegistry; skills?: SkillRegistry } = {}) {
     this.store = opts.store ?? new SessionStore();
     this.registry = opts.registry ?? new ModelRegistry();
     this.macros = opts.macros ?? new MacroRegistry();
+    this.skills = opts.skills ?? new SkillRegistry({ chatRoot: this.store.paths.chatRoot });
 
     this.shells = new ShellManager(this.store, {
       onStarted: (sessionId, tool, subagentId) => {
@@ -848,6 +852,7 @@ export class SessionEngine {
         agentText,
         resolvedSub?.model.transport,
         opts.subagentId,
+        meta.cwd,
       );
       agentText = macroApplied.agentText;
       const userEntry = await this.store.appendLog(
@@ -985,6 +990,8 @@ export class SessionEngine {
       opts.text,
       agentText,
       resolvedPrimary?.model.transport,
+      undefined,
+      meta.cwd,
     );
     agentText = macroApplied.agentText;
 
@@ -1025,23 +1032,81 @@ export class SessionEngine {
     await this.runAgentLoop(opts.sessionId, { primaryMention });
   }
 
+  async listMacros(opts: { sessionId?: string; cwd?: string } = {}): Promise<MacroInfo[]> {
+    let cwd = opts.cwd;
+    if (!cwd && opts.sessionId) {
+      const meta = await this.store.loadMeta(opts.sessionId);
+      cwd = meta?.cwd;
+    }
+    const resolved = cwd ? resolveCwd(cwd) : undefined;
+    const builtIns = this.macros.list();
+    const skillMacros = await this.skills.listAsMacros(resolved);
+    return [...builtIns, ...skillMacros];
+  }
+
+  async setSkillEnabled(opts: {
+    skillId: string;
+    enabled: boolean;
+    sessionId?: string;
+    cwd?: string;
+  }): Promise<MacroInfo[]> {
+    await this.skills.setEnabled(opts.skillId, opts.enabled);
+    return this.listMacros({ sessionId: opts.sessionId, cwd: opts.cwd });
+  }
+
   private async applyMacros(
     sessionId: string,
     rawText: string,
     agentText: string,
     transport?: "pi-ai" | "agy-acp",
     subagentId?: string,
+    cwd?: string,
   ): Promise<{ agentText: string; injectedMacros?: string[] }> {
-    if (this.macros.extractMacros(rawText).length === 0) {
-      return { agentText };
-    }
-    let nextText = this.macros.stripMacroPrefixes(agentText);
+    const resolvedCwd = cwd ? resolveCwd(cwd) : undefined;
+    const discoveredSkills = await this.skills.discover(resolvedCwd);
+    const skillMacroDefs: MacroDefinition[] = discoveredSkills.map((skill) => ({
+      id: skill.id,
+      name: skill.id,
+      aliases: [],
+      description: skill.description,
+      scope: "once-per-compaction",
+      resolve: () => this.skills.formatSkillNote(skill),
+    }));
+
     const alreadyInjected = await this.store.getInjectedMacrosSinceCompaction(sessionId, subagentId);
-    const { notes, newlyInjectedIds } = await this.macros.resolveNotes(rawText, alreadyInjected, {
-      sessionId,
-      subagentId,
-      transport,
-    });
+    const matchedMacros = this.macros.extractMacros(rawText, skillMacroDefs);
+
+    let nextText =
+      matchedMacros.length > 0 ? this.macros.stripMacroPrefixes(agentText, skillMacroDefs) : agentText;
+
+    const notes: string[] = [];
+    const newlyInjectedIds: string[] = [];
+
+    if (matchedMacros.length > 0) {
+      const resolved = await this.macros.resolveNotes(
+        rawText,
+        alreadyInjected,
+        { sessionId, subagentId, transport },
+        skillMacroDefs,
+      );
+      notes.push(...resolved.notes);
+      newlyInjectedIds.push(...resolved.newlyInjectedIds);
+    }
+
+    // Context-efficient autonomous discovery: for main sessions, inject a compact
+    // name + 1-line description index of enabled skills once per compaction.
+    if (!subagentId && !alreadyInjected.has(SKILL_INDEX_MACRO_ID)) {
+      const injectedNow = new Set(newlyInjectedIds);
+      const enabledSkills = discoveredSkills.filter(
+        (s) => s.enabled && !injectedNow.has(s.id) && !alreadyInjected.has(s.id),
+      );
+      const indexNote = this.skills.formatSkillIndexNote(enabledSkills);
+      if (indexNote) {
+        notes.push(indexNote);
+        newlyInjectedIds.push(SKILL_INDEX_MACRO_ID);
+      }
+    }
+
     for (const note of notes) {
       nextText = nextText ? `${nextText}\n\n${note}` : note;
     }
@@ -2430,6 +2495,104 @@ export class SessionEngine {
     });
 
     return { ok: true, output, result: resObj };
+  }
+
+  async runSkillCommand(opts: {
+    sessionId: string;
+    subagentId?: string;
+    parentToolId?: string;
+    action: "read" | "list";
+    name?: string;
+  }): Promise<{ ok: boolean; output: string; isError?: boolean }> {
+    const meta = await this.store.loadMeta(opts.sessionId);
+    if (!meta) {
+      return { ok: false, output: `Session ${opts.sessionId} not found`, isError: true };
+    }
+    const resolvedCwd = meta.cwd ? resolveCwd(meta.cwd) : undefined;
+
+    if (opts.action === "list") {
+      const skills = await this.skills.discover(resolvedCwd);
+      const enabled = skills.filter((s) => s.enabled);
+      const output =
+        enabled.length === 0
+          ? "No skills enabled for autonomous discovery."
+          : enabled.map((s) => `- ${s.slug}: ${s.description}`).join("\n");
+      await this.reportCliToolEvent({
+        sessionId: opts.sessionId,
+        subagentId: opts.subagentId,
+        parentToolId: opts.parentToolId,
+        tool: "skill",
+        title: "skill list",
+        status: "completed",
+        detail: `${enabled.length} enabled`,
+        output,
+      });
+      return { ok: true, output };
+    }
+
+    const rawName = (opts.name ?? "").trim();
+    if (!rawName) {
+      return { ok: false, output: "Missing skill name. Usage: tc skill <name>", isError: true };
+    }
+
+    const toolId = `skill-${randomUUID().slice(0, 10)}`;
+    const startedAt = new Date().toISOString();
+    const runningInfo: ToolRunInfo = {
+      id: toolId,
+      sessionId: opts.sessionId,
+      tool: "skill",
+      title: `Read skill ${rawName.replace(/^skill:/i, "")}`,
+      status: "running",
+      parentToolId: opts.parentToolId,
+      startedAt,
+    };
+    this.emit({
+      type: "tool.started",
+      sessionId: opts.sessionId,
+      subagentId: opts.subagentId,
+      tool: runningInfo,
+    });
+
+    const skill = await this.skills.findSkill(rawName, resolvedCwd);
+    if (!skill) {
+      const errMsg = `Skill not found: ${rawName}`;
+      const failedInfo: ToolRunInfo = {
+        ...runningInfo,
+        status: "failed",
+        detail: errMsg,
+        exitCode: 1,
+        finishedAt: new Date().toISOString(),
+      };
+      await this.store.appendLog(opts.sessionId, { type: "tool_state", tool: failedInfo }, opts.subagentId);
+      this.emit({
+        type: "tool.finished",
+        sessionId: opts.sessionId,
+        subagentId: opts.subagentId,
+        tool: failedInfo,
+      });
+      return { ok: false, output: errMsg, isError: true };
+    }
+
+    const content = await this.skills.loadSkillContent(skill);
+    const output = `Skill: ${skill.slug}\nDirectory: ${skill.dirPath}\n\n${content}`;
+    const doneInfo: ToolRunInfo = {
+      ...runningInfo,
+      title: `Read skill ${skill.slug}`,
+      path: skill.filePath,
+      status: "completed",
+      detail: skill.source,
+      exitCode: 0,
+      finishedAt: new Date().toISOString(),
+    };
+    await this.store.appendLog(opts.sessionId, { type: "tool_state", tool: doneInfo }, opts.subagentId);
+    this.emit({
+      type: "tool.finished",
+      sessionId: opts.sessionId,
+      subagentId: opts.subagentId,
+      tool: doneInfo,
+    });
+
+    return { ok: true, output };
   }
 
   async shutdown(): Promise<void> {

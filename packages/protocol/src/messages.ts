@@ -74,11 +74,25 @@ export const MentionSchema = z.object({
 });
 export type Mention = z.infer<typeof MentionSchema>;
 
+export const MacroKindSchema = z.enum(["builtin", "skill"]);
+export type MacroKind = z.infer<typeof MacroKindSchema>;
+
+export const SkillSourceSchema = z.enum(["claude", "codex", "agents"]);
+export type SkillSource = z.infer<typeof SkillSourceSchema>;
+
+export const SkillScopeSchema = z.enum(["global", "project"]);
+export type SkillScope = z.infer<typeof SkillScopeSchema>;
+
 export const MacroInfoSchema = z.object({
   id: z.string(),
-  name: z.string(), // e.g. "tuneables"
+  name: z.string(), // e.g. "tuneables" or "skill:do-anything"
   aliases: z.array(z.string()).default([]), // e.g. ["tuneable"]
   description: z.string(),
+  kind: MacroKindSchema.default("builtin"),
+  enabled: z.boolean().optional(),
+  source: SkillSourceSchema.optional(),
+  scope: SkillScopeSchema.optional(),
+  skillName: z.string().optional(),
 });
 export type MacroInfo = z.infer<typeof MacroInfoSchema>;
 
@@ -354,7 +368,16 @@ export const RpcMethods = {
   "models.list": z.object({
     refresh: z.boolean().optional(),
   }),
-  "macros.list": z.object({}),
+  "macros.list": z.object({
+    sessionId: z.string().optional(),
+    cwd: z.string().optional(),
+  }),
+  "skills.setEnabled": z.object({
+    skillId: z.string(),
+    enabled: z.boolean(),
+    sessionId: z.string().optional(),
+    cwd: z.string().optional(),
+  }),
   "compaction.run": z.object({
     sessionId: z.string(),
     instructions: z.string().optional(),
