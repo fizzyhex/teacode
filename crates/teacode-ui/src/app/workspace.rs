@@ -37,7 +37,7 @@ pub(super) struct Tiling {
 /// Per-conversation-pane scroll state, so two tiled chats scroll independently.
 #[derive(Clone, Default)]
 pub(super) struct ConvScroll {
-    scroll: ScrollHandle,
+    scroll: ChatScroll,
     bar: ScrollbarState,
     smooth: SmoothScroll,
 }
@@ -282,8 +282,32 @@ impl TeaCodeApp {
     }
 
     fn conv_scroll_for(&mut self, tab: &ActiveTab) -> ConvScroll {
-        let key = format!("{}/{}", self.session_key(), tab_key(tab));
+        let key = self.conv_key(tab);
         self.conv_scrolls.entry(key).or_default().clone()
+    }
+
+    /// Identifies conversation pane `tab` of the current session: keys its
+    /// scroll state and cached rows.
+    pub(super) fn conv_key(&self, tab: &ActiveTab) -> String {
+        format!("{}/{}", self.session_key(), tab_key(tab))
+    }
+
+    /// Runs `f` with conversation pane `tab` drawn as if it were the active
+    /// tab, with its own scroll state.
+    pub(super) fn with_conv_pane<R>(&mut self, tab: &ActiveTab, f: impl FnOnce(&mut Self) -> R) -> R {
+        let saved_tab = self.active_tab.replace(tab.clone());
+        let state = self.conv_scroll_for(tab);
+        let saved = ConvScroll {
+            scroll: std::mem::replace(&mut self.chat_scroll, state.scroll),
+            bar: std::mem::replace(&mut self.chat_scrollbar, state.bar),
+            smooth: std::mem::replace(&mut self.chat_smooth, state.smooth),
+        };
+        let out = f(self);
+        self.active_tab = saved_tab;
+        self.chat_scroll = saved.scroll;
+        self.chat_scrollbar = saved.bar;
+        self.chat_smooth = saved.smooth;
+        out
     }
 
     /// Starts a pane's fold-out animation from wherever it is drawn now.
@@ -674,8 +698,10 @@ impl TeaCodeApp {
     // -----------------------------------------------------------------------
 
     pub(super) fn render_workspace(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        self.selection.borrow_mut().begin_scope(WORKSPACE_SCOPE);
         let sid = self.session_key();
         let Some(tiling) = self.tilings.get(&sid) else {
+            self.selection.borrow_mut().retain_panes(&[]);
             return div().flex_1().into_any_element();
         };
         let layout = tiling.layout.clone();
@@ -744,6 +770,17 @@ impl TeaCodeApp {
             }
             (drawn, m.closing.clone())
         };
+
+        // Conversation panes on screen: the selection keeps their rows' text;
+        // the cached rows of panes that are gone for good are dropped.
+        let live_panes: Vec<SharedString> = drawn
+            .iter()
+            .filter(|(t, _)| is_conversation(t))
+            .map(|(t, _)| SharedString::from(self.conv_key(t)))
+            .collect();
+        self.selection.borrow_mut().retain_panes(&live_panes);
+        let conv_scrolls = &self.conv_scrolls;
+        self.conv_models.borrow_mut().retain(|k, _| conv_scrolls.contains_key(k));
 
         let mut tiles: Vec<AnyElement> = Vec::with_capacity(drawn.len());
         for (tab, rect) in drawn {
@@ -823,20 +860,11 @@ impl TeaCodeApp {
     ) -> AnyElement {
         match tab {
             ActiveTab::Chat | ActiveTab::Subagent(_) => {
-                // Draw this conversation as if it were the active tab, with its own scroll state.
-                let saved_tab = self.active_tab.replace(tab.clone());
-                let state = self.conv_scroll_for(tab);
-                let saved = ConvScroll {
-                    scroll: std::mem::replace(&mut self.chat_scroll, state.scroll),
-                    bar: std::mem::replace(&mut self.chat_scrollbar, state.bar),
-                    smooth: std::mem::replace(&mut self.chat_smooth, state.smooth),
-                };
-                let view = self.render_conversation_view(cx);
-                let bar = hosts_composer.then(|| self.render_chat_bar(cx).into_any_element());
-                self.active_tab = saved_tab;
-                self.chat_scroll = saved.scroll;
-                self.chat_scrollbar = saved.bar;
-                self.chat_smooth = saved.smooth;
+                let (view, bar) = self.with_conv_pane(tab, |this| {
+                    let view = this.render_conversation_view(cx);
+                    let bar = hosts_composer.then(|| this.render_chat_bar(cx).into_any_element());
+                    (view, bar)
+                });
                 div()
                     .size_full()
                     .min_w_0()

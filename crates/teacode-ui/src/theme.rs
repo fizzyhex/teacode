@@ -10,7 +10,7 @@ use gpui::{
     canvas, deferred, div, hsla, linear_color_stop, linear_gradient, point, px, size, Animation,
     AnimationExt, BoxShadow, Bounds, DispatchPhase, ElementId, HighlightStyle, Hsla, IntoElement,
     MouseMoveEvent, PaintQuad, ParentElement, Pixels, Point, RenderImage, Rgba, SharedString,
-    Styled, StyledText, Window,
+    Render, Context, Styled, StyledText, Window,
 };
 
 pub mod colors {
@@ -261,24 +261,22 @@ pub fn shimmer_text(id: impl Into<ElementId>, text: impl Into<SharedString>, bas
 #[derive(Clone, Default)]
 pub struct GridLight(Rc<Cell<Option<Point<Pixels>>>>);
 
-/// The void backdrop: a hairline grid lit softly from above that catches the
-/// pointer's light in leaf green, plus sparse monochrome grain. `lit_from`
-/// is the top-left corner of the area where the grid is visible (panels
-/// cover the rest); the pointer only lights the grid inside it.
-pub fn backdrop_grid(light: GridLight, lit_from: Point<Pixels>) -> impl IntoElement {
+/// Spacing of the backdrop grid, shared by the grid and its pointer light.
+const GRID_STEP: f32 = 32.0;
+
+/// The void backdrop: a hairline grid lit softly from above, plus sparse
+/// monochrome grain. It depends only on its size, so it lives in its own
+/// cached view ([`BackdropGrid`]) and is redrawn only on resize; the light
+/// the pointer casts on it is a separate layer ([`PointerGlow`]).
+pub fn backdrop_grid() -> impl IntoElement {
     canvas(
         |_bounds, _window, _cx| {},
         move |bounds: Bounds<Pixels>, _, window: &mut Window, _cx| {
-            const STEP: f32 = 32.0;
-            const RADIUS: f32 = 320.0;
-            const LINE_PEAK: f32 = 0.045;
-            const NODE_PEAK: f32 = 0.1;
             let width = f32::from(bounds.size.width);
             let height = f32::from(bounds.size.height);
             let ox = f32::from(bounds.origin.x);
             let oy = f32::from(bounds.origin.y);
             let white = gpui::rgb(0xffffff);
-            let leaf = colors::ACCENT_LEAF();
 
             // Key light from above: lines are brighter near the top and sink
             // into the void toward the bottom.
@@ -294,7 +292,7 @@ pub fn backdrop_grid(light: GridLight, lit_from: Point<Pixels>) -> impl IntoElem
                     v_grad,
                     0.,
                 ));
-                x += STEP;
+                x += GRID_STEP;
             }
             let mut y = 0.0_f32;
             while y < height {
@@ -304,7 +302,7 @@ pub fn backdrop_grid(light: GridLight, lit_from: Point<Pixels>) -> impl IntoElem
                     hsla(0., 0., 1., a),
                     0.,
                 ));
-                y += STEP;
+                y += GRID_STEP;
             }
 
             // Grain.
@@ -321,6 +319,30 @@ pub fn backdrop_grid(light: GridLight, lit_from: Point<Pixels>) -> impl IntoElem
                     0.,
                 ));
             }
+        },
+    )
+    .absolute()
+    .size_full()
+}
+
+/// The pointer's leaf-green light on the backdrop grid: nearby lines catch it
+/// and nodes glint. `lit_from` is the top-left corner of the area where the
+/// grid is visible (panels cover the rest); the pointer only lights the grid
+/// inside it. Paint it in its own view ([`PointerGlow`]): pointer movement
+/// then repaints just this layer.
+pub fn pointer_glow(light: GridLight, lit_from: Point<Pixels>) -> impl IntoElement {
+    canvas(
+        |_bounds, _window, _cx| {},
+        move |bounds: Bounds<Pixels>, _, window: &mut Window, _cx| {
+            const STEP: f32 = GRID_STEP;
+            const RADIUS: f32 = 320.0;
+            const LINE_PEAK: f32 = 0.045;
+            const NODE_PEAK: f32 = 0.1;
+            let width = f32::from(bounds.size.width);
+            let height = f32::from(bounds.size.height);
+            let ox = f32::from(bounds.origin.x);
+            let oy = f32::from(bounds.origin.y);
+            let leaf = colors::ACCENT_LEAF();
 
             // Pointer light: nearby grid lines catch it, brightest at the
             // pointer and falling off with distance; nodes glint.
@@ -403,9 +425,10 @@ pub fn backdrop_grid(light: GridLight, lit_from: Point<Pixels>) -> impl IntoElem
                 }
             }
 
-            // Repaint as the pointer moves through the lit area (and once as
-            // it leaves), throttled to meaningful movement.
-            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, _| {
+            // Repaint (this view only) as the pointer moves through the lit area
+            // (and once as it leaves), throttled to meaningful movement.
+            let view = window.current_view();
+            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _window, cx| {
                 if phase != DispatchPhase::Bubble {
                     return;
                 }
@@ -417,16 +440,39 @@ pub fn backdrop_grid(light: GridLight, lit_from: Point<Pixels>) -> impl IntoElem
                 };
                 if inside && moved {
                     light.0.set(Some(ev.position));
-                    window.refresh();
+                    cx.notify(view);
                 } else if !inside && last.is_some() {
                     light.0.set(None);
-                    window.refresh();
+                    cx.notify(view);
                 }
             });
         },
     )
     .absolute()
     .size_full()
+}
+
+/// Cached view around [`backdrop_grid`].
+pub struct BackdropGrid;
+
+impl Render for BackdropGrid {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(backdrop_grid())
+    }
+}
+
+/// Cached view around [`pointer_glow`]: it repaints itself as the pointer
+/// moves, leaving every other view's cached frame alone.
+pub struct PointerGlow {
+    pub light: GridLight,
+    /// Set by the app each frame (it moves with the sidebar).
+    pub lit_from: Rc<Cell<Point<Pixels>>>,
+}
+
+impl Render for PointerGlow {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(pointer_glow(self.light.clone(), self.lit_from.get()))
+    }
 }
 
 /// Film grain scattered across the sidebar, with a faint light falling from

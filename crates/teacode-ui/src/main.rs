@@ -1,6 +1,7 @@
 mod app;
 mod automation;
 mod browser;
+mod frame_stats;
 mod highlight;
 mod icons;
 mod input;
