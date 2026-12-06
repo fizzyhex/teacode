@@ -481,6 +481,39 @@ pub fn sidebar_grain() -> impl IntoElement {
     .size_full()
 }
 
+/// A light that eases on and off. Retargeting mid-fade carries on from the
+/// current level, so rapid flips never jump.
+#[derive(Clone, Copy)]
+pub struct Fade {
+    on: bool,
+    from: f32,
+    at: std::time::Instant,
+    fade_in: Duration,
+    fade_out: Duration,
+}
+
+impl Fade {
+    pub fn new(fade_in: Duration, fade_out: Duration) -> Self {
+        Self { on: false, from: 0.0, at: std::time::Instant::now(), fade_in, fade_out }
+    }
+
+    /// The eased 0→1 level now, and whether it is still moving.
+    pub fn sample(&self) -> (f32, bool) {
+        let dur = if self.on { self.fade_in } else { self.fade_out };
+        let t = (self.at.elapsed().as_secs_f32() / dur.as_secs_f32()).min(1.0);
+        let to = if self.on { 1.0 } else { 0.0 };
+        (self.from + (to - self.from) * ease_out(t), t < 1.0)
+    }
+
+    pub fn set(&mut self, on: bool) {
+        if on != self.on {
+            self.from = self.sample().0;
+            self.on = on;
+            self.at = std::time::Instant::now();
+        }
+    }
+}
+
 /// Smooth 1→0 falloff over x in 0..1 (zero slope at both ends, so the edge
 /// of a light has no visible rim).
 fn smooth_falloff(x: f32) -> f32 {

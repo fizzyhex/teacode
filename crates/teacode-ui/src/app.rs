@@ -50,7 +50,7 @@ use crate::svg_anim::{
     rasterize_smil_svg_cancellable, rasterize_static_svg,
 };
 use crate::theme::{
-    backdrop_grid, chat_bottom_fade, colors, dither_overlay, ease_out, float_shadow, leaf_glow, mix, pill_bg, rim_light,
+    backdrop_grid, chat_bottom_fade, colors, dither_overlay, ease_out, float_shadow, Fade, leaf_glow, mix, pill_bg, rim_light,
     shimmer_text,
     sidebar_grain, tint, GridLight, MONO_FONT,
 };
@@ -376,6 +376,9 @@ struct SessionLiveState {
     active_turn_tokens: u64,
     active_turn_usage_percent: Option<f64>,
     active_turn_usage_label: Option<String>,
+    /// A message was sent and its turn hasn't finished yet. Set on send,
+    /// cleared when the turn finishes, the send fails, or the daemon drops.
+    awaiting_reply: bool,
 }
 
 pub struct TeaCodeApp {
@@ -462,8 +465,8 @@ pub struct TeaCodeApp {
     ghost_tabs: Vec<GhostTab>,
     menu_snapshot: Option<ContextMenu>,
     menu_closing: Option<(ContextMenu, Instant)>,
-    /// Composer focus transition: (focused target, level when it changed, when).
-    composer_focus: std::cell::Cell<(bool, f32, Instant)>,
+    /// The composer's leaf glow: lit while there's a draft or a reply is pending.
+    composer_glow: std::cell::Cell<Fade>,
 }
 
 impl TeaCodeApp {
@@ -643,7 +646,7 @@ impl TeaCodeApp {
             ghost_tabs: Vec::new(),
             menu_snapshot: None,
             menu_closing: None,
-            composer_focus: std::cell::Cell::new((false, 0.0, Instant::now())),
+            composer_glow: std::cell::Cell::new(Fade::new(Duration::from_millis(320), Duration::from_millis(900))),
             window_title: String::new(),
             did_initial_focus: false,
         }
@@ -996,6 +999,10 @@ impl TeaCodeApp {
                 }
                 self.connected = false;
                 self.status_error = Some(reason);
+                // No reply is coming over a dead connection.
+                for live in self.live_sessions.values_mut() {
+                    live.awaiting_reply = false;
+                }
             }
             RpcInbox::Response { tag, result } => match result {
                 Ok(val) => match tag.as_str() {
@@ -1208,6 +1215,9 @@ impl TeaCodeApp {
                 Err(err) => {
                     if let Some(run_key) = tag.strip_prefix("terminal.run:") {
                         self.running_codeblocks.remove(run_key);
+                    }
+                    if let Some(live) = tag.strip_prefix("chat.send:").and_then(|k| self.live_sessions.get_mut(k)) {
+                        live.awaiting_reply = false;
                     }
                     self.toast(err.clone(), true, cx);
                     self.status_error = Some(err);
@@ -1569,6 +1579,7 @@ impl TeaCodeApp {
                         live.active_turn_id = None;
                         live.active_turn_tokens = 0;
                         live.streaming_active = false;
+                        live.awaiting_reply = false;
                         live.streaming_sections.clear();
                         live.active_thinking.clear();
                         (s_at, e_ms, toks, u_pct, u_lbl)
@@ -2003,7 +2014,9 @@ impl TeaCodeApp {
         } else {
             params["cwd"] = json!(null);
         }
-        self.client.call("chat.send", "chat.send", params);
+        let live_key = Self::live_key(&session_id, self.active_subagent_id());
+        self.live_sessions.entry(live_key.clone()).or_default().awaiting_reply = true;
+        self.client.call(format!("chat.send:{live_key}"), "chat.send", params);
         self.chat_scroll.scroll_to_bottom();
         self.picker = None;
         self.cwd_picker = None;
@@ -6220,25 +6233,18 @@ impl TeaCodeApp {
         Some(ease_out(t))
     }
 
-    /// 0→1 how lit the composer is; eases toward its focus state, picking up
-    /// from wherever it was if focus flips mid-transition.
-    fn composer_focus_level(&self, focused: bool) -> f32 {
-        const DUR: f32 = 0.32;
-        let level = |(target, from, at): (bool, f32, Instant)| {
-            let t = (at.elapsed().as_secs_f32() / DUR).min(1.0);
-            let to = if target { 1.0 } else { 0.0 };
-            (from + (to - from) * ease_out(t), t)
-        };
-        let state = self.composer_focus.get();
-        if state.0 != focused {
-            let (now_level, _) = level(state);
-            self.composer_focus.set((focused, now_level, Instant::now()));
-        }
-        let (f, t) = level(self.composer_focus.get());
-        if t < 1.0 {
+    /// 0→1 how lit the composer is. Charged while the draft has characters,
+    /// and held after Enter until the active chat's reply has finished.
+    fn composer_glow_level(&self, has_draft: bool) -> f32 {
+        let awaiting = self.active_live().is_some_and(|l| l.awaiting_reply);
+        let mut glow = self.composer_glow.get();
+        glow.set(has_draft || awaiting);
+        self.composer_glow.set(glow);
+        let (level, moving) = glow.sample();
+        if moving {
             self.motion_live.set(true);
         }
-        f
+        level
     }
 
     /// Wraps a chat item so it drifts up and fades in on first appearance.
@@ -7189,10 +7195,9 @@ impl TeaCodeApp {
             })
     }
 
-    fn render_chat_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let focused = self.chat_input.read(cx).focus_handle.is_focused(window);
-        let lit = self.composer_focus_level(focused);
+    fn render_chat_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let draft = self.chat_input.read(cx).value().to_string();
+        let lit = self.composer_glow_level(!draft.is_empty());
         let draft_colors = find_colors(&draft);
         let mentions = self.extract_mentions_from_input(&draft);
         let can_send = !draft.trim().is_empty() || !self.pending_attachments.is_empty();
@@ -9160,7 +9165,7 @@ impl Render for TeaCodeApp {
         let sidebar_w = if self.sidebar_collapsed { 0.0 } else { SIDEBAR_W };
         let sidebar = self.render_sidebar(cx);
         let top_bar = self.render_top_bar(cx);
-        let chat_bar = chat_tab_active.then(|| self.render_chat_bar(window, cx));
+        let chat_bar = chat_tab_active.then(|| self.render_chat_bar(cx));
         if self.motion_live.get() {
             window.request_animation_frame();
         }
