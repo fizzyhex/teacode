@@ -56,6 +56,8 @@ export class DaemonRpcServer {
                 title: String(body.title ?? ""),
                 status: (body.status === "failed" || body.status === "running" ? body.status : "completed"),
                 path: typeof body.path === "string" ? body.path : undefined,
+                absolutePath: typeof body.absolutePath === "string" ? body.absolutePath : undefined,
+                existed: typeof body.existed === "boolean" ? body.existed : undefined,
                 diff: typeof body.diff === "string" ? body.diff : undefined,
                 addedLines: typeof body.addedLines === "number" ? body.addedLines : undefined,
                 removedLines: typeof body.removedLines === "number" ? body.removedLines : undefined,
@@ -76,6 +78,7 @@ export class DaemonRpcServer {
                 id: result.info.id,
                 mediaSupported: result.mediaSupported,
                 mediaHint: result.mediaHint,
+                note: result.note,
               });
             }
             if (url.pathname === "/api/notify") {

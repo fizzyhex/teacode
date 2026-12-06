@@ -42,6 +42,7 @@ import {
 } from "../context/system-prompt.ts";
 import { formatSize } from "../tools/file-tools.ts";
 import { ShellManager } from "../tools/shell.ts";
+import { resolveFilePath } from "../tools/file-tools.ts";
 import { executeWebFetch, executeWebSearch } from "../tools/web-tools.ts";
 import { executeWriteTool } from "../tools/write.ts";
 
@@ -125,6 +126,8 @@ export class SessionEngine {
     title: string;
     status: "running" | "completed" | "failed";
     path?: string;
+    absolutePath?: string;
+    existed?: boolean;
     diff?: string;
     addedLines?: number;
     removedLines?: number;
@@ -136,7 +139,7 @@ export class SessionEngine {
     mimeType?: string;
     sizeBytes?: number;
     output?: string;
-  }): Promise<{ info: ToolRunInfo; mediaSupported?: boolean; mediaHint?: string }> {
+  }): Promise<{ info: ToolRunInfo; mediaSupported?: boolean; mediaHint?: string; note?: string }> {
     const id = `tc-${randomUUID().slice(0, 8)}`;
     const tmpDir = getSessionTmpDir(this.store.paths, opts.sessionId, opts.subagentId);
     await mkdir(tmpDir, { recursive: true });
@@ -203,7 +206,23 @@ export class SessionEngine {
 
     await this.store.appendLog(opts.sessionId, { type: "tool_state", tool: info }, opts.subagentId);
     this.emit({ type: "tool.finished", sessionId: opts.sessionId, tool: info, subagentId: opts.subagentId });
-    return { info, mediaSupported, mediaHint };
+    let note: string | undefined;
+    if (
+      opts.status === "completed" &&
+      (opts.tool === "edit" || (opts.tool === "write" && opts.existed))
+    ) {
+      const targetPath = opts.absolutePath ?? (opts.path ? resolveFilePath(opts.path) : undefined);
+      if (targetPath) {
+        const claimed = await this.store.claimResponseEditTip(
+          opts.sessionId,
+          targetPath,
+          opts.subagentId,
+        );
+        if (claimed) note = claimed;
+      }
+    }
+
+    return { info, mediaSupported, mediaHint, note };
   }
 
   async notifyAgent(opts: {

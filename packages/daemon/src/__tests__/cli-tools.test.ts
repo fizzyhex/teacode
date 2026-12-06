@@ -162,6 +162,94 @@ tc user_send "Updated **demo.txt** successfully."`,
     expect(editTool.addedLines).toBe(1);
     expect(editTool.removedLines).toBe(1);
     expect(editTool.diff).toContain("+BETA_EDITED");
+    // Editing a non-response file and creating a new response via user_send must not emit the response edit tip
+    expect(chainRes.outputForAgent).not.toContain("the user can see your edits reflected immediately");
+  });
+
+  test("advises the agent once when editing a response file for the first time via tc edit", async () => {
+    const session = await engine.createSession({ cwd: root });
+    const section = await engine.store.writeSection(session.id, "# Plan\n- [ ] Step 1\n- [ ] Step 2\n");
+    const responsePath = section.path.replace(/\\/g, "/");
+    const expectedDisplayPath = `~/.chat/${session.id}/response-00001.md`;
+
+    // User checkbox toggle should NOT consume or emit the tip
+    await engine.toggleCheckbox(session.id, section.path, 1, true);
+    expect(await engine.store.hasResponseEditTipBeenSent(session.id)).toBe(false);
+
+    // First agent edit via tc edit -> emits exact advice note
+    const firstEdit = await engine.shells.runShell({
+      sessionId: session.id,
+      command: `tc edit "${responsePath}" --old "- [ ] Step 2" --new "- [x] Step 2"`,
+      yieldSeconds: 10,
+      title: "Check off Step 2",
+      cwd: root,
+    });
+    expect(firstEdit.tool.status).toBe("completed");
+    expect(firstEdit.outputForAgent).toContain(
+      `Success - the user can see your edits reflected immediately! Rather than re-typing response-00001.md, you can inline it in future responses like this:\n\n\`\`\`md\n![][${expectedDisplayPath}]\n\`\`\``,
+    );
+    // Ensure it was emitted only once (not duplicated by ShellManager fallback)
+    expect(
+      firstEdit.outputForAgent.split("Success - the user can see your edits reflected immediately!").length - 1,
+    ).toBe(1);
+
+    // Second agent edit -> should NOT emit the advice note again
+    const secondEdit = await engine.shells.runShell({
+      sessionId: session.id,
+      command: `tc edit "${responsePath}" --old "# Plan" --new "# Updated Plan"`,
+      yieldSeconds: 10,
+      title: "Rename heading",
+      cwd: root,
+    });
+    expect(secondEdit.tool.status).toBe("completed");
+    expect(secondEdit.outputForAgent).not.toContain("the user can see your edits reflected immediately");
+  });
+
+  test("advises the agent once when overwriting an existing response via tc write or editing via raw bash", async () => {
+    // 1. Overwrite via tc write
+    const s1 = await engine.createSession({ cwd: root });
+    const sec1 = await engine.store.writeSection(s1.id, "Original response\n");
+    const p1 = sec1.path.replace(/\\/g, "/");
+
+    const writeRes = await engine.shells.runShell({
+      sessionId: s1.id,
+      command: `tc write "${p1}" -c "Rewritten response\n"`,
+      yieldSeconds: 10,
+      title: "Overwrite response",
+      cwd: root,
+    });
+    expect(writeRes.tool.status).toBe("completed");
+    expect(writeRes.outputForAgent).toContain(
+      `Success - the user can see your edits reflected immediately! Rather than re-typing response-00001.md, you can inline it in future responses like this:\n\n\`\`\`md\n![][~/.chat/${s1.id}/response-00001.md]\n\`\`\``,
+    );
+
+    // 2. Direct bash modification (without tc edit / tc write)
+    const s2 = await engine.createSession({ cwd: root });
+    const sec2 = await engine.store.writeSection(s2.id, "Initial notes\n");
+    const p2 = sec2.path.replace(/\\/g, "/");
+
+    const bashEdit1 = await engine.shells.runShell({
+      sessionId: s2.id,
+      command: `printf "Appended line\\n" >> "${p2}"`,
+      yieldSeconds: 10,
+      title: "Append to response via bash",
+      cwd: root,
+    });
+    expect(bashEdit1.tool.status).toBe("completed");
+    expect(bashEdit1.outputForAgent).toContain(
+      `Success - the user can see your edits reflected immediately! Rather than re-typing response-00001.md, you can inline it in future responses like this:\n\n\`\`\`md\n![][~/.chat/${s2.id}/response-00001.md]\n\`\`\``,
+    );
+
+    // Second bash edit does not repeat the tip
+    const bashEdit2 = await engine.shells.runShell({
+      sessionId: s2.id,
+      command: `printf "Another line\\n" >> "${p2}"`,
+      yieldSeconds: 10,
+      title: "Append again via bash",
+      cwd: root,
+    });
+    expect(bashEdit2.tool.status).toBe("completed");
+    expect(bashEdit2.outputForAgent).not.toContain("the user can see your edits reflected immediately");
   });
 
   test("expands explicit @ mentions (including numbered @Gemini #2) into <AGENT model=..., effort=...>", () => {

@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { access } from "node:fs/promises";
 import { basename } from "node:path";
 import { DELEGATE_HELP } from "../context/system-prompt.ts";
 import {
@@ -7,6 +8,7 @@ import {
   executeWriteFile,
   formatSize,
   parseEditBlocks,
+  resolveFilePath,
   type EditReplacementInput,
 } from "./file-tools.ts";
 
@@ -267,10 +269,11 @@ async function cmdEdit(args: string[]): Promise<void> {
     const res = await executeEditFile({ path: filePath, edits });
     const summary = `Edited ${filePath} (+${res.addedLines} -${res.removedLines})`;
     const output = res.diff ? `${summary}\n${res.diff}` : summary;
-    await postDaemon("/api/tool-event", {
+    const eventRes = await postDaemon("/api/tool-event", {
       tool: "edit",
       title: basename(filePath),
       path: filePath,
+      absolutePath: res.absolutePath,
       status: "completed",
       diff: res.diff,
       addedLines: res.addedLines,
@@ -278,7 +281,8 @@ async function cmdEdit(args: string[]): Promise<void> {
       detail: `+${res.addedLines} -${res.removedLines}`,
       output,
     });
-    console.log(output);
+    const note = eventRes && typeof eventRes.note === "string" ? eventRes.note : "";
+    console.log(note ? `${output}\n\n${note}` : output);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     await postDaemon("/api/tool-event", {
@@ -326,17 +330,24 @@ async function cmdWrite(args: string[]): Promise<void> {
   }
 
   try {
+    const existed = await access(resolveFilePath(filePath)).then(
+      () => true,
+      () => false,
+    );
     const res = await executeWriteFile({ path: filePath, content });
-    await postDaemon("/api/tool-event", {
+    const eventRes = await postDaemon("/api/tool-event", {
       tool: "write",
       title: basename(filePath),
       path: filePath,
+      absolutePath: res.absolutePath,
+      existed,
       status: "completed",
       addedLines: res.lines,
       detail: `${res.lines} lines (${formatSize(res.bytes)})`,
       output: res.outputText,
     });
-    console.log(res.outputText);
+    const note = eventRes && typeof eventRes.note === "string" ? eventRes.note : "";
+    console.log(note ? `${res.outputText}\n\n${note}` : res.outputText);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     await postDaemon("/api/tool-event", {
