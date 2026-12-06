@@ -10,6 +10,8 @@
 //!   move <x> <y>
 //!   click <x> <y> [left|right] [count]
 //!   drag <x1> <y1> <x2> <y2>
+//!   press <x> <y>             (left button down and held: later `move`s drag)
+//!   release <x> <y>           (left button up)
 //!   scroll <x> <y> <notches>  (mouse wheel; positive = up, one notch = 120)
 //!   type <text...>            (each char dispatched as a keystroke)
 //!   key <keystroke>           (gpui syntax, e.g. `enter`, `ctrl-a`, `shift-enter`)
@@ -33,6 +35,7 @@ pub fn spawn_if_requested(window: AnyWindowHandle, cx: &gpui::App) {
 
 async fn run(window: AnyWindowHandle, script: String, cx: &mut AsyncApp) {
     let mut mouse: Point<Pixels> = point(px(0.), px(0.));
+    let mut held: Option<MouseButton> = None;
     let lines: Vec<String> = script.lines().map(|s| s.to_string()).collect();
     for (lineno, raw) in lines.iter().enumerate() {
         let line = raw.split('#').next().unwrap_or("").trim();
@@ -46,7 +49,19 @@ async fn run(window: AnyWindowHandle, script: String, cx: &mut AsyncApp) {
             "wait" => sleep(cx, num(0) as u64).await,
             "move" => {
                 let to = point(px(num(0)), px(num(1)));
-                move_to(window, cx, &mut mouse, to, None, 6).await;
+                move_to(window, cx, &mut mouse, to, held, 10).await;
+            }
+            "press" => {
+                let to = point(px(num(0)), px(num(1)));
+                move_to(window, cx, &mut mouse, to, None, 4).await;
+                press(window, cx, to, MouseButton::Left, 1, true);
+                held = Some(MouseButton::Left);
+            }
+            "release" => {
+                let to = point(px(num(0)), px(num(1)));
+                move_to(window, cx, &mut mouse, to, held, 4).await;
+                press(window, cx, to, MouseButton::Left, 1, false);
+                held = None;
             }
             "click" => {
                 let to = point(px(num(0)), px(num(1)));

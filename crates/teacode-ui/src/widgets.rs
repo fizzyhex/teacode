@@ -7,7 +7,7 @@ use gpui::{
     canvas, fill, point, px, size, AnyElement, AnyView, App, AppContext, Bounds, Context,
     CursorStyle, DispatchPhase, Div, ElementId, HitboxBehavior, Hsla, InteractiveElement,
     Interactivity, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Stateful,
+    ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement, StyleRefinement, Styled, Window,
 };
 
@@ -57,6 +57,23 @@ pub fn tooltip(
         let text = text.clone();
         cx.new(|_| Tooltip { text, hint: hint.map(SharedString::from) }).into()
     }
+}
+
+/// Places a drag preview relative to the pointer, independent of the source.
+///
+/// GPUI draws a drag view at `pointer - grab`, where `grab` is where the
+/// pointer sat inside the *source* element when the drag threshold was
+/// crossed. A preview smaller than its source (an image card, a pane grip),
+/// or a fast first move, would otherwise leave the chip floating far from the
+/// cursor. Wrapping the preview in this shifts it so the pointer lands at
+/// `anchor` inside the preview instead (anchor may be negative to sit the
+/// preview below-right of the pointer, like an OS drag badge).
+pub fn drag_anchored(grab: Point<Pixels>, anchor: Point<Pixels>, preview: impl IntoElement) -> impl IntoElement {
+    gpui::div()
+        .relative()
+        .left(grab.x - anchor.x)
+        .top(grab.y - anchor.y)
+        .child(preview)
 }
 
 /// Grab offset of an in-progress thumb drag, shared across frames.

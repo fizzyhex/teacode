@@ -12,11 +12,12 @@ mod protocol;
 mod rpc;
 mod selection;
 mod svg_anim;
+mod tiles;
 mod theme;
 mod util;
 mod widgets;
 
-use gpui::{px, size, AppContext, Bounds, WindowBounds, WindowOptions};
+use gpui::{point, px, size, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions};
 
 use crate::app::TeaCodeApp;
 
@@ -29,6 +30,13 @@ fn main() {
         let window = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // teacode draws its own title bar (tabs, status, window controls).
+                titlebar: Some(TitlebarOptions {
+                    title: Some("teacode".into()),
+                    appears_transparent: app::CUSTOM_CHROME,
+                    traffic_light_position: Some(point(px(14.0), px(13.0))),
+                }),
+                window_min_size: Some(size(px(720.0), px(480.0))),
                 ..Default::default()
             },
             move |_window, cx| cx.new(|cx| TeaCodeApp::new(daemon_url.clone(), cx)),
