@@ -20,9 +20,11 @@ use gpui::{
 };
 use serde_json::json;
 
-use crate::browser::{
-    capture_webview_png, create_browser_pane, encode_frames_to_video, BrowserIpcEvent, BrowserPane,
-};
+#[cfg(target_os = "windows")]
+use crate::browser::{build_raw_browser_webview, create_browser_pane_from_webview};
+#[cfg(not(target_os = "windows"))]
+use crate::browser::create_browser_pane;
+use crate::browser::{capture_webview_png, encode_frames_to_video, BrowserIpcEvent, BrowserPane};
 use crate::highlight::{color_for_highlight, highlight_code, HighlightSpan};
 use crate::icons::{icon, Icon};
 use crate::input::{active_mention_query_for_models, media_token_ranges, mention_ranges, TextInput, TextInputEvent};
@@ -2633,6 +2635,77 @@ impl TeaCodeApp {
         }
     }
 
+    fn attach_browser_pane(
+        &mut self,
+        pane: BrowserPane,
+        viewport: Option<(u32, u32)>,
+        ephemeral: bool,
+        focus: bool,
+        request_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let bid = pane.id.clone();
+        let sid = pane.session_id.clone();
+        let tab_id = pane.tab_id();
+        let addr = pane.address_input.clone();
+        let bid_sub = bid.clone();
+        cx.subscribe(&addr, move |this, _input, ev, cx| {
+            if let TextInputEvent::Submit(val) = ev {
+                let target = val.trim().to_string();
+                if !target.is_empty() {
+                    if let Some(b) = this.browsers.iter_mut().find(|b| b.id == bid_sub) {
+                        b.navigate(&target, false, cx);
+                        cx.notify();
+                    }
+                }
+            }
+        })
+        .detach();
+
+        let info = BrowserTabInfo {
+            id: pane.id.clone(),
+            tab_id: tab_id.clone(),
+            session_id: sid.clone(),
+            title: pane.title.clone(),
+            url: pane.url.clone(),
+            width: viewport.map(|(w, _)| w),
+            height: viewport.map(|(_, h)| h),
+            ephemeral: Some(ephemeral),
+            paused: Some(false),
+            created_at: pane.created_at.clone(),
+        };
+
+        let res_url = pane.url.clone();
+        let res_title = pane.title.clone();
+        self.browsers.push(pane);
+        if focus {
+            self.active_tab = Some(ActiveTab::Browser(bid.clone()));
+        }
+        if !sid.is_empty() {
+            self.client.call(
+                "browser.opened",
+                "browser.opened",
+                json!({ "sessionId": sid, "browser": info }),
+            );
+        }
+        self.send_browser_cmd_result(
+            request_id,
+            true,
+            Some(json!({
+                "id": bid,
+                "tabId": tab_id,
+                "url": res_url,
+                "title": res_title,
+                "width": viewport.map(|(w, _)| w),
+                "height": viewport.map(|(_, h)| h),
+                "ephemeral": ephemeral,
+                "output": format!("Opened browser tab {} ({})", tab_id, res_url),
+            })),
+            None,
+        );
+        cx.notify();
+    }
+
     fn process_pending_browser_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.pending_browser_commands.is_empty() {
             return;
@@ -2664,75 +2737,81 @@ impl TeaCodeApp {
                         cmd.session_id.clone()
                     };
                     let created_at = now_iso_utc();
+
+                    #[cfg(target_os = "windows")]
+                    {
+                        let window_handle = window.window_handle();
+                        let raw_parent =
+                            match raw_window_handle::HasWindowHandle::window_handle(&*window) {
+                                Ok(h) => h.as_raw(),
+                                Err(e) => {
+                                    self.send_browser_cmd_result(
+                                        &cmd.request_id,
+                                        false,
+                                        None,
+                                        Some(format!("Failed to get parent window handle: {e}")),
+                                    );
+                                    continue;
+                                }
+                            };
+                        let url_owned = url.to_string();
+                        let req_id = cmd.request_id.clone();
+                        cx.spawn(async move |this, cx| {
+                            // Build WebView2 on the main UI thread without holding a GPUI App
+                            // borrow, since wry's wait_with_pump pumps Win32 messages re-entrantly.
+                            let built = build_raw_browser_webview(&url_owned, ephemeral, raw_parent);
+                            match built {
+                                Ok((raw_webview, ipc_rx, normalized_url)) => {
+                                    let _ = cx.update_window(window_handle, |_, window, cx| {
+                                        let _ = this.update(cx, |app, cx| {
+                                            let pane = create_browser_pane_from_webview(
+                                                bid,
+                                                sid,
+                                                normalized_url,
+                                                title,
+                                                viewport,
+                                                ephemeral,
+                                                created_at,
+                                                raw_webview,
+                                                ipc_rx,
+                                                window,
+                                                cx,
+                                            );
+                                            app.attach_browser_pane(
+                                                pane, viewport, ephemeral, focus, &req_id, cx,
+                                            );
+                                        });
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = this.update(cx, |app, _| {
+                                        app.send_browser_cmd_result(
+                                            &req_id,
+                                            false,
+                                            None,
+                                            Some(format!("Failed to create browser tab: {e}")),
+                                        );
+                                    });
+                                }
+                            }
+                        })
+                        .detach();
+                    }
+
+                    #[cfg(not(target_os = "windows"))]
                     match create_browser_pane(
-                        bid.clone(),
-                        sid.clone(),
+                        bid,
+                        sid,
                         url,
                         title,
                         viewport,
                         ephemeral,
-                        created_at.clone(),
+                        created_at,
                         window,
                         cx,
                     ) {
                         Ok(pane) => {
-                            let tab_id = pane.tab_id();
-                            let addr = pane.address_input.clone();
-                            let bid_sub = bid.clone();
-                            cx.subscribe(&addr, move |this, _input, ev, cx| {
-                                if let TextInputEvent::Submit(val) = ev {
-                                    let target = val.trim().to_string();
-                                    if !target.is_empty() {
-                                        if let Some(b) = this.browsers.iter_mut().find(|b| b.id == bid_sub) {
-                                            b.navigate(&target, false, cx);
-                                            cx.notify();
-                                        }
-                                    }
-                                }
-                            })
-                            .detach();
-
-                            let info = BrowserTabInfo {
-                                id: pane.id.clone(),
-                                tab_id: tab_id.clone(),
-                                session_id: sid.clone(),
-                                title: pane.title.clone(),
-                                url: pane.url.clone(),
-                                width: viewport.map(|(w, _)| w),
-                                height: viewport.map(|(_, h)| h),
-                                ephemeral: Some(ephemeral),
-                                paused: Some(false),
-                                created_at,
-                            };
-
-                            let res_url = pane.url.clone();
-                            let res_title = pane.title.clone();
-                            self.browsers.push(pane);
-                            if focus {
-                                self.active_tab = Some(ActiveTab::Browser(bid.clone()));
-                            }
-                            if !sid.is_empty() {
-                                self.client.call(
-                                    "browser.opened",
-                                    "browser.opened",
-                                    json!({ "sessionId": sid, "browser": info }),
-                                );
-                            }
-                            self.send_browser_cmd_result(
-                                &cmd.request_id,
-                                true,
-                                Some(json!({
-                                    "id": bid,
-                                    "tabId": tab_id,
-                                    "url": res_url,
-                                    "title": res_title,
-                                    "width": viewport.map(|(w, _)| w),
-                                    "height": viewport.map(|(_, h)| h),
-                                    "ephemeral": ephemeral,
-                                    "output": format!("Opened browser tab {} ({})", tab_id, res_url),
-                                })),
-                                None,
-                            );
+                            self.attach_browser_pane(pane, viewport, ephemeral, focus, &cmd.request_id, cx);
                         }
                         Err(e) => {
                             self.send_browser_cmd_result(
@@ -2930,38 +3009,49 @@ impl TeaCodeApp {
                     let is_video = cmd.params.get("video").and_then(|v| v.as_bool()).unwrap_or(false);
                     let duration_sec = cmd.params.get("duration").and_then(|v| v.as_f64()).unwrap_or(3.0).clamp(0.5, 30.0);
                     let fps = cmd.params.get("fps").and_then(|v| v.as_u64()).unwrap_or(6).clamp(1, 15) as u32;
-                    let wv_entity = self.browsers[idx].webview.clone();
+                    let wv_handle = self.browsers[idx].webview.read(cx).handle();
                     let tab_id = self.browsers[idx].tab_id();
+                    let bid_for_grid = self.browsers[idx].id.clone();
 
                     if grid {
                         self.browsers[idx].set_grid_overlay(true, cx);
                     }
 
                     if !is_video {
-                        let res = wv_entity.read_with(cx, |wv, _| capture_webview_png(wv, &out_path));
-                        if grid {
-                            self.browsers[idx].set_grid_overlay(false, cx);
-                        }
-                        match res {
-                            Ok(bytes) => {
-                                self.send_browser_cmd_result(
-                                    &cmd.request_id,
-                                    true,
-                                    Some(json!({
-                                        "path": out_path.to_string_lossy(),
-                                        "mediaKind": "image",
-                                        "mimeType": "image/png",
-                                        "sizeBytes": bytes.len(),
-                                        "tabId": tab_id,
-                                        "output": format!("Captured screenshot of {} -> {}", tab_id, out_path.display()),
-                                    })),
-                                    None,
-                                );
-                            }
-                            Err(e) => {
-                                self.send_browser_cmd_result(&cmd.request_id, false, None, Some(format!("Capture failed: {e}")));
-                            }
-                        }
+                        let req_id = cmd.request_id.clone();
+                        cx.spawn(async move |this, cx| {
+                            // Run CapturePreview outside any GPUI App borrow so its Win32
+                            // message pump cannot re-entrantly collide with App's RefCell.
+                            let res = capture_webview_png(wv_handle.raw(), &out_path);
+                            let _ = this.update(cx, |app, cx| {
+                                if grid {
+                                    if let Some(b) = app.browsers.iter().find(|b| b.id == bid_for_grid) {
+                                        b.set_grid_overlay(false, cx);
+                                    }
+                                }
+                                match res {
+                                    Ok(bytes) => {
+                                        app.send_browser_cmd_result(
+                                            &req_id,
+                                            true,
+                                            Some(json!({
+                                                "path": out_path.to_string_lossy(),
+                                                "mediaKind": "image",
+                                                "mimeType": "image/png",
+                                                "sizeBytes": bytes.len(),
+                                                "tabId": tab_id,
+                                                "output": format!("Captured screenshot of {} -> {}", tab_id, out_path.display()),
+                                            })),
+                                            None,
+                                        );
+                                    }
+                                    Err(e) => {
+                                        app.send_browser_cmd_result(&req_id, false, None, Some(format!("Capture failed: {e}")));
+                                    }
+                                }
+                            });
+                        })
+                        .detach();
                     } else {
                         // Video capture: capture frames asynchronously on a timer, then encode to MP4/GIF
                         let total_frames = ((duration_sec * fps as f64).ceil() as usize).max(2);
@@ -2972,15 +3062,11 @@ impl TeaCodeApp {
                             .join(format!("frames-{}", cmd.request_id));
                         let _ = std::fs::create_dir_all(&frames_dir);
                         let req_id = cmd.request_id.clone();
-                        let bid_for_grid = self.browsers[idx].id.clone();
                         cx.spawn(async move |this, cx| {
                             let mut frame_paths = Vec::with_capacity(total_frames);
                             for i in 0..total_frames {
                                 let frame_path = frames_dir.join(format!("frame-{:04}.png", i));
-                                let ok = cx
-                                    .update(|cx| {
-                                        wv_entity.read_with(cx, |wv, _| capture_webview_png(wv, &frame_path)).is_ok()
-                                    });
+                                let ok = capture_webview_png(wv_handle.raw(), &frame_path).is_ok();
                                 if ok {
                                     frame_paths.push(frame_path);
                                 }

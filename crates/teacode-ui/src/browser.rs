@@ -322,17 +322,10 @@ pub fn normalize_url(raw: &str) -> String {
     format!("https://duckduckgo.com/?q={}", encoded)
 }
 
-pub fn create_browser_pane<T: 'static>(
-    id: String,
-    session_id: String,
+fn prepare_browser_webview(
     initial_url: &str,
-    title: Option<String>,
-    viewport: Option<(u32, u32)>,
     ephemeral: bool,
-    created_at: String,
-    window: &mut Window,
-    cx: &mut Context<T>,
-) -> anyhow::Result<BrowserPane> {
+) -> (wry::WebViewBuilder<'static>, mpsc::Receiver<BrowserIpcEvent>, String) {
     let url = normalize_url(initial_url);
     let (ipc_tx, ipc_rx) = mpsc::channel::<BrowserIpcEvent>();
 
@@ -440,13 +433,21 @@ pub fn create_browser_pane<T: 'static>(
         builder = builder.with_incognito(true);
     }
 
-    let webview_entity = cx.new(|cx| {
-        let wv = gpui_webview::WebView::build(builder, window, cx)
-            .expect("failed to build gpui-webview");
-        let _ = wv.set_theme(wry::Theme::Dark);
-        wv
-    });
+    (builder, ipc_rx, url)
+}
 
+fn finish_browser_pane<T: 'static>(
+    id: String,
+    session_id: String,
+    url: String,
+    title: Option<String>,
+    viewport: Option<(u32, u32)>,
+    ephemeral: bool,
+    created_at: String,
+    ipc_rx: mpsc::Receiver<BrowserIpcEvent>,
+    webview_entity: Entity<gpui_webview::WebView>,
+    cx: &mut Context<T>,
+) -> BrowserPane {
     let initial_addr = url.clone();
     let address_input = cx.new(move |cx| {
         let mut inp = TextInput::new("Enter URL or search…", false, cx);
@@ -454,7 +455,7 @@ pub fn create_browser_pane<T: 'static>(
         inp
     });
 
-    Ok(BrowserPane {
+    BrowserPane {
         id,
         session_id,
         title: title.unwrap_or_else(|| "Browser".to_string()),
@@ -473,12 +474,111 @@ pub fn create_browser_pane<T: 'static>(
         error_count: 0,
         last_nav_by_agent: true,
         created_at,
-    })
+    }
+}
+
+/// Build the raw `wry::WebView` on Windows without holding a GPUI `App` borrow.
+///
+/// WebView2 creation calls `webview2_com::wait_with_pump`, which pumps the Win32
+/// message loop on the main UI thread. Calling it while GPUI holds a mutable `App`
+/// borrow causes re-entrant foreground tasks to panic with `RefCell already borrowed`.
+#[cfg(target_os = "windows")]
+pub fn build_raw_browser_webview(
+    initial_url: &str,
+    ephemeral: bool,
+    parent: raw_window_handle::RawWindowHandle,
+) -> anyhow::Result<(wry::WebView, mpsc::Receiver<BrowserIpcEvent>, String)> {
+    struct BorrowedParentWindow(raw_window_handle::RawWindowHandle);
+
+    impl raw_window_handle::HasWindowHandle for BorrowedParentWindow {
+        fn window_handle(
+            &self,
+        ) -> Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
+            // SAFETY: Called on the main UI thread while the owning GPUI Window is alive.
+            Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(self.0) })
+        }
+    }
+
+    let (builder, ipc_rx, url) = prepare_browser_webview(initial_url, ephemeral);
+    let raw_webview = builder.build_as_child(&BorrowedParentWindow(parent))?;
+    Ok((raw_webview, ipc_rx, url))
+}
+
+#[cfg(target_os = "windows")]
+pub fn create_browser_pane_from_webview<T: 'static>(
+    id: String,
+    session_id: String,
+    url: String,
+    title: Option<String>,
+    viewport: Option<(u32, u32)>,
+    ephemeral: bool,
+    created_at: String,
+    raw_webview: wry::WebView,
+    ipc_rx: mpsc::Receiver<BrowserIpcEvent>,
+    window: &mut Window,
+    cx: &mut Context<T>,
+) -> BrowserPane {
+    let webview_entity = cx.new(|cx| {
+        let wv = gpui_webview::WebView::new(raw_webview, window, cx);
+        let _ = wv.set_theme(wry::Theme::Dark);
+        wv
+    });
+
+    finish_browser_pane(
+        id,
+        session_id,
+        url,
+        title,
+        viewport,
+        ephemeral,
+        created_at,
+        ipc_rx,
+        webview_entity,
+        cx,
+    )
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn create_browser_pane<T: 'static>(
+    id: String,
+    session_id: String,
+    initial_url: &str,
+    title: Option<String>,
+    viewport: Option<(u32, u32)>,
+    ephemeral: bool,
+    created_at: String,
+    window: &mut Window,
+    cx: &mut Context<T>,
+) -> anyhow::Result<BrowserPane> {
+    let (builder, ipc_rx, url) = prepare_browser_webview(initial_url, ephemeral);
+
+    let webview_entity = cx.new(|cx| {
+        let wv = gpui_webview::WebView::build(builder, window, cx)
+            .expect("failed to build gpui-webview");
+        let _ = wv.set_theme(wry::Theme::Dark);
+        wv
+    });
+
+    Ok(finish_browser_pane(
+        id,
+        session_id,
+        url,
+        title,
+        viewport,
+        ephemeral,
+        created_at,
+        ipc_rx,
+        webview_entity,
+        cx,
+    ))
 }
 
 /// Capture a live PNG screenshot directly from the native WebView (works even when unfocused).
+///
+/// On Windows, this pumps Win32 messages while waiting for WebView2's async COM callback, so
+/// callers MUST invoke it on the main UI thread without holding a GPUI `App` borrow.
 #[cfg(target_os = "windows")]
-pub fn capture_webview_png(webview: &gpui_webview::WebView, out_path: &Path) -> anyhow::Result<Vec<u8>> {
+pub fn capture_webview_png(webview: &wry::WebView, out_path: &Path) -> anyhow::Result<Vec<u8>> {
     use std::sync::mpsc;
     use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
     use webview2_com::CapturePreviewCompletedHandler;
@@ -578,7 +678,7 @@ fn pump_win32_messages_briefly() {
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn capture_webview_png(_webview: &gpui_webview::WebView, _out_path: &Path) -> anyhow::Result<Vec<u8>> {
+pub fn capture_webview_png(_webview: &wry::WebView, _out_path: &Path) -> anyhow::Result<Vec<u8>> {
     anyhow::bail!("Native WebView capture is currently implemented for Windows WebView2")
 }
 
