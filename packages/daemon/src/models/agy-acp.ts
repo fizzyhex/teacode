@@ -3,7 +3,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ModelInfo, UsageLimit } from "@teacode/protocol";
+import type { ModelInfo, ReasoningLevel, UsageLimit } from "@teacode/protocol";
 import { RESEARCHER_SYSTEM_PROMPT, STATIC_SYSTEM_PROMPT } from "../context/system-prompt.ts";
 import { resolveCwd } from "../storage/paths.ts";
 import { inferModelModalities } from "./modalities.ts";
@@ -128,6 +128,184 @@ function inferAgyAgentAlias(modelId: string, name?: string): string {
   return "Gemini";
 }
 
+const REASONING_ORDER: ReasoningLevel[] = ["none", "low", "medium", "high", "xhigh"];
+const ID_REASONING_RE = /-(none|low|medium|high|xhigh)$/i;
+const NAME_REASONING_RE = /\s*\((none|low|medium|high|xhigh)\)\s*$/i;
+
+export interface RawAgyModel {
+  modelId: string;
+  name?: string;
+  description?: string;
+}
+
+export interface CollapsedAgyCatalog {
+  models: ModelInfo[];
+  variantMap: Map<string, Map<ReasoningLevel, string>>;
+  vendorToBase: Map<string, { baseId: string; level: ReasoningLevel }>;
+}
+
+function normalizeReasoningToken(token: string): ReasoningLevel | null {
+  const lower = token.toLowerCase();
+  if (lower === "none" || lower === "low" || lower === "medium" || lower === "high" || lower === "xhigh") {
+    return lower;
+  }
+  return null;
+}
+
+function parseAgyReasoningVariant(m: RawAgyModel): {
+  baseId: string;
+  baseName: string;
+  level: ReasoningLevel | null;
+} {
+  const rawName = (m.name ?? m.modelId).trim();
+  const idMatch = m.modelId.match(ID_REASONING_RE);
+  const nameMatch = rawName.match(NAME_REASONING_RE);
+  const level =
+    (idMatch ? normalizeReasoningToken(idMatch[1]!) : null) ??
+    (nameMatch ? normalizeReasoningToken(nameMatch[1]!) : null);
+
+  if (!level) {
+    return { baseId: m.modelId, baseName: rawName, level: null };
+  }
+
+  const baseId = idMatch ? m.modelId.slice(0, m.modelId.length - idMatch[0].length) : m.modelId;
+  const baseName = nameMatch ? rawName.slice(0, rawName.length - nameMatch[0].length).trim() : rawName;
+  return { baseId, baseName: baseName || baseId, level };
+}
+
+function pickDefaultReasoning(levels: ReasoningLevel[]): ReasoningLevel {
+  if (levels.includes("medium")) return "medium";
+  if (levels.includes("low")) return "low";
+  if (levels.includes("high")) return "high";
+  return levels[0] ?? "none";
+}
+
+export function resolveClosestReasoningLevel(
+  available: Iterable<ReasoningLevel>,
+  requested: ReasoningLevel,
+): ReasoningLevel | null {
+  const set = new Set(available);
+  if (set.size === 0) return null;
+  if (set.has(requested)) return requested;
+  const reqIdx = REASONING_ORDER.indexOf(requested);
+  let best: ReasoningLevel | null = null;
+  let bestDist = Infinity;
+  for (const lvl of REASONING_ORDER) {
+    if (!set.has(lvl)) continue;
+    const dist = Math.abs(REASONING_ORDER.indexOf(lvl) - reqIdx);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = lvl;
+    }
+  }
+  return best;
+}
+
+/**
+ * Collapses AGY ACP reasoning-variant models (e.g. `claude-sonnet-5-5-{low,medium,high}`)
+ * into unified `ModelInfo` entries with `supportedReasoningLevels` and a variant lookup map.
+ * Standalone models (e.g. `Orchestrator (Neon)`) remain ungrouped with `supportsReasoning: false`.
+ */
+export function collapseAgyModels(
+  rawModels: RawAgyModel[],
+  usageLimits?: UsageLimit[],
+): CollapsedAgyCatalog {
+  type Group = {
+    baseId: string;
+    baseName: string;
+    variants: Array<{ raw: RawAgyModel; level: ReasoningLevel | null }>;
+  };
+
+  const groups: Group[] = [];
+  const groupByKey = new Map<string, Group>();
+
+  for (const raw of rawModels) {
+    const parsed = parseAgyReasoningVariant(raw);
+    if (parsed.level) {
+      const key = parsed.baseId.toLowerCase();
+      let group = groupByKey.get(key);
+      if (!group) {
+        group = { baseId: parsed.baseId, baseName: parsed.baseName, variants: [] };
+        groupByKey.set(key, group);
+        groups.push(group);
+      }
+      group.variants.push({ raw, level: parsed.level });
+    } else {
+      groups.push({
+        baseId: raw.modelId,
+        baseName: (raw.name ?? raw.modelId).trim(),
+        variants: [{ raw, level: null }],
+      });
+    }
+  }
+
+  const models: ModelInfo[] = [];
+  const variantMap = new Map<string, Map<ReasoningLevel, string>>();
+  const vendorToBase = new Map<string, { baseId: string; level: ReasoningLevel }>();
+
+  for (const group of groups) {
+    const levelToVendor = new Map<ReasoningLevel, string>();
+    for (const v of group.variants) {
+      if (v.level && !levelToVendor.has(v.level)) {
+        levelToVendor.set(v.level, v.raw.modelId);
+      }
+    }
+
+    if (levelToVendor.size >= 2) {
+      const supportedLevels = REASONING_ORDER.filter((lvl) => levelToVendor.has(lvl));
+      const alias = inferAgyAgentAlias(group.baseId, group.baseName);
+      variantMap.set(group.baseId, levelToVendor);
+      for (const [lvl, vendorId] of levelToVendor) {
+        vendorToBase.set(vendorId.toLowerCase(), { baseId: group.baseId, level: lvl });
+      }
+      models.push({
+        id: group.baseId,
+        provider: "agy",
+        transport: "agy-acp",
+        displayName: group.baseName,
+        agentAlias: alias,
+        contextWindow: 1_000_000,
+        supportsReasoning: true,
+        defaultReasoning: pickDefaultReasoning(supportedLevels),
+        supportedReasoningLevels: supportedLevels,
+        supportsPromptCache: true,
+        inputModalities: inferModelModalities({
+          id: group.baseId,
+          provider: "agy",
+          transport: "agy-acp",
+          agentAlias: alias,
+        }),
+        usageLimits: usageLimits && usageLimits.length > 0 ? usageLimits : undefined,
+      });
+    } else {
+      for (const v of group.variants) {
+        const alias = inferAgyAgentAlias(v.raw.modelId, v.raw.name);
+        models.push({
+          id: v.raw.modelId,
+          provider: "agy",
+          transport: "agy-acp",
+          displayName: v.raw.name ?? v.raw.modelId,
+          agentAlias: alias,
+          contextWindow: 1_000_000,
+          supportsReasoning: false,
+          defaultReasoning: "none",
+          supportedReasoningLevels: [],
+          supportsPromptCache: true,
+          inputModalities: inferModelModalities({
+            id: v.raw.modelId,
+            provider: "agy",
+            transport: "agy-acp",
+            agentAlias: alias,
+          }),
+          usageLimits: usageLimits && usageLimits.length > 0 ? usageLimits : undefined,
+        });
+      }
+    }
+  }
+
+  return { models, variantMap, vendorToBase };
+}
+
 export class AgyAcpClient {
   private proc: Subprocess<"pipe", "pipe", "pipe"> | null = null;
   private nextId = 1;
@@ -139,6 +317,8 @@ export class AgyAcpClient {
   private readLoopStarted = false;
   private initialized = false;
   private lastUsageLimits: UsageLimit[] = [];
+  private variantMap = new Map<string, Map<ReasoningLevel, string>>();
+  private vendorToBase = new Map<string, { baseId: string; level: ReasoningLevel }>();
 
   constructor(
     private readonly agyBinary = "agy",
@@ -358,35 +538,28 @@ export class AgyAcpClient {
     await this.start();
     const res = await this.request("session/new", { cwd, mcpServers: [] }, 8_000);
     const modelsBlock = res.models as
-      | { availableModels?: Array<{ modelId: string; name?: string; description?: string }> }
+      | { availableModels?: RawAgyModel[] }
       | undefined;
 
-    const detected: ModelInfo[] = [];
     if (modelsBlock?.availableModels && Array.isArray(modelsBlock.availableModels)) {
-      for (const m of modelsBlock.availableModels) {
-        const alias = inferAgyAgentAlias(m.modelId, m.name);
-        detected.push({
-          id: m.modelId,
-          provider: "agy",
-          transport: "agy-acp",
-          displayName: m.name ?? m.modelId,
-          agentAlias: alias,
-          contextWindow: 1_000_000,
-          supportsReasoning: true,
-          defaultReasoning: "medium",
-          supportsPromptCache: true,
-          inputModalities: inferModelModalities({
-            id: m.modelId,
-            provider: "agy",
-            transport: "agy-acp",
-            agentAlias: alias,
-          }),
-          usageLimits: this.lastUsageLimits.length > 0 ? this.lastUsageLimits : undefined,
-        });
-      }
+      const collapsed = collapseAgyModels(modelsBlock.availableModels, this.lastUsageLimits);
+      this.variantMap = collapsed.variantMap;
+      this.vendorToBase = collapsed.vendorToBase;
+      return { models: collapsed.models, usageLimits: this.getUsageLimits() };
     }
 
-    return { models: detected, usageLimits: this.getUsageLimits() };
+    return { models: [], usageLimits: this.getUsageLimits() };
+  }
+
+  resolveVendorModelId(modelId: string, reasoning: ReasoningLevel): string {
+    const variants = this.variantMap.get(modelId);
+    if (!variants || variants.size === 0) return modelId;
+    const matched = resolveClosestReasoningLevel(variants.keys(), reasoning);
+    return (matched ? variants.get(matched) : undefined) ?? modelId;
+  }
+
+  resolveBaseModel(vendorModelId: string): { baseId: string; level: ReasoningLevel } | null {
+    return this.vendorToBase.get(vendorModelId.toLowerCase()) ?? null;
   }
 
   stop(): void {
@@ -462,11 +635,12 @@ export class AgyAcpProviderAdapter implements ModelProviderAdapter {
 
     const acpSessionId = existing.acpSessionId;
 
-    if (acpSessionId && req.model.id && existing.modelId !== req.model.id) {
+    const effectiveModelId = this.client.resolveVendorModelId(req.model.id, req.reasoning);
+    if (acpSessionId && effectiveModelId && existing.modelId !== effectiveModelId) {
       await activeClient
-        .request("session/set_model", { sessionId: acpSessionId, modelId: req.model.id }, 5_000)
+        .request("session/set_model", { sessionId: acpSessionId, modelId: effectiveModelId }, 5_000)
         .then(() => {
-          if (existing) existing.modelId = req.model.id;
+          if (existing) existing.modelId = effectiveModelId;
         })
         .catch(() => {
           // Some ACP servers set model via configOptions or default

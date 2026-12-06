@@ -105,6 +105,8 @@ pub struct ModelInfo {
     pub max_output_tokens: Option<u64>,
     pub supports_reasoning: bool,
     pub default_reasoning: ReasoningLevel,
+    #[serde(default)]
+    pub supported_reasoning_levels: Vec<ReasoningLevel>,
     pub supports_prompt_cache: bool,
     #[serde(default)]
     pub input_modalities: Vec<MediaModality>,
@@ -112,6 +114,36 @@ pub struct ModelInfo {
 }
 
 impl ModelInfo {
+    pub fn reasoning_levels(&self) -> Vec<ReasoningLevel> {
+        if !self.supports_reasoning {
+            return Vec::new();
+        }
+        if !self.supported_reasoning_levels.is_empty() {
+            return self.supported_reasoning_levels.clone();
+        }
+        vec![
+            ReasoningLevel::None,
+            ReasoningLevel::Low,
+            ReasoningLevel::Medium,
+            ReasoningLevel::High,
+            ReasoningLevel::Xhigh,
+        ]
+    }
+
+    pub fn clamp_reasoning(&self, level: ReasoningLevel) -> ReasoningLevel {
+        if !self.supports_reasoning {
+            return ReasoningLevel::None;
+        }
+        let levels = self.reasoning_levels();
+        if levels.contains(&level) {
+            return level;
+        }
+        if levels.contains(&self.default_reasoning) {
+            return self.default_reasoning;
+        }
+        levels.first().copied().unwrap_or(self.default_reasoning)
+    }
+
     pub fn supports_media(&self, kind: MediaKind) -> bool {
         if self.input_modalities.is_empty() {
             // Conservative default if a server omits modalities: images supported, video/audio only for Gemini.

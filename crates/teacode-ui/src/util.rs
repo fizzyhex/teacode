@@ -419,6 +419,7 @@ mod tests {
             max_output_tokens: None,
             supports_reasoning: true,
             default_reasoning: ReasoningLevel::Medium,
+            supported_reasoning_levels: Vec::new(),
             supports_prompt_cache: true,
             input_modalities: Vec::new(),
             usage_limits: None,

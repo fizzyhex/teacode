@@ -118,6 +118,17 @@ export class ModelRegistry {
     return [...this.detected];
   }
 
+  private clampReasoning(model: ModelInfo, requested?: ReasoningLevel): ReasoningLevel {
+    if (!model.supportsReasoning) return "none";
+    const level = requested ?? model.defaultReasoning;
+    if (model.supportedReasoningLevels && model.supportedReasoningLevels.length > 0) {
+      if (model.supportedReasoningLevels.includes(level)) return level;
+      if (model.supportedReasoningLevels.includes(model.defaultReasoning)) return model.defaultReasoning;
+      return model.supportedReasoningLevels[0]!;
+    }
+    return level;
+  }
+
   /**
    * Resolves a user `@Agent` mention (e.g. `@Claude`, `@Gemini`, or explicit model override)
    * into a concrete detected `ModelInfo` + effective `ReasoningLevel`.
@@ -127,7 +138,7 @@ export class ModelRegistry {
 
     if (!mention) {
       const first = this.detected.find((m) => m.role !== "researcher") ?? this.detected[0]!;
-      return { model: first, reasoning: first.defaultReasoning };
+      return { model: first, reasoning: this.clampReasoning(first) };
     }
 
     // Exact provider + model match
@@ -136,7 +147,7 @@ export class ModelRegistry {
         (m) => m.provider === mention.provider && m.id === mention.model,
       );
       if (exact) {
-        return { model: exact, reasoning: mention.reasoning ?? exact.defaultReasoning };
+        return { model: exact, reasoning: this.clampReasoning(exact, mention.reasoning) };
       }
     }
 
@@ -146,7 +157,21 @@ export class ModelRegistry {
         (m) => m.id.toLowerCase() === mention.model!.toLowerCase(),
       );
       if (byId) {
-        return { model: byId, reasoning: mention.reasoning ?? byId.defaultReasoning };
+        return { model: byId, reasoning: this.clampReasoning(byId, mention.reasoning) };
+      }
+
+      // Legacy collapsed AGY variant ID fallback (e.g. "claude-sonnet-5-5-low")
+      const legacy = this.agyClient.resolveBaseModel(mention.model);
+      if (legacy) {
+        const base = this.detected.find(
+          (m) => m.id.toLowerCase() === legacy.baseId.toLowerCase(),
+        );
+        if (base) {
+          return {
+            model: base,
+            reasoning: this.clampReasoning(base, mention.reasoning ?? legacy.level),
+          };
+        }
       }
     }
 
@@ -166,7 +191,7 @@ export class ModelRegistry {
           (m.provider.toLowerCase() === alias || m.id.toLowerCase().includes(alias)),
       );
     if (byAlias) {
-      return { model: byAlias, reasoning: mention.reasoning ?? byAlias.defaultReasoning };
+      return { model: byAlias, reasoning: this.clampReasoning(byAlias, mention.reasoning) };
     }
 
     return null;

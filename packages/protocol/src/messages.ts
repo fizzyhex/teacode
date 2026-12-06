@@ -58,6 +58,7 @@ export const ModelInfoSchema = z.object({
   maxOutputTokens: z.number().optional(),
   supportsReasoning: z.boolean(),
   defaultReasoning: ReasoningLevelSchema,
+  supportedReasoningLevels: z.array(ReasoningLevelSchema).optional(),
   supportsPromptCache: z.boolean(),
   inputModalities: z.array(MediaModalitySchema).optional(),
   usageLimits: z.array(UsageLimitSchema).optional(),

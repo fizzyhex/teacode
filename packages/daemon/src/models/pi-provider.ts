@@ -126,8 +126,27 @@ export class PiAiProviderAdapter implements ModelProviderAdapter {
 
   async detectAvailableModels(): Promise<ModelInfo[]> {
     const available = await this.models.getAvailable();
+    const order: ReasoningLevel[] = ["none", "low", "medium", "high", "xhigh"];
     return available.map((m) => {
       const supported = getSupportedThinkingLevels(m);
+      const mapped = new Set<ReasoningLevel>();
+      if (supported.length > 0) {
+        mapped.add("none");
+        for (const lvl of supported) {
+          if (lvl === "minimal") {
+            mapped.add("low");
+          } else if (lvl === "low" || lvl === "medium" || lvl === "high" || lvl === "xhigh") {
+            mapped.add(lvl);
+          }
+        }
+      }
+      const supportedReasoningLevels = order.filter((lvl) => mapped.has(lvl));
+      const supportsReasoning = supportedReasoningLevels.length > 0;
+      const defaultReasoning: ReasoningLevel = !supportsReasoning
+        ? "none"
+        : supportedReasoningLevels.includes("medium")
+          ? "medium"
+          : (supportedReasoningLevels.find((l) => l !== "none") ?? "none");
       return {
         id: m.id,
         provider: String(m.provider),
@@ -136,8 +155,9 @@ export class PiAiProviderAdapter implements ModelProviderAdapter {
         agentAlias: inferAgentAlias(String(m.provider), m.id),
         contextWindow: m.contextWindow ?? 128_000,
         maxOutputTokens: m.maxTokens,
-        supportsReasoning: supported.length > 0,
-        defaultReasoning: supported.length > 0 ? "medium" : "none",
+        supportsReasoning,
+        defaultReasoning,
+        supportedReasoningLevels,
         supportsPromptCache: true,
         inputModalities: inferModelModalities({
           id: m.id,

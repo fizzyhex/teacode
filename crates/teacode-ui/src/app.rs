@@ -1361,17 +1361,23 @@ impl TeaCodeApp {
     fn mention_for(&self, alias: &str) -> (Option<&ModelInfo>, ReasoningLevel) {
         let key = alias.to_lowercase();
         if let Some((id, r)) = self.mention_overrides.get(&key) {
-            return (self.models.iter().find(|m| &m.id == id), *r);
+            let m = self.models.iter().find(|m| &m.id == id);
+            return (m, m.map(|m| m.clamp_reasoning(*r)).unwrap_or(*r));
         }
         let base = Self::base_alias(alias);
         let base_key = base.to_lowercase();
         if base_key != key {
             if let Some((id, r)) = self.mention_overrides.get(&base_key) {
-                return (self.models.iter().find(|m| &m.id == id), *r);
+                let m = self.models.iter().find(|m| &m.id == id);
+                return (m, m.map(|m| m.clamp_reasoning(*r)).unwrap_or(*r));
             }
         }
         let m = self.models.iter().find(|m| m.agent_alias.eq_ignore_ascii_case(base));
-        (m, m.map(|m| m.default_reasoning).unwrap_or(ReasoningLevel::Medium))
+        (
+            m,
+            m.map(|m| m.clamp_reasoning(m.default_reasoning))
+                .unwrap_or(ReasoningLevel::Medium),
+        )
     }
 
     fn current_model_index(&self, alias: &str) -> Option<usize> {
@@ -1391,7 +1397,9 @@ impl TeaCodeApp {
                 agent: model.map(|m| m.agent_alias.clone()).unwrap_or(alias),
                 provider: model.map(|m| m.provider.clone()),
                 model: model.map(|m| m.id.clone()),
-                reasoning: Some(reasoning),
+                reasoning: model
+                    .filter(|m| m.supports_reasoning)
+                    .map(|m| m.clamp_reasoning(reasoning)),
             });
         }
         out
@@ -1763,12 +1771,13 @@ impl TeaCodeApp {
                     format!("{} #{}", model.agent_alias, existing_count + 1)
                 };
                 let key = label.to_lowercase();
-                let reasoning = self
-                    .mention_overrides
-                    .get(&key)
-                    .filter(|(id, _)| *id == model.id)
-                    .map(|(_, r)| *r)
-                    .unwrap_or(model.default_reasoning);
+                let reasoning = model.clamp_reasoning(
+                    self.mention_overrides
+                        .get(&key)
+                        .filter(|(id, _)| *id == model.id)
+                        .map(|(_, r)| *r)
+                        .unwrap_or(model.default_reasoning),
+                );
                 self.mention_overrides.insert(key, (model.id.clone(), reasoning));
                 let token = format!("@{} ", label);
                 self.chat_input.update(cx, |i, cx| i.replace_range(range, &token, cx));
@@ -1782,12 +1791,13 @@ impl TeaCodeApp {
                     format!("{}{}", model.agent_alias, suffix)
                 };
                 let key = new_label.to_lowercase();
-                let reasoning = self
-                    .mention_overrides
-                    .get(&key)
-                    .filter(|(id, _)| *id == model.id)
-                    .map(|(_, r)| *r)
-                    .unwrap_or(model.default_reasoning);
+                let reasoning = model.clamp_reasoning(
+                    self.mention_overrides
+                        .get(&key)
+                        .filter(|(id, _)| *id == model.id)
+                        .map(|(_, r)| *r)
+                        .unwrap_or(model.default_reasoning),
+                );
                 self.mention_overrides.insert(key, (model.id.clone(), reasoning));
                 if let Some(r) = range {
                     if !new_label.eq_ignore_ascii_case(&alias) {
@@ -1804,8 +1814,9 @@ impl TeaCodeApp {
 
     fn set_reasoning(&mut self, alias: &str, level: ReasoningLevel) {
         let (m, _) = self.mention_for(alias);
+        let clamped = m.map(|m| m.clamp_reasoning(level)).unwrap_or(level);
         let id = m.map(|m| m.id.clone()).unwrap_or_else(|| alias.to_string());
-        self.mention_overrides.insert(alias.to_lowercase(), (id, level));
+        self.mention_overrides.insert(alias.to_lowercase(), (id, clamped));
     }
 
     fn open_mention_editor(&mut self, alias: String, anchor: Point<Pixels>, cx: &mut Context<Self>) {
@@ -3123,6 +3134,21 @@ impl TeaCodeApp {
             .unwrap_or_else(|| "auto".into())
     }
 
+    fn mention_reasoning_label(&self, mention: &Mention) -> Option<&'static str> {
+        let model = mention
+            .model
+            .as_ref()
+            .and_then(|id| self.models.iter().find(|m| &m.id == id))
+            .or_else(|| self.mention_for(&mention.agent).0);
+        if let Some(m) = model {
+            if !m.supports_reasoning {
+                return None;
+            }
+            return Some(m.clamp_reasoning(mention.reasoning.unwrap_or(m.default_reasoning)).label());
+        }
+        mention.reasoning.filter(|r| *r != ReasoningLevel::None).map(|r| r.label())
+    }
+
     fn active_default_model_label(&self) -> Option<String> {
         let active_mention = self
             .active_detail()
@@ -3238,6 +3264,10 @@ impl TeaCodeApp {
                                 } else {
                                     format!("{} #{}", base, *count)
                                 };
+                                let pill_text = match self.mention_reasoning_label(m) {
+                                    Some(r) => format!("@{} · {} · {}", display_alias, self.model_label(m), r),
+                                    None => format!("@{} · {}", display_alias, self.model_label(m)),
+                                };
                                 div()
                                     .px(px(6.))
                                     .py(px(1.))
@@ -3245,12 +3275,7 @@ impl TeaCodeApp {
                                     .bg(colors::BG_ELEVATED())
                                     .text_size(px(10.5))
                                     .text_color(colors::TEXT_SECONDARY())
-                                    .child(format!(
-                                        "@{} · {} · {}",
-                                        display_alias,
-                                        self.model_label(m),
-                                        m.reasoning.unwrap_or(ReasoningLevel::Medium).label()
-                                    ))
+                                    .child(pill_text)
                                     .into_any_element()
                             })
                             .collect();
@@ -5121,8 +5146,10 @@ impl TeaCodeApp {
                                 }))
                                 .child(div().font_weight(FontWeight::SEMIBOLD).text_color(colors::ACCENT_BLUE()).child(format!("@{}", m.agent)))
                                 .child(div().text_color(colors::TEXT_PRIMARY()).child(self.model_label(m)))
-                                .child(div().text_color(colors::TEXT_MUTED()).child("·"))
-                                .child(div().text_color(colors::ACCENT_AMBER()).child(m.reasoning.unwrap_or(ReasoningLevel::Medium).label()))
+                                .when_some(self.mention_reasoning_label(m), |d, r| {
+                                    d.child(div().text_color(colors::TEXT_MUTED()).child("·"))
+                                        .child(div().text_color(colors::ACCENT_AMBER()).child(r))
+                                })
                                 .child(icon(Icon::CaretDown, 11.0, colors::TEXT_MUTED()))
                         })))
                     })
@@ -5556,9 +5583,10 @@ impl TeaCodeApp {
             PickerMode::Insert { .. } => ("Mention a model".to_string(), None),
             PickerMode::Edit { alias, .. } => (format!("Model for @{alias}"), Some(alias.clone())),
         };
-        let current_id = edit_alias.as_ref().and_then(|a| self.mention_for(a).0.map(|m| m.id.clone()));
+        let current_model = edit_alias.as_ref().and_then(|a| self.mention_for(a).0);
+        let current_id = current_model.map(|m| m.id.clone());
         let current_reasoning = edit_alias.as_ref().map(|a| self.mention_for(a).1);
-        let supports_reasoning = edit_alias.as_ref().and_then(|a| self.mention_for(a).0.map(|m| m.supports_reasoning)).unwrap_or(false);
+        let available_reasoning_levels = current_model.map(|m| m.reasoning_levels()).unwrap_or_default();
         let group_by_provider = picker.query.is_empty() && edit_alias.is_none();
 
         let mut rows: Vec<AnyElement> = Vec::new();
@@ -5632,7 +5660,7 @@ impl TeaCodeApp {
         }
 
         let reasoning_row = match (edit_alias.clone(), current_reasoning) {
-            (Some(alias), Some(cur)) if supports_reasoning => Some(
+            (Some(alias), Some(cur)) if !available_reasoning_levels.is_empty() => Some(
                 div()
                     .px(px(10.))
                     .py(px(8.))
@@ -5643,7 +5671,7 @@ impl TeaCodeApp {
                     .gap(px(6.))
                     .child(div().text_size(px(11.)).text_color(colors::TEXT_MUTED()).mr(px(4.)).child("Reasoning"))
                     .children(
-                        [ReasoningLevel::None, ReasoningLevel::Low, ReasoningLevel::Medium, ReasoningLevel::High, ReasoningLevel::Xhigh]
+                        available_reasoning_levels
                             .into_iter()
                             .map(|lvl| {
                                 let alias = alias.clone();
