@@ -471,6 +471,8 @@ export class DaemonRpcServer {
         return { ok: this.engine.shells.killProcess(params.terminalId as string) };
       case "models.list":
         return this.engine.registry.detect(Boolean(params.refresh));
+      case "macros.list":
+        return this.engine.macros.list();
       case "compaction.run":
         return this.engine.compactSession(
           params.sessionId as string,

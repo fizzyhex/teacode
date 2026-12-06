@@ -28,7 +28,10 @@ use crate::browser::create_browser_pane;
 use crate::browser::{capture_webview_png, encode_frames_to_video, BrowserIpcEvent, BrowserPane};
 use crate::highlight::{color_for_highlight, highlight_code, HighlightSpan};
 use crate::icons::{icon, Icon};
-use crate::input::{active_mention_query_for_models, media_token_ranges, mention_ranges, TextInput, TextInputEvent};
+use crate::input::{
+    active_macro_query, active_mention_query_for_models, macro_ranges, media_token_ranges,
+    mention_ranges, TextInput, TextInputEvent,
+};
 use crate::markdown::{parse_markdown, InlineSpan, MdBlock};
 use crate::media::{
     base64_encode, format_bytes, next_attachment_name, PastedMedia, PendingAttachment,
@@ -38,10 +41,9 @@ use crate::prompt_bubble::{
 };
 use crate::prompt_link::{default_text, find_colors, insert_swatches, Rgba8};
 use crate::protocol::{
-    BrowserTabInfo, CacheStats, ChatSection, DaemonEvent, MediaAttachment, MediaKind, Mention,
-    ReasoningLevel, SessionDetail, SessionSummary, SubagentDetail, ToolRunInfo, TurnInfo,
-    ModelInfo,
-    UsageLimit, UserMessage,
+    BrowserTabInfo, CacheStats, ChatSection, DaemonEvent, MacroInfo, MediaAttachment, MediaKind,
+    Mention, ModelInfo, ReasoningLevel, SessionDetail, SessionSummary, SubagentDetail, ToolRunInfo,
+    TurnInfo, UsageLimit, UserMessage,
 };
 use crate::rpc::{DaemonClient, RpcInbox};
 use crate::selection::{drag_tracker, SelectableText, SelectionModel, SharedSelection, SpanStyle};
@@ -342,6 +344,13 @@ struct ModelPicker {
     anchor: Point<Pixels>,
 }
 
+struct MacroPicker {
+    range: Range<usize>,
+    query: String,
+    highlighted: usize,
+    anchor: Point<Pixels>,
+}
+
 struct CwdPicker {
     anchor: Point<Pixels>,
     highlighted: usize,
@@ -389,6 +398,7 @@ pub struct TeaCodeApp {
     next_toast: u64,
 
     models: Vec<ModelInfo>,
+    macros: Vec<MacroInfo>,
     usage_limits: Vec<UsageLimit>,
 
     sessions: Vec<SessionSummary>,
@@ -447,6 +457,8 @@ pub struct TeaCodeApp {
     suppress_new_tab_click: bool,
     picker: Option<ModelPicker>,
     picker_dismissed_at: Option<usize>,
+    macro_picker: Option<MacroPicker>,
+    macro_picker_dismissed_at: Option<usize>,
     confirm_delete: Option<String>,
     lightbox: Option<ImageLightbox>,
     window_title: String,
@@ -583,6 +595,7 @@ impl TeaCodeApp {
             toasts: Vec::new(),
             next_toast: 0,
             models: Vec::new(),
+            macros: Vec::new(),
             usage_limits: Vec::new(),
             sessions: Vec::new(),
             active_session_id: None,
@@ -635,6 +648,8 @@ impl TeaCodeApp {
             suppress_new_tab_click: false,
             picker: None,
             picker_dismissed_at: None,
+            macro_picker: None,
+            macro_picker_dismissed_at: None,
             confirm_delete: None,
             lightbox: None,
             sidebar_collapsed: false,
@@ -841,6 +856,30 @@ impl TeaCodeApp {
             return;
         }
 
+        if self.macro_picker.is_some() {
+            let items = self.macro_picker_items();
+            let count = items.len();
+            if count == 0 && key != "escape" {
+                return;
+            }
+            let picker = self.macro_picker.as_mut().expect("checked above");
+            match key {
+                "up" => picker.highlighted = (picker.highlighted + count - 1) % count,
+                "down" => picker.highlighted = (picker.highlighted + 1) % count,
+                "enter" | "tab" => {
+                    let hi = self.macro_picker.as_ref().map(|p| p.highlighted).unwrap_or(0);
+                    if let Some(m) = items.get(hi).cloned() {
+                        self.choose_macro(&m, window, cx);
+                    }
+                }
+                "escape" => self.dismiss_macro_picker(),
+                _ => return,
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
         if self.picker.is_some() {
             let count = self.picker_items().len();
             if count == 0 && key != "escape" {
@@ -991,6 +1030,7 @@ impl TeaCodeApp {
                 self.connected = true;
                 self.status_error = None;
                 self.client.call("models.list", "models.list", json!({}));
+                self.client.call("macros.list", "macros.list", json!({}));
                 self.client.call("session.list", "session.list", json!({}));
             }
             RpcInbox::Disconnected(reason) => {
@@ -1020,6 +1060,13 @@ impl TeaCodeApp {
                             let aliases = unique_aliases(&models);
                             self.chat_input.update(cx, |i, _| i.set_mention_aliases(aliases));
                             self.models = models;
+                        }
+                    }
+                    "macros.list" => {
+                        if let Ok(macros) = serde_json::from_value::<Vec<MacroInfo>>(val) {
+                            let names = Self::all_macro_names(&macros);
+                            self.chat_input.update(cx, |i, _| i.set_macro_names(names));
+                            self.macros = macros;
                         }
                     }
                     "session.list" => {
@@ -2019,6 +2066,7 @@ impl TeaCodeApp {
         self.client.call(format!("chat.send:{live_key}"), "chat.send", params);
         self.chat_scroll.scroll_to_bottom();
         self.picker = None;
+        self.macro_picker = None;
         self.cwd_picker = None;
     }
 
@@ -2205,19 +2253,84 @@ impl TeaCodeApp {
         }
     }
 
+    fn all_macro_names(macros: &[MacroInfo]) -> Vec<String> {
+        let mut names = Vec::new();
+        for m in macros {
+            names.push(m.name.clone());
+            for a in &m.aliases {
+                names.push(a.clone());
+            }
+        }
+        names
+    }
+
+    fn macro_picker_items_for(&self, query: &str) -> Vec<MacroInfo> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return self.macros.clone();
+        }
+        self.macros
+            .iter()
+            .filter(|m| {
+                m.name.to_lowercase().contains(&q)
+                    || m.aliases.iter().any(|a| a.to_lowercase().contains(&q))
+                    || m.description.to_lowercase().contains(&q)
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn macro_picker_items(&self) -> Vec<MacroInfo> {
+        match &self.macro_picker {
+            Some(p) => self.macro_picker_items_for(&p.query),
+            None => Vec::new(),
+        }
+    }
+
+    fn dismiss_macro_picker(&mut self) {
+        if let Some(p) = &self.macro_picker {
+            self.macro_picker_dismissed_at = Some(p.range.start);
+        }
+        self.macro_picker = None;
+    }
+
+    fn choose_macro(&mut self, macro_info: &MacroInfo, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(picker) = self.macro_picker.take() else { return };
+        self.macro_picker_dismissed_at = None;
+        let token = format!("${} ", macro_info.name);
+        self.chat_input.update(cx, |i, cx| i.replace_range(picker.range, &token, cx));
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
     fn sync_picker_with_input(&mut self, cx: &mut Context<Self>) {
         let input = self.chat_input.read(cx);
         let active_at_start = match &self.picker {
             Some(ModelPicker { mode: PickerMode::Insert { range }, .. }) => Some(range.start),
             _ => None,
         };
-        let active = active_mention_query_for_models(
+        let active_mention = active_mention_query_for_models(
             input.value(),
             input.cursor(),
             &self.models,
             active_at_start,
         );
-        match active {
+        let active_macro = active_macro_query(input.value(), input.cursor())
+            .filter(|(_, q)| !self.macro_picker_items_for(q).is_empty());
+
+        // If both `@` and `$` triggers are somehow active, whichever starts closer to the cursor wins.
+        let (use_mention, use_macro) = match (&active_mention, &active_macro) {
+            (Some((mr, _)), Some((cr, _))) => {
+                if cr.start > mr.start {
+                    (None, active_macro)
+                } else {
+                    (active_mention, None)
+                }
+            }
+            _ => (active_mention, active_macro),
+        };
+
+        match use_mention {
             Some((range, query)) if self.picker_dismissed_at != Some(range.start) => {
                 let anchor = input
                     .point_for_index(range.start)
@@ -2237,6 +2350,27 @@ impl TeaCodeApp {
                 if matches!(self.picker.as_ref().map(|p| &p.mode), Some(PickerMode::Insert { .. })) {
                     self.picker = None;
                 }
+            }
+        }
+
+        match use_macro {
+            Some((range, query)) if self.macro_picker_dismissed_at != Some(range.start) => {
+                let anchor = input
+                    .point_for_index(range.start)
+                    .or(self.macro_picker.as_ref().map(|p| p.anchor))
+                    .unwrap_or(point(px(280.), px(780.)));
+                let keep = self.macro_picker.as_ref().filter(|p| p.query == query).map(|p| p.highlighted);
+                self.macro_picker = Some(MacroPicker {
+                    range,
+                    query,
+                    highlighted: keep.unwrap_or(0),
+                    anchor,
+                });
+            }
+            Some(_) => {}
+            None => {
+                self.macro_picker_dismissed_at = None;
+                self.macro_picker = None;
             }
         }
     }
@@ -5085,6 +5219,20 @@ impl TeaCodeApp {
             .into_iter()
             .map(|(r, _)| (r, SpanStyle { color: Some(colors::ACCENT_BLUE().into()), weight: Some(FontWeight::SEMIBOLD), ..Default::default() }))
             .collect();
+        let macro_names = Self::all_macro_names(&self.macros);
+        for (r, _) in macro_ranges(&msg.text, &macro_names) {
+            if !spans.iter().any(|(er, _)| er.start < r.end && r.start < er.end) {
+                spans.push((
+                    r,
+                    SpanStyle {
+                        color: Some(colors::ACCENT_PURPLE().into()),
+                        background: Some(pill_bg(colors::ACCENT_PURPLE()).into()),
+                        weight: Some(FontWeight::SEMIBOLD),
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
         let att_names: Vec<String> = msg.attachments.iter().map(|a| a.name.clone()).collect();
         for (r, _) in media_token_ranges(&msg.text, &att_names) {
             if !spans.iter().any(|(er, _)| er.start < r.end && r.start < er.end) {
@@ -7937,6 +8085,124 @@ impl TeaCodeApp {
         )
     }
 
+    fn render_macro_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let picker = self.macro_picker.as_ref()?;
+        let items = self.macro_picker_items();
+        if items.is_empty() {
+            return None;
+        }
+
+        let rows: Vec<AnyElement> = items
+            .into_iter()
+            .enumerate()
+            .map(|(pos, m)| {
+                let highlighted = pos == picker.highlighted;
+                let chosen = m.clone();
+                div()
+                    .id(SharedString::from(format!("macro-pick-{}", m.id)))
+                    .mx(px(4.))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .when(highlighted, |d| d.bg(colors::BG_ACTIVE()))
+                    .hover(|s| s.bg(colors::BG_HOVER()))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                        this.choose_macro(&chosen, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(colors::ACCENT_PURPLE())
+                                    .child(format!("${}", m.name)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(colors::TEXT_MUTED())
+                            .child(m.description),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let query_label = format!("${}", picker.query);
+        Some(
+            deferred(
+                anchored()
+                    .position(point(picker.anchor.x - px(6.), picker.anchor.y - px(6.)))
+                    .anchor(Corner::BottomLeft)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(
+                        div()
+                            .id("macro-picker")
+                            .occlude()
+                            .w(px(360.))
+                            .rounded(px(10.))
+                            .bg(colors::BG_POPOVER())
+                            .border_1()
+                            .border_color(colors::BORDER_STRONG())
+                            .shadow_lg()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .on_mouse_down_out(cx.listener(|this, _ev, _w, cx| {
+                                this.dismiss_macro_picker();
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .px(px(12.))
+                                    .py(px(8.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .border_b_1()
+                                    .border_color(colors::BORDER_SUBTLE())
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(colors::TEXT_PRIMARY())
+                                            .child("Macros"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(11.5))
+                                            .text_color(colors::ACCENT_PURPLE())
+                                            .child(query_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("macro-picker-list")
+                                    .max_h(px(260.))
+                                    .overflow_y_scroll()
+                                    .py(px(4.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.))
+                                    .children(rows),
+                            ),
+                    ),
+            )
+            .with_priority(2)
+            .into_any_element(),
+        )
+    }
+
     fn render_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let picker = self.picker.as_ref()?;
         let items = self.picker_items();
@@ -9155,6 +9421,7 @@ impl Render for TeaCodeApp {
         });
 
         let picker = self.render_picker(cx);
+        let macro_picker = self.render_macro_picker(cx);
         let cwd_picker = self.render_cwd_picker(cx);
         let prompt_bubble = self.render_prompt_bubble(cx);
         let color_bubble = self.render_color_bubble(cx);
@@ -9246,6 +9513,7 @@ impl Render for TeaCodeApp {
                 )
             })
             .children(picker)
+            .children(macro_picker)
             .children(cwd_picker)
             .children(prompt_bubble)
             .children(color_bubble)

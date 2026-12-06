@@ -367,6 +367,60 @@ pub fn active_mention_query_for_models(
     Some((at..cursor, query.to_string()))
 }
 
+fn is_macro_prefix_boundary(prev: Option<char>) -> bool {
+    prev.is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '[' | '"' | '\''))
+}
+
+/// Recognized `$macro` tokens (start of text or after whitespace/opening delimiter).
+pub fn macro_ranges(text: &str, names: &[String]) -> Vec<(Range<usize>, String)> {
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut prev: Option<char> = None;
+    for (i, c) in text.char_indices() {
+        if c == '$' && is_macro_prefix_boundary(prev) {
+            let rest = &text[i + 1..];
+            let mut chars = rest.chars();
+            if chars.next().is_some_and(|ch| ch.is_ascii_alphabetic()) {
+                let len: usize = rest
+                    .chars()
+                    .take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+                    .map(char::len_utf8)
+                    .sum();
+                let token = &rest[..len];
+                if !token.is_empty() && names.iter().any(|n| n.eq_ignore_ascii_case(token)) {
+                    out.push((i..i + 1 + len, token.to_string()));
+                }
+            }
+        }
+        prev = Some(c);
+    }
+    out
+}
+
+/// The `$query` being typed at `cursor`, if any: (range of `$query`, query).
+/// Ignores `$` followed by digits (e.g. `$50`) or mid-word `$`.
+pub fn active_macro_query(text: &str, cursor: usize) -> Option<(Range<usize>, String)> {
+    let before = &text[..cursor.min(text.len())];
+    let dollar = before.rfind('$')?;
+    let prev = before[..dollar].chars().next_back();
+    if !is_macro_prefix_boundary(prev) {
+        return None;
+    }
+    let query = &before[dollar + 1..];
+    if !query.is_empty() {
+        let mut chars = query.chars();
+        if !chars.next().is_some_and(|c| c.is_ascii_alphabetic()) {
+            return None;
+        }
+        if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
+            return None;
+        }
+    }
+    Some((dollar..cursor, query.to_string()))
+}
+
 // ---------------------------------------------------------------------------
 // GPUI view
 // ---------------------------------------------------------------------------
@@ -380,6 +434,7 @@ pub struct TextInput {
     selecting: bool,
     layout: Option<Rc<TextLines>>,
     mention_aliases: Vec<String>,
+    macro_names: Vec<String>,
     media_tokens: Vec<String>,
     accepts_media: bool,
     highlight_colors: bool,
@@ -404,6 +459,7 @@ impl TextInput {
             selecting: false,
             layout: None,
             mention_aliases: Vec::new(),
+            macro_names: Vec::new(),
             media_tokens: Vec::new(),
             accepts_media: false,
             highlight_colors: false,
@@ -445,6 +501,10 @@ impl TextInput {
 
     pub fn set_mention_aliases(&mut self, aliases: Vec<String>) {
         self.mention_aliases = aliases;
+    }
+
+    pub fn set_macro_names(&mut self, names: Vec<String>) {
+        self.macro_names = names;
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
@@ -945,6 +1005,19 @@ impl Element for InputElement {
                     })
                 })
                 .collect();
+            for (r, _) in macro_ranges(&input.ed.text, &input.macro_names) {
+                if !spans.iter().any(|(er, _)| er.start < r.end && r.start < er.end) {
+                    spans.push((
+                        r,
+                        SpanStyle {
+                            color: Some(colors::ACCENT_PURPLE().into()),
+                            background: Some(pill_bg(colors::ACCENT_PURPLE()).into()),
+                            weight: Some(FontWeight::SEMIBOLD),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
             for (r, _) in media_token_ranges(&input.ed.text, &input.media_tokens) {
                 if !spans.iter().any(|(er, _)| er.start < r.end && r.start < er.end) {
                     spans.push((
@@ -1238,5 +1311,22 @@ mod tests {
         assert_eq!(ranges.len(), 2);
         assert_eq!(ranges[0].1, "s-abc:browser:b-1");
         assert_eq!(ranges[1].1, "s-abc:term:t-2");
+    }
+
+    #[test]
+    fn macro_ranges_and_queries_work() {
+        let names = vec!["tuneables".to_string(), "tuneable".to_string()];
+        let t = "Create an animated SVG of embery fire, with interesting $tuneables. Cost is $50, not foo$tuneables or $HOME.";
+        let ranges = macro_ranges(t, &names);
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(&t[ranges[0].0.clone()], "$tuneables");
+        assert_eq!(ranges[0].1, "tuneables");
+
+        assert_eq!(active_macro_query("$", 1), Some((0..1, "".into())));
+        assert_eq!(active_macro_query("with $tun", 9), Some((5..9, "tun".into())));
+        assert_eq!(active_macro_query("($tune", 6), Some((1..6, "tune".into())));
+        assert_eq!(active_macro_query("cost $50", 8), None);
+        assert_eq!(active_macro_query("foo$tun", 7), None);
+        assert_eq!(active_macro_query("with $tuneables ", 16), None);
     }
 }

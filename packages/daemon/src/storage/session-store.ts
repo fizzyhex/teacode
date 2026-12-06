@@ -42,6 +42,7 @@ export type SessionLogEntry =
       agentText?: string;
       mentions: Mention[];
       attachments?: MediaAttachment[];
+      injectedMacros?: string[];
       sender?: "user" | "parent";
     }
   | {
@@ -159,6 +160,35 @@ export class SessionStore {
 
   isLastCheckboxWrite(filePath: string, content: string): boolean {
     return this.lastCheckboxWrites.get(this.pathKey(filePath)) === content;
+  }
+
+  /**
+   * Returns macro IDs that have already been injected into context since the
+   * latest compaction boundary (so `once-per-compaction` macros are not
+   * repeated until compaction drops them from active context).
+   */
+  async getInjectedMacrosSinceCompaction(
+    sessionId: string,
+    subagentId?: string,
+  ): Promise<Set<string>> {
+    const entries = await this.readLog(sessionId, subagentId);
+    let startIdx = 0;
+    for (let i = entries.length - 1; i >= 0; i--) {
+      if (entries[i]!.type === "compaction") {
+        startIdx = i + 1;
+        break;
+      }
+    }
+    const injected = new Set<string>();
+    for (let i = startIdx; i < entries.length; i++) {
+      const e = entries[i]!;
+      if (e.type === "user" && e.injectedMacros) {
+        for (const id of e.injectedMacros) {
+          injected.add(id);
+        }
+      }
+    }
+    return injected;
   }
 
   async hasResponseEditTipBeenSent(sessionId: string, subagentId?: string): Promise<boolean> {

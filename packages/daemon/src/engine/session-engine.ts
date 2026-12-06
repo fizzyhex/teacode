@@ -33,6 +33,7 @@ import {
 import { isResearcherModelRef, resolveResearcherTarget } from "../models/researcher.ts";
 import type { ResearchBackendKind, ToolResultMedia } from "../models/types.ts";
 import { buildMessagesFromLog, buildToolDefinitions } from "../context/prompt-builder.ts";
+import { MacroRegistry } from "../context/macros.ts";
 import { planCompaction, summarizeEntries } from "../context/compaction.ts";
 import {
   browserHelpNote,
@@ -62,6 +63,7 @@ const MAX_TOOL_ITERATIONS = 16;
 export class SessionEngine {
   readonly store: SessionStore;
   readonly registry: ModelRegistry;
+  readonly macros: MacroRegistry;
   readonly shells: ShellManager;
   private readonly watcher: SectionWatcher;
   private readonly listeners = new Set<EventListener>();
@@ -87,9 +89,10 @@ export class SessionEngine {
   /** Debounce timestamps for user-driven browser navigation notes, keyed by tabId. */
   private readonly lastUserNavNoteAt = new Map<string, number>();
 
-  constructor(opts: { store?: SessionStore; registry?: ModelRegistry } = {}) {
+  constructor(opts: { store?: SessionStore; registry?: ModelRegistry; macros?: MacroRegistry } = {}) {
     this.store = opts.store ?? new SessionStore();
     this.registry = opts.registry ?? new ModelRegistry();
+    this.macros = opts.macros ?? new MacroRegistry();
 
     this.shells = new ShellManager(this.store, {
       onStarted: (sessionId, tool, subagentId) => {
@@ -823,10 +826,30 @@ export class SessionEngine {
     if (opts.subagentId) {
       const subMeta = await this.store.loadSubagentMeta(opts.sessionId, opts.subagentId);
       const mergedMentions = this.mergeMentions(opts.text, opts.mentions ?? []);
+      const resolvedSub =
+        (mergedMentions[0] ? this.registry.resolveMention(mergedMentions[0]) : null) ??
+        (subMeta
+          ? subMeta.role === "researcher"
+            ? resolveResearcherTarget({
+                detected: this.registry.list(),
+                parentModel: this.activeModels.get(opts.sessionId)?.model,
+                requestedModel: subMeta.model,
+                requestedEffort: subMeta.effort,
+              })
+            : this.resolveDelegateTarget(opts.sessionId, subMeta.model, subMeta.effort)
+          : null);
       let agentText = this.formatAgentFacingText(opts.text, opts.mentions ?? [], mergedMentions);
       if (attachmentsBlock) {
         agentText = agentText ? `${agentText}\n\n${attachmentsBlock}` : attachmentsBlock;
       }
+      const macroApplied = await this.applyMacros(
+        opts.sessionId,
+        opts.text,
+        agentText,
+        resolvedSub?.model.transport,
+        opts.subagentId,
+      );
+      agentText = macroApplied.agentText;
       const userEntry = await this.store.appendLog(
         opts.sessionId,
         {
@@ -835,6 +858,7 @@ export class SessionEngine {
           agentText,
           mentions: mergedMentions,
           attachments: savedAttachments.length > 0 ? savedAttachments : undefined,
+          injectedMacros: macroApplied.injectedMacros,
           sender: "user",
         },
         opts.subagentId,
@@ -853,19 +877,6 @@ export class SessionEngine {
           sender: "user",
         },
       });
-
-      const resolvedSub =
-        (mergedMentions[0] ? this.registry.resolveMention(mergedMentions[0]) : null) ??
-        (subMeta
-          ? subMeta.role === "researcher"
-            ? resolveResearcherTarget({
-                detected: this.registry.list(),
-                parentModel: this.activeModels.get(opts.sessionId)?.model,
-                requestedModel: subMeta.model,
-                requestedEffort: subMeta.effort,
-              })
-            : this.resolveDelegateTarget(opts.sessionId, subMeta.model, subMeta.effort)
-          : null);
 
       if (subMeta) {
         subMeta.status = "running";
@@ -965,6 +976,18 @@ export class SessionEngine {
       }
     }
 
+    const primaryMention = mergedMentions[0] ?? meta.activeAgents[0];
+    const resolvedPrimary = primaryMention
+      ? this.registry.resolveMention(primaryMention)
+      : this.registry.resolveMention();
+    const macroApplied = await this.applyMacros(
+      opts.sessionId,
+      opts.text,
+      agentText,
+      resolvedPrimary?.model.transport,
+    );
+    agentText = macroApplied.agentText;
+
     await this.store.saveMeta(meta);
     const userEntry = await this.store.appendLog(opts.sessionId, {
       type: "user",
@@ -972,6 +995,7 @@ export class SessionEngine {
       agentText,
       mentions: mergedMentions,
       attachments: savedAttachments.length > 0 ? savedAttachments : undefined,
+      injectedMacros: macroApplied.injectedMacros,
       sender: "user",
     });
 
@@ -998,8 +1022,33 @@ export class SessionEngine {
       ),
     });
 
-    const primaryMention = mergedMentions[0] ?? meta.activeAgents[0];
     await this.runAgentLoop(opts.sessionId, { primaryMention });
+  }
+
+  private async applyMacros(
+    sessionId: string,
+    rawText: string,
+    agentText: string,
+    transport?: "pi-ai" | "agy-acp",
+    subagentId?: string,
+  ): Promise<{ agentText: string; injectedMacros?: string[] }> {
+    if (this.macros.extractMacros(rawText).length === 0) {
+      return { agentText };
+    }
+    let nextText = this.macros.stripMacroPrefixes(agentText);
+    const alreadyInjected = await this.store.getInjectedMacrosSinceCompaction(sessionId, subagentId);
+    const { notes, newlyInjectedIds } = await this.macros.resolveNotes(rawText, alreadyInjected, {
+      sessionId,
+      subagentId,
+      transport,
+    });
+    for (const note of notes) {
+      nextText = nextText ? `${nextText}\n\n${note}` : note;
+    }
+    return {
+      agentText: nextText,
+      injectedMacros: newlyInjectedIds.length > 0 ? newlyInjectedIds : undefined,
+    };
   }
 
   /**

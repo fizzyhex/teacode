@@ -74,6 +74,14 @@ export const MentionSchema = z.object({
 });
 export type Mention = z.infer<typeof MentionSchema>;
 
+export const MacroInfoSchema = z.object({
+  id: z.string(),
+  name: z.string(), // e.g. "tuneables"
+  aliases: z.array(z.string()).default([]), // e.g. ["tuneable"]
+  description: z.string(),
+});
+export type MacroInfo = z.infer<typeof MacroInfoSchema>;
+
 export const CacheStatsSchema = z.object({
   inputTokens: z.number(),
   outputTokens: z.number(),
@@ -346,6 +354,7 @@ export const RpcMethods = {
   "models.list": z.object({
     refresh: z.boolean().optional(),
   }),
+  "macros.list": z.object({}),
   "compaction.run": z.object({
     sessionId: z.string(),
     instructions: z.string().optional(),

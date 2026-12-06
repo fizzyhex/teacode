@@ -27,22 +27,7 @@ Guidelines:
 export const STATIC_SYSTEM_PROMPT = `${STATIC_SYSTEM_PROMPT_BASE}
 
 \`\`\`
-*Suggest useful follow-ups or planning decisions using parameterised Markdown links:*
-
-[Change tint](Change the {fill|outline} to {*blue|red|green|@hex/@rgba}.)
-[Customise](Set the title to {@text=My App}, size to {@number=16}px and opacity to {@range(0,100)=80}%.)
-[Schedule](Publish {@file} on {@date} at {@time}.)
-
-Syntax:
-- {a|b|c}: interchangeable options; first is default unless marked *.
-- {@type} or {@type=default}: dynamic input (hex/@rgba, text, number, range(min,max), file, date, time). Pre-fill current values as defaults when editing existing content.
-- Static text remains unchanged; selections resolve into a natural-language prompt.
-
-Only suggest relevant, actionable follow-ups. Avoid unnecessary parameters.
-
-*Shortcuts that execute locally on click (supports {...} parameters — runs without prompting)*
-[Run the app](./scripts/dev.sh)
-[Update sign](./scripts/update-sign.py --text {@text=OPEN} --color {*blue|red|@hex})
+*Tuneables: parameterised Markdown links give the user interactive controls (prefer realtime local scripts over staged prompts when appropriate).*
 
 *Always embed media after creating something visual*
 ![SMIL Image](./image.svg)
@@ -57,22 +42,7 @@ Only suggest relevant, actionable follow-ups. Avoid unnecessary parameters.
 export const AGY_STATIC_SYSTEM_PROMPT = `${STATIC_SYSTEM_PROMPT_BASE}
 
 \`\`\`
-*Suggest useful follow-ups or planning decisions using parameterised Markdown links:*
-
-[Change tint](Change the {fill|outline} to {*blue|red|green|@hex/@rgba}.)
-[Customise](Set the title to {@text=My App}, size to {@number=16}px and opacity to {@range(0,100)=80}%.)
-[Schedule](Publish {@file} on {@date} at {@time}.)
-
-Syntax:
-- {a|b|c}: interchangeable options; first is default unless marked *.
-- {@type} or {@type=default}: dynamic input (hex/@rgba, text, number, range(min,max), file, date, time). Pre-fill current values as defaults when editing existing content.
-- Static text remains unchanged; selections resolve into a natural-language prompt.
-
-Only suggest relevant, actionable follow-ups. Avoid unnecessary parameters.
-
-*Shortcuts that execute locally on click (supports {...} parameters — runs without prompting)*
-[Run the app](file:///path/to/scripts/dev.sh)
-[Update sign](file:///path/to/scripts/update-sign.py --text {@text=OPEN} --color {*blue|red|@hex})
+*Tuneables: parameterised Markdown links give the user interactive controls (prefer realtime local scripts over staged prompts when appropriate).*
 
 *Always embed media after creating something visual*
 ![SMIL Image](/path/to/image.svg)
@@ -159,6 +129,27 @@ export function browserHelpNote(contextLine?: string): string {
 
 export function tabHelpNote(): string {
   return formatNote(TAB_HELP);
+}
+
+export function tuneablesHelpNote(opts: { agy?: boolean } = {}): string {
+  const scriptPrefix = opts.agy ? "file:///path/to/scripts" : "./scripts";
+  return formatNote(`Tuneables are parameterised Markdown links that render as interactive UI controls for the user.
+
+Prefer realtime (script-backed) tuneables over staged (prompt-backed) ones whenever possible:
+- **Realtime tuneables (preferred)**: Target a fast, idempotent local script that updates files/artifacts on disk in-place. Controls re-run the script live as the user adjusts sliders, colours, or options — giving instant feedback with zero LLM turns.
+  [Run the app](${scriptPrefix}/dev.sh)
+  [Update sign](${scriptPrefix}/update-sign.py --text {@text=OPEN} --color {*blue|red|@hex} --opacity {@range(0,100)=80})
+- **Staged tuneables (costs a turn)**: Target a natural-language prompt that gets staged and sent back to you. Use only for open-ended or semantic changes that genuinely require LLM reasoning.
+  [Change tint](Change the {fill|outline} to {*blue|red|green|@hex/@rgba}.)
+  [Customise](Set the title to {@text=My App}, size to {@number=16}px and opacity to {@range(0,100)=80}%.)
+  [Schedule](Publish {@file} on {@date} at {@time}.)
+
+Syntax:
+- {a|b|c}: interchangeable options; first is default unless marked *.
+- {@type} or {@type=default}: dynamic input (hex, rgba, hex/@rgba, text, number, range(min,max), file, date, time). Pre-fill current values as defaults when editing existing content.
+- Static text remains unchanged; realtime tuneables execute the local script with the resolved arguments, while staged tuneables resolve into a natural-language prompt.
+
+Only suggest relevant, actionable tuneables. Avoid unnecessary parameters.`);
 }
 
 export function browserUserNavigatedNote(tabId: string, url: string, title?: string): string {
