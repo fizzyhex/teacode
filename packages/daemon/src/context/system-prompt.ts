@@ -179,6 +179,13 @@ export function checkboxTipNote(displayPath: string): string {
   );
 }
 
+export function responseWrittenTipNote(displayPath?: string): string {
+  const body = displayPath
+    ? `Response saved to \`${displayPath}\`. You can edit the response file later - the user always sees the latest version.`
+    : "You can edit the response file later - the user always sees the latest version.";
+  return formatNote(body);
+}
+
 export function responseEditedTipNote(fileName: string, displayPath: string): string {
   return formatNote(
     `Success - the user can see your edits reflected immediately! Rather than re-typing ${fileName}, you can inline it in future responses like this:\n\n\`\`\`md\n![][${displayPath}]\n\`\`\``,

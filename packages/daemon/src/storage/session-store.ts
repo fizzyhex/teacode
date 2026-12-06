@@ -26,7 +26,7 @@ import {
   toDisplayPath,
   type StoragePaths,
 } from "./paths.ts";
-import { responseEditedTipNote } from "../context/system-prompt.ts";
+import { responseEditedTipNote, responseWrittenTipNote } from "../context/system-prompt.ts";
 
 // ---------------------------------------------------------------------------
 // Append-Only Session Log Entries (pi-core tree-structured style)
@@ -122,6 +122,7 @@ export interface SessionMeta {
   browserTipSent?: boolean;
   tabTipSent?: boolean;
   checkboxTipSent: boolean;
+  responseWriteTipCompactionId?: string;
   responseEditTipSent?: boolean;
   browsers?: BrowserTabInfo[];
   nextResponseSeq: number;
@@ -140,6 +141,7 @@ export interface SubagentMeta {
   role?: AgentRole;
   prompt: string;
   status: SubagentStatus;
+  responseWriteTipCompactionId?: string;
   responseEditTipSent?: boolean;
   createdAt: string;
   finishedAt?: string;
@@ -189,6 +191,37 @@ export class SessionStore {
       }
     }
     return injected;
+  }
+
+  private async getLatestCompactionId(sessionId: string, subagentId?: string): Promise<string> {
+    const entries = await this.readLog(sessionId, subagentId);
+    for (let i = entries.length - 1; i >= 0; i--) {
+      if (entries[i]!.type === "compaction") {
+        return entries[i]!.id;
+      }
+    }
+    return "";
+  }
+
+  async claimResponseWriteTip(
+    sessionId: string,
+    subagentId?: string,
+    displayPath?: string,
+  ): Promise<string | null> {
+    const compactionId = await this.getLatestCompactionId(sessionId, subagentId);
+    if (subagentId) {
+      const subMeta = await this.loadSubagentMeta(sessionId, subagentId);
+      if (!subMeta || subMeta.responseWriteTipCompactionId === compactionId) return null;
+      subMeta.responseWriteTipCompactionId = compactionId;
+      await this.saveSubagentMeta(subMeta);
+    } else {
+      const meta = await this.loadMeta(sessionId);
+      if (!meta || meta.responseWriteTipCompactionId === compactionId) return null;
+      meta.responseWriteTipCompactionId = compactionId;
+      await this.saveMeta(meta);
+    }
+
+    return responseWrittenTipNote(displayPath);
   }
 
   async hasResponseEditTipBeenSent(sessionId: string, subagentId?: string): Promise<boolean> {

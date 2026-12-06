@@ -164,6 +164,42 @@ tc user_send "Updated **demo.txt** successfully."`,
     expect(editTool.diff).toContain("+BETA_EDITED");
     // Editing a non-response file and creating a new response via user_send must not emit the response edit tip
     expect(chainRes.outputForAgent).not.toContain("the user can see your edits reflected immediately");
+    // First response written via user_send must include the first-write note
+    expect(chainRes.outputForAgent).toContain(
+      "<note>\n You can edit the response file later - the user always sees the latest version.\n</note>",
+    );
+
+    // Second response written via user_send must not repeat the first-write note
+    const secondSend = await engine.shells.runShell({
+      sessionId: session.id,
+      command: `tc user_send "Second update."`,
+      yieldSeconds: 10,
+      title: "Send second update",
+      cwd: root,
+    });
+    expect(secondSend.tool.status).toBe("completed");
+    expect(secondSend.outputForAgent).not.toContain(
+      "You can edit the response file later - the user always sees the latest version.",
+    );
+
+    // After a compaction boundary, the next response written via user_send re-triggers the note
+    await engine.store.appendLog(session.id, {
+      type: "compaction",
+      summary: "Compacted earlier turns.",
+      compactedUpToId: "dummy",
+      compactedCount: 1,
+    });
+    const postCompactSend = await engine.shells.runShell({
+      sessionId: session.id,
+      command: `tc user_send "Post-compaction update."`,
+      yieldSeconds: 10,
+      title: "Send post-compaction update",
+      cwd: root,
+    });
+    expect(postCompactSend.tool.status).toBe("completed");
+    expect(postCompactSend.outputForAgent).toContain(
+      "<note>\n You can edit the response file later - the user always sees the latest version.\n</note>",
+    );
   });
 
   test("advises the agent once when editing a response file for the first time via tc edit", async () => {

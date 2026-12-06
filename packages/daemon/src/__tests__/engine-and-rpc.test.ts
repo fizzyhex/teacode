@@ -472,4 +472,59 @@ describe("SessionEngine & DaemonRpcServer integration", () => {
       await engine.shutdown();
     }
   });
+
+  test("injects editable-response note once on first plain-text response and re-triggers after compaction", async () => {
+    const seenLastUserMessages: string[] = [];
+    let turnCount = 0;
+
+    const adapter: ModelProviderAdapter = {
+      async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+        turnCount++;
+        const lastUser = [...req.messages].reverse().find((m) => m.role === "user");
+        seenLastUserMessages.push(lastUser?.content ?? "");
+        yield { type: "text_delta", delta: `Plain response #${turnCount}` };
+        yield { type: "done", stopReason: "stop" };
+      },
+    };
+
+    const registry = new ModelRegistry({
+      enableAgyProbe: false,
+      customAdapters: new Map([["mock", adapter]]),
+    });
+    registry.registerModels(TEST_MODELS);
+
+    const engine = new SessionEngine({ store, registry });
+    try {
+      const created = await engine.createSession({ cwd: root, title: "Plain-text tip" });
+
+      // Turn 1: plain-text response -> injects note with response-00001.md path for next turn
+      await engine.sendMessage({ sessionId: created.id, text: "@Claude first prompt" });
+
+      // Turn 2: agent sees the note with response-00001.md; turn 2's response does NOT inject again
+      await engine.sendMessage({ sessionId: created.id, text: "second prompt" });
+      expect(seenLastUserMessages[1]).toContain(
+        `<note>\n Response saved to \`~/.chat/${created.id}/response-00001.md\`. You can edit the response file later - the user always sees the latest version.\n</note>`,
+      );
+
+      // Turn 3 (before compaction): no repeated note
+      await engine.sendMessage({ sessionId: created.id, text: "third prompt" });
+      expect(seenLastUserMessages[2]).not.toContain("You can edit the response file later");
+
+      // Compaction boundary -> next plain-text response re-triggers the note
+      await store.appendLog(created.id, {
+        type: "compaction",
+        summary: "Compacted summary.",
+        compactedUpToId: "dummy",
+        compactedCount: 3,
+      });
+
+      await engine.sendMessage({ sessionId: created.id, text: "fourth prompt" });
+      await engine.sendMessage({ sessionId: created.id, text: "fifth prompt" });
+      expect(seenLastUserMessages[4]).toContain(
+        `<note>\n Response saved to \`~/.chat/${created.id}/response-00004.md\`. You can edit the response file later - the user always sees the latest version.\n</note>`,
+      );
+    } finally {
+      await engine.shutdown();
+    }
+  });
 });

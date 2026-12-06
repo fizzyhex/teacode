@@ -27,6 +27,11 @@ export async function executeWriteTool(opts: {
   let toolResultText = `wrote ${opts.content.length} chars to \`${section.displayPath}\``;
   let injectedCheckboxTip = false;
 
+  const writeTip = await opts.store.claimResponseWriteTip(opts.sessionId, opts.subagentId);
+  if (writeTip) {
+    toolResultText = `${toolResultText}\n\n${writeTip}`;
+  }
+
   // First time a chat section contains a checkbox, tell the agent it can edit the file later
   if (!opts.subagentId && CHECKBOX_REGEX.test(opts.content)) {
     const meta = await opts.store.loadMeta(opts.sessionId);

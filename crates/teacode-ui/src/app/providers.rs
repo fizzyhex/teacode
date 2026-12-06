@@ -410,7 +410,7 @@ impl TeaCodeApp {
         let (headline, detail): (String, Option<String>) = match p.status {
             ProviderStatus::Checking => (format!("Checking {name}…"), None),
             ProviderStatus::Ready => (
-                format!("{name} is ready"),
+                format!("{name} is ready!"),
                 Some(match (&p.version, p.model_count) {
                     (Some(v), n) if n > 0 => format!("v{v} · {n} model{}", if n == 1 { "" } else { "s" }),
                     (Some(v), _) => format!("v{v}"),
@@ -557,7 +557,7 @@ impl TeaCodeApp {
                     .text_color(colors::TEXT_MUTED())
                     .child(match (&opt.command, opt.update) {
                         (Some(cmd), true) => format!("Updates your existing copy · {cmd}"),
-                        (Some(cmd), false) => format!("Installs globally, for your terminal too · {cmd}"),
+                        (Some(cmd), false) => format!("Installs globally · {cmd}"),
                         (None, _) => opt.label.clone(),
                     })
                     .into_any_element(),

@@ -1610,6 +1610,7 @@ export class SessionEngine {
         }
 
         // Persist plain text fallback into its allocated markdown section
+        let persistedPlainTextSection: ChatSection | null = null;
         if (plainTextSection && assistantText.trim().length > 0 && completedToolCalls.length === 0) {
           const section = await this.store.writeSection(sessionId, assistantText, {
             agentId: resolved.model.agentAlias,
@@ -1618,6 +1619,7 @@ export class SessionEngine {
           });
           this.emit({ type: "section.updated", sessionId, section });
           finalSummaryText = assistantText;
+          persistedPlainTextSection = section;
         }
 
         await this.store.appendLog(
@@ -1633,6 +1635,17 @@ export class SessionEngine {
           },
           opts.subagentId,
         );
+
+        if (persistedPlainTextSection) {
+          const writeTip = await this.store.claimResponseWriteTip(
+            sessionId,
+            opts.subagentId,
+            persistedPlainTextSection.displayPath,
+          );
+          if (writeTip) {
+            await this.injectNote(sessionId, writeTip, opts.subagentId);
+          }
+        }
 
         if (completedToolCalls.length === 0 || turnError || abortController.signal.aborted) {
           break;
