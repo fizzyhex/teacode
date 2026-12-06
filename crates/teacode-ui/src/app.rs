@@ -17,7 +17,7 @@ use gpui::{
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
     ParentElement, PathPromptOptions, Pixels, Point, Render, RenderImage, Rgba, ScrollDelta,
     ScrollHandle, ScrollWheelEvent, SharedString, SpringAnimation, SpringConfig, StatefulInteractiveElement,
-    Styled, StyledImage, Window, relative, App, DragMoveEvent,
+    Styled, StyledImage, Window, relative, App, DragMoveEvent, ExternalPaths,
 };
 use serde_json::json;
 
@@ -34,7 +34,8 @@ use crate::input::{
 };
 use crate::markdown::{parse_markdown, InlineSpan, MdBlock};
 use crate::media::{
-    base64_encode, format_bytes, next_attachment_name, PastedMedia, PendingAttachment,
+    base64_encode, format_bytes, next_attachment_name, prompt_path, IncomingFiles,
+    PendingAttachment,
 };
 use crate::prompt_bubble::{
     ColorBubbleState, ColorBubbleTarget, PromptBubbleState, StagedResponseTray,
@@ -47,6 +48,7 @@ use crate::protocol::{
 };
 use crate::rpc::{DaemonClient, RpcInbox};
 use crate::selection::{drag_tracker, SelectableText, SelectionModel, SharedSelection, SpanStyle};
+use crate::teabag::{teabag_overlay, TeabagPhase};
 use crate::svg_anim::{
     has_smil_animation, rasterize_smil_first_frame, rasterize_smil_svg,
     rasterize_smil_svg_cancellable, rasterize_static_svg,
@@ -508,6 +510,8 @@ pub struct TeaCodeApp {
     motion_live: std::cell::Cell<bool>,
     tab_order: RefCell<Vec<String>>,
     ghost_tabs: Vec<GhostTab>,
+    /// Files dragged in from outside: the teabag overlay's state.
+    file_drop: Option<TeabagPhase>,
     menu_snapshot: Option<ContextMenu>,
     menu_closing: Option<(ContextMenu, Instant)>,
     /// The composer's leaf glow: lit while there's a draft or a reply is pending.
@@ -560,8 +564,8 @@ impl TeaCodeApp {
                 });
                 cx.notify();
             }
-            TextInputEvent::MediaPasted(items) => {
-                this.handle_media_pasted(items.clone(), cx);
+            TextInputEvent::FilesPasted(files) => {
+                this.add_incoming_files(files.clone(), cx);
             }
             TextInputEvent::MediaClicked { name } => {
                 this.open_pending_attachment_preview(name, cx);
@@ -703,6 +707,7 @@ impl TeaCodeApp {
             motion_live: std::cell::Cell::new(false),
             tab_order: RefCell::new(Vec::new()),
             ghost_tabs: Vec::new(),
+            file_drop: None,
             menu_snapshot: None,
             menu_closing: None,
             composer_glow: std::cell::Cell::new(Fade::new(Duration::from_millis(320), Duration::from_millis(900))),
@@ -2013,12 +2018,14 @@ impl TeaCodeApp {
         out
     }
 
-    fn handle_media_pasted(&mut self, items: Vec<PastedMedia>, cx: &mut Context<Self>) {
-        if items.is_empty() {
+    /// Adds pasted or dropped files to the composer at the cursor: media as
+    /// attachment tokens, anything else as its path.
+    fn add_incoming_files(&mut self, files: IncomingFiles, cx: &mut Context<Self>) {
+        if files.is_empty() {
             return;
         }
-        let mut inserted_tokens = Vec::with_capacity(items.len());
-        for item in items {
+        let mut inserted_tokens = Vec::with_capacity(files.media.len() + files.paths.len());
+        for item in files.media {
             let name = next_attachment_name(&self.pending_attachments, item.kind);
             let id = format!(
                 "att-{}-{}",
@@ -2041,6 +2048,7 @@ impl TeaCodeApp {
             inserted_tokens.push(att.token());
             self.pending_attachments.push(att);
         }
+        inserted_tokens.extend(files.paths.iter().map(|p| prompt_path(p)));
 
         let token_names: Vec<String> = self.pending_attachments.iter().map(|a| a.name.clone()).collect();
         self.chat_input.update(cx, |input, cx| {
@@ -9788,6 +9796,13 @@ impl Render for TeaCodeApp {
         if !self.ghost_tabs.is_empty() {
             self.motion_live.set(true);
         }
+        // A file drag that left without dropping, or a drop that has played out.
+        if self.file_drop.is_some_and(|p| (p.is_hover() && !cx.has_active_drag()) || p.finished()) {
+            self.file_drop = None;
+        }
+        if self.file_drop.is_some() {
+            self.motion_live.set(true);
+        }
         // A menu that just closed (or was replaced) lingers to fade out.
         let open_stamp = self.context_menu.as_ref().map(|m| m.opened_at);
         if let Some(prev) = self.menu_snapshot.take() {
@@ -9874,6 +9889,25 @@ impl Render for TeaCodeApp {
             .text_color(colors::TEXT_PRIMARY())
             .capture_key_down(cx.listener(Self::on_capture_key))
             .on_key_down(cx.listener(Self::on_global_key_down))
+            .on_drag_move(cx.listener(|this, _ev: &DragMoveEvent<ExternalPaths>, _w, cx| {
+                if !this.file_drop.is_some_and(|p| p.is_hover()) {
+                    this.file_drop = Some(TeabagPhase::hover());
+                    cx.notify();
+                }
+            }))
+            .on_file_drop_exit(cx.listener(|this, _ev, _w, cx| {
+                if this.file_drop.is_some_and(|p| p.is_hover()) {
+                    this.file_drop = None;
+                    cx.notify();
+                }
+            }))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.file_drop = Some(this.file_drop.unwrap_or_else(TeabagPhase::hover).dropped());
+                this.add_incoming_files(IncomingFiles::from_paths(paths.paths()), cx);
+                let h = this.chat_input.read(cx).focus_handle.clone();
+                h.focus(window, cx);
+                cx.notify();
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _ev, window, cx| {
@@ -9943,6 +9977,7 @@ impl Render for TeaCodeApp {
             .children(closing_menu)
             .children(menu)
             .children(confirm)
+            .children(self.file_drop.map(teabag_overlay))
             .child(dither_overlay())
     }
 }

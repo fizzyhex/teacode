@@ -12,6 +12,7 @@ mod protocol;
 mod rpc;
 mod selection;
 mod svg_anim;
+mod teabag;
 mod tiles;
 mod theme;
 mod util;

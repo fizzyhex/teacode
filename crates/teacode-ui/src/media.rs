@@ -1,4 +1,4 @@
-//! Clipboard media detection, temporary preview storage, and inline token helpers.
+//! Clipboard and drag-and-drop file intake, temporary preview storage, and inline token helpers.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,6 +17,43 @@ pub struct PastedMedia {
     pub source_path: Option<PathBuf>,
     pub size_bytes: u64,
     pub original_filename: Option<String>,
+}
+
+/// Files brought in by paste or drag-and-drop: media becomes attachments, and
+/// every other file or folder is referenced by its path.
+#[derive(Debug, Clone, Default)]
+pub struct IncomingFiles {
+    pub media: Vec<PastedMedia>,
+    pub paths: Vec<PathBuf>,
+}
+
+impl IncomingFiles {
+    pub fn is_empty(&self) -> bool {
+        self.media.is_empty() && self.paths.is_empty()
+    }
+
+    /// Sorts existing paths into media attachments and plain path references.
+    pub fn from_paths(paths: &[PathBuf]) -> Self {
+        let mut out = Self::default();
+        for p in paths {
+            if p.is_file() && detect_media_from_path(p).is_some() {
+                out.media.extend(media_from_file_paths(std::slice::from_ref(p)));
+            } else if p.exists() {
+                out.paths.push(p.clone());
+            }
+        }
+        out
+    }
+}
+
+/// A path as it should read in a prompt: quoted when it contains whitespace.
+pub fn prompt_path(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if s.chars().any(char::is_whitespace) {
+        format!("\"{s}\"")
+    } else {
+        s.into_owned()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -211,8 +248,10 @@ fn read_os_clipboard_file_drop_list() -> Vec<PathBuf> {
     Vec::new()
 }
 
-/// Reads pasted media (clipboard image bytes, or copied image/video/audio file paths) if present.
-pub fn read_media_from_clipboard(cx: &App) -> Vec<PastedMedia> {
+/// Reads pasted files: clipboard image bytes, copied files and folders (e.g.
+/// Ctrl+C in Explorer), or text that is strictly a list of local media paths.
+/// Returns nothing for ordinary text so it pastes as text.
+pub fn read_files_from_clipboard(cx: &App) -> IncomingFiles {
     if let Some(item) = cx.read_from_clipboard() {
         // 1. Native clipboard image (screenshots, browser "Copy Image", etc.)
         let mut images = Vec::new();
@@ -237,27 +276,33 @@ pub fn read_media_from_clipboard(cx: &App) -> Vec<PastedMedia> {
             }
         }
         if !images.is_empty() {
-            return images;
+            return IncomingFiles { media: images, paths: Vec::new() };
         }
 
-        // 2. Clipboard text that is strictly one or more local media file paths
+        // 2. Copied files and folders
+        for entry in item.entries() {
+            if let ClipboardEntry::ExternalPaths(paths) = entry {
+                let files = IncomingFiles::from_paths(paths.paths());
+                if !files.is_empty() {
+                    return files;
+                }
+            }
+        }
+
+        // 3. Clipboard text that is strictly one or more local media file paths
         if let Some(text) = item.text() {
             let paths = parse_media_paths_from_text(&text);
-            if !paths.is_empty() {
-                return media_from_file_paths(&paths);
-            }
-            // Normal text on clipboard — let regular text paste handle it without spawning anything.
-            return Vec::new();
+            return IncomingFiles { media: media_from_file_paths(&paths), paths: Vec::new() };
         }
     }
 
-    // 3. OS file-drop clipboard (e.g. Ctrl+C on a video/audio/image file in Explorer)
+    // 4. OS file-drop clipboard the platform layer did not surface
     let dropped = read_os_clipboard_file_drop_list();
     if !dropped.is_empty() {
-        return media_from_file_paths(&dropped);
+        return IncomingFiles::from_paths(&dropped);
     }
 
-    Vec::new()
+    IncomingFiles::default()
 }
 
 /// Computes the next incrementing attachment name for `kind` (e.g. `image #1`, `image #2`).
@@ -340,6 +385,28 @@ mod tests {
         assert_eq!(detect_media_from_path(Path::new("clip.mp4")), Some((MediaKind::Video, "video/mp4")));
         assert_eq!(detect_media_from_path(Path::new("voice.mp3")), Some((MediaKind::Audio, "audio/mpeg")));
         assert_eq!(detect_media_from_path(Path::new("notes.txt")), None);
+    }
+
+    #[test]
+    fn incoming_files_split_media_from_other_paths() {
+        let dir = std::env::temp_dir().join(format!("teacode-incoming-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("shot.png");
+        let txt = dir.join("notes.txt");
+        std::fs::write(&png, b"x").unwrap();
+        std::fs::write(&txt, b"x").unwrap();
+        let missing = dir.join("gone.rs");
+        let files = IncomingFiles::from_paths(&[png.clone(), txt.clone(), dir.clone(), missing]);
+        assert_eq!(files.media.len(), 1);
+        assert_eq!(files.media[0].source_path.as_deref(), Some(png.as_path()));
+        assert_eq!(files.paths, vec![txt, dir.clone()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prompt_paths_are_quoted_only_when_needed() {
+        assert_eq!(prompt_path(Path::new("C:/src/main.rs")), "C:/src/main.rs");
+        assert_eq!(prompt_path(Path::new("C:/My Docs/a.txt")), "\"C:/My Docs/a.txt\"");
     }
 
     #[test]

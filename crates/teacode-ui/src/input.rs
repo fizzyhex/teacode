@@ -15,7 +15,7 @@ use gpui::{
 };
 
 use crate::icons::{icon, Icon};
-use crate::media::{read_media_from_clipboard, PastedMedia};
+use crate::media::{read_files_from_clipboard, IncomingFiles};
 use crate::selection::{build_runs, word_range, Shaped, SpanStyle, TextLines};
 use crate::theme::{colors, pill_bg};
 
@@ -24,8 +24,8 @@ pub enum TextInputEvent {
     Changed(String),
     /// A recognised `@mention` token was clicked; `anchor` is its window-space top-left.
     MentionClicked { range: Range<usize>, alias: String, anchor: Point<Pixels> },
-    /// Clipboard media (image/video/audio) was pasted into this input.
-    MediaPasted(Vec<PastedMedia>),
+    /// Files (clipboard images, copied files or folders) were pasted into this input.
+    FilesPasted(IncomingFiles),
     /// An inline media token (e.g. `[image #1]`) was clicked.
     MediaClicked { name: String },
     /// A hex/rgba colour literal in the input was clicked.
@@ -564,9 +564,9 @@ impl TextInput {
 
     pub fn paste(&mut self, cx: &mut Context<Self>) {
         if self.accepts_media {
-            let pasted = read_media_from_clipboard(cx);
+            let pasted = read_files_from_clipboard(cx);
             if !pasted.is_empty() {
-                cx.emit(TextInputEvent::MediaPasted(pasted));
+                cx.emit(TextInputEvent::FilesPasted(pasted));
                 return;
             }
         }
