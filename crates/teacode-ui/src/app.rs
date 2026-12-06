@@ -30,8 +30,8 @@ use crate::browser::{capture_webview_png, encode_frames_to_video, BrowserIpcEven
 use crate::highlight::{color_for_highlight, highlight_code, HighlightSpan};
 use crate::icons::{flipbook_book_icon, icon, Icon};
 use crate::input::{
-    active_macro_query, active_mention_query_for_models, macro_ranges, media_token_ranges,
-    mention_ranges, TextInput, TextInputEvent,
+    active_macro_query, active_mention_query_for_models, active_slash_query, macro_ranges,
+    media_token_ranges, mention_ranges, TextInput, TextInputEvent,
 };
 use crate::markdown::{parse_markdown, InlineSpan, MdBlock};
 use crate::media::{
@@ -44,8 +44,9 @@ use crate::prompt_bubble::{
 use crate::prompt_link::{default_text, find_colors, insert_swatches, Rgba8};
 use crate::protocol::{
     AuthorKind, BrowserTabInfo, CacheStats, ChatSection, DaemonEvent, GitStatus, MacroInfo,
-    MediaAttachment, MediaKind, Mention, ModelInfo, Principal, QueueMode, ReasoningLevel,
-    SessionDetail, SessionSummary, SubagentDetail, ToolRunInfo, TurnInfo, UsageLimit, UserMessage,
+    MediaAttachment, MediaKind, Mention, ModelInfo, Principal, ReasoningLevel, ScheduleTrigger,
+    ScheduledMessage, SessionDetail, SessionSummary, SubagentDetail, ToolRunInfo, TurnInfo,
+    UsageLimit, UserMessage,
 };
 use crate::rpc::{DaemonClient, RpcInbox};
 use crate::selection::{drag_tracker, SelectableText, SelectionModel, SharedSelection, SpanStyle};
@@ -78,19 +79,22 @@ macro_rules! details_mut {
     }};
 }
 
+mod commands;
 mod devices;
 mod docs;
 mod files;
 mod git_switcher;
 mod providers;
-mod queue;
 mod remote;
+mod schedules;
 mod titlebar;
 mod workspace;
 
+use commands::CommandPicker;
 use devices::{DevicesSheetSnapshot, DevicesUiState, PairingUiState};
 use git_switcher::GitPicker;
 use providers::ProviderUiState;
+use schedules::{EditingMessage, EditingScheduleItem, SchedulePopover};
 
 use titlebar::{drag_region, TITLE_BAR_H};
 pub(crate) use titlebar::CUSTOM_CHROME;
@@ -510,28 +514,51 @@ enum MenuAction {
     EqualizeTiles,
     FocusPane(i32, i32),
     OpenDevices,
-    QueueToggleMode {
+    AttachFile,
+    OpenSchedulePopover(Point<Pixels>),
+    ScheduleSendNow {
         session_id: String,
         subagent_id: Option<String>,
         item_id: String,
-        mode: QueueMode,
     },
-    QueueEdit {
+    ScheduleEditTrigger {
+        session_id: String,
+        subagent_id: Option<String>,
+        item: ScheduledMessage,
+        anchor: Point<Pixels>,
+    },
+    ScheduleEditText {
         session_id: String,
         subagent_id: Option<String>,
         item_id: String,
         text: String,
     },
-    QueueMove {
+    ScheduleMove {
         session_id: String,
         subagent_id: Option<String>,
         item_id: String,
         index: usize,
     },
-    QueueRemove {
+    ScheduleRemove {
         session_id: String,
         subagent_id: Option<String>,
         item_id: String,
+    },
+    MessageSendNow {
+        session_id: String,
+        subagent_id: Option<String>,
+        message_id: String,
+    },
+    MessageEdit {
+        session_id: String,
+        subagent_id: Option<String>,
+        message_id: String,
+        text: String,
+    },
+    MessageRetract {
+        session_id: String,
+        subagent_id: Option<String>,
+        message_id: String,
     },
 }
 
@@ -760,6 +787,15 @@ pub struct TeaCodeApp {
     picker_dismissed_at: Option<usize>,
     macro_picker: Option<MacroPicker>,
     macro_picker_dismissed_at: Option<usize>,
+    command_picker: Option<CommandPicker>,
+    command_picker_dismissed_at: Option<usize>,
+    schedule_popover: Option<SchedulePopover>,
+    schedule_delay_input: Entity<TextInput>,
+    schedule_at_input: Entity<TextInput>,
+    schedule_edit_input: Entity<TextInput>,
+    editing_schedule_item: Option<EditingScheduleItem>,
+    message_edit_input: Entity<TextInput>,
+    editing_message: Option<EditingMessage>,
     pending_macros: Option<Vec<MacroInfo>>,
     confirm_delete: Option<ConfirmDelete>,
     lightbox: Option<ImageLightbox>,
@@ -786,6 +822,8 @@ pub struct TeaCodeApp {
     menu_track: PopoverTrack<ContextMenu>,
     picker_track: PopoverTrack<ModelPicker>,
     macro_picker_track: PopoverTrack<MacroPicker>,
+    command_picker_track: PopoverTrack<CommandPicker>,
+    schedule_popover_track: PopoverTrack<SchedulePopover>,
     cwd_picker_track: PopoverTrack<CwdPickerSnapshot>,
     pub(crate) prompt_bubble_track: PopoverTrack<PromptBubbleState>,
     pub(crate) color_bubble_track: PopoverTrack<ColorBubbleState>,
@@ -810,9 +848,25 @@ impl TeaCodeApp {
         let cwd_input = cx.new(|cx| TextInput::new("Type path (e.g. ~/projects) or browse…", false, cx));
         let git_input = cx.new(|cx| TextInput::new("Filter branches, or name a new one…", false, cx));
         let rename_device_input = cx.new(|cx| TextInput::new("Device name", false, cx));
+        let schedule_delay_input = cx.new(|cx| TextInput::new("15", false, cx));
+        let schedule_at_input = cx.new(|cx| TextInput::new("YYYY-MM-DD HH:MM", false, cx));
+        let schedule_edit_input = cx.new(|cx| TextInput::new("Scheduled message…", false, cx));
+        let message_edit_input = cx.new(|cx| TextInput::new("Edit message…", true, cx));
 
         cx.subscribe(&rename_device_input, |this, _input, ev, cx| match ev {
             TextInputEvent::Submit(_) => this.commit_rename_device(cx),
+            _ => {}
+        })
+        .detach();
+
+        cx.subscribe(&schedule_edit_input, |this, _input, ev, cx| match ev {
+            TextInputEvent::Submit(_) => this.commit_edit_schedule_text(cx),
+            _ => {}
+        })
+        .detach();
+
+        cx.subscribe(&message_edit_input, |this, _input, ev, cx| match ev {
+            TextInputEvent::Submit(_) => this.commit_edit_unread_message(cx),
             _ => {}
         })
         .detach();
@@ -831,15 +885,7 @@ impl TeaCodeApp {
             TextInputEvent::Submit(text) => {
                 let trimmed = text.trim().to_string();
                 if !trimmed.is_empty() || !this.pending_attachments.is_empty() {
-                    if this.send_chat_message_with_mode(trimmed, Some(QueueMode::Queue), cx) {
-                        input.update(cx, |i, cx| i.clear(cx));
-                    }
-                }
-            }
-            TextInputEvent::SubmitSteer(text) => {
-                let trimmed = text.trim().to_string();
-                if !trimmed.is_empty() || !this.pending_attachments.is_empty() {
-                    if this.send_chat_message_with_mode(trimmed, Some(QueueMode::Steer), cx) {
+                    if this.send_chat_message(trimmed, cx) {
                         input.update(cx, |i, cx| i.clear(cx));
                     }
                 }
@@ -1026,6 +1072,15 @@ impl TeaCodeApp {
             picker_dismissed_at: None,
             macro_picker: None,
             macro_picker_dismissed_at: None,
+            command_picker: None,
+            command_picker_dismissed_at: None,
+            schedule_popover: None,
+            schedule_delay_input,
+            schedule_at_input,
+            schedule_edit_input,
+            editing_schedule_item: None,
+            message_edit_input,
+            editing_message: None,
             pending_macros: None,
             confirm_delete: None,
             lightbox: None,
@@ -1042,6 +1097,8 @@ impl TeaCodeApp {
             menu_track: PopoverTrack::default(),
             picker_track: PopoverTrack::default(),
             macro_picker_track: PopoverTrack::default(),
+            command_picker_track: PopoverTrack::default(),
+            schedule_popover_track: PopoverTrack::default(),
             cwd_picker_track: PopoverTrack::default(),
             prompt_bubble_track: PopoverTrack::default(),
             color_bubble_track: PopoverTrack::default(),
@@ -1258,6 +1315,58 @@ impl TeaCodeApp {
                     self.cwd_picker = None;
                     self.focus_composer(window, cx);
                 }
+                _ => return,
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
+        if self.editing_schedule_item.is_some() && key == "escape" {
+            self.cancel_edit_schedule_text(cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        if self.editing_message.is_some() && key == "escape" {
+            self.cancel_edit_unread_message(cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        if self.schedule_popover.is_some() {
+            match key {
+                "escape" => {
+                    self.dismiss_schedule_popover(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "enter" => {
+                    self.confirm_schedule_popover(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => return,
+            }
+        }
+
+        if self.command_picker.is_some() {
+            let items = self.command_picker_items();
+            let count = items.len();
+            if count == 0 && key != "escape" {
+                return;
+            }
+            let picker = self.command_picker.as_mut().expect("checked above");
+            match key {
+                "up" => picker.highlighted = (picker.highlighted + count - 1) % count,
+                "down" => picker.highlighted = (picker.highlighted + 1) % count,
+                "enter" | "tab" => {
+                    let hi = self.command_picker.as_ref().map(|p| p.highlighted).unwrap_or(0);
+                    if let Some(&cmd) = items.get(hi) {
+                        self.choose_slash_command(cmd, window, cx);
+                    }
+                }
+                "escape" => self.dismiss_command_picker(),
                 _ => return,
             }
             cx.stop_propagation();
@@ -2224,8 +2333,11 @@ impl TeaCodeApp {
             DaemonEvent::PermissionResolved { request_id, .. } => {
                 self.provider_ui.permissions.retain(|r| r.request_id != request_id);
             }
-            DaemonEvent::QueueUpdated { session_id, queue } => {
-                self.upsert_queue(&session_id, queue);
+            DaemonEvent::ScheduleUpdated { session_id, schedule } => {
+                self.upsert_schedule(&session_id, schedule);
+            }
+            DaemonEvent::MessageUpdated { session_id, subagent_id, message_id, message } => {
+                self.upsert_or_retract_message(&session_id, subagent_id.as_deref(), &message_id, message);
             }
             DaemonEvent::DevicesUpdated { devices } => {
                 self.devices_ui.devices = devices;
@@ -2594,13 +2706,13 @@ impl TeaCodeApp {
     /// Sends `text` to the active conversation. Returns false (and keeps the
     /// draft) when it couldn't be sent yet.
     pub(crate) fn send_chat_message(&mut self, text: String, cx: &mut Context<Self>) -> bool {
-        self.send_chat_message_with_mode(text, None, cx)
+        self.send_chat_message_with_schedule(text, None, cx)
     }
 
-    pub(crate) fn send_chat_message_with_mode(
+    pub(crate) fn send_chat_message_with_schedule(
         &mut self,
         text: String,
-        mode: Option<QueueMode>,
+        schedule: Option<ScheduleTrigger>,
         cx: &mut Context<Self>,
     ) -> bool {
         if let Some(reason) = self.blocked_by_setup(&text) {
@@ -2638,12 +2750,10 @@ impl TeaCodeApp {
             }
         }
 
-        let will_queue = self.active_will_queue();
+        let is_scheduled = schedule.is_some();
         let mut params = json!({ "sessionId": session_id, "text": text, "mentions": mentions });
-        if will_queue {
-            if let Some(m) = mode {
-                params["mode"] = json!(m.as_str());
-            }
+        if let Some(trigger) = schedule {
+            params["schedule"] = json!(trigger);
         }
         if !attachments_json.is_empty() {
             params["attachments"] = json!(attachments_json);
@@ -2665,17 +2775,38 @@ impl TeaCodeApp {
             params["cwd"] = json!(null);
         }
         let live_key = Self::live_key(&session_id, self.active_subagent_id());
-        if !will_queue {
+        if !is_scheduled && !self.is_active_streaming() {
             self.live_sessions.entry(live_key.clone()).or_default().awaiting_reply = true;
         }
         self.client.call(format!("chat.send:{live_key}"), "chat.send", params);
         self.chat_scroll.scroll_to_bottom();
         self.picker = None;
         self.macro_picker = None;
+        self.command_picker = None;
         self.flush_pending_macros();
         self.cwd_picker = None;
         self.clear_ready_setup_focus();
         true
+    }
+
+    fn attach_files_dialog(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach file".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if !paths.is_empty() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.add_incoming_files(IncomingFiles::from_paths(&paths), cx);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     fn run_link(
@@ -2972,6 +3103,44 @@ impl TeaCodeApp {
 
     fn sync_picker_with_input(&mut self, cx: &mut Context<Self>) {
         let input = self.chat_input.read(cx);
+        let active_slash = active_slash_query(input.value(), input.cursor())
+            .filter(|(_, q)| !self.command_picker_items_for(q).is_empty());
+
+        match active_slash {
+            Some((range, query)) if self.command_picker_dismissed_at != Some(range.start) => {
+                let anchor = input
+                    .point_for_index(range.start)
+                    .or(self.command_picker.as_ref().map(|p| p.anchor))
+                    .unwrap_or(point(px(280.), px(780.)));
+                let keep = self
+                    .command_picker
+                    .as_ref()
+                    .filter(|p| p.query == query)
+                    .map(|p| p.highlighted);
+                let opened_at = self
+                    .command_picker
+                    .as_ref()
+                    .filter(|p| p.range.start == range.start)
+                    .map(|p| p.opened_at)
+                    .unwrap_or_else(Instant::now);
+                self.command_picker = Some(CommandPicker {
+                    opened_at,
+                    range,
+                    query,
+                    highlighted: keep.unwrap_or(0),
+                    anchor,
+                });
+                self.picker = None;
+                self.macro_picker = None;
+                return;
+            }
+            Some(_) => {}
+            None => {
+                self.command_picker_dismissed_at = None;
+                self.command_picker = None;
+            }
+        }
+
         let active_at_start = match &self.picker {
             Some(ModelPicker { mode: PickerMode::Insert { range }, .. }) => Some(range.start),
             _ => None,
@@ -3531,17 +3700,33 @@ impl TeaCodeApp {
             MenuAction::EqualizeTiles => self.equalize_tiles(cx),
             MenuAction::FocusPane(dx, dy) => self.focus_neighbour(dx, dy, cx),
             MenuAction::OpenDevices => self.open_devices_sheet(cx),
-            MenuAction::QueueToggleMode { session_id, subagent_id, item_id, mode } => {
-                self.queue_toggle_mode(session_id, subagent_id, item_id, mode);
+            MenuAction::AttachFile => self.attach_files_dialog(cx),
+            MenuAction::OpenSchedulePopover(anchor) => {
+                self.open_schedule_popover_for_draft(Some(anchor), window, cx);
             }
-            MenuAction::QueueEdit { session_id, subagent_id, item_id, text } => {
-                self.queue_edit(session_id, subagent_id, item_id, text, window, cx);
+            MenuAction::ScheduleSendNow { session_id, subagent_id, item_id } => {
+                self.schedule_send_now(session_id, subagent_id, item_id);
             }
-            MenuAction::QueueMove { session_id, subagent_id, item_id, index } => {
-                self.queue_move(session_id, subagent_id, item_id, index);
+            MenuAction::ScheduleEditTrigger { session_id, subagent_id, item, anchor } => {
+                self.open_schedule_popover_for_edit(session_id, subagent_id, &item, anchor, cx);
             }
-            MenuAction::QueueRemove { session_id, subagent_id, item_id } => {
-                self.queue_remove(session_id, subagent_id, item_id);
+            MenuAction::ScheduleEditText { session_id, subagent_id, item_id, text } => {
+                self.begin_edit_schedule_text(session_id, subagent_id, item_id, text, window, cx);
+            }
+            MenuAction::ScheduleMove { session_id, subagent_id, item_id, index } => {
+                self.schedule_move(session_id, subagent_id, item_id, index);
+            }
+            MenuAction::ScheduleRemove { session_id, subagent_id, item_id } => {
+                self.schedule_remove(session_id, subagent_id, item_id);
+            }
+            MenuAction::MessageSendNow { session_id, subagent_id, message_id } => {
+                self.message_send_now(session_id, subagent_id, message_id);
+            }
+            MenuAction::MessageEdit { session_id, subagent_id, message_id, text } => {
+                self.begin_edit_unread_message(session_id, subagent_id, message_id, text, window, cx);
+            }
+            MenuAction::MessageRetract { session_id, subagent_id, message_id } => {
+                self.message_retract(session_id, subagent_id, message_id);
             }
         }
         cx.notify();
@@ -6764,6 +6949,41 @@ impl TeaCodeApp {
         spans.sort_by_key(|(r, _)| r.start);
         color_links.sort_by_key(|(r, _)| r.start);
         let text_for_menu = msg.text.clone();
+        let is_unread = msg.is_unread();
+        let read_time = (!is_unread)
+            .then(|| msg.read_at.as_deref().map(clock_utc))
+            .flatten()
+            .filter(|s| !s.is_empty());
+        let can_send_now = self.can_manage_unread_message(msg);
+        let is_own_unread = self.is_own_unread_message(msg);
+        let active_sid = self.active_session_id.clone();
+        let active_sub = self.active_subagent_id().map(str::to_string);
+        let msg_id = msg.id.clone();
+        let is_editing = is_own_unread
+            && self.editing_message.as_ref().is_some_and(|e| {
+                active_sid.as_deref() == Some(e.session_id.as_str())
+                    && active_sub == e.subagent_id
+                    && e.message_id == msg_id
+            });
+
+        let sid_ctx = active_sid.clone();
+        let sub_ctx = active_sub.clone();
+        let id_ctx = msg_id.clone();
+        let text_ctx = msg.text.clone();
+
+        let sid_now = active_sid.clone();
+        let sub_now = active_sub.clone();
+        let id_now = msg_id.clone();
+
+        let sid_edit = active_sid.clone();
+        let sub_edit = active_sub.clone();
+        let id_edit = msg_id.clone();
+        let text_edit = msg.text.clone();
+
+        let sid_ret = active_sid.clone();
+        let sub_ret = active_sub.clone();
+        let id_ret = msg_id.clone();
+
         div()
             .w_full()
             .min_w_0()
@@ -6779,13 +6999,69 @@ impl TeaCodeApp {
                     .rounded(px(10.0))
                     .bg(tint(colors::ACCENT_BLUE(), 0.08))
                     .border_1()
-                    .border_color(tint(colors::ACCENT_BLUE(), 0.22))
+                    .border_color(if is_unread {
+                        tint(colors::ACCENT_AMBER(), 0.34)
+                    } else {
+                        tint(colors::ACCENT_BLUE(), 0.22)
+                    })
                     .flex()
                     .flex_col()
                     .gap(px(5.0))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                            if is_unread && (can_send_now || is_own_unread) {
+                                if let Some(sid) = sid_ctx.clone() {
+                                    let mut entries = Vec::new();
+                                    if can_send_now {
+                                        entries.push(icon_item(
+                                            Icon::PaperPlaneRightFill,
+                                            "Send now",
+                                            None,
+                                            MenuAction::MessageSendNow {
+                                                session_id: sid.clone(),
+                                                subagent_id: sub_ctx.clone(),
+                                                message_id: id_ctx.clone(),
+                                            },
+                                        ));
+                                    }
+                                    if is_own_unread {
+                                        entries.push(icon_item(
+                                            Icon::PencilSimple,
+                                            "Edit",
+                                            None,
+                                            MenuAction::MessageEdit {
+                                                session_id: sid.clone(),
+                                                subagent_id: sub_ctx.clone(),
+                                                message_id: id_ctx.clone(),
+                                                text: text_ctx.clone(),
+                                            },
+                                        ));
+                                        entries.push(MenuEntry::Item {
+                                            icon: Some(Icon::X),
+                                            label: "Retract".into(),
+                                            hint: None,
+                                            action: MenuAction::MessageRetract {
+                                                session_id: sid,
+                                                subagent_id: sub_ctx.clone(),
+                                                message_id: id_ctx.clone(),
+                                            },
+                                            disabled: false,
+                                            danger: true,
+                                        });
+                                    }
+                                    entries.push(MenuEntry::Separator);
+                                    entries.push(icon_item(
+                                        Icon::Copy,
+                                        "Copy message",
+                                        None,
+                                        MenuAction::CopyText(text_for_menu.clone(), "message"),
+                                    ));
+                                    this.open_menu(ev.position, entries, None, cx);
+                                    cx.stop_propagation();
+                                    return;
+                                }
+                            }
                             this.open_text_menu(ev.position, None, "message", text_for_menu.clone(), cx);
                             cx.stop_propagation();
                         }),
@@ -6809,40 +7085,111 @@ impl TeaCodeApp {
                                         "You".to_string()
                                     }),
                             )
-                            .when(msg.steered, |d| {
+                            .child(clock_utc(&msg.timestamp))
+                            .when(is_unread, |d| {
                                 d.child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(3.0))
-                                        .text_color(tint(colors::ACCENT_AMBER(), 0.85))
-                                        .child(icon(Icon::ArrowBendDownRight, 10.5, tint(colors::ACCENT_AMBER(), 0.85)))
-                                        .child("steered"),
+                                        .gap(px(4.0))
+                                        .text_color(tint(colors::ACCENT_AMBER(), 0.9))
+                                        .child(
+                                            div()
+                                                .size(px(5.0))
+                                                .rounded_full()
+                                                .bg(colors::ACCENT_AMBER()),
+                                        )
+                                        .child("Unread"),
                                 )
                             })
-                            .child(clock_utc(&msg.timestamp)),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .text_size(px(13.5))
-                            .line_height(px(21.0))
-                            .text_color(colors::TEXT_PRIMARY())
-                            .child({
-                                let st = SelectableText::new(&self.selection, format!("msg:{}", msg.id), GROUP_CHAT, text).spans(spans);
-                                if color_links.is_empty() {
-                                    st
-                                } else {
-                                    let weak = cx.entity().downgrade();
-                                    let (ranges, actions): (Vec<_>, Vec<_>) = color_links.into_iter().unzip();
-                                    st.links(ranges, move |ix, anchor, _window, cx| {
-                                        if let Some(a) = actions.get(ix).cloned() {
-                                            let _ = weak.update(cx, |this, cx| this.run_link(a, None, Some(anchor), cx));
-                                        }
-                                    })
-                                }
+                            .when_some(read_time, |d, t| {
+                                d.child(
+                                    div()
+                                        .text_color(colors::TEXT_MUTED())
+                                        .child(format!("· Read {t}")),
+                                )
                             }),
                     )
+                    .when(is_editing, |d| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .min_w(px(220.0))
+                                .p(px(6.0))
+                                .rounded(px(6.0))
+                                .bg(colors::BG_ELEVATED())
+                                .border_1()
+                                .border_color(tint(colors::ACCENT_LEAF(), 0.45))
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(self.message_edit_input.clone())
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("msg-edit-cancel-{}", msg.id)))
+                                                .px(px(7.0))
+                                                .py(px(2.5))
+                                                .rounded(px(4.5))
+                                                .text_size(px(11.0))
+                                                .text_color(colors::TEXT_MUTED())
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(colors::BG_HOVER()).text_color(colors::TEXT_PRIMARY()))
+                                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                    this.cancel_edit_unread_message(cx);
+                                                }))
+                                                .child("Cancel"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("msg-edit-save-{}", msg.id)))
+                                                .px(px(8.0))
+                                                .py(px(2.5))
+                                                .rounded(px(4.5))
+                                                .bg(tint(colors::ACCENT_LEAF(), 0.16))
+                                                .border_1()
+                                                .border_color(tint(colors::ACCENT_LEAF(), 0.4))
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(colors::ACCENT_LEAF())
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(tint(colors::ACCENT_LEAF(), 0.26)))
+                                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                    this.commit_edit_unread_message(cx);
+                                                }))
+                                                .child("Save"),
+                                        ),
+                                ),
+                        )
+                    })
+                    .when(!is_editing, |d| {
+                        d.child(
+                            div()
+                                .min_w_0()
+                                .text_size(px(13.5))
+                                .line_height(px(21.0))
+                                .text_color(colors::TEXT_PRIMARY())
+                                .child({
+                                    let st = SelectableText::new(&self.selection, format!("msg:{}", msg.id), GROUP_CHAT, text).spans(spans);
+                                    if color_links.is_empty() {
+                                        st
+                                    } else {
+                                        let weak = cx.entity().downgrade();
+                                        let (ranges, actions): (Vec<_>, Vec<_>) = color_links.into_iter().unzip();
+                                        st.links(ranges, move |ix, anchor, _window, cx| {
+                                            if let Some(a) = actions.get(ix).cloned() {
+                                                let _ = weak.update(cx, |this, cx| this.run_link(a, None, Some(anchor), cx));
+                                            }
+                                        })
+                                    }
+                                }),
+                        )
+                    })
                     .when(!msg.mentions.is_empty(), |d| {
                         let mut seen_counts: HashMap<String, usize> = HashMap::new();
                         let pills: Vec<AnyElement> = msg
@@ -6883,6 +7230,85 @@ impl TeaCodeApp {
                             .map(|att| self.render_sent_attachment_preview(att, cx))
                             .collect();
                         d.child(div().flex().flex_wrap().gap(px(6.)).pt(px(2.)).children(cards))
+                    })
+                    .when(is_unread && !is_editing && (can_send_now || is_own_unread), |d| {
+                        d.child(
+                            div()
+                                .pt(px(2.0))
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(5.0))
+                                .when(can_send_now, |d| {
+                                    d.child(
+                                        div()
+                                            .id(SharedString::from(format!("msg-send-now-{}", msg.id)))
+                                            .px(px(7.5))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .bg(tint(colors::ACCENT_LEAF(), 0.14))
+                                            .border_1()
+                                            .border_color(tint(colors::ACCENT_LEAF(), 0.36))
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(colors::ACCENT_LEAF())
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(tint(colors::ACCENT_LEAF(), 0.24)))
+                                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                                if let Some(sid) = sid_now.clone() {
+                                                    this.message_send_now(sid, sub_now.clone(), id_now.clone());
+                                                }
+                                                cx.stop_propagation();
+                                            }))
+                                            .child("Send now"),
+                                    )
+                                })
+                                .when(is_own_unread, |d| {
+                                    d.child(
+                                        div()
+                                            .id(SharedString::from(format!("msg-edit-{}", msg.id)))
+                                            .px(px(6.5))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .text_size(px(11.0))
+                                            .text_color(colors::TEXT_SECONDARY())
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(colors::BG_HOVER()).text_color(colors::TEXT_PRIMARY()))
+                                            .on_click(cx.listener(move |this, _ev, window, cx| {
+                                                if let Some(sid) = sid_edit.clone() {
+                                                    this.begin_edit_unread_message(
+                                                        sid,
+                                                        sub_edit.clone(),
+                                                        id_edit.clone(),
+                                                        text_edit.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                                cx.stop_propagation();
+                                            }))
+                                            .child("Edit"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("msg-retract-{}", msg.id)))
+                                            .px(px(6.5))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .text_size(px(11.0))
+                                            .text_color(colors::TEXT_MUTED())
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(colors::BG_HOVER()).text_color(colors::ACCENT_RED()))
+                                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                                if let Some(sid) = sid_ret.clone() {
+                                                    this.message_retract(sid, sub_ret.clone(), id_ret.clone());
+                                                }
+                                                cx.stop_propagation();
+                                            }))
+                                            .child("Retract"),
+                                    )
+                                }),
+                        )
                     }),
             )
             .into_any_element()
@@ -8966,7 +9392,7 @@ impl TeaCodeApp {
         let setup_card = self.render_provider_setup_card(&draft, cx);
         let permission_cards = self.render_permission_cards(cx);
         let auth_banner = self.render_auth_banner();
-        let queue_tray = self.render_queue_tray(cx);
+        let schedule_tray = self.render_schedule_tray(cx);
 
         div()
             .w_full()
@@ -8981,7 +9407,7 @@ impl TeaCodeApp {
             .children(auth_banner)
             .children(permission_cards)
             .children(setup_card)
-            .children(queue_tray)
+            .children(schedule_tray)
             .child(
                 div()
                     .w_full()
@@ -9296,6 +9722,29 @@ impl TeaCodeApp {
                             .items_center()
                             .gap(px(6.0))
                             .child(
+                                toolbar_icon_button("composer-plus-btn", Icon::Plus, None)
+                                    .tooltip(tooltip("Attach or schedule", None))
+                                    .on_click(cx.listener(|this, ev: &ClickEvent, _w, cx| {
+                                        let pos = ev.position();
+                                        let entries = vec![
+                                            icon_item(
+                                                Icon::Paperclip,
+                                                "Attach file",
+                                                None,
+                                                MenuAction::AttachFile,
+                                            ),
+                                            icon_item(
+                                                Icon::Bell,
+                                                "Schedule message",
+                                                None,
+                                                MenuAction::OpenSchedulePopover(pos),
+                                            ),
+                                        ];
+                                        this.open_menu(pos, entries, None, cx);
+                                        cx.stop_propagation();
+                                    })),
+                            )
+                            .child(
                                 toolbar_icon_button("at-btn", Icon::At, None)
                                     .tooltip(tooltip("Mention model", Some("@")))
                                     .on_click(cx.listener(|this, _ev, window, cx| this.begin_mention(window, cx))),
@@ -9389,7 +9838,6 @@ impl TeaCodeApp {
                             .child(div().flex_1())
                             .child({
                                 let streaming = self.is_active_streaming();
-                                let will_queue = self.active_will_queue();
                                 div()
                                     .flex_shrink_0()
                                     .flex()
@@ -9398,27 +9846,26 @@ impl TeaCodeApp {
                                     .when(streaming && can_send, |d| {
                                         d.child(
                                             div()
-                                                .id("queue-send-btn")
+                                                .id("steer-send-btn")
                                                 .size(px(30.0))
                                                 .rounded(px(7.0))
-                                                .bg(colors::BG_ACTIVE())
-                                                .border_1()
-                                                .border_color(colors::BORDER_STRONG())
+                                                .bg(colors::TEXT_PRIMARY())
+                                                .shadow(vec![leaf_glow(0.16, 12.0, 0.0)])
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
                                                 .cursor_pointer()
-                                                .hover(|s| s.bg(colors::BG_HOVER()).border_color(colors::ACCENT_LEAF()))
-                                                .tooltip(tooltip("Queue message (Alt+Enter to steer)", Some("Enter")))
+                                                .hover(|s| s.bg(colors::ACCENT_LEAF()).shadow(vec![leaf_glow(0.35, 16.0, 0.0)]))
+                                                .tooltip(tooltip("Send", Some("Enter")))
                                                 .on_click(cx.listener(|this, _ev, _w, cx| {
                                                     let text = this.chat_input.read(cx).value().trim().to_string();
                                                     if !text.is_empty() || !this.pending_attachments.is_empty() {
-                                                        if this.send_chat_message_with_mode(text, Some(QueueMode::Queue), cx) {
+                                                        if this.send_chat_message(text, cx) {
                                                             this.chat_input.update(cx, |i, cx| i.clear(cx));
                                                         }
                                                     }
                                                 }))
-                                                .child(icon(Icon::Stack, 14.0, colors::TEXT_PRIMARY())),
+                                                .child(icon(Icon::PaperPlaneRightFill, 14.0, colors::BG_VOID())),
                                         )
                                     })
                                     .child(
@@ -9449,14 +9896,11 @@ impl TeaCodeApp {
                                                         .hover(|s| s.bg(colors::ACCENT_LEAF()).shadow(vec![leaf_glow(0.35, 16.0, 0.0)]))
                                                 })
                                                 .when(!can_send, |d| d.bg(colors::BG_ACTIVE()))
-                                                .tooltip(tooltip(
-                                                    if will_queue { "Queue" } else { "Send" },
-                                                    Some("Enter"),
-                                                ))
+                                                .tooltip(tooltip("Send", Some("Enter")))
                                                 .on_click(cx.listener(|this, _ev, _w, cx| {
                                                     let text = this.chat_input.read(cx).value().trim().to_string();
                                                     if !text.is_empty() || !this.pending_attachments.is_empty() {
-                                                        if this.send_chat_message_with_mode(text, Some(QueueMode::Queue), cx) {
+                                                        if this.send_chat_message(text, cx) {
                                                             this.chat_input.update(cx, |i, cx| i.clear(cx));
                                                         }
                                                     }
@@ -11506,6 +11950,17 @@ impl Render for TeaCodeApp {
                 .filter(|p| !self.macro_picker_items_for(&p.query).is_empty())
                 .map(|p| (p.opened_at, p.clone())),
         );
+        self.command_picker_track.sync(
+            self.command_picker
+                .as_ref()
+                .filter(|p| !self.command_picker_items_for(&p.query).is_empty())
+                .map(|p| (p.opened_at, p.clone())),
+        );
+        self.schedule_popover_track.sync(
+            self.schedule_popover
+                .as_ref()
+                .map(|p| (p.opened_at, p.clone())),
+        );
         let cwd_snap = self.cwd_picker.as_ref().map(|p| {
             (
                 p.opened_at,
@@ -11535,7 +11990,7 @@ impl Render for TeaCodeApp {
         self.lightbox_track
             .sync(self.lightbox.as_ref().map(|lb| (lb.opened_at, lb.clone())));
         let composer_placeholder = if self.is_active_streaming() {
-            "Queue a follow-up… (Alt+Enter to steer)"
+            "Send a follow-up…"
         } else {
             "Message…"
         };
@@ -11565,6 +12020,10 @@ impl Render for TeaCodeApp {
         let picker = self.render_picker(cx);
         let closing_macro_picker = self.render_closing_macro_picker(cx);
         let macro_picker = self.render_macro_picker(cx);
+        let closing_command_picker = self.render_closing_command_picker(cx);
+        let command_picker = self.render_command_picker(cx);
+        let closing_schedule_popover = self.render_closing_schedule_popover(cx);
+        let schedule_popover = self.render_schedule_popover(cx);
         let closing_cwd_picker = self.render_closing_cwd_picker(cx);
         let cwd_picker = self.render_cwd_picker(cx);
         let git_picker = self.render_git_picker(cx);
@@ -11686,6 +12145,10 @@ impl Render for TeaCodeApp {
             .children(picker)
             .children(closing_macro_picker)
             .children(macro_picker)
+            .children(closing_command_picker)
+            .children(command_picker)
+            .children(closing_schedule_popover)
+            .children(schedule_popover)
             .children(closing_cwd_picker)
             .children(cwd_picker)
             .children(git_picker)
