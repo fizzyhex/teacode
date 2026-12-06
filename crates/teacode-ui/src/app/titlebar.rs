@@ -66,11 +66,25 @@ impl TeaCodeApp {
                             ))
                             .child(
                                 div()
-                                    .size(px(7.0))
+                                    .relative()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .flex_shrink_0()
-                                    .rounded_full()
-                                    .bg(if self.connected { colors::ACCENT_LEAF() } else { colors::ACCENT_RED() })
-                                    .when(self.connected, |d| d.shadow(vec![leaf_glow(0.55, 8.0, 0.5)])),
+                                    .when(self.connected, |d| {
+                                        d.child(
+                                            div()
+                                                .absolute()
+                                                .size(px(8.0))
+                                                .rounded_full()
+                                                .shadow(vec![leaf_glow(0.45, 10.0, 0.5)]),
+                                        )
+                                    })
+                                    .child(icon(
+                                        Icon::TeacupFill,
+                                        16.0,
+                                        if self.connected { colors::ACCENT_LEAF() } else { colors::ACCENT_RED() },
+                                    )),
                             )
                             .child(
                                 div()
