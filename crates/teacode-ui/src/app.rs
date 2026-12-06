@@ -50,7 +50,8 @@ use crate::svg_anim::{
     rasterize_smil_svg_cancellable, rasterize_static_svg,
 };
 use crate::theme::{
-    backdrop_grid, chat_bottom_fade, colors, ease_out, float_shadow, leaf_glow, pill_bg, rim_light, shimmer_text,
+    backdrop_grid, chat_bottom_fade, colors, dither_overlay, ease_out, float_shadow, leaf_glow, mix, pill_bg, rim_light,
+    shimmer_text,
     sidebar_grain, tint, GridLight, MONO_FONT,
 };
 use crate::util::{
@@ -461,6 +462,8 @@ pub struct TeaCodeApp {
     ghost_tabs: Vec<GhostTab>,
     menu_snapshot: Option<ContextMenu>,
     menu_closing: Option<(ContextMenu, Instant)>,
+    /// Composer focus transition: (focused target, level when it changed, when).
+    composer_focus: std::cell::Cell<(bool, f32, Instant)>,
 }
 
 impl TeaCodeApp {
@@ -640,6 +643,7 @@ impl TeaCodeApp {
             ghost_tabs: Vec::new(),
             menu_snapshot: None,
             menu_closing: None,
+            composer_focus: std::cell::Cell::new((false, 0.0, Instant::now())),
             window_title: String::new(),
             did_initial_focus: false,
         }
@@ -6216,6 +6220,27 @@ impl TeaCodeApp {
         Some(ease_out(t))
     }
 
+    /// 0→1 how lit the composer is; eases toward its focus state, picking up
+    /// from wherever it was if focus flips mid-transition.
+    fn composer_focus_level(&self, focused: bool) -> f32 {
+        const DUR: f32 = 0.32;
+        let level = |(target, from, at): (bool, f32, Instant)| {
+            let t = (at.elapsed().as_secs_f32() / DUR).min(1.0);
+            let to = if target { 1.0 } else { 0.0 };
+            (from + (to - from) * ease_out(t), t)
+        };
+        let state = self.composer_focus.get();
+        if state.0 != focused {
+            let (now_level, _) = level(state);
+            self.composer_focus.set((focused, now_level, Instant::now()));
+        }
+        let (f, t) = level(self.composer_focus.get());
+        if t < 1.0 {
+            self.motion_live.set(true);
+        }
+        f
+    }
+
     /// Wraps a chat item so it drifts up and fades in on first appearance.
     fn enter_item(&self, key: &str, el: AnyElement) -> AnyElement {
         // Scoped to the session (and subagent): response ids repeat across sessions.
@@ -7166,6 +7191,7 @@ impl TeaCodeApp {
 
     fn render_chat_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.chat_input.read(cx).focus_handle.is_focused(window);
+        let lit = self.composer_focus_level(focused);
         let draft = self.chat_input.read(cx).value().to_string();
         let draft_colors = find_colors(&draft);
         let mentions = self.extract_mentions_from_input(&draft);
@@ -7192,16 +7218,18 @@ impl TeaCodeApp {
                     .rounded(px(12.0))
                     .bg(colors::BG_ELEVATED())
                     .border_1()
-                    .border_color(if focused { tint(colors::ACCENT_LEAF(), 0.22) } else { colors::BORDER_STRONG() })
+                    .border_color(mix(colors::BORDER_STRONG(), tint(colors::ACCENT_LEAF(), 0.24), lit))
                     .shadow({
                         let mut sh = float_shadow();
-                        sh.push(leaf_glow(if focused { 0.07 } else { 0.0 }, 30.0, 0.0));
+                        if lit > 0.001 {
+                            sh.push(leaf_glow(0.07 * lit, 36.0, 0.0));
+                        }
                         sh
                     })
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
-                    .child(rim_light(if focused { 0.12 } else { 0.07 }))
+                    .child(rim_light(0.07 + 0.05 * lit))
                     .when(!draft_colors.is_empty(), |d| {
                         let chips: Vec<AnyElement> = draft_colors
                             .iter()
@@ -9066,14 +9094,13 @@ impl Render for TeaCodeApp {
                                     .border_1()
                                     .border_color(colors::BORDER_STRONG())
                                     .shadow(float_shadow())
-                                    .hover(|s| s.border_color(tint(colors::ACCENT_LEAF(), 0.3)))
                                     .flex()
                                     .items_center()
                                     .gap(px(5.))
                                     .text_size(px(11.5))
                                     .text_color(colors::TEXT_SECONDARY())
                                     .cursor_pointer()
-                                    .hover(|s| s.text_color(colors::TEXT_PRIMARY()))
+                                    .hover(|s| s.text_color(colors::TEXT_PRIMARY()).border_color(tint(colors::ACCENT_LEAF(), 0.3)))
                                     .on_click(cx.listener(|this, _ev, _w, cx| {
                                         let max = this.chat_scroll.max_offset().y;
                                         this.chat_smooth.glide_to(-max);
@@ -9221,6 +9248,7 @@ impl Render for TeaCodeApp {
             .children(closing_menu)
             .children(menu)
             .children(confirm)
+            .child(dither_overlay())
     }
 }
 

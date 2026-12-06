@@ -10,6 +10,7 @@
 //!   move <x> <y>
 //!   click <x> <y> [left|right] [count]
 //!   drag <x1> <y1> <x2> <y2>
+//!   scroll <x> <y> <notches>  (mouse wheel; positive = up, one notch = 120)
 //!   type <text...>            (each char dispatched as a keystroke)
 //!   key <keystroke>           (gpui syntax, e.g. `enter`, `ctrl-a`, `shift-enter`)
 //!   shot <path.png>
@@ -69,6 +70,15 @@ async fn run(window: AnyWindowHandle, script: String, cx: &mut AsyncApp) {
                 press(window, cx, from, MouseButton::Left, 1, true);
                 move_to(window, cx, &mut mouse, to, Some(MouseButton::Left), 14).await;
                 press(window, cx, to, MouseButton::Left, 1, false);
+            }
+            "scroll" => {
+                let to = point(px(num(0)), px(num(1)));
+                move_to(window, cx, &mut mouse, to, None, 3).await;
+                let notches = num(2) as i32;
+                for _ in 0..notches.unsigned_abs() {
+                    let _ = window.update(cx, |_, w, _| capture::post_wheel(w, notches.signum() * 120, to));
+                    sleep(cx, 40).await;
+                }
             }
             "type" => {
                 for ch in rest.chars() {
@@ -220,6 +230,32 @@ mod capture {
         }
     }
 
+    #[repr(C)]
+    struct Pt {
+        x: i32,
+        y: i32,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn ClientToScreen(h: isize, p: *mut Pt) -> i32;
+    }
+
+    /// Posts a wheel message to teacode's own window. Wheel messages carry
+    /// screen coordinates, so the client point is converted first.
+    pub fn post_wheel(window: &gpui::Window, delta: i32, at: gpui::Point<gpui::Pixels>) {
+        let Some(hwnd) = hwnd_of(window) else { return };
+        let scale = window.scale_factor();
+        let mut p = Pt { x: (f32::from(at.x) * scale).round() as i32, y: (f32::from(at.y) * scale).round() as i32 };
+        unsafe {
+            ClientToScreen(hwnd, &mut p);
+        }
+        let wparam = ((delta as i16 as u16 as usize) << 16) as usize;
+        let lparam = (((p.y as u32 & 0xffff) << 16) | (p.x as u32 & 0xffff)) as isize;
+        unsafe {
+            PostMessageW(hwnd, 0x020A, wparam, lparam);
+        }
+    }
+
     const PW_CLIENTONLY: u32 = 0x1;
     const PW_RENDERFULLCONTENT: u32 = 0x2;
 
@@ -273,6 +309,7 @@ mod capture {
 #[cfg(not(windows))]
 mod capture {
     pub fn post_mouse(_: &gpui::Window, _: u32, _: usize, _: gpui::Point<gpui::Pixels>) {}
+    pub fn post_wheel(_: &gpui::Window, _: i32, _: gpui::Point<gpui::Pixels>) {}
     pub fn capture_window(_: &gpui::Window, _: &str) -> Result<(), String> {
         Err("capture is only implemented on Windows".into())
     }

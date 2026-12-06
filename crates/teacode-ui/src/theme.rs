@@ -1,12 +1,16 @@
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use image::{Frame, ImageBuffer};
+use smallvec::SmallVec;
+
 use gpui::{
-    canvas, div, hsla, linear_color_stop, linear_gradient, point, px, size, Animation,
+    canvas, deferred, div, hsla, linear_color_stop, linear_gradient, point, px, size, Animation,
     AnimationExt, BoxShadow, Bounds, DispatchPhase, ElementId, HighlightStyle, Hsla, IntoElement,
-    MouseMoveEvent, PaintQuad, ParentElement, Pixels, Point, Rgba, SharedString, Styled,
-    StyledText, Window,
+    MouseMoveEvent, PaintQuad, ParentElement, Pixels, Point, RenderImage, Rgba, SharedString,
+    Styled, StyledText, Window,
 };
 
 pub mod colors {
@@ -266,7 +270,9 @@ pub fn backdrop_grid(light: GridLight, lit_from: Point<Pixels>) -> impl IntoElem
         |_bounds, _window, _cx| {},
         move |bounds: Bounds<Pixels>, _, window: &mut Window, _cx| {
             const STEP: f32 = 32.0;
-            const RADIUS: f32 = 190.0;
+            const RADIUS: f32 = 320.0;
+            const LINE_PEAK: f32 = 0.085;
+            const NODE_PEAK: f32 = 0.26;
             let width = f32::from(bounds.size.width);
             let height = f32::from(bounds.size.height);
             let ox = f32::from(bounds.origin.x);
@@ -331,7 +337,7 @@ pub fn backdrop_grid(light: GridLight, lit_from: Point<Pixels>) -> impl IntoElem
                     if dx >= RADIUS || gx >= width {
                         continue;
                     }
-                    let k = (1.0 - dx / RADIUS).powi(2) * 0.20;
+                    let k = smooth_falloff(dx / RADIUS) * LINE_PEAK;
                     let half = (RADIUS * RADIUS - dx * dx).sqrt();
                     let lit = tint(leaf, k);
                     let top = (cy - half).max(0.0);
@@ -359,7 +365,7 @@ pub fn backdrop_grid(light: GridLight, lit_from: Point<Pixels>) -> impl IntoElem
                     if dy >= RADIUS || gy >= height {
                         continue;
                     }
-                    let k = (1.0 - dy / RADIUS).powi(2) * 0.20;
+                    let k = smooth_falloff(dy / RADIUS) * LINE_PEAK;
                     let half = (RADIUS * RADIUS - dy * dy).sqrt();
                     let lit = tint(leaf, k);
                     let left = (cx - half).max(0.0);
@@ -383,14 +389,14 @@ pub fn backdrop_grid(light: GridLight, lit_from: Point<Pixels>) -> impl IntoElem
                     for j in first_y..=last_y {
                         let (gx, gy) = (i as f32 * STEP, j as f32 * STEP);
                         let d = ((gx - cx).powi(2) + (gy - cy).powi(2)).sqrt();
-                        if d >= RADIUS * 0.8 {
+                        if d >= RADIUS * 0.7 {
                             continue;
                         }
-                        let k = (1.0 - d / (RADIUS * 0.8)).powi(3);
-                        let r = 1.0 + 1.5 * k;
+                        let k = smooth_falloff(d / (RADIUS * 0.7)).powf(1.6);
+                        let r = 1.0 + 0.9 * k;
                         window.paint_quad(quad(
                             Bounds::new(point(px(ox + gx + 0.5 - r), px(oy + gy + 0.5 - r)), size(px(2. * r), px(2. * r))),
-                            tint(leaf, 0.55 * k),
+                            tint(leaf, NODE_PEAK * k),
                             r,
                         ));
                     }
@@ -473,4 +479,78 @@ pub fn sidebar_grain() -> impl IntoElement {
     .top_0()
     .left_0()
     .size_full()
+}
+
+/// Smooth 1→0 falloff over x in 0..1 (zero slope at both ends, so the edge
+/// of a light has no visible rim).
+fn smooth_falloff(x: f32) -> f32 {
+    let t = (1.0 - x).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+const DITHER_SIZE: u32 = 128;
+/// Peak noise in 8-bit steps. Gradients on near-black only span a handful of
+/// levels, so ±~2 steps is enough to break the bands without reading as grain.
+const DITHER_AMPLITUDE: f32 = 2.6;
+
+/// A tile of triangular-distributed noise: each texel is white or black at an
+/// alpha of a few 8-bit steps. Straight (not premultiplied) alpha: GPUI
+/// premultiplies image texels itself, so premultiplied data would square the
+/// strength and the dither would vanish.
+fn dither_texture() -> Arc<RenderImage> {
+    static TEX: OnceLock<Arc<RenderImage>> = OnceLock::new();
+    TEX.get_or_init(|| {
+        let mut bytes = Vec::with_capacity((DITHER_SIZE * DITHER_SIZE * 4) as usize);
+        let mut state: u64 = 0x853c_49e6_748f_ea9b;
+        let mut next = || {
+            // PCG-ish LCG + xorshift; uniform in 0..1
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let x = ((state >> 33) ^ state) as u32;
+            (x >> 8) as f32 / (1u32 << 24) as f32
+        };
+        for _ in 0..DITHER_SIZE * DITHER_SIZE {
+            let r = next() + next() - 1.0; // triangular in -1..1
+            let a = (r.abs() * DITHER_AMPLITUDE).round().min(255.0) as u8;
+            let v = if r > 0.0 { 255 } else { 0 }; // white lifts, black sinks
+            bytes.extend_from_slice(&[v, v, v, a]);
+        }
+        let buffer = ImageBuffer::from_raw(DITHER_SIZE, DITHER_SIZE, bytes).expect("dither buffer");
+        Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(buffer), 1)))
+    })
+    .clone()
+}
+
+/// Full-window noise laid over everything (menus and shadows included) so
+/// soft glows and drop shadows dither smoothly instead of stepping into
+/// visible bands. Tiles map 1:1 to device pixels so the noise stays crisp.
+pub fn dither_overlay() -> impl IntoElement {
+    deferred(
+        canvas(
+            |_, _, _| {},
+            |bounds: Bounds<Pixels>, _, window: &mut Window, _cx| {
+                let tex = dither_texture();
+                let tile = DITHER_SIZE as f32 / window.scale_factor();
+                let w = f32::from(bounds.size.width);
+                let h = f32::from(bounds.size.height);
+                let mut y = 0.0;
+                while y < h {
+                    let mut x = 0.0;
+                    while x < w {
+                        let b = Bounds::new(
+                            point(bounds.origin.x + px(x), bounds.origin.y + px(y)),
+                            size(px(tile), px(tile)),
+                        );
+                        let _ = window.paint_image(b, b, Default::default(), tex.clone(), 0, false);
+                        x += tile;
+                    }
+                    y += tile;
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full(),
+    )
+    .with_priority(100)
 }
