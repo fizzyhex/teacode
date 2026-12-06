@@ -22,7 +22,7 @@ use serde_json::json;
 
 use crate::highlight::{color_for_highlight, highlight_code, HighlightSpan};
 use crate::icons::{icon, Icon};
-use crate::input::{active_mention_query, media_token_ranges, mention_ranges, TextInput, TextInputEvent};
+use crate::input::{active_mention_query_for_models, media_token_ranges, mention_ranges, TextInput, TextInputEvent};
 use crate::markdown::{parse_markdown, InlineSpan, MdBlock};
 use crate::media::{
     base64_encode, format_bytes, next_attachment_name, PastedMedia, PendingAttachment,
@@ -37,9 +37,9 @@ use crate::selection::{drag_tracker, SelectableText, SelectionModel, SharedSelec
 use crate::svg_anim::{has_smil_animation, rasterize_smil_svg, rasterize_static_svg};
 use crate::theme::{backdrop_grid_and_noise, chat_bottom_fade, colors, pill_bg, tint, MONO_FONT};
 use crate::util::{
-    clock_utc, complete_directories, cwd_folder_label, ensure_trailing_sep, filter_models,
-    format_tokens, is_existing_dir, normalize_cwd_key, relative_time, strip_ansi, unique_aliases,
-    CwdHistory,
+    clock_utc, complete_directories, cwd_folder_label, ensure_trailing_sep, format_tokens,
+    is_existing_dir, normalize_cwd_key, relative_time, search_picker_entries, strip_ansi,
+    unique_aliases, CwdHistory, PickerEntry,
 };
 use crate::widgets::{scrollbar, tooltip, ScrollbarState};
 
@@ -611,8 +611,8 @@ impl TeaCodeApp {
                 "down" => picker.highlighted = (picker.highlighted + 1) % count,
                 "enter" | "tab" => {
                     let items = self.picker_items();
-                    if let Some(&ix) = items.get(self.picker.as_ref().map(|p| p.highlighted).unwrap_or(0)) {
-                        self.choose_model(ix, window, cx);
+                    if let Some(&entry) = items.get(self.picker.as_ref().map(|p| p.highlighted).unwrap_or(0)) {
+                        self.choose_model(entry, window, cx);
                     }
                 }
                 "escape" => self.dismiss_picker(),
@@ -1385,7 +1385,7 @@ impl TeaCodeApp {
         let id = m?.id.clone();
         self.picker_items_for(&PickerMode::Edit { range: None, alias: alias.into() }, "")
             .iter()
-            .position(|&i| self.models[i].id == id)
+            .position(|e| e.reasoning.is_none() && self.models[e.model_ix].id == id)
     }
 
     fn extract_mentions_from_input(&self, text: &str) -> Vec<Mention> {
@@ -1700,16 +1700,17 @@ impl TeaCodeApp {
     // Model picker
     // -----------------------------------------------------------------------
 
-    fn picker_items_for(&self, mode: &PickerMode, query: &str) -> Vec<usize> {
-        let mut items = filter_models(&self.models, query);
+    fn picker_items_for(&self, mode: &PickerMode, query: &str) -> Vec<PickerEntry> {
+        let expand_variants = matches!(mode, PickerMode::Insert { .. }) && !query.trim().is_empty();
+        let mut items = search_picker_entries(&self.models, query, expand_variants);
         if let PickerMode::Edit { alias, .. } = mode {
             // Same-alias models first so swapping variants is one keystroke away.
-            items.sort_by_key(|&i| !self.models[i].agent_alias.eq_ignore_ascii_case(alias));
+            items.sort_by_key(|e| !self.models[e.model_ix].agent_alias.eq_ignore_ascii_case(alias));
         }
         items
     }
 
-    fn picker_items(&self) -> Vec<usize> {
+    fn picker_items(&self) -> Vec<PickerEntry> {
         match &self.picker {
             Some(p) => self.picker_items_for(&p.mode, &p.query),
             None => Vec::new(),
@@ -1718,7 +1719,16 @@ impl TeaCodeApp {
 
     fn sync_picker_with_input(&mut self, cx: &mut Context<Self>) {
         let input = self.chat_input.read(cx);
-        let active = active_mention_query(input.value(), input.cursor());
+        let active_at_start = match &self.picker {
+            Some(ModelPicker { mode: PickerMode::Insert { range }, .. }) => Some(range.start),
+            _ => None,
+        };
+        let active = active_mention_query_for_models(
+            input.value(),
+            input.cursor(),
+            &self.models,
+            active_at_start,
+        );
         match active {
             Some((range, query)) if self.picker_dismissed_at != Some(range.start) => {
                 let anchor = input
@@ -1750,8 +1760,8 @@ impl TeaCodeApp {
         self.picker = None;
     }
 
-    fn choose_model(&mut self, model_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(model) = self.models.get(model_ix).cloned() else { return };
+    fn choose_model(&mut self, entry: PickerEntry, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.models.get(entry.model_ix).cloned() else { return };
         let Some(picker) = self.picker.take() else { return };
 
         match picker.mode {
@@ -1772,11 +1782,13 @@ impl TeaCodeApp {
                 };
                 let key = label.to_lowercase();
                 let reasoning = model.clamp_reasoning(
-                    self.mention_overrides
-                        .get(&key)
-                        .filter(|(id, _)| *id == model.id)
-                        .map(|(_, r)| *r)
-                        .unwrap_or(model.default_reasoning),
+                    entry.reasoning.unwrap_or_else(|| {
+                        self.mention_overrides
+                            .get(&key)
+                            .filter(|(id, _)| *id == model.id)
+                            .map(|(_, r)| *r)
+                            .unwrap_or(model.default_reasoning)
+                    }),
                 );
                 self.mention_overrides.insert(key, (model.id.clone(), reasoning));
                 let token = format!("@{} ", label);
@@ -1792,11 +1804,13 @@ impl TeaCodeApp {
                 };
                 let key = new_label.to_lowercase();
                 let reasoning = model.clamp_reasoning(
-                    self.mention_overrides
-                        .get(&key)
-                        .filter(|(id, _)| *id == model.id)
-                        .map(|(_, r)| *r)
-                        .unwrap_or(model.default_reasoning),
+                    entry.reasoning.unwrap_or_else(|| {
+                        self.mention_overrides
+                            .get(&key)
+                            .filter(|(id, _)| *id == model.id)
+                            .map(|(_, r)| *r)
+                            .unwrap_or(model.default_reasoning)
+                    }),
                 );
                 self.mention_overrides.insert(key, (model.id.clone(), reasoning));
                 if let Some(r) = range {
@@ -5591,8 +5605,8 @@ impl TeaCodeApp {
 
         let mut rows: Vec<AnyElement> = Vec::new();
         let mut last_provider: Option<String> = None;
-        for (pos, &ix) in items.iter().enumerate() {
-            let m = &self.models[ix];
+        for (pos, &entry) in items.iter().enumerate() {
+            let m = &self.models[entry.model_ix];
             if group_by_provider && last_provider.as_deref() != Some(m.provider.as_str()) {
                 last_provider = Some(m.provider.clone());
                 rows.push(
@@ -5607,10 +5621,46 @@ impl TeaCodeApp {
                 );
             }
             let highlighted = pos == picker.highlighted;
+            let is_sub_row = entry.reasoning.is_some()
+                && items[..pos].iter().any(|prev| prev.model_ix == entry.model_ix && prev.reasoning.is_none());
+
+            if is_sub_row {
+                let lvl = entry.reasoning.unwrap();
+                let is_default = lvl == m.default_reasoning;
+                rows.push(
+                    div()
+                        .id(SharedString::from(format!("pick-{}-{}", m.id, lvl.label())))
+                        .mx(px(4.))
+                        .pl(px(26.))
+                        .pr(px(8.))
+                        .py(px(3.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .when(highlighted, |d| d.bg(colors::BG_ACTIVE()))
+                        .hover(|s| s.bg(colors::BG_HOVER()))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .on_click(cx.listener(move |this, _ev, window, cx| this.choose_model(entry, window, cx)))
+                        .child(div().text_size(px(10.5)).text_color(colors::TEXT_MUTED()).child("↳"))
+                        .child(pill(lvl.label().to_string(), colors::ACCENT_AMBER()))
+                        .when(is_default, |d| {
+                            d.child(div().text_size(px(10.)).text_color(colors::TEXT_MUTED()).child("default"))
+                        })
+                        .into_any_element(),
+                );
+                continue;
+            }
+
             let is_current = current_id.as_deref() == Some(m.id.as_str());
+            let badge_level = entry.reasoning.or_else(|| m.supports_reasoning.then_some(m.default_reasoning));
+            let row_id = match entry.reasoning {
+                Some(lvl) => format!("pick-{}-{}", m.id, lvl.label()),
+                None => format!("pick-{}", m.id),
+            };
             rows.push(
                 div()
-                    .id(SharedString::from(format!("pick-{}", m.id)))
+                    .id(SharedString::from(row_id))
                     .mx(px(4.))
                     .px(px(8.))
                     .py(px(6.))
@@ -5621,7 +5671,7 @@ impl TeaCodeApp {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .on_click(cx.listener(move |this, _ev, window, cx| this.choose_model(ix, window, cx)))
+                    .on_click(cx.listener(move |this, _ev, window, cx| this.choose_model(entry, window, cx)))
                     .child(div().size(px(7.)).rounded_full().flex_shrink_0().bg(provider_color(&m.provider)))
                     .child(
                         div()
@@ -5638,8 +5688,8 @@ impl TeaCodeApp {
                                     .child(format!("@{} · {} ctx · {}", m.agent_alias, format_tokens(m.context_window), m.id)),
                             ),
                     )
-                    .when(m.supports_reasoning, |d| d.child(pill(m.default_reasoning.label().to_string(), colors::ACCENT_AMBER())))
-                    .when(is_current, |d| d.child(icon(Icon::Check, 13.0, colors::ACCENT_GREEN())))
+                    .when_some(badge_level, |d, lvl| d.child(pill(lvl.label().to_string(), colors::ACCENT_AMBER())))
+                    .when(is_current && entry.reasoning.is_none(), |d| d.child(icon(Icon::Check, 13.0, colors::ACCENT_GREEN())))
                     .into_any_element(),
             );
         }

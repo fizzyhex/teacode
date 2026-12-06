@@ -5,7 +5,156 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::ModelInfo;
+use crate::protocol::{ModelInfo, ReasoningLevel};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PickerEntry {
+    pub model_ix: usize,
+    /// `Some(lvl)` for a compact reasoning-variant row, `None` for the base model row.
+    pub reasoning: Option<ReasoningLevel>,
+}
+
+/// Parses a reasoning tier token (exact or unambiguous prefix when `allow_prefix` is true).
+pub fn match_reasoning_token(token: &str, allow_prefix: bool) -> Vec<ReasoningLevel> {
+    let t = token.trim().to_lowercase();
+    if t.is_empty() {
+        return Vec::new();
+    }
+    let exact = match t.as_str() {
+        "none" | "off" => Some(ReasoningLevel::None),
+        "low" | "lo" => Some(ReasoningLevel::Low),
+        "med" | "medium" => Some(ReasoningLevel::Medium),
+        "high" | "hi" => Some(ReasoningLevel::High),
+        "xhigh" | "xh" | "max" => Some(ReasoningLevel::Xhigh),
+        _ => None,
+    };
+    if let Some(lvl) = exact {
+        return vec![lvl];
+    }
+    if !allow_prefix {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (lvl, aliases) in [
+        (ReasoningLevel::None, ["off", "none"].as_slice()),
+        (ReasoningLevel::Low, ["low"].as_slice()),
+        (ReasoningLevel::Medium, ["medium", "med"].as_slice()),
+        (ReasoningLevel::High, ["high"].as_slice()),
+        (ReasoningLevel::Xhigh, ["xhigh", "max"].as_slice()),
+    ] {
+        if aliases.iter().any(|a| a.starts_with(&t)) {
+            out.push(lvl);
+        }
+    }
+    out
+}
+
+/// Builds picker entries for `query`.
+/// - Empty query (or `expand_variants == false`): 1 collapsed row per matching model.
+/// - Query with model + reasoning filter (e.g. `sonnet low`, `sonnet-high`): direct variant rows
+///   matching both, so Enter picks that exact tier immediately.
+/// - Query with model only (e.g. `sonnet`): base model row followed by compact variant sub-rows
+///   for each supported reasoning level.
+pub fn search_picker_entries(
+    models: &[ModelInfo],
+    query: &str,
+    expand_variants: bool,
+) -> Vec<PickerEntry> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || !expand_variants {
+        return filter_models(models, trimmed)
+            .into_iter()
+            .map(|model_ix| PickerEntry { model_ix, reasoning: None })
+            .collect();
+    }
+
+    let raw_tokens: Vec<&str> = trimmed
+        .split(|c: char| c.is_whitespace() || matches!(c, '-' | ':' | '/'))
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    // Check if the trailing token specifies a reasoning tier (e.g. "sonnet low", "sonnet-h", "xhigh").
+    let (model_tokens, tier_filter): (&[&str], Vec<ReasoningLevel>) = if raw_tokens.len() >= 2 {
+        let last = raw_tokens[raw_tokens.len() - 1];
+        let matched = match_reasoning_token(last, true);
+        if !matched.is_empty() {
+            (&raw_tokens[..raw_tokens.len() - 1], matched)
+        } else {
+            (&raw_tokens[..], Vec::new())
+        }
+    } else if raw_tokens.len() == 1 {
+        let exact = match_reasoning_token(raw_tokens[0], false);
+        if !exact.is_empty() {
+            (&[], exact)
+        } else {
+            (&raw_tokens[..], Vec::new())
+        }
+    } else {
+        (&[], Vec::new())
+    };
+
+    // Match models against all model_tokens (every token must match somewhere in alias/name/id/provider).
+    let matching_models: Vec<usize> = if model_tokens.is_empty() {
+        (0..models.len()).collect()
+    } else if model_tokens.len() == 1 {
+        filter_models(models, model_tokens[0])
+    } else {
+        let mut scored: Vec<(u8, usize)> = models
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| {
+                let hay = format!(
+                    "{} {} {} {}",
+                    m.agent_alias.to_lowercase(),
+                    m.display_name.to_lowercase(),
+                    m.id.to_lowercase(),
+                    m.provider.to_lowercase()
+                );
+                let toks: Vec<String> = model_tokens.iter().map(|t| t.to_lowercase()).collect();
+                if !toks.iter().all(|t| hay.contains(t.as_str())) {
+                    return None;
+                }
+                let first = &toks[0];
+                let score = if m.agent_alias.to_lowercase().starts_with(first) {
+                    0
+                } else if m.display_name.to_lowercase().starts_with(first)
+                    || m.id.to_lowercase().starts_with(first)
+                {
+                    1
+                } else {
+                    2
+                };
+                Some((score, i))
+            })
+            .collect();
+        scored.sort();
+        scored.into_iter().map(|(_, i)| i).collect()
+    };
+
+    let mut out = Vec::new();
+    if !tier_filter.is_empty() {
+        for model_ix in matching_models {
+            let levels = models[model_ix].reasoning_levels();
+            for lvl in levels {
+                if tier_filter.contains(&lvl) {
+                    out.push(PickerEntry { model_ix, reasoning: Some(lvl) });
+                }
+            }
+        }
+        return out;
+    }
+
+    for model_ix in matching_models {
+        out.push(PickerEntry { model_ix, reasoning: None });
+        let levels = models[model_ix].reasoning_levels();
+        if levels.len() >= 2 {
+            for lvl in levels {
+                out.push(PickerEntry { model_ix, reasoning: Some(lvl) });
+            }
+        }
+    }
+    out
+}
 
 /// Indices into `models` matching `query`, best first: alias prefix, then
 /// name/id prefix, then substring anywhere. An empty query keeps model order.
@@ -438,6 +587,66 @@ mod tests {
         assert_eq!(filter_models(&models, "haiku"), vec![2]);
         assert_eq!(filter_models(&models, "zzz"), Vec::<usize>::new());
         assert_eq!(unique_aliases(&models), vec!["GPT", "Claude"]);
+    }
+
+    #[test]
+    fn searches_and_expands_reasoning_variants() {
+        let mut sonnet = m("claude-sonnet-5-5", "Claude", "Claude Sonnet 5.5");
+        sonnet.supported_reasoning_levels =
+            vec![ReasoningLevel::Low, ReasoningLevel::Medium, ReasoningLevel::High];
+
+        let mut neon = m("gemini-4-neon", "Gemini", "Gemini 4 Neon");
+        neon.supported_reasoning_levels = vec![
+            ReasoningLevel::Low,
+            ReasoningLevel::Medium,
+            ReasoningLevel::High,
+            ReasoningLevel::Xhigh,
+        ];
+
+        let mut orch = m("gemini-pro-orchestrator", "Gemini", "Orchestrator (Carbon)");
+        orch.supports_reasoning = false;
+        orch.default_reasoning = ReasoningLevel::None;
+
+        let models = vec![sonnet, neon, orch];
+
+        // Empty query stays collapsed (1 row per model)
+        let empty = search_picker_entries(&models, "", true);
+        assert_eq!(empty.len(), 3);
+        assert!(empty.iter().all(|e| e.reasoning.is_none()));
+
+        // Model-only query expands compact variant sub-rows under the base model
+        let by_model = search_picker_entries(&models, "sonnet", true);
+        assert_eq!(
+            by_model,
+            vec![
+                PickerEntry { model_ix: 0, reasoning: None },
+                PickerEntry { model_ix: 0, reasoning: Some(ReasoningLevel::Low) },
+                PickerEntry { model_ix: 0, reasoning: Some(ReasoningLevel::Medium) },
+                PickerEntry { model_ix: 0, reasoning: Some(ReasoningLevel::High) },
+            ]
+        );
+
+        // Model + tier query narrows straight to the matching variant at index 0
+        assert_eq!(
+            search_picker_entries(&models, "sonnet low", true),
+            vec![PickerEntry { model_ix: 0, reasoning: Some(ReasoningLevel::Low) }]
+        );
+        assert_eq!(
+            search_picker_entries(&models, "sonnet-h", true),
+            vec![PickerEntry { model_ix: 0, reasoning: Some(ReasoningLevel::High) }]
+        );
+
+        // Tier-only query matches only models supporting that tier
+        assert_eq!(
+            search_picker_entries(&models, "xhigh", true),
+            vec![PickerEntry { model_ix: 1, reasoning: Some(ReasoningLevel::Xhigh) }]
+        );
+
+        // Non-reasoning model has no sub-rows
+        assert_eq!(
+            search_picker_entries(&models, "orchestrator", true),
+            vec![PickerEntry { model_ix: 2, reasoning: None }]
+        );
     }
 
     #[test]

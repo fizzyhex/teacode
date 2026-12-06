@@ -319,6 +319,50 @@ pub fn active_mention_query(text: &str, cursor: usize) -> Option<(Range<usize>, 
     Some((at..cursor, query.to_string()))
 }
 
+/// Mention query detector that also supports multi-word model/tier searches like `@sonnet low`
+/// or `@claude sonnet high` without reopening the picker when typing normal prose after an
+/// already-accepted `@Agent ` mention.
+pub fn active_mention_query_for_models(
+    text: &str,
+    cursor: usize,
+    models: &[crate::protocol::ModelInfo],
+    active_at_start: Option<usize>,
+) -> Option<(Range<usize>, String)> {
+    let before = &text[..cursor.min(text.len())];
+    let at = before.rfind('@')?;
+    if before[..at].chars().next_back().is_some_and(|c| !c.is_whitespace()) {
+        return None;
+    }
+    let query = &before[at + 1..];
+    if !query
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/' | ' '))
+    {
+        return None;
+    }
+    if !query.contains(' ') {
+        return Some((at..cursor, query.to_string()));
+    }
+    if query.starts_with(' ') || query.contains("  ") {
+        return None;
+    }
+    let words: Vec<&str> = query.split_whitespace().collect();
+    if words.is_empty() || words.len() > 3 {
+        return None;
+    }
+    let first_is_exact_alias = models
+        .iter()
+        .any(|m| m.agent_alias.eq_ignore_ascii_case(words[0]));
+    if first_is_exact_alias && active_at_start != Some(at) {
+        return None;
+    }
+    let trimmed = query.trim();
+    if crate::util::search_picker_entries(models, trimmed, true).is_empty() {
+        return None;
+    }
+    Some((at..cursor, query.to_string()))
+}
+
 // ---------------------------------------------------------------------------
 // GPUI view
 // ---------------------------------------------------------------------------
@@ -1054,6 +1098,48 @@ mod tests {
         assert_eq!(active_mention_query("ask @", 5), Some((4..5, String::new())));
         assert_eq!(active_mention_query("a@b", 3), None);
         assert_eq!(active_mention_query("@x y", 4), None);
+
+        let models = vec![crate::protocol::ModelInfo {
+            id: "claude-sonnet-5-5".into(),
+            provider: "agy".into(),
+            transport: "agy-acp".into(),
+            display_name: "Claude Sonnet 5.5".into(),
+            agent_alias: "Claude".into(),
+            context_window: 1_000_000,
+            max_output_tokens: None,
+            supports_reasoning: true,
+            default_reasoning: crate::protocol::ReasoningLevel::Medium,
+            supported_reasoning_levels: vec![
+                crate::protocol::ReasoningLevel::Low,
+                crate::protocol::ReasoningLevel::Medium,
+                crate::protocol::ReasoningLevel::High,
+            ],
+            supports_prompt_cache: true,
+            input_modalities: Vec::new(),
+            usage_limits: None,
+        }];
+        assert_eq!(
+            active_mention_query_for_models("@sonnet low", 11, &models, None),
+            Some((0..11, "sonnet low".into()))
+        );
+        assert_eq!(
+            active_mention_query_for_models("@sonnet ", 8, &models, None),
+            Some((0..8, "sonnet ".into()))
+        );
+        // After accepting @Claude, typing prose must not reopen the picker
+        assert_eq!(
+            active_mention_query_for_models("@Claude look at this", 12, &models, None),
+            None
+        );
+        // While picker is already open on @Claude, typing a tier keeps it open, prose closes it
+        assert_eq!(
+            active_mention_query_for_models("@Claude high", 12, &models, Some(0)),
+            Some((0..12, "Claude high".into()))
+        );
+        assert_eq!(
+            active_mention_query_for_models("@Claude fix", 11, &models, Some(0)),
+            None
+        );
     }
 
     #[test]
