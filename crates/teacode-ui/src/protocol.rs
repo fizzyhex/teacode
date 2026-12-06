@@ -34,6 +34,55 @@ impl ReasoningLevel {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaModality {
+    Text,
+    Image,
+    Audio,
+    Video,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaKind {
+    Image,
+    Video,
+    Audio,
+}
+
+impl MediaKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Video => "video",
+            Self::Audio => "audio",
+        }
+    }
+
+    pub fn to_modality(self) -> MediaModality {
+        match self {
+            Self::Image => MediaModality::Image,
+            Self::Video => MediaModality::Video,
+            Self::Audio => MediaModality::Audio,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaAttachment {
+    pub id: String,
+    pub name: String,
+    pub kind: MediaKind,
+    pub mime_type: String,
+    pub path: String,
+    pub display_path: String,
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub original_filename: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageLimit {
@@ -57,7 +106,25 @@ pub struct ModelInfo {
     pub supports_reasoning: bool,
     pub default_reasoning: ReasoningLevel,
     pub supports_prompt_cache: bool,
+    #[serde(default)]
+    pub input_modalities: Vec<MediaModality>,
     pub usage_limits: Option<Vec<UsageLimit>>,
+}
+
+impl ModelInfo {
+    pub fn supports_media(&self, kind: MediaKind) -> bool {
+        if self.input_modalities.is_empty() {
+            // Conservative default if a server omits modalities: images supported, video/audio only for Gemini.
+            return match kind {
+                MediaKind::Image => true,
+                MediaKind::Audio | MediaKind::Video => {
+                    let lower = format!("{}/{} {}", self.provider, self.id, self.agent_alias).to_lowercase();
+                    lower.contains("gemini") || self.provider.eq_ignore_ascii_case("google")
+                }
+            };
+        }
+        self.input_modalities.contains(&kind.to_modality())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,6 +176,10 @@ pub struct ToolRunInfo {
     #[serde(default)]
     pub image_path: Option<String>,
     #[serde(default)]
+    pub media_path: Option<String>,
+    #[serde(default)]
+    pub media_kind: Option<MediaKind>,
+    #[serde(default)]
     pub parent_tool_id: Option<String>,
     #[serde(default)]
     pub path: Option<String>,
@@ -151,6 +222,8 @@ pub struct UserMessage {
     pub id: String,
     pub text: String,
     pub mentions: Vec<Mention>,
+    #[serde(default)]
+    pub attachments: Vec<MediaAttachment>,
     pub timestamp: String,
     #[serde(default)]
     pub sender: Option<String>,

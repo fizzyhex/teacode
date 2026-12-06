@@ -33,7 +33,7 @@ Usage:
 
 Tools:
   read <path> [-o|--offset N] [-l|--limit N]
-      Read file contents (up to 2000 lines / 50KB) or inspect an image.
+      Read file contents (up to 2000 lines / 50KB) or inspect media (image, video, audio).
   edit <path> [--old <text> --new <text>] [--json]
       Precise exact/fuzzy text replacement. Batch multiple edits via stdin:
         <<<OLD
@@ -55,7 +55,7 @@ Run \`teacode <tool> --help\` for detailed options.`;
 
 const TOOL_HELP: Record<string, string> = {
   read: `Usage: teacode read <path> [-o|--offset <line>] [-l|--limit <lines>]
-Read a text file (1-indexed offset, 2000 lines / 50KB cap) or image metadata.`,
+Read a text file (1-indexed offset, 2000 lines / 50KB cap) or inspect media (image, video, audio).`,
   edit: `Usage: teacode edit <path> [--old <text> --new <text>]... [--json]
 Edit a file with exact (or whitespace/quote-tolerant) unique replacement.
 Modes:
@@ -154,18 +154,26 @@ async function cmdRead(args: string[]): Promise<void> {
 
   try {
     const res = await executeReadFile({ path: filePath, offset, limit });
-    await postDaemon("/api/tool-event", {
+    const daemonResp = await postDaemon("/api/tool-event", {
       tool: "read",
       title: basename(filePath),
       path: filePath,
       status: "completed",
       lineRange: res.lineRange,
       imagePath: res.isImage ? res.absolutePath : undefined,
-      detail: res.isImage ? `${res.mimeType} (${formatSize(res.sizeBytes)})` : res.lineRange,
+      mediaPath: res.isMedia ? res.absolutePath : undefined,
+      mediaKind: res.mediaKind,
+      mimeType: res.mimeType,
+      sizeBytes: res.sizeBytes,
+      detail: res.isMedia ? `${res.mimeType} (${formatSize(res.sizeBytes)})` : res.lineRange,
       output: res.outputText,
     });
-    if (res.outputText.length > 0) {
-      process.stdout.write(res.outputText.endsWith("\n") ? res.outputText : `${res.outputText}\n`);
+    const outputText =
+      typeof daemonResp?.mediaHint === "string" && daemonResp.mediaHint.length > 0
+        ? daemonResp.mediaHint
+        : res.outputText;
+    if (outputText.length > 0) {
+      process.stdout.write(outputText.endsWith("\n") ? outputText : `${outputText}\n`);
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

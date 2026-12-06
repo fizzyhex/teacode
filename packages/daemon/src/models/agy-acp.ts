@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import type { ModelInfo, UsageLimit } from "@teacode/protocol";
 import { RESEARCHER_SYSTEM_PROMPT, STATIC_SYSTEM_PROMPT } from "../context/system-prompt.ts";
 import { resolveCwd } from "../storage/paths.ts";
+import { inferModelModalities } from "./modalities.ts";
 import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "./types.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -363,16 +364,23 @@ export class AgyAcpClient {
     const detected: ModelInfo[] = [];
     if (modelsBlock?.availableModels && Array.isArray(modelsBlock.availableModels)) {
       for (const m of modelsBlock.availableModels) {
+        const alias = inferAgyAgentAlias(m.modelId, m.name);
         detected.push({
           id: m.modelId,
           provider: "agy",
           transport: "agy-acp",
           displayName: m.name ?? m.modelId,
-          agentAlias: inferAgyAgentAlias(m.modelId, m.name),
+          agentAlias: alias,
           contextWindow: 1_000_000,
           supportsReasoning: true,
           defaultReasoning: "medium",
           supportsPromptCache: true,
+          inputModalities: inferModelModalities({
+            id: m.modelId,
+            provider: "agy",
+            transport: "agy-acp",
+            agentAlias: alias,
+          }),
           usageLimits: this.lastUsageLimits.length > 0 ? this.lastUsageLimits : undefined,
         });
       }

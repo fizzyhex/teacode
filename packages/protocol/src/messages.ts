@@ -10,6 +10,35 @@ export type ReasoningLevel = z.infer<typeof ReasoningLevelSchema>;
 export const AgentRoleSchema = z.enum(["default", "researcher"]);
 export type AgentRole = z.infer<typeof AgentRoleSchema>;
 
+export const MediaModalitySchema = z.enum(["text", "image", "audio", "video"]);
+export type MediaModality = z.infer<typeof MediaModalitySchema>;
+
+export const MediaKindSchema = z.enum(["image", "video", "audio"]);
+export type MediaKind = z.infer<typeof MediaKindSchema>;
+
+export const MediaAttachmentSchema = z.object({
+  id: z.string(),
+  name: z.string(), // e.g. "image #1", "video #1", "audio #1"
+  kind: MediaKindSchema,
+  mimeType: z.string(),
+  path: z.string(), // absolute path on disk
+  displayPath: z.string(), // e.g. "~/.chat/<id>/media/image-1.png"
+  sizeBytes: z.number(),
+  originalFilename: z.string().optional(),
+});
+export type MediaAttachment = z.infer<typeof MediaAttachmentSchema>;
+
+export const MediaAttachmentInputSchema = z.object({
+  id: z.string().optional(),
+  name: z.string(),
+  kind: MediaKindSchema,
+  mimeType: z.string(),
+  path: z.string().optional(),
+  base64: z.string().optional(),
+  originalFilename: z.string().optional(),
+});
+export type MediaAttachmentInput = z.infer<typeof MediaAttachmentInputSchema>;
+
 export const UsageLimitSchema = z.object({
   label: z.string(),
   used: z.number().optional(),
@@ -30,6 +59,7 @@ export const ModelInfoSchema = z.object({
   supportsReasoning: z.boolean(),
   defaultReasoning: ReasoningLevelSchema,
   supportsPromptCache: z.boolean(),
+  inputModalities: z.array(MediaModalitySchema).optional(),
   usageLimits: z.array(UsageLimitSchema).optional(),
   role: AgentRoleSchema.optional(),
 });
@@ -83,6 +113,8 @@ export const ToolRunInfoSchema = z.object({
   command: z.string().optional(),
   logPath: z.string().optional(),
   imagePath: z.string().optional(),
+  mediaPath: z.string().optional(),
+  mediaKind: MediaKindSchema.optional(),
   parentToolId: z.string().optional(),
   path: z.string().optional(),
   diff: z.string().optional(),
@@ -116,6 +148,7 @@ export const UserMessageSchema = z.object({
   id: z.string(),
   text: z.string(),
   mentions: z.array(MentionSchema),
+  attachments: z.array(MediaAttachmentSchema).optional(),
   timestamp: z.string(),
   sender: z.enum(["user", "parent"]).optional(),
 });
@@ -212,6 +245,7 @@ export const RpcMethods = {
     sessionId: z.string(),
     text: z.string(),
     mentions: z.array(MentionSchema).default([]),
+    attachments: z.array(MediaAttachmentInputSchema).optional(),
     cwd: z.string().nullable().optional(),
     subagentId: z.string().optional(),
   }),

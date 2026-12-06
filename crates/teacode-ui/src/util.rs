@@ -420,6 +420,7 @@ mod tests {
             supports_reasoning: true,
             default_reasoning: ReasoningLevel::Medium,
             supports_prompt_cache: true,
+            input_modalities: Vec::new(),
             usage_limits: None,
         }
     }

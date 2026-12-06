@@ -103,6 +103,7 @@ export function buildMessagesFromLog(
         toolName: e.toolName,
         content: e.content,
         isError: e.isError,
+        media: e.media,
       });
     }
   }

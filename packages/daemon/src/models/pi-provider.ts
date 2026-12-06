@@ -1,17 +1,23 @@
+import { readFile } from "node:fs/promises";
 import {
   createModels,
   getSupportedThinkingLevels,
   type Api,
   type AssistantMessage,
   type Context,
+  type ImageContent,
   type Message,
   type Model,
   type MutableModels,
+  type TextContent,
   type ThinkingLevel,
   type Tool,
 } from "@earendil-works/pi-ai";
 import type { ModelInfo, ReasoningLevel } from "@teacode/protocol";
+import { inferModelModalities } from "./modalities.ts";
 import type { CanonicalMessage, ModelProviderAdapter, StreamChunk, StreamRequest } from "./types.ts";
+
+const MAX_INLINE_MEDIA_BYTES = 20 * 1024 * 1024; // 20MB safety cap
 
 function inferAgentAlias(provider: string, modelId: string): string {
   const lower = `${provider}/${modelId}`.toLowerCase();
@@ -31,9 +37,10 @@ function toPiThinkingLevel(level: ReasoningLevel): ThinkingLevel | undefined {
   return level as ThinkingLevel;
 }
 
-function toPiMessages(messages: CanonicalMessage[], model: Model<Api>): Message[] {
+async function toPiMessages(messages: CanonicalMessage[], model: Model<Api>): Promise<Message[]> {
   const out: Message[] = [];
   const now = Date.now();
+  const supportsImage = !model.input || model.input.includes("image");
 
   for (const msg of messages) {
     if (msg.role === "user") {
@@ -78,11 +85,29 @@ function toPiMessages(messages: CanonicalMessage[], model: Model<Api>): Message[
         timestamp: now,
       });
     } else if (msg.role === "toolResult") {
+      const blocks: (TextContent | ImageContent)[] = [{ type: "text", text: msg.content }];
+      if (msg.media && msg.media.length > 0 && supportsImage) {
+        for (const m of msg.media) {
+          if (m.kind !== "image") continue;
+          try {
+            const buf = await readFile(m.path);
+            if (buf.length > 0 && buf.length <= MAX_INLINE_MEDIA_BYTES) {
+              blocks.push({
+                type: "image",
+                data: buf.toString("base64"),
+                mimeType: m.mimeType,
+              });
+            }
+          } catch {
+            // File may have been moved or removed after the turn; keep text result intact.
+          }
+        }
+      }
       out.push({
         role: "toolResult",
         toolCallId: msg.toolCallId,
         toolName: msg.toolName,
-        content: [{ type: "text", text: msg.content }],
+        content: blocks,
         isError: Boolean(msg.isError),
         timestamp: now,
       });
@@ -114,6 +139,13 @@ export class PiAiProviderAdapter implements ModelProviderAdapter {
         supportsReasoning: supported.length > 0,
         defaultReasoning: supported.length > 0 ? "medium" : "none",
         supportsPromptCache: true,
+        inputModalities: inferModelModalities({
+          id: m.id,
+          provider: String(m.provider),
+          transport: "pi-ai",
+          agentAlias: inferAgentAlias(String(m.provider), m.id),
+          piInput: m.input,
+        }),
       };
     });
   }
@@ -136,7 +168,7 @@ export class PiAiProviderAdapter implements ModelProviderAdapter {
 
     const context: Context = {
       systemPrompt: req.systemPrompt,
-      messages: toPiMessages(req.messages, piModel),
+      messages: await toPiMessages(req.messages, piModel),
       tools: piTools,
     };
 

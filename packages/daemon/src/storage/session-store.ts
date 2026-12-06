@@ -1,10 +1,13 @@
-import { mkdir, readdir, readFile, rm, stat, writeFile, appendFile } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { copyFile, mkdir, readdir, readFile, rm, stat, writeFile, appendFile } from "node:fs/promises";
+import { basename, extname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type {
   AgentRole,
   CacheStats,
   ChatSection,
+  MediaAttachment,
+  MediaAttachmentInput,
+  MediaKind,
   Mention,
   ReasoningLevel,
   SessionDetail,
@@ -34,6 +37,7 @@ export type SessionLogEntry =
       text: string;
       agentText?: string;
       mentions: Mention[];
+      attachments?: MediaAttachment[];
       sender?: "user" | "parent";
     }
   | {
@@ -58,6 +62,7 @@ export type SessionLogEntry =
       content: string;
       isError?: boolean;
       logPath?: string;
+      media?: Array<{ kind: MediaKind; path: string; mimeType: string }>;
     }
   | {
       id: string;
@@ -199,6 +204,7 @@ export class SessionStore {
           id: e.id,
           text: e.text,
           mentions: e.mentions,
+          attachments: e.attachments,
           timestamp: e.timestamp,
           sender: e.sender,
         }));
@@ -322,6 +328,7 @@ export class SessionStore {
         id: e.id,
         text: e.text,
         mentions: e.mentions,
+        attachments: e.attachments,
         timestamp: e.timestamp,
         sender: e.sender,
       }));
@@ -556,6 +563,80 @@ export class SessionStore {
     return {
       path,
       displayPath: toDisplayPath(this.paths, path),
+    };
+  }
+
+  async saveMediaAttachment(
+    sessionId: string,
+    input: MediaAttachmentInput,
+    subagentId?: string,
+  ): Promise<MediaAttachment> {
+    const mediaDir = join(getSessionChatDir(this.paths, sessionId, subagentId), "media");
+    await mkdir(mediaDir, { recursive: true });
+
+    const id = input.id?.trim() || `media-${randomUUID().slice(0, 8)}`;
+    const extFromMime = (mime: string, kind: MediaKind): string => {
+      const m = mime.toLowerCase();
+      const map: Record<string, string> = {
+        "image/png": ".png",
+        "image/jpeg": ".jpg",
+        "image/jpg": ".jpg",
+        "image/gif": ".gif",
+        "image/webp": ".webp",
+        "image/bmp": ".bmp",
+        "image/tiff": ".tiff",
+        "image/svg+xml": ".svg",
+        "video/mp4": ".mp4",
+        "video/quicktime": ".mov",
+        "video/webm": ".webm",
+        "video/x-matroska": ".mkv",
+        "video/x-msvideo": ".avi",
+        "audio/mpeg": ".mp3",
+        "audio/wav": ".wav",
+        "audio/ogg": ".ogg",
+        "audio/mp4": ".m4a",
+        "audio/flac": ".flac",
+        "audio/aac": ".aac",
+        "audio/opus": ".opus",
+        "audio/webm": ".weba",
+      };
+      if (map[m]) return map[m]!;
+      return kind === "image" ? ".png" : kind === "video" ? ".mp4" : ".mp3";
+    };
+
+    const sourceExt =
+      (input.originalFilename ? extname(input.originalFilename) : "") ||
+      (input.path ? extname(input.path) : "") ||
+      extFromMime(input.mimeType, input.kind);
+    const safeSlug = input.name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "") || input.kind;
+    const filename = `${safeSlug}-${id.slice(-6)}${sourceExt.toLowerCase()}`;
+    const destPath = join(mediaDir, filename);
+
+    let sizeBytes = 0;
+    if (input.base64) {
+      const buf = Buffer.from(input.base64, "base64");
+      await writeFile(destPath, new Uint8Array(buf));
+      sizeBytes = buf.length;
+    } else if (input.path) {
+      await copyFile(input.path, destPath);
+      const st = await stat(destPath);
+      sizeBytes = st.size;
+    } else {
+      throw new Error(`Media attachment "${input.name}" must provide either path or base64 data`);
+    }
+
+    return {
+      id,
+      name: input.name,
+      kind: input.kind,
+      mimeType: input.mimeType,
+      path: destPath,
+      displayPath: toDisplayPath(this.paths, destPath),
+      sizeBytes,
+      originalFilename: input.originalFilename ?? (input.path ? basename(input.path) : undefined),
     };
   }
 }
