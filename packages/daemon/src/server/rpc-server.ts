@@ -48,7 +48,7 @@ export class DaemonRpcServer {
           try {
             const body = (await req.json()) as Record<string, unknown>;
             if (url.pathname === "/api/tool-event") {
-              const info = await engine.reportCliToolEvent({
+              const { info, note } = await engine.reportCliToolEvent({
                 sessionId: String(body.sessionId ?? ""),
                 subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
                 parentToolId: typeof body.parentToolId === "string" ? body.parentToolId : undefined,
@@ -56,6 +56,8 @@ export class DaemonRpcServer {
                 title: String(body.title ?? ""),
                 status: (body.status === "failed" || body.status === "running" ? body.status : "completed"),
                 path: typeof body.path === "string" ? body.path : undefined,
+                absolutePath: typeof body.absolutePath === "string" ? body.absolutePath : undefined,
+                existed: typeof body.existed === "boolean" ? body.existed : undefined,
                 diff: typeof body.diff === "string" ? body.diff : undefined,
                 addedLines: typeof body.addedLines === "number" ? body.addedLines : undefined,
                 removedLines: typeof body.removedLines === "number" ? body.removedLines : undefined,
@@ -64,7 +66,7 @@ export class DaemonRpcServer {
                 imagePath: typeof body.imagePath === "string" ? body.imagePath : undefined,
                 output: typeof body.output === "string" ? body.output : undefined,
               });
-              return Response.json({ ok: true, id: info.id });
+              return Response.json({ ok: true, id: info.id, note });
             }
             if (url.pathname === "/api/notify") {
               await engine.notifyAgent({

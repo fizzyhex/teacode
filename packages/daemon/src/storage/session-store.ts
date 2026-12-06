@@ -1,5 +1,5 @@
 import { mkdir, readdir, readFile, rm, stat, writeFile, appendFile } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import type {
   AgentRole,
@@ -17,9 +17,11 @@ import {
   getDefaultStoragePaths,
   getSessionChatDir,
   getSessionTmpDir,
+  isSessionResponseFile,
   toDisplayPath,
   type StoragePaths,
 } from "./paths.ts";
+import { responseEditedTipNote } from "../context/system-prompt.ts";
 
 // ---------------------------------------------------------------------------
 // Append-Only Session Log Entries (pi-core tree-structured style)
@@ -97,6 +99,7 @@ export interface SessionMeta {
   delegateUnlocked: boolean;
   delegateTipSent?: boolean;
   checkboxTipSent: boolean;
+  responseEditTipSent?: boolean;
   nextResponseSeq: number;
   lastCacheStats?: CacheStats;
   /** Non-null if a turn was in flight when the daemon last persisted state */
@@ -113,15 +116,61 @@ export interface SubagentMeta {
   role?: AgentRole;
   prompt: string;
   status: SubagentStatus;
+  responseEditTipSent?: boolean;
   createdAt: string;
   finishedAt?: string;
 }
 
 export class SessionStore {
   readonly paths: StoragePaths;
+  private readonly lastCheckboxWrites = new Map<string, string>();
 
   constructor(paths: StoragePaths = getDefaultStoragePaths()) {
     this.paths = paths;
+  }
+
+  private pathKey(filePath: string): string {
+    const resolved = resolve(filePath);
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  }
+
+  isLastCheckboxWrite(filePath: string, content: string): boolean {
+    return this.lastCheckboxWrites.get(this.pathKey(filePath)) === content;
+  }
+
+  async hasResponseEditTipBeenSent(sessionId: string, subagentId?: string): Promise<boolean> {
+    if (subagentId) {
+      const subMeta = await this.loadSubagentMeta(sessionId, subagentId);
+      return Boolean(subMeta?.responseEditTipSent);
+    }
+    const meta = await this.loadMeta(sessionId);
+    return Boolean(meta?.responseEditTipSent);
+  }
+
+  async claimResponseEditTip(
+    sessionId: string,
+    absolutePath: string,
+    subagentId?: string,
+  ): Promise<string | null> {
+    if (!isSessionResponseFile(this.paths, sessionId, absolutePath)) {
+      return null;
+    }
+
+    if (subagentId) {
+      const subMeta = await this.loadSubagentMeta(sessionId, subagentId);
+      if (!subMeta || subMeta.responseEditTipSent) return null;
+      subMeta.responseEditTipSent = true;
+      await this.saveSubagentMeta(subMeta);
+    } else {
+      const meta = await this.loadMeta(sessionId);
+      if (!meta || meta.responseEditTipSent) return null;
+      meta.responseEditTipSent = true;
+      await this.saveMeta(meta);
+    }
+
+    const fileName = basename(absolutePath);
+    const displayPath = toDisplayPath(this.paths, absolutePath);
+    return responseEditedTipNote(fileName, displayPath);
   }
 
   async ensureRoots(): Promise<void> {
@@ -149,6 +198,7 @@ export class SessionStore {
       activeAgents: [],
       delegateUnlocked: false,
       checkboxTipSent: false,
+      responseEditTipSent: false,
       nextResponseSeq: 1,
       inFlightTurnId: null,
     };
@@ -539,6 +589,7 @@ export class SessionStore {
     const mark = checked ? "x" : " ";
     lines[lineIndex] = `${match[1]}${mark}${match[3]}${match[4]}`;
     const updatedContent = lines.join("\n");
+    this.lastCheckboxWrites.set(this.pathKey(sectionPath), updatedContent);
     await writeFile(sectionPath, updatedContent, "utf8");
     return { updatedContent, itemText: match[4]!.trim() };
   }

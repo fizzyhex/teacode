@@ -1,10 +1,10 @@
 import { spawn, type Subprocess } from "bun";
 import { existsSync } from "node:fs";
-import { appendFile, mkdir, readFile } from "node:fs/promises";
+import { appendFile, mkdir, readdir, readFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { AgentRole, ToolRunInfo } from "@teacode/protocol";
-import { getSessionTmpDir, resolveCwd, toDisplayPath } from "../storage/paths.ts";
+import { getSessionChatDir, getSessionTmpDir, resolveCwd, toDisplayPath } from "../storage/paths.ts";
 import type { SessionStore } from "../storage/session-store.ts";
 import { longToolResultNote, shellYieldNote } from "../context/system-prompt.ts";
 import { ensureTeacodeBinShims } from "./bin-shims.ts";
@@ -178,6 +178,50 @@ export class ShellManager {
     return this.active.has(shellId);
   }
 
+  private async snapshotResponseFiles(
+    sessionId: string,
+    subagentId?: string,
+  ): Promise<Map<string, string> | null> {
+    if (await this.store.hasResponseEditTipBeenSent(sessionId, subagentId)) {
+      return null;
+    }
+    const snapshot = new Map<string, string>();
+    const collectDir = async (dir: string, recurseSubdirs: boolean) => {
+      const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+      for (const ent of entries) {
+        const fullPath = join(dir, ent.name);
+        if (recurseSubdirs && ent.isDirectory() && ent.name.startsWith("sub-")) {
+          await collectDir(fullPath, false);
+        } else if (ent.isFile() && /^response-\d+\.md$/i.test(ent.name)) {
+          const content = await readFile(fullPath, "utf8").catch(() => null);
+          if (content !== null) {
+            snapshot.set(fullPath, content);
+          }
+        }
+      }
+    };
+    const rootDir = getSessionChatDir(this.store.paths, sessionId, subagentId);
+    await collectDir(rootDir, !subagentId);
+    return snapshot.size > 0 ? snapshot : null;
+  }
+
+  private async detectResponseEditTip(
+    sessionId: string,
+    snapshot: Map<string, string>,
+    subagentId?: string,
+  ): Promise<string | null> {
+    if (await this.store.hasResponseEditTipBeenSent(sessionId, subagentId)) {
+      return null;
+    }
+    for (const [filePath, beforeContent] of snapshot) {
+      const afterContent = await readFile(filePath, "utf8").catch(() => null);
+      if (afterContent === null || afterContent === beforeContent) continue;
+      if (this.store.isLastCheckboxWrite(filePath, afterContent)) continue;
+      return this.store.claimResponseEditTip(sessionId, filePath, subagentId);
+    }
+    return null;
+  }
+
   async runShell(opts: {
     sessionId: string;
     command: string;
@@ -207,6 +251,8 @@ export class ShellManager {
 
     await this.store.appendLog(opts.sessionId, { type: "tool_state", tool: info }, opts.subagentId);
     this.callbacks.onStarted?.(opts.sessionId, info, opts.subagentId);
+
+    const responseSnapshot = await this.snapshotResponseFiles(opts.sessionId, opts.subagentId);
 
     const proc = spawn([this.shell.binary, ...this.shell.argsPrefix, opts.command], {
       cwd: resolveCwd(opts.cwd),
@@ -272,7 +318,14 @@ export class ShellManager {
         opts.subagentId,
       );
 
-      const preview = this.formatOutputForAgent(entry.outputBuffer, logDisplayPath);
+      const editTip = responseSnapshot
+        ? await this.detectResponseEditTip(opts.sessionId, responseSnapshot, opts.subagentId)
+        : null;
+
+      let preview = this.formatOutputForAgent(entry.outputBuffer, logDisplayPath);
+      if (editTip) {
+        preview = preview ? `${preview}\n\n${editTip}` : editTip;
+      }
       this.callbacks.onFinished?.(
         opts.sessionId,
         finished,
@@ -281,7 +334,7 @@ export class ShellManager {
         wasBackgrounded,
         opts.subagentId,
       );
-      return finished;
+      return { tool: finished, editTip };
     });
 
     // Immediate backgrounding if yield <= 0
@@ -305,21 +358,25 @@ export class ShellManager {
     // Race completion against yield timeout
     const yieldMs = Math.max(50, opts.yieldSeconds * 1000);
     const raceResult = await Promise.race([
-      exitPromise.then((tool) => ({ done: true as const, tool })),
+      exitPromise.then((res) => ({ done: true as const, tool: res.tool, editTip: res.editTip })),
       new Promise<{ done: false }>((resolve) =>
         setTimeout(() => resolve({ done: false }), yieldMs),
       ),
     ]);
 
     if (raceResult.done) {
+      let outputForAgent = this.formatOutputForAgent(
+        entry.outputBuffer,
+        logDisplayPath,
+        raceResult.tool.exitCode,
+      );
+      if (raceResult.editTip) {
+        outputForAgent = outputForAgent ? `${outputForAgent}\n\n${raceResult.editTip}` : raceResult.editTip;
+      }
       return {
         tool: raceResult.tool,
         backgrounded: false,
-        outputForAgent: this.formatOutputForAgent(
-          entry.outputBuffer,
-          logDisplayPath,
-          raceResult.tool.exitCode,
-        ),
+        outputForAgent,
         logDisplayPath,
       };
     }

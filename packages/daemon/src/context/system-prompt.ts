@@ -79,6 +79,12 @@ export function checkboxTipNote(displayPath: string): string {
   );
 }
 
+export function responseEditedTipNote(fileName: string, displayPath: string): string {
+  return formatNote(
+    `Success - the user can see your edits reflected immediately! Rather than re-typing ${fileName}, you can inline it in future responses like this:\n\n\`\`\`md\n![][${displayPath}]\n\`\`\``,
+  );
+}
+
 export function longToolResultNote(displayPath: string): string {
   return formatNote(`Tool result >2048 chars, filter for what you need @ \`${displayPath}\``);
 }
