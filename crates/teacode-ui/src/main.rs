@@ -8,6 +8,7 @@ mod media;
 mod protocol;
 mod rpc;
 mod selection;
+mod svg_anim;
 mod theme;
 mod util;
 mod widgets;

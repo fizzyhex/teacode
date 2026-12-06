@@ -17,6 +17,8 @@ pub enum MdBlock {
     Checkbox { line_index: usize, checked: bool, spans: Vec<InlineSpan> },
     Bullet { spans: Vec<InlineSpan> },
     CodeBlock { lang: String, code: String },
+    Image { alt: String, src: String },
+    Svg { code: String },
     Paragraph { spans: Vec<InlineSpan> },
     StreamingPending,
 }
@@ -90,6 +92,10 @@ fn collect_blocks(node: Node, src: &str, is_streaming: bool, out: &mut Vec<MdBlo
                 let closed = is_html_block_closed(trimmed);
                 if !closed && is_streaming {
                     out.push(MdBlock::StreamingPending);
+                } else if is_svg_block(trimmed) {
+                    out.push(MdBlock::Svg {
+                        code: trimmed.to_string(),
+                    });
                 } else {
                     out.push(MdBlock::CodeBlock {
                         lang: "html".into(),
@@ -139,9 +145,13 @@ fn collect_blocks(node: Node, src: &str, is_streaming: bool, out: &mut Vec<MdBlo
                     out.push(MdBlock::StreamingPending);
                     continue;
                 }
-                out.push(MdBlock::Paragraph {
-                    spans: parse_inlines(raw, is_streaming && is_last),
-                });
+                if is_svg_block(raw) {
+                    out.push(MdBlock::Svg {
+                        code: raw.to_string(),
+                    });
+                    continue;
+                }
+                push_paragraph_or_images(raw, is_streaming && is_last, out);
             }
             _ => {
                 if (child.is_error() || child.is_missing()) && is_streaming {
@@ -155,6 +165,83 @@ fn collect_blocks(node: Node, src: &str, is_streaming: bool, out: &mut Vec<MdBlo
 fn node_text<'a>(node: Node, src: &'a str) -> &'a str {
     let range = node.byte_range();
     src.get(range).unwrap_or("")
+}
+
+fn is_svg_block(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    (lower.starts_with("<svg ") || lower.starts_with("<svg>")) && lower.contains("</svg>")
+}
+
+fn push_paragraph_or_images(raw: &str, is_streaming_tail: bool, out: &mut Vec<MdBlock>) {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    let mut seg_start = 0;
+    let mut in_code = false;
+
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            in_code = !in_code;
+            i += 1;
+            continue;
+        }
+        if !in_code && bytes[i] == b'!' && bytes.get(i + 1) == Some(&b'[') {
+            if let Some(close_bracket) = raw[i + 2..].find(']') {
+                let alt_start = i + 2;
+                let alt_end = alt_start + close_bracket;
+                if bytes.get(alt_end + 1) == Some(&b'(') {
+                    if let Some(close_paren) = raw[alt_end + 2..].find(')') {
+                        let target_start = alt_end + 2;
+                        let target_end = target_start + close_paren;
+                        let before = raw[seg_start..i].trim();
+                        if !before.is_empty() {
+                            out.push(MdBlock::Paragraph {
+                                spans: parse_inlines(before, false),
+                            });
+                        }
+                        let alt = raw[alt_start..alt_end].trim().to_string();
+                        let src = raw[target_start..target_end]
+                            .trim()
+                            .trim_start_matches('<')
+                            .trim_end_matches('>')
+                            .to_string();
+                        if !src.is_empty() {
+                            out.push(MdBlock::Image { alt, src });
+                        }
+                        i = target_end + 1;
+                        seg_start = i;
+                        continue;
+                    } else if is_streaming_tail {
+                        let before = raw[seg_start..i].trim();
+                        if !before.is_empty() {
+                            out.push(MdBlock::Paragraph {
+                                spans: parse_inlines(before, false),
+                            });
+                        }
+                        out.push(MdBlock::StreamingPending);
+                        return;
+                    }
+                }
+            } else if is_streaming_tail {
+                let before = raw[seg_start..i].trim();
+                if !before.is_empty() {
+                    out.push(MdBlock::Paragraph {
+                        spans: parse_inlines(before, false),
+                    });
+                }
+                out.push(MdBlock::StreamingPending);
+                return;
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+
+    let tail = raw[seg_start..].trim();
+    if !tail.is_empty() {
+        out.push(MdBlock::Paragraph {
+            spans: parse_inlines(tail, is_streaming_tail),
+        });
+    }
 }
 
 fn is_html_block_closed(trimmed: &str) -> bool {
@@ -374,6 +461,28 @@ mod tests {
                 label: "Official site".into(),
                 url: "https://ottotorquay.co.uk/".into(),
             }])]
+        );
+    }
+
+    #[test]
+    fn parses_markdown_images_and_inline_svg_blocks() {
+        let md = "# Spinning cube\n![spinning cube](file:///C:/Users/cayde/.chat/cube/cube.svg)\n\n<svg width=\"10\" height=\"10\"><rect width=\"10\" height=\"10\"/></svg>";
+        let blocks = parse_markdown(md, false);
+        assert_eq!(
+            blocks,
+            vec![
+                MdBlock::Heading {
+                    level: 1,
+                    text: "Spinning cube".into(),
+                },
+                MdBlock::Image {
+                    alt: "spinning cube".into(),
+                    src: "file:///C:/Users/cayde/.chat/cube/cube.svg".into(),
+                },
+                MdBlock::Svg {
+                    code: "<svg width=\"10\" height=\"10\"><rect width=\"10\" height=\"10\"/></svg>".into(),
+                },
+            ]
         );
     }
 }

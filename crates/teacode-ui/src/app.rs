@@ -5,17 +5,18 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    anchored, deferred, div, img, point, pulsating_between, px, rgba, Animation, AnimationExt,
-    AnyElement, AppContext, ClickEvent, ClipboardItem, Context, Corner, Entity, FocusHandle,
-    FontWeight, Image, ImageFormat, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, PathPromptOptions,
-    Pixels, Point, Render, Rgba, ScrollDelta, ScrollHandle, ScrollWheelEvent, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, Window,
+    anchored, canvas, deferred, div, img, point, pulsating_between, px, rgba, Animation,
+    AnimationExt, AnyElement, AppContext, Bounds, ClickEvent, ClipboardItem, Context, Corner,
+    Entity, FocusHandle, FontWeight, Image, ImageFormat, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    ParentElement, PathPromptOptions, Pixels, Point, Render, RenderImage, Rgba, ScrollDelta,
+    ScrollHandle, ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, StyledImage,
+    Window,
 };
 use serde_json::json;
 
@@ -33,6 +34,7 @@ use crate::protocol::{
 };
 use crate::rpc::{DaemonClient, RpcInbox};
 use crate::selection::{drag_tracker, SelectableText, SelectionModel, SharedSelection, SpanStyle};
+use crate::svg_anim::{has_smil_animation, rasterize_smil_svg, rasterize_static_svg};
 use crate::theme::{backdrop_grid_and_noise, chat_bottom_fade, colors, pill_bg, tint, MONO_FONT};
 use crate::util::{
     clock_utc, complete_directories, cwd_folder_label, ensure_trailing_sep, filter_models,
@@ -96,6 +98,14 @@ struct ImageLightbox {
     pan: Point<Pixels>,
     drag_start: Option<(Point<Pixels>, Point<Pixels>)>,
     dragged: bool,
+}
+
+#[derive(Clone)]
+enum SvgCacheEntry {
+    Loading,
+    Static,
+    Ready(Arc<RenderImage>),
+    Failed,
 }
 
 enum TimelineItem {
@@ -276,9 +286,15 @@ pub struct TeaCodeApp {
     selection: SharedSelection,
     chat_scroll: ScrollHandle,
     chat_scrollbar: ScrollbarState,
+    section_bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    pending_scroll_section: Rc<RefCell<Option<String>>>,
+    highlighted_section: Option<String>,
+    highlight_seq: u64,
     term_scroll: ScrollHandle,
     md_cache: RefCell<HashMap<u64, Rc<Vec<MdBlock>>>>,
     hl_cache: RefCell<HashMap<u64, Rc<(String, Vec<(Range<usize>, SpanStyle)>)>>>,
+    svg_cache: RefCell<HashMap<u64, SvgCacheEntry>>,
+    paused_animations: std::collections::HashSet<String>,
     context_menu: Option<ContextMenu>,
     suppress_new_tab_click: bool,
     picker: Option<ModelPicker>,
@@ -416,9 +432,15 @@ impl TeaCodeApp {
             selection,
             chat_scroll: ScrollHandle::new(),
             chat_scrollbar: ScrollbarState::default(),
+            section_bounds: Rc::new(RefCell::new(HashMap::new())),
+            pending_scroll_section: Rc::new(RefCell::new(None)),
+            highlighted_section: None,
+            highlight_seq: 0,
             term_scroll: ScrollHandle::new(),
             md_cache: RefCell::new(HashMap::new()),
             hl_cache: RefCell::new(HashMap::new()),
+            svg_cache: RefCell::new(HashMap::new()),
+            paused_animations: std::collections::HashSet::new(),
             context_menu: None,
             suppress_new_tab_click: false,
             picker: None,
@@ -1569,9 +1591,101 @@ impl TeaCodeApp {
                 }
             }
             LinkAction::Reply(text) => self.send_chat_message(text, cx),
-            LinkAction::Url(url) => cx.open_url(&url),
+            LinkAction::Url(url) => {
+                if let Some((subagent_id, section_id)) = self.find_target_section(&url) {
+                    self.jump_to_section(subagent_id, section_id, cx);
+                } else {
+                    cx.open_url(&url);
+                }
+            }
         }
         cx.notify();
+    }
+
+    fn find_target_section(&self, url: &str) -> Option<(Option<String>, String)> {
+        let detail = self.active_detail()?;
+        let candidate = normalize_link_path_for_cmp(url)?;
+
+        // 1. Exact path match against main chat sections
+        for sec in &detail.sections {
+            if section_matches_candidate(sec, &candidate) {
+                return Some((None, sec.id.clone()));
+            }
+        }
+        // 2. Exact path match against subagent sections
+        for sub in &detail.subagents {
+            for sec in &sub.sections {
+                if section_matches_candidate(sec, &candidate) {
+                    return Some((Some(sub.id.clone()), sec.id.clone()));
+                }
+            }
+        }
+        // 3. Bare filename match (e.g. "response-00001.md") in active tab first, then main chat
+        if !candidate.contains('/') {
+            if let Some(sub_id) = self.active_subagent_id() {
+                if let Some(sub) = detail.subagents.iter().find(|s| s.id == sub_id) {
+                    if let Some(sec) = sub.sections.iter().find(|s| section_filename_matches(s, &candidate)) {
+                        return Some((Some(sub.id.clone()), sec.id.clone()));
+                    }
+                }
+            }
+            if let Some(sec) = detail.sections.iter().find(|s| section_filename_matches(s, &candidate)) {
+                return Some((None, sec.id.clone()));
+            }
+        }
+        None
+    }
+
+    fn jump_to_section(&mut self, subagent_id: Option<String>, section_id: String, cx: &mut Context<Self>) {
+        let target_tab = match subagent_id {
+            Some(sub_id) => ActiveTab::Subagent(sub_id),
+            None => ActiveTab::Chat,
+        };
+        let switched_tab = self.active_tab.as_ref() != Some(&target_tab);
+        if switched_tab {
+            self.active_tab = Some(target_tab);
+            self.section_bounds.borrow_mut().clear();
+        }
+
+        let scrolled_now = if !switched_tab {
+            if let Some(card_bounds) = self.section_bounds.borrow().get(&section_id).copied() {
+                let scroll_bounds = self.chat_scroll.bounds();
+                if scroll_bounds.size.height > px(0.0) {
+                    let off = self.chat_scroll.offset();
+                    let max_y = self.chat_scroll.max_offset().height;
+                    let content_y = card_bounds.origin.y - scroll_bounds.origin.y - off.y;
+                    let target_y = -(content_y - px(16.0)).clamp(px(0.0), max_y);
+                    self.chat_scroll.set_offset(point(off.x, target_y));
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if !scrolled_now {
+            *self.pending_scroll_section.borrow_mut() = Some(section_id.clone());
+        } else {
+            *self.pending_scroll_section.borrow_mut() = None;
+        }
+
+        self.highlight_seq = self.highlight_seq.wrapping_add(1);
+        let seq = self.highlight_seq;
+        self.highlighted_section = Some(section_id);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(1600)).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.highlight_seq == seq {
+                    app.highlighted_section = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     // -----------------------------------------------------------------------
@@ -2437,6 +2551,8 @@ impl TeaCodeApp {
                     .child(div().flex_1().min_w_0().child(self.rich_text(key, group, spans, cx)))
                     .into_any_element(),
                 MdBlock::CodeBlock { lang, code } => self.render_code_block(session_id, key, group, lang, code, cx),
+                MdBlock::Image { alt, src } => self.render_markdown_image(&key, alt, src, cx),
+                MdBlock::Svg { code } => self.render_inline_svg(&key, code, cx),
                 MdBlock::Paragraph { spans } => self.rich_text(key, group, spans, cx),
                 MdBlock::StreamingPending => typing_dots(SharedString::from(key)).into_any_element(),
             };
@@ -2454,6 +2570,364 @@ impl TeaCodeApp {
             .line_height(px(21.0))
             .text_color(colors::TEXT_PRIMARY())
             .children(children)
+    }
+
+    fn svg_file_cache_key(path: &Path) -> u64 {
+        let mut h = DefaultHasher::new();
+        0x5356_4746_u64.hash(&mut h);
+        path.hash(&mut h);
+        if let Ok(meta) = std::fs::metadata(path) {
+            meta.len().hash(&mut h);
+            if let Ok(modified) = meta.modified() {
+                if let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH) {
+                    dur.as_nanos().hash(&mut h);
+                }
+            }
+        }
+        h.finish()
+    }
+
+    /// Returns a cached multi-frame `RenderImage` if `path` is a SMIL-animated SVG.
+    /// Static SVGs return `None` so Option A (`gpui::img(path)`) renders them directly.
+    fn animated_svg_for_path(&self, path: &Path, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+        let is_svg = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+        if !is_svg || !path.is_file() {
+            return None;
+        }
+        let cache_key = Self::svg_file_cache_key(path);
+        if let Some(entry) = self.svg_cache.borrow().get(&cache_key) {
+            return match entry {
+                SvgCacheEntry::Ready(img) => Some(img.clone()),
+                SvgCacheEntry::Loading | SvgCacheEntry::Static | SvgCacheEntry::Failed => None,
+            };
+        }
+
+        self.svg_cache
+            .borrow_mut()
+            .insert(cache_key, SvgCacheEntry::Loading);
+        let path_owned = path.to_path_buf();
+        cx.spawn(async move |this, cx| {
+            let entry = cx
+                .background_executor()
+                .spawn(async move {
+                    let Ok(svg_text) = std::fs::read_to_string(&path_owned) else {
+                        return SvgCacheEntry::Failed;
+                    };
+                    if !has_smil_animation(&svg_text) {
+                        return SvgCacheEntry::Static;
+                    }
+                    match rasterize_smil_svg(&svg_text) {
+                        Some(img) => SvgCacheEntry::Ready(img),
+                        None => SvgCacheEntry::Static,
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let mut cache = app.svg_cache.borrow_mut();
+                if cache.len() > 64 {
+                    cache.clear();
+                }
+                let notify = matches!(entry, SvgCacheEntry::Ready(_));
+                cache.insert(cache_key, entry);
+                if notify {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        None
+    }
+
+    fn render_markdown_image(
+        &self,
+        key: &str,
+        alt: &str,
+        src: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let cwd = self.active_detail().and_then(|d| d.cwd.as_deref());
+        let resolved = resolve_markdown_media_path(src, cwd);
+        let Some(path) = resolved.filter(|p| p.is_file()) else {
+            // Fallback: clickable link if it's a remote URL or missing file.
+            let url = src.to_string();
+            let label = if alt.is_empty() { src.to_string() } else { alt.to_string() };
+            return div()
+                .id(SharedString::from(format!("md-img-link-{key}")))
+                .text_size(px(12.5))
+                .text_color(colors::ACCENT_BLUE())
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                    this.run_link(LinkAction::Url(url.clone()), cx);
+                }))
+                .child(label)
+                .into_any_element();
+        };
+
+        let title = if !alt.is_empty() {
+            alt.to_string()
+        } else {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("image")
+                .to_string()
+        };
+        let animated = self.animated_svg_for_path(&path, cx);
+        let is_animated = animated.as_ref().is_some_and(|r| r.frame_count() > 1);
+        let pause_key = format!("img:{key}");
+        let is_paused = is_animated && self.paused_animations.contains(&pause_key);
+        let group_name = SharedString::from(format!("md-img-grp-{key}"));
+
+        let img_el: AnyElement = if let Some(render_img) = animated {
+            if is_paused {
+                img(render_img)
+                    .max_w_full()
+                    .max_h(px(360.0))
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element()
+            } else {
+                img(render_img)
+                    .id(SharedString::from(format!("md-img-anim-{key}")))
+                    .max_w_full()
+                    .max_h(px(360.0))
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element()
+            }
+        } else {
+            img(path.clone())
+                .id(SharedString::from(format!("md-img-el-{key}")))
+                .max_w_full()
+                .max_h(px(360.0))
+                .object_fit(ObjectFit::Contain)
+                .with_fallback(|| {
+                    div()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .text_size(px(11.5))
+                        .text_color(colors::TEXT_MUTED())
+                        .child("Image unavailable")
+                        .into_any_element()
+                })
+                .into_any_element()
+        };
+
+        let path_click = path.clone();
+        let title_click = title.clone();
+        let path_menu = path.clone();
+        let title_menu = title.clone();
+
+        div()
+            .id(SharedString::from(format!("md-img-{key}")))
+            .group(group_name.clone())
+            .relative()
+            .max_w_full()
+            .rounded(px(8.0))
+            .bg(colors::BG_VOID())
+            .border_1()
+            .border_color(colors::BORDER_SUBTLE())
+            .hover(|s| s.border_color(colors::BORDER_STRONG()))
+            .overflow_hidden()
+            .cursor_pointer()
+            .flex()
+            .flex_col()
+            .items_start()
+            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                this.open_image_lightbox(path_click.clone(), title_click.clone(), None, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                    this.open_image_menu(
+                        ev.position,
+                        path_menu.clone(),
+                        title_menu.clone(),
+                        None,
+                        false,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .p(px(8.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(img_el),
+            )
+            .when(is_animated, |d| {
+                d.child(self.render_anim_pause_button(
+                    SharedString::from(format!("md-img-pause-{key}")),
+                    group_name,
+                    pause_key,
+                    is_paused,
+                    cx,
+                ))
+            })
+            .into_any_element()
+    }
+
+    fn render_anim_pause_button(
+        &self,
+        id: SharedString,
+        group_name: SharedString,
+        pause_key: String,
+        is_paused: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let glyph: AnyElement = if is_paused {
+            icon(Icon::PlayFill, 11.0, colors::TEXT_PRIMARY()).into_any_element()
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(2.5))
+                .child(div().w(px(2.5)).h(px(9.0)).rounded(px(1.0)).bg(colors::TEXT_PRIMARY()))
+                .child(div().w(px(2.5)).h(px(9.0)).rounded(px(1.0)).bg(colors::TEXT_PRIMARY()))
+                .into_any_element()
+        };
+
+        div()
+            .id(id)
+            .absolute()
+            .top(px(8.0))
+            .right(px(8.0))
+            .size(px(26.0))
+            .rounded(px(6.0))
+            .bg(colors::BG_POPOVER())
+            .border_1()
+            .border_color(colors::BORDER_STRONG())
+            .shadow_md()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .opacity(if is_paused { 1.0 } else { 0.0 })
+            .group_hover(group_name, |s| s.opacity(1.0))
+            .hover(|s| s.bg(colors::BG_HOVER()))
+            .tooltip(tooltip(
+                if is_paused { "Play animation" } else { "Pause animation" },
+                None,
+            ))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                if !this.paused_animations.remove(&pause_key) {
+                    this.paused_animations.insert(pause_key.clone());
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .child(glyph)
+            .into_any_element()
+    }
+
+    fn render_inline_svg(&self, key: &str, code: &str, cx: &mut Context<Self>) -> AnyElement {
+        let mut h = DefaultHasher::new();
+        0x5356_4749_u64.hash(&mut h);
+        code.hash(&mut h);
+        let cache_key = h.finish();
+
+        let state = self.svg_cache.borrow().get(&cache_key).cloned();
+        if state.is_none() {
+            self.svg_cache
+                .borrow_mut()
+                .insert(cache_key, SvgCacheEntry::Loading);
+            let svg_code = code.to_string();
+            cx.spawn(async move |this, cx| {
+                let entry = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let res = if has_smil_animation(&svg_code) {
+                            rasterize_smil_svg(&svg_code)
+                        } else {
+                            rasterize_static_svg(svg_code.as_bytes())
+                        };
+                        match res {
+                            Some(img) => SvgCacheEntry::Ready(img),
+                            None => SvgCacheEntry::Failed,
+                        }
+                    })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    let mut cache = app.svg_cache.borrow_mut();
+                    if cache.len() > 64 {
+                        cache.clear();
+                    }
+                    cache.insert(cache_key, entry);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+
+        let is_animated = matches!(&state, Some(SvgCacheEntry::Ready(r)) if r.frame_count() > 1);
+        let pause_key = format!("svg:{key}");
+        let is_paused = is_animated && self.paused_animations.contains(&pause_key);
+        let group_name = SharedString::from(format!("md-svg-grp-{key}"));
+
+        let body: AnyElement = match state {
+            Some(SvgCacheEntry::Ready(render_img)) => {
+                if is_paused {
+                    img(render_img)
+                        .max_w_full()
+                        .max_h(px(360.0))
+                        .object_fit(ObjectFit::Contain)
+                        .into_any_element()
+                } else {
+                    img(render_img)
+                        .id(SharedString::from(format!("md-svg-el-{key}")))
+                        .max_w_full()
+                        .max_h(px(360.0))
+                        .object_fit(ObjectFit::Contain)
+                        .into_any_element()
+                }
+            }
+            Some(SvgCacheEntry::Failed) => div()
+                .px(px(12.0))
+                .py(px(8.0))
+                .text_size(px(11.5))
+                .text_color(colors::TEXT_MUTED())
+                .child("Unable to render inline SVG")
+                .into_any_element(),
+            _ => div()
+                .px(px(12.0))
+                .py(px(10.0))
+                .text_size(px(11.5))
+                .text_color(colors::TEXT_MUTED())
+                .child("Rendering SVG…")
+                .into_any_element(),
+        };
+
+        div()
+            .id(SharedString::from(format!("md-svg-{key}")))
+            .group(group_name.clone())
+            .relative()
+            .max_w_full()
+            .rounded(px(8.0))
+            .bg(colors::BG_VOID())
+            .border_1()
+            .border_color(colors::BORDER_SUBTLE())
+            .overflow_hidden()
+            .p(px(8.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(body)
+            .when(is_animated, |d| {
+                d.child(self.render_anim_pause_button(
+                    SharedString::from(format!("md-svg-pause-{key}")),
+                    group_name,
+                    pause_key,
+                    is_paused,
+                    cx,
+                ))
+            })
+            .into_any_element()
     }
 
     fn render_code_block(&self, session_id: &str, key: String, group: u8, lang: &str, code: &str, cx: &mut Context<Self>) -> AnyElement {
@@ -2932,12 +3406,17 @@ impl TeaCodeApp {
         let path_for_pin = section.display_path.clone();
         let content_for_copy = section.content.clone();
         let is_pinned = self.popout_section_path.as_deref() == Some(section.display_path.as_str()) || section.pinned;
+        let is_highlighted = !is_popout && self.highlighted_section.as_deref() == Some(section.id.as_str());
         let where_ = if is_popout { "pop" } else { "main" };
         let group_name = SharedString::from(format!("sec-{}-{}", where_, section.id));
         let key_prefix = format!("{}sec:{}", if is_popout { "pop:" } else { "" }, section.id);
         let group = if is_popout { GROUP_POPOUT } else { GROUP_CHAT };
         let sec_for_menu = section.clone();
         let (agent, agent_label) = self.section_author(section);
+        let bounds_map = self.section_bounds.clone();
+        let pending_scroll = self.pending_scroll_section.clone();
+        let scroll_handle = self.chat_scroll.clone();
+        let sec_id_for_bounds = section.id.clone();
 
         div()
             .id(SharedString::from(format!("card-{}-{}", where_, section.id)))
@@ -2950,10 +3429,41 @@ impl TeaCodeApp {
             .rounded(px(10.0))
             .bg(colors::BG_ELEVATED())
             .border_1()
-            .border_color(if is_pinned { tint(colors::ACCENT_AMBER(), 0.35) } else { colors::BORDER_SUBTLE() })
+            .border_color(if is_highlighted {
+                colors::ACCENT_BLUE()
+            } else if is_pinned {
+                tint(colors::ACCENT_AMBER(), 0.35)
+            } else {
+                colors::BORDER_SUBTLE()
+            })
             .flex()
             .flex_col()
             .gap(px(10.0))
+            .when(!is_popout, |d| {
+                d.child(
+                    canvas(
+                        move |bounds, _window, _cx| {
+                            bounds_map.borrow_mut().insert(sec_id_for_bounds.clone(), bounds);
+                            let should_jump = pending_scroll.borrow().as_deref()
+                                == Some(sec_id_for_bounds.as_str());
+                            if should_jump {
+                                let scroll_bounds = scroll_handle.bounds();
+                                if scroll_bounds.size.height > px(0.0) {
+                                    let off = scroll_handle.offset();
+                                    let max_y = scroll_handle.max_offset().height;
+                                    let content_y = bounds.origin.y - scroll_bounds.origin.y - off.y;
+                                    let target_y = -(content_y - px(16.0)).clamp(px(0.0), max_y);
+                                    scroll_handle.set_offset(point(off.x, target_y));
+                                    *pending_scroll.borrow_mut() = None;
+                                }
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .w_full()
+                    .h_0(),
+                )
+            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
@@ -5611,14 +6121,27 @@ impl TeaCodeApp {
                                 }),
                             )
                             .on_click(|_, _, cx| cx.stop_propagation())
-                            .child(
-                                img(path_for_img)
-                                    .w(px(disp_w))
-                                    .h(px(disp_h))
-                                    .object_fit(ObjectFit::Contain)
-                                    .rounded(px(6.0))
-                                    .shadow_lg(),
-                            ),
+                            .child({
+                                if let Some(render_img) = self.animated_svg_for_path(&path_for_img, cx) {
+                                    img(render_img)
+                                        .id("lightbox-img-anim")
+                                        .w(px(disp_w))
+                                        .h(px(disp_h))
+                                        .object_fit(ObjectFit::Contain)
+                                        .rounded(px(6.0))
+                                        .shadow_lg()
+                                        .into_any_element()
+                                } else {
+                                    img(path_for_img)
+                                        .id("lightbox-img-el")
+                                        .w(px(disp_w))
+                                        .h(px(disp_h))
+                                        .object_fit(ObjectFit::Contain)
+                                        .rounded(px(6.0))
+                                        .shadow_lg()
+                                        .into_any_element()
+                                }
+                            }),
                     )
                     .child(
                         div()
@@ -5808,7 +6331,10 @@ impl Render for TeaCodeApp {
         let streaming_active = self.is_active_streaming();
         let streaming_sections = self.active_streaming_sections().to_vec();
         let active_thinking_nonempty = !self.active_thinking_text().trim().is_empty();
-        if at_bottom && (streaming_active || !streaming_sections.is_empty()) {
+        if at_bottom
+            && self.pending_scroll_section.borrow().is_none()
+            && (streaming_active || !streaming_sections.is_empty())
+        {
             self.chat_scroll.scroll_to_bottom();
         }
 
@@ -6317,6 +6843,109 @@ fn resolve_candidate_path(raw: &str, cwd: Option<&str>) -> PathBuf {
     }
 }
 
+fn percent_decode_url_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn strip_file_url_to_path_str(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Strip URL fragment / query
+    let no_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let no_query = no_frag.split('?').next().unwrap_or(no_frag).trim();
+    if no_query.is_empty() {
+        return None;
+    }
+    // Reject non-file web URLs
+    if let Some(scheme_end) = no_query.find("://") {
+        let scheme = &no_query[..scheme_end];
+        if !scheme.eq_ignore_ascii_case("file") {
+            return None;
+        }
+        let rest = &no_query[scheme_end + 3..];
+        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+        let decoded = percent_decode_url_path(rest);
+        // Strip leading '/' before Windows drive letter (e.g. "/C:/Users/..." -> "C:/Users/...")
+        let cleaned = if decoded.starts_with('/')
+            && decoded.as_bytes().get(2) == Some(&b':')
+            && decoded.as_bytes().get(1).is_some_and(|b| b.is_ascii_alphabetic())
+        {
+            &decoded[1..]
+        } else {
+            &decoded
+        };
+        return Some(cleaned.to_string());
+    }
+    Some(no_query.to_string())
+}
+
+fn expand_tilde_path(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+            let home_trimmed = home.trim_end_matches(&['/', '\\'][..]);
+            return format!("{home_trimmed}/{rest}");
+        }
+    }
+    raw.to_string()
+}
+
+fn normalize_path_cmp(raw: &str) -> String {
+    let expanded = expand_tilde_path(raw.trim());
+    let slashes = expanded.replace('\\', "/");
+    let trimmed = slashes.trim_end_matches('/');
+    #[cfg(target_os = "windows")]
+    {
+        trimmed.to_ascii_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        trimmed.to_string()
+    }
+}
+
+fn normalize_link_path_for_cmp(url: &str) -> Option<String> {
+    let path_str = strip_file_url_to_path_str(url)?;
+    Some(normalize_path_cmp(&path_str))
+}
+
+fn section_matches_candidate(sec: &ChatSection, candidate_cmp: &str) -> bool {
+    normalize_path_cmp(&sec.path) == candidate_cmp
+        || normalize_path_cmp(&sec.display_path) == candidate_cmp
+}
+
+fn section_filename_matches(sec: &ChatSection, candidate_cmp: &str) -> bool {
+    let check = |p: &str| {
+        let norm = normalize_path_cmp(p);
+        norm.rsplit('/').next() == Some(candidate_cmp)
+    };
+    check(&sec.path) || check(&sec.display_path)
+}
+
+fn resolve_markdown_media_path(src: &str, cwd: Option<&str>) -> Option<PathBuf> {
+    let raw = strip_file_url_to_path_str(src)?;
+    let expanded = expand_tilde_path(&raw);
+    let resolved = resolve_candidate_path(&expanded, cwd);
+    Some(resolved)
+}
+
 fn resolve_tool_image_path(tool: &ToolRunInfo, cwd: Option<&str>) -> Option<PathBuf> {
     if let Some(raw) = tool.image_path.as_deref().filter(|s| !s.trim().is_empty()) {
         return Some(resolve_candidate_path(raw, cwd));
@@ -6651,5 +7280,15 @@ mod tests {
         assert_eq!(image_format_for_path(Path::new("a.jpeg")), Some(ImageFormat::Jpeg));
         assert_eq!(image_format_for_path(Path::new("a.webp")), Some(ImageFormat::Webp));
         assert_eq!(image_format_for_path(Path::new("a.txt")), None);
+    }
+
+    #[test]
+    fn normalizes_file_urls_for_response_jump_and_markdown_media() {
+        let cmp = normalize_link_path_for_cmp("file:///C:/Users/cayde/.chat/bc2d0c34/response-00001.md#L1").unwrap();
+        assert_eq!(cmp, normalize_path_cmp("C:\\Users\\cayde\\.chat\\bc2d0c34\\response-00001.md"));
+        assert!(normalize_link_path_for_cmp("https://example.com/response-00001.md").is_none());
+
+        let svg = resolve_markdown_media_path("file:///C:/Users/cayde/.chat/cube/cube.svg", None).unwrap();
+        assert_eq!(svg, PathBuf::from("C:/Users/cayde/.chat/cube/cube.svg"));
     }
 }
