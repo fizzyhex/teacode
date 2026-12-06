@@ -7,7 +7,10 @@ use gpui::{px, svg, AssetSource, Rgba, SharedString, Styled, Svg};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
+    ArrowClockwise,
     ArrowDown,
+    ArrowLeft,
+    ArrowRight,
     At,
     Bell,
     CaretDown,
@@ -15,10 +18,13 @@ pub enum Icon {
     ChatCircle,
     Check,
     Copy,
+    Crosshair,
     Eraser,
     FilePlus,
     FileText,
     Folder,
+    Globe,
+    Link,
     MagnifyingGlass,
     PaperPlaneRightFill,
     PencilSimple,
@@ -36,7 +42,10 @@ pub enum Icon {
 impl Icon {
     pub const fn path(self) -> &'static str {
         match self {
+            Self::ArrowClockwise => "icons/arrow-clockwise.svg",
             Self::ArrowDown => "icons/arrow-down.svg",
+            Self::ArrowLeft => "icons/arrow-left.svg",
+            Self::ArrowRight => "icons/arrow-right.svg",
             Self::At => "icons/at.svg",
             Self::Bell => "icons/bell.svg",
             Self::CaretDown => "icons/caret-down.svg",
@@ -44,10 +53,13 @@ impl Icon {
             Self::ChatCircle => "icons/chat-circle.svg",
             Self::Check => "icons/check.svg",
             Self::Copy => "icons/copy.svg",
+            Self::Crosshair => "icons/crosshair.svg",
             Self::Eraser => "icons/eraser.svg",
             Self::FilePlus => "icons/file-plus.svg",
             Self::FileText => "icons/file-text.svg",
             Self::Folder => "icons/folder.svg",
+            Self::Globe => "icons/globe.svg",
+            Self::Link => "icons/link.svg",
             Self::MagnifyingGlass => "icons/magnifying-glass.svg",
             Self::PaperPlaneRightFill => "icons/paper-plane-right-fill.svg",
             Self::PencilSimple => "icons/pencil-simple.svg",
@@ -65,7 +77,10 @@ impl Icon {
 }
 
 const ALL_ICONS: &[(&str, &[u8])] = &[
+    ("icons/arrow-clockwise.svg", include_bytes!("../assets/icons/arrow-clockwise.svg")),
     ("icons/arrow-down.svg", include_bytes!("../assets/icons/arrow-down.svg")),
+    ("icons/arrow-left.svg", include_bytes!("../assets/icons/arrow-left.svg")),
+    ("icons/arrow-right.svg", include_bytes!("../assets/icons/arrow-right.svg")),
     ("icons/at.svg", include_bytes!("../assets/icons/at.svg")),
     ("icons/bell.svg", include_bytes!("../assets/icons/bell.svg")),
     ("icons/caret-down.svg", include_bytes!("../assets/icons/caret-down.svg")),
@@ -73,10 +88,13 @@ const ALL_ICONS: &[(&str, &[u8])] = &[
     ("icons/chat-circle.svg", include_bytes!("../assets/icons/chat-circle.svg")),
     ("icons/check.svg", include_bytes!("../assets/icons/check.svg")),
     ("icons/copy.svg", include_bytes!("../assets/icons/copy.svg")),
+    ("icons/crosshair.svg", include_bytes!("../assets/icons/crosshair.svg")),
     ("icons/eraser.svg", include_bytes!("../assets/icons/eraser.svg")),
     ("icons/file-plus.svg", include_bytes!("../assets/icons/file-plus.svg")),
     ("icons/file-text.svg", include_bytes!("../assets/icons/file-text.svg")),
     ("icons/folder.svg", include_bytes!("../assets/icons/folder.svg")),
+    ("icons/globe.svg", include_bytes!("../assets/icons/globe.svg")),
+    ("icons/link.svg", include_bytes!("../assets/icons/link.svg")),
     ("icons/magnifying-glass.svg", include_bytes!("../assets/icons/magnifying-glass.svg")),
     (
         "icons/paper-plane-right-fill.svg",

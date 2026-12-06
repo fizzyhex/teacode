@@ -67,7 +67,7 @@ pub fn scrollbar(handle: ScrollHandle, state: ScrollbarState) -> impl IntoElemen
     canvas(
         |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
         move |bounds, hitbox, window, _cx| {
-            let max = handle.max_offset().height;
+            let max = handle.max_offset().y;
             if max <= px(1.) {
                 return;
             }

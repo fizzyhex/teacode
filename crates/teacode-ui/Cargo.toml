@@ -7,7 +7,9 @@ description = "Native GPUI desktop client for the teacode agent harness"
 [dependencies]
 anyhow = "1"
 futures-util = "0.3"
-gpui = "0.2.2"
+gpui = { package = "gpui-kit", version = "0.12.0", default-features = false, features = ["gpui-pre", "x11"] }
+gpui-webview = { version = "0.12.0", features = ["inspector"] }
+wry = "0.57.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 raw-window-handle = "0.6"
 resvg = "0.45"
@@ -24,3 +26,7 @@ tree-sitter-json = "0.24"
 tree-sitter-md = "0.5"
 tree-sitter-rust = "0.24"
 tree-sitter-typescript = "0.23"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = ["Win32_System_Com", "Win32_System_Com_StructuredStorage"] }
+webview2-com = "0.39"

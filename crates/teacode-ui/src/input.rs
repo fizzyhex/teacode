@@ -28,6 +28,8 @@ pub enum TextInputEvent {
     MediaPasted(Vec<PastedMedia>),
     /// An inline media token (e.g. `[image #1]`) was clicked.
     MediaClicked { name: String },
+    /// An inline Tab ID token (e.g. `s-abc:browser:b-1`) was clicked.
+    TabLinkClicked { tab_id: String },
     ContextMenu(Point<Pixels>),
 }
 
@@ -660,7 +662,7 @@ impl TextInput {
     }
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         let ix = self.index_for_mouse(ev.position);
         match ev.button {
             MouseButton::Left => {
@@ -688,6 +690,13 @@ impl TextInput {
                                     .find(|(r, _)| ix >= r.start && ix < r.end);
                                 if let Some((_, name)) = media_hit {
                                     cx.emit(TextInputEvent::MediaClicked { name });
+                                } else {
+                                    let tab_hit = tab_id_ranges(&self.ed.text)
+                                        .into_iter()
+                                        .find(|(r, _)| ix >= r.start && ix < r.end);
+                                    if let Some((_, tab_id)) = tab_hit {
+                                        cx.emit(TextInputEvent::TabLinkClicked { tab_id });
+                                    }
                                 }
                             }
                         }
@@ -878,13 +887,6 @@ struct InputElement {
 
 type Measured = Rc<RefCell<Option<Shaped>>>;
 
-impl IntoElement for InputElement {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for InputElement {
     type RequestLayoutState = Measured;
     type PrepaintState = Option<Rc<TextLines>>;
@@ -934,6 +936,20 @@ impl Element for InputElement {
                             color: Some(colors::ACCENT_GREEN().into()),
                             background: Some(pill_bg(colors::ACCENT_GREEN()).into()),
                             weight: Some(FontWeight::SEMIBOLD),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+            for (r, _) in tab_id_ranges(&input.ed.text) {
+                if !spans.iter().any(|(er, _)| er.start < r.end && r.start < er.end) {
+                    spans.push((
+                        r,
+                        SpanStyle {
+                            color: Some(colors::ACCENT_BLUE().into()),
+                            background: Some(pill_bg(colors::ACCENT_BLUE()).into()),
+                            weight: Some(FontWeight::SEMIBOLD),
+                            underline: true,
                             ..Default::default()
                         },
                     ));
@@ -1039,6 +1055,34 @@ impl Element for InputElement {
             window.paint_quad(fill(Bounds::new(point(p.x, p.y + px(2.)), size(px(1.5), lines.line_height - px(4.))), caret));
         }
     }
+}
+
+/// Finds all teacode Tab IDs (`<session>:chat`, `<session>:sub:<id>`, `<session>:term:<id>`,
+/// `<session>:browser:<id>`) in `text`.
+pub fn tab_id_ranges(text: &str) -> Vec<(Range<usize>, String)> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let is_id_char = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+        if is_id_char(bytes[i]) {
+            let prev_ok = i == 0 || (!is_id_char(bytes[i - 1]) && bytes[i - 1] != b':' && bytes[i - 1] != b'/');
+            if prev_ok {
+                let mut end = i;
+                while end < bytes.len() && (is_id_char(bytes[end]) || bytes[end] == b':') {
+                    end += 1;
+                }
+                let candidate = &text[i..end];
+                if crate::markdown::is_tab_id(candidate) {
+                    out.push((i..end, candidate.to_string()));
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i += text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1152,5 +1196,14 @@ mod tests {
         assert_eq!(ranges[0].1, "image #1");
         assert_eq!(&t[ranges[1].0.clone()], "[video #1]");
         assert_eq!(ranges[1].1, "video #1");
+    }
+
+    #[test]
+    fn tab_ids_are_detected_inline() {
+        let t = "Look at s-abc:browser:b-1 and s-abc:term:t-2 (not https://foo:bar:baz)";
+        let ranges = tab_id_ranges(t);
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(ranges[0].1, "s-abc:browser:b-1");
+        assert_eq!(ranges[1].1, "s-abc:term:t-2");
     }
 }

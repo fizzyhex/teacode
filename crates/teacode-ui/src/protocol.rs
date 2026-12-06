@@ -287,6 +287,25 @@ pub struct SubagentDetail {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BrowserTabInfo {
+    pub id: String,
+    pub tab_id: String,
+    pub session_id: String,
+    pub title: String,
+    pub url: String,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub ephemeral: Option<bool>,
+    #[serde(default)]
+    pub paused: Option<bool>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionDetail {
     pub id: String,
     pub title: String,
@@ -307,6 +326,8 @@ pub struct SessionDetail {
     pub tools: Vec<ToolRunInfo>,
     #[serde(default)]
     pub subagents: Vec<SubagentDetail>,
+    #[serde(default)]
+    pub browsers: Vec<BrowserTabInfo>,
     pub has_interrupted_work: bool,
 }
 
@@ -458,4 +479,39 @@ pub enum DaemonEvent {
 
     #[serde(rename = "note.injected", rename_all = "camelCase")]
     NoteInjected { session_id: String, note: String },
+
+    #[serde(rename = "browser.command", rename_all = "camelCase")]
+    BrowserCommand {
+        request_id: String,
+        session_id: String,
+        #[serde(default)]
+        subagent_id: Option<String>,
+        action: String,
+        #[serde(default)]
+        tab_id: Option<String>,
+        #[serde(default)]
+        params: serde_json::Value,
+    },
+
+    #[serde(rename = "browser.updated", rename_all = "camelCase")]
+    BrowserUpdated {
+        session_id: String,
+        browser: BrowserTabInfo,
+    },
+
+    #[serde(rename = "browser.closed", rename_all = "camelCase")]
+    BrowserClosed {
+        session_id: String,
+        browser_id: String,
+        tab_id: String,
+    },
+
+    #[serde(rename = "tab.command", rename_all = "camelCase")]
+    TabCommand {
+        request_id: String,
+        session_id: String,
+        action: String,
+        #[serde(default)]
+        tab_id: Option<String>,
+    },
 }

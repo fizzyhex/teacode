@@ -81,6 +81,8 @@ fn format_to_mime_and_ext(fmt: ImageFormat) -> (&'static str, &'static str) {
         ImageFormat::Svg => ("image/svg+xml", "svg"),
         ImageFormat::Bmp => ("image/bmp", "bmp"),
         ImageFormat::Tiff => ("image/tiff", "tiff"),
+        ImageFormat::Ico => ("image/x-icon", "ico"),
+        ImageFormat::Pnm => ("image/x-portable-anymap", "pnm"),
     }
 }
 

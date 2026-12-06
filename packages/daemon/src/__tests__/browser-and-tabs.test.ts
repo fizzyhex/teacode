@@ -1,0 +1,280 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { SessionStore } from "../storage/session-store.ts";
+import { extractLinkedTabIds, SessionEngine } from "../engine/session-engine.ts";
+import { DaemonRpcServer } from "../server/rpc-server.ts";
+import { BROWSER_HELP, TAB_HELP } from "../context/system-prompt.ts";
+
+let tempDirs: string[] = [];
+let servers: DaemonRpcServer[] = [];
+let engines: SessionEngine[] = [];
+
+async function makeTempDir(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "teacode-browser-test-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  for (const s of servers) await s.stop();
+  servers = [];
+  for (const e of engines) await e.shutdown();
+  engines = [];
+  for (const d of tempDirs) await rm(d, { recursive: true, force: true });
+  tempDirs = [];
+});
+
+function makeStore(root: string): SessionStore {
+  return new SessionStore({
+    chatRoot: join(root, "chat"),
+    tmpRoot: join(root, "tmp"),
+    sessionsRoot: join(root, "sessions"),
+  });
+}
+
+describe("Tab ID extraction & lazy help inlining", () => {
+  test("extractLinkedTabIds recognizes chat, sub, term, and browser tab IDs", () => {
+    const refs = extractLinkedTabIds(
+      "Check s-1234abcd:browser:b-1111, also look at `s-1234abcd:term:t-2222` and [sub](s-1234abcd:sub:sub-3333) or s-1234abcd:chat.",
+    );
+    expect(refs.map((r) => r.tabId)).toEqual([
+      "s-1234abcd:browser:b-1111",
+      "s-1234abcd:term:t-2222",
+      "s-1234abcd:sub:sub-3333",
+      "s-1234abcd:chat",
+    ]);
+    expect(refs.map((r) => r.kind)).toEqual(["browser", "term", "sub", "chat"]);
+  });
+
+  test("inlines tab and browser CLI help once when user links a browser tab, and emits user navigation notes", async () => {
+    const root = await makeTempDir();
+    const store = makeStore(root);
+    const engine = new SessionEngine({ store });
+    engines.push(engine);
+
+    const session = await engine.createSession({ title: "Browser collab" });
+    const tabId = `${session.id}:browser:b-abc123`;
+    await engine.handleBrowserOpened(session.id, {
+      id: "b-abc123",
+      tabId,
+      sessionId: session.id,
+      title: "Local Dev",
+      url: "http://localhost:3000",
+      createdAt: new Date().toISOString(),
+    });
+
+    // Stub runAgentLoop so sendMessage doesn't call external providers
+    (engine as unknown as { runAgentLoop: () => Promise<void> }).runAgentLoop = async () => {};
+
+    await engine.sendMessage({
+      sessionId: session.id,
+      text: `Please inspect ${tabId} and check the login form.`,
+    });
+
+    const log1 = await store.readLog(session.id);
+    const firstUser = log1.find((e) => e.type === "user");
+    expect(firstUser && firstUser.type === "user" ? firstUser.agentText : "").toContain(TAB_HELP);
+    expect(firstUser && firstUser.type === "user" ? firstUser.agentText : "").toContain(BROWSER_HELP);
+    expect(firstUser && firstUser.type === "user" ? firstUser.agentText : "").toContain(
+      `Linked browser tab ${tabId}: "Local Dev" (http://localhost:3000)`,
+    );
+
+    // Second message linking the same tab should NOT re-inline the full help
+    await engine.sendMessage({
+      sessionId: session.id,
+      text: `Now check ${tabId} again.`,
+    });
+    const log2 = await store.readLog(session.id);
+    const userEntries = log2.filter((e) => e.type === "user");
+    expect(userEntries.length).toBe(2);
+    const secondText = userEntries[1]!.type === "user" ? userEntries[1]!.agentText ?? "" : "";
+    expect(secondText).not.toContain(BROWSER_HELP);
+    expect(secondText).not.toContain(TAB_HELP);
+    expect(secondText).toContain(`Linked browser tab ${tabId}`);
+
+    // User navigation emits a <note>
+    await engine.handleBrowserStateChanged({
+      sessionId: session.id,
+      browserId: "b-abc123",
+      url: "http://localhost:3000/dashboard",
+      title: "Dashboard",
+      userNavigated: true,
+    });
+    const log3 = await store.readLog(session.id);
+    const navNote = log3.find((e) => e.type === "note" && e.note.includes("/dashboard"));
+    expect(navNote).toBeDefined();
+  });
+});
+
+describe("Browser & Tab CLI <-> Daemon <-> UI RPC bridge", () => {
+  test("tc browser new/page/exec/move/input/capture/resize/logs and tc tab list/focus/close round-trip cleanly", async () => {
+    const root = await makeTempDir();
+    const store = makeStore(root);
+    const engine = new SessionEngine({ store });
+    engines.push(engine);
+    const server = new DaemonRpcServer(engine, { port: 0 });
+    servers.push(server);
+    const { port, url } = server.start();
+
+    const session = await engine.createSession({ title: "Browser E2E" });
+    const seenCommands: Array<{ type: string; action: string; params?: Record<string, unknown>; tabId?: string }> = [];
+
+    // Mock GPUI UI client over WebSocket
+    const ws = new WebSocket(url);
+    await new Promise<void>((resolve, reject) => {
+      ws.addEventListener("open", () => resolve());
+      ws.addEventListener("error", (e) => reject(e));
+    });
+
+    const browserId = "b-99990000";
+    const browserTabId = `${session.id}:browser:${browserId}`;
+
+    ws.addEventListener("message", async (ev) => {
+      const msg = JSON.parse(String(ev.data)) as { method?: string; params?: Record<string, unknown> };
+      if (msg.method !== "event" || !msg.params) return;
+      const p = msg.params;
+      if (p.type === "browser.command") {
+        const action = String(p.action);
+        const params = (p.params ?? {}) as Record<string, unknown>;
+        seenCommands.push({ type: "browser.command", action, params, tabId: p.tabId as string | undefined });
+
+        let result: Record<string, unknown> = { output: "ok" };
+        if (action === "new") {
+          result = {
+            id: browserId,
+            tabId: browserTabId,
+            url: String(params.url ?? "about:blank"),
+            title: String(params.title ?? "Browser"),
+            output: `Opened browser tab ${browserTabId}`,
+          };
+        } else if (action === "page") {
+          result = {
+            id: browserId,
+            tabId: browserTabId,
+            url: String(params.url ?? "https://example.com"),
+            title: "Example Domain",
+            output: `200 | Example Domain | https://example.com | 1280x800`,
+          };
+        } else if (action === "exec") {
+          result = {
+            output: `[console.log] hello from page\n=> 42`,
+          };
+        } else if (action === "capture") {
+          const outPath = String(params.outPath);
+          // Write a tiny valid PNG header
+          await writeFile(outPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+          result = {
+            path: outPath,
+            mediaKind: params.video ? "video" : "image",
+            mimeType: params.video ? "video/mp4" : "image/png",
+            output: `Captured ${outPath}`,
+          };
+        } else if (action === "resize") {
+          result = {
+            id: browserId,
+            width: params.reset ? null : params.width,
+            height: params.reset ? null : params.height,
+            output: params.reset ? "Viewport reset to fit window" : `Resized to ${params.width}x${params.height}`,
+          };
+        } else {
+          result = { output: `Executed ${action}` };
+        }
+
+        ws.send(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: Math.floor(Math.random() * 100000),
+            method: "browser.commandResult",
+            params: { requestId: p.requestId, ok: true, result },
+          }),
+        );
+      } else if (p.type === "tab.command") {
+        const action = String(p.action);
+        seenCommands.push({ type: "tab.command", action, tabId: p.tabId as string | undefined });
+        ws.send(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: Math.floor(Math.random() * 100000),
+            method: "tab.commandResult",
+            params: {
+              requestId: p.requestId,
+              ok: true,
+              result: { output: `tab ${action} ok` },
+            },
+          }),
+        );
+      }
+    });
+
+    const runCli = async (args: string[], stdin?: string) => {
+      const cliPath = join(import.meta.dir, "..", "tools", "teacode-cli.ts");
+      const proc = Bun.spawn(["bun", cliPath, ...args], {
+        env: {
+          ...process.env,
+          TEACODE_DAEMON_HTTP: `http://127.0.0.1:${port}`,
+          TEACODE_SESSION_ID: session.id,
+          TEACODE_PARENT_TOOL_ID: "bash-tool-1",
+        },
+        stdin: stdin !== undefined ? new Response(stdin) : "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, code] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      return { stdout: stdout.trim(), stderr: stderr.trim(), code };
+    };
+
+    const rNew = await runCli(["browser", "new", "https://example.com"]);
+    expect(rNew.code).toBe(0);
+    expect(rNew.stdout).toContain(browserTabId);
+
+    const rPage = await runCli(["browser", "page", "https://example.com"]);
+    expect(rPage.code).toBe(0);
+    expect(rPage.stdout).toContain("Example Domain");
+
+    const rExec = await runCli(["browser", "exec", "console.log('hello'); 42"]);
+    expect(rExec.code).toBe(0);
+    expect(rExec.stdout).toContain("hello from page");
+    expect(rExec.stdout).toContain("=> 42");
+
+    const rMove = await runCli(["browser", "move", "120", "240"]);
+    expect(rMove.code).toBe(0);
+
+    const rInput = await runCli(
+      ["browser", "input", "--down", "100,200", "--wait", "50", "--up", "100,200", "--hold", "80"],
+    );
+    expect(rInput.code).toBe(0);
+
+    const rInputScript = await runCli(
+      ["browser", "input"],
+      "move 50 60\nclick 50 60 left 120\ntype hello world\nkey Enter\n",
+    );
+    expect(rInputScript.code).toBe(0);
+
+    const rResize = await runCli(["browser", "resize", "390", "844"]);
+    expect(rResize.code).toBe(0);
+    expect(rResize.stdout).toContain("390x844");
+
+    const rCapture = await runCli(["browser", "capture"]);
+    expect(rCapture.code).toBe(0);
+    expect(rCapture.stdout).toContain("attached directly to your context");
+
+    const rTabList = await runCli(["tab", "list"]);
+    expect(rTabList.code).toBe(0);
+    const rTabFocus = await runCli(["tab", "focus", browserTabId]);
+    expect(rTabFocus.code).toBe(0);
+    const rTabClose = await runCli(["tab", "close", browserTabId]);
+    expect(rTabClose.code).toBe(0);
+
+    // Browser should be removed from persisted session detail after close
+    const detail = await engine.getSession(session.id);
+    expect(detail?.browsers.length).toBe(0);
+
+    ws.close();
+  });
+});

@@ -8,7 +8,54 @@ pub enum InlineSpan {
     ScriptLink { label: String, script_path: String },
     QuotedReplyLink { label: String, reply_text: String },
     WebLink { label: String, url: String },
+    TabLink { label: String, tab_id: String },
     StreamingPending,
+}
+
+/// Returns `true` if `s` is a valid teacode Tab ID:
+/// `<session_id>:chat`, `<session_id>:sub:<id>`, `<session_id>:term:<id>`, or `<session_id>:browser:<id>`.
+pub fn is_tab_id(s: &str) -> bool {
+    let mut parts = s.split(':');
+    let Some(session) = parts.next() else { return false };
+    let Some(kind) = parts.next() else { return false };
+    if session.is_empty() || !session.bytes().all(is_tab_id_char) {
+        return false;
+    }
+    match kind {
+        "chat" => parts.next().is_none(),
+        "sub" | "term" | "browser" => {
+            let Some(target) = parts.next() else { return false };
+            !target.is_empty() && target.bytes().all(is_tab_id_char) && parts.next().is_none()
+        }
+        _ => false,
+    }
+}
+
+fn is_tab_id_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+fn match_tab_id_at(input: &str, start: usize) -> Option<usize> {
+    if start > 0 {
+        let prev = input.as_bytes()[start - 1];
+        if is_tab_id_char(prev) || prev == b':' || prev == b'/' {
+            return None;
+        }
+    }
+    let bytes = input.as_bytes();
+    let mut end = start;
+    while end < bytes.len() && (is_tab_id_char(bytes[end]) || bytes[end] == b':') {
+        end += 1;
+    }
+    if end == start {
+        return None;
+    }
+    let candidate = &input[start..end];
+    if is_tab_id(candidate) {
+        Some(end)
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -306,6 +353,16 @@ pub fn parse_inlines(input: &str, is_streaming_tail: bool) -> Vec<InlineSpan> {
                                 label,
                                 script_path: target.to_string(),
                             }
+                        } else if let Some(stripped) = target.strip_prefix("tab:") {
+                            InlineSpan::TabLink {
+                                label,
+                                tab_id: stripped.to_string(),
+                            }
+                        } else if is_tab_id(target) {
+                            InlineSpan::TabLink {
+                                label,
+                                tab_id: target.to_string(),
+                            }
                         } else {
                             InlineSpan::WebLink {
                                 label,
@@ -332,17 +389,39 @@ pub fn parse_inlines(input: &str, is_streaming_tail: bool) -> Vec<InlineSpan> {
             }
         }
 
-        // Inline code: `code`
+        // Inline code: `code` (if it's a bare Tab ID, promote to a clickable TabLink!)
         if bytes[i] == b'`' {
             if let Some(end) = input[i + 1..].find('`') {
                 flush_buf(&mut buf, &mut spans);
-                spans.push(InlineSpan::Code(input[i + 1..i + 1 + end].to_string()));
+                let code = &input[i + 1..i + 1 + end];
+                if is_tab_id(code) {
+                    spans.push(InlineSpan::TabLink {
+                        label: code.to_string(),
+                        tab_id: code.to_string(),
+                    });
+                } else {
+                    spans.push(InlineSpan::Code(code.to_string()));
+                }
                 i = i + 1 + end + 1;
                 continue;
             } else if is_streaming_tail {
                 flush_buf(&mut buf, &mut spans);
                 spans.push(InlineSpan::StreamingPending);
                 return spans;
+            }
+        }
+
+        // Bare Tab ID in prose (e.g. `s-abc123:browser:b-1234`)
+        if is_tab_id_char(bytes[i]) {
+            if let Some(end) = match_tab_id_at(input, i) {
+                flush_buf(&mut buf, &mut spans);
+                let tab_id = input[i..end].to_string();
+                spans.push(InlineSpan::TabLink {
+                    label: tab_id.clone(),
+                    tab_id,
+                });
+                i = end;
+                continue;
             }
         }
 
@@ -482,6 +561,35 @@ mod tests {
                 MdBlock::Svg {
                     code: "<svg width=\"10\" height=\"10\"><rect width=\"10\" height=\"10\"/></svg>".into(),
                 },
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_bare_code_and_markdown_tab_links() {
+        let spans = parse_inlines(
+            "Open s-123:browser:b-1 or `s-123:term:t-2` or [Preview](tab:s-123:browser:b-3).",
+            false,
+        );
+        assert_eq!(
+            spans,
+            vec![
+                InlineSpan::Text("Open ".into()),
+                InlineSpan::TabLink {
+                    label: "s-123:browser:b-1".into(),
+                    tab_id: "s-123:browser:b-1".into(),
+                },
+                InlineSpan::Text(" or ".into()),
+                InlineSpan::TabLink {
+                    label: "s-123:term:t-2".into(),
+                    tab_id: "s-123:term:t-2".into(),
+                },
+                InlineSpan::Text(" or ".into()),
+                InlineSpan::TabLink {
+                    label: "Preview".into(),
+                    tab_id: "s-123:browser:b-3".into(),
+                },
+                InlineSpan::Text(".".into()),
             ]
         );
     }

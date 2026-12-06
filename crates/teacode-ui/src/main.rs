@@ -1,5 +1,6 @@
 mod app;
 mod automation;
+mod browser;
 mod highlight;
 mod icons;
 mod input;
@@ -13,7 +14,7 @@ mod theme;
 mod util;
 mod widgets;
 
-use gpui::{px, size, AppContext, Application, Bounds, WindowBounds, WindowOptions};
+use gpui::{px, size, AppContext, Bounds, WindowBounds, WindowOptions};
 
 use crate::app::TeaCodeApp;
 
@@ -21,7 +22,7 @@ fn main() {
     let daemon_url =
         std::env::var("TEACODE_URL").unwrap_or_else(|_| "ws://127.0.0.1:4789".to_string());
 
-    Application::new().with_assets(icons::Assets).run(move |cx| {
+    gpui::application().with_assets(icons::Assets).run(move |cx| {
         let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
         let window = cx.open_window(
             WindowOptions {

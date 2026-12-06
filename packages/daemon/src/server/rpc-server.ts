@@ -143,6 +143,40 @@ export class DaemonRpcServer {
               });
               return Response.json(result, { status: result.statusCode ?? 200 });
             }
+            if (url.pathname === "/api/browser") {
+              const action = String(body.action ?? "") as
+                | "new"
+                | "page"
+                | "exec"
+                | "move"
+                | "input"
+                | "capture"
+                | "resize"
+                | "logs";
+              const result = await engine.runBrowserCommand({
+                sessionId: String(body.sessionId ?? ""),
+                subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
+                parentToolId: typeof body.parentToolId === "string" ? body.parentToolId : undefined,
+                action,
+                tabId: typeof body.tabId === "string" ? body.tabId : undefined,
+                params:
+                  body.params && typeof body.params === "object"
+                    ? (body.params as Record<string, unknown>)
+                    : {},
+              });
+              return Response.json(result);
+            }
+            if (url.pathname === "/api/tab") {
+              const action = String(body.action ?? "") as "list" | "focus" | "close";
+              const result = await engine.runTabCommand({
+                sessionId: String(body.sessionId ?? ""),
+                subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
+                parentToolId: typeof body.parentToolId === "string" ? body.parentToolId : undefined,
+                action,
+                tabId: typeof body.tabId === "string" ? body.tabId : undefined,
+              });
+              return Response.json(result);
+            }
             return Response.json({ error: `Unknown API route: ${url.pathname}` }, { status: 404 });
           } catch (err) {
             return Response.json(
@@ -426,6 +460,32 @@ export class DaemonRpcServer {
           params.sessionId as string,
           params.instructions as string | undefined,
         );
+      case "browser.opened":
+        await this.engine.handleBrowserOpened(
+          params.sessionId as string,
+          params.browser as Parameters<SessionEngine["handleBrowserOpened"]>[1],
+        );
+        return { ok: true };
+      case "browser.stateChanged":
+        await this.engine.handleBrowserStateChanged(
+          params as Parameters<SessionEngine["handleBrowserStateChanged"]>[0],
+        );
+        return { ok: true };
+      case "browser.closed":
+        await this.engine.handleBrowserClosed(
+          params.sessionId as string,
+          params.browserId as string,
+        );
+        return { ok: true };
+      case "browser.commandResult":
+      case "tab.commandResult":
+        return {
+          ok: this.engine.resolveUiCommand(params.requestId as string, {
+            ok: Boolean(params.ok),
+            result: params.result,
+            error: typeof params.error === "string" ? params.error : undefined,
+          }),
+        };
     }
   }
 

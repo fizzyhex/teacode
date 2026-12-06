@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { access } from "node:fs/promises";
 import { basename } from "node:path";
-import { DELEGATE_HELP } from "../context/system-prompt.ts";
+import { BROWSER_HELP, DELEGATE_HELP, TAB_HELP } from "../context/system-prompt.ts";
 import {
   executeEditFile,
   executeReadFile,
@@ -50,7 +50,11 @@ Tools:
   notify [message]
       Trigger/wake the agent with a message (accepts positional text or stdin).
   delegate [--type <default|researcher>] [--model <id>] [--effort <level>] [--title <title>] [prompt]
-      Spawn a subagent in its own tab (use --type researcher for web research).${researcherSection}
+      Spawn a subagent in its own tab (use --type researcher for web research).
+  browser <new|page|exec|move|input|capture|resize|logs> [args...]
+      Open and control interactive Browser tabs.
+  tab <list|focus|close> [tab_id]
+      List, focus, or close tabs in the workspace.${researcherSection}
 
 Run \`teacode <tool> --help\` for detailed options.`;
 }
@@ -83,6 +87,8 @@ Send a markdown message to the user. Reads stdin if no positional message is giv
   notify: `Usage: teacode notify [message]
 Wake/trigger the agent with a <note> message. Reads stdin if no positional message is given.`,
   delegate: DELEGATE_HELP,
+  browser: BROWSER_HELP,
+  tab: TAB_HELP,
   web_search: `Usage: teacode web_search <query> [--limit <N>]
 Search the web (researcher-only, backed by donsetch).`,
   web_fetch: `Usage: teacode web_fetch <url> [--focus <topic>]
@@ -556,6 +562,375 @@ async function cmdWebFetch(args: string[]): Promise<void> {
   console.log(output);
 }
 
+interface BrowserInputAction {
+  kind: "move" | "click" | "down" | "up" | "type" | "key" | "scroll" | "wait";
+  x?: number;
+  y?: number;
+  button?: "left" | "right" | "middle";
+  holdMs?: number;
+  text?: string;
+  key?: string;
+  dx?: number;
+  dy?: number;
+  ms?: number;
+}
+
+function parseCoordsPair(raw: string | undefined): { x: number; y: number } | null {
+  if (!raw) return null;
+  const parts = raw.split(/[,\s]+/).filter(Boolean);
+  if (parts.length !== 2) return null;
+  const x = Number(parts[0]);
+  const y = Number(parts[1]);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  return { x, y };
+}
+
+function parseInputScript(script: string): BrowserInputAction[] {
+  const actions: BrowserInputAction[] = [];
+  for (const rawLine of script.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, "").trim();
+    if (!line) continue;
+    const spaceIdx = line.indexOf(" ");
+    const cmd = (spaceIdx >= 0 ? line.slice(0, spaceIdx) : line).toLowerCase();
+    const rest = spaceIdx >= 0 ? line.slice(spaceIdx + 1).trim() : "";
+    const toks = rest ? rest.split(/\s+/) : [];
+    switch (cmd) {
+      case "move": {
+        const x = Number(toks[0]);
+        const y = Number(toks[1]);
+        if (Number.isFinite(x) && Number.isFinite(y)) {
+          actions.push({ kind: "move", x, y });
+        }
+        break;
+      }
+      case "click":
+      case "down":
+      case "up": {
+        const action: BrowserInputAction = { kind: cmd };
+        let idx = 0;
+        if (toks.length >= 2 && Number.isFinite(Number(toks[0])) && Number.isFinite(Number(toks[1]))) {
+          action.x = Number(toks[0]);
+          action.y = Number(toks[1]);
+          idx = 2;
+        }
+        for (; idx < toks.length; idx++) {
+          const t = toks[idx]!.toLowerCase();
+          if (t === "left" || t === "right" || t === "middle") {
+            action.button = t;
+          } else if (Number.isFinite(Number(t))) {
+            action.holdMs = Number(t);
+          }
+        }
+        actions.push(action);
+        break;
+      }
+      case "type":
+        if (rest.length > 0) actions.push({ kind: "type", text: rest });
+        break;
+      case "key":
+        if (rest.length > 0) actions.push({ kind: "key", key: rest });
+        break;
+      case "scroll": {
+        const dx = Number(toks[0] ?? 0);
+        const dy = Number(toks[1] ?? 0);
+        actions.push({ kind: "scroll", dx: Number.isFinite(dx) ? dx : 0, dy: Number.isFinite(dy) ? dy : 0 });
+        break;
+      }
+      case "wait": {
+        const ms = Number(toks[0] ?? 100);
+        actions.push({ kind: "wait", ms: Number.isFinite(ms) ? ms : 100 });
+        break;
+      }
+    }
+  }
+  return actions;
+}
+
+async function cmdBrowser(args: string[]): Promise<void> {
+  const sub = args[0];
+  if (!sub || sub === "--help" || sub === "-h" || sub === "help") {
+    console.log(TOOL_HELP.browser);
+    return;
+  }
+
+  if (!DAEMON_HTTP || !SESSION_ID) {
+    throw new Error("teacode browser requires an active teacode session.");
+  }
+
+  const rest = args.slice(1);
+  if (rest.includes("--help") || rest.includes("-h")) {
+    console.log(TOOL_HELP.browser);
+    return;
+  }
+
+  let tabId: string | undefined;
+  const filtered: string[] = [];
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i]!;
+    if (a === "-t" || a === "--tab") {
+      tabId = rest[++i];
+    } else if (a.startsWith("--tab=")) {
+      tabId = a.slice("--tab=".length);
+    } else {
+      filtered.push(a);
+    }
+  }
+
+  let action: "new" | "page" | "exec" | "move" | "input" | "capture" | "resize" | "logs";
+  const params: Record<string, unknown> = {};
+
+  switch (sub) {
+    case "new": {
+      action = "new";
+      for (let i = 0; i < filtered.length; i++) {
+        const a = filtered[i]!;
+        if (a === "--title") {
+          params.title = filtered[++i];
+        } else if (a.startsWith("--title=")) {
+          params.title = a.slice("--title=".length);
+        } else if (a === "--width" || a === "-w") {
+          params.width = Number(filtered[++i]);
+        } else if (a.startsWith("--width=")) {
+          params.width = Number(a.slice("--width=".length));
+        } else if (a === "--height" || a === "-H") {
+          params.height = Number(filtered[++i]);
+        } else if (a.startsWith("--height=")) {
+          params.height = Number(a.slice("--height=".length));
+        } else if (a === "--ephemeral" || a === "--incognito") {
+          params.ephemeral = true;
+        } else if (a === "--focus") {
+          params.focus = true;
+        } else if (!params.url) {
+          params.url = a;
+        }
+      }
+      break;
+    }
+    case "page": {
+      action = "page";
+      for (let i = 0; i < filtered.length; i++) {
+        const a = filtered[i]!;
+        if (a === "--back") {
+          params.history = "back";
+        } else if (a === "--forward") {
+          params.history = "forward";
+        } else if (a === "--reload") {
+          params.history = "reload";
+        } else if (!params.url) {
+          params.url = a;
+        }
+      }
+      if (!params.url && !params.history) {
+        throw new Error("Missing URL or history flag (--back, --forward, --reload).");
+      }
+      break;
+    }
+    case "exec": {
+      action = "exec";
+      let code = filtered.join(" ").trim();
+      if (!code) {
+        const stdin = await readStdinIfPiped();
+        code = (stdin ?? "").trim();
+      }
+      if (!code) {
+        throw new Error("Missing JavaScript code. Pass as argument or pipe via stdin.");
+      }
+      params.code = code;
+      break;
+    }
+    case "move": {
+      action = "move";
+      const nums: number[] = [];
+      for (let i = 0; i < filtered.length; i++) {
+        const a = filtered[i]!;
+        if (a === "--selector" || a === "-s") {
+          params.selector = filtered[++i];
+        } else if (a.startsWith("--selector=")) {
+          params.selector = a.slice("--selector=".length);
+        } else if (a.startsWith("@") && a.length > 1) {
+          params.selector = a.slice(1);
+        } else {
+          const n = Number(a);
+          if (Number.isFinite(n)) nums.push(n);
+        }
+      }
+      if (!params.selector) {
+        if (nums.length < 2) {
+          throw new Error("Usage: tc browser move <x> <y> | tc browser move --selector <css>");
+        }
+        params.x = nums[0];
+        params.y = nums[1];
+      }
+      break;
+    }
+    case "input": {
+      action = "input";
+      const actions: BrowserInputAction[] = [];
+      let defaultButton: "left" | "right" | "middle" = "left";
+      let defaultHoldMs: number | undefined;
+      for (let i = 0; i < filtered.length; i++) {
+        const a = filtered[i]!;
+        if (a === "--button" || a === "-b") {
+          const b = (filtered[++i] ?? "left").toLowerCase();
+          if (b === "left" || b === "right" || b === "middle") defaultButton = b;
+        } else if (a.startsWith("--button=")) {
+          const b = a.slice("--button=".length).toLowerCase();
+          if (b === "left" || b === "right" || b === "middle") defaultButton = b;
+        } else if (a === "--hold") {
+          defaultHoldMs = Number(filtered[++i]);
+        } else if (a.startsWith("--hold=")) {
+          defaultHoldMs = Number(a.slice("--hold=".length));
+        } else if (a === "--click" || a === "--down" || a === "--up") {
+          const kind = a.slice(2) as "click" | "down" | "up";
+          const next = filtered[i + 1];
+          const coords = next && !next.startsWith("-") ? parseCoordsPair(next) : null;
+          if (coords) i++;
+          actions.push({
+            kind,
+            x: coords?.x,
+            y: coords?.y,
+            button: defaultButton,
+            holdMs: kind === "click" ? defaultHoldMs : undefined,
+          });
+        } else if (a === "--move") {
+          const coords = parseCoordsPair(filtered[++i]);
+          if (coords) actions.push({ kind: "move", x: coords.x, y: coords.y });
+        } else if (a === "--type") {
+          actions.push({ kind: "type", text: filtered[++i] ?? "" });
+        } else if (a.startsWith("--type=")) {
+          actions.push({ kind: "type", text: a.slice("--type=".length) });
+        } else if (a === "--key") {
+          actions.push({ kind: "key", key: filtered[++i] ?? "" });
+        } else if (a.startsWith("--key=")) {
+          actions.push({ kind: "key", key: a.slice("--key=".length) });
+        } else if (a === "--scroll") {
+          const pair = parseCoordsPair(filtered[++i]);
+          if (pair) actions.push({ kind: "scroll", dx: pair.x, dy: pair.y });
+        } else if (a === "--wait") {
+          actions.push({ kind: "wait", ms: Number(filtered[++i] ?? 100) });
+        } else if (a.startsWith("--wait=")) {
+          actions.push({ kind: "wait", ms: Number(a.slice("--wait=".length)) });
+        }
+      }
+      // Back-apply --hold / --button if specified after --click/--down/--up
+      for (const act of actions) {
+        if ((act.kind === "click" || act.kind === "down" || act.kind === "up") && !act.button) {
+          act.button = defaultButton;
+        }
+        if (act.kind === "click" && act.holdMs === undefined && defaultHoldMs !== undefined) {
+          act.holdMs = defaultHoldMs;
+        }
+      }
+      if (actions.length === 0) {
+        const stdin = await readStdinIfPiped();
+        if (stdin && stdin.trim().length > 0) {
+          actions.push(...parseInputScript(stdin));
+        }
+      }
+      if (actions.length === 0) {
+        throw new Error(
+          "No input actions provided. Pass flags (--click, --down, --up, --hold, --type, --key, --scroll, --wait) or pipe a script to stdin.",
+        );
+      }
+      params.actions = actions;
+      break;
+    }
+    case "capture": {
+      action = "capture";
+      for (let i = 0; i < filtered.length; i++) {
+        const a = filtered[i]!;
+        if (a === "--video" || a === "-v") {
+          params.video = true;
+        } else if (a === "--duration" || a === "-d") {
+          params.duration = Number(filtered[++i]);
+          params.video = true;
+        } else if (a.startsWith("--duration=")) {
+          params.duration = Number(a.slice("--duration=".length));
+          params.video = true;
+        } else if (a === "--fps") {
+          params.fps = Number(filtered[++i]);
+        } else if (a.startsWith("--fps=")) {
+          params.fps = Number(a.slice("--fps=".length));
+        } else if (a === "--grid") {
+          params.grid = true;
+        } else if (a === "--out" || a === "-o") {
+          params.outPath = filtered[++i];
+        } else if (a.startsWith("--out=")) {
+          params.outPath = a.slice("--out=".length);
+        }
+      }
+      break;
+    }
+    case "resize": {
+      action = "resize";
+      const nums: number[] = [];
+      for (const a of filtered) {
+        if (a === "--reset" || a === "reset" || a === "auto") {
+          params.reset = true;
+        } else {
+          const n = Number(a);
+          if (Number.isFinite(n) && n > 0) nums.push(Math.round(n));
+        }
+      }
+      if (!params.reset) {
+        if (nums.length < 2) {
+          throw new Error("Usage: tc browser resize <width> <height> | tc browser resize --reset");
+        }
+        params.width = nums[0];
+        params.height = nums[1];
+      }
+      break;
+    }
+    case "logs": {
+      action = "logs";
+      for (const a of filtered) {
+        if (a === "--errors" || a === "-e") params.errorsOnly = true;
+        else if (a === "--clear" || a === "-c") params.clear = true;
+      }
+      break;
+    }
+    default:
+      throw new Error(`Unknown browser subcommand: ${sub}\n\n${TOOL_HELP.browser}`);
+  }
+
+  const res = await postDaemon("/api/browser", { action, tabId, params });
+  const output = res && typeof res.output === "string" ? res.output : "";
+  if (res && res.isError) {
+    console.error(output || `browser ${action} failed`);
+    process.exit(1);
+  }
+  console.log(output);
+}
+
+async function cmdTab(args: string[]): Promise<void> {
+  const sub = args[0];
+  if (!sub || sub === "--help" || sub === "-h" || sub === "help") {
+    console.log(TOOL_HELP.tab);
+    return;
+  }
+
+  if (!DAEMON_HTTP || !SESSION_ID) {
+    throw new Error("teacode tab requires an active teacode session.");
+  }
+
+  if (sub !== "list" && sub !== "focus" && sub !== "close") {
+    throw new Error(`Unknown tab subcommand: ${sub}\n\n${TOOL_HELP.tab}`);
+  }
+
+  const tabId = args[1];
+  if ((sub === "focus" || sub === "close") && !tabId) {
+    throw new Error(`Missing <tab_id>. Usage: tc tab ${sub} <tab_id>`);
+  }
+
+  const res = await postDaemon("/api/tab", { action: sub, tabId });
+  const output = res && typeof res.output === "string" ? res.output : "";
+  if (res && res.isError) {
+    console.error(output || `tab ${sub} failed`);
+    process.exit(1);
+  }
+  console.log(output);
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const cmd = args[0];
@@ -590,6 +965,12 @@ async function main(): Promise<void> {
       break;
     case "web_fetch":
       await cmdWebFetch(rest);
+      break;
+    case "browser":
+      await cmdBrowser(rest);
+      break;
+    case "tab":
+      await cmdTab(rest);
       break;
     default:
       console.error(`Unknown teacode tool: ${cmd}\n`);
