@@ -7,6 +7,8 @@
 //!
 //! Script lines (coordinates are logical window pixels, `#` starts a comment):
 //!   wait <ms>
+//!   tick <ms>                 (like wait, but nudges the pointer in place every frame so
+//!                              animations redraw even when the window is not presentable)
 //!   move <x> <y>
 //!   click <x> <y> [left|right] [count]
 //!   drag <x1> <y1> <x2> <y2>
@@ -15,12 +17,19 @@
 //!   scroll <x> <y> <notches>  (mouse wheel; positive = up, one notch = 120)
 //!   type <text...>            (each char dispatched as a keystroke)
 //!   key <keystroke>           (gpui syntax, e.g. `enter`, `ctrl-a`, `shift-enter`)
+//!   fileenter <x> <y> <path...>  (files dragged in from outside, one path per argument)
+//!   fileover <x> <y>          (the file drag moves)
+//!   filedrop <x> <y>          (the files are released)
+//!   fileleave                 (the file drag leaves the window)
 //!   shot <path.png>
 //!   quit
 
 use std::time::Duration;
 
-use gpui::{point, px, AnyWindowHandle, AsyncApp, Keystroke, Modifiers, MouseButton, Pixels, Point};
+use gpui::{
+    point, px, AnyWindowHandle, AsyncApp, ExternalPaths, FileDropEvent, Keystroke, Modifiers,
+    MouseButton, Pixels, PlatformInput, Point,
+};
 
 pub fn spawn_if_requested(window: AnyWindowHandle, cx: &gpui::App) {
     let Ok(path) = std::env::var("TEACODE_AUTOMATION") else {
@@ -47,6 +56,16 @@ async fn run(window: AnyWindowHandle, script: String, cx: &mut AsyncApp) {
         let num = |i: usize| args.get(i).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
         match cmd {
             "wait" => sleep(cx, num(0) as u64).await,
+            "tick" => {
+                let wparam = if held.is_some() { 0x1 } else { 0 };
+                for _ in 0..(num(0) as u64 / 16).max(1) {
+                    let _ = window.update(cx, |_, w, _| {
+                        w.refresh();
+                        capture::post_mouse(w, 0x0200, wparam, mouse)
+                    });
+                    sleep(cx, 16).await;
+                }
+            }
             "move" => {
                 let to = point(px(num(0)), px(num(1)));
                 move_to(window, cx, &mut mouse, to, held, 10).await;
@@ -113,6 +132,28 @@ async fn run(window: AnyWindowHandle, script: String, cx: &mut AsyncApp) {
                 }
                 Err(e) => eprintln!("[automation] line {}: bad key: {e}", lineno + 1),
             },
+            "fileenter" | "fileover" | "filedrop" | "fileleave" => {
+                let at = point(px(num(0)), px(num(1)));
+                if cmd != "fileleave" {
+                    mouse = at;
+                }
+                let ev = match cmd {
+                    "fileenter" => FileDropEvent::Entered {
+                        position: at,
+                        paths: ExternalPaths(args.iter().skip(2).map(Into::into).collect()),
+                    },
+                    "fileover" => FileDropEvent::Pending { position: at },
+                    "filedrop" => FileDropEvent::Submit { position: at },
+                    _ => FileDropEvent::Exited,
+                };
+                let ended = matches!(ev, FileDropEvent::Submit { .. } | FileDropEvent::Exited);
+                let _ = window.update(cx, |_, w, cx| {
+                    w.dispatch_event(PlatformInput::FileDrop(ev), cx);
+                    if ended {
+                        w.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Ended), cx);
+                    }
+                });
+            }
             "shot" => {
                 sleep(cx, 120).await;
                 let path = rest.trim().to_string();
