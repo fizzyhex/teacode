@@ -1,4 +1,4 @@
-import type { MediaKind, MediaModality, ModelInfo } from "@teacode/protocol";
+import type { MediaKind, MediaModality, ModelInfo, ModelTransport } from "@teacode/protocol";
 import { formatSize } from "../tools/file-tools.ts";
 
 /**
@@ -8,11 +8,16 @@ import { formatSize } from "../tools/file-tools.ts";
 export function inferModelModalities(opts: {
   id: string;
   provider: string;
-  transport: "pi-ai" | "agy-acp";
+  transport: ModelTransport;
   agentAlias?: string;
   piInput?: readonly string[];
 }): MediaModality[] {
   const lower = `${opts.provider}/${opts.id} ${opts.agentAlias ?? ""}`.toLowerCase();
+
+  // Vendor agents open attached files with their own tools; images are the safe common ground.
+  if (opts.transport === "acp" || opts.transport === "claude-code" || opts.transport === "codex-app-server") {
+    return ["text", "image"];
+  }
 
   if (opts.transport === "agy-acp") {
     if (lower.includes("gemini") || opts.provider.toLowerCase() === "google" || opts.provider.toLowerCase() === "agy") {

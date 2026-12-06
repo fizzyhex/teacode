@@ -97,6 +97,18 @@ pub fn rasterize_static_svg(svg_bytes: &[u8]) -> Option<Arc<RenderImage>> {
     Some(Arc::new(image))
 }
 
+/// Rasterizes an SVG so its longer side is `target_px` pixels (for crisp icons and logos).
+pub fn rasterize_svg_at(svg_bytes: &[u8], target_px: u32) -> Option<Arc<RenderImage>> {
+    let tree = usvg::Tree::from_data(svg_bytes, usvg_options()).ok()?;
+    let longest = tree.size().width().max(tree.size().height());
+    if longest <= 0.0 {
+        return None;
+    }
+    let pixmap = render_svg_pixmap(svg_bytes, target_px as f32 / longest)?;
+    let buffer = pixmap_to_bgra_buffer(pixmap.width(), pixmap.height(), pixmap.take())?;
+    Some(Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(buffer), 1))))
+}
+
 /// Fast Stage-1 preview for SMIL-animated SVGs: renders only frame 0 (~15ms)
 /// so live edits / slider drags update immediately before the full loop bakes.
 pub fn rasterize_smil_first_frame(svg_text: &str) -> Option<Arc<RenderImage>> {

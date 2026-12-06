@@ -15,6 +15,7 @@ import type {
   MediaKind,
   Mention,
   ModelInfo,
+  ModelTransport,
   ReasoningLevel,
   SessionDetail,
   SessionSummary,
@@ -25,7 +26,7 @@ import type {
 import { SessionStore } from "../storage/session-store.ts";
 import { getSessionTmpDir, resolveCwd, toDisplayPath } from "../storage/paths.ts";
 import { SectionWatcher } from "../watcher/section-watcher.ts";
-import { ModelRegistry } from "../models/registry.ts";
+import { isNativeAgentTransport, ModelRegistry } from "../models/registry.ts";
 import {
   findCapableModel,
   formatUnsupportedMediaHint,
@@ -95,6 +96,8 @@ export class SessionEngine {
   constructor(opts: { store?: SessionStore; registry?: ModelRegistry; macros?: MacroRegistry; skills?: SkillRegistry } = {}) {
     this.store = opts.store ?? new SessionStore();
     this.registry = opts.registry ?? new ModelRegistry();
+    // Provider install progress, model-catalog changes and approval prompts.
+    this.registry.onEvent((event) => this.emit(event));
     this.macros = opts.macros ?? new MacroRegistry();
     this.skills = opts.skills ?? new SkillRegistry({ chatRoot: this.store.paths.chatRoot });
 
@@ -842,6 +845,8 @@ export class SessionEngine {
               })
             : this.resolveDelegateTarget(opts.sessionId, subMeta.model, subMeta.effort)
           : null);
+      const subUnavailable = resolvedSub ? this.registry.unavailableReason(resolvedSub.model) : null;
+      if (subUnavailable) throw new Error(subUnavailable);
       let agentText = this.formatAgentFacingText(opts.text, opts.mentions ?? [], mergedMentions);
       if (attachmentsBlock) {
         agentText = agentText ? `${agentText}\n\n${attachmentsBlock}` : attachmentsBlock;
@@ -985,6 +990,8 @@ export class SessionEngine {
     const resolvedPrimary = primaryMention
       ? this.registry.resolveMention(primaryMention)
       : this.registry.resolveMention();
+    const unavailable = resolvedPrimary ? this.registry.unavailableReason(resolvedPrimary.model) : null;
+    if (unavailable) throw new Error(unavailable);
     const macroApplied = await this.applyMacros(
       opts.sessionId,
       opts.text,
@@ -1058,7 +1065,7 @@ export class SessionEngine {
     sessionId: string,
     rawText: string,
     agentText: string,
-    transport?: "pi-ai" | "agy-acp",
+    transport?: ModelTransport,
     subagentId?: string,
     cwd?: string,
   ): Promise<{ agentText: string; injectedMacros?: string[] }> {
@@ -1171,6 +1178,7 @@ export class SessionEngine {
   stopSession(sessionId: string, subagentId?: string): boolean {
     const key = subagentId ? `${sessionId}:${subagentId}` : sessionId;
     const ctrl = this.activeTurns.get(key);
+    this.registry.permissions.cancelSession(sessionId, subagentId);
     if (!ctrl) return false;
     ctrl.abort();
     this.activeTurns.delete(key);
@@ -1270,9 +1278,12 @@ export class SessionEngine {
 
     if (!resolved) {
       throw new Error(
-        "No available models detected. Configure an API key (e.g. ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY) or log in to `agy`.",
+        "No available models detected. Configure an API key (e.g. ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY), log in to `agy`, or set up an agent from the model picker.",
       );
     }
+    const unavailableReason = this.registry.unavailableReason(resolved.model);
+    if (unavailableReason) throw new Error(unavailableReason);
+    const nativeAgent = isNativeAgentTransport(resolved.model.transport);
 
     const abortController = new AbortController();
     this.activeTurns.set(turnKey, abortController);
@@ -1331,8 +1342,9 @@ export class SessionEngine {
       for (let iter = 0; iter < MAX_TOOL_ITERATIONS; iter++) {
         if (abortController.signal.aborted) break;
 
-        // Auto-compact if approaching context window (parent session only)
-        if (!opts.subagentId) {
+        // Auto-compact if approaching context window (parent session only).
+        // Vendor agents manage their own context, so TeaCode leaves theirs alone.
+        if (!opts.subagentId && !nativeAgent) {
           const currentLog = await this.store.readLog(sessionId);
           const plan = planCompaction(currentLog, resolved.model.contextWindow);
           if (plan.shouldCompact) {
@@ -1499,6 +1511,11 @@ export class SessionEngine {
                 logPath: logDisplayPath,
                 imagePath: resolvedImagePath,
                 exitCode: chunk.exitCode,
+                path: chunk.path,
+                diff: chunk.diff,
+                addedLines: chunk.addedLines,
+                removedLines: chunk.removedLines,
+                detail: chunk.detail,
                 startedAt: new Date().toISOString(),
               };
               ext = { info, logPath, emittedOutputLen: 0, finished: false };
@@ -1510,6 +1527,14 @@ export class SessionEngine {
               if (chunk.command) ext.info.command = chunk.command;
               if (resolvedImagePath && !ext.info.imagePath) ext.info.imagePath = resolvedImagePath;
               if (chunk.exitCode !== undefined) ext.info.exitCode = chunk.exitCode;
+              if (chunk.path) ext.info.path = chunk.path;
+              if (chunk.diff) {
+                ext.info.diff = chunk.diff;
+                ext.info.addedLines = chunk.addedLines;
+                ext.info.removedLines = chunk.removedLines;
+              }
+              if (chunk.detail) ext.info.detail = chunk.detail;
+              if (chunk.name && chunk.name !== ext.info.tool) ext.info.tool = chunk.name;
             }
 
             if (chunk.output && chunk.output.length > ext.emittedOutputLen) {

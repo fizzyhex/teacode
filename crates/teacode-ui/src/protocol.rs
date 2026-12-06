@@ -131,6 +131,11 @@ pub struct ModelInfo {
     #[serde(default)]
     pub input_modalities: Vec<MediaModality>,
     pub usage_limits: Option<Vec<UsageLimit>>,
+    /// A setup row for a provider that isn't installed or signed in yet.
+    #[serde(default)]
+    pub placeholder: bool,
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 impl ModelInfo {
@@ -374,6 +379,201 @@ pub struct SessionDetail {
     pub has_interrupted_work: bool,
 }
 
+// ---- Native agent providers -------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderStatus {
+    Checking,
+    Ready,
+    NotInstalled,
+    NeedsLogin,
+    Outdated,
+    Installing,
+    Error,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderInstallPhase {
+    Queued,
+    Resolving,
+    Downloading,
+    Verifying,
+    Extracting,
+    Installing,
+    Finalizing,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+impl ProviderInstallPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Queued => "Queued",
+            Self::Resolving => "Resolving",
+            Self::Downloading => "Downloading",
+            Self::Verifying => "Verifying",
+            Self::Extracting => "Extracting",
+            Self::Installing => "Installing",
+            Self::Finalizing => "Finishing up",
+            Self::Succeeded => "Installed",
+            Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Succeeded | Self::Failed | Self::Cancelled)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderInstallProgress {
+    pub phase: ProviderInstallPhase,
+    #[serde(default)]
+    pub downloaded_bytes: Option<u64>,
+    #[serde(default)]
+    pub total_bytes: Option<u64>,
+    #[serde(default)]
+    pub percent: Option<f64>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub log: Vec<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    pub started_at: String,
+    #[serde(default)]
+    pub finished_at: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl ProviderInstallProgress {
+    /// 0..=1 when progress is measurable.
+    pub fn fraction(&self) -> Option<f32> {
+        if let (Some(done), Some(total)) = (self.downloaded_bytes, self.total_bytes) {
+            if total > 0 {
+                return Some((done as f64 / total as f64).clamp(0.0, 1.0) as f32);
+            }
+        }
+        self.percent.map(|p| (p / 100.0).clamp(0.0, 1.0) as f32)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderInstallOption {
+    pub kind: String,
+    pub label: String,
+    pub scope: String,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub blocked_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderAuthMethod {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderLogin {
+    pub command: String,
+    pub shell: String,
+    #[serde(default)]
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderInfo {
+    pub id: String,
+    pub display_name: String,
+    pub vendor: String,
+    pub description: String,
+    pub homepage: String,
+    pub logo: String,
+    pub brand_color: String,
+    pub agent_alias: String,
+    pub protocol: String,
+    pub status: ProviderStatus,
+    #[serde(default)]
+    pub status_detail: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub min_version: Option<String>,
+    #[serde(default)]
+    pub latest_version: Option<String>,
+    #[serde(default)]
+    pub binary_path: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub install: Option<ProviderInstallOption>,
+    #[serde(default)]
+    pub login: Option<ProviderLogin>,
+    #[serde(default)]
+    pub auth_methods: Vec<ProviderAuthMethod>,
+    #[serde(default)]
+    pub progress: Option<ProviderInstallProgress>,
+    #[serde(default)]
+    pub model_count: u32,
+    #[serde(default)]
+    pub usage_limits: Option<Vec<UsageLimit>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionOptionKind {
+    AllowOnce,
+    AllowAlways,
+    RejectOnce,
+    RejectAlways,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionOption {
+    pub option_id: String,
+    pub name: String,
+    pub kind: PermissionOptionKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionRequest {
+    pub request_id: String,
+    pub session_id: String,
+    #[serde(default)]
+    pub subagent_id: Option<String>,
+    pub provider_id: String,
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub diff: Option<String>,
+    pub options: Vec<PermissionOption>,
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type")]
 pub enum DaemonEvent {
@@ -574,6 +774,26 @@ pub enum DaemonEvent {
         session_id: String,
         browser_id: String,
         tab_id: String,
+    },
+
+    #[serde(rename = "provider.updated")]
+    ProviderUpdated { provider: ProviderInfo },
+
+    #[serde(rename = "models.updated")]
+    ModelsUpdated { models: Vec<ModelInfo> },
+
+    #[serde(rename = "permission.requested", rename_all = "camelCase")]
+    PermissionRequested {
+        session_id: String,
+        request: PermissionRequest,
+    },
+
+    #[serde(rename = "permission.resolved", rename_all = "camelCase")]
+    PermissionResolved {
+        session_id: String,
+        request_id: String,
+        #[serde(default)]
+        option_id: Option<String>,
     },
 
     #[serde(rename = "tab.command", rename_all = "camelCase")]

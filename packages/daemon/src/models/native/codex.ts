@@ -1,0 +1,642 @@
+import { randomUUID } from "node:crypto";
+import { isAbsolute, resolve } from "node:path";
+import type { ModelInfo, PermissionOption, ReasoningLevel, UsageLimit } from "@teacode/protocol";
+import type { ProviderSpec } from "../../providers/catalog.ts";
+import { resolveCwd } from "../../storage/paths.ts";
+import { inferModelModalities } from "../modalities.ts";
+import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "../types.ts";
+import {
+  buildDiff,
+  ChunkQueue,
+  countDiffLines,
+  isTeacodeBashTool,
+  NATIVE_AGENT_INSTRUCTIONS,
+  NativeSessionBindings,
+  oneLine,
+  promptForTurn,
+  reasoningFromVendor,
+  teacodeMcpServer,
+} from "./common.ts";
+import { JsonRpcPeer, RpcError, lastLines } from "./jsonl-process.ts";
+import type { PermissionBroker } from "./permissions.ts";
+
+const REASONING_ORDER: ReasoningLevel[] = ["none", "low", "medium", "high", "xhigh"];
+
+/** Codex's own "Auto" preset: edits inside the workspace freely, asks before anything else. */
+const THREAD_POLICY = { approvalPolicy: "on-request", sandbox: "workspace-write", approvalsReviewer: "user" } as const;
+
+interface CodexModelRow {
+  id?: string;
+  model?: string;
+  displayName?: string;
+  description?: string;
+  isDefault?: boolean;
+  hidden?: boolean;
+  defaultReasoningEffort?: string;
+  supportedReasoningEfforts?: Array<{ reasoningEffort?: string }>;
+}
+
+export interface CodexProbeResult {
+  models: ModelInfo[];
+  signedIn: boolean;
+  account?: { email?: string; plan?: string };
+  usageLimits: UsageLimit[];
+  version?: string;
+}
+
+/** TeaCode level -> Codex effort id, per model. */
+const effortMaps = new Map<string, Map<ReasoningLevel, string>>();
+
+export function codexModelsFromRows(spec: ProviderSpec, rows: CodexModelRow[]): ModelInfo[] {
+  const visible = rows.filter((r) => !r.hidden && (r.model || r.id));
+  visible.sort((a, b) => Number(Boolean(b.isDefault)) - Number(Boolean(a.isDefault)));
+  return visible.map((r) => {
+    const id = (r.model || r.id)!;
+    const map = new Map<ReasoningLevel, string>();
+    for (const e of r.supportedReasoningEfforts ?? []) {
+      if (!e.reasoningEffort) continue;
+      const lvl = reasoningFromVendor(e.reasoningEffort);
+      if (lvl && !map.has(lvl)) map.set(lvl, e.reasoningEffort);
+    }
+    effortMaps.set(id, map);
+    const levels = REASONING_ORDER.filter((l) => map.has(l));
+    const def = r.defaultReasoningEffort ? reasoningFromVendor(r.defaultReasoningEffort) : null;
+    return {
+      id,
+      provider: spec.id,
+      transport: "codex-app-server" as const,
+      displayName: r.displayName || id,
+      agentAlias: spec.agentAlias,
+      contextWindow: spec.contextWindow ?? 272_000,
+      supportsReasoning: levels.length > 0,
+      defaultReasoning: def && map.has(def) ? def : levels.includes("medium") ? "medium" : (levels[0] ?? "none"),
+      supportedReasoningLevels: levels,
+      supportsPromptCache: true,
+      inputModalities: inferModelModalities({ id, provider: "openai", transport: "codex-app-server", agentAlias: "GPT" }),
+      description: r.description,
+    };
+  });
+}
+
+/** Maps Codex rate-limit windows onto TeaCode usage bars. */
+export function codexUsageLimits(rateLimits: Record<string, unknown> | undefined): UsageLimit[] {
+  if (!rateLimits) return [];
+  const out: UsageLimit[] = [];
+  for (const key of ["primary", "secondary"]) {
+    const w = rateLimits[key] as { usedPercent?: number; windowDurationMins?: number; resetsAt?: number } | undefined;
+    if (!w || typeof w.usedPercent !== "number") continue;
+    const mins = w.windowDurationMins ?? 0;
+    const label = Math.abs(mins - 300) <= 1 ? "5-hour" : Math.abs(mins - 10080) <= 1 ? "weekly" : mins ? `${Math.round(mins / 60)}-hour` : key;
+    out.push({
+      label: `Codex · ${label}`,
+      remainingPercent: Math.max(0, Math.min(100, 100 - w.usedPercent)),
+      resetsAt: typeof w.resetsAt === "number" ? new Date(w.resetsAt * 1000).toISOString() : undefined,
+    });
+  }
+  return out;
+}
+
+interface CodexTurn {
+  threadId: string;
+  turnId?: string;
+  queue: ChunkQueue;
+  req: StreamRequest;
+  cwd: string;
+  cards: Map<string, CodexCard>;
+  limits: UsageLimit[];
+  usage?: { input: number; cached: number; output: number };
+  planId?: string;
+  errored: boolean;
+}
+
+interface CodexCard {
+  name: string;
+  title: string;
+  status: "running" | "completed" | "failed";
+  command?: string;
+  path?: string;
+  output?: string;
+  exitCode?: number | null;
+  diff?: { diff: string; addedLines: number; removedLines: number };
+}
+
+function cmdText(command: unknown): string | undefined {
+  if (typeof command === "string") return command;
+  if (Array.isArray(command)) return command.map(String).join(" ");
+  return undefined;
+}
+
+/** Describes a Codex thread item as a tool card (null for items that aren't tools). */
+export function codexItemCard(item: Record<string, unknown>, cwd: string, prev?: CodexCard): CodexCard | null {
+  const type = String(item.type ?? "");
+  const rawStatus = String(item.status ?? "inProgress");
+  const status: CodexCard["status"] = rawStatus === "inProgress" ? "running" : rawStatus === "completed" ? "completed" : "failed";
+  if (type === "commandExecution") {
+    const command = cmdText(item.command) ?? prev?.command ?? "";
+    const exitCode = typeof item.exitCode === "number" ? item.exitCode : prev?.exitCode;
+    const actions = Array.isArray(item.commandActions) ? (item.commandActions as Array<{ type?: string; path?: string; query?: string }>) : [];
+    const action = actions[0];
+    let name = "bash";
+    let title = oneLine(command) || "Run command";
+    if (action?.type === "read" && action.path) {
+      name = "read";
+      title = `Read ${action.path.split(/[\\/]/).slice(-2).join("/")}`;
+    } else if ((action?.type === "search" || action?.type === "listFiles") && actions.length === 1) {
+      name = "search";
+      title = action.type === "search" ? `Search ${oneLine(action.query ?? "", 60)}` : `List ${action.path ?? "files"}`;
+    }
+    return {
+      name,
+      title,
+      status: exitCode !== undefined && exitCode !== null && exitCode !== 0 ? "failed" : status,
+      command,
+      output: typeof item.aggregatedOutput === "string" ? item.aggregatedOutput : prev?.output,
+      exitCode,
+    };
+  }
+  if (type === "fileChange") {
+    const changes = Array.isArray(item.changes) ? (item.changes as Array<{ path?: string; diff?: string; kind?: { type?: string } }>) : [];
+    if (changes.length === 0 && prev) return { ...prev, status };
+    const diffs = changes.map((c) => {
+      const kind = c.kind?.type ?? "update";
+      const text = c.diff ?? "";
+      if (kind === "add") return buildDiff("", text);
+      if (kind === "delete") return buildDiff(text, "");
+      return { diff: text, ...countDiffLines(text) };
+    });
+    const first = changes[0]?.path;
+    const path = first ? (isAbsolute(first) ? first : resolve(cwd, first)) : prev?.path;
+    const short = path ? path.split(/[\\/]/).slice(-2).join("/") : "files";
+    return {
+      name: "edit",
+      title: changes.length > 1 ? `Edit ${changes.length} files` : `Edit ${short}`,
+      status,
+      path,
+      diff: {
+        diff: diffs.map((d) => d.diff).join("\n"),
+        addedLines: diffs.reduce((n, d) => n + d.addedLines, 0),
+        removedLines: diffs.reduce((n, d) => n + d.removedLines, 0),
+      },
+    };
+  }
+  if (type === "mcpToolCall") {
+    const server = String(item.server ?? "");
+    const tool = String(item.tool ?? "tool");
+    if (server === "teacode" || isTeacodeBashTool(`${server}__${tool}`)) return null;
+    const error = (item.error as { message?: string } | undefined)?.message;
+    return { name: tool, title: `${server} · ${tool}`, status: error ? "failed" : status, output: error };
+  }
+  if (type === "webSearch") {
+    const query = String(item.query ?? (item.action as { query?: string } | undefined)?.query ?? "");
+    return { name: "fetch", title: `Search the web: ${oneLine(query, 60)}`, status: item.action ? "completed" : status };
+  }
+  return null;
+}
+
+/** One `codex app-server` process; threads are multiplexed by id. */
+class CodexServer {
+  private peer: JsonRpcPeer | null = null;
+  private starting: Promise<void> | null = null;
+  generation = 0;
+  version?: string;
+  readonly turns = new Map<string, CodexTurn>();
+  lastLimits: UsageLimit[] = [];
+
+  constructor(
+    private readonly spec: ProviderSpec,
+    private binaryPath: string,
+    private readonly permissions: PermissionBroker,
+  ) {}
+
+  setBinary(path: string): void {
+    if (path !== this.binaryPath) {
+      this.stop();
+      this.binaryPath = path;
+    }
+  }
+
+  async start(): Promise<void> {
+    if (this.peer?.isAlive) return;
+    if (this.starting) return this.starting;
+    this.starting = (async () => {
+      this.generation++;
+      const peer = new JsonRpcPeer({
+        argv: [this.binaryPath, "app-server"],
+        cwd: resolveCwd(undefined),
+        includeJsonrpcField: false,
+        onNotification: (method, params) => this.onNotification(method, params),
+        onRequest: (method, params) => this.onRequest(method, params),
+        onExit: (_code, stderr) => {
+          if (this.peer === peer) this.peer = null;
+          for (const turn of this.turns.values()) {
+            turn.queue.push({ type: "error", message: `Codex stopped unexpectedly${stderr ? `: ${lastLines(stderr, 6)}` : ""}` });
+            turn.queue.close();
+          }
+          this.turns.clear();
+        },
+      });
+      this.peer = peer;
+      try {
+        const init = await peer.request(
+          "initialize",
+          { clientInfo: { name: "teacode", title: "TeaCode", version: "0.1.0" }, capabilities: { experimentalApi: true } },
+          60_000,
+        );
+        const ua = typeof init.userAgent === "string" ? init.userAgent : "";
+        this.version = ua.match(/\d+\.\d+\.\d+[\w.-]*/)?.[0];
+        peer.notify("initialized");
+      } catch (err) {
+        peer.kill();
+        this.peer = null;
+        throw new Error(`Codex did not start its app-server: ${err instanceof Error ? err.message : String(err)}${peer.stderr ? `\n${lastLines(peer.stderr, 6)}` : ""}`);
+      }
+    })().finally(() => {
+      this.starting = null;
+    });
+    return this.starting;
+  }
+
+  async request(method: string, params: Record<string, unknown>, timeoutMs = 30_000): Promise<Record<string, unknown>> {
+    await this.start();
+    return this.peer!.request(method, params, timeoutMs);
+  }
+
+  async probe(): Promise<CodexProbeResult> {
+    await this.start();
+    const account = await this.request("account/read", { refreshToken: false }).catch(() => ({}) as Record<string, unknown>);
+    const acct = account.account as { type?: string; email?: string; planType?: string } | null | undefined;
+    const signedIn = Boolean(acct) || account.requiresOpenaiAuth === false;
+    const rows: CodexModelRow[] = [];
+    let cursor: string | null | undefined;
+    for (let page = 0; page < 10; page++) {
+      const res = await this.request("model/list", { limit: 100, includeHidden: false, ...(cursor ? { cursor } : {}) });
+      rows.push(...((res.data as CodexModelRow[]) ?? []));
+      cursor = res.nextCursor as string | null | undefined;
+      if (!cursor) break;
+    }
+    let usageLimits: UsageLimit[] = [];
+    if (signedIn && acct?.type !== "apiKey") {
+      const limits = await this.request("account/rateLimits/read", {}, 15_000).catch(() => ({}) as Record<string, unknown>);
+      usageLimits = codexUsageLimits(limits.rateLimits as Record<string, unknown> | undefined);
+      if (usageLimits.length > 0) this.lastLimits = usageLimits;
+    }
+    return {
+      models: codexModelsFromRows(this.spec, rows),
+      signedIn,
+      account: acct ? { email: acct.email, plan: acct.planType } : undefined,
+      usageLimits,
+      version: this.version,
+    };
+  }
+
+  stop(): void {
+    this.peer?.kill();
+    this.peer = null;
+  }
+
+  private emitCard(turn: CodexTurn, id: string, card: CodexCard): void {
+    turn.queue.push({
+      type: "external_tool_update",
+      id,
+      name: card.name,
+      title: card.title,
+      status: card.status,
+      command: card.command,
+      path: card.path,
+      output: card.output,
+      exitCode: card.status === "running" ? undefined : (card.exitCode ?? (card.status === "failed" ? 1 : 0)),
+      diff: card.diff?.diff,
+      addedLines: card.diff?.addedLines,
+      removedLines: card.diff?.removedLines,
+    });
+  }
+
+  private onNotification(method: string, params: Record<string, unknown>): void {
+    if (method === "account/rateLimits/updated") {
+      const limits = codexUsageLimits(params.rateLimits as Record<string, unknown> | undefined);
+      if (limits.length > 0) this.lastLimits = limits;
+      for (const t of this.turns.values()) t.limits = limits;
+      return;
+    }
+    const threadId = typeof params.threadId === "string" ? params.threadId : "";
+    const turn = this.turns.get(threadId);
+    if (!turn) return;
+
+    switch (method) {
+      case "turn/started": {
+        const id = (params.turn as { id?: string } | undefined)?.id;
+        if (id) turn.turnId = id;
+        break;
+      }
+      case "item/agentMessage/delta":
+        if (typeof params.delta === "string") turn.queue.push({ type: "text_delta", delta: params.delta });
+        break;
+      case "item/reasoning/summaryTextDelta":
+      case "item/reasoning/textDelta":
+        if (typeof params.delta === "string") turn.queue.push({ type: "thinking_delta", delta: params.delta });
+        break;
+      case "item/reasoning/summaryPartAdded":
+        turn.queue.push({ type: "thinking_delta", delta: "\n\n" });
+        break;
+      case "item/started":
+      case "item/completed": {
+        const item = (params.item ?? {}) as Record<string, unknown>;
+        const id = String(item.id ?? "");
+        if (!id) break;
+        if (item.type === "plan" && typeof item.text === "string") {
+          turn.planId ??= `${threadId}-plan-${id}`;
+          turn.queue.push({
+            type: "external_tool_update",
+            id: turn.planId,
+            name: "plan",
+            title: "Plan",
+            status: method === "item/completed" ? "completed" : "running",
+            output: item.text,
+            exitCode: method === "item/completed" ? 0 : undefined,
+          });
+          break;
+        }
+        const card = codexItemCard(item, turn.cwd, turn.cards.get(id));
+        if (!card) break;
+        turn.cards.set(id, card);
+        this.emitCard(turn, id, card);
+        break;
+      }
+      case "item/commandExecution/outputDelta":
+      case "item/fileChange/outputDelta": {
+        const id = String(params.itemId ?? "");
+        const card = turn.cards.get(id);
+        if (!card || typeof params.delta !== "string") break;
+        card.output = (card.output ?? "") + params.delta;
+        this.emitCard(turn, id, card);
+        break;
+      }
+      case "turn/plan/updated": {
+        const plan = Array.isArray(params.plan) ? (params.plan as Array<{ step?: string; status?: string }>) : [];
+        if (plan.length === 0) break;
+        const done = plan.filter((p) => p.status === "completed").length;
+        turn.planId ??= `${threadId}-plan-${turn.turnId ?? "t"}`;
+        turn.queue.push({
+          type: "external_tool_update",
+          id: turn.planId,
+          name: "plan",
+          title: `Plan · ${done}/${plan.length} done`,
+          status: done === plan.length ? "completed" : "running",
+          output: plan
+            .map((p) => `- ${p.status === "completed" ? "[x]" : p.status === "inProgress" || p.status === "in_progress" ? "[~]" : "[ ]"} ${p.step ?? ""}`)
+            .join("\n"),
+          exitCode: done === plan.length ? 0 : undefined,
+        });
+        break;
+      }
+      case "thread/tokenUsage/updated": {
+        const usage = (params.tokenUsage as { last?: Record<string, number> } | undefined)?.last;
+        if (usage) {
+          turn.usage = {
+            input: (usage.inputTokens ?? 0) - (usage.cachedInputTokens ?? 0),
+            cached: usage.cachedInputTokens ?? 0,
+            output: (usage.outputTokens ?? 0) + (usage.reasoningOutputTokens ?? 0),
+          };
+        }
+        break;
+      }
+      case "error": {
+        if (params.willRetry) break;
+        const err = (params.error ?? {}) as { message?: string; codexErrorInfo?: unknown };
+        const info = err.codexErrorInfo;
+        const unauthorized =
+          info === "unauthorized" ||
+          (info && typeof info === "object" && JSON.stringify(info).includes("401"));
+        turn.errored = true;
+        turn.queue.push({
+          type: "error",
+          message: unauthorized
+            ? "Codex needs you to sign in. Use the setup card above the composer."
+            : (err.message ?? "Codex reported an error."),
+        });
+        break;
+      }
+      case "turn/completed": {
+        const t = (params.turn ?? {}) as { status?: string; error?: { message?: string } | null };
+        this.finishTurn(turn, t.status ?? "completed", t.error?.message);
+        break;
+      }
+    }
+  }
+
+  private finishTurn(turn: CodexTurn, status: string, error?: string): void {
+    for (const [id, card] of turn.cards) {
+      if (card.status === "running") {
+        card.status = status === "completed" ? "completed" : "failed";
+        this.emitCard(turn, id, card);
+      }
+    }
+    const u = turn.usage ?? { input: 0, cached: 0, output: 0 };
+    const totalIn = u.input + u.cached;
+    turn.queue.push({
+      type: "usage",
+      cacheStats: {
+        inputTokens: u.input,
+        outputTokens: u.output,
+        cacheReadTokens: u.cached,
+        cacheWriteTokens: 0,
+        cacheHitRate: totalIn > 0 ? u.cached / totalIn : 0,
+      },
+      usageLimits: turn.limits.length > 0 ? turn.limits : this.lastLimits.length > 0 ? this.lastLimits : undefined,
+    });
+    if (status === "failed" && !turn.errored) turn.queue.push({ type: "error", message: error ?? "Codex could not finish the turn." });
+    turn.queue.push({ type: "done", stopReason: status });
+    turn.queue.close();
+    this.turns.delete(turn.threadId);
+  }
+
+  private async onRequest(method: string, params: Record<string, unknown>): Promise<unknown> {
+    const threadId = typeof params.threadId === "string" ? params.threadId : "";
+    const turn = this.turns.get(threadId);
+    if (method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval") {
+      if (!turn) return { decision: "cancel" };
+      const isCommand = method.startsWith("item/commandExecution");
+      const available = Array.isArray(params.availableDecisions)
+        ? (params.availableDecisions as unknown[]).filter((d): d is string => typeof d === "string")
+        : ["accept", "acceptForSession", "decline", "cancel"];
+      const options: PermissionOption[] = [];
+      if (available.includes("accept")) options.push({ optionId: "accept", name: "Allow", kind: "allow_once" });
+      if (available.includes("acceptForSession")) options.push({ optionId: "acceptForSession", name: "Allow for this session", kind: "allow_always" });
+      if (available.includes("decline")) options.push({ optionId: "decline", name: "Deny", kind: "reject_once" });
+      if (options.length === 0) options.push({ optionId: "accept", name: "Allow", kind: "allow_once" }, { optionId: "decline", name: "Deny", kind: "reject_once" });
+      const itemId = String(params.itemId ?? "");
+      const card = turn.cards.get(itemId);
+      const reason = typeof params.reason === "string" ? params.reason : undefined;
+      const command = cmdText(params.command) ?? card?.command;
+      const chosen = await this.permissions.ask(
+        {
+          sessionId: turn.req.sessionId ?? "",
+          subagentId: turn.req.subagentId,
+          providerId: this.spec.id,
+          toolCallId: itemId || undefined,
+          title: reason ?? (isCommand ? `Run ${oneLine(command ?? "command", 70)}` : card?.title ?? "Apply file changes"),
+          kind: isCommand ? "execute" : "edit",
+          command: isCommand ? command : undefined,
+          path: card?.path,
+          diff: card?.diff?.diff,
+          options,
+        },
+        turn.req.signal,
+      );
+      return { decision: chosen ?? "cancel" };
+    }
+    if (method === "item/permissions/requestApproval") {
+      return { permissions: {}, scope: "turn" };
+    }
+    if (method === "mcpServer/elicitation/request") {
+      // TeaCode's own MCP server is trusted; anything else is declined rather than silently approved.
+      const meta = JSON.stringify(params._meta ?? params);
+      return meta.includes("teacode") ? { action: "accept", content: null, _meta: null } : { action: "decline", content: null, _meta: null };
+    }
+    if (method === "item/tool/requestUserInput") {
+      return { answers: {} };
+    }
+    if (method === "applyPatchApproval" || method === "execCommandApproval") {
+      return { decision: "abort" };
+    }
+    throw new RpcError(`TeaCode does not implement ${method}`, -32000);
+  }
+}
+
+export interface CodexBinarySource {
+  binaryFor(providerId: string): string;
+}
+
+/** `ModelProviderAdapter` for Codex via `codex app-server`. */
+export class CodexAppServerAdapter implements ModelProviderAdapter {
+  private server: CodexServer | null = null;
+  private readonly threads = new Map<string, { threadId: string; generation: number }>();
+  private daemonHttpUrl?: string;
+
+  constructor(
+    private readonly spec: ProviderSpec,
+    private readonly binaries: CodexBinarySource,
+    private readonly permissions: PermissionBroker,
+    private readonly bindings: NativeSessionBindings,
+  ) {}
+
+  setDaemonHttpUrl(url: string): void {
+    this.daemonHttpUrl = url;
+  }
+
+  private get srv(): CodexServer {
+    const bin = this.binaries.binaryFor(this.spec.id);
+    if (!this.server) this.server = new CodexServer(this.spec, bin, this.permissions);
+    else this.server.setBinary(bin);
+    return this.server;
+  }
+
+  probe(): Promise<CodexProbeResult> {
+    return this.srv.probe();
+  }
+
+  getUsageLimits(): UsageLimit[] {
+    return this.server ? [...this.server.lastLimits] : [];
+  }
+
+  async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+    const queue = new ChunkQueue();
+    const run = this.runTurn(req, queue).catch((err: unknown) => {
+      queue.push({ type: "error", message: err instanceof Error ? err.message : String(err) });
+      queue.close();
+    });
+    yield* queue.drain();
+    await run;
+  }
+
+  private threadConfig(req: StreamRequest): Record<string, unknown> {
+    const mcp = teacodeMcpServer(this.daemonHttpUrl, req);
+    if (!mcp) return {};
+    return {
+      [`mcp_servers.${mcp.name}.command`]: mcp.command,
+      [`mcp_servers.${mcp.name}.args`]: mcp.args,
+      [`mcp_servers.${mcp.name}.env`]: mcp.env,
+    };
+  }
+
+  private async openThread(server: CodexServer, req: StreamRequest, key: string): Promise<{ threadId: string; fresh: boolean }> {
+    const known = this.threads.get(key);
+    if (known && known.generation === server.generation) return { threadId: known.threadId, fresh: false };
+    await server.start();
+    const cwd = resolveCwd(req.cwd);
+    const config = this.threadConfig(req);
+    const bound = this.bindings.get(key, this.spec.id);
+    if (bound) {
+      try {
+        const res = await server.request("thread/resume", { threadId: bound.vendorSessionId, cwd, ...THREAD_POLICY, config, excludeTurns: true }, 60_000);
+        const threadId = (res.thread as { id?: string } | undefined)?.id ?? bound.vendorSessionId;
+        this.threads.set(key, { threadId, generation: server.generation });
+        return { threadId, fresh: false };
+      } catch {
+        // No rollout for that thread any more: start fresh with the transcript.
+      }
+    }
+    const res = await server.request(
+      "thread/start",
+      { cwd, ...THREAD_POLICY, config, developerInstructions: NATIVE_AGENT_INSTRUCTIONS, ...(req.model.id !== "default" ? { model: req.model.id } : {}) },
+      60_000,
+    );
+    const threadId = (res.thread as { id?: string } | undefined)?.id;
+    if (!threadId) throw new Error("Codex returned no thread id");
+    this.threads.set(key, { threadId, generation: server.generation });
+    this.bindings.set(key, { providerId: this.spec.id, vendorSessionId: threadId, cwd });
+    return { threadId, fresh: true };
+  }
+
+  private async runTurn(req: StreamRequest, queue: ChunkQueue): Promise<void> {
+    const server = this.srv;
+    const key = `${req.sessionKey ?? "default"}:${req.role ?? "default"}`;
+    const { threadId, fresh } = await this.openThread(server, req, key);
+    if (server.turns.has(threadId)) throw new Error("Codex is still finishing the previous turn.");
+
+    const turn: CodexTurn = {
+      threadId,
+      queue,
+      req,
+      cwd: resolveCwd(req.cwd),
+      cards: new Map(),
+      limits: [],
+      errored: false,
+    };
+    server.turns.set(threadId, turn);
+    const onAbort = () => {
+      if (turn.turnId) void server.request("turn/interrupt", { threadId, turnId: turn.turnId }, 10_000).catch(() => {});
+    };
+    req.signal?.addEventListener("abort", onAbort, { once: true });
+    queue.onClose(() => {
+      req.signal?.removeEventListener("abort", onAbort);
+      this.permissions.cancelSession(req.sessionId ?? "", req.subagentId);
+    });
+
+    const effort = req.model.supportsReasoning ? effortMaps.get(req.model.id)?.get(req.reasoning) : undefined;
+    try {
+      const res = await server.request(
+        "turn/start",
+        {
+          threadId,
+          clientUserMessageId: randomUUID(),
+          input: [{ type: "text", text: promptForTurn(req.messages, { fresh: fresh && req.messages.length > 1 }) }],
+          ...(req.model.id !== "default" ? { model: req.model.id } : {}),
+          ...(effort ? { effort } : {}),
+        },
+        60_000,
+      );
+      const id = (res.turn as { id?: string } | undefined)?.id;
+      if (id) turn.turnId = id;
+      if (req.signal?.aborted) onAbort();
+    } catch (err) {
+      server.turns.delete(threadId);
+      this.threads.delete(key);
+      throw err;
+    }
+  }
+
+  shutdown(): void {
+    this.server?.stop();
+  }
+}

@@ -1,0 +1,341 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import type { DaemonEvent } from "@teacode/protocol";
+import { AcpAgent, AcpProviderAdapter, applyToolUpdate, modelsFromControls, parseSessionControls, planMarkdown } from "../models/native/acp.ts";
+import { claudeModelsFromRows, claudeSignedIn, claudeToolCard, claudeUsageLimits } from "../models/native/claude-code.ts";
+import { codexItemCard, codexModelsFromRows, codexUsageLimits } from "../models/native/codex.ts";
+import { ChunkQueue, NativeSessionBindings, promptForTurn, reasoningFromVendor } from "../models/native/common.ts";
+import { PermissionBroker, standardPermissionOptions } from "../models/native/permissions.ts";
+import type { StreamChunk, StreamRequest } from "../models/types.ts";
+import { currentPlatformKey, getProviderSpec, PROVIDER_CATALOG, type ProviderSpec } from "../providers/catalog.ts";
+import { compareVersions, parseVersion } from "../providers/platform.ts";
+
+const tmp = mkdtempSync(join(tmpdir(), "teacode-native-"));
+afterAll(() => rmSync(tmp, { recursive: true, force: true }));
+
+const spec = (id: string): ProviderSpec => getProviderSpec(id)!;
+
+describe("provider catalog", () => {
+  test("ids, aliases and logos are unique and well-formed", () => {
+    const ids = new Set<string>();
+    const aliases = new Set<string>();
+    for (const p of PROVIDER_CATALOG) {
+      expect(ids.has(p.id)).toBe(false);
+      expect(aliases.has(p.agentAlias.toLowerCase())).toBe(false);
+      ids.add(p.id);
+      aliases.add(p.agentAlias.toLowerCase());
+      // Mentions only match [A-Za-z0-9_.-].
+      expect(p.agentAlias).toMatch(/^[A-Za-z0-9_.-]+$/);
+      expect(p.brandColor).toMatch(/^#[0-9a-fA-F]{6}$/);
+      expect(p.binaries.length).toBeGreaterThan(0);
+    }
+    expect(PROVIDER_CATALOG.length).toBeGreaterThanOrEqual(20);
+  });
+
+  test("every provider has an installer for at least one platform", () => {
+    for (const p of PROVIDER_CATALOG) expect(p.install.length).toBeGreaterThan(0);
+  });
+
+  test("platform key looks like os-arch", () => {
+    expect(currentPlatformKey()).toMatch(/^(win32|darwin|linux)-(x64|arm64)$/);
+  });
+});
+
+describe("versions", () => {
+  test("parse and compare", () => {
+    expect(parseVersion("codex-cli 0.121.3")).toBe("0.121.3");
+    expect(parseVersion("2.1.337 (Claude Code)")).toBe("2.1.337");
+    expect(compareVersions("0.120.0", "0.99.9")).toBe(1);
+    expect(compareVersions("1.2", "1.2.0")).toBe(0);
+    expect(compareVersions("1.2.0-beta", "1.2.1")).toBe(-1);
+  });
+
+  test("vendor effort names map onto TeaCode levels", () => {
+    expect(reasoningFromVendor("minimal")).toBe("none");
+    expect(reasoningFromVendor("medium")).toBe("medium");
+    expect(reasoningFromVendor("xhigh")).toBe("xhigh");
+    expect(reasoningFromVendor("banana")).toBeNull();
+  });
+});
+
+describe("ACP mapping", () => {
+  const controls = parseSessionControls({
+    configOptions: [
+      { id: "mode", category: "mode", type: "select", currentValue: "ask", options: [{ value: "ask", name: "Ask" }] },
+      {
+        id: "model",
+        category: "model",
+        type: "select",
+        currentValue: "b",
+        options: [{ group: "x", options: [{ value: "a", name: "Model A" }, { value: "b", name: "Model B", description: "fast" }] }],
+      },
+      { id: "effort", category: "thought_level", type: "select", currentValue: "high", options: [{ value: "low" }, { value: "high" }] },
+    ],
+  });
+
+  test("parses grouped model selects and effort", () => {
+    expect(controls.modelSelect?.choices.map((c) => c.value)).toEqual(["a", "b"]);
+    expect(controls.effortSelect?.id).toBe("effort");
+  });
+
+  test("current model first, effort levels carried", () => {
+    const models = modelsFromControls(spec("gemini"), controls);
+    expect(models.map((m) => m.id)).toEqual(["b", "a"]);
+    expect(models[0]!.description).toBe("fast");
+    expect(models[0]!.supportedReasoningLevels).toEqual(["low", "high"]);
+    expect(models[0]!.defaultReasoning).toBe("high");
+    expect(models[0]!.transport).toBe("acp");
+  });
+
+  test("falls back to a default row", () => {
+    const models = modelsFromControls(spec("goose"), {});
+    expect(models).toHaveLength(1);
+    expect(models[0]!.id).toBe("default");
+    expect(models[0]!.supportsReasoning).toBe(false);
+  });
+
+  test("tool updates accumulate command, output and diffs", () => {
+    let s = applyToolUpdate(undefined, { toolCallId: "1", title: "ls", kind: "execute", rawInput: { command: ["ls", "-la"] } }, "/w");
+    expect(s.name).toBe("bash");
+    expect(s.command).toBe("ls -la");
+    s = applyToolUpdate(s, { status: "completed", rawOutput: { stdout: "out", exitCode: 0 } }, "/w");
+    expect(s.status).toBe("completed");
+    expect(s.output).toBe("out");
+    expect(s.exitCode).toBe(0);
+    const e = applyToolUpdate(undefined, { kind: "edit", content: [{ type: "diff", path: "f.ts", oldText: "a\n", newText: "a\nb\n" }] }, "/w");
+    expect(e.name).toBe("edit");
+    expect(e.diff?.addedLines).toBe(1);
+    expect(e.diff?.removedLines).toBe(0);
+    expect(e.path).toBe("f.ts");
+  });
+
+  test("plan markdown", () => {
+    const p = planMarkdown([
+      { content: "a", status: "completed" },
+      { content: "b", status: "in_progress" },
+      { content: "c" },
+    ]);
+    expect(p.text).toBe("- [x] a\n- [~] b\n- [ ] c");
+    expect(p.done).toBe(1);
+    expect(p.total).toBe(3);
+  });
+});
+
+describe("Claude Code mapping", () => {
+  test("default model first, effort levels mapped, disabled dropped", () => {
+    const models = claudeModelsFromRows(spec("claude-code"), [
+      { value: "default", resolvedModel: "claude-opus-5-5" },
+      { value: "sonnet", displayName: "Sonnet", resolvedModel: "claude-sonnet-5-5", supportsEffort: true, supportedEffortLevels: ["low", "high"] },
+      { value: "opus", displayName: "Opus", resolvedModel: "claude-opus-5-5", supportsEffort: true, supportedEffortLevels: ["low", "medium", "high"] },
+      { value: "old", disabled: true },
+    ]);
+    expect(models.map((m) => m.id)).toEqual(["opus", "sonnet"]);
+    expect(models[0]!.defaultReasoning).toBe("medium");
+    expect(models[1]!.supportedReasoningLevels).toEqual(["low", "high"]);
+  });
+
+  test("sign-in detection", () => {
+    expect(claudeSignedIn(undefined)).toBe(false);
+    expect(claudeSignedIn({ apiKeySource: "none", tokenSource: "none" })).toBe(false);
+    expect(claudeSignedIn({ subscriptionType: "max" })).toBe(true);
+    expect(claudeSignedIn({ apiKeySource: "ANTHROPIC_API_KEY" })).toBe(true);
+  });
+
+  test("usage windows", () => {
+    const limits = claudeUsageLimits({ unifiedWindows: { five_hour: { utilization: 0.25, resetsAt: 1_800_000_000 } } });
+    expect(limits).toHaveLength(1);
+    expect(limits[0]!.label).toBe("Claude · 5-hour");
+    expect(limits[0]!.remainingPercent).toBe(75);
+    expect(limits[0]!.resetsAt).toBe(new Date(1_800_000_000_000).toISOString());
+  });
+
+  test("tool cards", () => {
+    const edit = claudeToolCard("Edit", { file_path: "src/a.ts", old_string: "x", new_string: "x\ny" }, "/w");
+    expect(edit.name).toBe("edit");
+    expect(edit.path).toBe(resolve("/w", "src/a.ts"));
+    expect(edit.diff?.addedLines).toBeGreaterThan(0);
+    const todo = claudeToolCard("TodoWrite", { todos: [{ content: "a", status: "completed" }, { content: "b", status: "pending" }] }, "/w");
+    expect(todo.name).toBe("plan");
+    expect(todo.title).toBe("Plan · 1/2 done");
+    expect(claudeToolCard("mcp__github__list_prs", {}, "/w").title).toBe("github · list_prs");
+  });
+});
+
+describe("Codex mapping", () => {
+  test("models: default first, hidden dropped", () => {
+    const models = codexModelsFromRows(spec("codex"), [
+      { model: "gpt-a", displayName: "A", supportedReasoningEfforts: [{ reasoningEffort: "low" }] },
+      { model: "gpt-b", displayName: "B", isDefault: true, defaultReasoningEffort: "high", supportedReasoningEfforts: [{ reasoningEffort: "medium" }, { reasoningEffort: "high" }] },
+      { model: "gpt-hidden", hidden: true },
+    ]);
+    expect(models.map((m) => m.id)).toEqual(["gpt-b", "gpt-a"]);
+    expect(models[0]!.defaultReasoning).toBe("high");
+  });
+
+  test("rate limits", () => {
+    const limits = codexUsageLimits({ primary: { usedPercent: 40, windowDurationMins: 300 }, secondary: { usedPercent: 10, windowDurationMins: 10080 } });
+    expect(limits.map((l) => [l.label, l.remainingPercent])).toEqual([
+      ["Codex · 5-hour", 60],
+      ["Codex · weekly", 90],
+    ]);
+  });
+
+  test("item cards", () => {
+    const cmd = codexItemCard({ type: "commandExecution", command: "cat x", status: "completed", exitCode: 2 }, "/w");
+    expect(cmd?.status).toBe("failed");
+    const read = codexItemCard({ type: "commandExecution", command: "cat a/b.ts", commandActions: [{ type: "read", path: "a/b.ts" }] }, "/w");
+    expect(read?.name).toBe("read");
+    const add = codexItemCard({ type: "fileChange", status: "completed", changes: [{ path: "n.ts", diff: "x\ny\n", kind: { type: "add" } }] }, "/w");
+    expect(add?.diff?.addedLines).toBe(2);
+    expect(codexItemCard({ type: "mcpToolCall", server: "teacode", tool: "bash" }, "/w")).toBeNull();
+    expect(codexItemCard({ type: "agentMessage" }, "/w")).toBeNull();
+  });
+});
+
+describe("prompt shaping", () => {
+  test("fresh sessions get context and prior turns; resumed ones only the new message", () => {
+    const messages = [
+      { role: "user" as const, content: "hi" },
+      { role: "assistant" as const, content: "hello" },
+      { role: "user" as const, content: "next" },
+    ];
+    const fresh = promptForTurn(messages, { fresh: true, instructions: "RULES" });
+    expect(fresh).toContain("<teacode_context>");
+    expect(fresh).toContain("<prior_conversation>");
+    expect(fresh.trimEnd().endsWith("next")).toBe(true);
+    expect(promptForTurn(messages, { fresh: false, instructions: "RULES" })).toBe("next");
+  });
+
+  test("chunk queue drains in order and runs close hooks", async () => {
+    const q = new ChunkQueue();
+    let closed = false;
+    q.onClose(() => (closed = true));
+    q.push({ type: "text_delta", delta: "a" });
+    setTimeout(() => {
+      q.push({ type: "text_delta", delta: "b" });
+      q.close();
+    }, 5);
+    const got: StreamChunk[] = [];
+    for await (const c of q.drain()) got.push(c);
+    expect(got.map((c) => (c.type === "text_delta" ? c.delta : ""))).toEqual(["a", "b"]);
+    expect(closed).toBe(true);
+  });
+});
+
+describe("permission broker", () => {
+  const ask = (broker: PermissionBroker, kind = "execute", signal?: AbortSignal) =>
+    broker.ask({ sessionId: "s", providerId: "p", title: "Run", kind, options: standardPermissionOptions({ allowAlways: true }) }, signal);
+
+  test("relays, resolves and remembers always-allow", async () => {
+    const broker = new PermissionBroker();
+    const events: DaemonEvent[] = [];
+    broker.onEvent((e) => events.push(e));
+    const first = ask(broker);
+    const req = broker.pending("s")[0]!;
+    expect(events[0]?.type).toBe("permission.requested");
+    expect(() => broker.respond(req.requestId, "nope")).toThrow();
+    broker.respond(req.requestId, "allow_always");
+    expect(await first).toBe("allow_always");
+    expect(events[1]?.type).toBe("permission.resolved");
+    // Remembered: no new prompt.
+    expect(await ask(broker)).toBe("allow_always");
+    expect(broker.pending()).toHaveLength(0);
+    // Different kind still asks.
+    const other = ask(broker, "edit");
+    expect(broker.pending()).toHaveLength(1);
+    broker.cancelSession("s");
+    expect(await other).toBeNull();
+  });
+
+  test("abort cancels", async () => {
+    const broker = new PermissionBroker();
+    const ac = new AbortController();
+    const p = ask(broker, "execute", ac.signal);
+    ac.abort();
+    expect(await p).toBeNull();
+    expect(broker.pending()).toHaveLength(0);
+  });
+});
+
+describe("ACP adapter end to end (mock agent)", () => {
+  const fixture = resolve(import.meta.dir, "fixtures/mock-acp-agent.ts");
+  const mockSpec: ProviderSpec = { ...spec("gemini"), id: "mock", displayName: "Mock", agentAlias: "Mock" };
+
+  function harness(env?: Record<string, string>) {
+    const agent = new AcpAgent(mockSpec, { binaryPath: process.execPath, args: [fixture], env });
+    const broker = new PermissionBroker();
+    const bindings = new NativeSessionBindings(join(tmp, `bindings-${Math.random().toString(36).slice(2)}.json`));
+    const adapter = new AcpProviderAdapter({ agentFor: () => agent }, broker, bindings);
+    return { agent, broker, adapter };
+  }
+
+  function request(modelId: string, reasoning: StreamRequest["reasoning"]): StreamRequest {
+    return {
+      sessionKey: "k",
+      sessionId: "sess",
+      model: modelsFromControls(mockSpec, {}).map((m) => ({ ...m, id: modelId }))[0]!,
+      systemPrompt: "",
+      messages: [{ role: "user", content: "do it" }],
+      tools: [],
+      reasoning,
+      cwd: tmp,
+    };
+  }
+
+  test("streams text, plan, approved tool, diff and usage", async () => {
+    const { agent, broker, adapter } = harness();
+    broker.onEvent((e) => {
+      if (e.type === "permission.requested") broker.respond(e.request.requestId, "yes");
+    });
+    try {
+      const chunks: StreamChunk[] = [];
+      for await (const c of adapter.stream(request("mock-small", "high"))) chunks.push(c);
+      const text = chunks.flatMap((c) => (c.type === "text_delta" ? [c.delta] : [])).join("");
+      expect(text).toBe("model=mock-small effort=high");
+      expect(chunks.some((c) => c.type === "thinking_delta")).toBe(true);
+      const tools = chunks.filter((c): c is Extract<StreamChunk, { type: "external_tool_update" }> => c.type === "external_tool_update");
+      expect(tools.some((t) => t.name === "plan" && t.title === "Plan · 1/2 done")).toBe(true);
+      const bash = tools.filter((t) => t.id === "t1").at(-1)!;
+      expect(bash.status).toBe("completed");
+      expect(bash.command).toBe("ls -la");
+      expect(bash.output).toBe("a.txt");
+      const edit = tools.find((t) => t.id === "t2")!;
+      expect(edit.name).toBe("edit");
+      expect(edit.addedLines).toBe(1);
+      const usage = chunks.find((c) => c.type === "usage");
+      expect(usage && usage.type === "usage" ? usage.cacheStats?.cacheReadTokens : -1).toBe(30);
+      expect(chunks.at(-1)).toEqual({ type: "done", stopReason: "end_turn" });
+    } finally {
+      agent.stop();
+    }
+  }, 30_000);
+
+  test("rejected approval fails the tool", async () => {
+    const { agent, broker, adapter } = harness();
+    broker.onEvent((e) => {
+      if (e.type === "permission.requested") broker.respond(e.request.requestId, "no");
+    });
+    try {
+      const chunks: StreamChunk[] = [];
+      for await (const c of adapter.stream(request("mock-large", "medium"))) chunks.push(c);
+      const bash = chunks.filter((c) => c.type === "external_tool_update" && c.id === "t1").at(-1);
+      expect(bash && bash.type === "external_tool_update" ? bash.status : "").toBe("failed");
+    } finally {
+      agent.stop();
+    }
+  }, 30_000);
+
+  test("auth errors become a sign-in message", async () => {
+    const { agent, adapter } = harness({ MOCK_ACP_AUTH: "1" });
+    try {
+      const chunks: StreamChunk[] = [];
+      for await (const c of adapter.stream(request("mock-large", "medium"))) chunks.push(c);
+      const err = chunks.find((c) => c.type === "error");
+      expect(err && err.type === "error" ? err.message : "").toContain("sign in");
+    } finally {
+      agent.stop();
+    }
+  }, 30_000);
+});

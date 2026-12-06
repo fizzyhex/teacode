@@ -15,6 +15,7 @@ pub enum Icon {
     ArrowDown,
     ArrowLeft,
     ArrowRight,
+    ArrowSquareOut,
     At,
     Bell,
     BookFlip0,
@@ -48,6 +49,11 @@ pub enum Icon {
     StopFill,
     Terminal,
     Trash,
+    DownloadSimple,
+    ListChecks,
+    ShieldCheck,
+    SignIn,
+    Warning,
     X,
 }
 
@@ -58,6 +64,7 @@ impl Icon {
             Self::ArrowDown => "icons/arrow-down.svg",
             Self::ArrowLeft => "icons/arrow-left.svg",
             Self::ArrowRight => "icons/arrow-right.svg",
+            Self::ArrowSquareOut => "icons/arrow-square-out.svg",
             Self::At => "icons/at.svg",
             Self::Bell => "icons/bell.svg",
             Self::BookFlip0 => "icons/book-flip-0.svg",
@@ -91,6 +98,11 @@ impl Icon {
             Self::StopFill => "icons/stop-fill.svg",
             Self::Terminal => "icons/terminal.svg",
             Self::Trash => "icons/trash.svg",
+            Self::DownloadSimple => "icons/download-simple.svg",
+            Self::ListChecks => "icons/list-checks.svg",
+            Self::ShieldCheck => "icons/shield-check.svg",
+            Self::SignIn => "icons/sign-in.svg",
+            Self::Warning => "icons/warning.svg",
             Self::X => "icons/x.svg",
         }
     }
@@ -101,6 +113,7 @@ const ALL_ICONS: &[(&str, &[u8])] = &[
     ("icons/arrow-down.svg", include_bytes!("../assets/icons/arrow-down.svg")),
     ("icons/arrow-left.svg", include_bytes!("../assets/icons/arrow-left.svg")),
     ("icons/arrow-right.svg", include_bytes!("../assets/icons/arrow-right.svg")),
+    ("icons/arrow-square-out.svg", include_bytes!("../assets/icons/arrow-square-out.svg")),
     ("icons/at.svg", include_bytes!("../assets/icons/at.svg")),
     ("icons/bell.svg", include_bytes!("../assets/icons/bell.svg")),
     ("icons/book-flip-0.svg", include_bytes!("../assets/icons/book-flip-0.svg")),
@@ -137,6 +150,11 @@ const ALL_ICONS: &[(&str, &[u8])] = &[
     ("icons/stop-fill.svg", include_bytes!("../assets/icons/stop-fill.svg")),
     ("icons/terminal.svg", include_bytes!("../assets/icons/terminal.svg")),
     ("icons/trash.svg", include_bytes!("../assets/icons/trash.svg")),
+    ("icons/download-simple.svg", include_bytes!("../assets/icons/download-simple.svg")),
+    ("icons/list-checks.svg", include_bytes!("../assets/icons/list-checks.svg")),
+    ("icons/shield-check.svg", include_bytes!("../assets/icons/shield-check.svg")),
+    ("icons/sign-in.svg", include_bytes!("../assets/icons/sign-in.svg")),
+    ("icons/warning.svg", include_bytes!("../assets/icons/warning.svg")),
     ("icons/x.svg", include_bytes!("../assets/icons/x.svg")),
 ];
 

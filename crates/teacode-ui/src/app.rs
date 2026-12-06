@@ -64,8 +64,11 @@ use crate::util::{
 };
 use crate::widgets::{div, drag_anchored, scrollbar, smooth_scroll, tooltip, ScrollbarState, SmoothScroll, StatefulHoverDiv};
 
+mod providers;
 mod titlebar;
 mod workspace;
+
+use providers::ProviderUiState;
 
 use titlebar::{drag_region, TITLE_BAR_H};
 pub(crate) use titlebar::CUSTOM_CHROME;
@@ -414,6 +417,8 @@ pub struct TeaCodeApp {
     next_toast: u64,
 
     models: Vec<ModelInfo>,
+    /// Native agent providers, approvals and the setup card.
+    provider_ui: ProviderUiState,
     macros: Vec<MacroInfo>,
     usage_limits: Vec<UsageLimit>,
 
@@ -536,8 +541,9 @@ impl TeaCodeApp {
             TextInputEvent::Submit(text) => {
                 let trimmed = text.trim().to_string();
                 if !trimmed.is_empty() || !this.pending_attachments.is_empty() {
-                    this.send_chat_message(trimmed, cx);
-                    input.update(cx, |i, cx| i.clear(cx));
+                    if this.send_chat_message(trimmed, cx) {
+                        input.update(cx, |i, cx| i.clear(cx));
+                    }
                 }
             }
             TextInputEvent::Changed(_) => {
@@ -623,6 +629,7 @@ impl TeaCodeApp {
             toasts: Vec::new(),
             next_toast: 0,
             models: Vec::new(),
+            provider_ui: ProviderUiState::default(),
             macros: Vec::new(),
             usage_limits: Vec::new(),
             sessions: Vec::new(),
@@ -1084,6 +1091,7 @@ impl TeaCodeApp {
                 self.connected = true;
                 self.status_error = None;
                 self.client.call("models.list", "models.list", json!({}));
+                self.client.call("providers.list", "providers.list", json!({}));
                 self.refresh_macros();
                 self.client.call("session.list", "session.list", json!({}));
             }
@@ -1102,18 +1110,21 @@ impl TeaCodeApp {
                 Ok(val) => match tag.as_str() {
                     "models.list" => {
                         if let Ok(models) = serde_json::from_value::<Vec<ModelInfo>>(val) {
-                            let mut limits: Vec<UsageLimit> = Vec::new();
-                            for l in models.iter().filter_map(|m| m.usage_limits.as_ref()).flatten() {
-                                if !limits.iter().any(|x| x.label == l.label) {
-                                    limits.push(l.clone());
-                                }
-                            }
-                            if !limits.is_empty() {
-                                self.usage_limits = limits;
-                            }
-                            let aliases = unique_aliases(&models);
-                            self.chat_input.update(cx, |i, _| i.set_mention_aliases(aliases));
-                            self.models = models;
+                            self.apply_models(models, cx);
+                        }
+                    }
+                    "providers.list" => {
+                        if let Ok(list) = serde_json::from_value::<Vec<crate::protocol::ProviderInfo>>(val) {
+                            self.set_providers(list);
+                        }
+                    }
+                    other
+                        if other.starts_with("providers.install:")
+                            || other.starts_with("providers.refresh:")
+                            || other.starts_with("providers.authenticate:") =>
+                    {
+                        if let Ok(info) = serde_json::from_value::<crate::protocol::ProviderInfo>(val) {
+                            self.upsert_provider(info);
                         }
                     }
                     "macros.list" | "skills.setEnabled" => {
@@ -1297,14 +1308,19 @@ impl TeaCodeApp {
 
                             if self.running_codeblocks.contains_key(&run_key) {
                                 self.running_codeblocks.insert(
-                                    run_key,
+                                    run_key.clone(),
                                     CodeBlockRun {
                                         terminal_id: tid.to_string(),
                                         run_id,
                                     },
                                 );
                             }
-                            self.show_beside_quietly(ActiveTab::Terminal(tid.to_string()));
+                            if self.note_login_terminal(&run_key, tid) {
+                                // Sign-ins need the user's eyes (device codes, prompts).
+                                self.active_tab = Some(ActiveTab::Terminal(tid.to_string()));
+                            } else {
+                                self.show_beside_quietly(ActiveTab::Terminal(tid.to_string()));
+                            }
                             self.term_scroll_for(tid).scroll_to_bottom();
                         } else {
                             self.running_codeblocks.remove(&run_key);
@@ -1577,6 +1593,7 @@ impl TeaCodeApp {
                 }
             }
             DaemonEvent::TerminalExit { terminal_id, exit_code, run_id, .. } => {
+                self.on_terminal_exit_for_login(&terminal_id);
                 if let Some(term) = self.terminals.iter_mut().find(|t| t.id == terminal_id) {
                     term.exited = Some(exit_code.unwrap_or(0));
                     term.busy = false;
@@ -1779,6 +1796,20 @@ impl TeaCodeApp {
                 tab_id,
             } => {
                 self.handle_tab_command(request_id, session_id, action, tab_id, cx);
+            }
+            DaemonEvent::ProviderUpdated { provider } => {
+                self.upsert_provider(provider);
+            }
+            DaemonEvent::ModelsUpdated { models } => {
+                self.apply_models(models, cx);
+            }
+            DaemonEvent::PermissionRequested { request, .. } => {
+                let request_id = request.request_id.clone();
+                self.provider_ui.permissions.retain(|r| r.request_id != request_id);
+                self.provider_ui.permissions.push(request);
+            }
+            DaemonEvent::PermissionResolved { request_id, .. } => {
+                self.provider_ui.permissions.retain(|r| r.request_id != request_id);
             }
             _ => {}
         }
@@ -2104,7 +2135,7 @@ impl TeaCodeApp {
                 return Some(found);
             }
         }
-        self.models.first()
+        self.models.iter().find(|m| !m.placeholder)
     }
 
     fn capable_model_label_for(&self, kind: MediaKind) -> Option<String> {
@@ -2114,11 +2145,17 @@ impl TeaCodeApp {
             .map(|m| m.agent_alias.clone())
     }
 
-    pub(crate) fn send_chat_message(&mut self, text: String, cx: &mut Context<Self>) {
+    /// Sends `text` to the active conversation. Returns false (and keeps the
+    /// draft) when it couldn't be sent yet.
+    pub(crate) fn send_chat_message(&mut self, text: String, cx: &mut Context<Self>) -> bool {
+        if let Some(reason) = self.blocked_by_setup(&text) {
+            self.toast(reason, true, cx);
+            return false;
+        }
         let Some(session_id) = self.active_session_id.clone() else {
             self.create_session(cx);
             self.toast("Created a new session — press Enter again to send", false, cx);
-            return;
+            return false;
         };
         let mentions = self.extract_mentions_from_input(&text);
         let pending = std::mem::take(&mut self.pending_attachments);
@@ -2166,6 +2203,8 @@ impl TeaCodeApp {
         self.macro_picker = None;
         self.flush_pending_macros();
         self.cwd_picker = None;
+        self.clear_ready_setup_focus();
+        true
     }
 
     fn run_link(
@@ -2209,7 +2248,9 @@ impl TeaCodeApp {
                 );
                 return;
             }
-            LinkAction::Reply(text) => self.send_chat_message(text, cx),
+            LinkAction::Reply(text) => {
+                self.send_chat_message(text, cx);
+            }
             LinkAction::Prompt { label, template } => {
                 self.open_prompt_bubble(
                     section_id,
@@ -5385,7 +5426,7 @@ impl TeaCodeApp {
             }
             return Some(trimmed.to_string());
         }
-        self.models.first().map(|m| m.display_name.clone())
+        self.models.iter().find(|m| !m.placeholder).map(|m| m.display_name.clone())
     }
 
     fn render_user_message(&self, msg: &UserMessage, cx: &mut Context<Self>) -> AnyElement {
@@ -5672,7 +5713,7 @@ impl TeaCodeApp {
         });
         match mention {
             Some(m) => (m.agent.clone(), self.model_label(&m)),
-            None => match self.models.first() {
+            None => match self.models.iter().find(|m| !m.placeholder) {
                 Some(m) => (m.agent_alias.clone(), m.display_name.clone()),
                 None => ("agent".into(), "Agent".into()),
             },
@@ -5756,7 +5797,7 @@ impl TeaCodeApp {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(agent_avatar(&agent))
+                    .child(self.agent_avatar(&agent))
                     .child(
                         div()
                             .flex_shrink_0()
@@ -5958,6 +5999,10 @@ impl TeaCodeApp {
             "user_send" => Icon::ChatCircle,
             "delegate" => Icon::Sparkle,
             "skill" => Icon::BookOpen,
+            "search" => Icon::MagnifyingGlass,
+            "fetch" => Icon::Globe,
+            "plan" => Icon::ListChecks,
+            "think" => Icon::Sparkle,
             _ => Icon::Terminal,
         }
     }
@@ -6937,7 +6982,7 @@ impl TeaCodeApp {
                                     .items_center()
                                     .gap(px(6.))
                                     .child(icon(Icon::Sparkle, 12.0, colors::TEXT_MUTED()))
-                                    .child(format!("{} models", self.models.len())),
+                                    .child(format!("{} models", self.models.iter().filter(|m| !m.placeholder).count())),
                             )
                             .child(icon(Icon::At, 12.0, colors::TEXT_MUTED())),
                     )
@@ -7640,6 +7685,8 @@ impl TeaCodeApp {
         let active_cwd = self.active_cwd.clone();
         let default_model = self.active_default_model_label();
         let target_model = self.target_model_for_composer(&draft);
+        let setup_card = self.render_provider_setup_card(&draft, cx);
+        let permission_cards = self.render_permission_cards(cx);
 
         div()
             .w_full()
@@ -7648,7 +7695,11 @@ impl TeaCodeApp {
             .pb(px(14.0))
             .pt(px(6.0))
             .flex()
-            .justify_center()
+            .flex_col()
+            .items_center()
+            .gap(px(8.0))
+            .children(permission_cards)
+            .children(setup_card)
             .child(
                 div()
                     .w_full()
@@ -8086,8 +8137,9 @@ impl TeaCodeApp {
                                         .on_click(cx.listener(|this, _ev, _w, cx| {
                                             let text = this.chat_input.read(cx).value().trim().to_string();
                                             if !text.is_empty() || !this.pending_attachments.is_empty() {
-                                                this.send_chat_message(text, cx);
-                                                this.chat_input.update(cx, |i, cx| i.clear(cx));
+                                                if this.send_chat_message(text, cx) {
+                                                    this.chat_input.update(cx, |i, cx| i.clear(cx));
+                                                }
                                             }
                                         }))
                                         .child(icon(
@@ -8603,7 +8655,7 @@ impl TeaCodeApp {
                         .pb(px(3.))
                         .text_size(px(10.))
                         .text_color(colors::TEXT_MUTED())
-                        .child(m.provider.to_uppercase())
+                        .child(self.provider_label(&m.provider).to_uppercase())
                         .into_any_element(),
                 );
             }
@@ -8659,7 +8711,7 @@ impl TeaCodeApp {
                     .items_center()
                     .gap(px(8.))
                     .on_click(cx.listener(move |this, _ev, window, cx| this.choose_model(entry, window, cx)))
-                    .child(div().size(px(7.)).rounded_full().flex_shrink_0().bg(provider_color(&m.provider)))
+                    .child(self.provider_logo(&m.provider, 15.0))
                     .child(
                         div()
                             .flex_1()
@@ -8672,10 +8724,15 @@ impl TeaCodeApp {
                                     .truncate()
                                     .text_size(px(10.5))
                                     .text_color(colors::TEXT_MUTED())
-                                    .child(format!("@{} · {} ctx · {}", m.agent_alias, format_tokens(m.context_window), m.id)),
+                                    .child(if m.placeholder {
+                                        format!("@{} · {}", m.agent_alias, m.description.clone().unwrap_or_default())
+                                    } else {
+                                        format!("@{} · {} ctx · {}", m.agent_alias, format_tokens(m.context_window), m.id)
+                                    }),
                             ),
                     )
-                    .when_some(badge_level, |d, lvl| d.child(pill(lvl.label().to_string(), colors::ACCENT_AMBER())))
+                    .when(m.placeholder, |d| d.opacity(0.85).children(self.setup_pill(&m.provider)))
+                    .when_some(badge_level.filter(|_| !m.placeholder), |d, lvl| d.child(pill(lvl.label().to_string(), colors::ACCENT_AMBER())))
                     .when(is_current && entry.reasoning.is_none(), |d| d.child(icon(Icon::Check, 13.0, colors::ACCENT_GREEN())))
                     .into_any_element(),
             );

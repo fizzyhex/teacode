@@ -1,0 +1,666 @@
+import { randomBytes } from "node:crypto";
+import { existsSync, readdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
+import type { ModelInfo, PermissionOption, ReasoningLevel, UsageLimit } from "@teacode/protocol";
+import type { ProviderSpec } from "../../providers/catalog.ts";
+import { resolveCwd } from "../../storage/paths.ts";
+import { inferModelModalities } from "../modalities.ts";
+import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "../types.ts";
+import {
+  buildDiff,
+  ChunkQueue,
+  isTeacodeBashTool,
+  NATIVE_AGENT_INSTRUCTIONS,
+  NativeSessionBindings,
+  oneLine,
+  promptForTurn,
+  reasoningFromVendor,
+  teacodeMcpServer,
+} from "./common.ts";
+import { JsonlProcess, lastLines } from "./jsonl-process.ts";
+import type { PermissionBroker } from "./permissions.ts";
+
+const IDLE_PROCESS_MS = 20 * 60_000;
+const REASONING_ORDER: ReasoningLevel[] = ["none", "low", "medium", "high", "xhigh"];
+
+export interface ClaudeProbeResult {
+  models: ModelInfo[];
+  signedIn: boolean;
+  account?: { email?: string; plan?: string };
+  version?: string;
+}
+
+interface ModelRow {
+  value?: string;
+  displayName?: string;
+  description?: string;
+  resolvedModel?: string;
+  supportsEffort?: boolean;
+  supportedEffortLevels?: string[];
+  disabled?: boolean;
+}
+
+/** Maps Claude Code's `list_models` rows onto TeaCode model rows (default first). */
+export function claudeModelsFromRows(spec: ProviderSpec, rows: ModelRow[], applied?: { model?: string; effort?: string }): ModelInfo[] {
+  const usable = rows.filter((r) => r && typeof r.value === "string" && !r.disabled);
+  const defaultRow = usable.find((r) => r.value === "default");
+  const defaultResolved = applied?.model ?? defaultRow?.resolvedModel;
+  const out: ModelInfo[] = [];
+  for (const r of usable) {
+    if (r.value === "default") continue;
+    const levels = new Set<ReasoningLevel>();
+    if (r.supportsEffort) {
+      for (const e of r.supportedEffortLevels ?? []) {
+        const lvl = reasoningFromVendor(e);
+        if (lvl && lvl !== "none") levels.add(lvl);
+      }
+    }
+    const supported = REASONING_ORDER.filter((l) => levels.has(l));
+    const appliedEffort = applied?.effort ? reasoningFromVendor(applied.effort) : null;
+    const id = r.value!;
+    out.push({
+      id,
+      provider: spec.id,
+      transport: "claude-code",
+      displayName: r.displayName || id,
+      agentAlias: spec.agentAlias,
+      contextWindow: /\[1m\]/i.test(id) || /1m/i.test(r.displayName ?? "") ? 1_000_000 : (spec.contextWindow ?? 200_000),
+      supportsReasoning: supported.length > 0,
+      defaultReasoning:
+        appliedEffort && levels.has(appliedEffort) ? appliedEffort : supported.includes("medium") ? "medium" : (supported[0] ?? "none"),
+      supportedReasoningLevels: supported,
+      supportsPromptCache: true,
+      inputModalities: inferModelModalities({ id: r.resolvedModel ?? id, provider: "anthropic", transport: "claude-code", agentAlias: "Claude" }),
+      description: r.description,
+    });
+  }
+  // The configured default model goes first so `@ClaudeCode` resolves to it.
+  if (defaultResolved) {
+    const ix = out.findIndex((m) => usable.find((r) => r.value === m.id)?.resolvedModel === defaultResolved);
+    if (ix > 0) out.unshift(...out.splice(ix, 1));
+  }
+  if (out.length === 0) {
+    out.push({
+      id: "default",
+      provider: spec.id,
+      transport: "claude-code",
+      displayName: "Claude (default)",
+      agentAlias: spec.agentAlias,
+      contextWindow: spec.contextWindow ?? 200_000,
+      supportsReasoning: true,
+      defaultReasoning: "medium",
+      supportedReasoningLevels: ["low", "medium", "high", "xhigh"],
+      supportsPromptCache: true,
+      inputModalities: ["text", "image"],
+    });
+  }
+  return out;
+}
+
+/** Signed out = no subscription, no email and no API key source. */
+export function claudeSignedIn(account: Record<string, unknown> | undefined): boolean {
+  if (!account) return false;
+  if (account.email || account.subscriptionType) return true;
+  const apiKeySource = account.apiKeySource;
+  if (typeof apiKeySource === "string" && apiKeySource !== "none") return true;
+  const tokenSource = account.tokenSource;
+  if (typeof tokenSource === "string" && tokenSource !== "none") return true;
+  return false;
+}
+
+/** Runs Claude Code briefly to read models, settings and the account; no API turn is spent. */
+export async function probeClaudeCode(spec: ProviderSpec, binaryPath: string): Promise<ClaudeProbeResult> {
+  const responses = new Map<string, Record<string, unknown>>();
+  const proc = new JsonlProcess({
+    argv: [binaryPath, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"],
+    cwd: resolveCwd(undefined),
+    onMessage: (msg) => {
+      if (msg.type !== "control_response") return;
+      const r = msg.response as { request_id?: string; response?: Record<string, unknown>; subtype?: string } | undefined;
+      if (r?.request_id) responses.set(r.request_id, r.subtype === "error" ? {} : (r.response ?? {}));
+      if (responses.size === 3) proc.endInput();
+    },
+  });
+  for (const subtype of ["initialize", "list_models", "get_settings"]) {
+    proc.send({ type: "control_request", request_id: `teacode-${subtype}`, request: { subtype } });
+  }
+  const timer = setTimeout(() => proc.kill(), 45_000);
+  await proc.exited;
+  clearTimeout(timer);
+  const init = responses.get("teacode-initialize");
+  if (!init) {
+    throw new Error(`Claude Code did not answer its startup handshake${proc.stderr ? `: ${lastLines(proc.stderr, 4)}` : ""}`);
+  }
+  const listed = responses.get("teacode-list_models")?.models;
+  const rows = (Array.isArray(listed) ? listed : Array.isArray(init.models) ? init.models : []) as ModelRow[];
+  const settings = responses.get("teacode-get_settings") as { applied?: { model?: string; effort?: string } } | undefined;
+  const account = init.account as Record<string, unknown> | undefined;
+  return {
+    models: claudeModelsFromRows(spec, rows, settings?.applied),
+    signedIn: claudeSignedIn(account) || Boolean(process.env.ANTHROPIC_API_KEY),
+    account: account
+      ? { email: typeof account.email === "string" ? account.email : undefined, plan: typeof account.subscriptionType === "string" ? account.subscriptionType : undefined }
+      : undefined,
+    version: typeof init.claude_code_version === "string" ? init.claude_code_version : undefined,
+  };
+}
+
+/** Turns `rate_limit_event` windows into TeaCode usage bars. */
+export function claudeUsageLimits(info: Record<string, unknown>): UsageLimit[] {
+  const windows = (info.unifiedWindows ?? {}) as Record<string, { utilization?: number; resetsAt?: number; status?: string }>;
+  const labels: Record<string, string> = {
+    five_hour: "Claude · 5-hour",
+    seven_day: "Claude · weekly",
+    seven_day_opus: "Claude · weekly Opus",
+    seven_day_sonnet: "Claude · weekly Sonnet",
+  };
+  const out: UsageLimit[] = [];
+  for (const [key, w] of Object.entries(windows)) {
+    if (!w || typeof w !== "object") continue;
+    const used = typeof w.utilization === "number" ? (w.utilization <= 1 ? w.utilization * 100 : w.utilization) : w.status === "rejected" ? 100 : undefined;
+    out.push({
+      label: labels[key] ?? `Claude · ${key.replace(/_/g, " ")}`,
+      remainingPercent: used === undefined ? undefined : Math.max(0, Math.min(100, Math.round((100 - used) * 100) / 100)),
+      resetsAt: typeof w.resetsAt === "number" ? new Date(w.resetsAt * 1000).toISOString() : undefined,
+    });
+  }
+  if (out.length === 0 && typeof info.rateLimitType === "string") {
+    out.push({
+      label: labels[info.rateLimitType] ?? `Claude · ${info.rateLimitType}`,
+      remainingPercent: info.status === "rejected" ? 0 : undefined,
+      resetsAt: typeof info.resetsAt === "number" ? new Date(info.resetsAt * 1000).toISOString() : undefined,
+    });
+  }
+  return out;
+}
+
+interface ToolCard {
+  name: string;
+  title: string;
+  command?: string;
+  path?: string;
+  diff?: { diff: string; addedLines: number; removedLines: number };
+  output?: string;
+  status: "running" | "completed" | "failed";
+}
+
+function s(v: unknown): string | undefined {
+  return typeof v === "string" && v.length > 0 ? v : undefined;
+}
+
+/** Describes a Claude Code `tool_use` block as a TeaCode tool card. */
+export function claudeToolCard(name: string, input: Record<string, unknown>, cwd: string): ToolCard {
+  const abs = (p?: string) => (p ? (isAbsolute(p) ? p : resolve(cwd, p)) : undefined);
+  const file = abs(s(input.file_path) ?? s(input.notebook_path) ?? s(input.path));
+  const short = file ? file.split(/[\\/]/).slice(-2).join("/") : undefined;
+  switch (name) {
+    case "Bash":
+    case "PowerShell":
+      return { name: "bash", title: s(input.description) ?? oneLine(String(input.command ?? "Run command")), command: s(input.command), status: "running" };
+    case "Read":
+      return { name: "read", title: `Read ${short ?? "file"}`, path: file, status: "running" };
+    case "Write":
+      return {
+        name: "write",
+        title: `Write ${short ?? "file"}`,
+        path: file,
+        diff: typeof input.content === "string" ? buildDiff("", input.content) : undefined,
+        status: "running",
+      };
+    case "Edit":
+    case "MultiEdit": {
+      const edits = Array.isArray(input.edits)
+        ? (input.edits as Array<{ old_string?: string; new_string?: string }>)
+        : [{ old_string: s(input.old_string) ?? "", new_string: String(input.new_string ?? "") }];
+      const parts = edits.map((e) => buildDiff(e.old_string ?? "", e.new_string ?? ""));
+      return {
+        name: "edit",
+        title: `Edit ${short ?? "file"}`,
+        path: file,
+        diff: {
+          diff: parts.map((p) => p.diff).join("\n"),
+          addedLines: parts.reduce((n, p) => n + p.addedLines, 0),
+          removedLines: parts.reduce((n, p) => n + p.removedLines, 0),
+        },
+        status: "running",
+      };
+    }
+    case "Grep":
+    case "Glob":
+      return { name: "search", title: `${name} ${oneLine(String(input.pattern ?? ""), 60)}`, command: s(input.path), status: "running" };
+    case "WebFetch":
+      return { name: "fetch", title: `Fetch ${oneLine(String(input.url ?? ""), 70)}`, status: "running" };
+    case "WebSearch":
+      return { name: "fetch", title: `Search the web: ${oneLine(String(input.query ?? ""), 60)}`, status: "running" };
+    case "Task":
+    case "Agent":
+      return { name: "delegate", title: s(input.description) ?? "Run subagent", status: "running" };
+    case "TodoWrite": {
+      const todos = Array.isArray(input.todos) ? (input.todos as Array<{ content?: string; status?: string }>) : [];
+      const done = todos.filter((t) => t.status === "completed").length;
+      return {
+        name: "plan",
+        title: `Plan · ${done}/${todos.length} done`,
+        output: todos
+          .map((t) => `- ${t.status === "completed" ? "[x]" : t.status === "in_progress" ? "[~]" : "[ ]"} ${t.content ?? ""}`)
+          .join("\n"),
+        status: "running",
+      };
+    }
+    default: {
+      const pretty = name.startsWith("mcp__") ? name.split("__").slice(1).join(" · ") : name;
+      return { name: name.toLowerCase(), title: pretty, path: file, status: "running" };
+    }
+  }
+}
+
+function toolResultText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((c) => (c && typeof c === "object" && (c as { type?: string }).type === "text" ? String((c as { text?: string }).text ?? "") : ""))
+      .filter(Boolean)
+      .join("\n");
+  }
+  return "";
+}
+
+interface TurnSink {
+  queue: ChunkQueue;
+  req: StreamRequest;
+  cwd: string;
+  tools: Map<string, ToolCard>;
+  limits: UsageLimit[];
+}
+
+/**
+ * One long-lived `claude -p --input-format stream-json` process per TeaCode
+ * session, so Claude keeps its own context, caches and todo state between
+ * turns exactly as it does in the terminal.
+ */
+class ClaudeCodeSession {
+  readonly proc: JsonlProcess;
+  vendorSessionId?: string;
+  model: string;
+  effort?: string;
+  private turn: TurnSink | null = null;
+  private readonly controlWaiters = new Map<string, (ok: boolean) => void>();
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  exitedEarly: string | null = null;
+
+  constructor(
+    private readonly spec: ProviderSpec,
+    private readonly permissions: PermissionBroker,
+    opts: {
+      binaryPath: string;
+      cwd: string;
+      model: string;
+      effort?: string;
+      resume?: string;
+      mcpConfig?: string;
+      onSessionId: (id: string) => void;
+      onExit: () => void;
+    },
+  ) {
+    this.model = opts.model;
+    this.effort = opts.effort;
+    const argv = [
+      opts.binaryPath,
+      "-p",
+      "--input-format",
+      "stream-json",
+      "--output-format",
+      "stream-json",
+      "--verbose",
+      "--include-partial-messages",
+      "--permission-prompt-tool",
+      "stdio",
+      "--setting-sources",
+      "user,project,local",
+      "--append-system-prompt",
+      NATIVE_AGENT_INSTRUCTIONS,
+    ];
+    if (opts.model !== "default") argv.push("--model", opts.model);
+    if (opts.effort) argv.push("--effort", opts.effort);
+    if (opts.mcpConfig) argv.push("--mcp-config", opts.mcpConfig);
+    if (opts.resume) argv.push("--resume", opts.resume);
+    this.proc = new JsonlProcess({
+      argv,
+      cwd: opts.cwd,
+      onMessage: (msg) => this.onMessage(msg, opts.onSessionId),
+      onExit: (code, stderr) => {
+        for (const [, w] of this.controlWaiters) w(false);
+        this.controlWaiters.clear();
+        if (this.turn) {
+          const why = stderr ? lastLines(stderr, 6) : `exit code ${code ?? "?"}`;
+          this.exitedEarly = why;
+          this.turn.queue.push({ type: "error", message: `Claude Code stopped unexpectedly: ${why}` });
+          this.turn.queue.close();
+          this.turn = null;
+        }
+        opts.onExit();
+      },
+    });
+  }
+
+  get busy(): boolean {
+    return this.turn !== null;
+  }
+
+  control(request: Record<string, unknown>, timeoutMs = 15_000): Promise<boolean> {
+    const id = randomBytes(8).toString("hex");
+    return new Promise((resolveOk) => {
+      const timer = setTimeout(() => {
+        this.controlWaiters.delete(id);
+        resolveOk(false);
+      }, timeoutMs);
+      this.controlWaiters.set(id, (ok) => {
+        clearTimeout(timer);
+        resolveOk(ok);
+      });
+      if (!this.proc.send({ type: "control_request", request_id: id, request })) {
+        clearTimeout(timer);
+        this.controlWaiters.delete(id);
+        resolveOk(false);
+      }
+    });
+  }
+
+  runTurn(req: StreamRequest, queue: ChunkQueue, text: string): void {
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.turn = { queue, req, cwd: resolveCwd(req.cwd), tools: new Map(), limits: [] };
+    this.proc.send({
+      type: "user",
+      session_id: this.vendorSessionId ?? "",
+      parent_tool_use_id: null,
+      message: { role: "user", content: [{ type: "text", text }] },
+    });
+  }
+
+  interrupt(): void {
+    void this.control({ subtype: "interrupt" }, 5_000);
+  }
+
+  scheduleIdleExit(): void {
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => this.proc.endInput(), IDLE_PROCESS_MS);
+  }
+
+  private onMessage(msg: Record<string, unknown>, onSessionId: (id: string) => void): void {
+    const type = msg.type;
+    if (typeof msg.session_id === "string" && msg.session_id && msg.session_id !== this.vendorSessionId) {
+      this.vendorSessionId = msg.session_id;
+      onSessionId(msg.session_id);
+    }
+    if (type === "control_response") {
+      const r = msg.response as { request_id?: string; subtype?: string } | undefined;
+      const w = r?.request_id ? this.controlWaiters.get(r.request_id) : undefined;
+      if (w && r?.request_id) {
+        this.controlWaiters.delete(r.request_id);
+        w(r.subtype !== "error");
+      }
+      return;
+    }
+    if (type === "control_request") {
+      void this.onControlRequest(String(msg.request_id ?? ""), (msg.request ?? {}) as Record<string, unknown>);
+      return;
+    }
+    const turn = this.turn;
+    if (!turn) return;
+    // Subagent (Task) output stays inside its tool card.
+    if (msg.parent_tool_use_id) return;
+
+    if (type === "stream_event") {
+      const ev = msg.event as { type?: string; delta?: { type?: string; text?: string; thinking?: string } } | undefined;
+      if (ev?.type === "content_block_delta") {
+        if (ev.delta?.type === "text_delta" && ev.delta.text) turn.queue.push({ type: "text_delta", delta: ev.delta.text });
+        else if (ev.delta?.type === "thinking_delta" && ev.delta.thinking) turn.queue.push({ type: "thinking_delta", delta: ev.delta.thinking });
+      }
+    } else if (type === "assistant") {
+      const content = ((msg.message as { content?: unknown })?.content ?? []) as Array<Record<string, unknown>>;
+      for (const block of content) {
+        if (block?.type !== "tool_use") continue;
+        const id = String(block.id ?? "");
+        const name = String(block.name ?? "tool");
+        if (!id || isTeacodeBashTool(name)) continue;
+        const card = claudeToolCard(name, (block.input ?? {}) as Record<string, unknown>, turn.cwd);
+        turn.tools.set(id, card);
+        this.emitCard(turn, id, card);
+      }
+    } else if (type === "user") {
+      const content = ((msg.message as { content?: unknown })?.content ?? []) as Array<Record<string, unknown>>;
+      for (const block of Array.isArray(content) ? content : []) {
+        if (block?.type !== "tool_result") continue;
+        const id = String(block.tool_use_id ?? "");
+        const card = turn.tools.get(id);
+        if (!card) continue;
+        card.status = block.is_error ? "failed" : "completed";
+        if (card.name !== "plan") card.output = toolResultText(block.content);
+        this.emitCard(turn, id, card);
+      }
+    } else if (type === "rate_limit_event") {
+      const limits = claudeUsageLimits((msg.rate_limit_info ?? {}) as Record<string, unknown>);
+      if (limits.length > 0) turn.limits = limits;
+    } else if (type === "result") {
+      this.finishTurn(turn, msg);
+    }
+  }
+
+  private emitCard(turn: TurnSink, id: string, card: ToolCard): void {
+    turn.queue.push({
+      type: "external_tool_update",
+      id,
+      name: card.name,
+      title: card.title,
+      status: card.status,
+      command: card.command,
+      path: card.path,
+      output: card.output,
+      exitCode: card.status === "running" ? undefined : card.status === "failed" ? 1 : 0,
+      diff: card.diff?.diff,
+      addedLines: card.diff?.addedLines,
+      removedLines: card.diff?.removedLines,
+    });
+  }
+
+  private finishTurn(turn: TurnSink, result: Record<string, unknown>): void {
+    for (const [id, card] of turn.tools) {
+      if (card.status === "running") {
+        card.status = "completed";
+        this.emitCard(turn, id, card);
+      }
+    }
+    const usage = (result.usage ?? {}) as Record<string, number>;
+    const inputTokens = usage.input_tokens ?? 0;
+    const cacheReadTokens = usage.cache_read_input_tokens ?? 0;
+    const cacheWriteTokens = usage.cache_creation_input_tokens ?? 0;
+    const totalIn = inputTokens + cacheReadTokens + cacheWriteTokens;
+    turn.queue.push({
+      type: "usage",
+      cacheStats: {
+        inputTokens,
+        outputTokens: usage.output_tokens ?? 0,
+        cacheReadTokens,
+        cacheWriteTokens,
+        cacheHitRate: totalIn > 0 ? cacheReadTokens / totalIn : 0,
+      },
+      usageLimits: turn.limits.length > 0 ? turn.limits : undefined,
+    });
+    const subtype = String(result.subtype ?? "success");
+    if (result.is_error && subtype !== "success") {
+      const errors = Array.isArray(result.errors) ? result.errors.join("\n") : "";
+      turn.queue.push({ type: "error", message: errors || `Claude Code ended the turn: ${subtype.replace(/_/g, " ")}` });
+    } else if (result.is_error && typeof result.result === "string") {
+      turn.queue.push({ type: "error", message: result.result });
+    }
+    turn.queue.push({ type: "done", stopReason: String(result.stop_reason ?? subtype) });
+    turn.queue.close();
+    this.turn = null;
+    this.scheduleIdleExit();
+  }
+
+  private async onControlRequest(requestId: string, request: Record<string, unknown>): Promise<void> {
+    const reply = (response: Record<string, unknown>) =>
+      this.proc.send({ type: "control_response", response: { subtype: "success", request_id: requestId, response } });
+    if (request.subtype !== "can_use_tool") {
+      this.proc.send({
+        type: "control_response",
+        response: { subtype: "error", request_id: requestId, error: `Unsupported control request subtype: ${String(request.subtype)}` },
+      });
+      return;
+    }
+    const turn = this.turn;
+    const toolName = String(request.tool_name ?? "tool");
+    const input = (request.input ?? {}) as Record<string, unknown>;
+    if (!turn) {
+      reply({ behavior: "deny", message: "No active turn." });
+      return;
+    }
+    if (toolName === "AskUserQuestion") {
+      reply({ behavior: "deny", message: "TeaCode cannot show interactive question forms. Ask the user in your reply instead." });
+      return;
+    }
+    const card = claudeToolCard(toolName, input, turn.cwd);
+    const suggestions = Array.isArray(request.permission_suggestions) ? request.permission_suggestions : [];
+    const options: PermissionOption[] = [{ optionId: "allow", name: "Allow", kind: "allow_once" }];
+    options.push({ optionId: "allow_always", name: "Allow for this session", kind: "allow_always" });
+    options.push({ optionId: "deny", name: "Deny", kind: "reject_once" });
+    const chosen = await this.permissions.ask(
+      {
+        sessionId: turn.req.sessionId ?? "",
+        subagentId: turn.req.subagentId,
+        providerId: this.spec.id,
+        toolCallId: s(request.tool_use_id),
+        title: s(request.title) ?? s(request.description) ?? card.title,
+        kind: toolName,
+        command: card.command,
+        path: card.path,
+        diff: card.diff?.diff,
+        options,
+      },
+      turn.req.signal,
+    );
+    if (chosen === "allow" || chosen === "allow_always") {
+      const response: Record<string, unknown> = { behavior: "allow", updatedInput: input };
+      if (chosen === "allow_always" && suggestions.length > 0) {
+        response.updatedPermissions = suggestions.map((sug) => ({ ...(sug as object), destination: "session" }));
+      }
+      reply(response);
+    } else {
+      reply({ behavior: "deny", message: "The user denied this action." });
+    }
+  }
+}
+
+/** True if Claude Code still has the transcript for `sessionId` (any project folder). */
+export function claudeTranscriptExists(sessionId: string): boolean {
+  const root = join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "projects");
+  try {
+    for (const dir of readdirSync(root)) {
+      if (existsSync(join(root, dir, `${sessionId}.jsonl`))) return true;
+    }
+  } catch {
+    // No projects folder yet.
+  }
+  return false;
+}
+
+export interface ClaudeBinarySource {
+  binaryFor(providerId: string): string;
+}
+
+/** `ModelProviderAdapter` for Claude Code via its stream-json control protocol. */
+export class ClaudeCodeAdapter implements ModelProviderAdapter {
+  private readonly sessions = new Map<string, ClaudeCodeSession>();
+  private daemonHttpUrl?: string;
+  private lastLimits: UsageLimit[] = [];
+
+  constructor(
+    private readonly spec: ProviderSpec,
+    private readonly binaries: ClaudeBinarySource,
+    private readonly permissions: PermissionBroker,
+    private readonly bindings: NativeSessionBindings,
+  ) {}
+
+  setDaemonHttpUrl(url: string): void {
+    this.daemonHttpUrl = url;
+  }
+
+  getUsageLimits(): UsageLimit[] {
+    return [...this.lastLimits];
+  }
+
+  async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+    const queue = new ChunkQueue();
+    try {
+      this.startTurn(req, queue);
+    } catch (err) {
+      yield { type: "error", message: err instanceof Error ? err.message : String(err) };
+      return;
+    }
+    for await (const chunk of queue.drain()) {
+      if (chunk.type === "usage" && chunk.usageLimits?.length) this.lastLimits = chunk.usageLimits;
+      yield chunk;
+    }
+  }
+
+  private startTurn(req: StreamRequest, queue: ChunkQueue): void {
+    const key = `${req.sessionKey ?? "default"}:${req.role ?? "default"}`;
+    const cwd = resolveCwd(req.cwd);
+    const effort = req.model.supportsReasoning && req.reasoning !== "none" ? req.reasoning : undefined;
+    let session = this.sessions.get(key);
+    let fresh = false;
+
+    if (session?.proc.isAlive && !session.busy) {
+      if (session.model !== req.model.id) {
+        void session.control({ subtype: "set_model", model: req.model.id === "default" ? undefined : req.model.id });
+        session.model = req.model.id;
+      }
+      if (effort && session.effort !== effort) {
+        void session.control({ subtype: "apply_flag_settings", settings: { effortLevel: effort } });
+        session.effort = effort;
+      }
+    } else {
+      if (session?.busy) throw new Error("Claude Code is still finishing the previous turn.");
+      let binding = this.bindings.get(key, this.spec.id);
+      if (binding && !claudeTranscriptExists(binding.vendorSessionId)) {
+        // `--resume` exits immediately for a session Claude no longer has.
+        this.bindings.delete(key);
+        binding = undefined;
+      }
+      const mcp = teacodeMcpServer(this.daemonHttpUrl, req);
+      const mcpConfig = mcp
+        ? JSON.stringify({ mcpServers: { [mcp.name]: { type: "stdio", command: mcp.command, args: mcp.args, env: mcp.env } } })
+        : undefined;
+      fresh = !binding;
+      session = new ClaudeCodeSession(this.spec, this.permissions, {
+        binaryPath: this.binaries.binaryFor(this.spec.id),
+        cwd,
+        model: req.model.id,
+        effort,
+        resume: binding?.vendorSessionId,
+        mcpConfig,
+        onSessionId: (id) => this.bindings.set(key, { providerId: this.spec.id, vendorSessionId: id, cwd }),
+        onExit: () => {
+          if (this.sessions.get(key) === session) this.sessions.delete(key);
+        },
+      });
+      this.sessions.set(key, session);
+    }
+
+    const active = session;
+    const onAbort = () => active.interrupt();
+    req.signal?.addEventListener("abort", onAbort, { once: true });
+    queue.onClose(() => {
+      req.signal?.removeEventListener("abort", onAbort);
+      this.permissions.cancelSession(req.sessionId ?? "", req.subagentId);
+    });
+    active.runTurn(req, queue, promptForTurn(req.messages, { fresh }));
+  }
+
+  shutdown(): void {
+    for (const s of this.sessions.values()) s.proc.kill();
+    this.sessions.clear();
+  }
+}

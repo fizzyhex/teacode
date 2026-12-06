@@ -1,0 +1,624 @@
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import type {
+  DaemonEvent,
+  ModelInfo,
+  ModelTransport,
+  ProviderAuthMethod,
+  ProviderInfo,
+  ProviderInstallOption,
+  ProviderInstallProgress,
+  ProviderLogin,
+  ProviderStatus,
+  UsageLimit,
+} from "@teacode/protocol";
+import { AcpAgent, AcpProviderAdapter, AuthRequiredError } from "../models/native/acp.ts";
+import { ClaudeCodeAdapter, probeClaudeCode } from "../models/native/claude-code.ts";
+import { CodexAppServerAdapter } from "../models/native/codex.ts";
+import { NativeSessionBindings, defaultBindingsFile, teacodeHome } from "../models/native/common.ts";
+import type { PermissionBroker } from "../models/native/permissions.ts";
+import type { ModelProviderAdapter } from "../models/types.ts";
+import { PROVIDER_CATALOG, currentPlatformKey, type InstallSpec, type ProviderSpec } from "./catalog.ts";
+import {
+  InstallCancelledError,
+  managedNpmBinary,
+  managedReleaseBinary,
+  npmLatestVersion,
+  removeManagedInstall,
+  runInstall,
+  scriptArgv,
+  scriptDisplay,
+} from "./installers.ts";
+import {
+  compareVersions,
+  findInFolders,
+  nodeVersion,
+  readVersion,
+  refreshSystemPath,
+  resetNodeVersionCache,
+  whichBinary,
+} from "./platform.ts";
+
+const PROBE_TIMEOUT_MS = 60_000;
+const LATEST_CHECK_TTL_MS = 6 * 60 * 60_000;
+const PROGRESS_LOG_LINES = 8;
+
+interface ProviderState {
+  spec: ProviderSpec;
+  status: ProviderStatus;
+  statusDetail?: string;
+  binaryPath?: string;
+  source?: "managed" | "external";
+  version?: string;
+  latestVersion?: string;
+  latestCheckedAt?: number;
+  models: ModelInfo[];
+  authMethods: ProviderAuthMethod[];
+  terminalLogin?: string[];
+  progress?: ProviderInstallProgress;
+  install?: { spec: InstallSpec; option: ProviderInstallOption };
+  installAbort?: AbortController;
+  detecting?: Promise<void>;
+}
+
+function transportFor(spec: ProviderSpec): ModelTransport {
+  switch (spec.protocol) {
+    case "claude-code":
+      return "claude-code";
+    case "codex-app-server":
+      return "codex-app-server";
+    case "agy-acp":
+      return "agy-acp";
+    default:
+      return "acp";
+  }
+}
+
+function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(`${what} timed out after ${Math.round(ms / 1000)}s`)), ms);
+    p.then(
+      (v) => {
+        clearTimeout(t);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(t);
+        reject(e);
+      },
+    );
+  });
+}
+
+function shellQuote(arg: string, shell: "bash" | "powershell"): string {
+  if (/^[\w./:=@-]+$/.test(arg)) return arg;
+  return shell === "powershell" ? `'${arg.replace(/'/g, "''")}'` : `'${arg.replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * Owns every native agent provider: where its CLI lives, whether it is signed
+ * in, which models it offers, how to install it, and the transport that
+ * streams its turns. The registry asks it for models and adapters; the RPC
+ * server forwards install/sign-in actions to it.
+ */
+export class ProviderManager {
+  private readonly states = new Map<string, ProviderState>();
+  private readonly listeners = new Set<(event: DaemonEvent) => void>();
+  private readonly modelListeners = new Set<() => void>();
+  private readonly agents = new Map<string, AcpAgent>();
+  readonly bindings: NativeSessionBindings;
+  readonly acp: AcpProviderAdapter;
+  private readonly claude: ClaudeCodeAdapter | null;
+  private readonly codex: CodexAppServerAdapter | null;
+  private detectedOnce: Promise<void> | null = null;
+  private progressTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  constructor(
+    readonly permissions: PermissionBroker,
+    opts: { catalog?: ProviderSpec[]; bindingsFile?: string } = {},
+  ) {
+    const catalog = opts.catalog ?? PROVIDER_CATALOG;
+    for (const spec of catalog) {
+      this.states.set(spec.id, { spec, status: "checking", models: [], authMethods: [] });
+    }
+    this.bindings = new NativeSessionBindings(opts.bindingsFile ?? defaultBindingsFile());
+    const source = {
+      binaryFor: (id: string) => this.binaryFor(id),
+      agentFor: (id: string) => this.agentFor(id),
+    };
+    this.acp = new AcpProviderAdapter(source, permissions, this.bindings);
+    const claudeSpec = catalog.find((s) => s.protocol === "claude-code");
+    const codexSpec = catalog.find((s) => s.protocol === "codex-app-server");
+    this.claude = claudeSpec ? new ClaudeCodeAdapter(claudeSpec, source, permissions, this.bindings) : null;
+    this.codex = codexSpec ? new CodexAppServerAdapter(codexSpec, source, permissions, this.bindings) : null;
+  }
+
+  onEvent(listener: (event: DaemonEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  setDaemonHttpUrl(url: string): void {
+    this.acp.setDaemonHttpUrl(url);
+    this.claude?.setDaemonHttpUrl(url);
+    this.codex?.setDaemonHttpUrl(url);
+  }
+
+  adapterFor(transport: ModelTransport): ModelProviderAdapter | null {
+    if (transport === "acp") return this.acp;
+    if (transport === "claude-code") return this.claude;
+    if (transport === "codex-app-server") return this.codex;
+    return null;
+  }
+
+  usageLimitsFor(providerId: string): UsageLimit[] {
+    const spec = this.states.get(providerId)?.spec;
+    if (spec?.protocol === "claude-code") return this.claude?.getUsageLimits() ?? [];
+    if (spec?.protocol === "codex-app-server") return this.codex?.getUsageLimits() ?? [];
+    return [];
+  }
+
+  /** Detects every provider once; later calls return the same promise. */
+  ensureDetected(): Promise<void> {
+    this.detectedOnce ??= this.detectAll();
+    return this.detectedOnce;
+  }
+
+  async detectAll(): Promise<void> {
+    await refreshSystemPath();
+    await Promise.all([...this.states.keys()].map((id) => this.detect(id)));
+  }
+
+  /** Re-detects one provider: binary, version, sign-in and models. */
+  detect(id: string): Promise<void> {
+    const state = this.mustState(id);
+    if (state.detecting) return state.detecting;
+    state.detecting = this.runDetect(state).finally(() => {
+      state.detecting = undefined;
+    });
+    return state.detecting;
+  }
+
+  private locate(spec: ProviderSpec): { path: string; source: "managed" | "external" } | null {
+    for (const name of spec.binaries) {
+      const hit = whichBinary(name);
+      if (hit) return { path: hit, source: "external" };
+    }
+    const fromFolders = spec.searchPaths ? findInFolders(spec.binaries, spec.searchPaths) : null;
+    if (fromFolders) return { path: fromFolders, source: "external" };
+    for (const install of spec.install) {
+      const managed =
+        install.kind === "npm"
+          ? managedNpmBinary(spec.id, install.bin)
+          : install.kind === "github-release"
+            ? managedReleaseBinary(spec.id, install.bin)
+            : null;
+      if (managed) return { path: managed, source: "managed" };
+    }
+    return null;
+  }
+
+  private async runDetect(state: ProviderState): Promise<void> {
+    const { spec } = state;
+    const beforeModels = JSON.stringify(state.models.map((m) => m.id));
+    state.install = await this.pickInstall(spec);
+    if (state.status !== "installing") {
+      state.status = "checking";
+      state.statusDetail = undefined;
+      this.emitProvider(state);
+    }
+
+    const found = this.locate(spec);
+    if (!found) {
+      state.binaryPath = undefined;
+      state.source = undefined;
+      state.version = undefined;
+      state.models = [];
+      state.status = state.install ? "not_installed" : "unsupported";
+      state.statusDetail = state.install ? "Not installed" : `No installer for ${currentPlatformKey()}`;
+      this.finishDetect(state, beforeModels);
+      return;
+    }
+    state.binaryPath = found.path;
+    state.source = found.source;
+    state.version = await readVersion(found.path, spec.versionArgs);
+    this.agents.get(spec.id)?.setLaunch({ binaryPath: found.path, args: spec.acpArgs ?? [], env: spec.env });
+
+    if (spec.minVersion && state.version && compareVersions(state.version, spec.minVersion) < 0) {
+      state.models = [];
+      state.status = "outdated";
+      state.statusDetail = `Version ${state.version} is older than ${spec.minVersion}, the first with chat support`;
+      this.finishDetect(state, beforeModels);
+      return;
+    }
+
+    try {
+      await withTimeout(this.probe(state), PROBE_TIMEOUT_MS, `${spec.displayName} check`);
+    } catch (err) {
+      state.models = [];
+      if (err instanceof AuthRequiredError) {
+        state.status = "needs_login";
+        state.statusDetail = "Sign in to start chatting";
+        const extra = err as AuthRequiredError & { authMethods?: ProviderAuthMethod[]; terminalLogin?: string[] };
+        state.authMethods = extra.authMethods ?? [];
+        state.terminalLogin = extra.terminalLogin;
+      } else {
+        state.status = "error";
+        state.statusDetail = err instanceof Error ? err.message : String(err);
+      }
+    }
+    this.finishDetect(state, beforeModels);
+    void this.checkLatest(state);
+  }
+
+  private finishDetect(state: ProviderState, beforeModels: string): void {
+    this.emitProvider(state);
+    if (JSON.stringify(state.models.map((m) => m.id)) !== beforeModels) this.emitModels();
+  }
+
+  private async probe(state: ProviderState): Promise<void> {
+    const { spec } = state;
+    if (spec.protocol === "agy-acp") {
+      // The registry's own AGY client lists Antigravity's models.
+      state.status = "ready";
+      state.statusDetail = undefined;
+      state.models = [];
+      return;
+    }
+    if (spec.protocol === "claude-code") {
+      const res = await probeClaudeCode(spec, state.binaryPath!);
+      state.version = res.version ?? state.version;
+      if (!res.signedIn) throw new AuthRequiredError("Claude Code is signed out");
+      state.models = res.models;
+      state.status = "ready";
+      state.statusDetail = res.account?.plan ? `Signed in · ${res.account.plan}` : "Signed in";
+      return;
+    }
+    if (spec.protocol === "codex-app-server") {
+      const res = await this.codex!.probe();
+      if (!res.signedIn) throw new AuthRequiredError("Codex is signed out");
+      state.models = res.models;
+      state.status = "ready";
+      state.statusDetail = res.account?.plan ? `Signed in · ChatGPT ${res.account.plan}` : "Signed in";
+      return;
+    }
+    const agent = this.agentFor(spec.id);
+    const probeDir = join(teacodeHome(), "probe");
+    mkdirSync(probeDir, { recursive: true });
+    const res = await agent.probe(probeDir);
+    state.models = res.models;
+    state.authMethods = res.authMethods;
+    state.terminalLogin = res.terminalLogin;
+    state.version = state.version ?? res.version;
+    state.status = "ready";
+    state.statusDetail = undefined;
+  }
+
+  private async checkLatest(state: ProviderState): Promise<void> {
+    if (state.source !== "managed") return;
+    const npm = state.spec.install.find((i) => i.kind === "npm");
+    if (!npm || npm.kind !== "npm") return;
+    if (state.latestCheckedAt && Date.now() - state.latestCheckedAt < LATEST_CHECK_TTL_MS) return;
+    state.latestCheckedAt = Date.now();
+    try {
+      const latest = await npmLatestVersion(npm.package, AbortSignal.timeout(10_000));
+      if (latest && latest !== state.latestVersion) {
+        state.latestVersion = latest;
+        this.emitProvider(state);
+      }
+    } catch {
+      // Offline: no update hint.
+    }
+  }
+
+  private async pickInstall(spec: ProviderSpec): Promise<{ spec: InstallSpec; option: ProviderInstallOption } | undefined> {
+    let blocked: { spec: InstallSpec; option: ProviderInstallOption } | undefined;
+    for (const install of spec.install) {
+      if (install.kind === "npm") {
+        if (install.platforms && !install.platforms.includes(currentPlatformKey())) continue;
+        const option: ProviderInstallOption = {
+          kind: "npm",
+          label: `npm · ${install.package}`,
+          scope: "managed",
+          command: `bun add ${install.package}`,
+        };
+        if (install.node) {
+          const node = await nodeVersion();
+          if (!node || compareVersions(node, install.node) < 0) {
+            option.blockedBy = `Node.js ${install.node}+${node ? ` (found ${node})` : ""}`;
+            blocked ??= { spec: install, option };
+            continue;
+          }
+        }
+        return { spec: install, option };
+      }
+      if (install.kind === "github-release") {
+        const asset = install.assets[currentPlatformKey()];
+        if (!asset) continue;
+        return {
+          spec: install,
+          option: { kind: "github-release", label: `GitHub release · ${install.repo}`, scope: "managed", command: asset },
+        };
+      }
+      if (scriptArgv(install)) {
+        return {
+          spec: install,
+          option: { kind: "script", label: "Official installer", scope: "global", command: scriptDisplay(install) },
+        };
+      }
+    }
+    return blocked;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Install / remove / sign in
+  // ---------------------------------------------------------------------------
+
+  async install(id: string): Promise<ProviderInfo> {
+    const state = this.mustState(id);
+    if (state.status === "installing") return this.info(state);
+    state.install = await this.pickInstall(state.spec);
+    if (!state.install) throw new Error(`${state.spec.displayName} can't be installed on ${currentPlatformKey()}`);
+    if (state.install.option.blockedBy) throw new Error(`${state.spec.displayName} needs ${state.install.option.blockedBy}`);
+
+    const abort = new AbortController();
+    state.installAbort = abort;
+    state.status = "installing";
+    state.statusDetail = state.install.option.label;
+    state.progress = { phase: "queued", log: [], startedAt: new Date().toISOString() };
+    this.emitProvider(state);
+
+    const progress = state.progress;
+    const report = {
+      update: (u: Partial<ProviderInstallProgress>) => {
+        Object.assign(progress, Object.fromEntries(Object.entries(u).filter(([, v]) => v !== undefined)));
+        this.emitProgress(state);
+      },
+      log: (line: string) => {
+        progress.log = [...progress.log, line].slice(-PROGRESS_LOG_LINES);
+        this.emitProgress(state);
+      },
+    };
+
+    void (async () => {
+      try {
+        const outcome = await runInstall(state.spec, state.install!.spec, abort.signal, report);
+        progress.phase = "succeeded";
+        progress.version = outcome.version ?? progress.version;
+        progress.finishedAt = new Date().toISOString();
+        progress.message = "Installed";
+        state.status = "checking";
+        this.emitProvider(state);
+        // Stop any agent bound to an older binary before detection relaunches it.
+        this.agents.get(id)?.stop();
+        await this.detect(id);
+        // detect() mutates state.status; re-read it rather than trusting narrowing.
+        if ((state.status as ProviderStatus) === "not_installed") {
+          state.status = "error";
+          state.statusDetail = "The installer finished, but TeaCode can't find the CLI. Restart TeaCode to pick up PATH changes.";
+          this.emitProvider(state);
+        }
+      } catch (err) {
+        const cancelled = err instanceof InstallCancelledError || abort.signal.aborted;
+        progress.phase = cancelled ? "cancelled" : "failed";
+        progress.error = cancelled ? undefined : err instanceof Error ? err.message : String(err);
+        progress.finishedAt = new Date().toISOString();
+        state.status = "checking";
+        this.emitProvider(state);
+        await this.detect(id);
+      } finally {
+        state.installAbort = undefined;
+        resetNodeVersionCache();
+      }
+    })();
+    return this.info(state);
+  }
+
+  cancelInstall(id: string): boolean {
+    const state = this.mustState(id);
+    if (!state.installAbort) return false;
+    state.installAbort.abort();
+    return true;
+  }
+
+  async uninstall(id: string): Promise<ProviderInfo> {
+    const state = this.mustState(id);
+    if (state.source !== "managed") {
+      throw new Error(`${state.spec.displayName} was installed outside TeaCode; remove it with its own uninstaller.`);
+    }
+    this.agents.get(id)?.stop();
+    this.agents.delete(id);
+    await removeManagedInstall(id);
+    state.progress = undefined;
+    await this.detect(id);
+    return this.info(state);
+  }
+
+  /** Signs in through an ACP auth method the agent advertised (e.g. "Log in with Google"). */
+  async authenticate(id: string, methodId: string): Promise<ProviderInfo> {
+    const state = this.mustState(id);
+    const agent = this.agentFor(id);
+    state.statusDetail = "Waiting for sign-in to finish…";
+    this.emitProvider(state);
+    await agent.request("authenticate", { methodId }, 10 * 60_000);
+    await this.detect(id);
+    return this.info(state);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Queries
+  // ---------------------------------------------------------------------------
+
+  list(): ProviderInfo[] {
+    return [...this.states.values()].map((s) => this.info(s));
+  }
+
+  get(id: string): ProviderInfo | undefined {
+    const s = this.states.get(id);
+    return s ? this.info(s) : undefined;
+  }
+
+  /** Ready providers' models, plus one placeholder row per provider that still needs setup. */
+  models(): ModelInfo[] {
+    const out: ModelInfo[] = [];
+    for (const state of this.states.values()) {
+      const { spec } = state;
+      if (state.status === "ready" && spec.protocol === "agy-acp") continue;
+      if (state.status === "ready" && state.models.length > 0) {
+        out.push(...state.models);
+        continue;
+      }
+      out.push({
+        id: spec.id,
+        provider: spec.id,
+        transport: transportFor(spec),
+        displayName: spec.displayName,
+        agentAlias: spec.agentAlias,
+        contextWindow: spec.contextWindow ?? 200_000,
+        supportsReasoning: false,
+        defaultReasoning: "none",
+        supportedReasoningLevels: [],
+        supportsPromptCache: false,
+        placeholder: true,
+        description: state.statusDetail ?? spec.description,
+      });
+    }
+    return out;
+  }
+
+  binaryFor(id: string): string {
+    const state = this.mustState(id);
+    if (!state.binaryPath) throw new Error(`${state.spec.displayName} isn't installed. Use the setup card above the composer.`);
+    return state.binaryPath;
+  }
+
+  agentFor(id: string): AcpAgent {
+    const state = this.mustState(id);
+    const binaryPath = this.binaryFor(id);
+    let agent = this.agents.get(id);
+    if (!agent) {
+      agent = new AcpAgent(state.spec, { binaryPath, args: state.spec.acpArgs ?? [], env: state.spec.env });
+      this.agents.set(id, agent);
+    } else {
+      agent.setLaunch({ binaryPath, args: state.spec.acpArgs ?? [], env: state.spec.env });
+    }
+    return agent;
+  }
+
+  /** User-facing reason a provider can't take a turn right now, or null if it can. */
+  unavailableReason(id: string): string | null {
+    const state = this.states.get(id);
+    if (!state) return null;
+    const name = state.spec.displayName;
+    switch (state.status) {
+      case "ready":
+        return null;
+      case "checking":
+        return `${name} is still being checked. Try again in a moment.`;
+      case "installing":
+        return `${name} is still installing.`;
+      case "not_installed":
+        return `${name} isn't installed yet. Install it from the card above the composer.`;
+      case "needs_login":
+        return `${name} needs you to sign in. Use the card above the composer.`;
+      case "outdated":
+        return `${state.statusDetail}. Update it from the card above the composer.`;
+      case "unsupported":
+        return `${name} isn't available on this platform.`;
+      default:
+        return `${name} isn't working: ${state.statusDetail ?? "unknown error"}`;
+    }
+  }
+
+  shutdown(): void {
+    for (const a of this.agents.values()) a.stop();
+    this.claude?.shutdown();
+    this.codex?.shutdown();
+    for (const s of this.states.values()) s.installAbort?.abort();
+  }
+
+  private loginFor(state: ProviderState): ProviderLogin | undefined {
+    const shell: ProviderLogin["shell"] = process.platform === "win32" ? "powershell" : "bash";
+    const argv = state.terminalLogin ?? state.spec.login?.argv;
+    if (!argv || argv.length === 0) return undefined;
+    const [bin, ...rest] = argv;
+    // Managed installs aren't on PATH: use the resolved binary.
+    const exe = bin === state.spec.binaries[0] || state.spec.binaries.includes(bin!) ? (state.binaryPath ?? bin!) : bin!;
+    const head = shell === "powershell" && /[\s'"]/.test(exe) ? `& ${shellQuote(exe, shell)}` : shellQuote(exe, shell);
+    return {
+      command: [head, ...rest.map((a) => shellQuote(a, shell))].join(" "),
+      shell,
+      hint: state.spec.login?.hint,
+    };
+  }
+
+  private info(state: ProviderState): ProviderInfo {
+    const { spec } = state;
+    return {
+      id: spec.id,
+      displayName: spec.displayName,
+      vendor: spec.vendor,
+      description: spec.description,
+      homepage: spec.homepage,
+      logo: spec.logo,
+      brandColor: spec.brandColor,
+      agentAlias: spec.agentAlias,
+      protocol: spec.protocol,
+      status: state.status,
+      statusDetail: state.statusDetail,
+      version: state.version,
+      minVersion: spec.minVersion,
+      latestVersion:
+        state.latestVersion && state.version && compareVersions(state.latestVersion, state.version) > 0 ? state.latestVersion : undefined,
+      binaryPath: state.binaryPath,
+      source: state.source,
+      install: state.install?.option,
+      login: state.binaryPath ? this.loginFor(state) : undefined,
+      authMethods: state.authMethods.length > 0 ? state.authMethods : undefined,
+      progress: state.progress,
+      modelCount: state.models.length,
+      usageLimits: this.usageLimitsFor(spec.id).length > 0 ? this.usageLimitsFor(spec.id) : undefined,
+    };
+  }
+
+  private mustState(id: string): ProviderState {
+    const s = this.states.get(id);
+    if (!s) throw new Error(`Unknown provider: ${id}`);
+    return s;
+  }
+
+  private emit(event: DaemonEvent): void {
+    for (const l of this.listeners) l(event);
+  }
+
+  private emitProvider(state: ProviderState): void {
+    const timer = this.progressTimers.get(state.spec.id);
+    if (timer) {
+      clearTimeout(timer);
+      this.progressTimers.delete(state.spec.id);
+    }
+    this.emit({ type: "provider.updated", provider: this.info(state) });
+  }
+
+  /** Install progress is chatty; send at most ~8 updates a second. */
+  private emitProgress(state: ProviderState): void {
+    if (this.progressTimers.has(state.spec.id)) return;
+    this.progressTimers.set(
+      state.spec.id,
+      setTimeout(() => {
+        this.progressTimers.delete(state.spec.id);
+        this.emit({ type: "provider.updated", provider: this.info(state) });
+      }, 120),
+    );
+  }
+
+  private emitModels(): void {
+    for (const l of this.modelListeners) l();
+  }
+
+  /** Called when the set of native models changes (install, sign-in, probe). */
+  onModelsChanged(listener: () => void): () => void {
+    this.modelListeners.add(listener);
+    return () => this.modelListeners.delete(listener);
+  }
+}

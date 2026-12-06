@@ -52,6 +52,14 @@ export type StreamChunk =
       imageData?: { base64: string; mimeType: string };
       output?: string;
       exitCode?: number | null;
+      /** File the tool touched (edits, reads). */
+      path?: string;
+      /** Unified diff for file edits. */
+      diff?: string;
+      addedLines?: number;
+      removedLines?: number;
+      /** Short status text shown on the card, e.g. a line range. */
+      detail?: string;
     }
   | { type: "usage"; cacheStats: CacheStats; usageLimits?: UsageLimit[] }
   | { type: "done"; stopReason?: string }
