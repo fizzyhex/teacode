@@ -61,9 +61,30 @@ impl TeaCodeApp {
                             .items_center()
                             .gap(px(8.0))
                             .tooltip(tooltip(
-                                if self.connected { "Connected to daemon" } else { "Daemon unreachable — retrying" },
+                                if let Some(hint) = &self.auth_error {
+                                    format!("Can't sign in to the daemon — {hint}")
+                                } else if self.connected {
+                                    "Connected to daemon".to_string()
+                                } else {
+                                    "Daemon unreachable — retrying".to_string()
+                                },
                                 None,
                             ))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
+                                    if this.is_owner() {
+                                        let entries = vec![icon_item(
+                                            Icon::Laptop,
+                                            "Devices…",
+                                            None,
+                                            MenuAction::OpenDevices,
+                                        )];
+                                        this.open_menu(ev.position, entries, None, cx);
+                                        cx.stop_propagation();
+                                    }
+                                }),
+                            )
                             .child(
                                 div()
                                     .relative()
@@ -118,6 +139,66 @@ impl TeaCodeApp {
                             )),
                     ),
             )
+    }
+
+    /// Devices button (owner only): opens the Devices pairing & management sheet.
+    pub(super) fn render_devices_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.is_owner() {
+            return None;
+        }
+        let online = self.online_device_count();
+        let active = self.devices_ui.open;
+        let tip = if online == 1 {
+            "Devices — 1 online".to_string()
+        } else if online > 1 {
+            format!("Devices — {online} online")
+        } else {
+            "Devices".to_string()
+        };
+        Some(
+            div()
+                .id("devices-btn")
+                .relative()
+                .h(px(28.0))
+                .px(px(7.0))
+                .flex_shrink_0()
+                .rounded(px(6.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .when(active, |d| d.bg(colors::BG_ACTIVE()))
+                .hover(|s| s.bg(colors::BG_HOVER()))
+                .tooltip(tooltip(tip, None))
+                .on_click(cx.listener(|this, _ev, _w, cx| {
+                    if this.devices_ui.open {
+                        this.close_devices_sheet(cx);
+                    } else {
+                        this.open_devices_sheet(cx);
+                    }
+                }))
+                .child(icon(
+                    Icon::Laptop,
+                    15.0,
+                    if active || online > 0 {
+                        colors::TEXT_PRIMARY()
+                    } else {
+                        colors::TEXT_SECONDARY()
+                    },
+                ))
+                .when(online > 0, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top(px(5.0))
+                            .right(px(5.0))
+                            .size(px(5.5))
+                            .rounded_full()
+                            .bg(colors::ACCENT_GREEN()),
+                    )
+                })
+                .into_any_element(),
+        )
     }
 
     /// The layout button: a live miniature of the panes, so the current tiling

@@ -21,6 +21,7 @@ use crate::theme::{colors, pill_bg};
 
 pub enum TextInputEvent {
     Submit(String),
+    SubmitSteer(String),
     Changed(String),
     /// A recognised `@mention` token was clicked; `anchor` is its window-space top-left.
     MentionClicked { range: Range<usize>, alias: String, anchor: Point<Pixels> },
@@ -520,6 +521,13 @@ impl TextInput {
         self.media_tokens = names;
     }
 
+    pub fn set_placeholder(&mut self, placeholder: impl Into<SharedString>) {
+        let next: SharedString = placeholder.into();
+        if self.placeholder != next {
+            self.placeholder = next;
+        }
+    }
+
     pub fn value(&self) -> &str {
         &self.ed.text
     }
@@ -706,6 +714,8 @@ impl TextInput {
                     if self.multiline && m.shift {
                         self.ed.replace(None, "\n");
                         self.changed(cx);
+                    } else if m.alt {
+                        cx.emit(TextInputEvent::SubmitSteer(self.ed.text.clone()));
                     } else {
                         cx.emit(TextInputEvent::Submit(self.ed.text.clone()));
                     }

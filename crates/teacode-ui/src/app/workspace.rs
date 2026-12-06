@@ -541,6 +541,8 @@ impl TeaCodeApp {
                 m.preview_since = None;
             }
             self.divider_drag = None;
+            self.queue_drag_item = None;
+            self.queue_drop_slot = None;
         }
     }
 

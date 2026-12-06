@@ -294,6 +294,10 @@ pub struct UserMessage {
     pub timestamp: String,
     #[serde(default)]
     pub sender: Option<String>,
+    #[serde(default)]
+    pub author: Option<Author>,
+    #[serde(default)]
+    pub steered: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -386,7 +390,161 @@ pub struct SessionDetail {
     pub subagents: Vec<SubagentDetail>,
     #[serde(default)]
     pub browsers: Vec<BrowserTabInfo>,
+    #[serde(default)]
+    pub queues: Vec<QueueState>,
     pub has_interrupted_work: bool,
+}
+
+// ---- Access & chat queue/steer ---------------------------------------------
+
+pub const RPC_ERR_UNAUTHENTICATED: i64 = -32001;
+pub const RPC_ERR_FORBIDDEN: i64 = -32003;
+pub const RPC_ERR_RATE_LIMITED: i64 = -32029;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccessLevel {
+    View,
+    Chat,
+    Drive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClientKind {
+    Desktop,
+    Browser,
+    Phone,
+    Cli,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClientCapability {
+    Browser,
+    Tabs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuthorKind {
+    Owner,
+    Guest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Author {
+    pub id: String,
+    pub kind: AuthorKind,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Principal {
+    pub id: String,
+    pub kind: AuthorKind,
+    pub name: String,
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default)]
+    pub level: Option<AccessLevel>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub kind: ClientKind,
+    pub created_at: String,
+    #[serde(default)]
+    pub last_seen_at: Option<String>,
+    #[serde(default)]
+    pub online: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InviteInfo {
+    pub id: String,
+    pub session_id: String,
+    pub level: AccessLevel,
+    #[serde(default)]
+    pub label: Option<String>,
+    pub created_at: String,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub online: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QueueMode {
+    Queue,
+    Steer,
+}
+
+impl QueueMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queue => "queue",
+            Self::Steer => "steer",
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Queue => Self::Steer,
+            Self::Steer => Self::Queue,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedMessage {
+    pub id: String,
+    pub text: String,
+    pub mode: QueueMode,
+    pub author: Author,
+    pub created_at: String,
+    #[serde(default)]
+    pub attachment_count: u32,
+    #[serde(default)]
+    pub file_count: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueState {
+    #[serde(default)]
+    pub subagent_id: Option<String>,
+    #[serde(default)]
+    pub items: Vec<QueuedMessage>,
+    #[serde(default)]
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthHelloResult {
+    pub principal: Principal,
+    pub protocol_version: u32,
+    pub host: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingCode {
+    pub code: String,
+    pub expires_at: String,
+    #[serde(default)]
+    pub addresses: Vec<String>,
 }
 
 // ---- Native agent providers -------------------------------------------------
@@ -818,6 +976,33 @@ pub enum DaemonEvent {
         #[serde(default)]
         path: Option<String>,
     },
+
+    #[serde(rename = "queue.updated", rename_all = "camelCase")]
+    QueueUpdated {
+        session_id: String,
+        queue: QueueState,
+    },
+
+    #[serde(rename = "devices.updated", rename_all = "camelCase")]
+    DevicesUpdated { devices: Vec<DeviceInfo> },
+
+    #[serde(rename = "pair.completed", rename_all = "camelCase")]
+    PairCompleted { device: DeviceInfo },
+
+    #[serde(rename = "invites.updated", rename_all = "camelCase")]
+    InvitesUpdated { invites: Vec<InviteInfo> },
+
+    #[serde(rename = "access.revoked", rename_all = "camelCase")]
+    AccessRevoked { reason: String },
+
+    #[serde(rename = "access.changed", rename_all = "camelCase")]
+    AccessChanged { principal: Principal },
+}
+
+/// Parses a `DaemonEvent` from a JSON value, returning `None` for unknown event
+/// types so future daemon events never break older UI builds.
+pub fn parse_daemon_event(val: serde_json::Value) -> Option<DaemonEvent> {
+    serde_json::from_value::<DaemonEvent>(val).ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -880,4 +1065,110 @@ pub struct GitStatus {
     pub worktrees: Vec<GitWorktree>,
     #[serde(default)]
     pub branches: Vec<GitBranch>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn deserializes_access_and_queue_types() {
+        let hello: AuthHelloResult = serde_json::from_value(json!({
+            "principal": {
+                "id": "owner",
+                "kind": "owner",
+                "name": "cayde",
+                "deviceId": "dev-1"
+            },
+            "protocolVersion": 1,
+            "host": "workstation"
+        }))
+        .expect("AuthHelloResult");
+        assert_eq!(hello.principal.kind, AuthorKind::Owner);
+        assert_eq!(hello.protocol_version, 1);
+        assert_eq!(hello.host, "workstation");
+
+        let pairing: PairingCode = serde_json::from_value(json!({
+            "code": "ABCD-EFGH",
+            "expiresAt": "2026-12-06T18:15:00Z",
+            "addresses": ["ws://127.0.0.1:4789"]
+        }))
+        .expect("PairingCode");
+        assert_eq!(pairing.code, "ABCD-EFGH");
+        assert_eq!(pairing.addresses.len(), 1);
+
+        let ev = parse_daemon_event(json!({
+            "type": "queue.updated",
+            "sessionId": "s-1",
+            "queue": {
+                "subagentId": "sub-1",
+                "paused": true,
+                "items": [{
+                    "id": "q-1",
+                    "text": "follow up",
+                    "mode": "steer",
+                    "author": { "id": "inv-1", "kind": "guest", "name": "Sam" },
+                    "createdAt": "2026-12-06T18:10:00Z",
+                    "attachmentCount": 1,
+                    "fileCount": 2
+                }]
+            }
+        }))
+        .expect("queue.updated");
+        match ev {
+            DaemonEvent::QueueUpdated { session_id, queue } => {
+                assert_eq!(session_id, "s-1");
+                assert_eq!(queue.subagent_id.as_deref(), Some("sub-1"));
+                assert!(queue.paused);
+                assert_eq!(queue.items.len(), 1);
+                assert_eq!(queue.items[0].mode, QueueMode::Steer);
+                assert_eq!(queue.items[0].author.kind, AuthorKind::Guest);
+                assert_eq!(queue.items[0].attachment_count, 1);
+                assert_eq!(queue.items[0].file_count, 2);
+            }
+            _ => panic!("wrong variant"),
+        }
+
+        let dev_ev = parse_daemon_event(json!({
+            "type": "pair.completed",
+            "device": {
+                "id": "d-1",
+                "name": "iPhone",
+                "kind": "phone",
+                "createdAt": "2026-12-06T18:10:00Z",
+                "online": true
+            }
+        }))
+        .expect("pair.completed");
+        assert!(matches!(dev_ev, DaemonEvent::PairCompleted { .. }));
+
+        let rev_ev = parse_daemon_event(json!({
+            "type": "access.revoked",
+            "reason": "device_revoked"
+        }))
+        .expect("access.revoked");
+        assert!(matches!(rev_ev, DaemonEvent::AccessRevoked { .. }));
+
+        let msg: UserMessage = serde_json::from_value(json!({
+            "id": "m-1",
+            "text": "hi",
+            "mentions": [],
+            "timestamp": "2026-12-06T18:10:00Z",
+            "author": { "id": "inv-1", "kind": "guest", "name": "Alex" },
+            "steered": true
+        }))
+        .expect("UserMessage");
+        assert!(msg.steered);
+        assert_eq!(msg.author.as_ref().map(|a| a.name.as_str()), Some("Alex"));
+    }
+
+    #[test]
+    fn unknown_events_are_ignored_gracefully() {
+        let ev = parse_daemon_event(json!({
+            "type": "future.unknown.event",
+            "foo": "bar"
+        }));
+        assert!(ev.is_none());
+    }
 }
