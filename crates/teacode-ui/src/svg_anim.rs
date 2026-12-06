@@ -574,4 +574,18 @@ mod tests {
         assert!(rendered.frame_count() >= MIN_FRAMES, "frame_count={}", rendered.frame_count());
         assert!(Duration::from(rendered.delay(0)) > Duration::ZERO);
     }
+
+    #[test]
+    fn rasterizes_polygon_without_static_points_attribute() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 300" width="300" height="300">
+            <rect width="300" height="300" fill="#111"/>
+            <polygon fill="#ff6b6b" fill-opacity=".55" stroke="#fff" stroke-width="2" stroke-linejoin="round">
+                <animate attributeName="points" dur="6s" repeatCount="indefinite" values="80.0,131.8 80.0,52.7 80.0,168.2 80.0,247.3;150.0,36.3 249.0,92.2 249.0,207.8 150.0,151.9;80.0,131.8 80.0,52.7 80.0,168.2 80.0,247.3"/>
+            </polygon>
+        </svg>"##;
+        assert!(has_smil_animation(svg));
+        let rendered = rasterize_smil_svg(svg).expect("should rasterize SMIL polygon without static points");
+        assert_eq!(rendered.frame_count(), MAX_FRAMES);
+        assert!(Duration::from(rendered.delay(0)) > Duration::ZERO);
+    }
 }

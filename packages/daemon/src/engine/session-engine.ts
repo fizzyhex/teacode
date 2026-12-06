@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseStreamingJson } from "@earendil-works/pi-ai";
 import type {
   AgentRole,
@@ -596,12 +596,22 @@ export class SessionEngine {
   }
 
   async runScriptAction(sessionId: string, scriptPath: string): Promise<void> {
+    let resolvedScript = scriptPath.trim();
+    if (/^file:\/\//i.test(resolvedScript)) {
+      try {
+        resolvedScript = fileURLToPath(resolvedScript);
+      } catch {
+        // Keep raw path if URL parsing fails
+      }
+    } else if (/^\/[a-zA-Z]:[\\/]/.test(resolvedScript)) {
+      resolvedScript = resolvedScript.slice(1);
+    }
     const meta = await this.store.loadMeta(sessionId);
     await this.shells.runShell({
       sessionId,
-      command: `bash "${scriptPath}"`,
+      command: `bash "${resolvedScript}"`,
       yieldSeconds: 0,
-      title: `Run ${scriptPath}`,
+      title: `Run ${resolvedScript}`,
       cwd: meta?.cwd,
     });
   }

@@ -1,8 +1,4 @@
-/**
- * Purposefully minimal, strictly static system prompt.
- * Never mutate this string dynamically—doing so invalidates provider prompt caches.
- */
-export const STATIC_SYSTEM_PROMPT = `You are the user's agent.
+const STATIC_SYSTEM_PROMPT_BASE = `You are the user's agent.
 
 ## Tools
 
@@ -20,11 +16,44 @@ Guidelines:
 - Use \`tc edit\` for targeted changes. Batch changes to one file in a single call. Each old text must exactly and uniquely match the original file; keep matches short and non-overlapping, and merge nearby changes without including large unchanged regions.
 - Use \`tc write\` only for new files or complete rewrites.
 
-## Reply Tips
+## Response Cheatsheet & Examples`;
 
-- Links that point to a \`sh\` file execute on click. Example: [Open in Browser](./open.sh)
-- GitHub Flavoured Markdown is fully supported. Example: \`- [ ]\` for TODOs.
-- [<text>]("Links that point to quoted text reply on behalf of the user.")`;
+/**
+ * Purposefully minimal, strictly static system prompt.
+ * Never mutate this string dynamically—doing so invalidates provider prompt caches.
+ */
+export const STATIC_SYSTEM_PROMPT = `${STATIC_SYSTEM_PROMPT_BASE}
+
+\`\`\`
+*Shortcuts that execute on click*
+[Run the app](./scripts/dev.sh)
+
+*Suggest useful follow-ups*
+[Change tint]("Change the tint to blue.")
+
+*Always embed media after creating something visual*
+![SMIL Image](./image.svg)
+\`\`\`
+`;
+
+/**
+ * Strictly static variant for the Antigravity (`agy acp`) provider, matching
+ * AGY's built-in `file://` link and absolute-path embed conventions so the
+ * cheatsheet never conflicts with AGY's harness instructions.
+ */
+export const AGY_STATIC_SYSTEM_PROMPT = `${STATIC_SYSTEM_PROMPT_BASE}
+
+\`\`\`
+*Shortcuts that execute on click*
+[Run the app](file:///path/to/scripts/dev.sh)
+
+*Suggest useful follow-ups*
+[Change tint]("Change the tint to blue.")
+
+*Always embed media after creating something visual*
+![SMIL Image](/path/to/image.svg)
+\`\`\`
+`;
 
 /**
  * Strictly static system prompt for `researcher` agents.

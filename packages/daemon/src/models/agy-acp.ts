@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ModelInfo, ReasoningLevel, UsageLimit } from "@teacode/protocol";
-import { RESEARCHER_SYSTEM_PROMPT, STATIC_SYSTEM_PROMPT } from "../context/system-prompt.ts";
+import { AGY_STATIC_SYSTEM_PROMPT, RESEARCHER_SYSTEM_PROMPT } from "../context/system-prompt.ts";
 import { resolveCwd } from "../storage/paths.ts";
 import { inferModelModalities } from "./modalities.ts";
 import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "./types.ts";
@@ -31,7 +31,7 @@ mainAgent: true
 subagent: false
 ---
 
-${STATIC_SYSTEM_PROMPT}
+${AGY_STATIC_SYSTEM_PROMPT}
 `;
   writeFileSync(agentFile, content, "utf8");
   return agentFile;

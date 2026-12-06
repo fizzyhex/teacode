@@ -295,6 +295,7 @@ pub struct TeaCodeApp {
     hl_cache: RefCell<HashMap<u64, Rc<(String, Vec<(Range<usize>, SpanStyle)>)>>>,
     svg_cache: RefCell<HashMap<u64, SvgCacheEntry>>,
     paused_animations: std::collections::HashSet<String>,
+    dismissed_link_embeds: std::collections::HashSet<String>,
     context_menu: Option<ContextMenu>,
     suppress_new_tab_click: bool,
     picker: Option<ModelPicker>,
@@ -441,6 +442,7 @@ impl TeaCodeApp {
             hl_cache: RefCell::new(HashMap::new()),
             svg_cache: RefCell::new(HashMap::new()),
             paused_animations: std::collections::HashSet::new(),
+            dismissed_link_embeds: std::collections::HashSet::new(),
             context_menu: None,
             suppress_new_tab_click: false,
             picker: None,
@@ -2494,9 +2496,29 @@ impl TeaCodeApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let blocks = self.parsed(content, is_streaming);
+        let cwd = self
+            .session_details
+            .get(session_id)
+            .and_then(|d| d.cwd.as_deref())
+            .or_else(|| self.active_detail().and_then(|d| d.cwd.as_deref()));
+
+        // Pre-collect explicit `![alt](src)` image paths so we never duplicate them
+        // when the same file is also linked inline in a text block.
+        let mut seen_image_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for block in blocks.iter() {
+            if let MdBlock::Image { src, .. } = block {
+                if let Some(p) = resolve_markdown_media_path_for_section(src, cwd, Some(section_path)) {
+                    if p.is_file() {
+                        seen_image_paths.insert(normalize_path_cmp(&p.to_string_lossy()));
+                    }
+                }
+            }
+        }
+
         let mut children: Vec<AnyElement> = Vec::with_capacity(blocks.len());
         for (bidx, block) in blocks.iter().enumerate() {
             let key = format!("{key_prefix}:b{bidx}");
+            let mut linked_spans: Option<&[InlineSpan]> = None;
             let el = match block {
                 MdBlock::Heading { level, text } => {
                     let size = match level {
@@ -2512,10 +2534,11 @@ impl TeaCodeApp {
                         .line_height(size * 1.4)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(colors::TEXT_PRIMARY())
-                        .child(SelectableText::new(&self.selection, key, group, text.clone()))
+                        .child(SelectableText::new(&self.selection, key.clone(), group, text.clone()))
                         .into_any_element()
                 }
                 MdBlock::Checkbox { line_index, checked, spans } => {
+                    linked_spans = Some(spans);
                     let (sid, spath, line, checked) = (session_id.to_string(), section_path.to_string(), *line_index, *checked);
                     div()
                         .w_full()
@@ -2553,35 +2576,74 @@ impl TeaCodeApp {
                                 .flex_1()
                                 .min_w_0()
                                 .when(checked, |d| d.text_color(colors::TEXT_SECONDARY()))
-                                .child(self.rich_text(key, group, spans, cx)),
+                                .child(self.rich_text(key.clone(), group, spans, cx)),
                         )
                         .into_any_element()
                 }
-                MdBlock::Bullet { spans } => div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .items_start()
-                    .gap(px(9.0))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .w(px(16.0))
-                            .h(px(21.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(div().size(px(5.0)).rounded_full().bg(colors::TEXT_SECONDARY())),
-                    )
-                    .child(div().flex_1().min_w_0().child(self.rich_text(key, group, spans, cx)))
-                    .into_any_element(),
-                MdBlock::CodeBlock { lang, code } => self.render_code_block(session_id, key, group, lang, code, cx),
-                MdBlock::Image { alt, src } => self.render_markdown_image(&key, alt, src, cx),
+                MdBlock::Bullet { spans } => {
+                    linked_spans = Some(spans);
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .items_start()
+                        .gap(px(9.0))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .w(px(16.0))
+                                .h(px(21.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(div().size(px(5.0)).rounded_full().bg(colors::TEXT_SECONDARY())),
+                        )
+                        .child(div().flex_1().min_w_0().child(self.rich_text(key.clone(), group, spans, cx)))
+                        .into_any_element()
+                }
+                MdBlock::CodeBlock { lang, code } => self.render_code_block(session_id, key.clone(), group, lang, code, cx),
+                MdBlock::Image { alt, src } => self.render_markdown_image(session_id, section_path, &key, alt, src, None, cx),
                 MdBlock::Svg { code } => self.render_inline_svg(&key, code, cx),
-                MdBlock::Paragraph { spans } => self.rich_text(key, group, spans, cx),
-                MdBlock::StreamingPending => typing_dots(SharedString::from(key)).into_any_element(),
+                MdBlock::Paragraph { spans } => {
+                    linked_spans = Some(spans);
+                    self.rich_text(key.clone(), group, spans, cx)
+                }
+                MdBlock::StreamingPending => typing_dots(SharedString::from(key.clone())).into_any_element(),
             };
             children.push(el);
+
+            // Auto-embed local image/SVG files linked inside text blocks right below that block,
+            // with a hover close button so users can dismiss any unwanted preview.
+            if let Some(spans) = linked_spans {
+                let mut linked = Vec::new();
+                collect_linked_image_urls(spans, &mut linked);
+                for (lidx, (label, url)) in linked.into_iter().enumerate() {
+                    let Some(path) = resolve_markdown_media_path_for_section(&url, cwd, Some(section_path)) else {
+                        continue;
+                    };
+                    if !is_image_extension(&path) || !path.is_file() {
+                        continue;
+                    }
+                    let norm = normalize_path_cmp(&path.to_string_lossy());
+                    if !seen_image_paths.insert(norm.clone()) {
+                        continue;
+                    }
+                    let dismiss_key = format!("link-embed:{key_prefix}:{norm}");
+                    if self.dismissed_link_embeds.contains(&dismiss_key) {
+                        continue;
+                    }
+                    let embed_key = format!("{key}:linkimg{lidx}");
+                    children.push(self.render_markdown_image(
+                        session_id,
+                        section_path,
+                        &embed_key,
+                        &label,
+                        &url,
+                        Some(dismiss_key),
+                        cx,
+                    ));
+                }
+            }
         }
 
         div()
@@ -2668,13 +2730,20 @@ impl TeaCodeApp {
 
     fn render_markdown_image(
         &self,
+        session_id: &str,
+        section_path: &str,
         key: &str,
         alt: &str,
         src: &str,
+        dismiss_key: Option<String>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let cwd = self.active_detail().and_then(|d| d.cwd.as_deref());
-        let resolved = resolve_markdown_media_path(src, cwd);
+        let cwd = self
+            .session_details
+            .get(session_id)
+            .and_then(|d| d.cwd.as_deref())
+            .or_else(|| self.active_detail().and_then(|d| d.cwd.as_deref()));
+        let resolved = resolve_markdown_media_path_for_section(src, cwd, Some(section_path));
         let Some(path) = resolved.filter(|p| p.is_file()) else {
             // Fallback: clickable link if it's a remote URL or missing file.
             let url = src.to_string();
@@ -2785,14 +2854,60 @@ impl TeaCodeApp {
                     .child(img_el),
             )
             .when(is_animated, |d| {
+                let right_px = if dismiss_key.is_some() { 40.0 } else { 8.0 };
                 d.child(self.render_anim_pause_button(
                     SharedString::from(format!("md-img-pause-{key}")),
-                    group_name,
+                    group_name.clone(),
                     pause_key,
                     is_paused,
+                    right_px,
                     cx,
                 ))
             })
+            .when_some(dismiss_key, |d, dk| {
+                d.child(self.render_embed_close_button(
+                    SharedString::from(format!("md-img-close-{key}")),
+                    group_name,
+                    dk,
+                    cx,
+                ))
+            })
+            .into_any_element()
+    }
+
+    fn render_embed_close_button(
+        &self,
+        id: SharedString,
+        group_name: SharedString,
+        dismiss_key: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .absolute()
+            .top(px(8.0))
+            .right(px(8.0))
+            .size(px(26.0))
+            .rounded(px(6.0))
+            .bg(colors::BG_POPOVER())
+            .border_1()
+            .border_color(colors::BORDER_STRONG())
+            .shadow_md()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .opacity(0.0)
+            .group_hover(group_name, |s| s.opacity(1.0))
+            .hover(|s| s.bg(colors::BG_HOVER()))
+            .tooltip(tooltip("Close preview", None))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                this.dismissed_link_embeds.insert(dismiss_key.clone());
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .child(icon(Icon::X, 11.0, colors::TEXT_PRIMARY()))
             .into_any_element()
     }
 
@@ -2802,6 +2917,7 @@ impl TeaCodeApp {
         group_name: SharedString,
         pause_key: String,
         is_paused: bool,
+        right_px: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let glyph: AnyElement = if is_paused {
@@ -2821,7 +2937,7 @@ impl TeaCodeApp {
             .id(id)
             .absolute()
             .top(px(8.0))
-            .right(px(8.0))
+            .right(px(right_px))
             .size(px(26.0))
             .rounded(px(6.0))
             .bg(colors::BG_POPOVER())
@@ -2949,6 +3065,7 @@ impl TeaCodeApp {
                     group_name,
                     pause_key,
                     is_paused,
+                    8.0,
                     cx,
                 ))
             })
@@ -6885,6 +7002,18 @@ fn runnable_codeblock_shell(lang: &str) -> Option<&'static str> {
     }
 }
 
+fn collect_linked_image_urls(spans: &[InlineSpan], out: &mut Vec<(String, String)>) {
+    for span in spans {
+        match span {
+            InlineSpan::WebLink { label, url } => {
+                out.push((label.clone(), url.clone()));
+            }
+            InlineSpan::Bold(inner) => collect_linked_image_urls(inner, out),
+            _ => {}
+        }
+    }
+}
+
 fn is_image_extension(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
@@ -6909,15 +7038,35 @@ fn image_format_for_path(path: &Path) -> Option<ImageFormat> {
     }
 }
 
-fn resolve_candidate_path(raw: &str, cwd: Option<&str>) -> PathBuf {
-    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
-    let p = PathBuf::from(trimmed);
-    if p.is_absolute() {
-        p
-    } else if let Some(base) = cwd {
-        Path::new(base).join(p)
+fn strip_leading_slash_before_drive(s: &str) -> &str {
+    if (s.starts_with('/') || s.starts_with('\\'))
+        && s.as_bytes().get(2) == Some(&b':')
+        && s.as_bytes().get(1).is_some_and(|b| b.is_ascii_alphabetic())
+    {
+        &s[1..]
     } else {
-        p
+        s
+    }
+}
+
+fn resolve_candidate_path(raw: &str, cwd: Option<&str>) -> PathBuf {
+    let trimmed = strip_leading_slash_before_drive(raw.trim().trim_matches('"').trim_matches('\''));
+    let p = crate::util::expand_tilde(trimmed);
+    if p.is_absolute() {
+        return p;
+    }
+    let rel = trimmed
+        .strip_prefix("./")
+        .or_else(|| trimmed.strip_prefix(".\\"))
+        .unwrap_or(trimmed);
+    let base = match cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(c) => Some(crate::util::expand_tilde(c)),
+        None => crate::util::home_dir(),
+    };
+    if let Some(base) = base {
+        base.join(rel)
+    } else {
+        PathBuf::from(rel)
     }
 }
 
@@ -6961,24 +7110,21 @@ fn strip_file_url_to_path_str(raw: &str) -> Option<String> {
         let rest = &no_query[scheme_end + 3..];
         let rest = rest.strip_prefix("localhost").unwrap_or(rest);
         let decoded = percent_decode_url_path(rest);
-        // Strip leading '/' before Windows drive letter (e.g. "/C:/Users/..." -> "C:/Users/...")
-        let cleaned = if decoded.starts_with('/')
-            && decoded.as_bytes().get(2) == Some(&b':')
-            && decoded.as_bytes().get(1).is_some_and(|b| b.is_ascii_alphabetic())
-        {
-            &decoded[1..]
-        } else {
-            &decoded
-        };
+        let cleaned = strip_leading_slash_before_drive(&decoded);
         return Some(cleaned.to_string());
     }
-    Some(no_query.to_string())
+    Some(strip_leading_slash_before_drive(no_query).to_string())
 }
 
 fn expand_tilde_path(raw: &str) -> String {
-    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
-        if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-            let home_trimmed = home.trim_end_matches(&['/', '\\'][..]);
+    if raw == "~" {
+        if let Some(home) = crate::util::home_dir() {
+            return home.to_string_lossy().into_owned();
+        }
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        if let Some(home) = crate::util::home_dir() {
+            let home_str = home.to_string_lossy();
+            let home_trimmed = home_str.trim_end_matches(&['/', '\\'][..]);
             return format!("{home_trimmed}/{rest}");
         }
     }
@@ -7022,6 +7168,38 @@ fn resolve_markdown_media_path(src: &str, cwd: Option<&str>) -> Option<PathBuf> 
     let expanded = expand_tilde_path(&raw);
     let resolved = resolve_candidate_path(&expanded, cwd);
     Some(resolved)
+}
+
+fn resolve_markdown_media_path_for_section(
+    src: &str,
+    cwd: Option<&str>,
+    section_path: Option<&str>,
+) -> Option<PathBuf> {
+    let primary = resolve_markdown_media_path(src, cwd)?;
+    if primary.is_file() {
+        return Some(primary);
+    }
+    let raw = strip_file_url_to_path_str(src)?;
+    let expanded = crate::util::expand_tilde(&raw);
+    if !expanded.is_absolute() {
+        if let Some(sec_dir) = section_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::util::expand_tilde)
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+        {
+            let rel = raw
+                .trim()
+                .strip_prefix("./")
+                .or_else(|| raw.trim().strip_prefix(".\\"))
+                .unwrap_or(raw.trim());
+            let candidate = sec_dir.join(rel);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    Some(primary)
 }
 
 fn resolve_tool_image_path(tool: &ToolRunInfo, cwd: Option<&str>) -> Option<PathBuf> {
@@ -7368,5 +7546,34 @@ mod tests {
 
         let svg = resolve_markdown_media_path("file:///C:/Users/cayde/.chat/cube/cube.svg", None).unwrap();
         assert_eq!(svg, PathBuf::from("C:/Users/cayde/.chat/cube/cube.svg"));
+
+        let leading_slash_win =
+            resolve_markdown_media_path("/C:/Users/cayde/spinning-cube.svg", None).unwrap();
+        assert_eq!(leading_slash_win, PathBuf::from("C:/Users/cayde/spinning-cube.svg"));
+
+        let spans = crate::markdown::parse_inlines(
+            "Created [spinning_cube.svg](file:///C:/Users/cayde/spinning_cube.svg) and **[preview.png](./preview.png)**.",
+            false,
+        );
+        let mut linked = Vec::new();
+        collect_linked_image_urls(&spans, &mut linked);
+        assert_eq!(
+            linked,
+            vec![
+                ("spinning_cube.svg".to_string(), "file:///C:/Users/cayde/spinning_cube.svg".to_string()),
+                ("preview.png".to_string(), "./preview.png".to_string()),
+            ]
+        );
+
+        if let Some(home) = crate::util::home_dir() {
+            let rel_none = resolve_markdown_media_path("./spinning-cube.svg", None).unwrap();
+            assert_eq!(rel_none, home.join("spinning-cube.svg"));
+
+            let rel_tilde = resolve_markdown_media_path("./spinning-cube.svg", Some("~")).unwrap();
+            assert_eq!(rel_tilde, home.join("spinning-cube.svg"));
+
+            let rel_sub = resolve_markdown_media_path("./spinning-cube.svg", Some("~/work")).unwrap();
+            assert_eq!(rel_sub, home.join("work").join("spinning-cube.svg"));
+        }
     }
 }
