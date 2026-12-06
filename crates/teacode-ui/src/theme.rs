@@ -1,6 +1,12 @@
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::Duration;
+
 use gpui::{
-    canvas, hsla, linear_color_stop, linear_gradient, point, px, size, Bounds, IntoElement,
-    PaintQuad, Pixels, Rgba, Styled, Window,
+    canvas, div, hsla, linear_color_stop, linear_gradient, point, px, size, Animation,
+    AnimationExt, BoxShadow, Bounds, DispatchPhase, ElementId, HighlightStyle, Hsla, IntoElement,
+    MouseMoveEvent, PaintQuad, ParentElement, Pixels, Point, Rgba, SharedString, Styled,
+    StyledText, Window,
 };
 
 pub mod colors {
@@ -25,6 +31,9 @@ pub mod colors {
     pub const ACCENT_RED: fn() -> Rgba = || rgb(0xf87171);
     pub const ACCENT_PURPLE: fn() -> Rgba = || rgb(0xc084fc);
 
+    /// Matcha leaf. Used as light, not paint: glows, rims, the odd live edge.
+    pub const ACCENT_LEAF: fn() -> Rgba = || rgb(0xa8ffbb);
+
     pub const SELECTION: fn() -> Rgba = || rgba(0x3b82f666);
     pub const BG_POPOVER: fn() -> Rgba = || rgb(0x141416);
 }
@@ -39,80 +48,6 @@ pub const MONO_FONT: &str = "DejaVu Sans Mono";
 /// Same hue as `color` at an arbitrary alpha (for tinted fills and borders).
 pub fn tint(color: Rgba, a: f32) -> Rgba {
     Rgba { a, ..color }
-}
-
-/// Renders a subtle hairline grid and ultra-fine monochrome grain dots over the
-/// black backdrop without hurting 120fps scrolling performance.
-pub fn backdrop_grid_and_noise() -> impl IntoElement {
-    canvas(
-        |_bounds, _window, _cx| {},
-        |bounds: Bounds<Pixels>, _, window: &mut Window, _cx| {
-            let step = 32.0_f32;
-            let grid_color = hsla(0.0, 0.0, 1.0, 0.025);
-            let width = f32::from(bounds.size.width);
-            let height = f32::from(bounds.size.height);
-            let origin_x = f32::from(bounds.origin.x);
-            let origin_y = f32::from(bounds.origin.y);
-
-            // Vertical hairline grid
-            let mut x = 0.0_f32;
-            while x < width {
-                window.paint_quad(PaintQuad {
-                    bounds: Bounds::new(
-                        point(px(origin_x + x), px(origin_y)),
-                        size(px(1.0), bounds.size.height),
-                    ),
-                    corner_radii: Default::default(),
-                    background: grid_color.into(),
-                    border_widths: Default::default(),
-                    border_color: gpui::transparent_black(),
-                    border_style: Default::default(),
-                });
-                x += step;
-            }
-
-            // Horizontal hairline grid
-            let mut y = 0.0_f32;
-            while y < height {
-                window.paint_quad(PaintQuad {
-                    bounds: Bounds::new(
-                        point(px(origin_x), px(origin_y + y)),
-                        size(bounds.size.width, px(1.0)),
-                    ),
-                    corner_radii: Default::default(),
-                    background: grid_color.into(),
-                    border_widths: Default::default(),
-                    border_color: gpui::transparent_black(),
-                    border_style: Default::default(),
-                });
-                y += step;
-            }
-
-            // Deterministic sparse monochrome micro-noise speckles
-            let noise_color = hsla(0.0, 0.0, 1.0, 0.022);
-            let mut seed: u32 = 0x9e37_79b9;
-            let count = ((width * height) / 14_000.0).min(180.0) as usize;
-            for _ in 0..count {
-                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                let nx = (seed & 0xffff) as f32 / 65535.0 * width;
-                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                let ny = (seed & 0xffff) as f32 / 65535.0 * height;
-                window.paint_quad(PaintQuad {
-                    bounds: Bounds::new(
-                        point(px(origin_x + nx), px(origin_y + ny)),
-                        size(px(1.5), px(1.5)),
-                    ),
-                    corner_radii: Default::default(),
-                    background: noise_color.into(),
-                    border_widths: Default::default(),
-                    border_color: gpui::transparent_black(),
-                    border_style: Default::default(),
-                });
-            }
-        },
-    )
-    .absolute()
-    .size_full()
 }
 
 /// Renders a soft vertical fade-to-void with subtle monochrome grain along the
@@ -204,4 +139,338 @@ pub fn pill_bg(color: Rgba) -> Rgba {
         b: color.b,
         a: 0.14,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Light, glow and motion
+// ---------------------------------------------------------------------------
+
+/// Linear blend of two colours, `t` in 0..1 (alpha included).
+pub fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
+    let t = t.clamp(0.0, 1.0);
+    Rgba {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
+    }
+}
+
+/// Cubic ease-out: fast in, settles softly.
+pub fn ease_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+fn quad(bounds: Bounds<Pixels>, background: impl Into<gpui::Background>, radius: f32) -> PaintQuad {
+    PaintQuad {
+        bounds,
+        corner_radii: px(radius).into(),
+        background: background.into(),
+        border_widths: Default::default(),
+        border_color: gpui::transparent_black(),
+        border_style: Default::default(),
+    }
+}
+
+/// A soft leaf halo around an element.
+pub fn leaf_glow(alpha: f32, blur: f32, spread: f32) -> BoxShadow {
+    BoxShadow {
+        color: tint(colors::ACCENT_LEAF(), alpha).into(),
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(blur),
+        spread_radius: px(spread),
+        inset: false,
+    }
+}
+
+/// Layered drop shadow for anything floating over the void (menus, popovers):
+/// a wide ambient falloff, a tight contact shadow, and a breath of leaf.
+pub fn float_shadow() -> Vec<BoxShadow> {
+    vec![
+        BoxShadow {
+            color: hsla(0., 0., 0., 0.62),
+            offset: point(px(0.), px(14.)),
+            blur_radius: px(32.),
+            spread_radius: px(-6.),
+            inset: false,
+        },
+        BoxShadow {
+            color: hsla(0., 0., 0., 0.45),
+            offset: point(px(0.), px(2.)),
+            blur_radius: px(6.),
+            spread_radius: px(0.),
+            inset: false,
+        },
+        leaf_glow(0.035, 22., 0.),
+    ]
+}
+
+/// A 1px rim of light along the top edge of a surface, brightest at its
+/// centre, as if lit from above. Place inside a `relative()` parent.
+pub fn rim_light(alpha: f32) -> impl IntoElement {
+    let lit = tint(gpui::rgb(0xffffff), alpha);
+    let dark = tint(gpui::rgb(0xffffff), 0.0);
+    div()
+        .absolute()
+        .top_0()
+        .left(px(10.))
+        .right(px(10.))
+        .h(px(1.))
+        .flex()
+        .child(div().flex_1().h_full().bg(linear_gradient(90., linear_color_stop(dark, 0.), linear_color_stop(lit, 1.))))
+        .child(div().flex_1().h_full().bg(linear_gradient(90., linear_color_stop(lit, 0.), linear_color_stop(dark, 1.))))
+}
+
+/// Text with a slow band of leaf light sweeping across it on loop. Replaces
+/// status lights: the words themselves show the work is alive.
+pub fn shimmer_text(id: impl Into<ElementId>, text: impl Into<SharedString>, base: Rgba) -> impl IntoElement {
+    let text: SharedString = text.into();
+    let hi = mix(colors::TEXT_PRIMARY(), colors::ACCENT_LEAF(), 0.55);
+    div().with_animation(
+        id,
+        Animation::new(Duration::from_millis(2600)).repeat_synced(),
+        move |d, t| {
+            let n = text.chars().count().max(1) as f32;
+            // Sweep for the first ~75% of the cycle, then rest in the dark.
+            let sweep = (t / 0.75).min(1.0);
+            let resting = t > 0.75;
+            let sigma = (2.6 / n).clamp(0.05, 0.22);
+            let p = -2.0 * sigma + sweep * (1.0 + 4.0 * sigma);
+            // A barely-there breath of the whole label in time with the sweep.
+            let breath = 0.5 - 0.5 * (t * std::f32::consts::TAU).cos();
+            let base_now = mix(base, colors::TEXT_SECONDARY(), 0.18 * breath);
+            let mut highlights = Vec::with_capacity(text.len());
+            for (i, (bi, ch)) in text.char_indices().enumerate() {
+                let x = (i as f32 + 0.5) / n;
+                let w = if resting { 0.0 } else { (-((x - p) / sigma).powi(2)).exp() };
+                let c: Hsla = mix(base_now, hi, w).into();
+                highlights.push((bi..bi + ch.len_utf8(), HighlightStyle { color: Some(c), ..Default::default() }));
+            }
+            d.child(StyledText::new(text.clone()).with_highlights(highlights))
+        },
+    )
+}
+
+/// Where the pointer last lit the grid; shared with the backdrop canvas so it
+/// can ask for a repaint only when the light actually moves.
+#[derive(Clone, Default)]
+pub struct GridLight(Rc<Cell<Option<Point<Pixels>>>>);
+
+/// The void backdrop: a hairline grid lit softly from above that catches the
+/// pointer's light in leaf green, plus sparse monochrome grain. `lit_from`
+/// is the top-left corner of the area where the grid is visible (panels
+/// cover the rest); the pointer only lights the grid inside it.
+pub fn backdrop_grid(light: GridLight, lit_from: Point<Pixels>) -> impl IntoElement {
+    canvas(
+        |_bounds, _window, _cx| {},
+        move |bounds: Bounds<Pixels>, _, window: &mut Window, _cx| {
+            const STEP: f32 = 32.0;
+            const RADIUS: f32 = 190.0;
+            let width = f32::from(bounds.size.width);
+            let height = f32::from(bounds.size.height);
+            let ox = f32::from(bounds.origin.x);
+            let oy = f32::from(bounds.origin.y);
+            let white = gpui::rgb(0xffffff);
+            let leaf = colors::ACCENT_LEAF();
+
+            // Key light from above: lines are brighter near the top and sink
+            // into the void toward the bottom.
+            let v_grad = linear_gradient(
+                180.,
+                linear_color_stop(tint(white, 0.042), 0.),
+                linear_color_stop(tint(white, 0.012), 1.),
+            );
+            let mut x = 0.0_f32;
+            while x < width {
+                window.paint_quad(quad(
+                    Bounds::new(point(px(ox + x), px(oy)), size(px(1.), bounds.size.height)),
+                    v_grad,
+                    0.,
+                ));
+                x += STEP;
+            }
+            let mut y = 0.0_f32;
+            while y < height {
+                let a = 0.040 - 0.028 * (y / height.max(1.));
+                window.paint_quad(quad(
+                    Bounds::new(point(px(ox), px(oy + y)), size(bounds.size.width, px(1.))),
+                    hsla(0., 0., 1., a),
+                    0.,
+                ));
+                y += STEP;
+            }
+
+            // Grain.
+            let mut seed: u32 = 0x9e37_79b9;
+            let count = ((width * height) / 14_000.0).min(180.0) as usize;
+            for _ in 0..count {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let nx = (seed & 0xffff) as f32 / 65535.0 * width;
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let ny = (seed & 0xffff) as f32 / 65535.0 * height;
+                window.paint_quad(quad(
+                    Bounds::new(point(px(ox + nx), px(oy + ny)), size(px(1.5), px(1.5))),
+                    hsla(0., 0., 1., 0.022),
+                    0.,
+                ));
+            }
+
+            // Pointer light: nearby grid lines catch it, brightest at the
+            // pointer and falling off with distance; nodes glint.
+            let mouse = window.mouse_position();
+            let in_region = mouse.x >= lit_from.x && mouse.y >= lit_from.y && bounds.contains(&mouse);
+            if in_region {
+                let (cx, cy) = (f32::from(mouse.x) - ox, f32::from(mouse.y) - oy);
+                let clear = tint(leaf, 0.0);
+                let first_x = ((cx - RADIUS) / STEP).ceil().max(0.0) as i32;
+                let last_x = ((cx + RADIUS) / STEP).floor() as i32;
+                for i in first_x..=last_x {
+                    let gx = i as f32 * STEP;
+                    let dx = (gx - cx).abs();
+                    if dx >= RADIUS || gx >= width {
+                        continue;
+                    }
+                    let k = (1.0 - dx / RADIUS).powi(2) * 0.20;
+                    let half = (RADIUS * RADIUS - dx * dx).sqrt();
+                    let lit = tint(leaf, k);
+                    let top = (cy - half).max(0.0);
+                    let bottom = (cy + half).min(height);
+                    if cy > top {
+                        window.paint_quad(quad(
+                            Bounds::new(point(px(ox + gx), px(oy + top)), size(px(1.), px(cy - top))),
+                            linear_gradient(180., linear_color_stop(clear, 0.), linear_color_stop(lit, 1.)),
+                            0.,
+                        ));
+                    }
+                    if bottom > cy {
+                        window.paint_quad(quad(
+                            Bounds::new(point(px(ox + gx), px(oy + cy)), size(px(1.), px(bottom - cy))),
+                            linear_gradient(180., linear_color_stop(lit, 0.), linear_color_stop(clear, 1.)),
+                            0.,
+                        ));
+                    }
+                }
+                let first_y = ((cy - RADIUS) / STEP).ceil().max(0.0) as i32;
+                let last_y = ((cy + RADIUS) / STEP).floor() as i32;
+                for j in first_y..=last_y {
+                    let gy = j as f32 * STEP;
+                    let dy = (gy - cy).abs();
+                    if dy >= RADIUS || gy >= height {
+                        continue;
+                    }
+                    let k = (1.0 - dy / RADIUS).powi(2) * 0.20;
+                    let half = (RADIUS * RADIUS - dy * dy).sqrt();
+                    let lit = tint(leaf, k);
+                    let left = (cx - half).max(0.0);
+                    let right = (cx + half).min(width);
+                    if cx > left {
+                        window.paint_quad(quad(
+                            Bounds::new(point(px(ox + left), px(oy + gy)), size(px(cx - left), px(1.))),
+                            linear_gradient(90., linear_color_stop(clear, 0.), linear_color_stop(lit, 1.)),
+                            0.,
+                        ));
+                    }
+                    if right > cx {
+                        window.paint_quad(quad(
+                            Bounds::new(point(px(ox + cx), px(oy + gy)), size(px(right - cx), px(1.))),
+                            linear_gradient(90., linear_color_stop(lit, 0.), linear_color_stop(clear, 1.)),
+                            0.,
+                        ));
+                    }
+                }
+                for i in first_x..=last_x {
+                    for j in first_y..=last_y {
+                        let (gx, gy) = (i as f32 * STEP, j as f32 * STEP);
+                        let d = ((gx - cx).powi(2) + (gy - cy).powi(2)).sqrt();
+                        if d >= RADIUS * 0.8 {
+                            continue;
+                        }
+                        let k = (1.0 - d / (RADIUS * 0.8)).powi(3);
+                        let r = 1.0 + 1.5 * k;
+                        window.paint_quad(quad(
+                            Bounds::new(point(px(ox + gx + 0.5 - r), px(oy + gy + 0.5 - r)), size(px(2. * r), px(2. * r))),
+                            tint(leaf, 0.55 * k),
+                            r,
+                        ));
+                    }
+                }
+            }
+
+            // Repaint as the pointer moves through the lit area (and once as
+            // it leaves), throttled to meaningful movement.
+            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, _| {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                let inside = ev.position.x >= lit_from.x && ev.position.y >= lit_from.y;
+                let last = light.0.get();
+                let moved = match last {
+                    Some(p) => (p.x - ev.position.x).abs() + (p.y - ev.position.y).abs() >= px(3.),
+                    None => true,
+                };
+                if inside && moved {
+                    light.0.set(Some(ev.position));
+                    window.refresh();
+                } else if !inside && last.is_some() {
+                    light.0.set(None);
+                    window.refresh();
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_full()
+}
+
+/// Film grain scattered across the sidebar, with a faint light falling from
+/// its top edge. Deterministic so it never crawls between frames.
+pub fn sidebar_grain() -> impl IntoElement {
+    canvas(
+        |_bounds, _window, _cx| {},
+        |bounds: Bounds<Pixels>, _, window: &mut Window, _cx| {
+            let width = f32::from(bounds.size.width);
+            let height = f32::from(bounds.size.height);
+            if width <= 0.0 || height <= 0.0 {
+                return;
+            }
+            let ox = f32::from(bounds.origin.x);
+            let oy = f32::from(bounds.origin.y);
+            let white = gpui::rgb(0xffffff);
+            let glow_h = height.min(220.);
+            window.paint_quad(quad(
+                Bounds::new(bounds.origin, size(bounds.size.width, px(glow_h))),
+                linear_gradient(180., linear_color_stop(tint(white, 0.028), 0.), linear_color_stop(tint(white, 0.0), 1.)),
+                0.,
+            ));
+            let mut seed: u32 = 0x2545_f491;
+            let count = ((width * height) / 150.0).min(2400.0) as usize;
+            for _ in 0..count {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let nx = (seed >> 8 & 0xffff) as f32 / 65535.0 * width;
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let ny = (seed >> 8 & 0xffff) as f32 / 65535.0 * height;
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let r = (seed >> 8 & 0xff) as f32 / 255.0;
+                let (color, s) = if r > 0.985 {
+                    (tint(colors::ACCENT_LEAF(), 0.07), 1.0)
+                } else if r > 0.8 {
+                    (tint(white, 0.055), 1.0)
+                } else if r > 0.35 {
+                    (tint(white, 0.032), 1.0)
+                } else {
+                    (hsla(0., 0., 0., 0.35).into(), 1.0)
+                };
+                window.paint_quad(quad(
+                    Bounds::new(point(px(ox + nx), px(oy + ny)), size(px(s), px(s))),
+                    color,
+                    0.,
+                ));
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
 }

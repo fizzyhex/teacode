@@ -16,8 +16,8 @@ use gpui::{
     Entity, FocusHandle, FontWeight, Image, ImageFormat, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
     ParentElement, PathPromptOptions, Pixels, Point, Render, RenderImage, Rgba, ScrollDelta,
-    ScrollHandle, ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, StyledImage,
-    Window,
+    ScrollHandle, ScrollWheelEvent, SharedString, SpringAnimation, SpringConfig, StatefulInteractiveElement,
+    Styled, StyledImage, Window,
 };
 use serde_json::json;
 
@@ -49,19 +49,26 @@ use crate::svg_anim::{
     has_smil_animation, rasterize_smil_first_frame, rasterize_smil_svg,
     rasterize_smil_svg_cancellable, rasterize_static_svg,
 };
-use crate::theme::{backdrop_grid_and_noise, chat_bottom_fade, colors, pill_bg, tint, MONO_FONT};
+use crate::theme::{
+    backdrop_grid, chat_bottom_fade, colors, ease_out, float_shadow, leaf_glow, pill_bg, rim_light, shimmer_text,
+    sidebar_grain, tint, GridLight, MONO_FONT,
+};
 use crate::util::{
     clock_utc, complete_directories, cwd_folder_label, elapsed_secs_since_rfc3339,
     ensure_trailing_sep, format_tokens, format_turn_subtext, is_existing_dir, normalize_cwd_key,
     parse_rfc3339, relative_time, search_picker_entries, strip_ansi, unique_aliases, CwdHistory,
     PickerEntry,
 };
-use crate::widgets::{scrollbar, tooltip, ScrollbarState};
+use crate::widgets::{scrollbar, smooth_scroll, tooltip, ScrollbarState, SmoothScroll};
 
 const GROUP_CHAT: u8 = 0;
 const GROUP_POPOUT: u8 = 1;
 const GROUP_TERMINAL: u8 = 2;
 const CHAT_MAX_W: f32 = 880.0;
+const SIDEBAR_W: f32 = 260.0;
+const TAB_FALL: Duration = Duration::from_millis(260);
+const MENU_IN: Duration = Duration::from_millis(160);
+const MENU_OUT: Duration = Duration::from_millis(130);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ActiveTab {
@@ -175,6 +182,15 @@ impl TimelineItem {
     }
 }
 
+/// A tab that was just closed, drawn falling out of the strip.
+struct GhostTab {
+    key: String,
+    icon: Icon,
+    label: String,
+    next_key: Option<String>,
+    at: Instant,
+}
+
 #[derive(Clone)]
 struct DragMediaFile {
     path: PathBuf,
@@ -280,6 +296,7 @@ enum MenuAction {
     ScrollToBottom,
 }
 
+#[derive(Clone)]
 enum MenuEntry {
     Item {
         icon: Option<Icon>,
@@ -300,7 +317,9 @@ fn icon_item(icon: Icon, label: impl Into<SharedString>, hint: Option<&'static s
     MenuEntry::Item { icon: Some(icon), label: label.into(), hint, action, disabled: false, danger: false }
 }
 
+#[derive(Clone)]
 pub(crate) struct ContextMenu {
+    opened_at: Instant,
     position: Point<Pixels>,
     entries: Vec<MenuEntry>,
     highlighted: Option<usize>,
@@ -428,6 +447,20 @@ pub struct TeaCodeApp {
     lightbox: Option<ImageLightbox>,
     window_title: String,
     did_initial_focus: bool,
+
+    // Motion & light
+    sidebar_collapsed: bool,
+    grid_light: GridLight,
+    chat_smooth: SmoothScroll,
+    /// When each piece of content (timeline item, tab, session row) was first
+    /// drawn, so it eases in once and stays put afterwards.
+    entrance_seen: RefCell<HashMap<String, Instant>>,
+    /// Set during render when anything is mid-transition and needs another frame.
+    motion_live: std::cell::Cell<bool>,
+    tab_order: RefCell<Vec<String>>,
+    ghost_tabs: Vec<GhostTab>,
+    menu_snapshot: Option<ContextMenu>,
+    menu_closing: Option<(ContextMenu, Instant)>,
 }
 
 impl TeaCodeApp {
@@ -598,6 +631,15 @@ impl TeaCodeApp {
             picker_dismissed_at: None,
             confirm_delete: None,
             lightbox: None,
+            sidebar_collapsed: false,
+            grid_light: GridLight::default(),
+            chat_smooth: SmoothScroll::default(),
+            entrance_seen: RefCell::new(HashMap::new()),
+            motion_live: std::cell::Cell::new(false),
+            tab_order: RefCell::new(Vec::new()),
+            ghost_tabs: Vec::new(),
+            menu_snapshot: None,
+            menu_closing: None,
             window_title: String::new(),
             did_initial_focus: false,
         }
@@ -835,6 +877,10 @@ impl TeaCodeApp {
                 }
                 "l" => {
                     self.focus_composer(window, cx);
+                    true
+                }
+                "b" => {
+                    self.sidebar_collapsed = !self.sidebar_collapsed;
                     true
                 }
                 "a" => {
@@ -1631,6 +1677,7 @@ impl TeaCodeApp {
     // -----------------------------------------------------------------------
 
     fn select_session(&mut self, id: String, cx: &mut Context<Self>) {
+        self.chat_smooth.cancel();
         let prev_id = self.active_session_id.clone();
         if prev_id.as_deref() != Some(id.as_str()) {
             // Preserve per-session composer draft across tab switches.
@@ -1667,6 +1714,7 @@ impl TeaCodeApp {
 
     fn close_subagent_tab(&mut self, subagent_id: String, cx: &mut Context<Self>) {
         let Some(sid) = self.active_session_id.clone() else { return };
+        self.drop_ghost_tab(format!("sub:{subagent_id}"));
         self.closed_subagent_tabs.insert((sid.clone(), subagent_id.clone()));
         self.client.call(
             "subagent.close",
@@ -2404,7 +2452,7 @@ impl TeaCodeApp {
 
     fn open_menu(&mut self, position: Point<Pixels>, entries: Vec<MenuEntry>, input: Option<Entity<TextInput>>, cx: &mut Context<Self>) {
         self.picker = None;
-        self.context_menu = Some(ContextMenu { position, entries, highlighted: None, input, is_new_tab: false });
+        self.context_menu = Some(ContextMenu { opened_at: Instant::now(), position, entries, highlighted: None, input, is_new_tab: false });
         cx.notify();
     }
 
@@ -2416,6 +2464,7 @@ impl TeaCodeApp {
             icon_item(Icon::Terminal, "Terminal", None, MenuAction::NewTerminalTab),
         ];
         self.context_menu = Some(ContextMenu {
+            opened_at: Instant::now(),
             position,
             entries,
             highlighted: None,
@@ -2634,7 +2683,35 @@ impl TeaCodeApp {
         self.popout_section_path = pin.then_some(path);
     }
 
+    /// Leaves a falling copy of a tab behind as it closes.
+    fn drop_ghost_tab(&mut self, key: String) {
+        let (icon_kind, label) = if let Some(id) = key.strip_prefix("term:") {
+            match self.terminals.iter().find(|t| t.id == id) {
+                Some(t) => (Icon::Terminal, t.title.clone()),
+                None => return,
+            }
+        } else if let Some(id) = key.strip_prefix("br:") {
+            match self.browsers.iter().find(|b| b.id == id) {
+                Some(b) => (Icon::Globe, b.title.clone()),
+                None => return,
+            }
+        } else if let Some(id) = key.strip_prefix("sub:") {
+            match self.active_detail().and_then(|d| d.subagents.iter().find(|s| s.id == id)) {
+                Some(s) => (Icon::Sparkle, s.title.clone()),
+                None => return,
+            }
+        } else {
+            return;
+        };
+        let order = self.tab_order.borrow();
+        let Some(ix) = order.iter().position(|k| *k == key) else { return };
+        let next_key = order.get(ix + 1).cloned();
+        drop(order);
+        self.ghost_tabs.push(GhostTab { key, icon: icon_kind, label, next_key, at: Instant::now() });
+    }
+
     fn close_terminal(&mut self, tid: String) {
+        self.drop_ghost_tab(format!("term:{tid}"));
         self.client.call("terminal.close", "terminal.close", json!({ "terminalId": tid }));
         self.running_codeblocks.retain(|_, run| run.terminal_id != tid);
         let pos = self.terminals.iter().position(|t| t.id == tid);
@@ -3491,6 +3568,7 @@ impl TeaCodeApp {
     }
 
     fn close_browser_tab(&mut self, bid: String, cx: &mut Context<Self>) {
+        self.drop_ghost_tab(format!("br:{bid}"));
         if let Some(pos) = self.browsers.iter().position(|b| b.id == bid) {
             let sid = self.browsers[pos].session_id.clone();
             self.browsers[pos].set_visible(false, cx);
@@ -5444,7 +5522,7 @@ impl TeaCodeApp {
             .rounded(px(10.0))
             .border_1()
             .border_color(colors::BORDER_SUBTLE())
-            .bg(tint(colors::ACCENT_PURPLE(), 0.04))
+            .bg(tint(colors::BG_ELEVATED(), 0.6))
             .flex()
             .flex_col()
             .gap(px(6.0))
@@ -5462,8 +5540,13 @@ impl TeaCodeApp {
                         }
                         cx.notify();
                     }))
-                    .child(pulse_dot("thinking-pulse".into(), colors::ACCENT_PURPLE()))
-                    .child(div().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(colors::ACCENT_PURPLE()).child("Thinking"))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(shimmer_text("thinking-shimmer", "Thinking", colors::TEXT_SECONDARY())),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -5515,18 +5598,13 @@ impl TeaCodeApp {
             .flex()
             .items_center()
             .gap(px(6.0))
-            .when(active, |d| {
-                d.child(pulse_dot(
-                    SharedString::from(format!("turn-pulse-{id}")),
-                    colors::ACCENT_AMBER(),
-                ))
-            })
             .child(
                 div()
                     .min_w_0()
                     .text_size(px(11.5))
                     .text_color(colors::TEXT_MUTED())
-                    .child(text),
+                    .when(active, |d| d.child(shimmer_text(SharedString::from(format!("turn-shimmer-{id}")), text.clone(), colors::TEXT_MUTED())))
+                    .when(!active, |d| d.child(text)),
             )
             .into_any_element()
     }
@@ -6120,17 +6198,109 @@ impl TeaCodeApp {
     // Rendering: chrome
     // -----------------------------------------------------------------------
 
+    // -----------------------------------------------------------------------
+    // Motion
+    // -----------------------------------------------------------------------
+
+    /// Eased 0→1 progress of `key`'s entrance, or `None` once it has settled.
+    /// The clock starts the first frame `key` is drawn, so content eases in
+    /// once and never replays when you come back to it.
+    fn entrance(&self, key: &str, duration: Duration) -> Option<f32> {
+        let now = Instant::now();
+        let start = *self.entrance_seen.borrow_mut().entry(key.to_string()).or_insert(now);
+        let t = (now - start).as_secs_f32() / duration.as_secs_f32();
+        if t >= 1.0 {
+            return None;
+        }
+        self.motion_live.set(true);
+        Some(ease_out(t))
+    }
+
+    /// Wraps a chat item so it drifts up and fades in on first appearance.
+    fn enter_item(&self, key: &str, el: AnyElement) -> AnyElement {
+        // Scoped to the session (and subagent): response ids repeat across sessions.
+        let scope = self.active_live_key().unwrap_or_default();
+        match self.entrance(&format!("item:{scope}:{key}"), Duration::from_millis(520)) {
+            None => el,
+            Some(e) => div()
+                .relative()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .top(px((1.0 - e) * 12.0))
+                .opacity(e)
+                .child(el)
+                .into_any_element(),
+        }
+    }
+
+    /// Ghost tabs that were closed just before the tab `key`.
+    fn ghosts_before(&self, key: Option<&str>, present: &[String]) -> Vec<AnyElement> {
+        self.ghost_tabs
+            .iter()
+            .filter(|g| match key {
+                Some(k) => g.next_key.as_deref() == Some(k),
+                None => g.next_key.as_ref().map_or(true, |n| !present.contains(n)),
+            })
+            .map(|g| {
+                let t = (g.at.elapsed().as_secs_f32() / TAB_FALL.as_secs_f32()).min(1.0);
+                tab_item(
+                    SharedString::from(format!("ghost-{}", g.key)),
+                    g.icon,
+                    colors::TEXT_MUTED(),
+                    g.label.clone(),
+                    false,
+                )
+                // Falls like it has weight, while the gap closes behind it.
+                .top(px(18.0 * t * t))
+                .opacity((1.0 - t).powf(1.5))
+                .w(px(184.0 * (1.0 - ease_out(t))))
+                .min_w(px(0.))
+                .px(px(12.0 * (1.0 - t)))
+                .overflow_hidden()
+                .into_any_element()
+            })
+            .collect()
+    }
+
+    /// Lets a freshly opened tab rise into the strip.
+    fn raise_tab(&self, key: &str, tab: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
+        match self.entrance(&format!("tab:{key}"), Duration::from_millis(340)) {
+            None => tab,
+            Some(e) => tab.top(px((1.0 - e) * 16.0)).opacity(0.25 + 0.75 * e),
+        }
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active_id = self.active_session_id.clone();
+        let target = px(if self.sidebar_collapsed { 0.0 } else { SIDEBAR_W });
         div()
-            .w(px(260.0))
+            .id("sidebar-shell")
+            .relative()
+            .min_w(px(0.))
+            .flex_shrink_0()
+            .h_full()
+            .overflow_hidden()
+            .with_spring(
+                "sidebar-spring",
+                SpringAnimation::new(SpringConfig::new(300.0, 33.0, 1.0)).to(target),
+                |d, w: Pixels| {
+                    let f = (f32::from(w) / SIDEBAR_W).clamp(0.0, 1.0);
+                    d.w(w).opacity(0.2 + 0.8 * f).when(f > 0.01, |d| d.border_r_1().border_color(colors::BORDER_SUBTLE()))
+                },
+            )
+            .child(
+        div()
+            .relative()
+            .w(px(SIDEBAR_W))
             .flex_shrink_0()
             .h_full()
             .flex()
             .flex_col()
             .bg(colors::BG_SURFACE())
-            .border_r_1()
-            .border_color(colors::BORDER_SUBTLE())
+            .child(sidebar_grain())
             .child(
                 div()
                     .px(px(14.0))
@@ -6145,7 +6315,13 @@ impl TeaCodeApp {
                             .items_center()
                             .gap(px(8.0))
                             .tooltip(tooltip(if self.connected { "Connected to daemon" } else { "Daemon unreachable — retrying" }, None))
-                            .child(div().size(px(8.0)).rounded_full().bg(if self.connected { colors::ACCENT_GREEN() } else { colors::ACCENT_RED() }))
+                            .child(
+                                div()
+                                    .size(px(7.0))
+                                    .rounded_full()
+                                    .bg(if self.connected { colors::ACCENT_LEAF() } else { colors::ACCENT_RED() })
+                                    .when(self.connected, |d| d.shadow(vec![leaf_glow(0.55, 8.0, 0.5)])),
+                            )
                             .child(div().text_size(px(14.5)).font_weight(FontWeight::SEMIBOLD).text_color(colors::TEXT_PRIMARY()).child("teacode")),
                     )
                     .child(
@@ -6155,7 +6331,11 @@ impl TeaCodeApp {
                             .py(px(4.0))
                             .rounded(px(6.0))
                             .bg(colors::BG_ELEVATED())
-                            .hover(|s| s.bg(colors::BG_HOVER()).border_color(colors::BORDER_STRONG()))
+                            .hover(|s| {
+                                s.bg(colors::BG_HOVER())
+                                    .border_color(tint(colors::ACCENT_LEAF(), 0.32))
+                                    .shadow(vec![leaf_glow(0.10, 14.0, 0.0)])
+                            })
                             .border_1()
                             .border_color(colors::BORDER_SUBTLE())
                             .flex()
@@ -6209,16 +6389,31 @@ impl TeaCodeApp {
                             || s.running_subagents > 0
                             || s.active_turn
                             || self.is_session_streaming(&s.id);
+                        let enter = self.entrance(&format!("sess:{}", s.id), Duration::from_millis(420));
                         div()
                             .id(SharedString::from(format!("sess-{}", s.id)))
                             .group(group_name.clone())
+                            .relative()
                             .w_full()
                             .min_w_0()
                             .px(px(10.0))
                             .py(px(7.0))
                             .rounded(px(7.0))
                             .cursor_pointer()
-                            .when(is_active, |d| d.bg(colors::BG_ACTIVE()))
+                            .when_some(enter, |d, e| d.left(px((1.0 - e) * -10.0)).opacity(e))
+                            .when(is_active, |d| {
+                                d.bg(tint(colors::BG_ACTIVE(), 0.85)).child(
+                                    div()
+                                        .absolute()
+                                        .left(px(0.))
+                                        .top(px(9.))
+                                        .bottom(px(9.))
+                                        .w(px(2.))
+                                        .rounded_full()
+                                        .bg(tint(colors::ACCENT_LEAF(), 0.85))
+                                        .shadow(vec![leaf_glow(0.45, 8.0, 0.0)]),
+                                )
+                            })
                             .hover(|st| st.bg(colors::BG_HOVER()))
                             .on_click(cx.listener(move |this, _ev, _w, cx| {
                                 this.select_session(sid.clone(), cx);
@@ -6351,6 +6546,7 @@ impl TeaCodeApp {
                                     .child(div().h_full().rounded_full().bg(color).w(relative_px(pct / 100.0))),
                             )
                     })),
+            ),
             )
     }
 
@@ -6387,6 +6583,13 @@ impl TeaCodeApp {
             .filter(|b| b.session_id == active_sid || b.session_id.is_empty())
             .map(|b| (b.id.clone(), b.title.clone(), b.url.clone(), b.loading, b.agent_active))
             .collect();
+        let present_tabs: Vec<String> = std::iter::once("chat".to_string())
+            .chain(open_subagents.iter().map(|s| format!("sub:{}", s.id)))
+            .chain(session_terminals.iter().map(|t| format!("term:{}", t.id)))
+            .chain(session_browsers.iter().map(|b| format!("br:{}", b.0)))
+            .collect();
+        *self.tab_order.borrow_mut() = present_tabs.clone();
+        let orphan_ghosts = self.ghosts_before(None, &present_tabs);
 
         div()
             .w_full()
@@ -6396,7 +6599,33 @@ impl TeaCodeApp {
             .border_b_1()
             .border_color(colors::BORDER_SUBTLE())
             .bg(colors::BG_SURFACE())
+            .relative()
             .flex()
+            .child(rim_light(0.05))
+            .child(
+                div()
+                    .id("sidebar-toggle")
+                    .h_full()
+                    .w(px(40.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .border_r_1()
+                    .border_color(colors::BORDER_SUBTLE())
+                    .cursor_pointer()
+                    .hover(|s| s.bg(colors::BG_HOVER()))
+                    .tooltip(tooltip(if self.sidebar_collapsed { "Show sidebar" } else { "Hide sidebar" }, Some("Ctrl+B")))
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.sidebar_collapsed = !this.sidebar_collapsed;
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        Icon::SidebarSimple,
+                        15.0,
+                        if self.sidebar_collapsed { colors::TEXT_MUTED() } else { colors::TEXT_SECONDARY() },
+                    )),
+            )
             .child(
                 div()
                     .flex_1()
@@ -6415,13 +6644,13 @@ impl TeaCodeApp {
                         let chat_tab_id = ActiveTab::Chat.tab_id(&active_sid);
                         let chat_tab_id_menu = chat_tab_id.clone();
                         let chat_tooltip = format!("{} [{}]", chat_title, chat_tab_id);
-                        tab_item(
+                        self.raise_tab("chat", tab_item(
                             SharedString::from("stab-main-chat"),
                             Icon::ChatCircle,
                             icon_color,
                             chat_title,
                             chat_active,
-                        )
+                        ))
                         .tooltip(tooltip(chat_tooltip, None))
                         .on_click(cx.listener(|this, _ev, _w, cx| {
                             this.active_tab = Some(ActiveTab::Chat);
@@ -6450,7 +6679,7 @@ impl TeaCodeApp {
                             d.child(pulse_dot(SharedString::from("stab-p-main"), colors::ACCENT_AMBER()))
                         })
                     })
-                    .children(open_subagents.into_iter().map(|sub| {
+                    .children(open_subagents.into_iter().flat_map(|sub| {
                         let (sub_click, sub_mid, sub_menu, sub_close) =
                             (sub.id.clone(), sub.id.clone(), sub.id.clone(), sub.id.clone());
                         let is_active = self.active_tab == Some(ActiveTab::Subagent(sub.id.clone()));
@@ -6470,13 +6699,15 @@ impl TeaCodeApp {
                         let sub_tab_id = ActiveTab::Subagent(sub.id.clone()).tab_id(&active_sid);
                         let sub_tab_id_menu = sub_tab_id.clone();
                         let sub_tooltip = format!("{} [{}]", sub.title, sub_tab_id);
-                        tab_item(
+                        let tab_key = format!("sub:{}", sub.id);
+                        let mut out = self.ghosts_before(Some(&tab_key), &present_tabs);
+                        let tab = self.raise_tab(&tab_key, tab_item(
                             SharedString::from(format!("subtab-{}", sub.id)),
                             Icon::Sparkle,
                             icon_color,
                             sub.title.clone(),
                             is_active,
-                        )
+                        ))
                         .tooltip(tooltip(sub_tooltip, None))
                         .group(group_name.clone())
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
@@ -6544,9 +6775,11 @@ impl TeaCodeApp {
                                     cx.stop_propagation();
                                 }))
                                 .child(icon(Icon::X, 11.0, colors::TEXT_MUTED())),
-                        )
+                        );
+                        out.push(tab.into_any_element());
+                        out
                     }))
-                    .children(session_terminals.into_iter().map(|t| {
+                    .children(session_terminals.into_iter().flat_map(|t| {
                         let (tid, tid_close, tid_mid, tid_menu) =
                             (t.id.clone(), t.id.clone(), t.id.clone(), t.id.clone());
                         let is_active = self.active_tab == Some(ActiveTab::Terminal(t.id.clone()));
@@ -6561,13 +6794,15 @@ impl TeaCodeApp {
                         let term_tab_id = ActiveTab::Terminal(t.id.clone()).tab_id(&active_sid);
                         let term_tab_id_menu = term_tab_id.clone();
                         let term_tooltip = format!("{} [{}]", t.title, term_tab_id);
-                        tab_item(
+                        let tab_key = format!("term:{}", t.id);
+                        let mut out = self.ghosts_before(Some(&tab_key), &present_tabs);
+                        let tab = self.raise_tab(&tab_key, tab_item(
                             SharedString::from(format!("tab-{}", t.id)),
                             Icon::Terminal,
                             icon_color,
                             t.title.clone(),
                             is_active,
-                        )
+                        ))
                         .tooltip(tooltip(term_tooltip, None))
                         .group(group_name.clone())
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
@@ -6626,9 +6861,11 @@ impl TeaCodeApp {
                                     cx.notify();
                                 }))
                                 .child(icon(Icon::X, 11.0, colors::TEXT_MUTED())),
-                        )
+                        );
+                        out.push(tab.into_any_element());
+                        out
                     }))
-                    .children(session_browsers.into_iter().map(|(bid, btitle, burl, bloading, bagent)| {
+                    .children(session_browsers.into_iter().flat_map(|(bid, btitle, burl, bloading, bagent)| {
                         let (bid_click, bid_mid, bid_menu, bid_close) =
                             (bid.clone(), bid.clone(), bid.clone(), bid.clone());
                         let is_active = self.active_tab == Some(ActiveTab::Browser(bid.clone()));
@@ -6644,13 +6881,15 @@ impl TeaCodeApp {
                         let browser_tab_id_copy = browser_tab_id.clone();
                         let browser_tab_id_link = browser_tab_id.clone();
                         let tooltip_text = format!("{} — {} [{}]", btitle, burl, browser_tab_id);
-                        tab_item(
+                        let tab_key = format!("br:{}", bid);
+                        let mut out = self.ghosts_before(Some(&tab_key), &present_tabs);
+                        let tab = self.raise_tab(&tab_key, tab_item(
                             SharedString::from(format!("btab-{}", bid)),
                             Icon::Globe,
                             icon_color,
                             btitle,
                             is_active,
-                        )
+                        ))
                         .tooltip(tooltip(tooltip_text, None))
                         .group(group_name.clone())
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
@@ -6718,8 +6957,11 @@ impl TeaCodeApp {
                                     cx.stop_propagation();
                                 }))
                                 .child(icon(Icon::X, 11.0, colors::TEXT_MUTED())),
-                        )
+                        );
+                        out.push(tab.into_any_element());
+                        out
                     }))
+                    .children(orphan_ghosts)
                     .child(
                         div()
                             .id("new-tab-btn")
@@ -6803,17 +7045,11 @@ impl TeaCodeApp {
                         .when(streaming, |d| {
                             d.child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
                                     .px(px(8.0))
                                     .py(px(2.0))
-                                    .rounded(px(5.0))
-                                    .bg(pill_bg(colors::ACCENT_AMBER()))
-                                    .text_size(px(11.0))
-                                    .text_color(colors::ACCENT_AMBER())
-                                    .child(pulse_dot("working-pulse".into(), colors::ACCENT_AMBER()))
-                                    .child("Working"),
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(shimmer_text("working-shimmer", "Working", colors::TEXT_MUTED())),
                             )
                         })
                         .when_some(self.last_cache_stats.clone(), |d, stats| {
@@ -6888,7 +7124,22 @@ impl TeaCodeApp {
             .flex_col()
             .items_center()
             .gap(px(14.0))
-            .child(div().text_size(px(22.0)).font_weight(FontWeight::SEMIBOLD).text_color(colors::TEXT_PRIMARY()).child("teacode"))
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .absolute()
+                            .w(px(150.))
+                            .h(px(6.))
+                            .rounded_full()
+                            .shadow(vec![leaf_glow(0.07, 90.0, 6.0)]),
+                    )
+                    .child(div().text_size(px(22.0)).font_weight(FontWeight::SEMIBOLD).text_color(colors::TEXT_PRIMARY()).child("teacode")),
+            )
             .when(!suggestions.is_empty(), |d| {
                 d.child(div().flex().flex_wrap().justify_center().gap(px(8.0)).children(suggestions.into_iter().enumerate().map(|(i, s)| {
                     let text = s.clone();
@@ -6913,7 +7164,8 @@ impl TeaCodeApp {
             })
     }
 
-    fn render_chat_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_chat_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focused = self.chat_input.read(cx).focus_handle.is_focused(window);
         let draft = self.chat_input.read(cx).value().to_string();
         let draft_colors = find_colors(&draft);
         let mentions = self.extract_mentions_from_input(&draft);
@@ -6935,15 +7187,21 @@ impl TeaCodeApp {
                     .w_full()
                     .max_w(px(CHAT_MAX_W + 40.))
                     .min_w_0()
+                    .relative()
                     .p(px(8.0))
                     .rounded(px(12.0))
                     .bg(colors::BG_ELEVATED())
                     .border_1()
-                    .border_color(colors::BORDER_STRONG())
-                    .shadow_lg()
+                    .border_color(if focused { tint(colors::ACCENT_LEAF(), 0.22) } else { colors::BORDER_STRONG() })
+                    .shadow({
+                        let mut sh = float_shadow();
+                        sh.push(leaf_glow(if focused { 0.07 } else { 0.0 }, 30.0, 0.0));
+                        sh
+                    })
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
+                    .child(rim_light(if focused { 0.12 } else { 0.07 }))
                     .when(!draft_colors.is_empty(), |d| {
                         let chips: Vec<AnyElement> = draft_colors
                             .iter()
@@ -7350,8 +7608,9 @@ impl TeaCodeApp {
                                     .when(!streaming, |d| {
                                         d.when(can_send, |d| {
                                             d.bg(colors::TEXT_PRIMARY())
+                                                .shadow(vec![leaf_glow(0.16, 12.0, 0.0)])
                                                 .cursor_pointer()
-                                                .hover(|s| s.bg(colors::TEXT_SECONDARY()))
+                                                .hover(|s| s.bg(colors::ACCENT_LEAF()).shadow(vec![leaf_glow(0.35, 16.0, 0.0)]))
                                         })
                                         .when(!can_send, |d| d.bg(colors::BG_ACTIVE()))
                                         .tooltip(tooltip("Send", Some("Enter")))
@@ -7862,6 +8121,24 @@ impl TeaCodeApp {
 
     fn render_context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.context_menu.as_ref()?;
+        let t = menu.opened_at.elapsed().as_secs_f32() / MENU_IN.as_secs_f32();
+        if t < 1.0 {
+            self.motion_live.set(true);
+        }
+        Some(self.render_menu_panel(menu, true, ease_out(t), cx))
+    }
+
+    /// The menu fading back into the void after it closes.
+    fn render_closing_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (menu, at) = self.menu_closing.as_ref()?;
+        let t = (at.elapsed().as_secs_f32() / MENU_OUT.as_secs_f32()).min(1.0);
+        self.motion_live.set(true);
+        Some(self.render_menu_panel(menu, false, 1.0 - t, cx))
+    }
+
+    /// `presence` 0→1: how far the panel has materialised (opacity, a short
+    /// drop into place, and its shadow growing beneath it).
+    fn render_menu_panel(&self, menu: &ContextMenu, live: bool, presence: f32, cx: &mut Context<Self>) -> AnyElement {
         let rows: Vec<AnyElement> = menu
             .entries
             .iter()
@@ -7898,7 +8175,7 @@ impl TeaCodeApp {
                         .text_size(px(12.5))
                         .text_color(fg)
                         .when(highlighted && !disabled, |d| d.bg(colors::BG_ACTIVE()))
-                        .when(!disabled, |d| {
+                        .when(live && !disabled, |d| {
                             d.cursor_pointer()
                                 .hover(|s| s.bg(if danger { pill_bg(colors::ACCENT_RED()) } else { colors::BG_HOVER() }))
                                 .on_click(cx.listener(move |this, _ev, window, cx| this.activate_menu_entry(i, window, cx)))
@@ -7916,26 +8193,37 @@ impl TeaCodeApp {
                 }
             })
             .collect();
-        Some(
-            deferred(
+        let shadow: Vec<gpui::BoxShadow> = float_shadow()
+            .into_iter()
+            .map(|mut sh| {
+                sh.color.a *= presence;
+                sh.offset.y *= 0.4 + 0.6 * presence;
+                sh
+            })
+            .collect();
+        deferred(
                 anchored()
                     .position(menu.position)
                     .anchor(Corner::TopLeft)
                     .snap_to_window_with_margin(px(8.))
                     .child(
                         div()
-                            .id("context-menu")
-                            .occlude()
+                            .id(if live { "context-menu" } else { "context-menu-closing" })
+                            .relative()
+                            .top(px((1.0 - presence) * -6.0))
+                            .opacity(presence)
+                            .when(live, |d| d.occlude())
                             .min_w(px(200.))
                             .py(px(4.))
                             .rounded(px(8.))
                             .bg(colors::BG_POPOVER())
                             .border_1()
                             .border_color(colors::BORDER_STRONG())
-                            .shadow_lg()
+                            .shadow(shadow)
                             .flex()
                             .flex_col()
-                            .on_mouse_down_out(cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
+                            .child(rim_light(0.09))
+                            .when(live, |d| d.on_mouse_down_out(cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
                                 if let Some(m) = this.context_menu.take() {
                                     if m.is_new_tab
                                         && ev.position.y <= px(42.)
@@ -7945,13 +8233,12 @@ impl TeaCodeApp {
                                     }
                                 }
                                 cx.notify();
-                            }))
+                            })))
                             .children(rows),
                     ),
             )
             .with_priority(6)
-            .into_any_element(),
-        )
+            .into_any_element()
     }
 
     fn render_lightbox(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -8437,6 +8724,22 @@ impl TeaCodeApp {
 impl Render for TeaCodeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.selection.borrow_mut().begin_frame();
+        self.motion_live.set(false);
+        self.ghost_tabs.retain(|g| g.at.elapsed() < TAB_FALL);
+        if !self.ghost_tabs.is_empty() {
+            self.motion_live.set(true);
+        }
+        // A menu that just closed (or was replaced) lingers to fade out.
+        let open_stamp = self.context_menu.as_ref().map(|m| m.opened_at);
+        if let Some(prev) = self.menu_snapshot.take() {
+            if open_stamp != Some(prev.opened_at) {
+                self.menu_closing = Some((prev, Instant::now()));
+            }
+        }
+        self.menu_snapshot = self.context_menu.clone();
+        if self.menu_closing.as_ref().is_some_and(|(_, at)| at.elapsed() >= MENU_OUT) {
+            self.menu_closing = None;
+        }
         self.process_pending_browser_commands(window, cx);
         self.sync_browser_visibility(cx);
 
@@ -8462,7 +8765,8 @@ impl Render for TeaCodeApp {
         if -off.y > max {
             self.chat_scroll.set_offset(point(off.x, -max));
         }
-        let at_bottom = max <= px(1.) || -self.chat_scroll.offset().y >= max - px(32.);
+        let effective_y = self.chat_smooth.target().unwrap_or(self.chat_scroll.offset().y);
+        let at_bottom = max <= px(1.) || -effective_y >= max - px(32.);
         let streaming_active = self.is_active_streaming();
         let streaming_sections = self.active_streaming_sections().to_vec();
         let active_thinking_nonempty = !self.active_thinking_text().trim().is_empty();
@@ -8591,11 +8895,20 @@ impl Render for TeaCodeApp {
                                 }
                                 break;
                             }
-                            items.push(self.render_image_row(&image_row, cx));
+                            let key = format!("img:{}", image_row[0].0.id);
+                            let el = self.render_image_row(&image_row, cx);
+                            items.push(self.enter_item(&key, el));
                             continue;
                         }
                     }
-                    items.push(match &timeline[ti] {
+                    let item_key = match &timeline[ti] {
+                        TimelineItem::User(m) => format!("u:{}", m.id),
+                        TimelineItem::Section(sec) => format!("s:{}", sec.id),
+                        TimelineItem::Tool(t) => format!("t:{}", t.id),
+                        TimelineItem::TurnActive { id, .. } => format!("turn:{id}"),
+                        TimelineItem::TurnFinished(turn) => format!("turn:{}", turn.id),
+                    };
+                    let el = match &timeline[ti] {
                         TimelineItem::User(msg) => self.render_user_message(msg, cx),
                         TimelineItem::TurnActive {
                             id,
@@ -8639,14 +8952,17 @@ impl Render for TeaCodeApp {
                                 turn.usage_label.as_deref(),
                             )
                         }
-                    });
+                    };
+                    items.push(self.enter_item(&item_key, el));
                     ti += 1;
                 }
                 if streaming_active && active_thinking_nonempty {
-                    items.push(self.render_thinking(cx));
+                    let el = self.render_thinking(cx);
+                    items.push(self.enter_item(&format!("thinking:{session_id}"), el));
                 }
                 for (sec_id, path, buf) in &streaming_sections {
-                    items.push(self.render_streaming_card(&session_id, sec_id, path, buf, cx));
+                    let el = self.render_streaming_card(&session_id, sec_id, path, buf, cx);
+                    items.push(self.enter_item(&format!("s:{sec_id}"), el));
                 }
                 if streaming_active && streaming_sections.is_empty() && !active_thinking_nonempty {
                     items.push(typing_dots("waiting-dots".into()).into_any_element());
@@ -8657,6 +8973,8 @@ impl Render for TeaCodeApp {
                     .flex_1()
                     .min_w_0()
                     .h_full()
+                    // Painted before the scroll view so it sees each wheel event after it.
+                    .child(smooth_scroll(self.chat_scroll.clone(), self.chat_smooth.clone()))
                     .child(
                         div()
                             .id("chat-scroll")
@@ -8747,7 +9065,8 @@ impl Render for TeaCodeApp {
                                     .bg(colors::BG_POPOVER())
                                     .border_1()
                                     .border_color(colors::BORDER_STRONG())
-                                    .shadow_md()
+                                    .shadow(float_shadow())
+                                    .hover(|s| s.border_color(tint(colors::ACCENT_LEAF(), 0.3)))
                                     .flex()
                                     .items_center()
                                     .gap(px(5.))
@@ -8756,7 +9075,8 @@ impl Render for TeaCodeApp {
                                     .cursor_pointer()
                                     .hover(|s| s.text_color(colors::TEXT_PRIMARY()))
                                     .on_click(cx.listener(|this, _ev, _w, cx| {
-                                        this.chat_scroll.scroll_to_bottom();
+                                        let max = this.chat_scroll.max_offset().y;
+                                        this.chat_smooth.glide_to(-max);
                                         cx.notify();
                                     }))
                                     .child(icon(Icon::ArrowDown, 12.0, colors::TEXT_SECONDARY()))
@@ -8808,7 +9128,15 @@ impl Render for TeaCodeApp {
         let color_bubble = self.render_color_bubble(cx);
         let lightbox = self.render_lightbox(window, cx);
         let menu = self.render_context_menu(cx);
+        let closing_menu = self.render_closing_menu(cx);
         let confirm = self.render_confirm(cx);
+        let sidebar_w = if self.sidebar_collapsed { 0.0 } else { SIDEBAR_W };
+        let sidebar = self.render_sidebar(cx);
+        let top_bar = self.render_top_bar(cx);
+        let chat_bar = chat_tab_active.then(|| self.render_chat_bar(window, cx));
+        if self.motion_live.get() {
+            window.request_animation_frame();
+        }
 
         div()
             .id("teacode-root")
@@ -8832,9 +9160,9 @@ impl Render for TeaCodeApp {
                 }),
             )
             .flex()
-            .child(backdrop_grid_and_noise())
+            .child(backdrop_grid(self.grid_light.clone(), point(px(sidebar_w), px(40.))))
             .child(drag_tracker(self.selection.clone(), Some(self.chat_scroll.clone())))
-            .child(self.render_sidebar(cx))
+            .child(sidebar)
             .child(
                 div()
                     .flex_1()
@@ -8843,7 +9171,7 @@ impl Render for TeaCodeApp {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .child(self.render_top_bar(cx))
+                    .child(top_bar)
                     .child(
                         div()
                             .flex_1()
@@ -8856,14 +9184,14 @@ impl Render for TeaCodeApp {
                             .children(tiled_terminal)
                             .children(popout),
                     )
-                    .when(chat_tab_active, |d| d.child(self.render_chat_bar(cx))),
+                    .children(chat_bar),
             )
             .when(!self.toasts.is_empty(), |d| {
                 d.child(
                     div()
                         .absolute()
                         .bottom(px(132.))
-                        .left(px(260.))
+                        .left(px(sidebar_w))
                         .right_0()
                         .flex()
                         .flex_col()
@@ -8877,7 +9205,7 @@ impl Render for TeaCodeApp {
                                 .bg(colors::BG_POPOVER())
                                 .border_1()
                                 .border_color(if t.error { tint(colors::ACCENT_RED(), 0.5) } else { colors::BORDER_STRONG() })
-                                .shadow_lg()
+                                .shadow(float_shadow())
                                 .max_w(px(520.))
                                 .text_size(px(12.))
                                 .text_color(if t.error { colors::ACCENT_RED() } else { colors::TEXT_PRIMARY() })
@@ -8890,6 +9218,7 @@ impl Render for TeaCodeApp {
             .children(prompt_bubble)
             .children(color_bubble)
             .children(lightbox)
+            .children(closing_menu)
             .children(menu)
             .children(confirm)
     }
@@ -9574,8 +9903,11 @@ fn tab_item(
                         .bottom_0()
                         .left_0()
                         .right_0()
-                        .h(px(2.0))
-                        .bg(tint(colors::TEXT_PRIMARY(), 0.85)),
+                        .h(px(1.5))
+                        .mx(px(10.))
+                        .rounded_full()
+                        .bg(tint(colors::ACCENT_LEAF(), 0.9))
+                        .shadow(vec![leaf_glow(0.55, 10.0, 0.0)]),
                 )
         })
         .when(!active, |d| {
