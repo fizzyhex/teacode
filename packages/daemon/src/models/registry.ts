@@ -1,4 +1,4 @@
-import type { Mention, ModelInfo, ReasoningLevel } from "@teacode/protocol";
+import type { Mention, ModelInfo, ReasoningLevel, UsageLimit } from "@teacode/protocol";
 import {
   AgyAcpClient,
   AgyAcpProviderAdapter,
@@ -116,6 +116,20 @@ export class ModelRegistry {
 
   list(): ModelInfo[] {
     return [...this.detected];
+  }
+
+  getUsageLimits(model?: ModelInfo): UsageLimit[] {
+    if (model?.transport === "agy-acp") {
+      const live =
+        model.role === "researcher"
+          ? this.agyResearcherClient.getUsageLimits()
+          : this.agyClient.getUsageLimits();
+      if (live.length > 0) return live;
+    }
+    if (model?.usageLimits && model.usageLimits.length > 0) {
+      return [...model.usageLimits];
+    }
+    return this.agyClient.getUsageLimits();
   }
 
   private clampReasoning(model: ModelInfo, requested?: ReasoningLevel): ReasoningLevel {

@@ -17,6 +17,7 @@ import type {
   SessionDetail,
   SessionSummary,
   ToolRunInfo,
+  TurnInfo,
   UsageLimit,
 } from "@teacode/protocol";
 import { SessionStore } from "../storage/session-store.ts";
@@ -63,6 +64,8 @@ export class SessionEngine {
   private readonly watcher: SectionWatcher;
   private readonly listeners = new Set<EventListener>();
   private readonly activeTurns = new Map<string, AbortController>();
+  private readonly activeTurnInfo = new Map<string, TurnInfo>();
+  private lastKnownUsageLimits: UsageLimit[] = [];
   private readonly activeSubagents = new Map<string, Set<string>>();
   private readonly activeModels = new Map<
     string,
@@ -505,13 +508,25 @@ export class SessionEngine {
 
   async getSession(id: string): Promise<SessionDetail | null> {
     this.watcher.watchSession(id);
-    return this.store.getSessionDetail(
+    const detail = await this.store.getSessionDetail(
       id,
       this.shells.getRunningCount(id),
       this.activeSubagents.get(id)?.size ?? 0,
       this.activeTurns.has(id),
       (shellId) => this.shells.isRunning(shellId),
     );
+    if (!detail) return null;
+    const activeTurn = this.activeTurnInfo.get(id);
+    if (activeTurn && !detail.turns.some((t) => t.id === activeTurn.id)) {
+      detail.turns.push({ ...activeTurn });
+    }
+    for (const sub of detail.subagents) {
+      const subTurn = this.activeTurnInfo.get(`${id}:${sub.id}`);
+      if (subTurn && !sub.turns.some((t) => t.id === subTurn.id)) {
+        sub.turns.push({ ...subTurn });
+      }
+    }
+    return detail;
   }
 
   async deleteSession(id: string): Promise<void> {
@@ -1035,6 +1050,18 @@ export class SessionEngine {
     });
 
     const turnId = randomUUID().slice(0, 8);
+    const startedAtMs = Date.now();
+    const startedAt = new Date(startedAtMs).toISOString();
+    const initialUsageLimits = (() => {
+      const fromReg = this.registry.getUsageLimits(resolved.model);
+      if (fromReg.length > 0) return fromReg;
+      return this.lastKnownUsageLimits.length > 0 ? [...this.lastKnownUsageLimits] : [];
+    })();
+    this.activeTurnInfo.set(turnKey, {
+      id: turnId,
+      startedAt,
+      subagentId: opts.subagentId,
+    });
     if (!opts.subagentId) {
       meta.inFlightTurnId = turnId;
       await this.store.saveMeta(meta);
@@ -1055,11 +1082,15 @@ export class SessionEngine {
       turnId,
       agent: resolved.model.agentAlias,
       model: `${resolved.model.provider}/${resolved.model.id}`,
+      startedAt,
       subagentId: opts.subagentId,
     });
 
     let lastCacheStats: CacheStats | undefined;
     let lastUsageLimits: UsageLimit[] | undefined;
+    let totalTokensUsed = 0;
+    let turnUsagePercent: number | undefined;
+    let turnUsageLabel: string | undefined;
     let finalSummaryText = "";
     let turnError: string | undefined;
 
@@ -1277,7 +1308,44 @@ export class SessionEngine {
             }
           } else if (chunk.type === "usage") {
             lastCacheStats = chunk.cacheStats;
-            if (chunk.usageLimits) lastUsageLimits = chunk.usageLimits;
+            const iterTokens =
+              (chunk.cacheStats.inputTokens ?? 0) +
+              (chunk.cacheStats.outputTokens ?? 0) +
+              (chunk.cacheStats.cacheReadTokens ?? 0) +
+              (chunk.cacheStats.cacheWriteTokens ?? 0);
+            if (iterTokens > 0) {
+              totalTokensUsed += iterTokens;
+            }
+            if (chunk.usageLimits && chunk.usageLimits.length > 0) {
+              lastUsageLimits = chunk.usageLimits;
+              const delta = this.computeUsageDelta(
+                initialUsageLimits,
+                chunk.usageLimits,
+                resolved.model,
+              );
+              if (delta) {
+                turnUsagePercent = delta.percent;
+                turnUsageLabel = delta.label;
+              }
+              this.lastKnownUsageLimits = [...chunk.usageLimits];
+            }
+            const activeInfo = this.activeTurnInfo.get(turnKey);
+            if (activeInfo) {
+              if (totalTokensUsed > 0) activeInfo.tokensUsed = totalTokensUsed;
+              if (turnUsagePercent !== undefined) activeInfo.usagePercent = turnUsagePercent;
+              if (turnUsageLabel !== undefined) activeInfo.usageLabel = turnUsageLabel;
+            }
+            if (totalTokensUsed > 0 || turnUsagePercent !== undefined) {
+              this.emit({
+                type: "turn.usage",
+                sessionId,
+                turnId,
+                tokensUsed: totalTokensUsed,
+                usagePercent: turnUsagePercent,
+                usageLabel: turnUsageLabel,
+                subagentId: opts.subagentId,
+              });
+            }
           } else if (chunk.type === "error") {
             turnError = chunk.message;
           }
@@ -1406,6 +1474,29 @@ export class SessionEngine {
       turnError = err instanceof Error ? err.message : String(err);
     } finally {
       this.activeTurns.delete(turnKey);
+      this.activeTurnInfo.delete(turnKey);
+      const finishedAtMs = Date.now();
+      const finishedAt = new Date(finishedAtMs).toISOString();
+      const durationMs = Math.max(0, finishedAtMs - startedAtMs);
+      const tokensUsed = totalTokensUsed > 0 ? totalTokensUsed : undefined;
+
+      await this.store
+        .appendLog(
+          sessionId,
+          {
+            type: "turn",
+            turnId,
+            startedAt,
+            finishedAt,
+            durationMs,
+            tokensUsed,
+            usagePercent: turnUsagePercent,
+            usageLabel: turnUsageLabel,
+          },
+          opts.subagentId,
+        )
+        .catch(() => {});
+
       if (!opts.subagentId) {
         const latestMeta = await this.store.loadMeta(sessionId);
         if (latestMeta) {
@@ -1428,6 +1519,12 @@ export class SessionEngine {
         type: "turn.finished",
         sessionId,
         turnId,
+        startedAt,
+        finishedAt,
+        durationMs,
+        tokensUsed,
+        usagePercent: turnUsagePercent,
+        usageLabel: turnUsageLabel,
         cacheStats: lastCacheStats,
         usageLimits: lastUsageLimits,
         stopped: abortController.signal.aborted,
@@ -1437,6 +1534,59 @@ export class SessionEngine {
     }
 
     return finalSummaryText;
+  }
+
+  private computeUsageDelta(
+    before: UsageLimit[],
+    after: UsageLimit[],
+    model: ModelInfo,
+  ): { percent: number; label: string } | undefined {
+    if (before.length === 0 || after.length === 0) return undefined;
+
+    const candidates: Array<{ percent: number; label: string; score: number }> = [];
+    const needles = [
+      model.agentAlias.toLowerCase(),
+      model.displayName.toLowerCase(),
+      model.id.toLowerCase(),
+      model.provider.toLowerCase(),
+    ].filter(Boolean);
+
+    for (const next of after) {
+      const prev = before.find((b) => b.label.toLowerCase() === next.label.toLowerCase());
+      if (!prev) continue;
+
+      let delta: number | undefined;
+      if (
+        typeof prev.used === "number" &&
+        typeof next.used === "number" &&
+        typeof next.limit === "number" &&
+        next.limit > 0
+      ) {
+        delta = ((next.used - prev.used) / next.limit) * 100;
+      } else if (
+        typeof prev.remainingPercent === "number" &&
+        typeof next.remainingPercent === "number"
+      ) {
+        delta = prev.remainingPercent - next.remainingPercent;
+      }
+
+      if (delta === undefined || !Number.isFinite(delta) || delta <= 0) continue;
+
+      const labelLower = next.label.toLowerCase();
+      let score = 0;
+      if (needles.some((n) => labelLower === n)) score = 2;
+      else if (needles.some((n) => labelLower.includes(n) || n.includes(labelLower))) score = 1;
+
+      candidates.push({
+        percent: Math.round(delta * 100) / 100,
+        label: next.label,
+        score,
+      });
+    }
+
+    if (candidates.length === 0) return undefined;
+    candidates.sort((a, b) => b.score - a.score || b.percent - a.percent);
+    return { percent: candidates[0]!.percent, label: candidates[0]!.label };
   }
 
   private resolveDelegateTarget(

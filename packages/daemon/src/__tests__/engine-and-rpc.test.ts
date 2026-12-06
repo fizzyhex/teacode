@@ -303,4 +303,67 @@ describe("SessionEngine & DaemonRpcServer integration", () => {
       await engine.shutdown();
     }
   });
+
+  test("tracks turn duration, burnt tokens, and usage delta across turn events and session detail", async () => {
+    const adapter: ModelProviderAdapter = {
+      async *stream(_req: StreamRequest): AsyncIterable<StreamChunk> {
+        yield { type: "text_delta", delta: "All done." };
+        yield {
+          type: "usage",
+          cacheStats: {
+            inputTokens: 100_000,
+            outputTokens: 50_000,
+            cacheReadTokens: 150_000,
+            cacheWriteTokens: 0,
+            cacheHitRate: 0.6,
+          },
+          usageLimits: [{ label: "Claude", remainingPercent: 99.7 }],
+        };
+        yield { type: "done", stopReason: "stop" };
+      },
+    };
+
+    const registry = new ModelRegistry({
+      enableAgyProbe: false,
+      customAdapters: new Map([["mock", adapter]]),
+    });
+    registry.registerModels([
+      {
+        ...TEST_MODELS[0]!,
+        usageLimits: [{ label: "Claude", remainingPercent: 100 }],
+      },
+    ]);
+
+    const engine = new SessionEngine({ store, registry });
+    const events: DaemonEvent[] = [];
+    engine.onEvent((e) => events.push(e));
+
+    try {
+      const created = await engine.createSession({ cwd: root, title: "Turn Metrics" });
+      await engine.sendMessage({ sessionId: created.id, text: "@Claude measure turn" });
+
+      const started = events.find((e) => e.type === "turn.started");
+      const usage = events.find((e) => e.type === "turn.usage");
+      const finished = events.find((e) => e.type === "turn.finished");
+
+      expect(started?.type === "turn.started" && typeof started.startedAt === "string").toBe(true);
+      expect(usage?.type === "turn.usage" && usage.tokensUsed).toBe(300_000);
+      expect(usage?.type === "turn.usage" && usage.usagePercent).toBe(0.3);
+      expect(usage?.type === "turn.usage" && usage.usageLabel).toBe("Claude");
+
+      expect(finished?.type === "turn.finished" && finished.tokensUsed).toBe(300_000);
+      expect(finished?.type === "turn.finished" && finished.usagePercent).toBe(0.3);
+      expect(finished?.type === "turn.finished" && finished.usageLabel).toBe("Claude");
+      expect(finished?.type === "turn.finished" && typeof finished.durationMs === "number").toBe(true);
+
+      const detail = await engine.getSession(created.id);
+      expect(detail?.turns).toHaveLength(1);
+      expect(detail?.turns[0]?.tokensUsed).toBe(300_000);
+      expect(detail?.turns[0]?.usagePercent).toBe(0.3);
+      expect(detail?.turns[0]?.usageLabel).toBe("Claude");
+      expect(typeof detail?.turns[0]?.finishedAt).toBe("string");
+    } finally {
+      await engine.shutdown();
+    }
+  });
 });

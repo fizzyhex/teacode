@@ -56,7 +56,7 @@ export function planCompaction(
     }
   }
 
-  const active = entries.slice(activeStart).filter((e) => e.type !== "tool_state");
+  const active = entries.slice(activeStart).filter((e) => e.type !== "tool_state" && e.type !== "turn");
   const estimatedTokens = active.reduce((sum, e) => sum + estimateEntryTokens(e), 0);
   const threshold = Math.max(4_000, contextWindow - reserveTokens);
 

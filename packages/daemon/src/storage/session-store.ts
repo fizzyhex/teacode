@@ -16,6 +16,7 @@ import type {
   SubagentDetail,
   SubagentStatus,
   ToolRunInfo,
+  TurnInfo,
 } from "@teacode/protocol";
 import {
   getDefaultStoragePaths,
@@ -89,6 +90,19 @@ export type SessionLogEntry =
       timestamp: string;
       type: "tool_state";
       tool: ToolRunInfo;
+    }
+  | {
+      id: string;
+      parentId: string | null;
+      timestamp: string;
+      type: "turn";
+      turnId: string;
+      startedAt: string;
+      finishedAt: string;
+      durationMs: number;
+      tokensUsed?: number;
+      usagePercent?: number;
+      usageLabel?: string;
     };
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
@@ -252,6 +266,7 @@ export class SessionStore {
       if (!subMeta) continue;
       const subLog = await this.readLog(sessionId, subagentId);
       const subTools = this.reconstructTools(subLog);
+      const subTurns = this.reconstructTurns(subLog, subagentId);
       const subMessages = subLog
         .filter((e): e is Extract<SessionLogEntry, { type: "user" }> => e.type === "user")
         .map((e) => ({
@@ -278,6 +293,7 @@ export class SessionStore {
         messages: subMessages,
         sections: subSections,
         tools: subTools,
+        turns: subTurns,
       });
     }
 
@@ -367,6 +383,7 @@ export class SessionStore {
     const subagents = await this.listSubagentDetails(sessionId, allSections);
     const entries = await this.readLog(sessionId);
     const tools = this.reconstructTools(entries);
+    const turns = this.reconstructTurns(entries);
     const hasInterruptedWork =
       (Boolean(meta.inFlightTurnId) && !activeTurn) ||
       tools.some(
@@ -392,6 +409,7 @@ export class SessionStore {
       messages,
       sections,
       tools,
+      turns,
       subagents,
       browsers: meta.browsers ?? [],
       hasInterruptedWork,
@@ -479,6 +497,25 @@ export class SessionStore {
     return Array.from(map.values());
   }
 
+  reconstructTurns(entries: SessionLogEntry[], subagentId?: string): TurnInfo[] {
+    const map = new Map<string, TurnInfo>();
+    for (const entry of entries) {
+      if (entry.type === "turn") {
+        map.set(entry.turnId, {
+          id: entry.turnId,
+          startedAt: entry.startedAt,
+          finishedAt: entry.finishedAt,
+          durationMs: entry.durationMs,
+          tokensUsed: entry.tokensUsed,
+          usagePercent: entry.usagePercent,
+          usageLabel: entry.usageLabel,
+          subagentId,
+        });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+  }
+
   /**
    * Detects any tools or turns left in-flight from a previous daemon crash/restart
    * and marks running tools as "interrupted" while surfacing partial log paths.
@@ -495,6 +532,7 @@ export class SessionStore {
 
     const entries = await this.readLog(sessionId);
     const tools = this.reconstructTools(entries);
+    const turns = this.reconstructTurns(entries);
     const interruptedTools: ToolRunInfo[] = [];
 
     for (const tool of tools) {

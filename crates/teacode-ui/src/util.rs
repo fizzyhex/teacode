@@ -209,6 +209,100 @@ pub fn format_tokens(n: u64) -> String {
     }
 }
 
+pub fn format_burnt_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        let v = n as f64 / 1_000_000.0;
+        if (v * 10.0).round() as u64 % 10 == 0 {
+            format!("{}m", v.round() as u64)
+        } else {
+            format!("{v:.1}m")
+        }
+    } else if n >= 10_000 {
+        format!("{}k", (n as f64 / 1_000.0).round() as u64)
+    } else if n >= 1_000 {
+        let v = n as f64 / 1_000.0;
+        if (v * 10.0).round() as u64 % 10 == 0 {
+            format!("{}k", v.round() as u64)
+        } else {
+            format!("{v:.1}k")
+        }
+    } else {
+        n.to_string()
+    }
+}
+
+pub fn format_turn_duration(secs: u64) -> String {
+    if secs < 60 {
+        if secs == 1 {
+            "1 second".to_string()
+        } else {
+            format!("{secs} seconds")
+        }
+    } else if secs < 3600 {
+        let m = secs / 60;
+        let s = secs % 60;
+        let m_unit = if m == 1 { "minute" } else { "minutes" };
+        if s == 0 {
+            format!("{m} {m_unit}")
+        } else {
+            let s_unit = if s == 1 { "second" } else { "seconds" };
+            format!("{m} {m_unit} {s} {s_unit}")
+        }
+    } else {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        let h_unit = if h == 1 { "hour" } else { "hours" };
+        if m == 0 {
+            format!("{h} {h_unit}")
+        } else {
+            let m_unit = if m == 1 { "minute" } else { "minutes" };
+            format!("{h} {h_unit} {m} {m_unit}")
+        }
+    }
+}
+
+pub fn format_usage_percent(pct: f64) -> String {
+    if pct < 0.1 {
+        "<0.1%".to_string()
+    } else if (pct * 10.0).round() as u64 % 10 == 0 {
+        format!("{}%", pct.round() as u64)
+    } else {
+        format!("{pct:.1}%")
+    }
+}
+
+pub fn format_turn_subtext(
+    active: bool,
+    duration_secs: u64,
+    tokens_used: Option<u64>,
+    usage_percent: Option<f64>,
+    usage_label: Option<&str>,
+) -> String {
+    let verb = if active { "Working" } else { "Worked" };
+    let dur = if !active && duration_secs == 0 {
+        "<1 second".to_string()
+    } else {
+        format_turn_duration(duration_secs)
+    };
+    let mut parts = vec![format!("{verb} for {dur}")];
+    if let Some(tokens) = tokens_used.filter(|&t| t > 0) {
+        parts.push(format!("Burnt {} tokens", format_burnt_tokens(tokens)));
+    }
+    if let (Some(pct), Some(label)) = (
+        usage_percent.filter(|&p| p.is_finite() && p > 0.0),
+        usage_label.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        parts.push(format!("{} of your {} usage", format_usage_percent(pct), label));
+    }
+    parts.join(" ∙ ")
+}
+
+pub fn elapsed_secs_since_rfc3339(iso: &str) -> Option<u64> {
+    let start = parse_rfc3339(iso)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
+    Some((now - start).max(0) as u64)
+}
+
 /// Parses `YYYY-MM-DDTHH:MM:SS[.fff](Z|±HH:MM)` into unix seconds.
 pub fn parse_rfc3339(s: &str) -> Option<i64> {
     let b = s.as_bytes();
@@ -716,5 +810,29 @@ mod tests {
         assert!(hits[1].ends_with("alpine"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn formats_turn_subtext_variants() {
+        assert_eq!(
+            format_turn_subtext(false, 14, Some(300_000), Some(0.3), Some("Gemini")),
+            "Worked for 14 seconds ∙ Burnt 300k tokens ∙ 0.3% of your Gemini usage"
+        );
+        assert_eq!(
+            format_turn_subtext(true, 1, None, None, None),
+            "Working for 1 second"
+        );
+        assert_eq!(
+            format_turn_subtext(true, 0, Some(0), Some(0.0), Some("Gemini")),
+            "Working for 0 seconds"
+        );
+        assert_eq!(
+            format_turn_subtext(false, 0, Some(1_500), None, None),
+            "Worked for <1 second ∙ Burnt 1.5k tokens"
+        );
+        assert_eq!(
+            format_turn_subtext(false, 125, Some(1_200_000), Some(2.0), Some("5-hour")),
+            "Worked for 2 minutes 5 seconds ∙ Burnt 1.2m tokens ∙ 2% of your 5-hour usage"
+        );
     }
 }

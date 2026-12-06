@@ -155,6 +155,18 @@ export const UserMessageSchema = z.object({
 });
 export type UserMessage = z.infer<typeof UserMessageSchema>;
 
+export const TurnInfoSchema = z.object({
+  id: z.string(),
+  startedAt: z.string(),
+  finishedAt: z.string().optional(),
+  durationMs: z.number().optional(),
+  tokensUsed: z.number().optional(),
+  usagePercent: z.number().optional(),
+  usageLabel: z.string().optional(),
+  subagentId: z.string().optional(),
+});
+export type TurnInfo = z.infer<typeof TurnInfoSchema>;
+
 export const SubagentStatusSchema = z.enum(["running", "completed", "failed", "stopped"]);
 export type SubagentStatus = z.infer<typeof SubagentStatusSchema>;
 
@@ -173,6 +185,7 @@ export const SubagentDetailSchema = z.object({
   messages: z.array(UserMessageSchema).default([]),
   sections: z.array(ChatSectionSchema).default([]),
   tools: z.array(ToolRunInfoSchema).default([]),
+  turns: z.array(TurnInfoSchema).default([]),
 });
 export type SubagentDetail = z.infer<typeof SubagentDetailSchema>;
 
@@ -194,6 +207,7 @@ export const SessionDetailSchema = SessionSummarySchema.extend({
   messages: z.array(UserMessageSchema),
   sections: z.array(ChatSectionSchema),
   tools: z.array(ToolRunInfoSchema),
+  turns: z.array(TurnInfoSchema).default([]),
   subagents: z.array(SubagentDetailSchema).default([]),
   browsers: z.array(BrowserTabInfoSchema).default([]),
   hasInterruptedWork: z.boolean(),
@@ -381,12 +395,28 @@ export const DaemonEventSchema = z.discriminatedUnion("type", [
     turnId: z.string(),
     agent: z.string(),
     model: z.string(),
+    startedAt: z.string().optional(),
+    subagentId: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("turn.usage"),
+    sessionId: z.string(),
+    turnId: z.string(),
+    tokensUsed: z.number(),
+    usagePercent: z.number().optional(),
+    usageLabel: z.string().optional(),
     subagentId: z.string().optional(),
   }),
   z.object({
     type: z.literal("turn.finished"),
     sessionId: z.string(),
     turnId: z.string(),
+    startedAt: z.string().optional(),
+    finishedAt: z.string().optional(),
+    durationMs: z.number().optional(),
+    tokensUsed: z.number().optional(),
+    usagePercent: z.number().optional(),
+    usageLabel: z.string().optional(),
     cacheStats: CacheStatsSchema.optional(),
     usageLimits: z.array(UsageLimitSchema).optional(),
     stopped: z.boolean().optional(),

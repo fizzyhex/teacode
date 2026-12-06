@@ -263,6 +263,25 @@ pub struct UserMessage {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TurnInfo {
+    pub id: String,
+    pub started_at: String,
+    #[serde(default)]
+    pub finished_at: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub tokens_used: Option<u64>,
+    #[serde(default)]
+    pub usage_percent: Option<f64>,
+    #[serde(default)]
+    pub usage_label: Option<String>,
+    #[serde(default)]
+    pub subagent_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SubagentDetail {
     pub id: String,
     pub session_id: String,
@@ -283,6 +302,8 @@ pub struct SubagentDetail {
     pub sections: Vec<ChatSection>,
     #[serde(default)]
     pub tools: Vec<ToolRunInfo>,
+    #[serde(default)]
+    pub turns: Vec<TurnInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -325,6 +346,8 @@ pub struct SessionDetail {
     pub sections: Vec<ChatSection>,
     pub tools: Vec<ToolRunInfo>,
     #[serde(default)]
+    pub turns: Vec<TurnInfo>,
+    #[serde(default)]
     pub subagents: Vec<SubagentDetail>,
     #[serde(default)]
     pub browsers: Vec<BrowserTabInfo>,
@@ -351,6 +374,21 @@ pub enum DaemonEvent {
         turn_id: String,
         agent: String,
         model: String,
+        #[serde(default)]
+        started_at: Option<String>,
+        subagent_id: Option<String>,
+    },
+
+    #[serde(rename = "turn.usage", rename_all = "camelCase")]
+    TurnUsage {
+        session_id: String,
+        turn_id: String,
+        tokens_used: u64,
+        #[serde(default)]
+        usage_percent: Option<f64>,
+        #[serde(default)]
+        usage_label: Option<String>,
+        #[serde(default)]
         subagent_id: Option<String>,
     },
 
@@ -358,6 +396,18 @@ pub enum DaemonEvent {
     TurnFinished {
         session_id: String,
         turn_id: String,
+        #[serde(default)]
+        started_at: Option<String>,
+        #[serde(default)]
+        finished_at: Option<String>,
+        #[serde(default)]
+        duration_ms: Option<u64>,
+        #[serde(default)]
+        tokens_used: Option<u64>,
+        #[serde(default)]
+        usage_percent: Option<f64>,
+        #[serde(default)]
+        usage_label: Option<String>,
         cache_stats: Option<CacheStats>,
         usage_limits: Option<Vec<UsageLimit>>,
         stopped: Option<bool>,

@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -34,7 +34,8 @@ use crate::prompt_bubble::{ColorBubbleState, ColorBubbleTarget, PromptBubbleStat
 use crate::prompt_link::{default_text, find_colors, insert_swatches, Rgba8};
 use crate::protocol::{
     BrowserTabInfo, CacheStats, ChatSection, DaemonEvent, MediaAttachment, MediaKind, Mention,
-    ModelInfo, ReasoningLevel, SessionDetail, SessionSummary, SubagentDetail, ToolRunInfo,
+    ReasoningLevel, SessionDetail, SessionSummary, SubagentDetail, ToolRunInfo, TurnInfo,
+    ModelInfo,
     UsageLimit, UserMessage,
 };
 use crate::rpc::{DaemonClient, RpcInbox};
@@ -42,9 +43,10 @@ use crate::selection::{drag_tracker, SelectableText, SelectionModel, SharedSelec
 use crate::svg_anim::{has_smil_animation, rasterize_smil_svg, rasterize_static_svg};
 use crate::theme::{backdrop_grid_and_noise, chat_bottom_fade, colors, pill_bg, tint, MONO_FONT};
 use crate::util::{
-    clock_utc, complete_directories, cwd_folder_label, ensure_trailing_sep, format_tokens,
-    is_existing_dir, normalize_cwd_key, relative_time, search_picker_entries, strip_ansi,
-    unique_aliases, CwdHistory, PickerEntry,
+    clock_utc, complete_directories, cwd_folder_label, elapsed_secs_since_rfc3339,
+    ensure_trailing_sep, format_tokens, format_turn_subtext, is_existing_dir, normalize_cwd_key,
+    parse_rfc3339, relative_time, search_picker_entries, strip_ansi, unique_aliases, CwdHistory,
+    PickerEntry,
 };
 use crate::widgets::{scrollbar, tooltip, ScrollbarState};
 
@@ -131,16 +133,36 @@ enum SvgCacheEntry {
 
 enum TimelineItem {
     User(UserMessage),
+    TurnActive {
+        id: String,
+        started_at: String,
+        elapsed_secs: u64,
+        tokens_used: Option<u64>,
+        usage_percent: Option<f64>,
+        usage_label: Option<String>,
+    },
     Section(ChatSection),
     Tool(ToolRunInfo),
+    TurnFinished(TurnInfo),
 }
 
 impl TimelineItem {
     fn timestamp(&self) -> &str {
         match self {
             Self::User(u) => &u.timestamp,
+            Self::TurnActive { started_at, .. } => started_at,
             Self::Section(s) => &s.created_at,
             Self::Tool(t) => &t.started_at,
+            Self::TurnFinished(t) => t.finished_at.as_deref().unwrap_or(&t.started_at),
+        }
+    }
+
+    fn sort_order(&self) -> u8 {
+        match self {
+            Self::User(_) => 0,
+            Self::TurnActive { .. } => 1,
+            Self::Tool(_) | Self::Section(_) => 2,
+            Self::TurnFinished(_) => 3,
         }
     }
 }
@@ -269,6 +291,13 @@ struct SessionLiveState {
     thinking_expanded: bool,
     /// Live streamed tool output per tool id so inline cards can preview output in real time.
     tool_outputs: HashMap<String, String>,
+    /// Active turn tracking for the top-of-turn live subtext.
+    active_turn_id: Option<String>,
+    active_turn_started_at: Option<String>,
+    active_turn_started_instant: Option<Instant>,
+    active_turn_tokens: u64,
+    active_turn_usage_percent: Option<f64>,
+    active_turn_usage_label: Option<String>,
 }
 
 pub struct TeaCodeApp {
@@ -515,6 +544,7 @@ impl TeaCodeApp {
         rx: mpsc::Receiver<RpcInbox>,
         cx: &mut gpui::AsyncApp,
     ) {
+        let mut last_turn_tick = Instant::now();
         loop {
             let mut batch = Vec::new();
             while let Ok(msg) = rx.try_recv() {
@@ -534,6 +564,16 @@ impl TeaCodeApp {
             });
             if updated.is_err() {
                 break;
+            } else if last_turn_tick.elapsed() >= Duration::from_secs(1) {
+                last_turn_tick = Instant::now();
+                let updated = this.update(cx, |app, cx| {
+                    if app.is_active_streaming() {
+                        cx.notify();
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
             }
             cx.background_executor().timer(Duration::from_millis(16)).await;
         }
@@ -888,9 +928,52 @@ impl TeaCodeApp {
                             if !detail.active_turn {
                                 live.streaming_sections.clear();
                                 live.active_thinking.clear();
+                                live.active_turn_id = None;
+                                live.active_turn_started_at = None;
+                                live.active_turn_started_instant = None;
+                                live.active_turn_tokens = 0;
+                                live.active_turn_usage_percent = None;
+                                live.active_turn_usage_label = None;
                             } else {
                                 live.streaming_sections
                                     .retain(|(sid, _, _)| !detail.sections.iter().any(|s| &s.id == sid));
+                                if let Some(in_flight) = detail.turns.iter().rev().find(|t| t.finished_at.is_none()) {
+                                    let same_turn = live.active_turn_id.as_deref() == Some(in_flight.id.as_str());
+                                    live.active_turn_id = Some(in_flight.id.clone());
+                                    live.active_turn_started_at = Some(in_flight.started_at.clone());
+                                    if !same_turn || live.active_turn_started_instant.is_none() {
+                                        let elapsed = elapsed_secs_since_rfc3339(&in_flight.started_at).unwrap_or(0);
+                                        live.active_turn_started_instant = Instant::now().checked_sub(Duration::from_secs(elapsed)).or_else(|| Some(Instant::now()));
+                                    }
+                                    if let Some(tokens) = in_flight.tokens_used {
+                                        live.active_turn_tokens = tokens;
+                                    }
+                                    if in_flight.usage_percent.is_some() {
+                                        live.active_turn_usage_percent = in_flight.usage_percent;
+                                        live.active_turn_usage_label = in_flight.usage_label.clone();
+                                    }
+                                }
+                            }
+                            for sub in &detail.subagents {
+                                if let Some(in_flight) = sub.turns.iter().rev().find(|t| t.finished_at.is_none()) {
+                                    let sub_key = Self::live_key(&id, Some(&sub.id));
+                                    let sub_live = self.live_sessions.entry(sub_key).or_default();
+                                    let same_turn = sub_live.active_turn_id.as_deref() == Some(in_flight.id.as_str());
+                                    sub_live.streaming_active = true;
+                                    sub_live.active_turn_id = Some(in_flight.id.clone());
+                                    sub_live.active_turn_started_at = Some(in_flight.started_at.clone());
+                                    if !same_turn || sub_live.active_turn_started_instant.is_none() {
+                                        let elapsed = elapsed_secs_since_rfc3339(&in_flight.started_at).unwrap_or(0);
+                                        sub_live.active_turn_started_instant = Instant::now().checked_sub(Duration::from_secs(elapsed)).or_else(|| Some(Instant::now()));
+                                    }
+                                    if let Some(tokens) = in_flight.tokens_used {
+                                        sub_live.active_turn_tokens = tokens;
+                                    }
+                                    if in_flight.usage_percent.is_some() {
+                                        sub_live.active_turn_usage_percent = in_flight.usage_percent;
+                                        sub_live.active_turn_usage_label = in_flight.usage_label.clone();
+                                    }
+                                }
                             }
                             if self.is_active(&id) {
                                 self.last_cache_stats = detail.cache_stats.clone();
@@ -1132,15 +1215,32 @@ impl TeaCodeApp {
                     }
                 }
             }
-            DaemonEvent::TurnStarted { session_id, model, subagent_id, .. } => {
+            DaemonEvent::TurnStarted { session_id, turn_id, model, started_at, subagent_id, .. } => {
                 let key = Self::live_key(&session_id, subagent_id.as_deref());
                 let live = self.live_sessions.entry(key).or_default();
                 live.streaming_active = true;
                 live.active_model = Some(model);
                 live.active_thinking.clear();
                 live.thinking_expanded = false;
+                live.active_turn_id = Some(turn_id);
+                live.active_turn_started_at = started_at;
+                live.active_turn_started_instant = Some(Instant::now());
+                live.active_turn_tokens = 0;
+                live.active_turn_usage_percent = None;
+                live.active_turn_usage_label = None;
                 if subagent_id.is_none() && self.is_active(&session_id) {
                     self.status_error = None;
+                }
+            }
+            DaemonEvent::TurnUsage { session_id, turn_id, tokens_used, usage_percent, usage_label, subagent_id } => {
+                let key = Self::live_key(&session_id, subagent_id.as_deref());
+                let live = self.live_sessions.entry(key).or_default();
+                if live.active_turn_id.as_deref().is_none_or(|id| id == turn_id) {
+                    live.active_turn_tokens = tokens_used;
+                    if usage_percent.is_some() {
+                        live.active_turn_usage_percent = usage_percent;
+                        live.active_turn_usage_label = usage_label;
+                    }
                 }
             }
             DaemonEvent::ThinkingDelta { session_id, delta, subagent_id, .. } => {
@@ -1295,6 +1395,7 @@ impl TeaCodeApp {
                             messages: Vec::new(),
                             sections: Vec::new(),
                             tools: Vec::new(),
+                            turns: Vec::new(),
                         });
                     }
                 }
@@ -1321,13 +1422,76 @@ impl TeaCodeApp {
                     }
                 }
             }
-            DaemonEvent::TurnFinished { session_id, cache_stats, usage_limits, error, subagent_id, .. } => {
+            DaemonEvent::TurnFinished {
+                session_id,
+                turn_id,
+                started_at,
+                finished_at,
+                duration_ms,
+                tokens_used,
+                usage_percent,
+                usage_label,
+                cache_stats,
+                usage_limits,
+                error,
+                subagent_id,
+                ..
+            } => {
                 let key = Self::live_key(&session_id, subagent_id.as_deref());
-                if let Some(live) = self.live_sessions.get_mut(&key) {
-                    live.streaming_active = false;
-                    live.streaming_sections.clear();
-                    live.active_thinking.clear();
+                let (live_started_at, live_elapsed_ms, live_tokens, live_usage_pct, live_usage_lbl) =
+                    if let Some(live) = self.live_sessions.get_mut(&key) {
+                        let s_at = live.active_turn_started_at.take();
+                        let e_ms = live.active_turn_started_instant.take().map(|i| i.elapsed().as_millis() as u64);
+                        let toks = live.active_turn_tokens;
+                        let u_pct = live.active_turn_usage_percent.take();
+                        let u_lbl = live.active_turn_usage_label.take();
+                        live.active_turn_id = None;
+                        live.active_turn_tokens = 0;
+                        live.streaming_active = false;
+                        live.streaming_sections.clear();
+                        live.active_thinking.clear();
+                        (s_at, e_ms, toks, u_pct, u_lbl)
+                    } else {
+                        (None, None, 0, None, None)
+                    };
+
+                let resolved_tokens = tokens_used
+                    .filter(|&t| t > 0)
+                    .or_else(|| (live_tokens > 0).then_some(live_tokens))
+                    .or_else(|| {
+                        cache_stats.as_ref().and_then(|c| {
+                            let sum = c.input_tokens + c.output_tokens + c.cache_read_tokens + c.cache_write_tokens;
+                            (sum > 0).then_some(sum)
+                        })
+                    });
+                let resolved_started = started_at.or(live_started_at).unwrap_or_default();
+                let resolved_finished = finished_at.unwrap_or_else(|| resolved_started.clone());
+                let resolved_duration = duration_ms.or(live_elapsed_ms);
+                let finished_turn = TurnInfo {
+                    id: turn_id,
+                    started_at: resolved_started,
+                    finished_at: Some(resolved_finished),
+                    duration_ms: resolved_duration,
+                    tokens_used: resolved_tokens,
+                    usage_percent: usage_percent.or(live_usage_pct),
+                    usage_label: usage_label.or(live_usage_lbl),
+                    subagent_id: subagent_id.clone(),
+                };
+                if let Some(detail) = self.session_details.get_mut(&session_id) {
+                    let target_turns = if let Some(sub_id) = subagent_id.as_deref() {
+                        detail.subagents.iter_mut().find(|s| s.id == sub_id).map(|s| &mut s.turns)
+                    } else {
+                        Some(&mut detail.turns)
+                    };
+                    if let Some(turns) = target_turns {
+                        if let Some(existing) = turns.iter_mut().find(|t| t.id == finished_turn.id) {
+                            *existing = finished_turn;
+                        } else {
+                            turns.push(finished_turn);
+                        }
+                    }
                 }
+
                 if subagent_id.is_none() {
                     if let Some(limits) = usage_limits {
                         if !limits.is_empty() {
@@ -5069,6 +5233,42 @@ impl TeaCodeApp {
             .into_any_element()
     }
 
+    fn render_turn_subtext(
+        &self,
+        id: &str,
+        active: bool,
+        duration_secs: u64,
+        tokens_used: Option<u64>,
+        usage_percent: Option<f64>,
+        usage_label: Option<&str>,
+    ) -> AnyElement {
+        let text = format_turn_subtext(active, duration_secs, tokens_used, usage_percent, usage_label);
+        div()
+            .id(SharedString::from(format!("turn-subtext-{id}")))
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .my(px(-4.0))
+            .px(px(2.0))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .when(active, |d| {
+                d.child(pulse_dot(
+                    SharedString::from(format!("turn-pulse-{id}")),
+                    colors::ACCENT_AMBER(),
+                ))
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .text_size(px(11.5))
+                    .text_color(colors::TEXT_MUTED())
+                    .child(text),
+            )
+            .into_any_element()
+    }
+
     fn tool_icon(name: &str) -> Icon {
         match name {
             "edit" => Icon::PencilSimple,
@@ -7978,15 +8178,17 @@ impl Render for TeaCodeApp {
             .active_subagent_id()
             .and_then(|sub_id| detail.and_then(|d| d.subagents.iter().find(|s| s.id == sub_id)));
         let has_interrupted = active_sub.is_none() && detail.map(|d| d.has_interrupted_work).unwrap_or(false);
-        let (sections, user_messages, tools) = if let Some(sub) = active_sub {
-            (sub.sections.clone(), sub.messages.clone(), sub.tools.clone())
+        let (sections, user_messages, tools, turns) = if let Some(sub) = active_sub {
+            (sub.sections.clone(), sub.messages.clone(), sub.tools.clone(), sub.turns.clone())
         } else {
             (
                 detail.map(|d| d.sections.clone()).unwrap_or_default(),
                 detail.map(|d| d.messages.clone()).unwrap_or_default(),
                 detail.map(|d| d.tools.clone()).unwrap_or_default(),
+                detail.map(|d| d.turns.clone()).unwrap_or_default(),
             )
         };
+        let last_user_ts = user_messages.last().map(|m| m.timestamp.clone());
 
         let tool_ids: std::collections::HashSet<&str> =
             tools.iter().map(|t| t.id.as_str()).collect();
@@ -7999,7 +8201,7 @@ impl Render for TeaCodeApp {
             }
         }
 
-        let mut timeline: Vec<TimelineItem> = Vec::with_capacity(user_messages.len() + sections.len() + tools.len());
+        let mut timeline: Vec<TimelineItem> = Vec::with_capacity(user_messages.len() + sections.len() + tools.len() + turns.len() + 1);
         timeline.extend(user_messages.into_iter().map(TimelineItem::User));
         timeline.extend(sections.iter().cloned().map(TimelineItem::Section));
         for t in &tools {
@@ -8018,7 +8220,38 @@ impl Render for TeaCodeApp {
             }
             timeline.push(TimelineItem::Tool(t.clone()));
         }
-        timeline.sort_by(|a, b| a.timestamp().cmp(b.timestamp()));
+        for turn in turns {
+            if turn.finished_at.is_some() {
+                timeline.push(TimelineItem::TurnFinished(turn));
+            }
+        }
+        if streaming_active {
+            let live_key = Self::live_key(&session_id, self.active_subagent_id());
+            let live = self.live_sessions.get(&live_key);
+            let turn_id = live
+                .and_then(|l| l.active_turn_id.clone())
+                .unwrap_or_else(|| "active".to_string());
+            let started_at = live
+                .and_then(|l| l.active_turn_started_at.clone())
+                .or(last_user_ts)
+                .unwrap_or_default();
+            let elapsed_secs = live
+                .and_then(|l| l.active_turn_started_instant.map(|i| i.elapsed().as_secs()))
+                .or_else(|| elapsed_secs_since_rfc3339(&started_at))
+                .unwrap_or(0);
+            let tokens_used = live.and_then(|l| (l.active_turn_tokens > 0).then_some(l.active_turn_tokens));
+            let usage_percent = live.and_then(|l| l.active_turn_usage_percent);
+            let usage_label = live.and_then(|l| l.active_turn_usage_label.clone());
+            timeline.push(TimelineItem::TurnActive {
+                id: turn_id,
+                started_at,
+                elapsed_secs,
+                tokens_used,
+                usage_percent,
+                usage_label,
+            });
+        }
+        timeline.sort_by(|a, b| a.timestamp().cmp(b.timestamp()).then_with(|| a.sort_order().cmp(&b.sort_order())));
 
         let popout_section = self
             .popout_section_path
@@ -8063,6 +8296,21 @@ impl Render for TeaCodeApp {
                     }
                     items.push(match &timeline[ti] {
                         TimelineItem::User(msg) => self.render_user_message(msg, cx),
+                        TimelineItem::TurnActive {
+                            id,
+                            elapsed_secs,
+                            tokens_used,
+                            usage_percent,
+                            usage_label,
+                            ..
+                        } => self.render_turn_subtext(
+                            id,
+                            true,
+                            *elapsed_secs,
+                            *tokens_used,
+                            *usage_percent,
+                            usage_label.as_deref(),
+                        ),
                         TimelineItem::Section(sec) => self.render_section_card(&session_id, sec, false, cx),
                         TimelineItem::Tool(tool) => {
                             let children = children_by_parent
@@ -8070,6 +8318,25 @@ impl Render for TeaCodeApp {
                                 .map(|v| v.as_slice())
                                 .unwrap_or(&[]);
                             self.render_tool_card(&session_id, tool, children, cx)
+                        }
+                        TimelineItem::TurnFinished(turn) => {
+                            let duration_secs = turn
+                                .duration_ms
+                                .map(|ms| ms / 1000)
+                                .or_else(|| {
+                                    let s = parse_rfc3339(&turn.started_at)?;
+                                    let f = parse_rfc3339(turn.finished_at.as_deref()?)?;
+                                    Some((f - s).max(0) as u64)
+                                })
+                                .unwrap_or(0);
+                            self.render_turn_subtext(
+                                &turn.id,
+                                false,
+                                duration_secs,
+                                turn.tokens_used,
+                                turn.usage_percent,
+                                turn.usage_label.as_deref(),
+                            )
                         }
                     });
                     ti += 1;

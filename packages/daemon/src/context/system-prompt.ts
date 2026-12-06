@@ -46,8 +46,6 @@ Only suggest relevant, actionable follow-ups. Avoid unnecessary parameters.
 *Always embed media after creating something visual*
 ![SMIL Image](./image.svg)
 \`\`\`
-
-- Tab IDs (like \`<session>:browser:<id>\`) render as clickable links that jump straight to that tab.
 `;
 
 /**
@@ -77,8 +75,6 @@ Only suggest relevant, actionable follow-ups. Avoid unnecessary parameters.
 *Always embed media after creating something visual*
 ![SMIL Image](/path/to/image.svg)
 \`\`\`
-
-- Tab IDs (like \`<session>:browser:<id>\`) render as clickable links that jump straight to that tab.
 `;
 
 /**

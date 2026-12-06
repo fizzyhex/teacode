@@ -484,7 +484,7 @@ export class AgyAcpClient {
           typeof obj.remainingPercent === "number"
             ? obj.remainingPercent
             : typeof obj.remainingFraction === "number"
-              ? Math.round(obj.remainingFraction * 100)
+              ? Math.round(obj.remainingFraction * 10000) / 100
               : undefined,
         resetsAt: typeof obj.resetsAt === "string" ? obj.resetsAt : undefined,
       });
