@@ -401,6 +401,18 @@ pub fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// `path` with the home folder written as `~`.
+pub fn tilde_path(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    if let Some(home) = home_dir() {
+        let h = home.to_string_lossy().replace('\\', "/");
+        if let Some(rest) = s.strip_prefix(&h) {
+            return format!("~{rest}");
+        }
+    }
+    s
+}
+
 pub fn expand_tilde(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
     if trimmed == "~" {

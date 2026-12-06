@@ -916,8 +916,21 @@ async function cmdTab(args: string[]): Promise<void> {
     throw new Error("teacode tab requires an active teacode session.");
   }
 
-  if (sub !== "list" && sub !== "focus" && sub !== "close") {
+  if (sub !== "list" && sub !== "focus" && sub !== "close" && sub !== "open") {
     throw new Error(`Unknown tab subcommand: ${sub}\n\n${TOOL_HELP.tab}`);
+  }
+
+  if (sub === "open") {
+    const target = args.slice(1).join(" ").trim();
+    if (!target) throw new Error("Missing <path>. Usage: tc tab open <path.md>");
+    const res = await postDaemon("/api/tab", { action: sub, path: resolveFilePath(target) });
+    const output = res && typeof res.output === "string" ? res.output : "";
+    if (res && res.isError) {
+      console.error(output || "tab open failed");
+      process.exit(1);
+    }
+    console.log(output);
+    return;
   }
 
   const tabId = args[1];

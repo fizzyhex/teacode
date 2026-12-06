@@ -184,6 +184,14 @@ impl ModelInfo {
     }
 }
 
+/// A file mentioned in a message as `@label`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileRef {
+    pub label: String,
+    pub path: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Mention {
@@ -281,6 +289,8 @@ pub struct UserMessage {
     pub mentions: Vec<Mention>,
     #[serde(default)]
     pub attachments: Vec<MediaAttachment>,
+    #[serde(default)]
+    pub files: Vec<FileRef>,
     pub timestamp: String,
     #[serde(default)]
     pub sender: Option<String>,
@@ -805,5 +815,7 @@ pub enum DaemonEvent {
         action: String,
         #[serde(default)]
         tab_id: Option<String>,
+        #[serde(default)]
+        path: Option<String>,
     },
 }

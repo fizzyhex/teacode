@@ -96,6 +96,27 @@ export function sectionUnpinnedNote(displayPath: string): string {
   return formatNote(`The user unpinned ${displayPath}.`);
 }
 
+export function sectionEditedNote(displayPath: string): string {
+  return formatNote(`The user edited ${displayPath}.`);
+}
+
+/**
+ * The user's text as the agent reads it: each `@label` file mention becomes
+ * the file's absolute path, so it can't be taken for an `@Agent` and any tool
+ * can open it.
+ */
+export function withFilePaths(text: string, files: { label: string; path: string }[]): string {
+  let out = text;
+  // Longest labels first, so `@docs/plan.md` wins over `@plan.md`.
+  for (const f of [...files].sort((a, b) => b.label.length - a.label.length)) {
+    const token = `@${f.label}`;
+    const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp(`(^|\\s)${escaped}(?=$|[\\s,;:!?).])`, "g");
+    out = out.replace(re, (_m, lead: string) => `${lead}\`${f.path}\``);
+  }
+  return out;
+}
+
 export const DELEGATE_HELP = `Usage: teacode delegate [--type <default|researcher>] [--model <id>] [--effort <none|low|medium|high|xhigh>] [--title <title>] [prompt]
 Spawn a subagent in a dedicated tab and wait for its result.
 Options:
@@ -127,11 +148,12 @@ Control native interactive Browser tabs (all subcommands accept \`-t|--tab <tab_
   logs [--errors] [--clear] [-t <tab_id>]
       Show captured console logs, uncaught errors, and failed network requests (>=400).`;
 
-export const TAB_HELP = `Usage: tc tab <list|focus|close> [tab_id]
+export const TAB_HELP = `Usage: tc tab <list|focus|close|open> [tab_id|path]
 Manage workspace tabs:
-  list               List open tabs (chat, subagent, terminal, browser) with their Tab IDs, titles, and URLs.
+  list               List open tabs (chat, subagent, terminal, browser, doc) with their Tab IDs, titles, and URLs.
   focus <tab_id>     Focus a tab by its Tab ID (e.g. \`<session>:browser:<id>\`).
-  close <tab_id>     Close a tab by its Tab ID.`;
+  close <tab_id>     Close a tab by its Tab ID.
+  open <path.md>     Open a markdown file beside the chat, where the user can read and edit it.`;
 
 export const SKILL_HELP = `Usage: tc skill <name|list>
 Load or list agent skills:

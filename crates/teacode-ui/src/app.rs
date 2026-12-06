@@ -67,6 +67,8 @@ use crate::util::{
 use crate::visual::{format_chart_value, resolve_visual_spec, InlineVisual};
 use crate::widgets::{div, drag_anchored, scrollbar, smooth_scroll, tooltip, ScrollbarState, SmoothScroll, StatefulHoverDiv};
 
+mod docs;
+mod files;
 mod providers;
 mod titlebar;
 mod workspace;
@@ -76,6 +78,8 @@ use providers::ProviderUiState;
 use titlebar::{drag_region, TITLE_BAR_H};
 pub(crate) use titlebar::CUSTOM_CHROME;
 use workspace::{ConvScroll, DropHint, TileMotion, Tiling};
+use docs::{DocOp, DocTab};
+use files::{FileHit, FileIndex, FileMention};
 
 const GROUP_CHAT: u8 = 0;
 const GROUP_POPOUT: u8 = 1;
@@ -151,6 +155,8 @@ enum ActiveTab {
     Subagent(String),
     Terminal(String),
     Browser(String),
+    /// A markdown document (note, file or popped-out section).
+    Doc(String),
 }
 
 impl ActiveTab {
@@ -160,6 +166,7 @@ impl ActiveTab {
     /// - `<session_id>:sub:<subagent_id>`
     /// - `<session_id>:term:<terminal_id>`
     /// - `<session_id>:browser:<browser_id>`
+    /// - `<session_id>:doc:<doc_id>`
     fn tab_id(&self, session_id: &str) -> String {
         let prefix = if session_id.is_empty() { "none" } else { session_id };
         match self {
@@ -167,6 +174,7 @@ impl ActiveTab {
             Self::Subagent(sub_id) => format!("{}:sub:{}", prefix, sub_id),
             Self::Terminal(term_id) => format!("{}:term:{}", prefix, term_id),
             Self::Browser(browser_id) => format!("{}:browser:{}", prefix, browser_id),
+            Self::Doc(doc_id) => format!("{}:doc:{}", prefix, doc_id),
         }
     }
 }
@@ -329,6 +337,8 @@ enum LinkAction {
     Color { color: Rgba8, raw: String },
     Url(String),
     FocusTab(String),
+    /// A file mentioned as `@name`.
+    OpenFile(PathBuf),
 }
 
 #[derive(Clone)]
@@ -374,6 +384,11 @@ enum MenuAction {
     OpenPathExternal(PathBuf),
     RevealInFolder(PathBuf),
     ScrollToBottom,
+    NewNote,
+    OpenMarkdown,
+    CloseDoc(String),
+    DocEdit(String, DocOp),
+    MentionFile(PathBuf),
     TileBeside(ActiveTab),
     Untile(ActiveTab),
     TileNext,
@@ -539,12 +554,25 @@ pub struct TeaCodeApp {
     pending_page_loads: HashMap<String, Vec<String>>,
     running_codeblocks: HashMap<String, CodeBlockRun>,
     next_terminal_number: usize,
-    popout_section_path: Option<String>,
+    /// Open markdown documents, across sessions.
+    docs: Vec<DocTab>,
+    next_doc: usize,
+    /// The document with keyboard focus, as of this frame.
+    focused_doc: Option<String>,
+    /// A document to focus on the next frame (opening one needs the window).
+    pending_doc_focus: Option<String>,
+    /// Sessions whose notes and files from last time have been reopened.
+    docs_restored: std::collections::HashSet<String>,
 
     search_input: Entity<TextInput>,
     pub(crate) chat_input: Entity<TextInput>,
     pending_attachments: Vec<PendingAttachment>,
     draft_attachments: HashMap<String, Vec<PendingAttachment>>,
+    /// Files mentioned in the composer as `@name`.
+    file_mentions: Vec<FileMention>,
+    draft_file_mentions: HashMap<String, Vec<FileMention>>,
+    /// The working directory's files, for `@` search.
+    file_index: FileIndex,
     terminal_input: Entity<TextInput>,
     cwd_input: Entity<TextInput>,
     cwd_picker: Option<CwdPicker>,
@@ -642,8 +670,12 @@ impl TeaCodeApp {
             }
             TextInputEvent::Changed(_) => {
                 this.sync_attachments_with_input(cx);
+                this.sync_file_mentions(cx);
                 this.sync_picker_with_input(cx);
                 cx.notify();
+            }
+            TextInputEvent::FileClicked { label } => {
+                this.on_file_token_clicked(label, cx);
             }
             TextInputEvent::MentionClicked { range, alias, anchor } => {
                 this.picker = Some(ModelPicker {
@@ -753,11 +785,18 @@ impl TeaCodeApp {
             pending_page_loads: HashMap::new(),
             running_codeblocks: HashMap::new(),
             next_terminal_number: 1,
-            popout_section_path: None,
+            docs: Vec::new(),
+            next_doc: 0,
+            focused_doc: None,
+            pending_doc_focus: None,
+            docs_restored: std::collections::HashSet::new(),
             search_input,
             chat_input,
             pending_attachments: Vec::new(),
             draft_attachments: HashMap::new(),
+            file_mentions: Vec::new(),
+            draft_file_mentions: HashMap::new(),
+            file_index: FileIndex::default(),
             terminal_input,
             cwd_input,
             cwd_picker: None,
@@ -842,6 +881,7 @@ impl TeaCodeApp {
             } else if last_turn_tick.elapsed() >= Duration::from_secs(1) {
                 last_turn_tick = Instant::now();
                 let updated = this.update(cx, |app, cx| {
+                    app.tick_docs(cx);
                     if app.is_active_streaming() {
                         cx.notify();
                     }
@@ -1028,7 +1068,9 @@ impl TeaCodeApp {
         }
 
         if self.picker.is_some() {
-            let count = self.picker_items().len();
+            let items = self.picker_items();
+            let files = self.picker_file_items(cx);
+            let count = items.len() + files.len();
             if count == 0 && key != "escape" {
                 return;
             }
@@ -1037,9 +1079,11 @@ impl TeaCodeApp {
                 "up" => picker.highlighted = (picker.highlighted + count - 1) % count,
                 "down" => picker.highlighted = (picker.highlighted + 1) % count,
                 "enter" | "tab" => {
-                    let items = self.picker_items();
-                    if let Some(&entry) = items.get(self.picker.as_ref().map(|p| p.highlighted).unwrap_or(0)) {
+                    let hi = self.picker.as_ref().map(|p| p.highlighted).unwrap_or(0);
+                    if let Some(&entry) = items.get(hi) {
                         self.choose_model(entry, window, cx);
+                    } else if let Some(hit) = files.get(hi - items.len()).cloned() {
+                        self.choose_file(hit, window, cx);
                     }
                 }
                 "escape" => self.dismiss_picker(),
@@ -1058,8 +1102,16 @@ impl TeaCodeApp {
 
         let handled = if ctrl && !m.alt {
             match key {
+                "n" if m.shift => {
+                    self.new_note(cx);
+                    true
+                }
                 "n" => {
                     self.create_session(cx);
+                    true
+                }
+                "o" => {
+                    self.open_markdown_dialog(cx);
                     true
                 }
                 "k" => {
@@ -1091,6 +1143,10 @@ impl TeaCodeApp {
                     }
                     Some(ActiveTab::Browser(bid)) => {
                         self.close_browser_tab(bid, cx);
+                        true
+                    }
+                    Some(ActiveTab::Doc(id)) => {
+                        self.close_doc(id, cx);
                         true
                     }
                     _ => false,
@@ -1311,11 +1367,11 @@ impl TeaCodeApp {
                             }
                             if self.is_active(&id) {
                                 self.last_cache_stats = detail.cache_stats.clone();
-                                self.popout_section_path = detail.pinned_sections.first().cloned();
                                 self.sync_cwd_from_session(detail.cwd.as_deref(), cx);
                                 self.chat_scroll.scroll_to_bottom();
                             }
-                            self.session_details.insert(id, detail);
+                            self.session_details.insert(id.clone(), detail);
+                            self.sync_session_docs(&id, cx);
                         }
                     }
                     "terminal.open" | "terminal.open.tab" => {
@@ -1625,13 +1681,13 @@ impl TeaCodeApp {
                 }
             }
             DaemonEvent::SectionPinned { session_id, section_path, pinned } => {
-                if self.is_active(&session_id) {
+                if let Some(d) = self.session_details.get_mut(&session_id) {
+                    d.pinned_sections.retain(|p| *p != section_path);
                     if pinned {
-                        self.popout_section_path = Some(section_path);
-                    } else if self.popout_section_path.as_deref() == Some(section_path.as_str()) {
-                        self.popout_section_path = None;
+                        d.pinned_sections.push(section_path.clone());
                     }
                 }
+                self.on_section_pinned(&session_id, section_path, pinned, cx);
             }
             DaemonEvent::ToolStarted { session_id, tool, subagent_id }
             | DaemonEvent::ToolFinished { session_id, tool, subagent_id } => {
@@ -1897,8 +1953,9 @@ impl TeaCodeApp {
                 session_id,
                 action,
                 tab_id,
+                path,
             } => {
-                self.handle_tab_command(request_id, session_id, action, tab_id, cx);
+                self.handle_tab_command(request_id, session_id, action, tab_id, path, cx);
             }
             DaemonEvent::ProviderUpdated { provider } => {
                 self.upsert_provider(provider);
@@ -1956,6 +2013,7 @@ impl TeaCodeApp {
         self.newly_created_sessions.remove(id);
         self.drafts.remove(id);
         self.draft_attachments.remove(id);
+        self.draft_file_mentions.remove(id);
         self.tilings.remove(id);
         self.conv_scrolls.remove(id);
     }
@@ -1972,9 +2030,11 @@ impl TeaCodeApp {
                     self.cleanup_empty_session(&prev);
                 } else {
                     self.drafts.insert(prev.clone(), cur_draft);
-                    self.draft_attachments.insert(prev, cur_attachments);
+                    self.draft_attachments.insert(prev.clone(), cur_attachments);
                 }
+                self.stash_file_mentions(prev);
             }
+            self.restore_file_mentions(&id, cx);
             let next_draft = self.drafts.get(&id).cloned().unwrap_or_default();
             self.pending_attachments = self.draft_attachments.get(&id).cloned().unwrap_or_default();
             let token_names: Vec<String> = self.pending_attachments.iter().map(|a| a.name.clone()).collect();
@@ -1991,11 +2051,10 @@ impl TeaCodeApp {
         self.selection.borrow_mut().clear();
         if let Some(detail) = self.session_details.get(&id).cloned() {
             self.last_cache_stats = detail.cache_stats.clone();
-            self.popout_section_path = detail.pinned_sections.first().cloned();
             self.sync_cwd_from_session(detail.cwd.as_deref(), cx);
+            self.sync_session_docs(&id, cx);
         } else {
             self.last_cache_stats = None;
-            self.popout_section_path = None;
             let summary_cwd = self.sessions.iter().find(|s| s.id == id).and_then(|s| s.cwd.clone());
             self.sync_cwd_from_session(summary_cwd.as_deref(), cx);
         }
@@ -2146,7 +2205,8 @@ impl TeaCodeApp {
             inserted_tokens.push(att.token());
             self.pending_attachments.push(att);
         }
-        inserted_tokens.extend(files.paths.iter().map(|p| prompt_path(p)));
+        let path_tokens = self.file_tokens_for(&files.paths, cx);
+        inserted_tokens.extend(path_tokens);
 
         let token_names: Vec<String> = self.pending_attachments.iter().map(|a| a.name.clone()).collect();
         self.chat_input.update(cx, |input, cx| {
@@ -2264,6 +2324,8 @@ impl TeaCodeApp {
             return false;
         };
         let mentions = self.extract_mentions_from_input(&text);
+        let files = self.take_file_mentions(&text, cx);
+        let edited = self.take_edited_sections(&session_id, cx);
         let pending = std::mem::take(&mut self.pending_attachments);
         self.chat_input.update(cx, |i, _| i.set_media_tokens(Vec::new()));
 
@@ -2290,6 +2352,12 @@ impl TeaCodeApp {
         let mut params = json!({ "sessionId": session_id, "text": text, "mentions": mentions });
         if !attachments_json.is_empty() {
             params["attachments"] = json!(attachments_json);
+        }
+        if !files.is_empty() {
+            params["files"] = json!(files);
+        }
+        if !edited.is_empty() {
+            params["editedFiles"] = json!(edited);
         }
         if let Some(sub_id) = self.active_subagent_id() {
             params["subagentId"] = json!(sub_id);
@@ -2378,8 +2446,14 @@ impl TeaCodeApp {
                 return;
             }
             LinkAction::Url(url) => {
+                let local_md = strip_file_url_to_path_str(&url)
+                    .filter(|_| !url.contains("://") || url.starts_with("file://"))
+                    .map(|raw| resolve_candidate_path(&raw, self.active_cwd.as_deref()))
+                    .filter(|p| docs::is_markdown_path(p) && p.is_file());
                 if let Some((subagent_id, section_id)) = self.find_target_section(&url) {
                     self.jump_to_section(subagent_id, section_id, cx);
+                } else if let Some(path) = local_md {
+                    self.open_doc_path(path, true, cx);
                 } else {
                     cx.open_url(&url);
                 }
@@ -2387,6 +2461,7 @@ impl TeaCodeApp {
             LinkAction::FocusTab(tab_id) => {
                 self.focus_tab_by_id(&tab_id, cx);
             }
+            LinkAction::OpenFile(path) => self.open_mentioned_file(path, cx),
         }
         cx.notify();
     }
@@ -2494,6 +2569,13 @@ impl TeaCodeApp {
     fn picker_items(&self) -> Vec<PickerEntry> {
         match &self.picker {
             Some(p) => self.picker_items_for(&p.mode, &p.query),
+            None => Vec::new(),
+        }
+    }
+
+    fn picker_file_items(&self, cx: &App) -> Vec<FileHit> {
+        match &self.picker {
+            Some(p) => self.picker_files(&p.mode, &p.query, cx),
             None => Vec::new(),
         }
     }
@@ -2700,6 +2782,9 @@ impl TeaCodeApp {
                 self.macro_picker = None;
                 self.flush_pending_macros();
             }
+        }
+        if matches!(self.picker.as_ref().map(|p| &p.mode), Some(PickerMode::Insert { .. })) {
+            self.refresh_file_index(cx);
         }
     }
 
@@ -2943,6 +3028,8 @@ impl TeaCodeApp {
             icon_item(Icon::ChatCircle, "Chat", Some("Ctrl+N"), MenuAction::NewSession),
             icon_item(Icon::Globe, "Browser", None, MenuAction::NewBrowserTab),
             icon_item(Icon::Terminal, "Terminal", None, MenuAction::NewTerminalTab),
+            icon_item(Icon::FilePlus, "Note", Some("Ctrl+Shift+N"), MenuAction::NewNote),
+            icon_item(Icon::FileText, "Open markdown…", Some("Ctrl+O"), MenuAction::OpenMarkdown),
         ];
         self.context_menu = Some(ContextMenu {
             opened_at: Instant::now(),
@@ -3033,6 +3120,10 @@ impl TeaCodeApp {
                         entries.push(item("Focus tab", None, MenuAction::Link(link.clone())));
                         entries.push(item("Copy Tab ID", None, MenuAction::CopyText(tid.clone(), "Tab ID")));
                     }
+                    LinkAction::OpenFile(p) => {
+                        entries.push(item("Open file", None, MenuAction::Link(link.clone())));
+                        entries.push(item("Copy path", None, MenuAction::CopyText(p.to_string_lossy().into_owned(), "path")));
+                    }
                 }
             }
         }
@@ -3040,11 +3131,11 @@ impl TeaCodeApp {
         entries.push(item(format!("Copy {copy_label}"), None, MenuAction::CopyText(copy_text, copy_label)));
         if let Some(sec) = section {
             entries.push(item("Copy file path", None, MenuAction::CopyText(sec.display_path.clone(), "path")));
-            let pinned = self.popout_section_path.as_deref() == Some(sec.display_path.as_str()) || sec.pinned;
+            let pinned = self.section_doc(&sec.display_path).is_some();
             entries.push(if pinned {
-                item("Unpin section", None, MenuAction::Unpin(sec.display_path.clone()))
+                item("Close section tab", None, MenuAction::Unpin(sec.display_path.clone()))
             } else {
-                item("Pop out section", None, MenuAction::Pin(sec.display_path.clone()))
+                item("Open in tab", None, MenuAction::Pin(sec.display_path.clone()))
             });
         }
         self.open_menu(position, entries, None, cx);
@@ -3092,8 +3183,8 @@ impl TeaCodeApp {
                 self.focus_composer(window, cx);
             }
             MenuAction::CopyText(text, label) => self.copy_with_toast(text, label, cx),
-            MenuAction::Pin(path) => self.set_pinned(path, true),
-            MenuAction::Unpin(path) => self.set_pinned(path, false),
+            MenuAction::Pin(path) => self.set_pinned(path, true, cx),
+            MenuAction::Unpin(path) => self.set_pinned(path, false, cx),
             MenuAction::Link(link) => self.run_link(link, None, Some(menu_pos), cx),
             MenuAction::InputUndo
             | MenuAction::InputRedo
@@ -3153,6 +3244,11 @@ impl TeaCodeApp {
                 }
             }
             MenuAction::ScrollToBottom => self.chat_scroll.scroll_to_bottom(),
+            MenuAction::NewNote => self.new_note(cx),
+            MenuAction::OpenMarkdown => self.open_markdown_dialog(cx),
+            MenuAction::CloseDoc(id) => self.close_doc(id, cx),
+            MenuAction::DocEdit(id, op) => self.doc_edit(&id, op, window, cx),
+            MenuAction::MentionFile(path) => self.mention_file(path, window, cx),
             MenuAction::TileBeside(tab) => self.open_beside(tab, cx),
             MenuAction::Untile(tab) => self.untile(tab, cx),
             MenuAction::TileNext => self.tile_next_tab(cx),
@@ -3163,15 +3259,21 @@ impl TeaCodeApp {
         cx.notify();
     }
 
-    fn set_pinned(&mut self, path: String, pin: bool) {
-        let Some(sid) = self.active_session_id.clone() else { return };
-        let method = if pin { "section.pin" } else { "section.unpin" };
-        self.client.call(method, method, json!({ "sessionId": sid, "sectionPath": path }));
-        self.popout_section_path = pin.then_some(path);
-    }
 
     /// Leaves a falling copy of a tab behind as it closes.
     fn drop_ghost_tab(&mut self, key: String) {
+        self.drop_ghost_tab_as(key, None);
+    }
+
+    fn drop_ghost_tab_as(&mut self, key: String, face: Option<(Icon, String)>) {
+        if let Some((icon_kind, label)) = face {
+            let order = self.tab_order.borrow();
+            let Some(ix) = order.iter().position(|k| *k == key) else { return };
+            let next_key = order.get(ix + 1).cloned();
+            drop(order);
+            self.ghost_tabs.push(GhostTab { key, icon: icon_kind, label, next_key, at: Instant::now() });
+            return;
+        }
         let (icon_kind, label) = if let Some(id) = key.strip_prefix("term:") {
             match self.terminals.iter().find(|t| t.id == id) {
                 Some(t) => (Icon::Terminal, t.title.clone()),
@@ -4052,6 +4154,16 @@ impl TeaCodeApp {
                     false
                 }
             }
+            "doc" if parts.len() >= 3 => {
+                let id = parts[2].to_string();
+                if self.doc(&id).is_some() {
+                    self.active_tab = Some(ActiveTab::Doc(id));
+                    cx.notify();
+                    true
+                } else {
+                    false
+                }
+            }
             _ => false,
         }
     }
@@ -4092,6 +4204,7 @@ impl TeaCodeApp {
         session_id: String,
         action: String,
         tab_id: Option<String>,
+        path: Option<String>,
         cx: &mut Context<Self>,
     ) {
         let client = self.client.clone();
@@ -4140,6 +4253,12 @@ impl TeaCodeApp {
                     let id = b.tab_id();
                     lines.push(format!("{} {} (browser) \"{}\" — {}", mark(&id), id, b.title, b.url));
                 }
+                for d in self.docs.iter().filter(|d| d.session_id == sid) {
+                    let id = ActiveTab::Doc(d.id.clone()).tab_id(&sid);
+                    let e = d.editor.read(cx);
+                    let at = e.path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "unsaved".into());
+                    lines.push(format!("{} {} (doc) \"{}\" — {}", mark(&id), id, e.title(), at));
+                }
                 reply(true, Some(json!({ "output": lines.join("\n") })), None);
             }
             "focus" => {
@@ -4170,6 +4289,10 @@ impl TeaCodeApp {
                                 self.close_subagent_tab(parts[2].to_string(), cx);
                                 reply(true, Some(json!({ "output": format!("Closed tab {tid}") })), None);
                             }
+                            "doc" if self.doc(parts[2]).is_some() => {
+                                self.close_doc(parts[2].to_string(), cx);
+                                reply(true, Some(json!({ "output": format!("Closed tab {tid}") })), None);
+                            }
                             _ => reply(false, None, Some(format!("Cannot close tab {tid}"))),
                         }
                     } else {
@@ -4177,6 +4300,22 @@ impl TeaCodeApp {
                     }
                 } else {
                     reply(false, None, Some("Missing tab_id".into()));
+                }
+            }
+            "open" => {
+                let sid = if session_id.is_empty() { self.active_session_id.clone().unwrap_or_default() } else { session_id };
+                let Some(path) = path.map(PathBuf::from).filter(|p| p.is_file()) else {
+                    reply(false, None, Some("No such file".into()));
+                    return;
+                };
+                match self.open_doc_in(&sid, path, true, cx) {
+                    Ok(id) => {
+                        // The agent opened it for the user to read: don't steal the composer.
+                        self.pending_doc_focus = None;
+                        let tid = ActiveTab::Doc(id).tab_id(&sid);
+                        reply(true, Some(json!({ "output": format!("Opened {tid}") })), None);
+                    }
+                    Err(e) => reply(false, None, Some(e)),
                 }
             }
             other => reply(false, None, Some(format!("Unknown tab action: {other}"))),
@@ -6277,6 +6416,20 @@ impl TeaCodeApp {
                 ));
             }
         }
+        let file_labels: Vec<String> = msg.files.iter().map(|f| f.label.clone()).collect();
+        let file_hits = crate::input::file_token_ranges(&msg.text, &file_labels);
+        for (r, _) in &file_hits {
+            spans.retain(|(er, _)| !(er.start < r.end && r.start < er.end));
+            spans.push((
+                r.clone(),
+                SpanStyle {
+                    color: Some(colors::ACCENT_AMBER().into()),
+                    background: Some(pill_bg(colors::ACCENT_AMBER()).into()),
+                    weight: Some(FontWeight::SEMIBOLD),
+                    ..Default::default()
+                },
+            ));
+        }
         let att_names: Vec<String> = msg.attachments.iter().map(|a| a.name.clone()).collect();
         for (r, _) in media_token_ranges(&msg.text, &att_names) {
             if !spans.iter().any(|(er, _)| er.start < r.end && r.start < er.end) {
@@ -6293,8 +6446,25 @@ impl TeaCodeApp {
         }
         spans.sort_by_key(|(r, _)| r.start);
         let skip: Vec<Range<usize>> = spans.iter().map(|(r, _)| r.clone()).collect();
-        let (text, mut spans, swatches) = insert_swatches(&msg.text, &spans, &skip);
+        // File chips are links too; carry them through the swatch insertion.
+        let mut tagged: Vec<(Range<usize>, Option<SpanStyle>, Option<LinkAction>)> =
+            spans.iter().map(|(r, st)| (r.clone(), Some(st.clone()), None)).collect();
+        for (r, label) in &file_hits {
+            if let Some(f) = msg.files.iter().find(|f| &f.label == label) {
+                tagged.push((r.clone(), None, Some(LinkAction::OpenFile(PathBuf::from(&f.path)))));
+            }
+        }
+        let (text, remapped, swatches) = insert_swatches(&msg.text, &tagged.iter().map(|(r, st, l)| (r.clone(), (st.clone(), l.clone()))).collect::<Vec<_>>(), &skip);
+        let mut spans: Vec<(Range<usize>, SpanStyle)> = Vec::new();
         let mut color_links: Vec<(Range<usize>, LinkAction)> = Vec::new();
+        for (r, (st, l)) in remapped {
+            if let Some(st) = st {
+                spans.push((r.clone(), st));
+            }
+            if let Some(l) = l {
+                color_links.push((r, l));
+            }
+        }
         for (full_r, sw_len, c) in swatches {
             let sw_r = full_r.start..full_r.start + sw_len;
             let raw = text[full_r.start + sw_len..full_r.end].to_string();
@@ -6302,6 +6472,7 @@ impl TeaCodeApp {
             color_links.push((full_r, LinkAction::Color { color: c, raw }));
         }
         spans.sort_by_key(|(r, _)| r.start);
+        color_links.sort_by_key(|(r, _)| r.start);
         let text_for_menu = msg.text.clone();
         div()
             .w_full()
@@ -6551,7 +6722,7 @@ impl TeaCodeApp {
     fn render_section_card(&self, session_id: &str, section: &ChatSection, is_popout: bool, cx: &mut Context<Self>) -> AnyElement {
         let path_for_pin = section.display_path.clone();
         let content_for_copy = section.content.clone();
-        let is_pinned = self.popout_section_path.as_deref() == Some(section.display_path.as_str()) || section.pinned;
+        let is_pinned = self.section_doc(&section.display_path).is_some();
         let is_highlighted = !is_popout && self.highlighted_section.as_deref() == Some(section.id.as_str());
         let where_ = if is_popout { "pop" } else { "main" };
         let group_name = SharedString::from(format!("sec-{}-{}", where_, section.id));
@@ -6669,9 +6840,9 @@ impl TeaCodeApp {
                                     13.0,
                                     if is_pinned { colors::ACCENT_AMBER() } else { colors::TEXT_SECONDARY() },
                                 )
-                                .tooltip(tooltip(if is_pinned { "Unpin" } else { "Pin" }, None))
+                                .tooltip(tooltip(if is_pinned { "Close tab" } else { "Open in tab" }, None))
                                 .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                    this.set_pinned(path_for_pin.clone(), !is_pinned);
+                                    this.set_pinned(path_for_pin.clone(), !is_pinned, cx);
                                     cx.notify();
                                 })),
                             ),
@@ -7843,16 +8014,6 @@ impl TeaCodeApp {
             )
     }
 
-    fn pinned_section(&self) -> Option<ChatSection> {
-        let path = self.popout_section_path.as_ref()?;
-        let detail = self.active_detail()?;
-        let sections = match self.active_subagent_id().and_then(|id| detail.subagents.iter().find(|s| s.id == id)) {
-            Some(sub) => &sub.sections,
-            None => &detail.sections,
-        };
-        sections.iter().find(|s| &s.display_path == path || &s.path == path).cloned()
-    }
-
     /// Marks a strip tab that is on screen in a pane other than the focused one.
     fn tiled_mark(&self, tab: &ActiveTab, active: bool) -> Option<AnyElement> {
         (!active && self.tab_is_tiled(tab)).then(|| {
@@ -7921,6 +8082,7 @@ impl TeaCodeApp {
             .collect();
         let present_tabs: Vec<String> = std::iter::once("chat".to_string())
             .chain(open_subagents.iter().map(|s| format!("sub:{}", s.id)))
+            .chain(self.docs.iter().filter(|d| d.session_id == active_sid).map(|d| format!("doc:{}", d.id)))
             .chain(session_terminals.iter().map(|t| format!("term:{}", t.id)))
             .chain(session_browsers.iter().map(|b| format!("br:{}", b.0)))
             .collect();
@@ -8102,6 +8264,7 @@ impl TeaCodeApp {
                         out.push(tab.into_any_element());
                         out
                     }))
+                    .children(self.render_doc_tabs(&active_sid, &present_tabs, cx))
                     .children(session_terminals.into_iter().flat_map(|t| {
                         let (tid, tid_close, tid_mid, tid_menu) =
                             (t.id.clone(), t.id.clone(), t.id.clone(), t.id.clone());
@@ -9563,9 +9726,10 @@ impl TeaCodeApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let items = self.picker_items_for(&picker.mode, &picker.query);
+        let files = self.picker_files(&picker.mode, &picker.query, cx);
         let id_pfx = if live { "pick" } else { "pick-closing" };
         let (title, edit_alias) = match &picker.mode {
-            PickerMode::Insert { .. } => ("Mention a model".to_string(), None),
+            PickerMode::Insert { .. } => ("Mention".to_string(), None),
             PickerMode::Edit { alias, .. } => (format!("Model for @{alias}"), Some(alias.clone())),
         };
         let current_model = edit_alias.as_ref().and_then(|a| self.mention_for(a).0);
@@ -9673,6 +9837,24 @@ impl TeaCodeApp {
                     .into_any_element(),
             );
         }
+        let section_label = |text: &str, first: bool| {
+            div()
+                .px(px(10.))
+                .pt(px(if first { 2. } else { 8. }))
+                .pb(px(3.))
+                .text_size(px(10.))
+                .text_color(colors::TEXT_MUTED())
+                .child(text.to_string())
+                .into_any_element()
+        };
+        if !files.is_empty() {
+            rows.push(section_label("FILES", items.is_empty()));
+            for (k, hit) in files.iter().enumerate() {
+                let pos = items.len() + k;
+                let id = SharedString::from(format!("{id_pfx}-file-{k}"));
+                rows.push(self.render_file_row(hit, pos == picker.highlighted, live, id, cx));
+            }
+        }
         if rows.is_empty() {
             rows.push(
                 div()
@@ -9683,7 +9865,7 @@ impl TeaCodeApp {
                     .child(if self.models.is_empty() {
                         "No models detected — check the daemon".to_string()
                     } else {
-                        format!("No models match “{}”", picker.query)
+                        format!("Nothing matches “{}”", picker.query)
                     })
                     .into_any_element(),
             );
@@ -10461,6 +10643,10 @@ impl TeaCodeApp {
                 let bid = bid.clone();
                 self.render_browser_pane(&bid, cx).into_any_element()
             }
+            Some(ActiveTab::Doc(id)) => {
+                let id = id.clone();
+                self.render_doc_pane(&id, cx)
+            }
             Some(ActiveTab::Chat) | Some(ActiveTab::Subagent(_)) | None => {
                 let sid_resume = session_id.clone();
                 let session_cwd = detail.and_then(|d| d.cwd.as_deref());
@@ -10830,6 +11016,7 @@ impl Render for TeaCodeApp {
         self.process_pending_browser_commands(window, cx);
         self.settle_drag_state(cx);
         self.reconcile_tiles();
+        self.sync_doc_focus(window, cx);
         self.sync_browser_visibility(cx);
 
         if !self.did_initial_focus {
@@ -10846,33 +11033,6 @@ impl Render for TeaCodeApp {
             window.set_window_title(&title);
             self.window_title = title;
         }
-
-        let session_id = self.active_session_id.clone().unwrap_or_default();
-        let popout_section = self.pinned_section();
-        let popout = popout_section.map(|sec| {
-            div()
-                .id("popout-scroll")
-                .w(px(360.0))
-                .flex_shrink_0()
-                .min_w_0()
-                .h_full()
-                .bg(colors::BG_SURFACE())
-                .border_l_1()
-                .border_color(colors::BORDER_SUBTLE())
-                .overflow_y_scroll()
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex_shrink_0()
-                        .p(px(12.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .child(div().flex_shrink_0().text_size(px(10.5)).text_color(colors::TEXT_MUTED()).child("PINNED"))
-                        .child(self.render_section_card(&session_id, &sec, true, cx)),
-                )
-        });
 
         let closing_picker = self.render_closing_picker(cx);
         let picker = self.render_picker(cx);
@@ -10957,8 +11117,7 @@ impl Render for TeaCodeApp {
                             .h_full()
                             .flex()
                             .overflow_hidden()
-                            .child(workspace)
-                            .children(popout),
+                            .child(workspace),
                     ),
             )
             .when(!self.toasts.is_empty(), |d| {
