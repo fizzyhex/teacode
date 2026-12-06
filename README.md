@@ -1,6 +1,10 @@
-# teacode
+<p align="center">
+  <img src="assets/icon/teacode-icon.png" width="160" alt="teacode icon: a speckled stoneware cup of tea on a saucer">
+</p>
 
-Native GPUI desktop client and Bun-based daemon for the teacode agent harness.
+<h1 align="center">teacode</h1>
+
+<p align="center">Native GPUI desktop client and Bun-based daemon for the teacode agent harness.</p>
 
 ## Prerequisites
 
