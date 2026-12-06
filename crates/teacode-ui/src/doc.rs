@@ -47,7 +47,8 @@ pub enum DocKind {
 pub enum DocEvent {
     /// A link on a rendered line was clicked.
     FollowLink { label: String, target: String, image: bool, anchor: Point<Pixels> },
-    Saved,
+    /// Written to disk; `new_file` when this save gave a new note its file.
+    Saved { new_file: bool },
     SaveFailed(String),
 }
 
@@ -85,6 +86,10 @@ pub struct DocEditor {
     pub geoms: RefCell<Vec<LineGeom>>,
     structure: RefCell<Option<(u64, Rc<Vec<Range<usize>>>, Rc<Vec<Segment>>)>>,
     styled_cache: RefCell<HashMap<u64, Rc<StyledLine>>>,
+    /// Each row's height the last time it was drawn, keyed by everything that
+    /// decides it (see `row_key`). Rows far off screen stand in as spacers of
+    /// this height, so a keystroke lays out a screenful, not the whole file.
+    row_heights: RefCell<HashMap<u64, Pixels>>,
 }
 
 impl EventEmitter<DocEvent> for DocEditor {}
@@ -124,6 +129,7 @@ impl DocEditor {
             geoms: RefCell::new(Vec::new()),
             structure: RefCell::new(None),
             styled_cache: RefCell::new(HashMap::new()),
+            row_heights: RefCell::new(HashMap::new()),
         }
     }
 
@@ -212,6 +218,19 @@ impl DocEditor {
         cache.entry(key).or_insert_with(|| Rc::new(live_md::style_line(src, active, prev_blank, decorate))).clone()
     }
 
+    /// A row's height from when it was last drawn with this key.
+    pub fn row_height(&self, key: u64) -> Option<Pixels> {
+        self.row_heights.borrow().get(&key).copied()
+    }
+
+    pub fn set_row_height(&self, key: u64, h: Pixels) {
+        let mut heights = self.row_heights.borrow_mut();
+        if heights.len() > 65536 {
+            heights.clear();
+        }
+        heights.insert(key, h);
+    }
+
     // -----------------------------------------------------------------------
     // Saving & reloading
     // -----------------------------------------------------------------------
@@ -249,7 +268,8 @@ impl DocEditor {
         if !self.is_dirty() {
             return true;
         }
-        if self.path.is_none() {
+        let new_file = self.path.is_none();
+        if new_file {
             let Some(dir) = self.notes_dir.clone() else { return false };
             self.path = Some(unique_note_path(&dir, &self.title()));
         }
@@ -263,7 +283,7 @@ impl DocEditor {
             Ok(()) => {
                 self.saved = self.ed.text.clone();
                 self.disk_mtime = mtime(&path);
-                cx.emit(DocEvent::Saved);
+                cx.emit(DocEvent::Saved { new_file });
                 cx.notify();
                 true
             }
@@ -1179,6 +1199,9 @@ pub struct LineElement {
     /// Display range to highlight (`end` past the text paints the newline).
     pub selection: Option<Range<usize>>,
     pub focused: bool,
+    /// Where to record this row's height (see `DocEditor::row_height`), and
+    /// what the row adds around the text (its gap and padding).
+    pub row: Option<(u64, Pixels)>,
     measured: Rc<RefCell<Option<Shaped>>>,
 }
 
@@ -1194,8 +1217,9 @@ impl LineElement {
         caret: Option<usize>,
         selection: Option<Range<usize>>,
         focused: bool,
+        row: Option<(u64, Pixels)>,
     ) -> Self {
-        Self { editor, src, styled, look, overrides, placeholder, caret, selection, focused, measured: Rc::new(RefCell::new(None)) }
+        Self { editor, src, styled, look, overrides, placeholder, caret, selection, focused, row, measured: Rc::new(RefCell::new(None)) }
     }
 
     fn runs(&self, window: &Window) -> (SharedString, Vec<TextRun>) {
@@ -1344,7 +1368,11 @@ impl Element for LineElement {
         } else {
             lines.clone()
         };
-        self.editor.read(cx).geoms.borrow_mut().push(LineGeom { src: self.src.clone(), bounds, text: Some((geom_lines, styled)) });
+        let editor = self.editor.read(cx);
+        editor.geoms.borrow_mut().push(LineGeom { src: self.src.clone(), bounds, text: Some((geom_lines, styled)) });
+        if let Some((key, extra)) = self.row {
+            editor.set_row_height(key, bounds.size.height + extra);
+        }
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         Some(LinePrepaint { hitbox, lines })
     }
