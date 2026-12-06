@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    anchored, canvas, deferred, div, fill, point, px, rgba, size, Anchor as Corner, AnyElement, AppContext, Bounds,
+    anchored, canvas, deferred, fill, point, px, rgba, size, Anchor as Corner, AnyElement, AppContext, Bounds,
     Context, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions, Pixels, Point,
     SharedString, StatefulInteractiveElement, Styled,
@@ -24,6 +24,7 @@ use crate::prompt_link::{
     ParamState, Rgba8, Segment, MONTHS,
 };
 use crate::theme::{colors, pill_bg, tint, MONO_FONT};
+use crate::widgets::div;
 
 // ---------------------------------------------------------------------------
 // Colour picker state & rendering

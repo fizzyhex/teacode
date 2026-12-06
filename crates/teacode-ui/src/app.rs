@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    anchored, canvas, deferred, div, img, point, pulsating_between, px, rgba, Anchor as Corner,
+    anchored, canvas, deferred, img, point, pulsating_between, px, rgba, Anchor as Corner,
     Animation, AnimationExt, AnyElement, AppContext, Bounds, ClickEvent, ClipboardItem, Context,
     Entity, FocusHandle, FontWeight, Image, ImageFormat, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
@@ -60,7 +60,7 @@ use crate::util::{
     parse_rfc3339, relative_time, search_picker_entries, strip_ansi, unique_aliases, CwdHistory,
     PickerEntry,
 };
-use crate::widgets::{scrollbar, smooth_scroll, tooltip, ScrollbarState, SmoothScroll};
+use crate::widgets::{div, scrollbar, smooth_scroll, tooltip, ScrollbarState, SmoothScroll, StatefulHoverDiv};
 
 const GROUP_CHAT: u8 = 0;
 const GROUP_POPOUT: u8 = 1;
@@ -6297,7 +6297,7 @@ impl TeaCodeApp {
     }
 
     /// Lets a freshly opened tab rise into the strip.
-    fn raise_tab(&self, key: &str, tab: gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div> {
+    fn raise_tab(&self, key: &str, tab: StatefulHoverDiv) -> StatefulHoverDiv {
         match self.entrance(&format!("tab:{key}"), Duration::from_millis(340)) {
             None => tab,
             Some(e) => tab.top(px((1.0 - e) * 16.0)).opacity(0.25 + 0.75 * e),
@@ -9838,7 +9838,7 @@ fn typing_dots(id: SharedString) -> impl IntoElement {
         }))
 }
 
-fn icon_button(id: SharedString, which: Icon, size_px: f32) -> gpui::Stateful<gpui::Div> {
+fn icon_button(id: SharedString, which: Icon, size_px: f32) -> StatefulHoverDiv {
     icon_button_colored(id, which, size_px, colors::TEXT_SECONDARY())
 }
 
@@ -9847,7 +9847,7 @@ fn icon_button_colored(
     which: Icon,
     size_px: f32,
     color: Rgba,
-) -> gpui::Stateful<gpui::Div> {
+) -> StatefulHoverDiv {
     div()
         .id(id)
         .size(px(24.0))
@@ -9860,7 +9860,7 @@ fn icon_button_colored(
         .child(icon(which, size_px, color))
 }
 
-fn toolbar_button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
+fn toolbar_button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> StatefulHoverDiv {
     div()
         .id(id)
         .flex_shrink_0()
@@ -9881,7 +9881,7 @@ fn toolbar_icon_button(
     id: impl Into<gpui::ElementId>,
     which: Icon,
     label: Option<SharedString>,
-) -> gpui::Stateful<gpui::Div> {
+) -> StatefulHoverDiv {
     let has_label = label.is_some();
     div()
         .id(id)
@@ -9909,7 +9909,7 @@ fn tab_item(
     icon_color: Rgba,
     label: impl Into<SharedString>,
     active: bool,
-) -> gpui::Stateful<gpui::Div> {
+) -> StatefulHoverDiv {
     let fg = if active { colors::TEXT_PRIMARY() } else { colors::TEXT_SECONDARY() };
     div()
         .id(id)

@@ -4,10 +4,11 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    canvas, div, fill, point, px, size, AnyView, App, AppContext, Bounds, Context, CursorStyle,
-    DispatchPhase, HitboxBehavior, Hsla, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Render, ScrollDelta, ScrollHandle, ScrollEvent, SharedString, Styled,
-    Window,
+    canvas, fill, point, px, size, AnyElement, AnyView, App, AppContext, Bounds, Context,
+    CursorStyle, DispatchPhase, Div, ElementId, HitboxBehavior, Hsla, InteractiveElement,
+    Interactivity, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement, StyleRefinement, Styled, Window,
 };
 
 use crate::theme::colors;
@@ -253,4 +254,114 @@ pub fn smooth_scroll(handle: ScrollHandle, state: SmoothScroll) -> impl IntoElem
     )
     .absolute()
     .size_full()
+}
+
+/// Wrapper around GPUI's `Div` / `Stateful<Div>` whose `.hover(...)` composes
+/// onto any previously set hover `StyleRefinement` instead of hitting GPUI's
+/// `debug_assert!("hover style already set")`.
+///
+/// The combined hover style is handed to GPUI once, inside [`IntoElement::into_element`].
+pub struct Hoverable<E> {
+    inner: E,
+    hover: Option<StyleRefinement>,
+}
+
+pub type HoverDiv = Hoverable<Div>;
+pub type StatefulHoverDiv = Hoverable<Stateful<Div>>;
+
+/// Drop-in replacement for `gpui::div()` whose `.hover(...)` composes safely.
+#[track_caller]
+pub fn div() -> HoverDiv {
+    Hoverable {
+        inner: gpui::div(),
+        hover: None,
+    }
+}
+
+impl HoverDiv {
+    /// Assign an element ID, preserving any accumulated hover style.
+    pub fn id(self, id: impl Into<ElementId>) -> StatefulHoverDiv {
+        Hoverable {
+            inner: self.inner.id(id),
+            hover: self.hover,
+        }
+    }
+}
+
+impl<E: InteractiveElement> Hoverable<E> {
+    /// Refine the hover style for this element. Safe to call multiple times
+    /// (for example, a reusable button helper setting a default hover style
+    /// and a caller overriding or extending it).
+    pub fn hover(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
+        let base = self.hover.take().unwrap_or_default();
+        self.hover = Some(f(base));
+        self
+    }
+}
+
+impl<E: Styled> Styled for Hoverable<E> {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self.inner.style()
+    }
+}
+
+impl<E: ParentElement> ParentElement for Hoverable<E> {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.inner.extend(elements);
+    }
+}
+
+impl<E: InteractiveElement> InteractiveElement for Hoverable<E> {
+    fn interactivity(&mut self) -> &mut Interactivity {
+        self.inner.interactivity()
+    }
+}
+
+impl<E: StatefulInteractiveElement> StatefulInteractiveElement for Hoverable<E> {}
+
+impl<E: InteractiveElement + IntoElement> IntoElement for Hoverable<E> {
+    type Element = E::Element;
+
+    fn into_element(self) -> Self::Element {
+        match self.hover {
+            Some(hover) => self.inner.hover(move |_| hover).into_element(),
+            None => self.inner.into_element(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{rgb, Background};
+
+    #[test]
+    fn hoverable_composes_and_overrides_without_panicking() {
+        let el = div()
+            .id("btn")
+            .hover(|s| s.bg(rgb(0x111111)).border_color(rgb(0x222222)))
+            .hover(|s| s.bg(rgb(0x333333)).text_color(rgb(0x444444)));
+
+        let hover = el.hover.as_ref().expect("hover style should be set");
+        assert_eq!(hover.background, Some(Background::from(rgb(0x333333)).into()));
+        assert_eq!(hover.border_color, Some(rgb(0x222222).into()));
+        assert_eq!(hover.text.color, Some(rgb(0x444444).into()));
+
+        // Lowering to GPUI's Stateful<Div> calls InteractiveElement::hover once.
+        let _stateful = el.into_element();
+    }
+
+    #[test]
+    fn hoverable_preserves_hover_across_id() {
+        let el = div()
+            .hover(|s| s.border_color(rgb(0xaaaaaa)))
+            .id("with-id")
+            .hover(|s| s.bg(rgb(0xbbbbbb)));
+
+        let hover = el.hover.as_ref().expect("hover style should be set");
+        assert_eq!(hover.border_color, Some(rgb(0xaaaaaa).into()));
+        assert_eq!(hover.background, Some(Background::from(rgb(0xbbbbbb)).into()));
+
+        let _stateful = el.into_element();
+    }
 }
