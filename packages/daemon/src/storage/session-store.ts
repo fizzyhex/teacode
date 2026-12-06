@@ -3,6 +3,7 @@ import { basename, extname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import type {
   AgentRole,
+  Author,
   BrowserTabInfo,
   CacheStats,
   ChatSection,
@@ -46,6 +47,8 @@ export type SessionLogEntry =
       files?: FileRef[];
       injectedMacros?: string[];
       sender?: "user" | "parent";
+      author?: Author;
+      steered?: boolean;
     }
   | {
       id: string;
@@ -342,6 +345,8 @@ export class SessionStore {
           files: e.files,
           timestamp: e.timestamp,
           sender: e.sender,
+          author: e.author,
+          steered: e.steered,
         }));
       const subSections = allSections.filter((s) => s.subagentId === subagentId);
       out.push({
@@ -469,6 +474,8 @@ export class SessionStore {
         files: e.files,
         timestamp: e.timestamp,
         sender: e.sender,
+        author: e.author,
+        steered: e.steered,
       }));
 
     return {
@@ -479,6 +486,8 @@ export class SessionStore {
       turns,
       subagents,
       browsers: meta.browsers ?? [],
+      // Queues live in the engine (ChatQueues); it fills these in.
+      queues: [],
       hasInterruptedWork,
     };
   }
@@ -723,17 +732,24 @@ export class SessionStore {
     lineIndex: number,
     checked: boolean,
   ): Promise<{ updatedContent: string; itemText: string } | null> {
-    const content = await readFile(sectionPath, "utf8");
-    const lines = content.split(/\r?\n/);
-    if (lineIndex < 0 || lineIndex >= lines.length) return null;
+    let content: string;
+    try {
+      content = await readFile(sectionPath, "utf8");
+    } catch {
+      return null;
+    }
+    // Keep each line's own ending (CRLF or LF): split with the separators kept.
+    const parts = content.split(/(\r?\n)/);
+    const slot = lineIndex * 2;
+    if (lineIndex < 0 || slot >= parts.length) return null;
 
-    const line = lines[lineIndex]!;
+    const line = parts[slot]!;
     const match = /^(\s*[-*+]\s+\[)([ xX])(\]\s*)(.*)$/.exec(line);
     if (!match) return null;
 
     const mark = checked ? "x" : " ";
-    lines[lineIndex] = `${match[1]}${mark}${match[3]}${match[4]}`;
-    const updatedContent = lines.join("\n");
+    parts[slot] = `${match[1]}${mark}${match[3]}${match[4]}`;
+    const updatedContent = parts.join("");
     this.lastCheckboxWrites.set(this.pathKey(sectionPath), updatedContent);
     await writeFile(sectionPath, updatedContent, "utf8");
     return { updatedContent, itemText: match[4]!.trim() };
@@ -793,15 +809,25 @@ export class SessionStore {
       return kind === "image" ? ".png" : kind === "video" ? ".mp4" : ".mp3";
     };
 
+    // The extension is the only part of the name the sender influences: keep it
+    // to known media types for the attachment's kind, never e.g. `.bat`.
+    const allowedExts: Record<MediaKind, Set<string>> = {
+      image: new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tiff", ".tif", ".svg", ".heic"]),
+      video: new Set([".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"]),
+      audio: new Set([".mp3", ".wav", ".ogg", ".m4a", ".flac", ".aac", ".opus", ".weba"]),
+    };
+    const pickExt = (name: string | undefined): string => {
+      const ext = name ? extname(name).toLowerCase() : "";
+      return allowedExts[input.kind]?.has(ext) ? ext : "";
+    };
     const sourceExt =
-      (input.originalFilename ? extname(input.originalFilename) : "") ||
-      (input.path ? extname(input.path) : "") ||
-      extFromMime(input.mimeType, input.kind);
+      pickExt(input.originalFilename) || pickExt(input.path) || extFromMime(input.mimeType, input.kind);
     const safeSlug = input.name
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-+|-+$/g, "") || input.kind;
-    const filename = `${safeSlug}-${id.slice(-6)}${sourceExt.toLowerCase()}`;
+    const safeIdTail = id.replace(/[^A-Za-z0-9_-]/g, "").slice(-6) || randomUUID().slice(0, 6);
+    const filename = `${safeSlug}-${safeIdTail}${sourceExt}`;
     const destPath = join(mediaDir, filename);
 
     let sizeBytes = 0;

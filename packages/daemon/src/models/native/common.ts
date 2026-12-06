@@ -29,12 +29,17 @@ export interface McpServerSpec {
 }
 
 /** TeaCode's MCP `bash` server, bound to one TeaCode session. */
-export function teacodeMcpServer(daemonHttpUrl: string | undefined, req: StreamRequest): McpServerSpec | null {
+export function teacodeMcpServer(
+  daemonHttpUrl: string | undefined,
+  req: StreamRequest,
+  daemonToken?: string,
+): McpServerSpec | null {
   if (!daemonHttpUrl || !req.sessionId) return null;
   const env: Record<string, string> = {
     TEACODE_DAEMON_HTTP: daemonHttpUrl,
     TEACODE_SESSION_ID: req.sessionId,
   };
+  if (daemonToken) env.TEACODE_DAEMON_TOKEN = daemonToken;
   if (req.subagentId) env.TEACODE_SUBAGENT_ID = req.subagentId;
   if (req.role === "researcher") env.TEACODE_AGENT_ROLE = "researcher";
   return {

@@ -6,7 +6,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseStreamingJson } from "@earendil-works/pi-ai";
 import type {
   AgentRole,
+  Author,
   BrowserTabInfo,
+  ClientCapability,
   CacheStats,
   DaemonEvent,
   FileRef,
@@ -17,6 +19,8 @@ import type {
   Mention,
   ModelInfo,
   ModelTransport,
+  QueueMode,
+  QueuedMessage,
   ReasoningLevel,
   SessionDetail,
   SessionSummary,
@@ -25,7 +29,12 @@ import type {
   UsageLimit,
 } from "@teacode/protocol";
 import { SessionStore } from "../storage/session-store.ts";
-import { getSessionTmpDir, resolveCwd, toDisplayPath } from "../storage/paths.ts";
+import {
+  getSessionTmpDir,
+  resolveCwd,
+  resolveSessionSectionFile,
+  toDisplayPath,
+} from "../storage/paths.ts";
 import { SectionWatcher } from "../watcher/section-watcher.ts";
 import { isNativeAgentTransport, ModelRegistry } from "../models/registry.ts";
 import {
@@ -59,10 +68,70 @@ import { ShellManager } from "../tools/shell.ts";
 import { resolveFilePath } from "../tools/file-tools.ts";
 import { executeWebFetch, executeWebSearch } from "../tools/web-tools.ts";
 import { executeWriteTool } from "../tools/write.ts";
+import {
+  ChatQueues,
+  queueKey,
+  toQueuedMessage,
+  type ChatSendPayload,
+  type QueuedSend,
+} from "./chat-queue.ts";
+import { ownerAuthor } from "../auth/principal.ts";
 
 const MAX_INLINE_MEDIA_BYTES = 20 * 1024 * 1024; // 20MB safety cap
 
 export type EventListener = (event: DaemonEvent) => void;
+
+export type UiCommandEvent = Extract<DaemonEvent, { type: "browser.command" | "tab.command" }>;
+
+/**
+ * Where UI commands (browser, tabs) run. The server implements this and sends
+ * each command to exactly one connected client; the engine never broadcasts them.
+ */
+export interface UiCommandRouter {
+  /** Send `event` to one capable executor. Returns its connection id, or null if none is connected. */
+  dispatch(event: UiCommandEvent, capability: ClientCapability): string | null;
+}
+
+export interface ChatSendOptions extends ChatSendPayload {
+  sessionId: string;
+  subagentId?: string;
+  /** Only matters while busy or the queue is non-empty/paused. Default "queue". */
+  mode?: QueueMode;
+  /** Defaults to the owner. */
+  author?: Author;
+}
+
+export interface ChatSendResult {
+  accepted: true;
+  queued?: QueuedMessage;
+}
+
+interface AgentLoopOptions {
+  primaryMention?: Mention;
+  subagentId?: string;
+  overrideModel?: ModelInfo;
+  overrideReasoning?: ReasoningLevel;
+  role?: AgentRole;
+  researchBackend?: ResearchBackendKind;
+}
+
+const QUEUE_ITEM_GONE = "That message has already been sent or removed.";
+const NOT_A_SECTION = "That isn't a section of this session.";
+
+function sendPayload(opts: ChatSendPayload): ChatSendPayload {
+  const payload: ChatSendPayload = { text: opts.text };
+  if (opts.mentions?.length) payload.mentions = opts.mentions;
+  if (opts.attachments?.length) payload.attachments = opts.attachments;
+  if (opts.files?.length) payload.files = opts.files;
+  if (opts.editedFiles?.length) payload.editedFiles = opts.editedFiles;
+  if (opts.cwd !== undefined) payload.cwd = opts.cwd;
+  return payload;
+}
+
+const NO_EXECUTOR: Record<ClientCapability, string> = {
+  browser: "Open teacode on your desktop to use the browser.",
+  tabs: "Open teacode on your desktop to use tabs.",
+};
 
 const MAX_TOOL_ITERATIONS = 16;
 
@@ -91,8 +160,19 @@ export class SessionEngine {
     {
       resolve: (val: { ok: boolean; result?: unknown; error?: string }) => void;
       timer: ReturnType<typeof setTimeout>;
+      executorId: string;
     }
   >();
+  private uiRouter: UiCommandRouter | null = null;
+  /** Waiting messages per session/subagent (see chat-queue.ts). */
+  readonly queues: ChatQueues;
+  /**
+   * Turn keys reserved from the moment a turn is decided until it (and its
+   * bookkeeping) finishes. With activeTurns this is what "busy" means; it
+   * closes the gap where two sends could both start a loop.
+   */
+  private readonly busyKeys = new Set<string>();
+  private shuttingDown = false;
   /** Debounce timestamps for user-driven browser navigation notes, keyed by tabId. */
   private readonly lastUserNavNoteAt = new Map<string, number>();
 
@@ -103,6 +183,9 @@ export class SessionEngine {
     this.registry.onEvent((event) => this.emit(event));
     this.macros = opts.macros ?? new MacroRegistry();
     this.skills = opts.skills ?? new SkillRegistry({ chatRoot: this.store.paths.chatRoot });
+    this.queues = new ChatQueues(this.store.paths, (sessionId, queue) => {
+      this.emit({ type: "queue.updated", sessionId, queue });
+    });
 
     this.shells = new ShellManager(this.store, {
       onStarted: (sessionId, tool, subagentId) => {
@@ -120,9 +203,7 @@ export class SessionEngine {
           const note = shellCompletedNote(tool.title, tool.exitCode ?? null, preview, logDisplayPath);
           await this.injectNote(sessionId, note);
           // Wake idle agent to react to completed background shell
-          if (!this.activeTurns.has(sessionId)) {
-            void this.runAgentLoop(sessionId).catch(() => {});
-          }
+          this.wakeAgent(sessionId);
         }
       },
     });
@@ -145,9 +226,10 @@ export class SessionEngine {
     return () => this.listeners.delete(listener);
   }
 
-  setDaemonHttpUrl(url: string): void {
-    this.shells.setDaemonHttpUrl(url);
-    this.registry.setDaemonHttpUrl(url);
+  /** Where agents call back (`/api/*`) and the bearer token they must send. */
+  setDaemonHttpUrl(url: string, token?: string): void {
+    this.shells.setDaemonHttpUrl(url, token);
+    this.registry.setDaemonHttpUrl(url, token);
   }
 
   async reportCliToolEvent(opts: {
@@ -280,10 +362,7 @@ export class SessionEngine {
       output: opts.message,
     });
     await this.injectNote(opts.sessionId, formatNote(opts.message), opts.subagentId);
-    const turnKey = opts.subagentId ? `${opts.sessionId}:${opts.subagentId}` : opts.sessionId;
-    if (!this.activeTurns.has(turnKey)) {
-      void this.runAgentLoop(opts.sessionId, { subagentId: opts.subagentId }).catch(() => {});
-    }
+    this.wakeAgent(opts.sessionId, opts.subagentId);
   }
 
   async sendUserMessage(opts: {
@@ -531,6 +610,8 @@ export class SessionEngine {
       (shellId) => this.shells.isRunning(shellId),
     );
     if (!detail) return null;
+    await this.queues.ensureLoaded(id);
+    detail.queues = this.queues.states(id);
     const activeTurn = this.activeTurnInfo.get(id);
     if (activeTurn && !detail.turns.some((t) => t.id === activeTurn.id)) {
       detail.turns.push({ ...activeTurn });
@@ -545,6 +626,7 @@ export class SessionEngine {
   }
 
   async deleteSession(id: string): Promise<void> {
+    this.queues.dropSession(id);
     this.stopSession(id);
     await this.watcher.unwatchSession(id);
     await this.store.deleteSession(id);
@@ -586,7 +668,9 @@ export class SessionEngine {
   async pinSection(sessionId: string, sectionPath: string): Promise<void> {
     const meta = await this.store.loadMeta(sessionId);
     if (!meta) throw new Error(`Session ${sessionId} not found`);
-    const displayPath = toDisplayPath(this.store.paths, sectionPath);
+    const sectionFile = resolveSessionSectionFile(this.store.paths, sessionId, sectionPath);
+    if (!sectionFile) throw new Error(NOT_A_SECTION);
+    const displayPath = toDisplayPath(this.store.paths, sectionFile);
     if (!meta.pinnedSections.includes(displayPath)) {
       meta.pinnedSections.push(displayPath);
       await this.store.saveMeta(meta);
@@ -634,9 +718,12 @@ export class SessionEngine {
     line: number,
     checked: boolean,
   ): Promise<boolean> {
-    const result = await this.store.toggleCheckbox(sectionPath, line, checked);
+    // Only this session's own section files, for owners too: never an arbitrary file.
+    const sectionFile = resolveSessionSectionFile(this.store.paths, sessionId, sectionPath);
+    if (!sectionFile) throw new Error(NOT_A_SECTION);
+    const result = await this.store.toggleCheckbox(sectionFile, line, checked);
     if (!result) return false;
-    const displayPath = toDisplayPath(this.store.paths, sectionPath);
+    const displayPath = toDisplayPath(this.store.paths, sectionFile);
     await this.injectNote(
       sessionId,
       userCheckboxToggledNote(displayPath, result.itemText, checked),
@@ -810,40 +897,253 @@ export class SessionEngine {
     return `<attachments>\n${lines.join("\n")}\nUse \`tc read <path>\` to inspect attached media.\n</attachments>`;
   }
 
-  async sendMessage(opts: {
+  // -------------------------------------------------------------------------
+  // Sending, queueing and steering
+  // -------------------------------------------------------------------------
+
+  /**
+   * Send a user message and wait for the turn it starts (if any) to finish.
+   * While a turn is running, or messages are waiting, it is queued instead.
+   */
+  async sendMessage(opts: ChatSendOptions): Promise<ChatSendResult> {
+    const { result, done } = await this.submitChat(opts);
+    await done;
+    return result;
+  }
+
+  /**
+   * Decide what a `chat.send` does: run now when idle with an empty, unpaused
+   * queue; otherwise steer into the running turn (where the transport can) or
+   * queue. Returns once decided; `done` settles when the turn it started ends.
+   */
+  async submitChat(opts: ChatSendOptions): Promise<{ result: ChatSendResult; done: Promise<void> }> {
+    const { sessionId, subagentId } = opts;
+    const meta = await this.store.loadMeta(sessionId);
+    if (!meta) throw new Error(`Session ${sessionId} not found`);
+    await this.queues.ensureLoaded(sessionId);
+    const author = opts.author ?? ownerAuthor();
+    const payload = sendPayload(opts);
+    const key = queueKey(sessionId, subagentId);
+
+    // Synchronous from here until the turn is reserved or the message queued,
+    // so two sends can never both start a loop. A new message lifts a pause.
+    this.queues.setPaused(sessionId, subagentId, false);
+    if (!this.isBusy(key) && this.queues.size(sessionId, subagentId) === 0) {
+      const done = this.holdTurn(sessionId, subagentId, () =>
+        this.runUserMessages(sessionId, subagentId, [{ author, payload }]),
+      );
+      return { result: { accepted: true }, done };
+    }
+
+    const mode = opts.mode ?? "queue";
+    if (mode === "steer" && (await this.tryNativeSteer(sessionId, subagentId, author, payload))) {
+      return { result: { accepted: true }, done: Promise.resolve() };
+    }
+    const item = this.queues.enqueue(sessionId, subagentId, mode, author, payload);
+    // Idle behind a paused queue: sending resumes it, oldest first.
+    void this.drainQueue(sessionId, subagentId);
+    return { result: { accepted: true, queued: toQueuedMessage(item) }, done: Promise.resolve() };
+  }
+
+  /** chat.stop: abort the turn and hold back anything still waiting. */
+  stopChat(sessionId: string, subagentId?: string): boolean {
+    if (this.queues.size(sessionId, subagentId) > 0) this.queues.setPaused(sessionId, subagentId, true);
+    return this.stopSession(sessionId, subagentId);
+  }
+
+  async resumeQueue(sessionId: string, subagentId?: string): Promise<{ ok: true }> {
+    await this.queues.ensureLoaded(sessionId);
+    this.queues.setPaused(sessionId, subagentId, false);
+    void this.drainQueue(sessionId, subagentId);
+    return { ok: true };
+  }
+
+  /** Drop everything a (former) guest queued in this session. */
+  async removeQueuedFromAuthor(sessionId: string, authorId: string): Promise<number> {
+    await this.queues.ensureLoaded(sessionId);
+    return this.queues.removeByAuthor(sessionId, authorId);
+  }
+
+  async getQueuedItem(sessionId: string, subagentId: string | undefined, itemId: string): Promise<QueuedSend | undefined> {
+    await this.queues.ensureLoaded(sessionId);
+    return this.queues.get(sessionId, subagentId, itemId);
+  }
+
+  async updateQueueItem(opts: {
     sessionId: string;
-    text: string;
-    mentions?: Mention[];
-    attachments?: MediaAttachmentInput[];
-    files?: FileRef[];
-    editedFiles?: string[];
-    cwd?: string | null;
     subagentId?: string;
-  }): Promise<void> {
-    const meta = await this.store.loadMeta(opts.sessionId);
-    if (!meta) throw new Error(`Session ${opts.sessionId} not found`);
-    this.watcher.watchSession(opts.sessionId);
+    itemId: string;
+    text?: string;
+    mode?: QueueMode;
+  }): Promise<QueuedMessage> {
+    await this.queues.ensureLoaded(opts.sessionId);
+    const item = this.queues.update(opts.sessionId, opts.subagentId, opts.itemId, {
+      text: opts.text,
+      mode: opts.mode,
+    });
+    if (!item) throw new Error(QUEUE_ITEM_GONE);
+    return toQueuedMessage(item);
+  }
+
+  async removeQueueItem(opts: { sessionId: string; subagentId?: string; itemId: string }): Promise<{ ok: true }> {
+    await this.queues.ensureLoaded(opts.sessionId);
+    if (!this.queues.remove(opts.sessionId, opts.subagentId, opts.itemId)) throw new Error(QUEUE_ITEM_GONE);
+    return { ok: true };
+  }
+
+  async moveQueueItem(opts: {
+    sessionId: string;
+    subagentId?: string;
+    itemId: string;
+    index: number;
+  }): Promise<{ ok: true }> {
+    await this.queues.ensureLoaded(opts.sessionId);
+    if (!this.queues.move(opts.sessionId, opts.subagentId, opts.itemId, opts.index)) {
+      throw new Error(QUEUE_ITEM_GONE);
+    }
+    return { ok: true };
+  }
+
+  private isBusy(key: string): boolean {
+    return this.busyKeys.has(key) || this.activeTurns.has(key);
+  }
+
+  /**
+   * Reserve the turn key for `fn` (call only after checking `isBusy`, with no
+   * await in between). When `fn` settles the key is released and the queue drains.
+   */
+  private holdTurn<T>(sessionId: string, subagentId: string | undefined, fn: () => Promise<T>): Promise<T> {
+    const key = queueKey(sessionId, subagentId);
+    this.busyKeys.add(key);
+    return (async () => {
+      try {
+        return await fn();
+      } finally {
+        this.busyKeys.delete(key);
+        void this.drainQueue(sessionId, subagentId);
+      }
+    })();
+  }
+
+  /** Let an idle agent react to something new in its log (a note, a finished job). */
+  private wakeAgent(sessionId: string, subagentId?: string): void {
+    if (this.isBusy(queueKey(sessionId, subagentId))) return;
+    void this.holdTurn(sessionId, subagentId, () => this.runAgentLoop(sessionId, { subagentId })).catch(() => {});
+  }
+
+  /** Run what's next in the queue if the key is idle and the queue isn't paused. */
+  private async drainQueue(sessionId: string, subagentId?: string): Promise<void> {
+    if (this.shuttingDown || this.isBusy(queueKey(sessionId, subagentId))) return;
+    const next = this.queues.takeNext(sessionId, subagentId);
+    if (next.length === 0) return;
+    await this.holdTurn(sessionId, subagentId, () => this.runUserMessages(sessionId, subagentId, next)).catch(
+      () => {},
+    );
+  }
+
+  /** Move waiting steer items into the log of the running turn, as steered user messages. */
+  private async deliverSteers(sessionId: string, subagentId?: string): Promise<void> {
+    if (this.queues.isPaused(sessionId, subagentId)) return;
+    for (const item of this.queues.takeSteers(sessionId, subagentId)) {
+      try {
+        await this.prepareUserMessage(sessionId, subagentId, item.payload, item.author, true);
+      } catch (err) {
+        console.warn(`[teacode-daemon] could not deliver a steered message: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
+
+  /**
+   * Vendor agents run a whole turn in one long step, so the loop never reaches
+   * its next iteration mid-turn. Where the transport takes input mid-turn
+   * (Codex `turn/steer`), deliver there; otherwise the caller queues it.
+   */
+  private async tryNativeSteer(
+    sessionId: string,
+    subagentId: string | undefined,
+    author: Author,
+    payload: ChatSendPayload,
+  ): Promise<boolean> {
+    const key = queueKey(sessionId, subagentId);
+    const active = this.activeModels.get(key);
+    if (!active || !this.activeTurns.has(key) || !isNativeAgentTransport(active.model.transport)) return false;
+    // Attachments and edit notes need the full send path; they wait for the next turn.
+    if (payload.attachments?.length || payload.editedFiles?.length) return false;
+    const text = withFilePaths(payload.text, payload.files ?? []);
+    const delivered = await this.registry
+      .steer(active.model, { sessionKey: key, role: active.role, text })
+      .catch(() => false);
+    if (!delivered) return false;
+    await this.prepareUserMessage(sessionId, subagentId, payload, author, true);
+    return true;
+  }
+
+  /** Append each message to the log, then run one turn for them all. */
+  private async runUserMessages(
+    sessionId: string,
+    subagentId: string | undefined,
+    items: Array<{ author: Author; payload: ChatSendPayload }>,
+  ): Promise<void> {
+    let runOpts: AgentLoopOptions | null = null;
+    for (const item of items) {
+      runOpts = await this.prepareUserMessage(sessionId, subagentId, item.payload, item.author, false);
+    }
+    if (!runOpts) return;
+    if (!subagentId) {
+      await this.runAgentLoop(sessionId, runOpts);
+      return;
+    }
+    const subMeta = await this.store.loadSubagentMeta(sessionId, subagentId);
+    if (subMeta) {
+      subMeta.status = "running";
+      subMeta.finishedAt = undefined;
+      await this.store.saveSubagentMeta(subMeta);
+    }
+    await this.runAgentLoop(sessionId, runOpts);
+    if (subMeta) {
+      const latest = await this.store.loadSubagentMeta(sessionId, subagentId);
+      if (latest && latest.status === "running") {
+        latest.status = "completed";
+        latest.finishedAt = new Date().toISOString();
+        await this.store.saveSubagentMeta(latest);
+      }
+    }
+  }
+
+  /**
+   * Record a user message: notes for edited files, attachments, macros, the
+   * log entry and the `user.message` event. Returns how to run a turn for it.
+   */
+  private async prepareUserMessage(
+    sessionId: string,
+    subagentId: string | undefined,
+    opts: ChatSendPayload,
+    author: Author,
+    steered: boolean,
+  ): Promise<AgentLoopOptions> {
+    const meta = await this.store.loadMeta(sessionId);
+    if (!meta) throw new Error(`Session ${sessionId} not found`);
+    this.watcher.watchSession(sessionId);
     await this.registry.detect();
+    const steeredFlag = steered ? true : undefined;
 
     // `@plan.md` names a file, not an agent: the agent reads its path.
     const files = opts.files && opts.files.length > 0 ? opts.files : undefined;
     const textForAgent = withFilePaths(opts.text, files ?? []);
     for (const edited of opts.editedFiles ?? []) {
-      await this.injectNote(opts.sessionId, sectionEditedNote(edited), opts.subagentId);
+      await this.injectNote(sessionId, sectionEditedNote(edited), subagentId);
     }
 
     const savedAttachments: MediaAttachment[] = [];
     if (opts.attachments && opts.attachments.length > 0) {
       for (const att of opts.attachments) {
-        savedAttachments.push(
-          await this.store.saveMediaAttachment(opts.sessionId, att, opts.subagentId),
-        );
+        savedAttachments.push(await this.store.saveMediaAttachment(sessionId, att, subagentId));
       }
     }
     const attachmentsBlock = this.formatAttachmentsSection(savedAttachments);
 
-    if (opts.subagentId) {
-      const subMeta = await this.store.loadSubagentMeta(opts.sessionId, opts.subagentId);
+    if (subagentId) {
+      const subMeta = await this.store.loadSubagentMeta(sessionId, subagentId);
       const mergedMentions = this.mergeMentions(textForAgent, opts.mentions ?? []);
       const resolvedSub =
         (mergedMentions[0] ? this.registry.resolveMention(mergedMentions[0]) : null) ??
@@ -851,11 +1151,11 @@ export class SessionEngine {
           ? subMeta.role === "researcher"
             ? resolveResearcherTarget({
                 detected: this.registry.list(),
-                parentModel: this.activeModels.get(opts.sessionId)?.model,
+                parentModel: this.activeModels.get(sessionId)?.model,
                 requestedModel: subMeta.model,
                 requestedEffort: subMeta.effort,
               })
-            : this.resolveDelegateTarget(opts.sessionId, subMeta.model, subMeta.effort)
+            : this.resolveDelegateTarget(sessionId, subMeta.model, subMeta.effort)
           : null);
       const subUnavailable = resolvedSub ? this.registry.unavailableReason(resolvedSub.model) : null;
       if (subUnavailable) throw new Error(subUnavailable);
@@ -864,16 +1164,16 @@ export class SessionEngine {
         agentText = agentText ? `${agentText}\n\n${attachmentsBlock}` : attachmentsBlock;
       }
       const macroApplied = await this.applyMacros(
-        opts.sessionId,
+        sessionId,
         opts.text,
         agentText,
         resolvedSub?.model.transport,
-        opts.subagentId,
+        subagentId,
         meta.cwd,
       );
       agentText = macroApplied.agentText;
       const userEntry = await this.store.appendLog(
-        opts.sessionId,
+        sessionId,
         {
           type: "user",
           text: opts.text,
@@ -883,14 +1183,16 @@ export class SessionEngine {
           files,
           injectedMacros: macroApplied.injectedMacros,
           sender: "user",
+          author,
+          steered: steeredFlag,
         },
-        opts.subagentId,
+        subagentId,
       );
 
       this.emit({
         type: "user.message",
-        sessionId: opts.sessionId,
-        subagentId: opts.subagentId,
+        sessionId,
+        subagentId,
         message: {
           id: userEntry.id,
           text: opts.text,
@@ -899,22 +1201,18 @@ export class SessionEngine {
           files,
           timestamp: userEntry.timestamp,
           sender: "user",
+          author,
+          steered: steeredFlag,
         },
       });
-
-      if (subMeta) {
-        subMeta.status = "running";
-        subMeta.finishedAt = undefined;
-        await this.store.saveSubagentMeta(subMeta);
-      }
 
       const subRole: AgentRole =
         subMeta?.role === "researcher" || resolvedSub?.model.role === "researcher"
           ? "researcher"
           : "default";
 
-      await this.runAgentLoop(opts.sessionId, {
-        subagentId: opts.subagentId,
+      return {
+        subagentId,
         overrideModel: resolvedSub?.model,
         overrideReasoning: resolvedSub?.reasoning,
         role: subRole,
@@ -922,17 +1220,7 @@ export class SessionEngine {
           resolvedSub && "backend" in resolvedSub
             ? (resolvedSub.backend as ResearchBackendKind)
             : undefined,
-      });
-
-      if (subMeta) {
-        const latest = await this.store.loadSubagentMeta(opts.sessionId, opts.subagentId);
-        if (latest && latest.status === "running") {
-          latest.status = "completed";
-          latest.finishedAt = new Date().toISOString();
-          await this.store.saveSubagentMeta(latest);
-        }
-      }
-      return;
+      };
     }
 
     if (opts.cwd !== undefined) {
@@ -1007,7 +1295,7 @@ export class SessionEngine {
     const unavailable = resolvedPrimary ? this.registry.unavailableReason(resolvedPrimary.model) : null;
     if (unavailable) throw new Error(unavailable);
     const macroApplied = await this.applyMacros(
-      opts.sessionId,
+      sessionId,
       opts.text,
       agentText,
       resolvedPrimary?.model.transport,
@@ -1017,7 +1305,7 @@ export class SessionEngine {
     agentText = macroApplied.agentText;
 
     await this.store.saveMeta(meta);
-    const userEntry = await this.store.appendLog(opts.sessionId, {
+    const userEntry = await this.store.appendLog(sessionId, {
       type: "user",
       text: opts.text,
       agentText,
@@ -1026,11 +1314,13 @@ export class SessionEngine {
       files,
       injectedMacros: macroApplied.injectedMacros,
       sender: "user",
+      author,
+      steered: steeredFlag,
     });
 
     this.emit({
       type: "user.message",
-      sessionId: opts.sessionId,
+      sessionId,
       message: {
         id: userEntry.id,
         text: opts.text,
@@ -1039,6 +1329,8 @@ export class SessionEngine {
         files,
         timestamp: userEntry.timestamp,
         sender: "user",
+        author,
+        steered: steeredFlag,
       },
     });
 
@@ -1046,13 +1338,13 @@ export class SessionEngine {
       type: "session.updated",
       session: this.store.toSummary(
         meta,
-        this.shells.getRunningCount(opts.sessionId),
-        this.activeSubagents.get(opts.sessionId)?.size ?? 0,
-        this.activeTurns.has(opts.sessionId),
+        this.shells.getRunningCount(sessionId),
+        this.activeSubagents.get(sessionId)?.size ?? 0,
+        this.isBusy(sessionId),
       ),
     });
 
-    await this.runAgentLoop(opts.sessionId, { primaryMention });
+    return { primaryMention };
   }
 
   async listMacros(opts: { sessionId?: string; cwd?: string } = {}): Promise<MacroInfo[]> {
@@ -1248,17 +1540,7 @@ export class SessionEngine {
     return { compactedEntries: toCompact.length, summary };
   }
 
-  private async runAgentLoop(
-    sessionId: string,
-    opts: {
-      primaryMention?: Mention;
-      subagentId?: string;
-      overrideModel?: ModelInfo;
-      overrideReasoning?: ReasoningLevel;
-      role?: AgentRole;
-      researchBackend?: ResearchBackendKind;
-    } = {},
-  ): Promise<string> {
+  private async runAgentLoop(sessionId: string, opts: AgentLoopOptions = {}): Promise<string> {
     const meta = await this.store.loadMeta(sessionId);
     if (!meta) throw new Error(`Session ${sessionId} not found`);
 
@@ -1357,6 +1639,9 @@ export class SessionEngine {
     try {
       for (let iter = 0; iter < MAX_TOOL_ITERATIONS; iter++) {
         if (abortController.signal.aborted) break;
+
+        // Steered messages join the turn here, before the log is read for this step.
+        await this.deliverSteers(sessionId, opts.subagentId);
 
         // Auto-compact if approaching context window (parent session only).
         // Vendor agents manage their own context, so TeaCode leaves theirs alone.
@@ -1760,7 +2045,7 @@ export class SessionEngine {
     } catch (err: unknown) {
       turnError = err instanceof Error ? err.message : String(err);
     } finally {
-      this.activeTurns.delete(turnKey);
+      if (this.activeTurns.get(turnKey) === abortController) this.activeTurns.delete(turnKey);
       this.activeTurnInfo.delete(turnKey);
       const finishedAtMs = Date.now();
       const finishedAt = new Date(finishedAtMs).toISOString();
@@ -2054,6 +2339,24 @@ export class SessionEngine {
       },
     });
 
+    const target = resolved;
+    return this.holdTurn(opts.sessionId, subagentId, () =>
+      this.finishDelegate(opts, { subagentId, subKey, title, resolved: target, role }),
+    );
+  }
+
+  /** Run a freshly spawned subagent's first turn and report back to the parent. */
+  private async finishDelegate(
+    opts: { sessionId: string; subagentId?: string; parentToolId?: string },
+    ctx: {
+      subagentId: string;
+      subKey: string;
+      title: string;
+      resolved: { model: ModelInfo; reasoning: ReasoningLevel; researchBackend?: ResearchBackendKind };
+      role: AgentRole;
+    },
+  ): Promise<{ content: string; subagentId?: string; isError?: boolean }> {
+    const { subagentId, subKey, title, resolved, role } = ctx;
     try {
       const summary = await this.runAgentLoop(opts.sessionId, {
         subagentId,
@@ -2155,9 +2458,7 @@ export class SessionEngine {
         sessionId,
         formatNote(`Subagent "${title}" (${subagentId}) was stopped because the user closed its tab.`),
       );
-      if (!this.activeTurns.has(sessionId)) {
-        void this.runAgentLoop(sessionId).catch(() => {});
-      }
+      this.wakeAgent(sessionId);
     }
 
     return { stopped: wasRunning };
@@ -2199,33 +2500,56 @@ export class SessionEngine {
   // Browser & Tab Commands (Daemon <-> GPUI UI Bridge)
   // ---------------------------------------------------------------------------
 
+  /** Install the server's executor routing; without one, UI commands fail at once. */
+  setUiCommandRouter(router: UiCommandRouter | null): void {
+    this.uiRouter = router;
+  }
+
+  /**
+   * A client's answer to a UI command. When `executorId` is given, only the
+   * connection the command was sent to may answer it.
+   */
   resolveUiCommand(
     requestId: string,
     payload: { ok: boolean; result?: unknown; error?: string },
+    executorId?: string,
   ): boolean {
     const pending = this.pendingUiCommands.get(requestId);
     if (!pending) return false;
+    if (executorId !== undefined && pending.executorId !== executorId) return false;
     clearTimeout(pending.timer);
     this.pendingUiCommands.delete(requestId);
     pending.resolve(payload);
     return true;
   }
 
+  /** Fail every command in flight on an executor that went away. */
+  failUiCommandsFor(executorId: string, error: string): void {
+    for (const [requestId, pending] of this.pendingUiCommands) {
+      if (pending.executorId !== executorId) continue;
+      clearTimeout(pending.timer);
+      this.pendingUiCommands.delete(requestId);
+      pending.resolve({ ok: false, error });
+    }
+  }
+
+  /** Send a UI command to exactly one executor (never broadcast) and wait for its answer. */
   private sendUiCommand(
-    event: DaemonEvent & { requestId: string },
+    event: UiCommandEvent,
     timeoutMs: number,
   ): Promise<{ ok: boolean; result?: unknown; error?: string }> {
+    const capability: ClientCapability = event.type === "browser.command" ? "browser" : "tabs";
+    const executorId = this.uiRouter?.dispatch(event, capability) ?? null;
+    if (!executorId) return Promise.resolve({ ok: false, error: NO_EXECUTOR[capability] });
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         this.pendingUiCommands.delete(event.requestId);
         resolve({
           ok: false,
-          error:
-            "Timed out waiting for the teacode UI client to execute this command. Make sure the teacode desktop app is open and connected.",
+          error: "The teacode desktop app didn't answer in time. Check that it's open and responsive, then try again.",
         });
       }, timeoutMs);
-      this.pendingUiCommands.set(event.requestId, { resolve, timer });
-      this.emit(event);
+      this.pendingUiCommands.set(event.requestId, { resolve, timer, executorId });
     });
   }
 
@@ -2500,7 +2824,10 @@ export class SessionEngine {
     if (!uiRes.ok) {
       // Fallback for `tab list` if UI is disconnected: list daemon-known tabs
       if (opts.action === "list") {
-        const subagents = await this.store.listSubagents(opts.sessionId);
+        const subagents = await this.store.listSubagentDetails(
+          opts.sessionId,
+          await this.store.listSections(opts.sessionId, meta.pinnedSections),
+        );
         const browsers = meta.browsers ?? [];
         const lines: string[] = [`- ${opts.sessionId}:chat (chat) "${meta.title}"`];
         for (const s of subagents) {
@@ -2656,6 +2983,7 @@ export class SessionEngine {
   }
 
   async shutdown(): Promise<void> {
+    this.shuttingDown = true;
     for (const pending of this.pendingUiCommands.values()) {
       clearTimeout(pending.timer);
       pending.resolve({ ok: false, error: "Daemon shutting down" });

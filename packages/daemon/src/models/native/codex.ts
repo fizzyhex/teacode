@@ -4,7 +4,7 @@ import type { ModelInfo, PermissionOption, ReasoningLevel, UsageLimit } from "@t
 import type { ProviderSpec } from "../../providers/catalog.ts";
 import { resolveCwd } from "../../storage/paths.ts";
 import { inferModelModalities } from "../modalities.ts";
-import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "../types.ts";
+import type { ModelProviderAdapter, SteerRequest, StreamChunk, StreamRequest } from "../types.ts";
 import {
   buildDiff,
   ChunkQueue,
@@ -512,6 +512,7 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
   private server: CodexServer | null = null;
   private readonly threads = new Map<string, { threadId: string; generation: number }>();
   private daemonHttpUrl?: string;
+  private daemonToken?: string;
 
   constructor(
     private readonly spec: ProviderSpec,
@@ -520,8 +521,9 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
     private readonly bindings: NativeSessionBindings,
   ) {}
 
-  setDaemonHttpUrl(url: string): void {
+  setDaemonHttpUrl(url: string, token?: string): void {
     this.daemonHttpUrl = url;
+    this.daemonToken = token;
   }
 
   private get srv(): CodexServer {
@@ -550,7 +552,7 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
   }
 
   private threadConfig(req: StreamRequest): Record<string, unknown> {
-    const mcp = teacodeMcpServer(this.daemonHttpUrl, req);
+    const mcp = teacodeMcpServer(this.daemonHttpUrl, req, this.daemonToken);
     if (!mcp) return {};
     return {
       [`mcp_servers.${mcp.name}.command`]: mcp.command,
@@ -633,6 +635,34 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
       server.turns.delete(threadId);
       this.threads.delete(key);
       throw err;
+    }
+  }
+
+  /**
+   * Codex app-server accepts input mid-turn via `turn/steer`, pinned to the
+   * running turn id so a late steer can't land in the next turn by mistake.
+   */
+  async steer(req: SteerRequest): Promise<boolean> {
+    const server = this.server;
+    if (!server) return false;
+    const known = this.threads.get(`${req.sessionKey}:${req.role ?? "default"}`);
+    if (!known || known.generation !== server.generation) return false;
+    const turn = server.turns.get(known.threadId);
+    if (!turn?.turnId) return false;
+    try {
+      await server.request(
+        "turn/steer",
+        {
+          threadId: known.threadId,
+          clientUserMessageId: randomUUID(),
+          input: [{ type: "text", text: req.text }],
+          expectedTurnId: turn.turnId,
+        },
+        15_000,
+      );
+      return true;
+    } catch {
+      return false;
     }
   }
 

@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, readdirSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, readdirSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import type { ModelInfo, PermissionOption, ReasoningLevel, UsageLimit } from "@teacode/protocol";
 import type { ProviderSpec } from "../../providers/catalog.ts";
@@ -19,6 +19,7 @@ import {
   teacodeMcpServer,
 } from "./common.ts";
 import { JsonlProcess, lastLines } from "./jsonl-process.ts";
+import { writePrivateFileAtomic } from "../../auth/tokens.ts";
 import type { PermissionBroker } from "./permissions.ts";
 
 const IDLE_PROCESS_MS = 20 * 60_000;
@@ -281,6 +282,8 @@ interface TurnSink {
  */
 class ClaudeCodeSession {
   readonly proc: JsonlProcess;
+  /** The command line Claude was started with (no secrets: see writeMcpConfigFile). */
+  readonly argv: string[];
   vendorSessionId?: string;
   model: string;
   effort?: string;
@@ -325,6 +328,7 @@ class ClaudeCodeSession {
     if (opts.effort) argv.push("--effort", opts.effort);
     if (opts.mcpConfig) argv.push("--mcp-config", opts.mcpConfig);
     if (opts.resume) argv.push("--resume", opts.resume);
+    this.argv = argv;
     this.proc = new JsonlProcess({
       argv,
       cwd: opts.cwd,
@@ -570,10 +574,18 @@ export interface ClaudeBinarySource {
   binaryFor(providerId: string): string;
 }
 
+/** Write an `--mcp-config` file readable only by this user; the caller deletes it when Claude exits. */
+export function writeMcpConfigFile(config: unknown): string {
+  const path = join(tmpdir(), `teacode-mcp-${randomBytes(8).toString("hex")}.json`);
+  writePrivateFileAtomic(path, JSON.stringify(config));
+  return path;
+}
+
 /** `ModelProviderAdapter` for Claude Code via its stream-json control protocol. */
 export class ClaudeCodeAdapter implements ModelProviderAdapter {
   private readonly sessions = new Map<string, ClaudeCodeSession>();
   private daemonHttpUrl?: string;
+  private daemonToken?: string;
   private lastLimits: UsageLimit[] = [];
 
   constructor(
@@ -583,8 +595,9 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
     private readonly bindings: NativeSessionBindings,
   ) {}
 
-  setDaemonHttpUrl(url: string): void {
+  setDaemonHttpUrl(url: string, token?: string): void {
     this.daemonHttpUrl = url;
+    this.daemonToken = token;
   }
 
   getUsageLimits(): UsageLimit[] {
@@ -629,9 +642,11 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
         this.bindings.delete(key);
         binding = undefined;
       }
-      const mcp = teacodeMcpServer(this.daemonHttpUrl, req);
+      const mcp = teacodeMcpServer(this.daemonHttpUrl, req, this.daemonToken);
+      // The MCP env carries the daemon callback token, so it goes in a private
+      // file rather than on Claude's command line (where `ps` would show it).
       const mcpConfig = mcp
-        ? JSON.stringify({ mcpServers: { [mcp.name]: { type: "stdio", command: mcp.command, args: mcp.args, env: mcp.env } } })
+        ? writeMcpConfigFile({ mcpServers: { [mcp.name]: { type: "stdio", command: mcp.command, args: mcp.args, env: mcp.env } } })
         : undefined;
       fresh = !binding;
       session = new ClaudeCodeSession(this.spec, this.permissions, {
@@ -643,6 +658,7 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
         mcpConfig,
         onSessionId: (id) => this.bindings.set(key, { providerId: this.spec.id, vendorSessionId: id, cwd }),
         onExit: () => {
+          if (mcpConfig) rmSync(mcpConfig, { force: true });
           if (this.sessions.get(key) === session) this.sessions.delete(key);
         },
       });

@@ -1,0 +1,164 @@
+import type { SessionEngine } from "../engine/session-engine.ts";
+import { isSafeId } from "../storage/paths.ts";
+
+/**
+ * `/api/*` routes that spawned agents (the `tc` CLI, the MCP bash server) call
+ * back into. The caller has already checked the bearer token.
+ */
+export async function handleAgentApi(
+  engine: SessionEngine,
+  pathname: string,
+  body: Record<string, unknown>,
+): Promise<Response> {
+  // Ids become directory names: refuse anything that isn't a plain id.
+  for (const key of ["sessionId", "subagentId"] as const) {
+    const value = body[key];
+    if (value === undefined || value === null || (key === "subagentId" && value === "")) continue;
+    if (typeof value !== "string" || !isSafeId(value)) {
+      return Response.json({ error: `Invalid ${key}.` }, { status: 400 });
+    }
+  }
+  if (pathname === "/api/tool-event") {
+    const result = await engine.reportCliToolEvent({
+      sessionId: String(body.sessionId ?? ""),
+      subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
+      parentToolId: typeof body.parentToolId === "string" ? body.parentToolId : undefined,
+      tool: String(body.tool ?? "tool"),
+      title: String(body.title ?? ""),
+      status: (body.status === "failed" || body.status === "running" ? body.status : "completed"),
+      path: typeof body.path === "string" ? body.path : undefined,
+      absolutePath: typeof body.absolutePath === "string" ? body.absolutePath : undefined,
+      existed: typeof body.existed === "boolean" ? body.existed : undefined,
+      diff: typeof body.diff === "string" ? body.diff : undefined,
+      addedLines: typeof body.addedLines === "number" ? body.addedLines : undefined,
+      removedLines: typeof body.removedLines === "number" ? body.removedLines : undefined,
+      lineRange: typeof body.lineRange === "string" ? body.lineRange : undefined,
+      detail: typeof body.detail === "string" ? body.detail : undefined,
+      imagePath: typeof body.imagePath === "string" ? body.imagePath : undefined,
+      mediaPath: typeof body.mediaPath === "string" ? body.mediaPath : undefined,
+      mediaKind:
+        body.mediaKind === "image" || body.mediaKind === "video" || body.mediaKind === "audio"
+          ? body.mediaKind
+          : undefined,
+      mimeType: typeof body.mimeType === "string" ? body.mimeType : undefined,
+      sizeBytes: typeof body.sizeBytes === "number" ? body.sizeBytes : undefined,
+      output: typeof body.output === "string" ? body.output : undefined,
+    });
+    return Response.json({
+      ok: true,
+      id: result.info.id,
+      mediaSupported: result.mediaSupported,
+      mediaHint: result.mediaHint,
+      note: result.note,
+    });
+  }
+  if (pathname === "/api/notify") {
+    await engine.notifyAgent({
+      sessionId: String(body.sessionId ?? ""),
+      message: String(body.message ?? ""),
+      subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
+      parentToolId: typeof body.parentToolId === "string" ? body.parentToolId : undefined,
+    });
+    return Response.json({ ok: true });
+  }
+  if (pathname === "/api/user-send") {
+    const result = await engine.sendUserMessage({
+      sessionId: String(body.sessionId ?? ""),
+      content: String(body.content ?? ""),
+      subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
+      parentToolId: typeof body.parentToolId === "string" ? body.parentToolId : undefined,
+    });
+    return Response.json({ ok: true, ...result });
+  }
+  if (pathname === "/api/bash") {
+    const result = await engine.runBashFromMcp({
+      sessionId: String(body.sessionId ?? ""),
+      command: String(body.command ?? ""),
+      yieldSeconds: Number(body.yield ?? 10),
+      title: String(body.title ?? "Run bash command"),
+      subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
+      agentRole: body.agentRole === "researcher" ? "researcher" : undefined,
+    });
+    return Response.json(result);
+  }
+  if (pathname === "/api/delegate") {
+    const result = await engine.delegateSubagent({
+      sessionId: String(body.sessionId ?? ""),
+      prompt: String(body.prompt ?? ""),
+      type: typeof body.type === "string" ? body.type : undefined,
+      model: typeof body.model === "string" ? body.model : undefined,
+      effort: typeof body.effort === "string" ? body.effort : undefined,
+      title: typeof body.title === "string" ? body.title : undefined,
+      subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
+      parentToolId: typeof body.parentToolId === "string" ? body.parentToolId : undefined,
+    });
+    return Response.json(result);
+  }
+  if (pathname === "/api/web-search") {
+    const result = await engine.runWebSearch({
+      sessionId: String(body.sessionId ?? ""),
+      query: String(body.query ?? ""),
+      limit: typeof body.limit === "number" ? body.limit : undefined,
+      subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
+      parentToolId: typeof body.parentToolId === "string" ? body.parentToolId : undefined,
+    });
+    return Response.json(result, { status: result.statusCode ?? 200 });
+  }
+  if (pathname === "/api/web-fetch") {
+    const result = await engine.runWebFetch({
+      sessionId: String(body.sessionId ?? ""),
+      url: String(body.url ?? ""),
+      focus: typeof body.focus === "string" ? body.focus : undefined,
+      subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
+      parentToolId: typeof body.parentToolId === "string" ? body.parentToolId : undefined,
+    });
+    return Response.json(result, { status: result.statusCode ?? 200 });
+  }
+  if (pathname === "/api/browser") {
+    const action = String(body.action ?? "") as
+      | "new"
+      | "page"
+      | "exec"
+      | "move"
+      | "input"
+      | "capture"
+      | "resize"
+      | "logs";
+    const result = await engine.runBrowserCommand({
+      sessionId: String(body.sessionId ?? ""),
+      subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
+      parentToolId: typeof body.parentToolId === "string" ? body.parentToolId : undefined,
+      action,
+      tabId: typeof body.tabId === "string" ? body.tabId : undefined,
+      params:
+        body.params && typeof body.params === "object"
+          ? (body.params as Record<string, unknown>)
+          : {},
+    });
+    return Response.json(result);
+  }
+  if (pathname === "/api/tab") {
+    const action = String(body.action ?? "") as "list" | "focus" | "close" | "open";
+    const result = await engine.runTabCommand({
+      sessionId: String(body.sessionId ?? ""),
+      subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
+      parentToolId: typeof body.parentToolId === "string" ? body.parentToolId : undefined,
+      action,
+      tabId: typeof body.tabId === "string" ? body.tabId : undefined,
+      path: typeof body.path === "string" ? body.path : undefined,
+    });
+    return Response.json(result);
+  }
+  if (pathname === "/api/skill") {
+    const action = body.action === "list" ? "list" : "read";
+    const result = await engine.runSkillCommand({
+      sessionId: String(body.sessionId ?? ""),
+      subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
+      parentToolId: typeof body.parentToolId === "string" ? body.parentToolId : undefined,
+      action,
+      name: typeof body.name === "string" ? body.name : undefined,
+    });
+    return Response.json(result);
+  }
+  return Response.json({ error: `Unknown API route: ${pathname}` }, { status: 404 });
+}

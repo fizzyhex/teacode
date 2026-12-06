@@ -97,7 +97,7 @@ describe("teacode / tc CLI inside bash + daemon HTTP bridge", () => {
     });
     const registry = new ModelRegistry({ enableAgyProbe: false });
     engine = new SessionEngine({ store, registry });
-    server = new DaemonRpcServer(engine, { port: 0 });
+    server = new DaemonRpcServer(engine, { home: join(root, "teacode-home"), port: 0 });
     server.start();
   });
 
@@ -384,7 +384,7 @@ tc user_send "Updated **demo.txt** successfully."`,
       },
     ]);
     const eng2 = new SessionEngine({ store: store2, registry: reg2 });
-    const srv2 = new DaemonRpcServer(eng2, { port: 0 });
+    const srv2 = new DaemonRpcServer(eng2, { home: join(root, "teacode-home"), port: 0 });
     srv2.start();
 
     try {

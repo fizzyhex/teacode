@@ -177,7 +177,7 @@ describe("SessionEngine & DaemonRpcServer integration", () => {
     registry.registerModels(TEST_MODELS);
 
     const engine = new SessionEngine({ store, registry });
-    const server = new DaemonRpcServer(engine, { port: 0 });
+    const server = new DaemonRpcServer(engine, { home: join(root, "teacode-home"), port: 0 });
     const { url } = server.start();
 
     try {
@@ -217,6 +217,10 @@ describe("SessionEngine & DaemonRpcServer integration", () => {
         }
       });
 
+      await rpc("auth.hello", {
+        token: server.access.getOwnerToken(),
+        client: { name: "Test desktop", kind: "desktop", capabilities: [] },
+      });
       const created = await rpc<{ id: string }>("session.create", { cwd: root });
       await rpc("session.subscribe", { id: created.id });
 
@@ -383,7 +387,7 @@ describe("SessionEngine & DaemonRpcServer integration", () => {
     registry.registerModels(TEST_MODELS);
 
     const engine = new SessionEngine({ store, registry });
-    const server = new DaemonRpcServer(engine, { port: 0 });
+    const server = new DaemonRpcServer(engine, { home: join(root, "teacode-home"), port: 0 });
     const { url } = server.start();
 
     const scriptPath = join(root, "echo-args.js");
@@ -424,6 +428,10 @@ describe("SessionEngine & DaemonRpcServer integration", () => {
           ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
         });
 
+      await rpc("auth.hello", {
+        token: server.access.getOwnerToken(),
+        client: { name: "Test desktop", kind: "desktop", capabilities: [] },
+      });
       const created = await rpc<{ id: string }>("session.create", { cwd: root, title: "Script Test" });
 
       const runRes = await rpc<{ ok: boolean; exitCode: number; stdout: string }>("action.runScript", {

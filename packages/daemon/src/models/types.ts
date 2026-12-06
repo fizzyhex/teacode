@@ -80,6 +80,18 @@ export interface StreamRequest {
   signal?: AbortSignal;
 }
 
+/** A user message to deliver into a turn that is already running. */
+export interface SteerRequest {
+  sessionKey: string;
+  role?: AgentRole;
+  text: string;
+}
+
 export interface ModelProviderAdapter {
   stream(req: StreamRequest): AsyncIterable<StreamChunk>;
+  /**
+   * Deliver `text` into the running turn for `sessionKey`, if the transport
+   * supports mid-turn input. Resolves false when it can't (the caller queues it).
+   */
+  steer?(req: SteerRequest): Promise<boolean>;
 }

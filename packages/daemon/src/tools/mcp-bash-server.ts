@@ -16,6 +16,7 @@ interface JsonRpcReq {
 }
 
 const DAEMON_HTTP = process.env.TEACODE_DAEMON_HTTP ?? "";
+const DAEMON_TOKEN = process.env.TEACODE_DAEMON_TOKEN ?? "";
 const SESSION_ID = process.env.TEACODE_SESSION_ID ?? "";
 const SUBAGENT_ID = process.env.TEACODE_SUBAGENT_ID || undefined;
 const AGENT_ROLE = process.env.TEACODE_AGENT_ROLE === "researcher" ? "researcher" : undefined;
@@ -116,7 +117,10 @@ async function handleRequest(req: JsonRpcReq): Promise<void> {
     try {
       const res = await fetch(`${DAEMON_HTTP}/api/bash`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          ...(DAEMON_TOKEN ? { authorization: `Bearer ${DAEMON_TOKEN}` } : {}),
+        },
         body: JSON.stringify({
           sessionId: SESSION_ID,
           subagentId: SUBAGENT_ID,

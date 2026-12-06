@@ -1,20 +1,81 @@
 import * as readline from "node:readline";
+import { randomBytes } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { hostname } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import type { DaemonEvent, ModelInfo, RpcResponse, SessionSummary } from "@teacode/protocol";
 
 const DAEMON_URL = process.env.TEACODE_URL ?? "ws://127.0.0.1:4789";
+
+function teacodeHome(): string {
+  const home = process.env.USERPROFILE || process.env.HOME || ".";
+  return process.env.TEACODE_HOME ? resolve(process.env.TEACODE_HOME) : join(home, ".teacode");
+}
+
+type Remotes = Record<string, { token: string; deviceId: string }>;
+
+function remotesPath(): string {
+  return join(teacodeHome(), "remotes.json");
+}
+
+function readRemotes(): Remotes {
+  try {
+    return JSON.parse(readFileSync(remotesPath(), "utf8")) as Remotes;
+  } catch {
+    return {};
+  }
+}
+
+/** Atomic write (tmp + rename), readable only by this user where the OS supports it. */
+function writePrivateFile(path: string, data: string): void {
+  mkdirSync(dirname(path), { recursive: true });
+  const tmp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  writeFileSync(tmp, data, { encoding: "utf8", mode: 0o600 });
+  try {
+    chmodSync(tmp, 0o600);
+  } catch {
+    // Windows has no POSIX modes.
+  }
+  renameSync(tmp, path);
+}
+
+function isLoopbackUrl(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return host === "localhost" || host === "[::1]" || /^127\.\d+\.\d+\.\d+$/.test(host);
+  } catch {
+    return false;
+  }
+}
+
+/** TEACODE_TOKEN, then a paired token for this URL, then the local owner token. */
+function resolveToken(url: string): string | null {
+  if (process.env.TEACODE_TOKEN) return process.env.TEACODE_TOKEN.trim();
+  const paired = readRemotes()[url];
+  if (paired?.token) return paired.token;
+  if (isLoopbackUrl(url)) {
+    const tokenPath = join(teacodeHome(), "daemon-token");
+    if (existsSync(tokenPath)) return readFileSync(tokenPath, "utf8").trim();
+  }
+  return null;
+}
 
 class TeaCodeCliClient {
   private ws!: WebSocket;
   private nextId = 1;
   private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
 
-  async connect(onEvent: (ev: DaemonEvent) => void): Promise<void> {
+  async connect(url: string, onEvent: (ev: DaemonEvent) => void): Promise<void> {
     await new Promise<void>((resolve, reject) => {
-      const ws = new WebSocket(DAEMON_URL);
+      const ws = new WebSocket(url);
       this.ws = ws;
       ws.addEventListener("open", () => resolve(), { once: true });
-      ws.addEventListener("error", () => reject(new Error(`Could not connect to ${DAEMON_URL}`)), {
+      ws.addEventListener("error", () => reject(new Error(`Could not connect to ${url}. Check that the daemon is running.`)), {
         once: true,
+      });
+      ws.addEventListener("close", () => {
+        for (const waiter of this.pending.values()) waiter.reject(new Error("The daemon closed the connection."));
+        this.pending.clear();
       });
       ws.addEventListener("message", (msg) => {
         const parsed = JSON.parse(String(msg.data)) as RpcResponse & {
@@ -49,11 +110,52 @@ class TeaCodeCliClient {
   }
 }
 
+/** `teacode pair <ws-url> <code> [--name <device name>]` */
+async function pair(args: string[]): Promise<void> {
+  const nameIdx = args.indexOf("--name");
+  const name = nameIdx >= 0 ? args[nameIdx + 1] : undefined;
+  const positional = nameIdx >= 0 ? args.filter((_, i) => i !== nameIdx && i !== nameIdx + 1) : args;
+  const [url, code] = positional;
+  if (!url || !code || (nameIdx >= 0 && !name)) {
+    console.error("Usage: teacode pair <ws-url> <code> [--name <device name>]");
+    process.exit(2);
+  }
+  const deviceName = (name ?? hostname()).slice(0, 64) || "teacode CLI";
+  const client = new TeaCodeCliClient();
+  await client.connect(url, () => {});
+  try {
+    const res = await client.call<{ token: string; deviceId: string }>("auth.pair", {
+      code,
+      device: { name: deviceName, kind: "cli" },
+    });
+    const remotes = readRemotes();
+    remotes[url] = { token: res.token, deviceId: res.deviceId };
+    writePrivateFile(remotesPath(), `${JSON.stringify(remotes, null, 2)}\n`);
+    console.log(`Paired with ${url} as "${deviceName}".`);
+  } finally {
+    client.close();
+  }
+}
+
 async function main() {
+  const args = process.argv.slice(2);
+  if (args[0] === "pair") {
+    await pair(args.slice(1));
+    process.exit(0);
+  }
+
+  const token = resolveToken(DAEMON_URL);
+  if (!token) {
+    console.error(
+      `No token for ${DAEMON_URL}. Run "teacode pair ${DAEMON_URL} <code>" with a code from teacode on your desktop, or set TEACODE_TOKEN.`,
+    );
+    process.exit(1);
+  }
+
   const client = new TeaCodeCliClient();
   let currentSection = "";
 
-  await client.connect((ev) => {
+  await client.connect(DAEMON_URL, (ev) => {
     switch (ev.type) {
       case "turn.started":
         currentSection = "";
@@ -96,6 +198,11 @@ async function main() {
         break;
       }
     }
+  });
+
+  await client.call("auth.hello", {
+    token,
+    client: { name: hostname().slice(0, 64) || "teacode CLI", kind: "cli", capabilities: [] },
   });
 
   const models = await client.call<ModelInfo[]>("models.list");

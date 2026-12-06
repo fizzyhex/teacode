@@ -114,7 +114,7 @@ describe("Browser & Tab CLI <-> Daemon <-> UI RPC bridge", () => {
     const store = makeStore(root);
     const engine = new SessionEngine({ store });
     engines.push(engine);
-    const server = new DaemonRpcServer(engine, { port: 0 });
+    const server = new DaemonRpcServer(engine, { home: join(root, "teacode-home"), port: 0 });
     servers.push(server);
     const { port, url } = server.start();
 
@@ -126,6 +126,28 @@ describe("Browser & Tab CLI <-> Daemon <-> UI RPC bridge", () => {
     await new Promise<void>((resolve, reject) => {
       ws.addEventListener("open", () => resolve());
       ws.addEventListener("error", (e) => reject(e));
+    });
+    // The desktop declares it can run browser and tab commands.
+    await new Promise<void>((resolve, reject) => {
+      const onHello = (ev: MessageEvent) => {
+        const msg = JSON.parse(String(ev.data)) as { id?: number; error?: { message: string } };
+        if (msg.id !== 1) return;
+        ws.removeEventListener("message", onHello);
+        if (msg.error) reject(new Error(msg.error.message));
+        else resolve();
+      };
+      ws.addEventListener("message", onHello);
+      ws.send(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "auth.hello",
+          params: {
+            token: server.access.getOwnerToken(),
+            client: { name: "Desktop", kind: "desktop", capabilities: ["browser", "tabs"] },
+          },
+        }),
+      );
     });
 
     const browserId = "b-99990000";
@@ -214,6 +236,7 @@ describe("Browser & Tab CLI <-> Daemon <-> UI RPC bridge", () => {
         env: {
           ...process.env,
           TEACODE_DAEMON_HTTP: `http://127.0.0.1:${port}`,
+          TEACODE_DAEMON_TOKEN: server.agentToken,
           TEACODE_SESSION_ID: session.id,
           TEACODE_PARENT_TOOL_ID: "bash-tool-1",
         },

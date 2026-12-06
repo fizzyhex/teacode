@@ -579,14 +579,16 @@ export class AgyAcpClient {
 export class AgyAcpProviderAdapter implements ModelProviderAdapter {
   private readonly sessionMap = new Map<string, { acpSessionId: string; modelId: string }>();
   private daemonHttpUrl?: string;
+  private daemonToken?: string;
 
   constructor(
     private readonly client: AgyAcpClient,
     private readonly researcherClient?: AgyAcpClient,
   ) {}
 
-  setDaemonHttpUrl(url: string): void {
+  setDaemonHttpUrl(url: string, token?: string): void {
     this.daemonHttpUrl = url;
+    this.daemonToken = token;
   }
 
   async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
@@ -608,6 +610,7 @@ export class AgyAcpProviderAdapter implements ModelProviderAdapter {
                 args: ["run", MCP_BASH_SERVER_PATH],
                 env: [
                   { name: "TEACODE_DAEMON_HTTP", value: this.daemonHttpUrl },
+                  ...(this.daemonToken ? [{ name: "TEACODE_DAEMON_TOKEN", value: this.daemonToken }] : []),
                   { name: "TEACODE_SESSION_ID", value: req.sessionId },
                   ...(req.subagentId
                     ? [{ name: "TEACODE_SUBAGENT_ID", value: req.subagentId }]

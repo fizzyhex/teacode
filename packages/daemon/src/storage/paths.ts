@@ -45,14 +45,36 @@ export function getDefaultStoragePaths(): StoragePaths {
   };
 }
 
+const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+export function isSafeId(id: string): boolean {
+  return SAFE_ID_RE.test(id);
+}
+
+/**
+ * `<root>/<sessionId>[/sub-<subagentId>]`, refusing ids that aren't plain
+ * names and any result that would land outside `root`.
+ */
+function sessionDirUnder(root: string, sessionId: string, subagentIdIn?: string): string {
+  // An empty subagent id has always meant "the session itself".
+  const subagentId = subagentIdIn || undefined;
+  if (!isSafeId(sessionId) || (subagentId !== undefined && !isSafeId(subagentId))) {
+    throw new Error("Invalid session or subagent id.");
+  }
+  const base = join(root, sessionId);
+  const dir = subagentId ? join(base, `sub-${subagentId}`) : base;
+  if (!isPathInside(dir, root) || resolve(dir) === resolve(root)) {
+    throw new Error("Invalid session or subagent id.");
+  }
+  return dir;
+}
+
 export function getSessionChatDir(paths: StoragePaths, sessionId: string, subagentId?: string): string {
-  const base = join(paths.chatRoot, sessionId);
-  return subagentId ? join(base, `sub-${subagentId}`) : base;
+  return sessionDirUnder(paths.chatRoot, sessionId, subagentId);
 }
 
 export function getSessionTmpDir(paths: StoragePaths, sessionId: string, subagentId?: string): string {
-  const base = join(paths.tmpRoot, sessionId);
-  return subagentId ? join(base, `sub-${subagentId}`) : base;
+  return sessionDirUnder(paths.tmpRoot, sessionId, subagentId);
 }
 
 export function resolveCwd(cwd?: string | null): string {
@@ -84,4 +106,37 @@ export function toDisplayPath(paths: StoragePaths, absolutePath: string): string
     return `~/.tmp/${rel}`;
   }
   return normAbs.split(sep).join("/");
+}
+
+/**
+ * Resolve a section path the UI sent (absolute, or `~/.chat/...` display form)
+ * to a markdown file of this session: `<session>/<name>.md` or
+ * `<session>/sub-<id>/<name>.md`. Anything else (other sessions, other files,
+ * traversal) gives null.
+ */
+export function resolveSessionSectionFile(
+  paths: StoragePaths,
+  sessionId: string,
+  sectionPath: string,
+): string | null {
+  let sessionDir: string;
+  try {
+    sessionDir = getSessionChatDir(paths, sessionId);
+  } catch {
+    return null;
+  }
+  const normalized = sectionPath.replace(/\\/g, "/");
+  const absolute = normalized.startsWith("~/.chat/")
+    ? join(paths.chatRoot, normalized.slice("~/.chat/".length))
+    : isAbsolute(sectionPath)
+      ? sectionPath
+      : null;
+  if (!absolute) return null;
+  const full = resolve(absolute);
+  if (!isPathInside(full, sessionDir)) return null;
+  const parts = relative(resolve(sessionDir), full).split(sep);
+  if (!parts[parts.length - 1]!.toLowerCase().endsWith(".md")) return null;
+  if (parts.length === 1) return full;
+  if (parts.length === 2 && parts[0]!.startsWith("sub-") && isSafeId(parts[0]!.slice(4))) return full;
+  return null;
 }

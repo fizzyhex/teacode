@@ -14,6 +14,7 @@ if (import.meta.main) {
   const { url } = server.start();
 
   console.log(`[teacode-daemon] listening on ${url}`);
+  console.log(`[teacode-daemon] owner token: ${server.access.ownerTokenPath}`);
   console.log(
     `[teacode-daemon] detected ${models.length} model(s): ${
       models.slice(0, 6).map((m) => `${m.agentAlias}:${m.provider}/${m.id}`).join(", ") || "none"

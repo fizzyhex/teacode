@@ -8,7 +8,7 @@ import {
 import { PermissionBroker } from "./native/permissions.ts";
 import { PiAiProviderAdapter } from "./pi-provider.ts";
 import { buildSyntheticResearcherModels } from "./researcher.ts";
-import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "./types.ts";
+import type { ModelProviderAdapter, SteerRequest, StreamChunk, StreamRequest } from "./types.ts";
 
 export interface ModelRegistryOptions {
   enableAgyProbe?: boolean;
@@ -313,9 +313,17 @@ export class ModelRegistry {
     return this.piAdapter.stream(req);
   }
 
-  setDaemonHttpUrl(url: string): void {
-    this.agyAdapter.setDaemonHttpUrl(url);
-    this.providers?.setDaemonHttpUrl(url);
+  /** Deliver input into a running turn where the transport supports it (see ModelProviderAdapter.steer). */
+  async steer(model: ModelInfo, req: SteerRequest): Promise<boolean> {
+    const custom = this.customAdapters.get(model.provider) ?? this.customAdapters.get("*");
+    const adapter = custom ?? (isNativeAgentTransport(model.transport) ? this.providers?.adapterFor(model.transport) : null);
+    if (!adapter?.steer) return false;
+    return adapter.steer(req);
+  }
+
+  setDaemonHttpUrl(url: string, token?: string): void {
+    this.agyAdapter.setDaemonHttpUrl(url, token);
+    this.providers?.setDaemonHttpUrl(url, token);
   }
 
   shutdown(): void {

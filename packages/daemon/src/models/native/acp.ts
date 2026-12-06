@@ -485,6 +485,7 @@ export interface AcpAgentSource {
 export class AcpProviderAdapter implements ModelProviderAdapter {
   private readonly live = new Map<string, LiveSession>();
   private daemonHttpUrl?: string;
+  private daemonToken?: string;
 
   constructor(
     private readonly agents: AcpAgentSource,
@@ -492,8 +493,9 @@ export class AcpProviderAdapter implements ModelProviderAdapter {
     private readonly bindings: NativeSessionBindings,
   ) {}
 
-  setDaemonHttpUrl(url: string): void {
+  setDaemonHttpUrl(url: string, token?: string): void {
     this.daemonHttpUrl = url;
+    this.daemonToken = token;
   }
 
   async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
@@ -518,7 +520,7 @@ export class AcpProviderAdapter implements ModelProviderAdapter {
     }
     await agent.start();
     const cwd = resolveCwd(req.cwd);
-    const mcp = teacodeMcpServer(this.daemonHttpUrl, req);
+    const mcp = teacodeMcpServer(this.daemonHttpUrl, req, this.daemonToken);
     const mcpServers = mcp
       ? [{ name: mcp.name, command: mcp.command, args: mcp.args, env: Object.entries(mcp.env).map(([name, value]) => ({ name, value })) }]
       : [];

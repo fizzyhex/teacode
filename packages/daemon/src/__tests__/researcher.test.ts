@@ -329,7 +329,7 @@ describe("Researcher role gating, tc web_search/web_fetch, and @Gemini Researche
     registry.registerModels(SAMPLE_MODELS);
 
     engine = new SessionEngine({ store, registry });
-    server = new DaemonRpcServer(engine, { port: 0, hostname: "127.0.0.1" });
+    server = new DaemonRpcServer(engine, { home: join(root, "teacode-home"), port: 0, hostname: "127.0.0.1" });
     server.start();
 
     const session = await engine.createSession({ cwd: root });
@@ -399,7 +399,7 @@ describe("Researcher role gating, tc web_search/web_fetch, and @Gemini Researche
     registry.registerModels(SAMPLE_MODELS);
 
     engine = new SessionEngine({ store, registry });
-    server = new DaemonRpcServer(engine, { port: 0, hostname: "127.0.0.1" });
+    server = new DaemonRpcServer(engine, { home: join(root, "teacode-home"), port: 0, hostname: "127.0.0.1" });
     server.start();
 
     const session = await engine.createSession({ cwd: root });

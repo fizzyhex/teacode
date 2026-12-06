@@ -1,0 +1,236 @@
+import { chmodSync, existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import type { AccessLevel, ClientKind } from "@teacode/protocol";
+import {
+  hashToken,
+  newId,
+  newToken,
+  tokenMatchesHash,
+  tokensEqual,
+  writePrivateFileAtomic,
+} from "./tokens.ts";
+
+export interface StoredDevice {
+  id: string;
+  name: string;
+  kind: ClientKind;
+  tokenHash: string;
+  createdAt: string;
+  lastSeenAt?: string;
+}
+
+export interface StoredInvite {
+  id: string;
+  sessionId: string;
+  level: AccessLevel;
+  label?: string;
+  tokenHash: string;
+  createdAt: string;
+  expiresAt?: string;
+}
+
+interface AuthFile {
+  devices: StoredDevice[];
+  invites: StoredInvite[];
+}
+
+/** Who a presented token belongs to. */
+export type TokenMatch =
+  | { kind: "owner"; deviceId?: string }
+  | { kind: "guest"; invite: StoredInvite }
+  | { kind: "agent" };
+
+/**
+ * Tokens and grants on disk under TEACODE_HOME:
+ *  - `daemon-token`: the owner token in plaintext, for the local desktop and CLI.
+ *  - `auth.json`: paired devices and invites, holding only SHA-256 hashes of their tokens.
+ * The agent callback token lives in memory only and changes every daemon start.
+ */
+export class AccessStore {
+  readonly ownerTokenPath: string;
+  readonly authPath: string;
+  readonly agentToken = newToken();
+  private ownerToken: string;
+  private data: AuthFile;
+
+  constructor(
+    readonly home: string,
+    private readonly now: () => number = Date.now,
+  ) {
+    this.ownerTokenPath = join(home, "daemon-token");
+    this.authPath = join(home, "auth.json");
+    this.ownerToken = this.loadOrCreateOwnerToken();
+    this.data = this.loadAuthFile();
+  }
+
+  private loadOrCreateOwnerToken(): string {
+    if (existsSync(this.ownerTokenPath)) {
+      const existing = readFileSync(this.ownerTokenPath, "utf8").trim();
+      if (existing.length >= 32) {
+        try {
+          chmodSync(this.ownerTokenPath, 0o600);
+        } catch {
+          // Best effort on Windows.
+        }
+        return existing;
+      }
+    }
+    const token = newToken();
+    writePrivateFileAtomic(this.ownerTokenPath, `${token}\n`);
+    return token;
+  }
+
+  private loadAuthFile(): AuthFile {
+    try {
+      const raw = JSON.parse(readFileSync(this.authPath, "utf8")) as Partial<AuthFile>;
+      return {
+        devices: Array.isArray(raw.devices) ? raw.devices : [],
+        invites: Array.isArray(raw.invites) ? raw.invites : [],
+      };
+    } catch {
+      return { devices: [], invites: [] };
+    }
+  }
+
+  private save(): void {
+    writePrivateFileAtomic(this.authPath, `${JSON.stringify(this.data, null, 2)}\n`);
+  }
+
+  private nowIso(): string {
+    return new Date(this.now()).toISOString();
+  }
+
+  /** Identify a token. Checks every candidate in constant time per comparison. */
+  match(token: string): TokenMatch | null {
+    if (!token) return null;
+    if (tokensEqual(token, this.ownerToken)) return { kind: "owner" };
+    if (tokensEqual(token, this.agentToken)) return { kind: "agent" };
+    for (const device of this.data.devices) {
+      if (tokenMatchesHash(token, device.tokenHash)) return { kind: "owner", deviceId: device.id };
+    }
+    for (const invite of this.data.invites) {
+      if (tokenMatchesHash(token, invite.tokenHash)) return { kind: "guest", invite };
+    }
+    return null;
+  }
+
+  /** The owner token, for in-process callers (tests, a bundled desktop). Never log it. */
+  getOwnerToken(): string {
+    return this.ownerToken;
+  }
+
+  /** Owner or agent token, for `/api/*` callbacks. */
+  isCallbackToken(token: string): boolean {
+    if (!token) return false;
+    return tokensEqual(token, this.agentToken) || tokensEqual(token, this.ownerToken);
+  }
+
+  // --- Devices ---------------------------------------------------------------
+
+  listDevices(): StoredDevice[] {
+    return [...this.data.devices];
+  }
+
+  getDevice(id: string): StoredDevice | undefined {
+    return this.data.devices.find((d) => d.id === id);
+  }
+
+  addDevice(name: string, kind: ClientKind): { device: StoredDevice; token: string } {
+    const token = newToken();
+    const device: StoredDevice = {
+      id: newId("dev"),
+      name,
+      kind,
+      tokenHash: hashToken(token),
+      createdAt: this.nowIso(),
+    };
+    this.data.devices.push(device);
+    this.save();
+    return { device, token };
+  }
+
+  renameDevice(id: string, name: string): StoredDevice | null {
+    const device = this.getDevice(id);
+    if (!device) return null;
+    device.name = name;
+    this.save();
+    return device;
+  }
+
+  touchDevice(id: string): void {
+    const device = this.getDevice(id);
+    if (!device) return;
+    device.lastSeenAt = this.nowIso();
+    this.save();
+  }
+
+  removeDevice(id: string): boolean {
+    const before = this.data.devices.length;
+    this.data.devices = this.data.devices.filter((d) => d.id !== id);
+    if (this.data.devices.length === before) return false;
+    this.save();
+    return true;
+  }
+
+  // --- Invites ---------------------------------------------------------------
+
+  listInvites(sessionId?: string): StoredInvite[] {
+    return this.data.invites.filter((i) => !sessionId || i.sessionId === sessionId);
+  }
+
+  getInvite(id: string): StoredInvite | undefined {
+    return this.data.invites.find((i) => i.id === id);
+  }
+
+  isExpired(invite: StoredInvite): boolean {
+    return Boolean(invite.expiresAt && Date.parse(invite.expiresAt) <= this.now());
+  }
+
+  addInvite(opts: {
+    sessionId: string;
+    level: AccessLevel;
+    label?: string;
+    expiresInMinutes?: number;
+  }): { invite: StoredInvite; token: string } {
+    const token = newToken();
+    const invite: StoredInvite = {
+      id: newId("inv"),
+      sessionId: opts.sessionId,
+      level: opts.level,
+      label: opts.label?.trim() || undefined,
+      tokenHash: hashToken(token),
+      createdAt: this.nowIso(),
+      expiresAt: opts.expiresInMinutes
+        ? new Date(this.now() + opts.expiresInMinutes * 60_000).toISOString()
+        : undefined,
+    };
+    this.data.invites.push(invite);
+    this.save();
+    return { invite, token };
+  }
+
+  updateInvite(id: string, level: AccessLevel): StoredInvite | null {
+    const invite = this.getInvite(id);
+    if (!invite) return null;
+    invite.level = level;
+    this.save();
+    return invite;
+  }
+
+  removeInvite(id: string): boolean {
+    const before = this.data.invites.length;
+    this.data.invites = this.data.invites.filter((i) => i.id !== id);
+    if (this.data.invites.length === before) return false;
+    this.save();
+    return true;
+  }
+
+  /** Drop expired invites. Returns the invites removed. */
+  removeExpiredInvites(): StoredInvite[] {
+    const expired = this.data.invites.filter((i) => this.isExpired(i));
+    if (expired.length === 0) return [];
+    this.data.invites = this.data.invites.filter((i) => !expired.includes(i));
+    this.save();
+    return expired;
+  }
+}

@@ -1,0 +1,168 @@
+import type { AccessLevel, Principal, RpcMethodName } from "@teacode/protocol";
+
+/**
+ * Where a method names its session, so guest calls can be scoped to the one
+ * session they were invited to.
+ *  - "sessionId" / "id": that param must equal the guest's session.
+ *  - "optional": `sessionId` may be omitted; if given it must match.
+ *  - "none": the method has no session param (results are filtered instead).
+ *  - "permission": `requestId` must name an approval prompt in the guest's session.
+ */
+export type SessionParam = "sessionId" | "id" | "optional" | "none" | "permission";
+
+export type MethodRule =
+  /** Accepted before auth.hello; never after. */
+  | { kind: "preauth" }
+  /** Owner only. Guests are always refused. */
+  | { kind: "owner" }
+  /** Owner, and guests at `min` or above, within their session. */
+  | { kind: "guest"; min: AccessLevel; session: SessionParam; ownItems?: true };
+
+const view = (session: SessionParam): MethodRule => ({ kind: "guest", min: "view", session });
+const chat = (session: SessionParam): MethodRule => ({ kind: "guest", min: "chat", session });
+const drive = (session: SessionParam): MethodRule => ({ kind: "guest", min: "drive", session });
+const owner: MethodRule = { kind: "owner" };
+
+/**
+ * Deny by default: every RPC method has exactly one rule here. The type makes
+ * a missing method a compile error, and a test checks it at runtime too.
+ */
+export const METHOD_RULES = {
+  "auth.hello": { kind: "preauth" },
+  "auth.pair": { kind: "preauth" },
+  "pair.begin": owner,
+  "pair.cancel": owner,
+  "devices.list": owner,
+  "devices.rename": owner,
+  "devices.revoke": owner,
+  "invite.create": owner,
+  "invite.list": owner,
+  "invite.update": owner,
+  "invite.revoke": owner,
+
+  // chat guests may touch only their own items (checked against the queue).
+  "queue.update": { kind: "guest", min: "chat", session: "sessionId", ownItems: true },
+  "queue.remove": { kind: "guest", min: "chat", session: "sessionId", ownItems: true },
+  "queue.move": { kind: "guest", min: "chat", session: "sessionId", ownItems: true },
+  "queue.resume": drive("sessionId"),
+
+  "session.create": owner,
+  "session.list": view("none"),
+  "session.get": view("id"),
+  "session.delete": owner,
+  "session.resume": owner,
+  "session.subscribe": view("id"),
+  "session.unsubscribe": view("id"),
+  "session.setCwd": owner,
+
+  "chat.send": chat("sessionId"),
+  "chat.stop": drive("sessionId"),
+  "subagent.close": drive("sessionId"),
+  "section.pin": drive("sessionId"),
+  "section.unpin": drive("sessionId"),
+  "section.toggleCheckbox": drive("sessionId"),
+
+  "action.runScript": owner,
+  "action.recordScriptNote": owner,
+  "terminal.open": owner,
+  "terminal.input": owner,
+  "terminal.resize": owner,
+  "terminal.close": owner,
+  "terminal.run": owner,
+  "terminal.stop": owner,
+
+  "models.list": view("none"),
+  "providers.list": owner,
+  "providers.refresh": owner,
+  "providers.install": owner,
+  "providers.cancelInstall": owner,
+  "providers.authenticate": owner,
+  "permission.respond": drive("permission"),
+  "macros.list": view("optional"),
+  "skills.setEnabled": owner,
+
+  "git.status": owner,
+  "git.switch": owner,
+  "git.createBranch": owner,
+  "git.createWorktree": owner,
+  "git.removeWorktree": owner,
+
+  "compaction.run": drive("sessionId"),
+
+  "browser.opened": owner,
+  "browser.stateChanged": owner,
+  "browser.closed": owner,
+  "browser.commandResult": owner,
+  "tab.commandResult": owner,
+} as const satisfies Record<RpcMethodName, MethodRule>;
+
+const LEVEL_RANK: Record<AccessLevel, number> = { view: 0, chat: 1, drive: 2 };
+
+export function levelAtLeast(level: AccessLevel, min: AccessLevel): boolean {
+  return LEVEL_RANK[level] >= LEVEL_RANK[min];
+}
+
+export function ruleFor(method: string): MethodRule | undefined {
+  return (METHOD_RULES as Record<string, MethodRule>)[method];
+}
+
+export type AuthzDecision =
+  | { ok: true; ownItemsOnly: boolean }
+  | { ok: false; reason: "unauthenticated" | "forbidden"; message: string };
+
+const FORBIDDEN_METHOD = "You don't have access to do that in this session. Ask the session owner for more access.";
+const FORBIDDEN_SESSION = "You only have access to the session you were invited to.";
+
+/**
+ * Decide whether `principal` may call `method` with `params`. `permissionSession`
+ * resolves an approval prompt id to its session (for permission.respond).
+ */
+export function authorize(
+  principal: Principal | null,
+  method: string,
+  params: Record<string, unknown>,
+  permissionSession: (requestId: string) => string | undefined,
+): AuthzDecision {
+  const rule = ruleFor(method);
+  if (!principal) {
+    if (rule?.kind === "preauth") return { ok: true, ownItemsOnly: false };
+    return {
+      ok: false,
+      reason: "unauthenticated",
+      message: "Sign in first: the connection must start with auth.hello.",
+    };
+  }
+  if (!rule || rule.kind === "preauth") {
+    return { ok: false, reason: "forbidden", message: "This connection is already signed in." };
+  }
+  if (principal.kind === "owner") return { ok: true, ownItemsOnly: false };
+  if (rule.kind === "owner" || !principal.level || !principal.sessionId) {
+    return { ok: false, reason: "forbidden", message: FORBIDDEN_METHOD };
+  }
+  if (!levelAtLeast(principal.level, rule.min)) {
+    return { ok: false, reason: "forbidden", message: FORBIDDEN_METHOD };
+  }
+  const own = principal.sessionId;
+  switch (rule.session) {
+    case "sessionId":
+      if (params.sessionId !== own) return { ok: false, reason: "forbidden", message: FORBIDDEN_SESSION };
+      break;
+    case "id":
+      if (params.id !== own) return { ok: false, reason: "forbidden", message: FORBIDDEN_SESSION };
+      break;
+    case "optional":
+      if (params.sessionId !== undefined && params.sessionId !== own) {
+        return { ok: false, reason: "forbidden", message: FORBIDDEN_SESSION };
+      }
+      break;
+    case "permission": {
+      const sessionId = permissionSession(String(params.requestId ?? ""));
+      if (sessionId !== own) return { ok: false, reason: "forbidden", message: FORBIDDEN_SESSION };
+      break;
+    }
+    case "none":
+      break;
+  }
+  const ownItemsOnly = "ownItems" in rule && rule.ownItems === true && principal.level !== "drive";
+  return { ok: true, ownItemsOnly };
+}

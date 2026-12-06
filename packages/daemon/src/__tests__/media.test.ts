@@ -165,7 +165,7 @@ describe("Media attachments & modality-aware tc read end-to-end", () => {
     registry.registerModels([CLAUDE_MODEL, GEMINI_MODEL]);
 
     const engine = new SessionEngine({ store, registry });
-    const server = new DaemonRpcServer(engine, { port: 0 });
+    const server = new DaemonRpcServer(engine, { home: join(root, "teacode-home"), port: 0 });
     server.start();
 
     try {

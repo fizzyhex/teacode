@@ -141,10 +141,10 @@ export class ProviderManager {
     return () => this.listeners.delete(listener);
   }
 
-  setDaemonHttpUrl(url: string): void {
-    this.acp.setDaemonHttpUrl(url);
-    this.claude?.setDaemonHttpUrl(url);
-    this.codex?.setDaemonHttpUrl(url);
+  setDaemonHttpUrl(url: string, token?: string): void {
+    this.acp.setDaemonHttpUrl(url, token);
+    this.claude?.setDaemonHttpUrl(url, token);
+    this.codex?.setDaemonHttpUrl(url, token);
   }
 
   adapterFor(transport: ModelTransport): ModelProviderAdapter | null {

@@ -326,6 +326,99 @@ export const FileRefSchema = z.object({
 });
 export type FileRef = z.infer<typeof FileRefSchema>;
 
+// ---------------------------------------------------------------------------
+// Access: who is connected, and what they may do
+// ---------------------------------------------------------------------------
+
+/**
+ * What a guest may do in the one session they were invited to. The owner and
+ * the owner's paired devices always have full access.
+ *  - view:  read the session as it unfolds.
+ *  - chat:  view, plus send, queue and steer messages (and edit their own queued ones).
+ *  - drive: chat, plus stop turns, answer approval prompts and manage everyone's queue.
+ */
+export const AccessLevelSchema = z.enum(["view", "chat", "drive"]);
+export type AccessLevel = z.infer<typeof AccessLevelSchema>;
+
+export const ClientKindSchema = z.enum(["desktop", "browser", "phone", "cli"]);
+export type ClientKind = z.infer<typeof ClientKindSchema>;
+
+/** Things a connected client can run for the owner. The daemon routes UI commands to one such client. */
+export const ClientCapabilitySchema = z.enum(["browser", "tabs"]);
+export type ClientCapability = z.infer<typeof ClientCapabilitySchema>;
+
+/** The person behind a connection or a message. */
+export const AuthorSchema = z.object({
+  /** "owner" for the owner (any of their devices), otherwise the invite id. */
+  id: z.string(),
+  kind: z.enum(["owner", "guest"]),
+  name: z.string(),
+});
+export type Author = z.infer<typeof AuthorSchema>;
+
+export const PrincipalSchema = AuthorSchema.extend({
+  /** The paired device this connection authenticated as, if any. */
+  deviceId: z.string().optional(),
+  /** Guests only. */
+  level: AccessLevelSchema.optional(),
+  /** Guests only: the one session they can see. */
+  sessionId: z.string().optional(),
+});
+export type Principal = z.infer<typeof PrincipalSchema>;
+
+export const DeviceInfoSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  kind: ClientKindSchema,
+  createdAt: z.string(),
+  lastSeenAt: z.string().optional(),
+  online: z.boolean(),
+});
+export type DeviceInfo = z.infer<typeof DeviceInfoSchema>;
+
+export const InviteInfoSchema = z.object({
+  id: z.string(),
+  sessionId: z.string(),
+  level: AccessLevelSchema,
+  /** Optional label the owner gave the invite (e.g. who it's for). */
+  label: z.string().optional(),
+  createdAt: z.string(),
+  expiresAt: z.string().optional(),
+  /** Names of guests currently connected with this invite. */
+  online: z.array(z.string()).default([]),
+});
+export type InviteInfo = z.infer<typeof InviteInfoSchema>;
+
+// ---------------------------------------------------------------------------
+// Chat queue and steering
+// ---------------------------------------------------------------------------
+
+/**
+ * queue: runs as its own turn once the current one (and anything ahead of it) finishes.
+ * steer: joins the running turn at its next step; if the turn ends first, it runs next.
+ */
+export const QueueModeSchema = z.enum(["queue", "steer"]);
+export type QueueMode = z.infer<typeof QueueModeSchema>;
+
+export const QueuedMessageSchema = z.object({
+  id: z.string(),
+  text: z.string(),
+  mode: QueueModeSchema,
+  author: AuthorSchema,
+  createdAt: z.string(),
+  attachmentCount: z.number().int().nonnegative().default(0),
+  fileCount: z.number().int().nonnegative().default(0),
+});
+export type QueuedMessage = z.infer<typeof QueuedMessageSchema>;
+
+export const QueueStateSchema = z.object({
+  subagentId: z.string().optional(),
+  items: z.array(QueuedMessageSchema),
+  /** Set when the owner stopped a turn: nothing runs until resumed or a new message is sent. */
+  paused: z.boolean().default(false),
+});
+export type QueueState = z.infer<typeof QueueStateSchema>;
+
 export const UserMessageSchema = z.object({
   id: z.string(),
   text: z.string(),
@@ -334,6 +427,10 @@ export const UserMessageSchema = z.object({
   files: z.array(FileRefSchema).optional(),
   timestamp: z.string(),
   sender: z.enum(["user", "parent"]).optional(),
+  /** Who wrote it; absent on messages from before authors were recorded. */
+  author: AuthorSchema.optional(),
+  /** Delivered into a running turn instead of starting one. */
+  steered: z.boolean().optional(),
 });
 export type UserMessage = z.infer<typeof UserMessageSchema>;
 
@@ -392,6 +489,8 @@ export const SessionDetailSchema = SessionSummarySchema.extend({
   turns: z.array(TurnInfoSchema).default([]),
   subagents: z.array(SubagentDetailSchema).default([]),
   browsers: z.array(BrowserTabInfoSchema).default([]),
+  /** Waiting messages for the session (no subagentId) and each subagent. */
+  queues: z.array(QueueStateSchema).default([]),
   hasInterruptedWork: z.boolean(),
 });
 export type SessionDetail = z.infer<typeof SessionDetailSchema>;
@@ -426,7 +525,78 @@ export type RpcResponse = z.infer<typeof RpcResponseSchema>;
 // Client -> Daemon RPC Params
 // ---------------------------------------------------------------------------
 
+/**
+ * Session and subagent ids in requests. They become directory names on the
+ * daemon host, so anything but letters, digits, `_` and `-` is refused.
+ */
+export const SafeIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/, "Invalid id");
+
 export const RpcMethods = {
+  // --- Access. Only auth.hello and auth.pair are accepted before auth.hello succeeds. ---
+  /** Must be the first call on every connection. Result: AuthHelloResult. */
+  "auth.hello": z.object({
+    /** Owner token, paired-device token or invite token. */
+    token: z.string(),
+    client: z.object({
+      /** Device name for owner devices; the guest's display name for invites. */
+      name: z.string().min(1).max(64),
+      kind: ClientKindSchema,
+      capabilities: z.array(ClientCapabilitySchema).default([]),
+    }),
+  }),
+  /** Redeem a pairing code shown on the owner's desktop. Result: { token, deviceId }. */
+  "auth.pair": z.object({
+    code: z.string(),
+    device: z.object({ name: z.string().min(1).max(64), kind: ClientKindSchema }),
+  }),
+  /** Owner: start pairing. Result: PairingCode. Replaces any code already showing. */
+  "pair.begin": z.object({}),
+  "pair.cancel": z.object({}),
+  /** Owner. Result: DeviceInfo[]. */
+  "devices.list": z.object({}),
+  "devices.rename": z.object({ id: z.string(), name: z.string().min(1).max(64) }),
+  /** Owner: forget a device and drop its connections. */
+  "devices.revoke": z.object({ id: z.string() }),
+  /** Owner. Result: { invite: InviteInfo, token }. The token is shown once. */
+  "invite.create": z.object({
+    sessionId: SafeIdSchema,
+    level: AccessLevelSchema,
+    label: z.string().max(64).optional(),
+    /** Omit for an invite that lasts until revoked. */
+    expiresInMinutes: z.number().int().positive().max(60 * 24 * 30).optional(),
+  }),
+  /** Owner. Result: InviteInfo[]. */
+  "invite.list": z.object({ sessionId: SafeIdSchema.optional() }),
+  /** Owner: change what an invite allows; connected guests pick it up at once. */
+  "invite.update": z.object({ id: z.string(), level: AccessLevelSchema }),
+  /** Owner: end an invite and drop its guests. */
+  "invite.revoke": z.object({ id: z.string() }),
+
+  // --- Queue. Guests at "chat" may only touch their own items; "drive" and the owner may touch all. ---
+  "queue.update": z.object({
+    sessionId: SafeIdSchema,
+    subagentId: SafeIdSchema.optional(),
+    itemId: z.string(),
+    text: z.string().optional(),
+    mode: QueueModeSchema.optional(),
+  }),
+  "queue.remove": z.object({
+    sessionId: SafeIdSchema,
+    subagentId: SafeIdSchema.optional(),
+    itemId: z.string(),
+  }),
+  /** Move an item to `index` (0 = next to run). */
+  "queue.move": z.object({
+    sessionId: SafeIdSchema,
+    subagentId: SafeIdSchema.optional(),
+    itemId: z.string(),
+    index: z.number().int().nonnegative(),
+  }),
+  /** Unpause after a stop and run the next item if idle. */
+  "queue.resume": z.object({
+    sessionId: SafeIdSchema,
+    subagentId: SafeIdSchema.optional(),
+  }),
   "session.create": z.object({
     cwd: z.string().optional(),
     title: z.string().optional(),
@@ -435,26 +605,26 @@ export const RpcMethods = {
     query: z.string().optional(),
   }),
   "session.get": z.object({
-    id: z.string(),
+    id: SafeIdSchema,
   }),
   "session.delete": z.object({
-    id: z.string(),
+    id: SafeIdSchema,
   }),
   "session.resume": z.object({
-    id: z.string(),
+    id: SafeIdSchema,
   }),
   "session.subscribe": z.object({
-    id: z.string(),
+    id: SafeIdSchema,
   }),
   "session.unsubscribe": z.object({
-    id: z.string(),
+    id: SafeIdSchema,
   }),
   "session.setCwd": z.object({
-    sessionId: z.string(),
+    sessionId: SafeIdSchema,
     cwd: z.string().nullable(),
   }),
   "chat.send": z.object({
-    sessionId: z.string(),
+    sessionId: SafeIdSchema,
     text: z.string(),
     mentions: z.array(MentionSchema).default([]),
     attachments: z.array(MediaAttachmentInputSchema).optional(),
@@ -463,46 +633,52 @@ export const RpcMethods = {
     /** Sections the user edited by hand since their last message (display paths). */
     editedFiles: z.array(z.string()).optional(),
     cwd: z.string().nullable().optional(),
-    subagentId: z.string().optional(),
+    subagentId: SafeIdSchema.optional(),
+    /**
+     * Only matters while a turn is running (or the queue is non-empty/paused):
+     * "queue" (default) waits its turn, "steer" joins the running turn.
+     * When idle with an empty queue the message always runs straight away.
+     */
+    mode: QueueModeSchema.optional(),
   }),
   "chat.stop": z.object({
-    sessionId: z.string(),
-    subagentId: z.string().optional(),
+    sessionId: SafeIdSchema,
+    subagentId: SafeIdSchema.optional(),
   }),
   "subagent.close": z.object({
-    sessionId: z.string(),
-    subagentId: z.string(),
+    sessionId: SafeIdSchema,
+    subagentId: SafeIdSchema,
   }),
   "section.pin": z.object({
-    sessionId: z.string(),
+    sessionId: SafeIdSchema,
     sectionPath: z.string(),
   }),
   "section.unpin": z.object({
-    sessionId: z.string(),
+    sessionId: SafeIdSchema,
     sectionPath: z.string(),
   }),
   "section.toggleCheckbox": z.object({
-    sessionId: z.string(),
+    sessionId: SafeIdSchema,
     sectionPath: z.string(),
     line: z.number().int().min(0),
     checked: z.boolean(),
   }),
   "action.runScript": z.object({
-    sessionId: z.string(),
+    sessionId: SafeIdSchema,
     scriptPath: z.string(),
     args: z.array(z.string()).optional(),
     inline: z.boolean().optional(),
     recordNote: z.boolean().optional(),
   }),
   "action.recordScriptNote": z.object({
-    sessionId: z.string(),
+    sessionId: SafeIdSchema,
     scriptPath: z.string(),
     args: z.array(z.string()).optional(),
     exitCode: z.number().int().nullable().optional(),
     stderr: z.string().nullable().optional(),
   }),
   "terminal.open": z.object({
-    sessionId: z.string(),
+    sessionId: SafeIdSchema,
     shellId: z.string().optional(),
     cwd: z.string().optional(),
   }),
@@ -519,7 +695,7 @@ export const RpcMethods = {
     terminalId: z.string(),
   }),
   "terminal.run": z.object({
-    sessionId: z.string(),
+    sessionId: SafeIdSchema,
     code: z.string(),
     shell: z.enum(["bash", "powershell"]).default("bash"),
     terminalId: z.string().optional(),
@@ -554,13 +730,13 @@ export const RpcMethods = {
     optionId: z.string().nullable(),
   }),
   "macros.list": z.object({
-    sessionId: z.string().optional(),
+    sessionId: SafeIdSchema.optional(),
     cwd: z.string().optional(),
   }),
   "skills.setEnabled": z.object({
     skillId: z.string(),
     enabled: z.boolean(),
-    sessionId: z.string().optional(),
+    sessionId: SafeIdSchema.optional(),
     cwd: z.string().optional(),
   }),
   "git.status": z.object({
@@ -587,15 +763,15 @@ export const RpcMethods = {
     force: z.boolean().optional(),
   }),
   "compaction.run": z.object({
-    sessionId: z.string(),
+    sessionId: SafeIdSchema,
     instructions: z.string().optional(),
   }),
   "browser.opened": z.object({
-    sessionId: z.string(),
+    sessionId: SafeIdSchema,
     browser: BrowserTabInfoSchema,
   }),
   "browser.stateChanged": z.object({
-    sessionId: z.string(),
+    sessionId: SafeIdSchema,
     browserId: z.string(),
     url: z.string().optional(),
     title: z.string().optional(),
@@ -605,7 +781,7 @@ export const RpcMethods = {
     userNavigated: z.boolean().optional(),
   }),
   "browser.closed": z.object({
-    sessionId: z.string(),
+    sessionId: SafeIdSchema,
     browserId: z.string(),
   }),
   "browser.commandResult": z.object({
@@ -623,6 +799,33 @@ export const RpcMethods = {
 } as const;
 
 export type RpcMethodName = keyof typeof RpcMethods;
+
+export const AuthHelloResultSchema = z.object({
+  principal: PrincipalSchema,
+  protocolVersion: z.literal(1),
+  /** The daemon host's name, for display. */
+  host: z.string(),
+});
+export type AuthHelloResult = z.infer<typeof AuthHelloResultSchema>;
+
+export const PairingCodeSchema = z.object({
+  /** Shown as XXXX-XXXX; accepted with or without the dash, any case. */
+  code: z.string(),
+  expiresAt: z.string(),
+  /** Addresses other devices could reach this daemon at, best first. */
+  addresses: z.array(z.string()),
+});
+export type PairingCode = z.infer<typeof PairingCodeSchema>;
+
+/** JSON-RPC error codes the access layer uses. */
+export const RpcErrorCodes = {
+  /** auth.hello missing, or token unknown/expired/revoked. The connection closes. */
+  unauthenticated: -32001,
+  /** Authenticated, but this principal may not call this method (or touch this session). */
+  forbidden: -32003,
+  /** Too many bad pairing codes; try again later. */
+  rateLimited: -32029,
+} as const;
 
 // ---------------------------------------------------------------------------
 // Daemon -> Client Streamed Events (JSON-RPC Notifications)
@@ -819,6 +1022,36 @@ export const DaemonEventSchema = z.discriminatedUnion("type", [
     tabId: z.string().optional(),
     /** For `open`: the absolute path of a markdown file. */
     path: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal("queue.updated"),
+    sessionId: z.string(),
+    queue: QueueStateSchema,
+  }),
+  /** Owner only. */
+  z.object({
+    type: z.literal("devices.updated"),
+    devices: z.array(DeviceInfoSchema),
+  }),
+  /** Owner only: a device redeemed the code that was showing. */
+  z.object({
+    type: z.literal("pair.completed"),
+    device: DeviceInfoSchema,
+  }),
+  /** Owner only. */
+  z.object({
+    type: z.literal("invites.updated"),
+    invites: z.array(InviteInfoSchema),
+  }),
+  /** Sent to a connection just before the daemon closes it for lost access. */
+  z.object({
+    type: z.literal("access.revoked"),
+    reason: z.enum(["device_revoked", "invite_revoked", "invite_expired"]),
+  }),
+  /** Sent to a guest whose invite level changed. */
+  z.object({
+    type: z.literal("access.changed"),
+    principal: PrincipalSchema,
   }),
 ]);
 export type DaemonEvent = z.infer<typeof DaemonEventSchema>;

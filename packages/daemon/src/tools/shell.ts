@@ -132,6 +132,7 @@ export class ShellManager {
   private readonly powershell = resolvePowerShellExecutable();
   private readonly binDir: string;
   private daemonHttpUrl?: string;
+  private daemonToken?: string;
 
   constructor(
     private readonly store: SessionStore,
@@ -140,8 +141,9 @@ export class ShellManager {
     this.binDir = ensureTeacodeBinShims(join(this.store.paths.tmpRoot, "bin"));
   }
 
-  setDaemonHttpUrl(url: string): void {
+  setDaemonHttpUrl(url: string, token?: string): void {
     this.daemonHttpUrl = url;
+    this.daemonToken = token;
   }
 
   private buildChildEnv(extra: Record<string, string | undefined> = {}): Record<string, string> {
@@ -159,6 +161,9 @@ export class ShellManager {
     env.TERM = "xterm-256color";
     if (this.daemonHttpUrl) {
       env.TEACODE_DAEMON_HTTP = this.daemonHttpUrl;
+    }
+    if (this.daemonToken) {
+      env.TEACODE_DAEMON_TOKEN = this.daemonToken;
     }
     for (const [k, v] of Object.entries(extra)) {
       if (v !== undefined) env[k] = v;
