@@ -1267,6 +1267,8 @@ mod tests {
             supports_prompt_cache: true,
             input_modalities: Vec::new(),
             usage_limits: None,
+            placeholder: false,
+            description: None,
         }];
         assert_eq!(
             active_mention_query_for_models("@sonnet low", 11, &models, None),

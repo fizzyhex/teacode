@@ -48,10 +48,26 @@ export const UsageLimitSchema = z.object({
 });
 export type UsageLimit = z.infer<typeof UsageLimitSchema>;
 
+/**
+ * How the daemon talks to a model:
+ * - `pi-ai`: direct API calls; TeaCode runs the tool loop.
+ * - `agy-acp`: Antigravity over ACP with TeaCode's tools only.
+ * - `acp`, `claude-code`, `codex-app-server`: a vendor agent CLI that runs its
+ *   own tool loop; TeaCode renders its stream and relays its approvals.
+ */
+export const ModelTransportSchema = z.enum([
+  "pi-ai",
+  "agy-acp",
+  "acp",
+  "claude-code",
+  "codex-app-server",
+]);
+export type ModelTransport = z.infer<typeof ModelTransportSchema>;
+
 export const ModelInfoSchema = z.object({
   id: z.string(),
   provider: z.string(),
-  transport: z.enum(["pi-ai", "agy-acp"]),
+  transport: ModelTransportSchema,
   displayName: z.string(),
   agentAlias: z.string(), // e.g. "Claude", "Gemini", "GPT"
   contextWindow: z.number(),
@@ -63,8 +79,143 @@ export const ModelInfoSchema = z.object({
   inputModalities: z.array(MediaModalitySchema).optional(),
   usageLimits: z.array(UsageLimitSchema).optional(),
   role: AgentRoleSchema.optional(),
+  /** Stand-in row for a native provider that is not ready yet (not installed, signed out…). */
+  placeholder: z.boolean().optional(),
+  description: z.string().optional(),
 });
 export type ModelInfo = z.infer<typeof ModelInfoSchema>;
+
+// ---------------------------------------------------------------------------
+// Native agent providers (vendor CLIs TeaCode can install and drive)
+// ---------------------------------------------------------------------------
+
+export const ProviderProtocolSchema = z.enum(["acp", "agy-acp", "claude-code", "codex-app-server"]);
+export type ProviderProtocol = z.infer<typeof ProviderProtocolSchema>;
+
+export const ProviderStatusSchema = z.enum([
+  "checking",
+  "ready",
+  "not_installed",
+  "needs_login",
+  "outdated",
+  "installing",
+  "error",
+  "unsupported",
+]);
+export type ProviderStatus = z.infer<typeof ProviderStatusSchema>;
+
+export const ProviderInstallKindSchema = z.enum(["npm", "github-release", "script"]);
+export type ProviderInstallKind = z.infer<typeof ProviderInstallKindSchema>;
+
+export const ProviderInstallPhaseSchema = z.enum([
+  "queued",
+  "resolving",
+  "downloading",
+  "verifying",
+  "extracting",
+  "installing",
+  "finalizing",
+  "succeeded",
+  "failed",
+  "cancelled",
+]);
+export type ProviderInstallPhase = z.infer<typeof ProviderInstallPhaseSchema>;
+
+export const ProviderInstallProgressSchema = z.object({
+  phase: ProviderInstallPhaseSchema,
+  /** Bytes fetched so far, when the installer can measure them. */
+  downloadedBytes: z.number().optional(),
+  totalBytes: z.number().optional(),
+  /** 0-100 when the installer reports progress without byte counts. */
+  percent: z.number().optional(),
+  message: z.string().optional(),
+  /** Last few lines of installer output. */
+  log: z.array(z.string()).default([]),
+  version: z.string().optional(),
+  startedAt: z.string(),
+  finishedAt: z.string().optional(),
+  error: z.string().optional(),
+});
+export type ProviderInstallProgress = z.infer<typeof ProviderInstallProgressSchema>;
+
+export const ProviderInstallOptionSchema = z.object({
+  kind: ProviderInstallKindSchema,
+  /** Human summary, e.g. "npm · @openai/codex" or "Official installer". */
+  label: z.string(),
+  /** Where it lands: TeaCode's managed folder, or a global install. */
+  scope: z.enum(["managed", "global"]),
+  /** The command it runs, for display. */
+  command: z.string().optional(),
+  /** Unmet prerequisite, e.g. "Node.js 22+". The install button is disabled while set. */
+  blockedBy: z.string().optional(),
+});
+export type ProviderInstallOption = z.infer<typeof ProviderInstallOptionSchema>;
+
+export const ProviderAuthMethodSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  description: z.string().optional(),
+});
+export type ProviderAuthMethod = z.infer<typeof ProviderAuthMethodSchema>;
+
+export const ProviderLoginSchema = z.object({
+  /** Shell command that signs in interactively; TeaCode runs it in a terminal tab. */
+  command: z.string(),
+  shell: z.enum(["bash", "powershell"]),
+  hint: z.string().optional(),
+});
+export type ProviderLogin = z.infer<typeof ProviderLoginSchema>;
+
+export const ProviderInfoSchema = z.object({
+  id: z.string(),
+  displayName: z.string(),
+  vendor: z.string(),
+  description: z.string(),
+  homepage: z.string(),
+  /** Logo asset key (`providers/<logo>.svg` in the UI). */
+  logo: z.string(),
+  brandColor: z.string(),
+  agentAlias: z.string(),
+  protocol: ProviderProtocolSchema,
+  status: ProviderStatusSchema,
+  statusDetail: z.string().optional(),
+  version: z.string().optional(),
+  minVersion: z.string().optional(),
+  latestVersion: z.string().optional(),
+  binaryPath: z.string().optional(),
+  source: z.enum(["managed", "external"]).optional(),
+  install: ProviderInstallOptionSchema.optional(),
+  login: ProviderLoginSchema.optional(),
+  authMethods: z.array(ProviderAuthMethodSchema).optional(),
+  progress: ProviderInstallProgressSchema.optional(),
+  modelCount: z.number().default(0),
+  usageLimits: z.array(UsageLimitSchema).optional(),
+});
+export type ProviderInfo = z.infer<typeof ProviderInfoSchema>;
+
+export const PermissionOptionSchema = z.object({
+  optionId: z.string(),
+  name: z.string(),
+  kind: z.enum(["allow_once", "allow_always", "reject_once", "reject_always"]),
+});
+export type PermissionOption = z.infer<typeof PermissionOptionSchema>;
+
+export const PermissionRequestSchema = z.object({
+  requestId: z.string(),
+  sessionId: z.string(),
+  subagentId: z.string().optional(),
+  providerId: z.string(),
+  toolCallId: z.string().optional(),
+  title: z.string(),
+  /** Tool category, e.g. "execute", "edit", "fetch". */
+  kind: z.string().optional(),
+  command: z.string().optional(),
+  path: z.string().optional(),
+  diff: z.string().optional(),
+  options: z.array(PermissionOptionSchema),
+  createdAt: z.string(),
+});
+export type PermissionRequest = z.infer<typeof PermissionRequestSchema>;
 
 export const MentionSchema = z.object({
   agent: z.string(), // e.g. "Claude", "Gemini"
@@ -368,6 +519,30 @@ export const RpcMethods = {
   "models.list": z.object({
     refresh: z.boolean().optional(),
   }),
+  "providers.list": z.object({
+    refresh: z.boolean().optional(),
+  }),
+  "providers.refresh": z.object({
+    providerId: z.string(),
+  }),
+  "providers.install": z.object({
+    providerId: z.string(),
+  }),
+  "providers.cancelInstall": z.object({
+    providerId: z.string(),
+  }),
+  "providers.uninstall": z.object({
+    providerId: z.string(),
+  }),
+  "providers.authenticate": z.object({
+    providerId: z.string(),
+    methodId: z.string(),
+  }),
+  "permission.respond": z.object({
+    requestId: z.string(),
+    /** Chosen option; null cancels the request (the agent treats it as denied). */
+    optionId: z.string().nullable(),
+  }),
   "macros.list": z.object({
     sessionId: z.string().optional(),
     cwd: z.string().optional(),
@@ -583,6 +758,25 @@ export const DaemonEventSchema = z.discriminatedUnion("type", [
     sessionId: z.string(),
     browserId: z.string(),
     tabId: z.string(),
+  }),
+  z.object({
+    type: z.literal("provider.updated"),
+    provider: ProviderInfoSchema,
+  }),
+  z.object({
+    type: z.literal("models.updated"),
+    models: z.array(ModelInfoSchema),
+  }),
+  z.object({
+    type: z.literal("permission.requested"),
+    sessionId: z.string(),
+    request: PermissionRequestSchema,
+  }),
+  z.object({
+    type: z.literal("permission.resolved"),
+    sessionId: z.string(),
+    requestId: z.string(),
+    optionId: z.string().nullable(),
   }),
   z.object({
     type: z.literal("tab.command"),

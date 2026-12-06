@@ -1,18 +1,35 @@
-import type { Mention, ModelInfo, ReasoningLevel, UsageLimit } from "@teacode/protocol";
+import type { DaemonEvent, Mention, ModelInfo, ModelTransport, ReasoningLevel, UsageLimit } from "@teacode/protocol";
+import { ProviderManager } from "../providers/manager.ts";
 import {
   AgyAcpClient,
   AgyAcpProviderAdapter,
   ensureTeacodeResearcherAgyAgent,
 } from "./agy-acp.ts";
+import { PermissionBroker } from "./native/permissions.ts";
 import { PiAiProviderAdapter } from "./pi-provider.ts";
 import { buildSyntheticResearcherModels } from "./researcher.ts";
 import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "./types.ts";
 
 export interface ModelRegistryOptions {
   enableAgyProbe?: boolean;
+  /** Vendor agent CLIs (Claude Code, Codex, ACP agents). Defaults to `enableAgyProbe`. */
+  enableNativeProviders?: boolean;
   piAdapter?: PiAiProviderAdapter;
   customAdapters?: Map<string, ModelProviderAdapter>;
+  providers?: ProviderManager;
 }
+
+/** Transports where a vendor agent runs its own tool loop and context management. */
+export function isNativeAgentTransport(transport: ModelTransport): boolean {
+  return transport === "acp" || transport === "claude-code" || transport === "codex-app-server";
+}
+
+async function* singleError(message: string): AsyncIterable<StreamChunk> {
+  yield { type: "error", message };
+}
+
+/** How long the first model listing waits for native providers before answering with "checking" rows. */
+const FIRST_DETECT_WAIT_MS = 12_000;
 
 /**
  * Auto-detects available models across `pi-ai` providers and native `agy acp`,
@@ -27,6 +44,11 @@ export class ModelRegistry {
   private readonly agyAdapter: AgyAcpProviderAdapter;
   private readonly customAdapters: Map<string, ModelProviderAdapter>;
   private readonly enableAgyProbe: boolean;
+  readonly permissions: PermissionBroker;
+  readonly providers: ProviderManager | null;
+  private readonly listeners = new Set<(event: DaemonEvent) => void>();
+  /** Every model row, including placeholders for providers that need setup. */
+  private all: ModelInfo[] = [];
 
   constructor(opts: ModelRegistryOptions = {}) {
     this.piAdapter = opts.piAdapter ?? new PiAiProviderAdapter();
@@ -39,6 +61,43 @@ export class ModelRegistry {
     this.agyAdapter = new AgyAcpProviderAdapter(this.agyClient, this.agyResearcherClient);
     this.customAdapters = opts.customAdapters ?? new Map();
     this.enableAgyProbe = opts.enableAgyProbe ?? true;
+    this.permissions = new PermissionBroker();
+    const native =
+      (opts.enableNativeProviders ?? this.enableAgyProbe) && process.env.TEACODE_DISABLE_NATIVE_PROVIDERS !== "1";
+    this.providers = opts.providers ?? (native ? new ProviderManager(this.permissions) : null);
+    this.permissions.onEvent((e) => this.emit(e));
+    this.providers?.onEvent((e) => this.emit(e));
+    this.providers?.onModelsChanged(() => {
+      this.rebuild();
+      this.emit({ type: "models.updated", models: this.all });
+    });
+  }
+
+  /** Provider, model-catalog and permission events for the RPC layer. */
+  onEvent(listener: (event: DaemonEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private emit(event: DaemonEvent): void {
+    for (const l of this.listeners) {
+      try {
+        l(event);
+      } catch {
+        // Listener bugs must not break providers.
+      }
+    }
+  }
+
+  /** Concrete (pi-ai + AGY) models from the last detection. */
+  private concrete: ModelInfo[] = [];
+
+  private rebuild(): void {
+    const native = this.providers?.models() ?? [];
+    const usableNative = native.filter((m) => !m.placeholder);
+    // Researchers are built from TeaCode-driven models only; vendor agents bring their own search.
+    this.detected = [...this.withSyntheticResearchers(this.concrete), ...usableNative];
+    this.all = [...this.detected, ...native.filter((m) => m.placeholder)];
   }
 
   private withSyntheticResearchers(concrete: ModelInfo[]): ModelInfo[] {
@@ -47,21 +106,28 @@ export class ModelRegistry {
   }
 
   registerModels(models: ModelInfo[]): void {
-    const map = new Map(
-      this.detected
-        .filter((m) => m.role !== "researcher")
-        .map((m) => [`${m.provider}/${m.id}`, m]),
-    );
+    const map = new Map(this.concrete.map((m) => [`${m.provider}/${m.id}`, m]));
     for (const m of models) {
       map.set(`${m.provider}/${m.id}`, m);
     }
-    this.detected = this.withSyntheticResearchers(Array.from(map.values()));
+    this.concrete = Array.from(map.values());
+    this.rebuild();
   }
 
+  /**
+   * Detects models across pi-ai, AGY and native agent CLIs. Returns every row
+   * the picker should show, including placeholders for providers that still
+   * need to be installed or signed in to.
+   */
   async detect(refresh = false): Promise<ModelInfo[]> {
-    if (this.detected.length > 0 && !refresh) {
-      return this.detected;
+    if (this.all.length > 0 && !refresh) {
+      return this.all;
     }
+    const nativeReady = this.providers
+      ? refresh
+        ? this.providers.detectAll()
+        : this.providers.ensureDetected()
+      : Promise.resolve();
 
     const found: ModelInfo[] = [];
 
@@ -110,15 +176,24 @@ export class ModelRegistry {
       }
     }
 
-    this.detected = this.withSyntheticResearchers(found);
-    return this.detected;
+    this.concrete = found;
+    // Wait briefly for native probes; slow ones report "checking" and update later via models.updated.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([nativeReady, new Promise((r) => (timer = setTimeout(r, FIRST_DETECT_WAIT_MS)))]);
+    clearTimeout(timer);
+    this.rebuild();
+    return this.all;
   }
 
+  /** Models that can take a turn right now (no setup placeholders). */
   list(): ModelInfo[] {
     return [...this.detected];
   }
 
   getUsageLimits(model?: ModelInfo): UsageLimit[] {
+    if (model && isNativeAgentTransport(model.transport)) {
+      return this.providers?.usageLimitsFor(model.provider) ?? [];
+    }
     if (model?.transport === "agy-acp") {
       const live =
         model.role === "researcher"
@@ -148,16 +223,17 @@ export class ModelRegistry {
    * into a concrete detected `ModelInfo` + effective `ReasoningLevel`.
    */
   resolveMention(mention?: Mention): { model: ModelInfo; reasoning: ReasoningLevel } | null {
-    if (this.detected.length === 0) return null;
+    if (this.all.length === 0 && this.detected.length === 0) return null;
 
     if (!mention) {
+      if (this.detected.length === 0) return null;
       const first = this.detected.find((m) => m.role !== "researcher") ?? this.detected[0]!;
       return { model: first, reasoning: this.clampReasoning(first) };
     }
 
     // Exact provider + model match
     if (mention.provider && mention.model) {
-      const exact = this.detected.find(
+      const exact = this.searchable().find(
         (m) => m.provider === mention.provider && m.id === mention.model,
       );
       if (exact) {
@@ -167,7 +243,7 @@ export class ModelRegistry {
 
     // Exact model ID match
     if (mention.model) {
-      const byId = this.detected.find(
+      const byId = this.searchable().find(
         (m) => m.id.toLowerCase() === mention.model!.toLowerCase(),
       );
       if (byId) {
@@ -177,7 +253,7 @@ export class ModelRegistry {
       // Legacy collapsed AGY variant ID fallback (e.g. "claude-sonnet-5-5-low")
       const legacy = this.agyClient.resolveBaseModel(mention.model);
       if (legacy) {
-        const base = this.detected.find(
+        const base = this.searchable().find(
           (m) => m.id.toLowerCase() === legacy.baseId.toLowerCase(),
         );
         if (base) {
@@ -193,13 +269,13 @@ export class ModelRegistry {
     const alias = mention.agent.toLowerCase();
     const aliasNorm = alias.replace(/[\s_-]+/g, " ");
     const byAlias =
-      this.detected.find(
+      this.searchable().find(
         (m) =>
           m.agentAlias.toLowerCase() === alias ||
           m.agentAlias.toLowerCase().replace(/[\s_-]+/g, " ") === aliasNorm ||
           m.displayName.toLowerCase() === alias,
       ) ??
-      this.detected.find(
+      this.searchable().find(
         (m) =>
           m.role !== "researcher" &&
           (m.provider.toLowerCase() === alias || m.id.toLowerCase().includes(alias)),
@@ -211,21 +287,40 @@ export class ModelRegistry {
     return null;
   }
 
+  /** Usable models first, then setup placeholders (so `@Codex` still resolves to explain itself). */
+  private searchable(): ModelInfo[] {
+    return this.all.length > 0 ? this.all : this.detected;
+  }
+
+  /** Why `model` can't take a turn yet (not installed, signed out…), or null if it can. */
+  unavailableReason(model: ModelInfo): string | null {
+    if (!model.placeholder) return null;
+    return this.providers?.unavailableReason(model.provider) ?? `${model.displayName} isn't set up yet.`;
+  }
+
   stream(req: StreamRequest): AsyncIterable<StreamChunk> {
     const custom = this.customAdapters.get(req.model.provider) ?? this.customAdapters.get("*");
     if (custom) return custom.stream(req);
+    const reason = this.unavailableReason(req.model);
+    if (reason) return singleError(reason);
     if (req.model.transport === "agy-acp") {
       return this.agyAdapter.stream(req);
+    }
+    if (isNativeAgentTransport(req.model.transport)) {
+      const adapter = this.providers?.adapterFor(req.model.transport);
+      return adapter ? adapter.stream(req) : singleError(`${req.model.displayName} is not available.`);
     }
     return this.piAdapter.stream(req);
   }
 
   setDaemonHttpUrl(url: string): void {
     this.agyAdapter.setDaemonHttpUrl(url);
+    this.providers?.setDaemonHttpUrl(url);
   }
 
   shutdown(): void {
     this.agyClient.stop();
     this.agyResearcherClient.stop();
+    this.providers?.shutdown();
   }
 }

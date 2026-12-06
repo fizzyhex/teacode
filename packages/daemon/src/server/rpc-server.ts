@@ -227,11 +227,14 @@ export class DaemonRpcServer {
       params: event,
     });
 
-    const eventSessionId = "sessionId" in event ? event.sessionId : event.session.id;
+    // Provider and model-catalog events have no session; every client gets them.
+    const eventSessionId =
+      "sessionId" in event ? event.sessionId : "session" in event ? event.session.id : null;
 
     for (const ws of this.clients) {
       // Broadcast session.updated globally (for sidebar); scope other events to subscribers
       if (
+        eventSessionId === null ||
         event.type === "session.updated" ||
         ws.data.subscribedSessions.size === 0 ||
         ws.data.subscribedSessions.has(eventSessionId)
@@ -482,6 +485,32 @@ export class DaemonRpcServer {
         return { ok: this.engine.shells.killProcess(params.terminalId as string) };
       case "models.list":
         return this.engine.registry.detect(Boolean(params.refresh));
+      case "providers.list": {
+        const providers = this.engine.registry.providers;
+        if (!providers) return [];
+        if (params.refresh) await providers.detectAll();
+        return providers.list();
+      }
+      case "providers.refresh": {
+        const providers = this.requireProviders();
+        await providers.detect(params.providerId as string);
+        return providers.get(params.providerId as string);
+      }
+      case "providers.install":
+        return this.requireProviders().install(params.providerId as string);
+      case "providers.cancelInstall":
+        return { ok: this.requireProviders().cancelInstall(params.providerId as string) };
+      case "providers.uninstall":
+        return this.requireProviders().uninstall(params.providerId as string);
+      case "providers.authenticate":
+        return this.requireProviders().authenticate(params.providerId as string, params.methodId as string);
+      case "permission.respond":
+        return {
+          ok: this.engine.registry.permissions.respond(
+            params.requestId as string,
+            (params.optionId as string | null) ?? null,
+          ),
+        };
       case "macros.list":
         return this.engine.listMacros({
           sessionId: params.sessionId as string | undefined,
@@ -526,6 +555,12 @@ export class DaemonRpcServer {
           }),
         };
     }
+  }
+
+  private requireProviders() {
+    const providers = this.engine.registry.providers;
+    if (!providers) throw new Error("Native agent providers are disabled in this daemon");
+    return providers;
   }
 
   async stop(): Promise<void> {

@@ -666,6 +666,8 @@ mod tests {
             supports_prompt_cache: true,
             input_modalities: Vec::new(),
             usage_limits: None,
+            placeholder: false,
+            description: None,
         }
     }
 

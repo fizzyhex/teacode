@@ -1,0 +1,255 @@
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { computeCompactDiff } from "../../tools/file-tools.ts";
+import type { CanonicalMessage, StreamChunk, StreamRequest } from "../types.ts";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+export const MCP_BASH_SERVER_PATH = resolve(__dirname, "../../tools/mcp-bash-server.ts");
+
+/**
+ * Standing instructions for vendor agents. They keep their own tools and
+ * system prompt; this only tells them what TeaCode adds on top, so it stays
+ * short and static (it is part of the cached prefix where the agent allows).
+ */
+export const NATIVE_AGENT_INSTRUCTIONS = `You are running inside TeaCode, a desktop chat client that renders your replies as Markdown.
+Keep using your own tools for files, search and shell work. TeaCode adds a \`teacode\` MCP server whose \`bash\` tool has the \`tc\` CLI on PATH for things only TeaCode can do:
+- \`tc browser <subcommand>\`: open and drive a visible browser tab (\`tc browser --help\`)
+- \`tc tab <list|focus|close>\`: manage the user's workspace tabs
+- \`tc delegate [--model <id>] [prompt]\`: run a subagent in its own tab
+- \`tc user_send <message>\` / \`tc notify <message>\`: message the user, or wake yourself from a background job
+- \`tc skill <name|list>\`: load one of the user's skills
+When you create something visual (an SVG, chart or screenshot), embed it in your reply with Markdown image syntax and an absolute path so it renders inline.`;
+
+export interface McpServerSpec {
+  name: string;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+}
+
+/** TeaCode's MCP `bash` server, bound to one TeaCode session. */
+export function teacodeMcpServer(daemonHttpUrl: string | undefined, req: StreamRequest): McpServerSpec | null {
+  if (!daemonHttpUrl || !req.sessionId) return null;
+  const env: Record<string, string> = {
+    TEACODE_DAEMON_HTTP: daemonHttpUrl,
+    TEACODE_SESSION_ID: req.sessionId,
+  };
+  if (req.subagentId) env.TEACODE_SUBAGENT_ID = req.subagentId;
+  if (req.role === "researcher") env.TEACODE_AGENT_ROLE = "researcher";
+  return {
+    name: "teacode",
+    command: process.execPath || "bun",
+    args: ["run", MCP_BASH_SERVER_PATH],
+    env,
+  };
+}
+
+/** True for TeaCode's own MCP bash tool, whose cards ShellManager already emits. */
+export function isTeacodeBashTool(name: string): boolean {
+  const lower = name.toLowerCase();
+  return (
+    lower === "mcp__teacode__bash" ||
+    lower === "teacode__bash" ||
+    lower === "teacode/bash" ||
+    lower === "teacode:bash" ||
+    lower === "mcp_teacode_bash" ||
+    (lower.includes("teacode") && lower.endsWith("bash"))
+  );
+}
+
+export function oneLine(text: string, max = 90): string {
+  const first = text.split(/\r?\n/)[0]?.trim() ?? "";
+  return first.length > max ? `${first.slice(0, max - 1)}…` : first;
+}
+
+export interface DiffSummary {
+  diff: string;
+  addedLines: number;
+  removedLines: number;
+}
+
+/** Unified diff in TeaCode's tool-card format. */
+export function buildDiff(oldText: string | null | undefined, newText: string): DiffSummary {
+  // A final newline would otherwise show up as an extra empty "+" line.
+  const lf = (s: string) => s.replace(/\r\n/g, "\n").replace(/\n$/, "");
+  const result = computeCompactDiff(lf(oldText ?? ""), lf(newText));
+  return { diff: result.diff, addedLines: result.addedLines, removedLines: result.removedLines };
+}
+
+/** Counts +/- lines of a unified diff produced by the agent. */
+export function countDiffLines(diff: string): { addedLines: number; removedLines: number } {
+  let addedLines = 0;
+  let removedLines = 0;
+  for (const line of diff.split(/\r?\n/)) {
+    if (line.startsWith("+++") || line.startsWith("---")) continue;
+    if (line.startsWith("+")) addedLines++;
+    else if (line.startsWith("-")) removedLines++;
+  }
+  return { addedLines, removedLines };
+}
+
+/**
+ * The text to send when a vendor session starts fresh but the TeaCode
+ * conversation already has history (e.g. after a daemon restart without a
+ * resumable vendor session, or after switching providers mid-chat).
+ */
+export function promptForTurn(
+  messages: CanonicalMessage[],
+  opts: { fresh: boolean; instructions?: string },
+): string {
+  const last = [...messages].reverse().find((m) => m.role === "user");
+  const latest = last && last.role === "user" ? last.content : "";
+  const parts: string[] = [];
+  if (opts.fresh && opts.instructions) {
+    parts.push(`<teacode_context>\n${opts.instructions}\n</teacode_context>`);
+  }
+  if (opts.fresh && messages.length > 1) {
+    const prior = messages
+      .slice(0, messages.lastIndexOf(last as CanonicalMessage))
+      .map((m) => {
+        if (m.role === "user") return `[User]\n${m.content}`;
+        if (m.role === "assistant") return `[Assistant]\n${m.content}`;
+        return `[Tool:${m.toolName}]\n${m.content.slice(0, 4000)}`;
+      })
+      .filter((s) => s.trim().length > 0)
+      .join("\n\n");
+    if (prior) parts.push(`<prior_conversation>\n${prior}\n</prior_conversation>`);
+  }
+  parts.push(latest);
+  return parts.join("\n\n");
+}
+
+export interface NativeSessionBinding {
+  providerId: string;
+  vendorSessionId: string;
+  cwd?: string;
+  updatedAt: string;
+}
+
+/**
+ * Remembers which vendor session (ACP session id, Claude session id, Codex
+ * thread id) backs each TeaCode session, so a daemon restart resumes the
+ * vendor's own context instead of replaying the transcript.
+ */
+export class NativeSessionBindings {
+  private cache: Record<string, NativeSessionBinding> | null = null;
+
+  constructor(private readonly file: string) {}
+
+  get(key: string, providerId: string): NativeSessionBinding | undefined {
+    const entry = this.load()[key];
+    return entry && entry.providerId === providerId ? entry : undefined;
+  }
+
+  set(key: string, binding: Omit<NativeSessionBinding, "updatedAt">): void {
+    const all = this.load();
+    all[key] = { ...binding, updatedAt: new Date().toISOString() };
+    this.save(all);
+  }
+
+  delete(key: string): void {
+    const all = this.load();
+    if (!(key in all)) return;
+    delete all[key];
+    this.save(all);
+  }
+
+  private load(): Record<string, NativeSessionBinding> {
+    if (this.cache) return this.cache;
+    try {
+      this.cache = existsSync(this.file)
+        ? (JSON.parse(readFileSync(this.file, "utf8")) as Record<string, NativeSessionBinding>)
+        : {};
+    } catch {
+      this.cache = {};
+    }
+    return this.cache;
+  }
+
+  private save(all: Record<string, NativeSessionBinding>): void {
+    this.cache = all;
+    try {
+      mkdirSync(dirname(this.file), { recursive: true });
+      writeFileSync(this.file, JSON.stringify(all, null, 2), "utf8");
+    } catch {
+      // Losing a binding only costs a transcript replay on the next turn.
+    }
+  }
+}
+
+export function defaultBindingsFile(): string {
+  return join(teacodeHome(), "native-sessions.json");
+}
+
+export function teacodeHome(): string {
+  const home = process.env.USERPROFILE || process.env.HOME || ".";
+  return process.env.TEACODE_HOME ? resolve(process.env.TEACODE_HOME) : join(home, ".teacode");
+}
+
+/**
+ * Single-consumer async queue that adapters push stream chunks into from
+ * callbacks, and `stream()` drains as an async iterable.
+ */
+export class ChunkQueue {
+  private readonly items: StreamChunk[] = [];
+  private wake: (() => void) | null = null;
+  private done = false;
+  private readonly closeHooks: Array<() => void> = [];
+
+  push(chunk: StreamChunk): void {
+    if (this.done) return;
+    this.items.push(chunk);
+    this.flush();
+  }
+
+  close(): void {
+    if (this.done) return;
+    this.done = true;
+    this.flush();
+    for (const hook of this.closeHooks.splice(0)) {
+      try {
+        hook();
+      } catch {
+        // Cleanup hooks must not break the stream.
+      }
+    }
+  }
+
+  /** Runs `hook` once the queue closes (immediately if it already has). */
+  onClose(hook: () => void): void {
+    if (this.done) hook();
+    else this.closeHooks.push(hook);
+  }
+
+  get closed(): boolean {
+    return this.done;
+  }
+
+  async *drain(): AsyncIterable<StreamChunk> {
+    while (true) {
+      while (this.items.length > 0) yield this.items.shift()!;
+      if (this.done) return;
+      await new Promise<void>((r) => {
+        this.wake = r;
+      });
+    }
+  }
+
+  private flush(): void {
+    const w = this.wake;
+    this.wake = null;
+    w?.();
+  }
+}
+
+/** Maps a provider's effort vocabulary onto TeaCode's reasoning levels. */
+export function reasoningFromVendor(value: string): "none" | "low" | "medium" | "high" | "xhigh" | null {
+  const v = value.toLowerCase().replace(/[\s_-]+/g, "");
+  if (v === "none" || v === "off" || v === "minimal" || v === "disabled") return "none";
+  if (v === "low") return "low";
+  if (v === "medium" || v === "med" || v === "default" || v === "auto") return "medium";
+  if (v === "high") return "high";
+  if (v === "xhigh" || v === "extrahigh" || v === "max" || v === "maximum" || v === "ultra") return "xhigh";
+  return null;
+}

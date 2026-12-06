@@ -1,4 +1,4 @@
-import type { MacroInfo } from "@teacode/protocol";
+import type { MacroInfo, ModelTransport } from "@teacode/protocol";
 import { tuneablesHelpNote } from "./system-prompt.ts";
 
 export type MacroInjectionScope = "once-per-compaction" | "always";
@@ -6,7 +6,7 @@ export type MacroInjectionScope = "once-per-compaction" | "always";
 export interface MacroResolveContext {
   sessionId: string;
   subagentId?: string;
-  transport?: "pi-ai" | "agy-acp";
+  transport?: ModelTransport;
 }
 
 export interface MacroDefinition {
