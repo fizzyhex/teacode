@@ -134,11 +134,15 @@ impl<T: Clone + PartialEq> Layout<T> {
         if !probe.apply_drop(tab.clone(), target, zone) {
             return false;
         }
-        // Compare what's on screen, not raw weights: re-inserting a pane where it
-        // already is rescales weights without changing any rect.
-        let (before, after) = (self.rects(), probe.rects());
-        before.len() != after.len()
-            || before.iter().zip(&after).any(|((ta, ra), (tb, rb))| ta != tb || ra.distance(*rb) > 1e-4)
+        !self.same_screen(&probe)
+    }
+
+    /// Whether two layouts put the same tabs in the same places. Compares what's
+    /// on screen, not raw weights: re-inserting a pane where it already is
+    /// rescales weights without changing any rect.
+    pub fn same_screen(&self, other: &Self) -> bool {
+        let (a, b) = (self.rects(), other.rects());
+        a.len() == b.len() && a.iter().zip(&b).all(|((ta, ra), (tb, rb))| ta == tb && ra.distance(*rb) <= 1e-4)
     }
 
     /// Moves (or brings in) `tab` next to `target`. Returns false when the drop

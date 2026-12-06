@@ -28,6 +28,10 @@ pub(super) struct Tiling {
     pub layout: Layout<ActiveTab>,
     /// The pane that has focus: its tab is `active_tab`, the one the strip highlights.
     pub focus: ActiveTab,
+    /// For a tab that took over a pane by being selected (tab key → the tab it
+    /// replaced there). Dragging that tab out to a split puts the replaced tab
+    /// back, so it tiles *beside* what you were just looking at.
+    pub displaced: HashMap<String, ActiveTab>,
 }
 
 /// Per-conversation-pane scroll state, so two tiled chats scroll independently.
@@ -103,8 +107,7 @@ impl Render for DraggedTabView {
             .font_weight(FontWeight::MEDIUM)
             .text_color(colors::TEXT_PRIMARY())
             .child(icon(self.icon, 13.5, self.color))
-            .child(div().flex_1().min_w_0().truncate().child(self.label.clone()))
-            .child(grip_dots(colors::TEXT_MUTED()));
+            .child(div().flex_1().min_w_0().truncate().child(self.label.clone()));
         drag_anchored(self.grab, anchor, chip)
     }
 }
@@ -161,14 +164,6 @@ fn glide(cur: Frac, target: Frac, dt: f32) -> (Frac, bool) {
     }
 }
 
-fn grip_dots(color: Rgba) -> impl IntoElement {
-    div()
-        .flex_shrink_0()
-        .flex()
-        .gap(px(2.5))
-        .children((0..3).map(move |_| div().size(px(3.0)).rounded_full().bg(color)))
-}
-
 fn place(rect: Frac) -> HoverDiv {
     div()
         .absolute()
@@ -219,7 +214,11 @@ impl TeaCodeApp {
         let mut tiling = self
             .tilings
             .remove(&sid)
-            .unwrap_or_else(|| Tiling { layout: Layout::single(active.clone()), focus: active.clone() });
+            .unwrap_or_else(|| Tiling {
+                layout: Layout::single(active.clone()),
+                focus: active.clone(),
+                displaced: HashMap::new(),
+            });
 
         let dead: Vec<ActiveTab> = tiling.layout.tabs().filter(|t| !self.tab_alive(t)).cloned().collect();
         let was_split = tiling.layout.is_split();
@@ -246,9 +245,14 @@ impl TeaCodeApp {
                         tiling.layout.tabs().next().cloned().unwrap()
                     };
                     tiling.layout.replace(&into, active.clone());
+                    // Chains: if `into` had itself displaced something, the
+                    // most recent predecessor is the one that comes back.
+                    tiling.displaced.insert(tab_key(&active), into);
                 }
             }
         }
+        let shown: Vec<String> = tiling.layout.tabs().map(tab_key).collect();
+        tiling.displaced.retain(|k, _| shown.contains(k));
         tiling.focus = active.clone();
         self.active_tab = Some(active.clone());
         if is_conversation(&active) {
@@ -513,7 +517,14 @@ impl TeaCodeApp {
 
     /// The drop the pointer at `p` (inside workspace bounds `b`) would make.
     fn hint_at(&self, tab: &ActiveTab, b: Bounds<Pixels>, p: Point<Pixels>) -> Option<DropHint> {
-        let layout = &self.current_tiling()?.layout;
+        let actual = &self.current_tiling()?.layout;
+        let base = self.drag_base(tab)?;
+        let layout = &base;
+        // A drop counts only if the screen would actually change.
+        let changes = |target: &ActiveTab, zone: Zone| {
+            let mut probe = base.clone();
+            probe.apply_drop(tab.clone(), target, zone) && !probe.same_screen(actual)
+        };
         let (w, h) = (f32::from(b.size.width).max(1.0), f32::from(b.size.height).max(1.0));
         let (lx, ly) = (f32::from(p.x - b.origin.x), f32::from(p.y - b.origin.y));
         let (fx, fy) = (lx / w, ly / h);
@@ -526,7 +537,7 @@ impl TeaCodeApp {
         };
         if let Some(zone) = edge {
             let target = layout.tabs().next()?.clone();
-            if layout.is_split() && layout.accepts(tab, &target, zone) {
+            if layout.is_split() && changes(&target, zone) {
                 return Some(DropHint::Tile { target, zone });
             }
         }
@@ -540,7 +551,22 @@ impl TeaCodeApp {
         } else {
             zone
         };
-        layout.accepts(tab, &target, zone).then_some(DropHint::Tile { target, zone })
+        changes(&target, zone).then_some(DropHint::Tile { target, zone })
+    }
+
+    /// The layout a drag of `tab` acts on. If `tab` took over a pane just by
+    /// being selected, that pane reverts to the tab it replaced, so dropping
+    /// `tab` on a split spot tiles it alongside the previous tab rather than
+    /// trying to move it onto itself.
+    fn drag_base(&self, tab: &ActiveTab) -> Option<Layout<ActiveTab>> {
+        let t = self.current_tiling()?;
+        let mut layout = t.layout.clone();
+        if let Some(prev) = t.displaced.get(&tab_key(tab)) {
+            if !layout.contains(prev) && self.tab_alive(prev) {
+                layout.replace(tab, prev.clone());
+            }
+        }
+        Some(layout)
     }
 
     fn on_tab_drag_move(&mut self, ev: &DragMoveEvent<DraggedTab>, cx: &mut Context<Self>) {
@@ -563,9 +589,19 @@ impl TeaCodeApp {
         let landing = self.tile_motion.borrow().preview.get(&tab_key(&drag.tab)).copied();
         self.dragging_tab = None;
         let sid = self.session_key();
-        if let (Some(DropHint::Tile { target, zone }), Some(tiling)) = (hint, self.tilings.get_mut(&sid)) {
-            let already = tiling.layout.contains(&drag.tab);
-            if tiling.layout.apply_drop(drag.tab.clone(), &target, zone) {
+        let base = self.drag_base(&drag.tab);
+        let preview = self.tile_motion.borrow().preview.clone();
+        if let (Some(DropHint::Tile { target, zone }), Some(base), Some(tiling)) =
+            (hint, base, self.tilings.get_mut(&sid))
+        {
+            let already = base.contains(&drag.tab);
+            let mut next = base;
+            if next.apply_drop(drag.tab.clone(), &target, zone) {
+                tiling.layout = next;
+                tiling.displaced.remove(&tab_key(&drag.tab));
+                if zone == Zone::Center && !already {
+                    tiling.displaced.insert(tab_key(&drag.tab), target.clone());
+                }
                 // A replaced pane leaves the screen: let it fold out.
                 let gone: Vec<ActiveTab> = std::iter::once(target.clone())
                     .filter(|t| zone == Zone::Center && !already && !tiling.layout.contains(t))
@@ -573,6 +609,15 @@ impl TeaCodeApp {
                 tiling.focus = drag.tab.clone();
                 for t in gone {
                     self.fold_pane(&sid, &t);
+                }
+                {
+                    // A pane coming back (the displaced tab) rises from its blueprint spot too.
+                    let mut m = self.tile_motion.borrow_mut();
+                    for (k, r) in preview {
+                        if !m.rects.contains_key(&k) {
+                            m.entering.insert(k, r);
+                        }
+                    }
                 }
                 if let Some(r) = landing {
                     let mut m = self.tile_motion.borrow_mut();
@@ -853,71 +898,7 @@ impl TeaCodeApp {
             .when(split, |d| d.p(px(TILE_GAP / 2.0)))
             .opacity(fade)
             .child(inner)
-            .when(split, |d| d.child(self.render_grip(tab, focused, cx)))
             .into_any_element()
-    }
-
-    /// The little handle on top of each tile: drag it to move the pane,
-    /// hover it to see what it is, click × to fold the pane back into a tab.
-    fn render_grip(&self, tab: &ActiveTab, focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let key = tab_key(tab);
-        let group = SharedString::from(format!("grip-g-{key}"));
-        let (ic, color, label) = self.tab_face(tab);
-        let untile_tab = tab.clone();
-        let handle = div()
-            .id(SharedString::from(format!("grip-{key}")))
-            .group(group.clone())
-            .h(px(14.0))
-            .px(px(7.0))
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .rounded_full()
-            .cursor_grab()
-            .bg(if focused { tint(colors::ACCENT_LEAF(), 0.10) } else { tint(colors::BG_ACTIVE(), 0.9) })
-            .border_1()
-            .border_color(if focused { tint(colors::ACCENT_LEAF(), 0.28) } else { colors::BORDER_SUBTLE() })
-            .hover(|s| s.h(px(22.0)).bg(colors::BG_POPOVER()).border_color(colors::BORDER_STRONG()).shadow(float_shadow()))
-            .child(grip_dots(if focused { tint(colors::ACCENT_LEAF(), 0.75) } else { colors::TEXT_MUTED() }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .max_w(px(0.0))
-                    .overflow_hidden()
-                    .opacity(0.0)
-                    .group_hover(group.clone(), |s| s.max_w(px(220.0)).opacity(1.0))
-                    .child(icon(ic, 11.5, color))
-                    .child(div().text_size(px(11.0)).text_color(colors::TEXT_SECONDARY()).truncate().child(label))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("grip-x-{key}")))
-                            .size(px(16.0))
-                            .rounded(px(4.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(|s| s.bg(colors::BG_HOVER()))
-                            .tooltip(tooltip("Fold back into a tab", None))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                this.untile(untile_tab.clone(), cx);
-                                cx.stop_propagation();
-                            }))
-                            .child(icon(Icon::X, 10.0, colors::TEXT_MUTED())),
-                    ),
-            );
-        let handle = self.draggable(handle, tab, cx);
-        div()
-            .absolute()
-            .top(px(0.0))
-            .left_0()
-            .right_0()
-            .h(px(24.0))
-            .flex()
-            .justify_center()
-            .child(handle)
     }
 
     fn render_divider(&self, d: Divider, f: Frac, cx: &mut Context<Self>) -> AnyElement {
@@ -970,7 +951,10 @@ impl TeaCodeApp {
         let mut landing_from: Option<Frac> = None;
         match &self.drop_hint {
             Some(DropHint::Tile { target, zone }) => {
-                landing_from = layout.rect_of(target);
+                if let Some(base) = self.drag_base(&tab) {
+                    predicted = base;
+                }
+                landing_from = predicted.rect_of(target);
                 if matches!(zone, Zone::EdgeLeft) {
                     landing_from = Some(Frac { x: 0.0, y: 0.0, w: 0.0, h: 1.0 });
                 } else if matches!(zone, Zone::EdgeRight) {
