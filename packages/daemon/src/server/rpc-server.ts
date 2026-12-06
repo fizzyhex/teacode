@@ -7,6 +7,14 @@ import {
   type RpcResponse,
 } from "@teacode/protocol";
 import type { SessionEngine } from "../engine/session-engine.ts";
+import {
+  gitCreateBranch,
+  gitCreateWorktree,
+  gitRemoveWorktree,
+  gitStatus,
+  gitSwitch,
+} from "../git/git.ts";
+import { resolveCwd } from "../storage/paths.ts";
 
 interface ClientState {
   subscribedSessions: Set<string>;
@@ -521,6 +529,32 @@ export class DaemonRpcServer {
           sessionId: params.sessionId as string | undefined,
           cwd: params.cwd as string | undefined,
         });
+      case "git.status": {
+        const cwd = (params.cwd as string | null | undefined) ?? null;
+        return gitStatus(cwd, resolveCwd(cwd));
+      }
+      case "git.switch": {
+        const cwd = (params.cwd as string | null | undefined) ?? null;
+        await gitSwitch(resolveCwd(cwd), params.branch as string);
+        return gitStatus(cwd, resolveCwd(cwd));
+      }
+      case "git.createBranch": {
+        const cwd = (params.cwd as string | null | undefined) ?? null;
+        await gitCreateBranch(resolveCwd(cwd), params.branch as string, params.base as string | null);
+        return gitStatus(cwd, resolveCwd(cwd));
+      }
+      case "git.createWorktree":
+        return gitCreateWorktree({
+          cwd: resolveCwd(params.cwd as string | null | undefined),
+          branch: params.branch as string,
+          base: params.base as string | null | undefined,
+          path: params.path as string | null | undefined,
+        });
+      case "git.removeWorktree": {
+        const cwd = (params.cwd as string | null | undefined) ?? null;
+        await gitRemoveWorktree(resolveCwd(cwd), params.path as string, Boolean(params.force));
+        return gitStatus(cwd, resolveCwd(cwd));
+      }
       case "compaction.run":
         return this.engine.compactSession(
           params.sessionId as string,

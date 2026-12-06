@@ -807,3 +807,65 @@ pub enum DaemonEvent {
         tab_id: Option<String>,
     },
 }
+
+// ---------------------------------------------------------------------------
+// Git (branch / worktree switcher)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitWorktree {
+    pub path: String,
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub head: String,
+    #[serde(default)]
+    pub is_main: bool,
+    #[serde(default)]
+    pub is_current: bool,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub prunable: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitBranch {
+    pub name: String,
+    #[serde(default)]
+    pub is_current: bool,
+    pub worktree_path: Option<String>,
+    pub upstream: Option<String>,
+    #[serde(default)]
+    pub committed_at: i64,
+    #[serde(default)]
+    pub subject: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitStatus {
+    pub cwd: Option<String>,
+    pub is_repo: bool,
+    pub root: Option<String>,
+    #[serde(default)]
+    pub prefix: String,
+    pub main_root: Option<String>,
+    #[serde(default)]
+    pub is_linked_worktree: bool,
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub head: String,
+    pub upstream: Option<String>,
+    #[serde(default)]
+    pub ahead: u32,
+    #[serde(default)]
+    pub behind: u32,
+    #[serde(default)]
+    pub dirty: u32,
+    #[serde(default)]
+    pub worktrees: Vec<GitWorktree>,
+    #[serde(default)]
+    pub branches: Vec<GitBranch>,
+}
