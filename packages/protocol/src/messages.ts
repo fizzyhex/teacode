@@ -104,7 +104,7 @@ export const ProviderStatusSchema = z.enum([
 ]);
 export type ProviderStatus = z.infer<typeof ProviderStatusSchema>;
 
-export const ProviderInstallKindSchema = z.enum(["npm", "github-release", "script"]);
+export const ProviderInstallKindSchema = z.enum(["npm", "script"]);
 export type ProviderInstallKind = z.infer<typeof ProviderInstallKindSchema>;
 
 export const ProviderInstallPhaseSchema = z.enum([
@@ -142,8 +142,8 @@ export const ProviderInstallOptionSchema = z.object({
   kind: ProviderInstallKindSchema,
   /** Human summary, e.g. "npm · @openai/codex" or "Official installer". */
   label: z.string(),
-  /** Where it lands: TeaCode's managed folder, or a global install. */
-  scope: z.enum(["managed", "global"]),
+  /** Installs and updates go where the user's own terminal finds them. */
+  update: z.boolean().default(false),
   /** The command it runs, for display. */
   command: z.string().optional(),
   /** Unmet prerequisite, e.g. "Node.js 22+". The install button is disabled while set. */
@@ -183,7 +183,8 @@ export const ProviderInfoSchema = z.object({
   minVersion: z.string().optional(),
   latestVersion: z.string().optional(),
   binaryPath: z.string().optional(),
-  source: z.enum(["managed", "external"]).optional(),
+  /** How the installed copy got there: npm, the vendor installer, or another package manager (named). */
+  origin: z.string().optional(),
   install: ProviderInstallOptionSchema.optional(),
   login: ProviderLoginSchema.optional(),
   authMethods: z.array(ProviderAuthMethodSchema).optional(),
@@ -529,9 +530,6 @@ export const RpcMethods = {
     providerId: z.string(),
   }),
   "providers.cancelInstall": z.object({
-    providerId: z.string(),
-  }),
-  "providers.uninstall": z.object({
     providerId: z.string(),
   }),
   "providers.authenticate": z.object({

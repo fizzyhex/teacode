@@ -470,7 +470,9 @@ impl ProviderInstallProgress {
 pub struct ProviderInstallOption {
     pub kind: String,
     pub label: String,
-    pub scope: String,
+    /// Replaces an existing copy in place rather than installing a first one.
+    #[serde(default)]
+    pub update: bool,
     #[serde(default)]
     pub command: Option<String>,
     #[serde(default)]
@@ -519,7 +521,7 @@ pub struct ProviderInfo {
     #[serde(default)]
     pub binary_path: Option<String>,
     #[serde(default)]
-    pub source: Option<String>,
+    pub origin: Option<String>,
     #[serde(default)]
     pub install: Option<ProviderInstallOption>,
     #[serde(default)]

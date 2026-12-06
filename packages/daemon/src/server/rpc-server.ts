@@ -500,8 +500,6 @@ export class DaemonRpcServer {
         return this.requireProviders().install(params.providerId as string);
       case "providers.cancelInstall":
         return { ok: this.requireProviders().cancelInstall(params.providerId as string) };
-      case "providers.uninstall":
-        return this.requireProviders().uninstall(params.providerId as string);
       case "providers.authenticate":
         return this.requireProviders().authenticate(params.providerId as string, params.methodId as string);
       case "permission.respond":

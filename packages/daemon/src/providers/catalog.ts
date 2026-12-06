@@ -15,7 +15,7 @@ export type PlatformKey = string;
 export type InstallSpec =
   | {
       kind: "npm";
-      /** Package to install into TeaCode's managed folder. */
+      /** Package installed globally with `npm install -g`, as the vendor documents. */
       package: string;
       /** Executable name from the package's `bin` map. */
       bin: string;
@@ -25,19 +25,13 @@ export type InstallSpec =
       platforms?: PlatformKey[];
     }
   | {
-      kind: "github-release";
-      repo: string;
-      /** Release asset per platform (exact name). */
-      assets: Record<PlatformKey, string>;
-      /** Path of the executable inside the extracted archive (without `.exe`). */
-      bin: string;
-    }
-  | {
       kind: "script";
       /** POSIX one-liner piped to a shell. */
       posix?: string;
       /** PowerShell script URL for `irm <url> | iex`. */
       windows?: string;
+      /** Extra environment, e.g. to skip an installer's interactive setup. */
+      env?: Record<string, string>;
     };
 
 export interface ProviderSpec {
@@ -63,7 +57,7 @@ export interface ProviderSpec {
   versionArgs?: string[];
   env?: Record<string, string>;
   minVersion?: string;
-  /** Install methods in order of preference; the first usable one is offered. */
+  /** Global install methods in order of preference; the first usable one is offered. */
   install: InstallSpec[];
   /** Interactive sign-in command (run in a TeaCode terminal tab). */
   login?: { argv: string[]; hint?: string };
@@ -95,8 +89,9 @@ export const PROVIDER_CATALOG: ProviderSpec[] = [
     binaries: ["claude"],
     searchPaths: [`${HOME}/.local/bin`, `${HOME}/.claude/local`],
     install: [
-      { kind: "npm", package: "@anthropic-ai/claude-code", bin: "claude" },
+      // Anthropic recommends the native installer (it keeps itself updated); npm is the fallback.
       { kind: "script", posix: "curl -fsSL https://claude.ai/install.sh | bash", windows: "https://claude.ai/install.ps1" },
+      { kind: "npm", package: "@anthropic-ai/claude-code", bin: "claude" },
     ],
     login: { argv: ["claude", "auth", "login"], hint: "Opens your browser to sign in with Claude." },
     contextWindow: 200_000,
@@ -231,16 +226,11 @@ export const PROVIDER_CATALOG: ProviderSpec[] = [
     minVersion: "1.42.0",
     install: [
       {
-        kind: "github-release",
-        repo: "block/goose",
-        bin: "goose",
-        assets: {
-          "win32-x64": "goose-x86_64-pc-windows-msvc.zip",
-          "darwin-arm64": "goose-aarch64-apple-darwin.tar.gz",
-          "darwin-x64": "goose-x86_64-apple-darwin.tar.gz",
-          "linux-x64": "goose-x86_64-unknown-linux-gnu.tar.gz",
-          "linux-arm64": "goose-aarch64-unknown-linux-gnu.tar.gz",
-        },
+        kind: "script",
+        posix: "curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | bash",
+        windows: "https://raw.githubusercontent.com/aaif-goose/goose/main/download_cli.ps1",
+        // Sign-in happens in TeaCode's setup card, not mid-install.
+        env: { CONFIGURE: "false" },
       },
     ],
     login: { argv: ["goose", "configure"], hint: "Choose a model provider and enter its key." },

@@ -10,6 +10,8 @@ import { ChunkQueue, NativeSessionBindings, promptForTurn, reasoningFromVendor }
 import { PermissionBroker, standardPermissionOptions } from "../models/native/permissions.ts";
 import type { StreamChunk, StreamRequest } from "../models/types.ts";
 import { currentPlatformKey, getProviderSpec, PROVIDER_CATALOG, type ProviderSpec } from "../providers/catalog.ts";
+import { installForOrigin, installOrigin } from "../providers/installers.ts";
+import { pickNewest } from "../providers/manager.ts";
 import { compareVersions, parseVersion } from "../providers/platform.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "teacode-native-"));
@@ -40,6 +42,38 @@ describe("provider catalog", () => {
 
   test("platform key looks like os-arch", () => {
     expect(currentPlatformKey()).toMatch(/^(win32|darwin|linux)-(x64|arm64)$/);
+  });
+});
+
+describe("one copy per CLI", () => {
+  const win = process.platform === "win32";
+  const npmBin = win ? String.raw`C:\Users\me\AppData\Roaming\npm` : "/usr/local/bin";
+  const inNpm = win ? String.raw`C:\Users\me\AppData\Roaming\npm\codex.cmd` : `${npmBin}/codex`;
+
+  test("classifies where a copy came from", () => {
+    expect(installOrigin(inNpm, spec("codex"), npmBin)).toBe("npm");
+    expect(installOrigin("/opt/homebrew/bin/codex", spec("codex"), npmBin)).toBe("Homebrew");
+    expect(installOrigin(String.raw`C:\Users\me\scoop\shims\goose.exe`, spec("goose"))).toBe("Scoop");
+    expect(installOrigin("/home/me/.local/bin/claude", spec("claude-code"), npmBin)).toBe("installer");
+    // npm-only provider found somewhere unknown: TeaCode can't update it in place.
+    expect(installOrigin("/srv/tools/copilot", spec("copilot"), npmBin)).toBe("its package manager");
+  });
+
+  test("updates use the method that made the copy", () => {
+    expect(installForOrigin(spec("codex"), "npm")?.kind).toBe("npm");
+    expect(installForOrigin(spec("claude-code"), "installer")?.kind).toBe("script");
+    expect(installForOrigin(spec("codex"), "Homebrew")).toBeUndefined();
+  });
+
+  test("drives the newest copy, PATH order breaking ties", () => {
+    expect(pickNewest([{ path: "a", version: "0.98.0" }, { path: "b", version: "0.121.0" }])?.path).toBe("b");
+    expect(pickNewest([{ path: "a", version: "1.0.0" }, { path: "b", version: "1.0.0" }])?.path).toBe("a");
+    expect(pickNewest([{ path: "a" }, { path: "b", version: "1.0.0" }])?.path).toBe("b");
+    expect(pickNewest([])).toBeNull();
+  });
+
+  test("no provider installs into a private folder", () => {
+    for (const p of PROVIDER_CATALOG) for (const i of p.install) expect(["npm", "script"]).toContain(i.kind);
   });
 });
 

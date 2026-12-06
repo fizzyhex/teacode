@@ -21,22 +21,24 @@ import type { ModelProviderAdapter } from "../models/types.ts";
 import { PROVIDER_CATALOG, currentPlatformKey, type InstallSpec, type ProviderSpec } from "./catalog.ts";
 import {
   InstallCancelledError,
-  managedNpmBinary,
-  managedReleaseBinary,
+  installForOrigin,
+  installOrigin,
+  npmGlobal,
   npmLatestVersion,
-  removeManagedInstall,
+  resetNpmGlobalCache,
   runInstall,
   scriptArgv,
   scriptDisplay,
 } from "./installers.ts";
 import {
   compareVersions,
+  expandHome,
   findInFolders,
   nodeVersion,
   readVersion,
   refreshSystemPath,
   resetNodeVersionCache,
-  whichBinary,
+  whichAll,
 } from "./platform.ts";
 
 const PROBE_TIMEOUT_MS = 60_000;
@@ -48,7 +50,8 @@ interface ProviderState {
   status: ProviderStatus;
   statusDetail?: string;
   binaryPath?: string;
-  source?: "managed" | "external";
+  /** How the found copy was installed (see `installOrigin`). */
+  origin?: string;
   version?: string;
   latestVersion?: string;
   latestCheckedAt?: number;
@@ -179,23 +182,29 @@ export class ProviderManager {
     return state.detecting;
   }
 
-  private locate(spec: ProviderSpec): { path: string; source: "managed" | "external" } | null {
-    for (const name of spec.binaries) {
-      const hit = whichBinary(name);
-      if (hit) return { path: hit, source: "external" };
-    }
-    const fromFolders = spec.searchPaths ? findInFolders(spec.binaries, spec.searchPaths) : null;
-    if (fromFolders) return { path: fromFolders, source: "external" };
-    for (const install of spec.install) {
-      const managed =
-        install.kind === "npm"
-          ? managedNpmBinary(spec.id, install.bin)
-          : install.kind === "github-release"
-            ? managedReleaseBinary(spec.id, install.bin)
-            : null;
-      if (managed) return { path: managed, source: "managed" };
-    }
-    return null;
+  /** Every copy of the CLI: PATH first (in order), then vendor folders. */
+  private candidates(spec: ProviderSpec): string[] {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const add = (p: string | null) => {
+      if (!p) return;
+      const key = process.platform === "win32" ? p.toLowerCase() : p;
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push(p);
+    };
+    for (const name of spec.binaries) for (const hit of whichAll(name)) add(hit);
+    for (const folder of spec.searchPaths ?? []) add(findInFolders(spec.binaries, [expandHome(folder)]));
+    return out;
+  }
+
+  /** The copy to drive: the newest one, so an update never loses to a stale copy earlier on PATH. */
+  private async locate(spec: ProviderSpec): Promise<{ path: string; version?: string } | null> {
+    const paths = this.candidates(spec);
+    if (paths.length === 0) return null;
+    if (paths.length === 1) return { path: paths[0]!, version: await readVersion(paths[0]!, spec.versionArgs) };
+    const found = await Promise.all(paths.map(async (path) => ({ path, version: await readVersion(path, spec.versionArgs) })));
+    return pickNewest(found);
   }
 
   private async runDetect(state: ProviderState): Promise<void> {
@@ -208,10 +217,10 @@ export class ProviderManager {
       this.emitProvider(state);
     }
 
-    const found = this.locate(spec);
+    const found = await this.locate(spec);
     if (!found) {
       state.binaryPath = undefined;
-      state.source = undefined;
+      state.origin = undefined;
       state.version = undefined;
       state.models = [];
       state.status = state.install ? "not_installed" : "unsupported";
@@ -220,14 +229,18 @@ export class ProviderManager {
       return;
     }
     state.binaryPath = found.path;
-    state.source = found.source;
-    state.version = await readVersion(found.path, spec.versionArgs);
+    state.version = found.version;
+    state.origin = installOrigin(found.path, spec, (await npmGlobal())?.binDir);
+    // Updates replace this copy, however it was installed.
+    state.install = await this.pickInstall(spec, state.origin);
     this.agents.get(spec.id)?.setLaunch({ binaryPath: found.path, args: spec.acpArgs ?? [], env: spec.env });
 
     if (spec.minVersion && state.version && compareVersions(state.version, spec.minVersion) < 0) {
       state.models = [];
       state.status = "outdated";
-      state.statusDetail = `Version ${state.version} is older than ${spec.minVersion}, the first with chat support`;
+      state.statusDetail = state.install
+        ? `Version ${state.version} is older than ${spec.minVersion}, the first with chat support`
+        : `Version ${state.version} is older than ${spec.minVersion}. It was installed with ${state.origin}; update it there, then check again`;
       this.finishDetect(state, beforeModels);
       return;
     }
@@ -295,7 +308,7 @@ export class ProviderManager {
   }
 
   private async checkLatest(state: ProviderState): Promise<void> {
-    if (state.source !== "managed") return;
+    if (state.origin !== "npm") return;
     const npm = state.spec.install.find((i) => i.kind === "npm");
     if (!npm || npm.kind !== "npm") return;
     if (state.latestCheckedAt && Date.now() - state.latestCheckedAt < LATEST_CHECK_TTL_MS) return;
@@ -311,39 +324,45 @@ export class ProviderManager {
     }
   }
 
-  private async pickInstall(spec: ProviderSpec): Promise<{ spec: InstallSpec; option: ProviderInstallOption } | undefined> {
+  /**
+   * The install to offer. With an existing copy (`origin`), only the method
+   * that replaces it in place, so there is never a second copy; otherwise the
+   * first global method that works here.
+   */
+  private async pickInstall(
+    spec: ProviderSpec,
+    origin?: string,
+  ): Promise<{ spec: InstallSpec; option: ProviderInstallOption } | undefined> {
+    const candidates = origin ? [installForOrigin(spec, origin)].filter((i): i is InstallSpec => !!i) : spec.install;
     let blocked: { spec: InstallSpec; option: ProviderInstallOption } | undefined;
-    for (const install of spec.install) {
+    for (const install of candidates) {
       if (install.kind === "npm") {
         if (install.platforms && !install.platforms.includes(currentPlatformKey())) continue;
         const option: ProviderInstallOption = {
           kind: "npm",
           label: `npm · ${install.package}`,
-          scope: "managed",
-          command: `bun add ${install.package}`,
+          update: Boolean(origin),
+          command: `npm install -g ${install.package}`,
         };
-        if (install.node) {
-          const node = await nodeVersion();
-          if (!node || compareVersions(node, install.node) < 0) {
-            option.blockedBy = `Node.js ${install.node}+${node ? ` (found ${node})` : ""}`;
-            blocked ??= { spec: install, option };
-            continue;
-          }
+        const npm = await npmGlobal();
+        const node = await nodeVersion();
+        if (!npm || !node) {
+          option.blockedBy = `Node.js${install.node ? ` ${install.node}+` : ""} with npm`;
+        } else if (install.node && compareVersions(node, install.node) < 0) {
+          option.blockedBy = `Node.js ${install.node}+ (found ${node})`;
+        } else if (!npm.writable) {
+          option.blockedBy = `write access to npm's global folder (${npm.prefix})`;
+        }
+        if (option.blockedBy) {
+          blocked ??= { spec: install, option };
+          continue;
         }
         return { spec: install, option };
-      }
-      if (install.kind === "github-release") {
-        const asset = install.assets[currentPlatformKey()];
-        if (!asset) continue;
-        return {
-          spec: install,
-          option: { kind: "github-release", label: `GitHub release · ${install.repo}`, scope: "managed", command: asset },
-        };
       }
       if (scriptArgv(install)) {
         return {
           spec: install,
-          option: { kind: "script", label: "Official installer", scope: "global", command: scriptDisplay(install) },
+          option: { kind: "script", label: "Official installer", update: Boolean(origin), command: scriptDisplay(install) },
         };
       }
     }
@@ -351,13 +370,13 @@ export class ProviderManager {
   }
 
   // ---------------------------------------------------------------------------
-  // Install / remove / sign in
+  // Install / sign in
   // ---------------------------------------------------------------------------
 
   async install(id: string): Promise<ProviderInfo> {
     const state = this.mustState(id);
     if (state.status === "installing") return this.info(state);
-    state.install = await this.pickInstall(state.spec);
+    state.install = await this.pickInstall(state.spec, state.binaryPath ? state.origin : undefined);
     if (!state.install) throw new Error(`${state.spec.displayName} can't be installed on ${currentPlatformKey()}`);
     if (state.install.option.blockedBy) throw new Error(`${state.spec.displayName} needs ${state.install.option.blockedBy}`);
 
@@ -409,6 +428,7 @@ export class ProviderManager {
       } finally {
         state.installAbort = undefined;
         resetNodeVersionCache();
+        resetNpmGlobalCache();
       }
     })();
     return this.info(state);
@@ -419,19 +439,6 @@ export class ProviderManager {
     if (!state.installAbort) return false;
     state.installAbort.abort();
     return true;
-  }
-
-  async uninstall(id: string): Promise<ProviderInfo> {
-    const state = this.mustState(id);
-    if (state.source !== "managed") {
-      throw new Error(`${state.spec.displayName} was installed outside TeaCode; remove it with its own uninstaller.`);
-    }
-    this.agents.get(id)?.stop();
-    this.agents.delete(id);
-    await removeManagedInstall(id);
-    state.progress = undefined;
-    await this.detect(id);
-    return this.info(state);
   }
 
   /** Signs in through an ACP auth method the agent advertised (e.g. "Log in with Google"). */
@@ -571,7 +578,7 @@ export class ProviderManager {
       latestVersion:
         state.latestVersion && state.version && compareVersions(state.latestVersion, state.version) > 0 ? state.latestVersion : undefined,
       binaryPath: state.binaryPath,
-      source: state.source,
+      origin: state.origin,
       install: state.install?.option,
       login: state.binaryPath ? this.loginFor(state) : undefined,
       authMethods: state.authMethods.length > 0 ? state.authMethods : undefined,
@@ -621,4 +628,17 @@ export class ProviderManager {
     this.modelListeners.add(listener);
     return () => this.modelListeners.delete(listener);
   }
+}
+
+/** Newest copy that reports a version (PATH order breaks ties); else the first found. */
+export function pickNewest(found: Array<{ path: string; version?: string }>): { path: string; version?: string } | null {
+  let best: { path: string; version?: string } | null = null;
+  for (const f of found) {
+    if (!best) {
+      best = f;
+      continue;
+    }
+    if (f.version && (!best.version || compareVersions(f.version, best.version) > 0)) best = f;
+  }
+  return best;
 }

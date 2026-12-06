@@ -1,18 +1,12 @@
 import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
-import { teacodeHome } from "../models/native/common.ts";
 
 const IS_WINDOWS = process.platform === "win32";
 const WINDOWS_EXTS = [".exe", ".cmd", ".bat", ".ps1", ""];
 
 export function expandHome(p: string): string {
   return p === "~" || p.startsWith("~/") || p.startsWith("~\\") ? join(homedir(), p.slice(1)) : p;
-}
-
-/** Root for TeaCode-managed provider installs: `~/.teacode/providers/<id>`. */
-export function managedProviderDir(providerId: string): string {
-  return join(teacodeHome(), "providers", providerId);
 }
 
 let extraPath: string[] = [];
@@ -74,6 +68,22 @@ export function whichBinary(name: string): string | null {
     if (hit) return hit;
   }
   return null;
+}
+
+/** Every copy of `name` on PATH (plus recent installer additions), in PATH order. */
+export function whichAll(name: string): string[] {
+  const dirs = [...(process.env.PATH ?? "").split(delimiter), ...extraPath].filter(Boolean);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const dir of dirs) {
+    const hit = findIn(dir, name);
+    if (!hit) continue;
+    const key = IS_WINDOWS ? hit.toLowerCase() : hit;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(hit);
+  }
+  return out;
 }
 
 /** Looks for one of `names` in explicit folders (vendor install locations). */

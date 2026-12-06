@@ -1,11 +1,19 @@
-import { createWriteStream, existsSync } from "node:fs";
-import { mkdir, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
-import { randomBytes } from "node:crypto";
-import { dirname, join } from "node:path";
+import { accessSync, constants as fsConstants, existsSync } from "node:fs";
+import { mkdtemp, readdir, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ProviderInstallPhase } from "@teacode/protocol";
 import type { InstallSpec, ProviderSpec } from "./catalog.ts";
-import { currentPlatformKey } from "./catalog.ts";
-import { managedProviderDir, readVersion, refreshSystemPath } from "./platform.ts";
+import { readVersion, refreshSystemPath, whichBinary } from "./platform.ts";
+
+/**
+ * Installs vendor CLIs where the user's own terminal finds them: `npm
+ * install -g` (honouring their npm prefix) or the vendor's official installer.
+ * There is one copy of each CLI, shared by TeaCode and the shell, and updates
+ * replace that copy in place.
+ */
+
+const IS_WINDOWS = process.platform === "win32";
 
 export interface InstallUpdate {
   phase?: ProviderInstallPhase;
@@ -22,7 +30,7 @@ export interface InstallReporter {
 }
 
 export interface InstallOutcome {
-  /** Where the managed binary landed; global installs are found by detection. */
+  /** Where the CLI landed, when the installer can tell; otherwise detection finds it. */
   binaryPath?: string;
   version?: string;
 }
@@ -35,7 +43,7 @@ export class InstallCancelledError extends Error {
 
 const ANSI_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007]*\u0007/g;
 
-/** Feeds a child's output to `log` line by line, stripping colours and spinners. */
+/** Feeds a child's output to `onLine` line by line, stripping colours and spinners. */
 async function pipeLines(stream: ReadableStream<Uint8Array>, onLine: (line: string) => void): Promise<void> {
   const reader = stream.getReader();
   const decoder = new TextDecoder();
@@ -77,6 +85,15 @@ async function dirSize(dir: string): Promise<number> {
   return total;
 }
 
+/** Kills a process and everything it started (npm runs node, installers run curl…). */
+function killTree(proc: { pid: number; kill(): void }): void {
+  if (IS_WINDOWS) {
+    Bun.spawn(["taskkill", "/pid", String(proc.pid), "/T", "/F"], { stdout: "ignore", stderr: "ignore", windowsHide: true });
+  } else {
+    proc.kill();
+  }
+}
+
 function npmUrl(pkg: string, version = "latest"): string {
   return `https://registry.npmjs.org/${pkg.replace("/", "%2f")}/${version}`;
 }
@@ -87,7 +104,7 @@ async function fetchJson(url: string, signal: AbortSignal): Promise<Record<strin
   return (await res.json()) as Record<string, unknown>;
 }
 
-function matchesPlatform(meta: Record<string, unknown>): boolean {
+export function matchesPlatform(meta: Record<string, unknown>): boolean {
   const os = meta.os as string[] | undefined;
   const cpu = meta.cpu as string[] | undefined;
   // npm semantics: an empty list allows all; `!x` entries exclude; plain entries allow-list.
@@ -100,255 +117,217 @@ function matchesPlatform(meta: Record<string, unknown>): boolean {
   return allows(os, process.platform) && allows(cpu, process.arch);
 }
 
-/** Latest published version of an npm package (for update checks). */
+/** Latest published version of an npm package (for update hints). */
 export async function npmLatestVersion(pkg: string, signal: AbortSignal): Promise<string | undefined> {
   const meta = await fetchJson(npmUrl(pkg), signal);
   return typeof meta.version === "string" ? meta.version : undefined;
 }
 
-/** Swaps a finished staging folder into place, keeping the old one until the move succeeds. */
-async function promote(staging: string, finalDir: string): Promise<void> {
-  await mkdir(dirname(finalDir), { recursive: true });
-  let old: string | null = null;
-  if (existsSync(finalDir)) {
-    old = `${finalDir}.old-${randomBytes(4).toString("hex")}`;
-    await rename(finalDir, old);
-  }
+// ---------------------------------------------------------------------------
+// npm's global location
+// ---------------------------------------------------------------------------
+
+export interface NpmGlobal {
+  npm: string;
+  prefix: string;
+  /** Where `npm i -g` puts executables (on PATH for a working npm setup). */
+  binDir: string;
+  /** Whether this user can install there without elevation. */
+  writable: boolean;
+}
+
+let npmGlobalCache: Promise<NpmGlobal | null> | null = null;
+
+function npmArgv(npm: string, args: string[]): string[] {
+  // npm is a .cmd shim on Windows, which CreateProcess can't run directly.
+  return IS_WINDOWS ? ["cmd.exe", "/d", "/c", npm, ...args] : [npm, ...args];
+}
+
+function canWrite(dir: string): boolean {
   try {
-    await rename(staging, finalDir);
-  } catch (err) {
-    if (old) await rename(old, finalDir).catch(() => {});
-    throw err;
+    accessSync(dir, fsConstants.W_OK);
+    return true;
+  } catch {
+    return false;
   }
-  if (old) await rm(old, { recursive: true, force: true }).catch(() => {});
+}
+
+/** Finds npm and its global prefix (cached; reset after installs that may add Node). */
+export function npmGlobal(): Promise<NpmGlobal | null> {
+  npmGlobalCache ??= (async () => {
+    const npm = whichBinary("npm");
+    if (!npm) return null;
+    try {
+      const proc = Bun.spawn(npmArgv(npm, ["prefix", "-g"]), { stdout: "pipe", stderr: "ignore", stdin: "ignore", windowsHide: true });
+      const timer = setTimeout(() => killTree(proc), 15_000);
+      const prefix = (await new Response(proc.stdout).text()).trim().split(/\r?\n/).pop()?.trim() ?? "";
+      await proc.exited;
+      clearTimeout(timer);
+      if (!prefix) return null;
+      const binDir = IS_WINDOWS ? prefix : join(prefix, "bin");
+      const libDir = IS_WINDOWS ? prefix : join(prefix, "lib", "node_modules");
+      return { npm, prefix, binDir, writable: canWrite(existsSync(libDir) ? libDir : prefix) };
+    } catch {
+      return null;
+    }
+  })();
+  return npmGlobalCache;
+}
+
+export function resetNpmGlobalCache(): void {
+  npmGlobalCache = null;
 }
 
 function findBinIn(dir: string, bin: string): string | null {
-  const names = process.platform === "win32" ? [`${bin}.exe`, `${bin}.cmd`, `${bin}.bunx`, bin] : [bin];
+  const names = IS_WINDOWS ? [`${bin}.exe`, `${bin}.cmd`, bin] : [bin];
   for (const n of names) {
     const p = join(dir, n);
-    if (existsSync(p)) return p.endsWith(".bunx") ? p.replace(/\.bunx$/, ".exe") : p;
+    if (existsSync(p)) return p;
   }
   return null;
 }
 
-async function findFileRecursive(dir: string, names: string[], depth = 4): Promise<string | null> {
-  if (depth < 0) return null;
-  let entries: Array<{ name: string; isDirectory(): boolean; isFile(): boolean }>;
+// ---------------------------------------------------------------------------
+// Where an existing copy came from
+// ---------------------------------------------------------------------------
+
+/**
+ * How an installed CLI got there, so updates replace it in place:
+ * - `npm`: npm's global bin folder, so run `npm install -g` again.
+ * - `installer`: the vendor installer's location, so run that installer again.
+ * - anything else names the package manager the user updates it with.
+ */
+export type InstallOrigin = string;
+
+const PACKAGE_MANAGERS: Array<[RegExp, string]> = [
+  [/[\\/](homebrew|cellar|linuxbrew)[\\/]/i, "Homebrew"],
+  [/[\\/]scoop[\\/]/i, "Scoop"],
+  [/[\\/]winget[\\/]/i, "WinGet"],
+  [/[\\/]chocolatey[\\/]/i, "Chocolatey"],
+  [/[\\/]\.volta[\\/]/i, "Volta"],
+  [/[\\/](pnpm|\.pnpm-global)[\\/]/i, "pnpm"],
+  [/[\\/]\.bun[\\/]bin[\\/]/i, "Bun"],
+  [/[\\/]\.yarn[\\/]bin[\\/]/i, "Yarn"],
+  [/[\\/]\.nix-profile[\\/]|^\/nix\//i, "Nix"],
+  [/[\\/]\.cargo[\\/]bin[\\/]/i, "Cargo"],
+];
+
+function isUnder(path: string, dir: string): boolean {
+  const norm = (p: string) => {
+    const s = p.replace(/\\/g, "/").replace(/\/+$/, "");
+    return IS_WINDOWS ? s.toLowerCase() : s;
+  };
+  return norm(path).startsWith(`${norm(dir)}/`);
+}
+
+/** Classifies `binaryPath` (pure; `npmBinDir` comes from `npmGlobal()`). */
+export function installOrigin(binaryPath: string, spec: ProviderSpec, npmBinDir?: string): InstallOrigin {
+  if (npmBinDir && isUnder(binaryPath, npmBinDir)) return "npm";
+  for (const [re, name] of PACKAGE_MANAGERS) if (re.test(binaryPath)) return name;
+  if (spec.install.some((i) => i.kind === "script")) return "installer";
+  return "its package manager";
+}
+
+/** The install method that replaces a copy of the given origin, if TeaCode can run it. */
+export function installForOrigin(spec: ProviderSpec, origin: InstallOrigin): InstallSpec | undefined {
+  if (origin === "npm") return spec.install.find((i) => i.kind === "npm");
+  if (origin === "installer") return spec.install.find((i) => i.kind === "script" && scriptArgv(i) !== null);
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Installers
+// ---------------------------------------------------------------------------
+
+/** Compressed size of a package tarball, from the registry's Content-Length. */
+async function tarballSize(meta: Record<string, unknown>, signal: AbortSignal): Promise<number> {
+  const url = (meta.dist as { tarball?: string } | undefined)?.tarball;
+  if (!url) return 0;
   try {
-    entries = await readdir(dir, { withFileTypes: true });
+    const res = await fetch(url, { method: "HEAD", signal, headers: { "user-agent": "teacode" } });
+    return Number(res.headers.get("content-length") ?? 0) || 0;
   } catch {
-    return null;
+    return 0;
   }
-  for (const e of entries) if (e.isFile() && names.includes(e.name)) return join(dir, e.name);
-  for (const e of entries) {
-    if (!e.isDirectory()) continue;
-    const hit = await findFileRecursive(join(dir, e.name), names, depth - 1);
-    if (hit) return hit;
-  }
-  return null;
-}
-
-/** Path of a managed npm install's executable shim, if present. */
-export function managedNpmBinary(providerId: string, bin: string): string | null {
-  return findBinIn(join(managedProviderDir(providerId), "node_modules", ".bin"), bin);
-}
-
-/** Path of a managed GitHub-release install's executable, if present. */
-export function managedReleaseBinary(providerId: string, bin: string): string | null {
-  return findBinIn(join(managedProviderDir(providerId), "bin"), bin);
 }
 
 /**
- * npm package installed with Bun into `~/.teacode/providers/<id>`.
+ * `npm install -g <pkg>@<version>`, into the user's own npm prefix.
  *
- * Bun's download cache is pointed at a fresh folder inside the staging
- * directory, so the bytes landing there measure real download progress
- * against the registry's unpacked sizes (main package + this platform's
- * native package). Bun checks npm's integrity hashes; postinstall steps run
- * only for the provider's own package, as `npm i -g` would.
+ * npm's cache is pointed at a fresh temporary folder, so the tarballs landing
+ * there measure real download progress against the registry's tarball sizes
+ * (main package + this platform's native package). npm checks integrity
+ * hashes as usual.
  */
-async function installNpm(
+async function installNpmGlobal(
   spec: ProviderSpec,
   install: Extract<InstallSpec, { kind: "npm" }>,
   signal: AbortSignal,
   report: InstallReporter,
 ): Promise<InstallOutcome> {
+  const npm = await npmGlobal();
+  if (!npm) throw new Error("npm was not found");
   report.update({ phase: "resolving", message: `Looking up ${install.package}` });
   const meta = await fetchJson(npmUrl(install.package), signal);
   const version = String(meta.version ?? "latest");
-  const dist = (meta.dist ?? {}) as { unpackedSize?: number };
-  let total = dist.unpackedSize ?? 0;
   const optional = Object.entries((meta.optionalDependencies ?? {}) as Record<string, string>);
-  const platformDeps = await Promise.all(
-    optional.map(async ([name, range]) => {
+  const sizes = await Promise.all([
+    tarballSize(meta, signal),
+    ...optional.map(async ([name, range]) => {
       try {
         const m = await fetchJson(npmUrl(name, range.replace(/^[\^~]/, "")), signal);
-        return matchesPlatform(m) ? ((m.dist as { unpackedSize?: number })?.unpackedSize ?? 0) : 0;
+        return matchesPlatform(m) ? tarballSize(m, signal) : 0;
       } catch {
         return 0;
       }
     }),
-  );
-  total += platformDeps.reduce((a, b) => a + b, 0);
+  ]);
+  const total = sizes.reduce((a, b) => a + b, 0);
   report.update({ version, totalBytes: total || undefined, message: `${install.package}@${version}` });
-  report.log(`Installing ${install.package}@${version}${total ? ` (~${Math.round(total / 1048576)} MB)` : ""}`);
+  report.log(`npm install -g ${install.package}@${version}${total ? ` (~${(total / 1048576).toFixed(1)} MB)` : ""}`);
+  report.log(`Installing into ${npm.binDir}`);
 
-  const finalDir = managedProviderDir(spec.id);
-  const staging = `${finalDir}.staging-${randomBytes(4).toString("hex")}`;
-  const cacheDir = join(staging, ".bun-cache");
-  await mkdir(cacheDir, { recursive: true });
-  await writeFile(
-    join(staging, "package.json"),
-    JSON.stringify(
+  const cacheDir = await mkdtemp(join(tmpdir(), "teacode-npm-"));
+  try {
+    report.update({ phase: "downloading", downloadedBytes: 0 });
+    const proc = Bun.spawn(
+      npmArgv(npm.npm, ["install", "-g", `${install.package}@${version}`, "--no-fund", "--no-audit", "--loglevel=warn"]),
       {
-        name: `teacode-provider-${spec.id}`,
-        private: true,
-        description: `Managed by TeaCode: ${spec.displayName}`,
-        dependencies: { [install.package]: version },
-        trustedDependencies: [install.package],
+        env: { ...process.env, npm_config_cache: cacheDir, npm_config_update_notifier: "false" },
+        stdout: "pipe",
+        stderr: "pipe",
+        stdin: "ignore",
+        windowsHide: true,
       },
-      null,
-      2,
-    ),
-  );
-
-  report.update({ phase: "downloading", downloadedBytes: 0 });
-  const proc = Bun.spawn([process.execPath, "install", "--no-progress", "--no-summary", "--production"], {
-    cwd: staging,
-    env: { ...process.env, BUN_INSTALL_CACHE_DIR: cacheDir, BUN_CONFIG_NO_UPDATE_NOTIFIER: "1" },
-    stdout: "pipe",
-    stderr: "pipe",
-    stdin: "ignore",
-    windowsHide: true,
-  });
-  const onAbort = () => proc.kill();
-  signal.addEventListener("abort", onAbort, { once: true });
-  let phase: ProviderInstallPhase = "downloading";
-  const poll = setInterval(async () => {
-    const bytes = await dirSize(cacheDir);
-    if (phase === "downloading" && total > 0 && bytes >= total * 0.97) {
-      phase = "installing";
-      report.update({ phase, downloadedBytes: bytes, message: "Linking and running setup" });
-    } else {
-      report.update({ downloadedBytes: bytes });
-    }
-  }, 350);
-  const logs = Promise.all([pipeLines(proc.stdout, report.log), pipeLines(proc.stderr, report.log)]);
-  const code = await proc.exited;
-  clearInterval(poll);
-  await logs;
-  signal.removeEventListener("abort", onAbort);
-  if (signal.aborted) {
-    await rm(staging, { recursive: true, force: true }).catch(() => {});
-    throw new InstallCancelledError();
-  }
-  if (code !== 0) {
-    await rm(staging, { recursive: true, force: true }).catch(() => {});
-    throw new Error(`bun install exited with code ${code}`);
+    );
+    const onAbort = () => killTree(proc);
+    signal.addEventListener("abort", onAbort, { once: true });
+    let phase: ProviderInstallPhase = "downloading";
+    const poll = setInterval(async () => {
+      const raw = await dirSize(cacheDir);
+      const bytes = total > 0 ? Math.min(raw, total) : raw;
+      if (phase === "downloading" && total > 0 && raw >= total * 0.97) {
+        phase = "installing";
+        report.update({ phase, downloadedBytes: bytes, message: "Linking and running setup" });
+      } else {
+        report.update({ downloadedBytes: bytes });
+      }
+    }, 350);
+    const logs = Promise.all([pipeLines(proc.stdout, report.log), pipeLines(proc.stderr, report.log)]);
+    const code = await proc.exited;
+    clearInterval(poll);
+    await logs;
+    signal.removeEventListener("abort", onAbort);
+    if (signal.aborted) throw new InstallCancelledError();
+    if (code !== 0) throw new Error(`npm install -g exited with code ${code}`);
+  } finally {
+    await rm(cacheDir, { recursive: true, force: true }).catch(() => {});
   }
 
   report.update({ phase: "verifying", downloadedBytes: total || undefined, message: "Checking the installed CLI" });
-  await rm(cacheDir, { recursive: true, force: true }).catch(() => {});
-  if (!findBinIn(join(staging, "node_modules", ".bin"), install.bin)) {
-    await rm(staging, { recursive: true, force: true }).catch(() => {});
-    throw new Error(`${install.package} did not provide a '${install.bin}' executable`);
-  }
-  report.update({ phase: "finalizing", message: "Moving into place" });
-  await promote(staging, finalDir);
-  const binaryPath = managedNpmBinary(spec.id, install.bin)!;
-  const installed = await readVersion(binaryPath, spec.versionArgs, 60_000);
-  return { binaryPath, version: installed ?? version };
-}
-
-/** Release asset from GitHub, verified against GitHub's sha256 digest. */
-async function installGithubRelease(
-  spec: ProviderSpec,
-  install: Extract<InstallSpec, { kind: "github-release" }>,
-  signal: AbortSignal,
-  report: InstallReporter,
-): Promise<InstallOutcome> {
-  const assetName = install.assets[currentPlatformKey()];
-  if (!assetName) throw new Error(`${spec.displayName} has no release for ${currentPlatformKey()}`);
-  report.update({ phase: "resolving", message: `Finding the latest ${install.repo} release` });
-  const res = await fetch(`https://api.github.com/repos/${install.repo}/releases?per_page=10`, {
-    signal,
-    headers: { accept: "application/vnd.github+json", "user-agent": "teacode" },
-  });
-  if (!res.ok) throw new Error(`GitHub answered ${res.status} for ${install.repo}`);
-  const releases = (await res.json()) as Array<{
-    tag_name: string;
-    draft?: boolean;
-    prerelease?: boolean;
-    assets: Array<{ name: string; size: number; browser_download_url: string; digest?: string | null }>;
-  }>;
-  let chosen: { tag: string; asset: (typeof releases)[number]["assets"][number] } | null = null;
-  for (const r of releases) {
-    if (r.draft || r.prerelease) continue;
-    const asset = r.assets.find((a) => a.name === assetName);
-    if (asset) {
-      chosen = { tag: r.tag_name, asset };
-      break;
-    }
-  }
-  if (!chosen) throw new Error(`No recent ${install.repo} release has ${assetName}`);
-  const version = chosen.tag.replace(/^v/, "");
-  const expected = chosen.asset.digest?.startsWith("sha256:") ? chosen.asset.digest.slice(7).toLowerCase() : null;
-  report.update({ version, totalBytes: chosen.asset.size, message: `${assetName} (${version})` });
-  report.log(`Downloading ${chosen.asset.browser_download_url}`);
-
-  const finalDir = managedProviderDir(spec.id);
-  const staging = `${finalDir}.staging-${randomBytes(4).toString("hex")}`;
-  await mkdir(join(staging, "bin"), { recursive: true });
-  const archive = join(staging, assetName);
-  try {
-    report.update({ phase: "downloading", downloadedBytes: 0 });
-    const dl = await fetch(chosen.asset.browser_download_url, { signal, redirect: "follow", headers: { "user-agent": "teacode" } });
-    if (!dl.ok || !dl.body) throw new Error(`Download failed (${dl.status})`);
-    const hasher = new Bun.CryptoHasher("sha256");
-    const out = createWriteStream(archive);
-    let received = 0;
-    let lastReport = 0;
-    const reader = dl.body.getReader();
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      hasher.update(value);
-      received += value.byteLength;
-      if (!out.write(value)) await new Promise((r) => out.once("drain", r));
-      const now = Date.now();
-      if (now - lastReport > 120) {
-        lastReport = now;
-        report.update({ downloadedBytes: received });
-      }
-    }
-    await new Promise<void>((r, j) => out.end((err?: Error | null) => (err ? j(err) : r())));
-    report.update({ phase: "verifying", downloadedBytes: received, message: "Checking sha256" });
-    const actual = hasher.digest("hex");
-    if (expected && actual !== expected) throw new Error(`Checksum mismatch for ${assetName}`);
-    report.log(expected ? `sha256 verified (${actual.slice(0, 16)}…)` : "GitHub published no digest; skipped verification");
-
-    report.update({ phase: "extracting", message: "Unpacking" });
-    const tar = process.platform === "win32" ? join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe") : "tar";
-    const extractDir = join(staging, "bin");
-    const args = assetName.endsWith(".zip") && process.platform !== "win32" ? ["unzip", "-q", archive, "-d", extractDir] : [tar, "-xf", archive, "-C", extractDir];
-    const x = Bun.spawn(args, { stdout: "pipe", stderr: "pipe", windowsHide: true });
-    await Promise.all([pipeLines(x.stdout, report.log), pipeLines(x.stderr, report.log)]);
-    if ((await x.exited) !== 0) throw new Error("Could not unpack the release archive");
-    await rm(archive, { force: true });
-    const exeName = process.platform === "win32" ? `${install.bin}.exe` : install.bin;
-    const found = await findFileRecursive(extractDir, [exeName]);
-    if (!found) throw new Error(`${assetName} does not contain ${exeName}`);
-    if (found !== join(extractDir, exeName)) await rename(found, join(extractDir, exeName));
-    if (process.platform !== "win32") await Bun.spawn(["chmod", "755", join(extractDir, exeName)]).exited;
-  } catch (err) {
-    await rm(staging, { recursive: true, force: true }).catch(() => {});
-    if (signal.aborted) throw new InstallCancelledError();
-    throw err;
-  }
-  report.update({ phase: "finalizing", message: "Moving into place" });
-  await promote(staging, finalDir);
-  const binaryPath = managedReleaseBinary(spec.id, install.bin)!;
+  const binaryPath = findBinIn(npm.binDir, install.bin);
+  if (!binaryPath) throw new Error(`npm finished, but '${install.bin}' isn't in ${npm.binDir}`);
+  report.update({ phase: "finalizing", message: "Done" });
   return { binaryPath, version: (await readVersion(binaryPath, spec.versionArgs, 60_000)) ?? version };
 }
 
@@ -363,8 +342,14 @@ async function installScript(
   if (!argv) throw new Error(`${spec.displayName} has no installer for this platform`);
   report.update({ phase: "installing", message: "Running the official installer" });
   report.log(`$ ${scriptDisplay(install)}`);
-  const proc = Bun.spawn(argv, { stdout: "pipe", stderr: "pipe", stdin: "ignore", windowsHide: true, env: { ...process.env, CI: "1" } });
-  const onAbort = () => proc.kill();
+  const proc = Bun.spawn(argv, {
+    stdout: "pipe",
+    stderr: "pipe",
+    stdin: "ignore",
+    windowsHide: true,
+    env: { ...process.env, CI: "1", ...install.env },
+  });
+  const onAbort = () => killTree(proc);
   signal.addEventListener("abort", onAbort, { once: true });
   const onLine = (line: string) => {
     report.log(line);
@@ -385,7 +370,7 @@ async function installScript(
 }
 
 export function scriptArgv(install: Extract<InstallSpec, { kind: "script" }>): string[] | null {
-  if (process.platform === "win32") {
+  if (IS_WINDOWS) {
     return install.windows
       ? ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", `irm '${install.windows}' | iex`]
       : null;
@@ -394,7 +379,7 @@ export function scriptArgv(install: Extract<InstallSpec, { kind: "script" }>): s
 }
 
 export function scriptDisplay(install: Extract<InstallSpec, { kind: "script" }>): string {
-  return process.platform === "win32" ? `irm ${install.windows} | iex` : (install.posix ?? "");
+  return IS_WINDOWS ? `irm ${install.windows} | iex` : (install.posix ?? "");
 }
 
 export function runInstall(
@@ -403,17 +388,5 @@ export function runInstall(
   signal: AbortSignal,
   report: InstallReporter,
 ): Promise<InstallOutcome> {
-  switch (install.kind) {
-    case "npm":
-      return installNpm(spec, install, signal, report);
-    case "github-release":
-      return installGithubRelease(spec, install, signal, report);
-    case "script":
-      return installScript(spec, install, signal, report);
-  }
-}
-
-/** Removes a managed install (never touches global installs). */
-export async function removeManagedInstall(providerId: string): Promise<void> {
-  await rm(managedProviderDir(providerId), { recursive: true, force: true });
+  return install.kind === "npm" ? installNpmGlobal(spec, install, signal, report) : installScript(spec, install, signal, report);
 }

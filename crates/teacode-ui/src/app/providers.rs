@@ -447,10 +447,11 @@ impl TeaCodeApp {
         let blocked = p.install.as_ref().and_then(|i| i.blocked_by.clone());
         match p.status {
             ProviderStatus::NotInstalled | ProviderStatus::Outdated if blocked.is_none() && p.install.is_some() => {
-                let label = match (p.status, failed) {
-                    (_, true) => "Retry",
-                    (ProviderStatus::Outdated, _) => "Update",
-                    _ => "Install",
+                let updating = p.status == ProviderStatus::Outdated || p.install.as_ref().is_some_and(|i| i.update);
+                let label = match (failed, updating) {
+                    (true, _) => "Retry",
+                    (false, true) => "Update",
+                    (false, false) => "Install",
                 };
                 let pid = id.clone();
                 actions.push(
@@ -461,7 +462,7 @@ impl TeaCodeApp {
                 );
             }
             ProviderStatus::NotInstalled | ProviderStatus::Outdated if blocked.is_some() => {
-                if blocked.as_deref().is_some_and(|b| b.to_ascii_lowercase().contains("node")) {
+                if blocked.as_deref().is_some_and(|b| b.starts_with("Node.js")) {
                     actions.push(
                         button(format!("prov-node-{id}"), "Get Node.js", true, brand)
                             .on_click(cx.listener(|_this, _e, _w, cx| cx.open_url("https://nodejs.org/en/download")))
@@ -545,7 +546,7 @@ impl TeaCodeApp {
                     .text_size(px(11.))
                     .text_color(colors::ACCENT_AMBER())
                     .child(icon(Icon::Warning, 12.0, colors::ACCENT_AMBER()))
-                    .child(format!("Needs {b}. Install it, then check again."))
+                    .child(format!("Needs {b}."))
                     .into_any_element(),
             ),
             (ProviderStatus::NotInstalled | ProviderStatus::Outdated, Some(opt), None) if !failed => Some(
@@ -554,11 +555,10 @@ impl TeaCodeApp {
                     .truncate()
                     .text_size(px(10.5))
                     .text_color(colors::TEXT_MUTED())
-                    .child(match (&opt.command, opt.scope.as_str()) {
-                        (Some(cmd), "managed") => format!("{cmd} · kept in TeaCode's providers folder"),
-                        (Some(cmd), _) => cmd.clone(),
-                        (None, "managed") => format!("{} · kept in TeaCode's providers folder", opt.label),
-                        _ => opt.label.clone(),
+                    .child(match (&opt.command, opt.update) {
+                        (Some(cmd), true) => format!("Updates your existing copy · {cmd}"),
+                        (Some(cmd), false) => format!("Installs globally, for your terminal too · {cmd}"),
+                        (None, _) => opt.label.clone(),
                     })
                     .into_any_element(),
             ),
@@ -946,7 +946,7 @@ mod tests {
                 "id": "codex", "displayName": "Codex", "vendor": "OpenAI", "description": "d",
                 "homepage": "https://x", "logo": "codex", "brandColor": "#10a37f", "agentAlias": "Codex",
                 "protocol": "codex-app-server", "status": "installing",
-                "install": { "kind": "npm", "label": "npm · @openai/codex", "scope": "managed" },
+                "install": { "kind": "npm", "label": "npm · @openai/codex", "update": false },
                 "progress": { "phase": "downloading", "downloadedBytes": 50, "totalBytes": 200, "log": [], "startedAt": "t" },
                 "modelCount": 0
             }
