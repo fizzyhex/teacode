@@ -130,6 +130,12 @@ async function handleRequest(req: JsonRpcReq): Promise<void> {
         outputForAgent?: string;
         isError?: boolean;
         error?: string;
+        media?: Array<{
+          kind: "image" | "video" | "audio";
+          mimeType: string;
+          base64: string;
+          uri: string;
+        }>;
       };
       if (!res.ok) {
         send({
@@ -142,11 +148,28 @@ async function handleRequest(req: JsonRpcReq): Promise<void> {
         });
         return;
       }
+      const content: Array<Record<string, unknown>> = [
+        { type: "text", text: data.outputForAgent ?? "" },
+      ];
+      if (Array.isArray(data.media)) {
+        for (const item of data.media) {
+          if (item.kind === "image") {
+            content.push({ type: "image", data: item.base64, mimeType: item.mimeType });
+          } else if (item.kind === "audio") {
+            content.push({ type: "audio", data: item.base64, mimeType: item.mimeType });
+          } else if (item.kind === "video") {
+            content.push({
+              type: "resource",
+              resource: { uri: item.uri, mimeType: item.mimeType, blob: item.base64 },
+            });
+          }
+        }
+      }
       send({
         jsonrpc: "2.0",
         id,
         result: {
-          content: [{ type: "text", text: data.outputForAgent ?? "" }],
+          content,
           isError: Boolean(data.isError),
         },
       });

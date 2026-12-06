@@ -90,6 +90,7 @@ export class ModelRegistry {
             supportsReasoning: true,
             defaultReasoning: "medium",
             supportsPromptCache: true,
+            inputModalities: ["text", "image", "audio", "video"],
           });
         }
       } catch {
@@ -104,6 +105,7 @@ export class ModelRegistry {
           supportsReasoning: true,
           defaultReasoning: "medium",
           supportsPromptCache: true,
+          inputModalities: ["text", "image", "audio", "video"],
         });
       }
     }

@@ -1,4 +1,10 @@
-import type { AgentRole, CacheStats, ModelInfo, ReasoningLevel, UsageLimit } from "@teacode/protocol";
+import type { AgentRole, CacheStats, MediaKind, ModelInfo, ReasoningLevel, UsageLimit } from "@teacode/protocol";
+
+export interface ToolResultMedia {
+  kind: MediaKind;
+  path: string;
+  mimeType: string;
+}
 
 export type ResearchBackendKind =
   | "agy-native"
@@ -26,6 +32,7 @@ export type CanonicalMessage =
       toolName: string;
       content: string;
       isError?: boolean;
+      media?: ToolResultMedia[];
     };
 
 export type StreamChunk =

@@ -15,6 +15,7 @@ use gpui::{
 };
 
 use crate::icons::{icon, Icon};
+use crate::media::{read_media_from_clipboard, PastedMedia};
 use crate::selection::{build_runs, word_range, Shaped, SpanStyle, TextLines};
 use crate::theme::{colors, pill_bg};
 
@@ -23,6 +24,10 @@ pub enum TextInputEvent {
     Changed(String),
     /// A recognised `@mention` token was clicked; `anchor` is its window-space top-left.
     MentionClicked { range: Range<usize>, alias: String, anchor: Point<Pixels> },
+    /// Clipboard media (image/video/audio) was pasted into this input.
+    MediaPasted(Vec<PastedMedia>),
+    /// An inline media token (e.g. `[image #1]`) was clicked.
+    MediaClicked { name: String },
     ContextMenu(Point<Pixels>),
 }
 
@@ -283,6 +288,23 @@ pub fn mention_ranges(text: &str, aliases: &[String]) -> Vec<(Range<usize>, Stri
     out
 }
 
+/// Finds inline media tokens like `[image #1]`, `[video #2]`, `[audio #1]` matching `names`.
+pub fn media_token_ranges(text: &str, names: &[String]) -> Vec<(Range<usize>, String)> {
+    let mut out = Vec::new();
+    for name in names {
+        let token = format!("[{name}]");
+        let mut start = 0;
+        while let Some(pos) = text[start..].find(&token) {
+            let abs = start + pos;
+            let end = abs + token.len();
+            out.push((abs..end, name.clone()));
+            start = end;
+        }
+    }
+    out.sort_by_key(|(r, _)| r.start);
+    out
+}
+
 /// The `@query` being typed at `cursor`, if any: (range of `@query`, query).
 pub fn active_mention_query(text: &str, cursor: usize) -> Option<(Range<usize>, String)> {
     let before = &text[..cursor.min(text.len())];
@@ -310,6 +332,8 @@ pub struct TextInput {
     selecting: bool,
     layout: Option<Rc<TextLines>>,
     mention_aliases: Vec<String>,
+    media_tokens: Vec<String>,
+    accepts_media: bool,
     scroll: ScrollHandle,
     reveal_cursor: bool,
     preferred_x: Option<Pixels>,
@@ -331,6 +355,8 @@ impl TextInput {
             selecting: false,
             layout: None,
             mention_aliases: Vec::new(),
+            media_tokens: Vec::new(),
+            accepts_media: false,
             scroll: ScrollHandle::new(),
             reveal_cursor: false,
             preferred_x: None,
@@ -343,6 +369,15 @@ impl TextInput {
     pub fn with_leading_icon(mut self, which: Icon) -> Self {
         self.leading_icon = Some(which);
         self
+    }
+
+    pub fn with_media_paste(mut self, enabled: bool) -> Self {
+        self.accepts_media = enabled;
+        self
+    }
+
+    pub fn set_media_tokens(&mut self, names: Vec<String>) {
+        self.media_tokens = names;
     }
 
     pub fn value(&self) -> &str {
@@ -413,6 +448,13 @@ impl TextInput {
     }
 
     pub fn paste(&mut self, cx: &mut Context<Self>) {
+        if self.accepts_media {
+            let pasted = read_media_from_clipboard(cx);
+            if !pasted.is_empty() {
+                cx.emit(TextInputEvent::MediaPasted(pasted));
+                return;
+            }
+        }
         if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
             let text = text.replace("\r\n", "\n");
             let text = if self.multiline { text } else { text.replace('\n', " ") };
@@ -596,6 +638,13 @@ impl TextInput {
                             if let Some((range, alias)) = hit {
                                 let anchor = self.point_for_index(range.start).unwrap_or(ev.position);
                                 cx.emit(TextInputEvent::MentionClicked { range, alias, anchor });
+                            } else {
+                                let media_hit = media_token_ranges(&self.ed.text, &self.media_tokens)
+                                    .into_iter()
+                                    .find(|(r, _)| ix >= r.start && ix < r.end);
+                                if let Some((_, name)) = media_hit {
+                                    cx.emit(TextInputEvent::MediaClicked { name });
+                                }
                             }
                         }
                     }
@@ -833,6 +882,20 @@ impl Element for InputElement {
                     })
                 })
                 .collect();
+            for (r, _) in media_token_ranges(&input.ed.text, &input.media_tokens) {
+                if !spans.iter().any(|(er, _)| er.start < r.end && r.start < er.end) {
+                    spans.push((
+                        r,
+                        SpanStyle {
+                            color: Some(colors::ACCENT_GREEN().into()),
+                            background: Some(pill_bg(colors::ACCENT_GREEN()).into()),
+                            weight: Some(FontWeight::SEMIBOLD),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+            spans.sort_by_key(|(r, _)| r.start);
             if let Some(m) = &input.marked {
                 spans.retain(|(r, _)| r.end <= m.start || r.start >= m.end);
                 spans.push((m.clone(), SpanStyle { underline: true, ..Default::default() }));
@@ -991,5 +1054,17 @@ mod tests {
         assert_eq!(active_mention_query("ask @", 5), Some((4..5, String::new())));
         assert_eq!(active_mention_query("a@b", 3), None);
         assert_eq!(active_mention_query("@x y", 4), None);
+    }
+
+    #[test]
+    fn media_tokens_are_matched_inline() {
+        let names = vec!["image #1".to_string(), "video #1".to_string()];
+        let t = "Look at [image #1] and [video #1] please";
+        let ranges = media_token_ranges(t, &names);
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(&t[ranges[0].0.clone()], "[image #1]");
+        assert_eq!(ranges[0].1, "image #1");
+        assert_eq!(&t[ranges[1].0.clone()], "[video #1]");
+        assert_eq!(ranges[1].1, "video #1");
     }
 }

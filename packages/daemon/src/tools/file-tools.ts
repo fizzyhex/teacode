@@ -2,11 +2,12 @@ import { constants } from "node:fs";
 import { access, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, extname, isAbsolute, resolve } from "node:path";
 import { homedir } from "node:os";
+import type { MediaKind } from "@teacode/protocol";
 
 export const DEFAULT_MAX_LINES = 2000;
 export const DEFAULT_MAX_BYTES = 50 * 1024; // 50KB
 
-const IMAGE_MIME_BY_EXT: Record<string, string> = {
+export const IMAGE_MIME_BY_EXT: Record<string, string> = {
   ".png": "image/png",
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
@@ -18,6 +19,38 @@ const IMAGE_MIME_BY_EXT: Record<string, string> = {
   ".tif": "image/tiff",
   ".svg": "image/svg+xml",
 };
+
+export const VIDEO_MIME_BY_EXT: Record<string, string> = {
+  ".mp4": "video/mp4",
+  ".mov": "video/quicktime",
+  ".webm": "video/webm",
+  ".mkv": "video/x-matroska",
+  ".avi": "video/x-msvideo",
+  ".m4v": "video/x-m4v",
+  ".wmv": "video/x-ms-wmv",
+  ".flv": "video/x-flv",
+  ".3gp": "video/3gpp",
+};
+
+export const AUDIO_MIME_BY_EXT: Record<string, string> = {
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".ogg": "audio/ogg",
+  ".m4a": "audio/mp4",
+  ".flac": "audio/flac",
+  ".aac": "audio/aac",
+  ".opus": "audio/opus",
+  ".wma": "audio/x-ms-wma",
+  ".weba": "audio/webm",
+};
+
+export function detectMediaType(filePath: string): { kind: MediaKind; mimeType: string } | null {
+  const ext = extname(filePath).toLowerCase();
+  if (IMAGE_MIME_BY_EXT[ext]) return { kind: "image", mimeType: IMAGE_MIME_BY_EXT[ext]! };
+  if (VIDEO_MIME_BY_EXT[ext]) return { kind: "video", mimeType: VIDEO_MIME_BY_EXT[ext]! };
+  if (AUDIO_MIME_BY_EXT[ext]) return { kind: "audio", mimeType: AUDIO_MIME_BY_EXT[ext]! };
+  return null;
+}
 
 export function resolveFilePath(inputPath: string, cwd = process.cwd()): string {
   const trimmed = inputPath.trim();
@@ -170,6 +203,8 @@ function findFuzzyLineRange(
 
 export interface ReadFileResult {
   isImage: boolean;
+  isMedia: boolean;
+  mediaKind?: MediaKind;
   absolutePath: string;
   mimeType?: string;
   sizeBytes: number;
@@ -196,15 +231,16 @@ export async function executeReadFile(opts: {
     throw new Error(`Path is a directory, not a file: ${opts.path}`);
   }
 
-  const ext = extname(absolutePath).toLowerCase();
-  const mimeType = IMAGE_MIME_BY_EXT[ext];
-  if (mimeType) {
+  const media = detectMediaType(absolutePath);
+  if (media) {
     return {
-      isImage: true,
+      isImage: media.kind === "image",
+      isMedia: true,
+      mediaKind: media.kind,
       absolutePath,
-      mimeType,
+      mimeType: media.mimeType,
       sizeBytes: info.size,
-      outputText: `Read image ${opts.path} (${mimeType}, ${formatSize(info.size)})`,
+      outputText: `Read ${media.kind} ${opts.path} (${media.mimeType}, ${formatSize(info.size)})`,
       totalLines: 0,
       startLine: 0,
       endLine: 0,
@@ -230,6 +266,7 @@ export async function executeReadFile(opts: {
   if (totalLines === 0) {
     return {
       isImage: false,
+      isMedia: false,
       absolutePath,
       sizeBytes: info.size,
       outputText: "",
@@ -296,6 +333,7 @@ export async function executeReadFile(opts: {
 
   return {
     isImage: false,
+    isMedia: false,
     absolutePath,
     sizeBytes: info.size,
     outputText,

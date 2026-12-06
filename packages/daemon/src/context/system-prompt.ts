@@ -8,7 +8,7 @@ export const STATIC_SYSTEM_PROMPT = `You are the user's agent.
 
 You have \`bash\`. Inside \`bash\`, the \`teacode\` CLI (short alias \`tc\`) provides token-efficient file and session tools:
 - \`tc --help\`: list all tools and arguments
-- \`tc read <path> [-o offset] [-l limit]\`: read file contents (or inspect an image)
+- \`tc read <path> [-o offset] [-l limit]\`: read file contents (or inspect an image, video, or audio file)
 - \`tc edit <path>\`: make precise file edits (stdin \`<<<OLD\` / \`===\` / \`>>>NEW\` blocks, \`--old\`/\`--new\`, or \`--json\`)
 - \`tc write <path>\`: create or overwrite a file (stdin or \`-c\`)
 - \`tc user_send [message]\`: send a markdown message to the user (also accepts stdin)

@@ -21,11 +21,15 @@ use serde_json::json;
 
 use crate::highlight::{color_for_highlight, highlight_code, HighlightSpan};
 use crate::icons::{icon, Icon};
-use crate::input::{active_mention_query, mention_ranges, TextInput, TextInputEvent};
+use crate::input::{active_mention_query, media_token_ranges, mention_ranges, TextInput, TextInputEvent};
 use crate::markdown::{parse_markdown, InlineSpan, MdBlock};
+use crate::media::{
+    base64_encode, format_bytes, next_attachment_name, PastedMedia, PendingAttachment,
+};
 use crate::protocol::{
-    CacheStats, ChatSection, DaemonEvent, Mention, ModelInfo, ReasoningLevel, SessionDetail,
-    SessionSummary, SubagentDetail, ToolRunInfo, UsageLimit, UserMessage,
+    CacheStats, ChatSection, DaemonEvent, MediaAttachment, MediaKind, Mention, ModelInfo,
+    ReasoningLevel, SessionDetail, SessionSummary, SubagentDetail, ToolRunInfo, UsageLimit,
+    UserMessage,
 };
 use crate::rpc::{DaemonClient, RpcInbox};
 use crate::selection::{drag_tracker, SelectableText, SelectionModel, SharedSelection, SpanStyle};
@@ -83,6 +87,9 @@ struct CodeBlockRun {
 struct ImageLightbox {
     path: PathBuf,
     title: String,
+    kind: MediaKind,
+    mime_type: Option<String>,
+    size_bytes: Option<u64>,
     tool_id: Option<String>,
     zoom: f32,
     natural_size: Option<(u32, u32)>,
@@ -256,6 +263,8 @@ pub struct TeaCodeApp {
 
     search_input: Entity<TextInput>,
     chat_input: Entity<TextInput>,
+    pending_attachments: Vec<PendingAttachment>,
+    draft_attachments: HashMap<String, Vec<PendingAttachment>>,
     terminal_input: Entity<TextInput>,
     cwd_input: Entity<TextInput>,
     cwd_picker: Option<CwdPicker>,
@@ -285,7 +294,7 @@ impl TeaCodeApp {
         let (client, rx) = DaemonClient::spawn(daemon_url);
 
         let search_input = cx.new(|cx| TextInput::new("Search", false, cx).with_leading_icon(Icon::MagnifyingGlass));
-        let chat_input = cx.new(|cx| TextInput::new("Message…", true, cx));
+        let chat_input = cx.new(|cx| TextInput::new("Message…", true, cx).with_media_paste(true));
         let terminal_input = cx.new(|cx| TextInput::new("Run command…", false, cx));
         let cwd_input = cx.new(|cx| TextInput::new("Type path (e.g. ~/projects) or browse…", false, cx));
 
@@ -302,12 +311,13 @@ impl TeaCodeApp {
         cx.subscribe(&chat_input, |this, input, ev, cx| match ev {
             TextInputEvent::Submit(text) => {
                 let trimmed = text.trim().to_string();
-                if !trimmed.is_empty() {
+                if !trimmed.is_empty() || !this.pending_attachments.is_empty() {
                     this.send_chat_message(trimmed, cx);
                     input.update(cx, |i, cx| i.clear(cx));
                 }
             }
             TextInputEvent::Changed(_) => {
+                this.sync_attachments_with_input(cx);
                 this.sync_picker_with_input(cx);
                 cx.notify();
             }
@@ -319,6 +329,12 @@ impl TeaCodeApp {
                     anchor: *anchor,
                 });
                 cx.notify();
+            }
+            TextInputEvent::MediaPasted(items) => {
+                this.handle_media_pasted(items.clone(), cx);
+            }
+            TextInputEvent::MediaClicked { name } => {
+                this.open_pending_attachment_preview(name, cx);
             }
             TextInputEvent::ContextMenu(pos) => this.open_input_menu(input, *pos, cx),
         })
@@ -388,6 +404,8 @@ impl TeaCodeApp {
             popout_section_path: None,
             search_input,
             chat_input,
+            pending_attachments: Vec::new(),
+            draft_attachments: HashMap::new(),
             terminal_input,
             cwd_input,
             cwd_picker: None,
@@ -1226,10 +1244,16 @@ impl TeaCodeApp {
             // Preserve per-session composer draft across tab switches.
             if let Some(prev) = prev_id {
                 let cur_draft = self.chat_input.read(cx).value().to_string();
-                self.drafts.insert(prev, cur_draft);
+                self.drafts.insert(prev.clone(), cur_draft);
+                self.draft_attachments.insert(prev, std::mem::take(&mut self.pending_attachments));
             }
             let next_draft = self.drafts.get(&id).cloned().unwrap_or_default();
-            self.chat_input.update(cx, |i, cx| i.set_value(&next_draft, cx));
+            self.pending_attachments = self.draft_attachments.get(&id).cloned().unwrap_or_default();
+            let token_names: Vec<String> = self.pending_attachments.iter().map(|a| a.name.clone()).collect();
+            self.chat_input.update(cx, |i, cx| {
+                i.set_media_tokens(token_names);
+                i.set_value(&next_draft, cx);
+            });
         }
 
         // Keep background sessions running and subscribed — never unsubscribe or clear their live state.
@@ -1351,6 +1375,138 @@ impl TeaCodeApp {
         out
     }
 
+    fn handle_media_pasted(&mut self, items: Vec<PastedMedia>, cx: &mut Context<Self>) {
+        if items.is_empty() {
+            return;
+        }
+        let mut inserted_tokens = Vec::with_capacity(items.len());
+        for item in items {
+            let name = next_attachment_name(&self.pending_attachments, item.kind);
+            let id = format!(
+                "att-{}-{}",
+                self.pending_attachments.len() + 1,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0)
+            );
+            let att = PendingAttachment {
+                id,
+                name,
+                kind: item.kind,
+                mime_type: item.mime_type,
+                preview_path: item.preview_path,
+                source_path: item.source_path,
+                size_bytes: item.size_bytes,
+                original_filename: item.original_filename,
+            };
+            inserted_tokens.push(att.token());
+            self.pending_attachments.push(att);
+        }
+
+        let token_names: Vec<String> = self.pending_attachments.iter().map(|a| a.name.clone()).collect();
+        self.chat_input.update(cx, |input, cx| {
+            input.set_media_tokens(token_names);
+            let val = input.value();
+            let cursor = input.cursor().min(val.len());
+            let needs_leading_space = cursor > 0
+                && !val[..cursor].chars().next_back().is_some_and(char::is_whitespace);
+            let needs_trailing_space = cursor < val.len()
+                && !val[cursor..].chars().next().is_some_and(char::is_whitespace);
+            let joined = inserted_tokens.join(" ");
+            let mut insertion = String::new();
+            if needs_leading_space {
+                insertion.push(' ');
+            }
+            insertion.push_str(&joined);
+            if needs_trailing_space || cursor == val.len() {
+                insertion.push(' ');
+            }
+            input.insert(&insertion, cx);
+        });
+        cx.notify();
+    }
+
+    fn sync_attachments_with_input(&mut self, cx: &mut Context<Self>) {
+        if self.pending_attachments.is_empty() {
+            return;
+        }
+        let text = self.chat_input.read(cx).value().to_string();
+        let before = self.pending_attachments.len();
+        self.pending_attachments.retain(|att| text.contains(&att.token()));
+        if self.pending_attachments.len() != before {
+            let token_names: Vec<String> = self.pending_attachments.iter().map(|a| a.name.clone()).collect();
+            self.chat_input.update(cx, |i, _| i.set_media_tokens(token_names));
+        }
+    }
+
+    fn remove_pending_attachment(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(pos) = self.pending_attachments.iter().position(|a| a.id == id) else {
+            return;
+        };
+        let removed = self.pending_attachments.remove(pos);
+        let token = removed.token();
+        let token_names: Vec<String> = self.pending_attachments.iter().map(|a| a.name.clone()).collect();
+        self.chat_input.update(cx, |input, cx| {
+            input.set_media_tokens(token_names);
+            let val = input.value().to_string();
+            if let Some(idx) = val.find(&token) {
+                let mut start = idx;
+                let mut end = idx + token.len();
+                if val[end..].starts_with(' ') {
+                    end += 1;
+                } else if start > 0 && val[..start].ends_with(' ') {
+                    start -= 1;
+                }
+                input.replace_range(start..end, "", cx);
+            }
+        });
+        cx.notify();
+    }
+
+    fn open_pending_attachment_preview(&mut self, name: &str, cx: &mut Context<Self>) {
+        if let Some(att) = self.pending_attachments.iter().find(|a| a.name == name).cloned() {
+            self.open_media_preview(
+                att.preview_path,
+                att.name,
+                att.kind,
+                Some(att.mime_type),
+                Some(att.size_bytes),
+                None,
+                cx,
+            );
+        }
+    }
+
+    fn target_model_for_composer(&self, draft: &str) -> Option<&ModelInfo> {
+        let mentions = self.extract_mentions_from_input(draft);
+        let candidate = mentions
+            .first()
+            .cloned()
+            .or_else(|| self.active_detail().and_then(|d| d.active_agents.first().cloned()));
+        if let Some(m) = candidate {
+            if let Some(id) = &m.model {
+                if let Some(found) = self.models.iter().find(|x| {
+                    x.id.eq_ignore_ascii_case(id)
+                        && m.provider.as_deref().is_none_or(|p| x.provider == p)
+                }) {
+                    return Some(found);
+                }
+            }
+            if let Some(found) = self.models.iter().find(|x| x.agent_alias.eq_ignore_ascii_case(&m.agent)) {
+                return Some(found);
+            }
+        }
+        self.models.first()
+    }
+
+    fn capable_model_label_for(&self, kind: MediaKind) -> Option<String> {
+        self.models
+            .iter()
+            .find(|m| m.supports_media(kind))
+            .map(|m| m.agent_alias.clone())
+    }
+
     fn send_chat_message(&mut self, text: String, cx: &mut Context<Self>) {
         let Some(session_id) = self.active_session_id.clone() else {
             self.create_session(cx);
@@ -1358,7 +1514,33 @@ impl TeaCodeApp {
             return;
         };
         let mentions = self.extract_mentions_from_input(&text);
+        let pending = std::mem::take(&mut self.pending_attachments);
+        self.chat_input.update(cx, |i, _| i.set_media_tokens(Vec::new()));
+
+        let mut attachments_json = Vec::with_capacity(pending.len());
+        for att in &pending {
+            let mut obj = json!({
+                "id": att.id,
+                "name": att.name,
+                "kind": att.kind,
+                "mimeType": att.mime_type,
+            });
+            if let Some(orig) = &att.original_filename {
+                obj["originalFilename"] = json!(orig);
+            }
+            if let Some(src) = &att.source_path {
+                obj["path"] = json!(src.to_string_lossy().to_string());
+                attachments_json.push(obj);
+            } else if let Ok(bytes) = std::fs::read(&att.preview_path) {
+                obj["base64"] = json!(base64_encode(&bytes));
+                attachments_json.push(obj);
+            }
+        }
+
         let mut params = json!({ "sessionId": session_id, "text": text, "mentions": mentions });
+        if !attachments_json.is_empty() {
+            params["attachments"] = json!(attachments_json);
+        }
         if let Some(sub_id) = self.active_subagent_id() {
             params["subagentId"] = json!(sub_id);
         }
@@ -1959,12 +2141,34 @@ impl TeaCodeApp {
         tool_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let natural_size = image::image_dimensions(&path).ok();
+        self.open_media_preview(path, title, MediaKind::Image, None, None, tool_id, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_media_preview(
+        &mut self,
+        path: PathBuf,
+        title: String,
+        kind: MediaKind,
+        mime_type: Option<String>,
+        size_bytes: Option<u64>,
+        tool_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let natural_size = if kind == MediaKind::Image {
+            image::image_dimensions(&path).ok()
+        } else {
+            None
+        };
+        let resolved_size = size_bytes.or_else(|| std::fs::metadata(&path).ok().map(|m| m.len()));
         self.context_menu = None;
         self.picker = None;
         self.lightbox = Some(ImageLightbox {
             path,
             title,
+            kind,
+            mime_type,
+            size_bytes: resolved_size,
             tool_id,
             zoom: 1.0,
             natural_size,
@@ -2470,10 +2674,25 @@ impl TeaCodeApp {
 
     fn render_user_message(&self, msg: &UserMessage, cx: &mut Context<Self>) -> AnyElement {
         let aliases = unique_aliases(&self.models);
-        let spans: Vec<(Range<usize>, SpanStyle)> = mention_ranges(&msg.text, &aliases)
+        let mut spans: Vec<(Range<usize>, SpanStyle)> = mention_ranges(&msg.text, &aliases)
             .into_iter()
             .map(|(r, _)| (r, SpanStyle { color: Some(colors::ACCENT_BLUE().into()), weight: Some(FontWeight::SEMIBOLD), ..Default::default() }))
             .collect();
+        let att_names: Vec<String> = msg.attachments.iter().map(|a| a.name.clone()).collect();
+        for (r, _) in media_token_ranges(&msg.text, &att_names) {
+            if !spans.iter().any(|(er, _)| er.start < r.end && r.start < er.end) {
+                spans.push((
+                    r,
+                    SpanStyle {
+                        color: Some(colors::ACCENT_GREEN().into()),
+                        background: Some(pill_bg(colors::ACCENT_GREEN()).into()),
+                        weight: Some(FontWeight::SEMIBOLD),
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
+        spans.sort_by_key(|(r, _)| r.start);
         let text = msg.text.clone();
         let text_for_menu = msg.text.clone();
         div()
@@ -2562,7 +2781,123 @@ impl TeaCodeApp {
                             })
                             .collect();
                         d.child(div().flex().flex_wrap().gap(px(5.)).children(pills))
+                    })
+                    .when(!msg.attachments.is_empty(), |d| {
+                        let cards: Vec<AnyElement> = msg
+                            .attachments
+                            .iter()
+                            .map(|att| self.render_sent_attachment_preview(att, cx))
+                            .collect();
+                        d.child(div().flex().flex_wrap().gap(px(6.)).pt(px(2.)).children(cards))
                     }),
+            )
+            .into_any_element()
+    }
+
+    fn render_sent_attachment_preview(
+        &self,
+        att: &MediaAttachment,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let path = PathBuf::from(&att.path);
+        let title = att.name.clone();
+        let kind = att.kind;
+        let mime = att.mime_type.clone();
+        let size = att.size_bytes;
+        let thumb: AnyElement = if att.kind == MediaKind::Image && path.is_file() {
+            div()
+                .w(px(36.0))
+                .h(px(36.0))
+                .flex_shrink_0()
+                .overflow_hidden()
+                .rounded(px(4.0))
+                .bg(colors::BG_ACTIVE())
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    img(path.clone())
+                        .w(px(36.0))
+                        .h(px(36.0))
+                        .object_fit(ObjectFit::Contain),
+                )
+                .into_any_element()
+        } else {
+            let badge = match att.kind {
+                MediaKind::Image => "IMG",
+                MediaKind::Video => "VID",
+                MediaKind::Audio => "AUD",
+            };
+            div()
+                .w(px(36.0))
+                .h(px(36.0))
+                .flex_shrink_0()
+                .rounded(px(4.0))
+                .bg(colors::BG_ACTIVE())
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(1.0))
+                .child(icon(
+                    if att.kind == MediaKind::Video { Icon::PlayFill } else { Icon::FileText },
+                    11.0,
+                    colors::ACCENT_GREEN(),
+                ))
+                .child(
+                    div()
+                        .text_size(px(8.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(colors::TEXT_MUTED())
+                        .child(badge),
+                )
+                .into_any_element()
+        };
+
+        div()
+            .id(SharedString::from(format!("sent-att-{}", att.id)))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .p(px(5.0))
+            .pr(px(8.0))
+            .rounded(px(7.0))
+            .bg(colors::BG_SURFACE())
+            .border_1()
+            .border_color(colors::BORDER_SUBTLE())
+            .hover(|s| s.border_color(colors::BORDER_STRONG()).bg(colors::BG_HOVER()))
+            .cursor_pointer()
+            .tooltip(tooltip("Click to expand preview", None))
+            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                this.open_media_preview(
+                    path.clone(),
+                    title.clone(),
+                    kind,
+                    Some(mime.clone()),
+                    Some(size),
+                    None,
+                    cx,
+                );
+            }))
+            .child(thumb)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(colors::TEXT_PRIMARY())
+                            .child(att.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(colors::TEXT_MUTED())
+                            .child(format_bytes(att.size_bytes)),
+                    ),
             )
             .into_any_element()
     }
@@ -4037,9 +4372,10 @@ impl TeaCodeApp {
     fn render_chat_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let draft = self.chat_input.read(cx).value().to_string();
         let mentions = self.extract_mentions_from_input(&draft);
-        let can_send = !draft.trim().is_empty();
+        let can_send = !draft.trim().is_empty() || !self.pending_attachments.is_empty();
         let active_cwd = self.active_cwd.clone();
         let default_model = self.active_default_model_label();
+        let target_model = self.target_model_for_composer(&draft);
 
         div()
             .w_full()
@@ -4063,6 +4399,194 @@ impl TeaCodeApp {
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
+                    .when(!self.pending_attachments.is_empty(), |d| {
+                        let chips: Vec<AnyElement> = self
+                            .pending_attachments
+                            .iter()
+                            .map(|att| {
+                                let unsupported = target_model
+                                    .is_some_and(|m| !m.supports_media(att.kind));
+                                let warning_tip = if unsupported {
+                                    let model_name = target_model
+                                        .map(|m| m.agent_alias.as_str())
+                                        .unwrap_or("Current model");
+                                    match self.capable_model_label_for(att.kind) {
+                                        Some(alt) => format!(
+                                            "{model_name} doesn't natively support {} — tc read will return metadata & delegate hint (or @mention {alt})",
+                                            att.kind.as_str()
+                                        ),
+                                        None => format!(
+                                            "{model_name} doesn't natively support {} — tc read will return metadata & tool hints",
+                                            att.kind.as_str()
+                                        ),
+                                    }
+                                } else {
+                                    "Click to expand preview".to_string()
+                                };
+
+                                let preview_path = att.preview_path.clone();
+                                let preview_title = att.name.clone();
+                                let preview_kind = att.kind;
+                                let preview_mime = att.mime_type.clone();
+                                let preview_size = att.size_bytes;
+                                let remove_id = att.id.clone();
+
+                                let thumb: AnyElement = if att.kind == MediaKind::Image && att.preview_path.is_file() {
+                                    div()
+                                        .w(px(34.0))
+                                        .h(px(34.0))
+                                        .flex_shrink_0()
+                                        .overflow_hidden()
+                                        .rounded(px(4.0))
+                                        .bg(colors::BG_ACTIVE())
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            img(att.preview_path.clone())
+                                                .w(px(34.0))
+                                                .h(px(34.0))
+                                                .object_fit(ObjectFit::Contain),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    let badge = match att.kind {
+                                        MediaKind::Image => "IMG",
+                                        MediaKind::Video => "VID",
+                                        MediaKind::Audio => "AUD",
+                                    };
+                                    div()
+                                        .w(px(34.0))
+                                        .h(px(34.0))
+                                        .flex_shrink_0()
+                                        .rounded(px(4.0))
+                                        .bg(colors::BG_ACTIVE())
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(1.0))
+                                        .child(icon(
+                                            if att.kind == MediaKind::Video { Icon::PlayFill } else { Icon::FileText },
+                                            11.0,
+                                            if unsupported { colors::ACCENT_AMBER() } else { colors::ACCENT_GREEN() },
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(px(8.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(colors::TEXT_MUTED())
+                                                .child(badge),
+                                        )
+                                        .into_any_element()
+                                };
+
+                                div()
+                                    .id(SharedString::from(format!("att-chip-{}", att.id)))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .p(px(5.0))
+                                    .pr(px(6.0))
+                                    .rounded(px(7.0))
+                                    .bg(if unsupported {
+                                        tint(colors::ACCENT_AMBER(), 0.08)
+                                    } else {
+                                        colors::BG_SURFACE()
+                                    })
+                                    .border_1()
+                                    .border_color(if unsupported {
+                                        tint(colors::ACCENT_AMBER(), 0.55)
+                                    } else {
+                                        colors::BORDER_SUBTLE()
+                                    })
+                                    .hover(|s| {
+                                        s.border_color(if unsupported {
+                                            colors::ACCENT_AMBER()
+                                        } else {
+                                            colors::BORDER_STRONG()
+                                        })
+                                    })
+                                    .cursor_pointer()
+                                    .tooltip(tooltip(warning_tip, None))
+                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                        this.open_media_preview(
+                                            preview_path.clone(),
+                                            preview_title.clone(),
+                                            preview_kind,
+                                            Some(preview_mime.clone()),
+                                            Some(preview_size),
+                                            None,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(thumb)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(colors::TEXT_PRIMARY())
+                                                            .child(att.name.clone()),
+                                                    )
+                                                    .when(unsupported, |d| {
+                                                        d.child(
+                                                            div()
+                                                                .px(px(4.0))
+                                                                .rounded(px(3.0))
+                                                                .bg(tint(colors::ACCENT_AMBER(), 0.22))
+                                                                .text_size(px(9.5))
+                                                                .font_weight(FontWeight::BOLD)
+                                                                .text_color(colors::ACCENT_AMBER())
+                                                                .child("!"),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .max_w(px(130.0))
+                                                    .truncate()
+                                                    .text_size(px(10.0))
+                                                    .text_color(colors::TEXT_MUTED())
+                                                    .child(match &att.original_filename {
+                                                        Some(f) => format!("{f} · {}", format_bytes(att.size_bytes)),
+                                                        None => format_bytes(att.size_bytes),
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("att-rm-{}", att.id)))
+                                            .w(px(18.0))
+                                            .h(px(18.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(4.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .hover(|s| s.bg(colors::BG_HOVER()))
+                                            .cursor_pointer()
+                                            .tooltip(tooltip("Remove attachment", None))
+                                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                                this.remove_pending_attachment(&remove_id, cx);
+                                                cx.stop_propagation();
+                                            }))
+                                            .child(icon(Icon::X, 10.0, colors::TEXT_MUTED())),
+                                    )
+                                    .into_any_element()
+                            })
+                            .collect();
+                        d.child(div().flex().flex_wrap().gap(px(6.)).children(chips))
+                    })
                     .when(!mentions.is_empty(), |d| {
                         d.child(div().flex().flex_wrap().gap(px(6.)).px(px(2.)).children(mentions.iter().map(|m| {
                             let alias = m.agent.clone();
@@ -4227,7 +4751,7 @@ impl TeaCodeApp {
                                         .tooltip(tooltip("Send", Some("Enter")))
                                         .on_click(cx.listener(|this, _ev, _w, cx| {
                                             let text = this.chat_input.read(cx).value().trim().to_string();
-                                            if !text.is_empty() {
+                                            if !text.is_empty() || !this.pending_attachments.is_empty() {
                                                 this.send_chat_message(text, cx);
                                                 this.chat_input.update(cx, |i, cx| i.clear(cx));
                                             }
@@ -4789,6 +5313,183 @@ impl TeaCodeApp {
 
     fn render_lightbox(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let lb = self.lightbox.as_ref()?;
+        if lb.kind != MediaKind::Image {
+            let path_for_open = lb.path.clone();
+            let path_for_reveal = lb.path.clone();
+            let badge = match lb.kind {
+                MediaKind::Video => "VIDEO",
+                MediaKind::Audio => "AUDIO",
+                MediaKind::Image => "IMAGE",
+            };
+            let mime = lb.mime_type.clone().unwrap_or_else(|| "application/octet-stream".into());
+            let size_label = lb.size_bytes.map(format_bytes).unwrap_or_default();
+            let filename = lb
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("media")
+                .to_string();
+            let full_path = lb.path.to_string_lossy().to_string();
+
+            return Some(
+                deferred(
+                    div()
+                        .id("media-preview-modal")
+                        .occlude()
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba(0x000000cc))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.lightbox = None;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .id("media-preview-card")
+                                .w(px(460.0))
+                                .max_w(px(520.0))
+                                .p(px(20.0))
+                                .rounded(px(12.0))
+                                .bg(colors::BG_POPOVER())
+                                .border_1()
+                                .border_color(colors::BORDER_STRONG())
+                                .shadow_lg()
+                                .flex()
+                                .flex_col()
+                                .gap(px(14.0))
+                                .on_click(|_, _, cx| cx.stop_propagation())
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .px(px(6.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(pill_bg(colors::ACCENT_GREEN()))
+                                                        .text_size(px(10.0))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(colors::ACCENT_GREEN())
+                                                        .child(badge),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(14.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(colors::TEXT_PRIMARY())
+                                                        .child(lb.title.clone()),
+                                                ),
+                                        )
+                                        .child(
+                                            icon_button("media-modal-close".into(), Icon::X, 13.0)
+                                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                    this.lightbox = None;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .py(px(28.0))
+                                        .rounded(px(8.0))
+                                        .bg(colors::BG_SURFACE())
+                                        .border_1()
+                                        .border_color(colors::BORDER_SUBTLE())
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(8.0))
+                                        .child(icon(
+                                            if lb.kind == MediaKind::Video { Icon::PlayFill } else { Icon::FileText },
+                                            28.0,
+                                            colors::ACCENT_GREEN(),
+                                        ))
+                                        .child(
+                                            div()
+                                                .max_w(px(380.0))
+                                                .truncate()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(colors::TEXT_PRIMARY())
+                                                .child(filename),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(MONO_FONT)
+                                                .text_size(px(11.0))
+                                                .text_color(colors::TEXT_MUTED())
+                                                .child(if size_label.is_empty() {
+                                                    mime
+                                                } else {
+                                                    format!("{mime} · {size_label}")
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .px(px(8.0))
+                                        .py(px(6.0))
+                                        .rounded(px(6.0))
+                                        .bg(colors::BG_SURFACE())
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(10.5))
+                                        .text_color(colors::TEXT_SECONDARY())
+                                        .truncate()
+                                        .child(full_path),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap(px(8.0))
+                                        .child(
+                                            toolbar_button("media-reveal-btn", "Reveal in folder")
+                                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                                    if let Err(err) = reveal_in_folder(&path_for_reveal) {
+                                                        this.toast(format!("Failed to reveal file: {err}"), true, cx);
+                                                    }
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("media-open-btn")
+                                                .px(px(10.0))
+                                                .py(px(5.0))
+                                                .rounded(px(6.0))
+                                                .bg(colors::ACCENT_BLUE())
+                                                .hover(|s| s.opacity(0.9))
+                                                .cursor_pointer()
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(colors::BG_VOID())
+                                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                                    if let Err(err) = open_path_external(&path_for_open) {
+                                                        this.toast(format!("Failed to open media: {err}"), true, cx);
+                                                    }
+                                                }))
+                                                .child("Open in system player"),
+                                        ),
+                                ),
+                        ),
+                )
+                .with_priority(5)
+                .into_any_element(),
+            );
+        }
         let viewport = window.viewport_size();
         let max_w = (f32::from(viewport.width) - 96.0).max(240.0);
         let max_h = (f32::from(viewport.height) - 148.0).max(200.0);
@@ -5923,6 +6624,8 @@ mod tests {
             command: None,
             log_path: None,
             image_path: Some("assets/diagram.png".into()),
+            media_path: None,
+            media_kind: None,
             parent_tool_id: None,
             path: None,
             diff: None,

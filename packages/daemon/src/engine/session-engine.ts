@@ -1,11 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { parseStreamingJson } from "@earendil-works/pi-ai";
 import type {
   AgentRole,
   CacheStats,
   DaemonEvent,
+  MediaAttachment,
+  MediaAttachmentInput,
+  MediaKind,
   Mention,
   ModelInfo,
   ReasoningLevel,
@@ -18,8 +22,13 @@ import { SessionStore } from "../storage/session-store.ts";
 import { getSessionTmpDir, toDisplayPath } from "../storage/paths.ts";
 import { SectionWatcher } from "../watcher/section-watcher.ts";
 import { ModelRegistry } from "../models/registry.ts";
+import {
+  findCapableModel,
+  formatUnsupportedMediaHint,
+  modelSupportsMedia,
+} from "../models/modalities.ts";
 import { isResearcherModelRef, resolveResearcherTarget } from "../models/researcher.ts";
-import type { ResearchBackendKind } from "../models/types.ts";
+import type { ResearchBackendKind, ToolResultMedia } from "../models/types.ts";
 import { buildMessagesFromLog, buildToolDefinitions } from "../context/prompt-builder.ts";
 import { planCompaction, summarizeEntries } from "../context/compaction.ts";
 import {
@@ -31,9 +40,12 @@ import {
   shellCompletedNote,
   userCheckboxToggledNote,
 } from "../context/system-prompt.ts";
+import { formatSize } from "../tools/file-tools.ts";
 import { ShellManager } from "../tools/shell.ts";
 import { executeWebFetch, executeWebSearch } from "../tools/web-tools.ts";
 import { executeWriteTool } from "../tools/write.ts";
+
+const MAX_INLINE_MEDIA_BYTES = 20 * 1024 * 1024; // 20MB safety cap
 
 export type EventListener = (event: DaemonEvent) => void;
 
@@ -52,6 +64,8 @@ export class SessionEngine {
     { model: ModelInfo; reasoning: ReasoningLevel; role?: AgentRole; researchBackend?: ResearchBackendKind }
   >();
   private readonly closedSubagents = new Set<string>();
+  /** Media read via `tc read` during a bash tool execution, keyed by parentToolId. */
+  private readonly pendingToolMedia = new Map<string, ToolResultMedia[]>();
 
   constructor(opts: { store?: SessionStore; registry?: ModelRegistry } = {}) {
     this.store = opts.store ?? new SessionStore();
@@ -117,8 +131,12 @@ export class SessionEngine {
     lineRange?: string;
     detail?: string;
     imagePath?: string;
+    mediaPath?: string;
+    mediaKind?: MediaKind;
+    mimeType?: string;
+    sizeBytes?: number;
     output?: string;
-  }): Promise<ToolRunInfo> {
+  }): Promise<{ info: ToolRunInfo; mediaSupported?: boolean; mediaHint?: string }> {
     const id = `tc-${randomUUID().slice(0, 8)}`;
     const tmpDir = getSessionTmpDir(this.store.paths, opts.sessionId, opts.subagentId);
     await mkdir(tmpDir, { recursive: true });
@@ -126,6 +144,37 @@ export class SessionEngine {
     const logDisplayPath = toDisplayPath(this.store.paths, logPath);
     if (opts.output) {
       await writeFile(logPath, opts.output, "utf8").catch(() => {});
+    }
+
+    let mediaSupported: boolean | undefined;
+    let mediaHint: string | undefined;
+
+    if (opts.tool === "read" && opts.status === "completed" && opts.mediaPath && opts.mediaKind) {
+      const turnKey = opts.subagentId ? `${opts.sessionId}:${opts.subagentId}` : opts.sessionId;
+      const activeModel = this.activeModels.get(turnKey)?.model;
+      if (activeModel && !modelSupportsMedia(activeModel, opts.mediaKind)) {
+        mediaSupported = false;
+        const capableModel = findCapableModel(this.registry.list(), opts.mediaKind, activeModel);
+        mediaHint = formatUnsupportedMediaHint({
+          path: opts.path ?? opts.mediaPath,
+          kind: opts.mediaKind,
+          mimeType: opts.mimeType ?? "application/octet-stream",
+          sizeBytes: opts.sizeBytes ?? 0,
+          currentModel: activeModel,
+          capableModel,
+        });
+      } else {
+        mediaSupported = true;
+        if (opts.parentToolId) {
+          const list = this.pendingToolMedia.get(opts.parentToolId) ?? [];
+          list.push({
+            kind: opts.mediaKind,
+            path: opts.mediaPath,
+            mimeType: opts.mimeType ?? "application/octet-stream",
+          });
+          this.pendingToolMedia.set(opts.parentToolId, list);
+        }
+      }
     }
 
     const now = new Date().toISOString();
@@ -138,6 +187,8 @@ export class SessionEngine {
       command: opts.path,
       logPath: logDisplayPath,
       imagePath: opts.imagePath,
+      mediaPath: opts.mediaPath,
+      mediaKind: opts.mediaKind,
       parentToolId: opts.parentToolId,
       path: opts.path,
       diff: opts.diff,
@@ -152,7 +203,7 @@ export class SessionEngine {
 
     await this.store.appendLog(opts.sessionId, { type: "tool_state", tool: info }, opts.subagentId);
     this.emit({ type: "tool.finished", sessionId: opts.sessionId, tool: info, subagentId: opts.subagentId });
-    return info;
+    return { info, mediaSupported, mediaHint };
   }
 
   async notifyAgent(opts: {
@@ -332,7 +383,11 @@ export class SessionEngine {
     title: string;
     subagentId?: string;
     agentRole?: AgentRole;
-  }): Promise<{ outputForAgent: string; isError: boolean }> {
+  }): Promise<{
+    outputForAgent: string;
+    isError: boolean;
+    media?: Array<{ kind: MediaKind; mimeType: string; base64: string; uri: string }>;
+  }> {
     const meta = await this.store.loadMeta(opts.sessionId);
     const isResearcher =
       opts.agentRole === "researcher" || (await this.isResearcherTurn(opts.sessionId, opts.subagentId));
@@ -345,9 +400,36 @@ export class SessionEngine {
       subagentId: opts.subagentId,
       agentRole: isResearcher ? "researcher" : "default",
     });
+
+    const collected = this.pendingToolMedia.get(res.tool.id);
+    this.pendingToolMedia.delete(res.tool.id);
+    let encodedMedia:
+      | Array<{ kind: MediaKind; mimeType: string; base64: string; uri: string }>
+      | undefined;
+    if (collected && collected.length > 0) {
+      encodedMedia = [];
+      for (const item of collected) {
+        try {
+          const buf = await readFile(item.path);
+          if (buf.length > 0 && buf.length <= MAX_INLINE_MEDIA_BYTES) {
+            encodedMedia.push({
+              kind: item.kind,
+              mimeType: item.mimeType,
+              base64: buf.toString("base64"),
+              uri: pathToFileURL(item.path).href,
+            });
+          }
+        } catch {
+          // Ignore unreadable media files
+        }
+      }
+      if (encodedMedia.length === 0) encodedMedia = undefined;
+    }
+
     return {
       outputForAgent: res.outputForAgent,
       isError: res.tool.status === "failed",
+      media: encodedMedia,
     };
   }
 
@@ -525,10 +607,19 @@ export class SessionEngine {
     return summary;
   }
 
+  private formatAttachmentsSection(attachments: MediaAttachment[]): string {
+    if (attachments.length === 0) return "";
+    const lines = attachments.map(
+      (a) => `- ${a.name} (${a.mimeType}, ${formatSize(a.sizeBytes)}): ${a.path}`,
+    );
+    return `<attachments>\n${lines.join("\n")}\nUse \`tc read <path>\` to inspect attached media.\n</attachments>`;
+  }
+
   async sendMessage(opts: {
     sessionId: string;
     text: string;
     mentions?: Mention[];
+    attachments?: MediaAttachmentInput[];
     cwd?: string | null;
     subagentId?: string;
   }): Promise<void> {
@@ -537,10 +628,23 @@ export class SessionEngine {
     this.watcher.watchSession(opts.sessionId);
     await this.registry.detect();
 
+    const savedAttachments: MediaAttachment[] = [];
+    if (opts.attachments && opts.attachments.length > 0) {
+      for (const att of opts.attachments) {
+        savedAttachments.push(
+          await this.store.saveMediaAttachment(opts.sessionId, att, opts.subagentId),
+        );
+      }
+    }
+    const attachmentsBlock = this.formatAttachmentsSection(savedAttachments);
+
     if (opts.subagentId) {
       const subMeta = await this.store.loadSubagentMeta(opts.sessionId, opts.subagentId);
       const mergedMentions = this.mergeMentions(opts.text, opts.mentions ?? []);
-      const agentText = this.formatAgentFacingText(opts.text, opts.mentions ?? [], mergedMentions);
+      let agentText = this.formatAgentFacingText(opts.text, opts.mentions ?? [], mergedMentions);
+      if (attachmentsBlock) {
+        agentText = agentText ? `${agentText}\n\n${attachmentsBlock}` : attachmentsBlock;
+      }
       const userEntry = await this.store.appendLog(
         opts.sessionId,
         {
@@ -548,6 +652,7 @@ export class SessionEngine {
           text: opts.text,
           agentText,
           mentions: mergedMentions,
+          attachments: savedAttachments.length > 0 ? savedAttachments : undefined,
           sender: "user",
         },
         opts.subagentId,
@@ -561,6 +666,7 @@ export class SessionEngine {
           id: userEntry.id,
           text: opts.text,
           mentions: mergedMentions,
+          attachments: savedAttachments.length > 0 ? savedAttachments : undefined,
           timestamp: userEntry.timestamp,
           sender: "user",
         },
@@ -643,6 +749,9 @@ export class SessionEngine {
     }
 
     let agentText = this.formatAgentFacingText(opts.text, opts.mentions ?? [], mergedMentions);
+    if (attachmentsBlock) {
+      agentText = agentText ? `${agentText}\n\n${attachmentsBlock}` : attachmentsBlock;
+    }
     if (!meta.delegateTipSent && agentText.includes("<AGENT ")) {
       meta.delegateTipSent = true;
       agentText = `${agentText}\n\n${delegateHelpNote()}`;
@@ -654,6 +763,7 @@ export class SessionEngine {
       text: opts.text,
       agentText,
       mentions: mergedMentions,
+      attachments: savedAttachments.length > 0 ? savedAttachments : undefined,
       sender: "user",
     });
 
@@ -664,6 +774,7 @@ export class SessionEngine {
         id: userEntry.id,
         text: opts.text,
         mentions: mergedMentions,
+        attachments: savedAttachments.length > 0 ? savedAttachments : undefined,
         timestamp: userEntry.timestamp,
         sender: "user",
       },
@@ -1167,6 +1278,8 @@ export class SessionEngine {
               subagentId: opts.subagentId,
               agentRole: effectiveRole,
             });
+            const readMedia = this.pendingToolMedia.get(res.tool.id);
+            this.pendingToolMedia.delete(res.tool.id);
             await this.store.appendLog(
               sessionId,
               {
@@ -1176,6 +1289,7 @@ export class SessionEngine {
                 content: res.outputForAgent,
                 isError: res.tool.status === "failed",
                 logPath: res.logDisplayPath,
+                media: readMedia && readMedia.length > 0 ? readMedia : undefined,
               },
               opts.subagentId,
             );

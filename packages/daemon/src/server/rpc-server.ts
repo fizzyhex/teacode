@@ -48,7 +48,7 @@ export class DaemonRpcServer {
           try {
             const body = (await req.json()) as Record<string, unknown>;
             if (url.pathname === "/api/tool-event") {
-              const info = await engine.reportCliToolEvent({
+              const result = await engine.reportCliToolEvent({
                 sessionId: String(body.sessionId ?? ""),
                 subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
                 parentToolId: typeof body.parentToolId === "string" ? body.parentToolId : undefined,
@@ -62,9 +62,21 @@ export class DaemonRpcServer {
                 lineRange: typeof body.lineRange === "string" ? body.lineRange : undefined,
                 detail: typeof body.detail === "string" ? body.detail : undefined,
                 imagePath: typeof body.imagePath === "string" ? body.imagePath : undefined,
+                mediaPath: typeof body.mediaPath === "string" ? body.mediaPath : undefined,
+                mediaKind:
+                  body.mediaKind === "image" || body.mediaKind === "video" || body.mediaKind === "audio"
+                    ? body.mediaKind
+                    : undefined,
+                mimeType: typeof body.mimeType === "string" ? body.mimeType : undefined,
+                sizeBytes: typeof body.sizeBytes === "number" ? body.sizeBytes : undefined,
                 output: typeof body.output === "string" ? body.output : undefined,
               });
-              return Response.json({ ok: true, id: info.id });
+              return Response.json({
+                ok: true,
+                id: result.info.id,
+                mediaSupported: result.mediaSupported,
+                mediaHint: result.mediaHint,
+              });
             }
             if (url.pathname === "/api/notify") {
               await engine.notifyAgent({
@@ -293,7 +305,14 @@ export class DaemonRpcServer {
       case "chat.send": {
         // Fire-and-forget turn execution so RPC returns immediately while events stream
         void this.engine.sendMessage(
-          params as { sessionId: string; text: string; mentions?: []; cwd?: string | null; subagentId?: string },
+          params as {
+            sessionId: string;
+            text: string;
+            mentions?: [];
+            attachments?: [];
+            cwd?: string | null;
+            subagentId?: string;
+          },
         ).catch(() => {});
         return { accepted: true };
       }

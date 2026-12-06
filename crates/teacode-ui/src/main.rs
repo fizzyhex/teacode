@@ -4,6 +4,7 @@ mod highlight;
 mod icons;
 mod input;
 mod markdown;
+mod media;
 mod protocol;
 mod rpc;
 mod selection;
