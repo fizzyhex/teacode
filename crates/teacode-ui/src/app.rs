@@ -420,6 +420,7 @@ pub struct TeaCodeApp {
     sessions: Vec<SessionSummary>,
     pub(crate) active_session_id: Option<String>,
     session_details: HashMap<String, SessionDetail>,
+    newly_created_sessions: std::collections::HashSet<String>,
     drafts: HashMap<String, String>,
     closed_subagent_tabs: std::collections::HashSet<(String, String)>,
 
@@ -627,6 +628,7 @@ impl TeaCodeApp {
             sessions: Vec::new(),
             active_session_id: None,
             session_details: HashMap::new(),
+            newly_created_sessions: std::collections::HashSet::new(),
             drafts: HashMap::new(),
             closed_subagent_tabs: std::collections::HashSet::new(),
             live_sessions: HashMap::new(),
@@ -1132,6 +1134,7 @@ impl TeaCodeApp {
                     "session.create" => {
                         if let Ok(summary) = serde_json::from_value::<SessionSummary>(val) {
                             let id = summary.id.clone();
+                            self.newly_created_sessions.insert(id.clone());
                             self.sessions.retain(|s| s.id != id);
                             self.sessions.insert(0, summary);
                             self.select_session(id, cx);
@@ -1785,15 +1788,58 @@ impl TeaCodeApp {
     // Sessions & chat
     // -----------------------------------------------------------------------
 
+    fn is_empty_session(&self, id: &str, draft: &str, attachments: &[PendingAttachment]) -> bool {
+        if !draft.trim().is_empty() || !attachments.is_empty() {
+            return false;
+        }
+        if self.session_is_busy(id) || self.is_session_streaming(id) {
+            return false;
+        }
+        if self.terminals.iter().any(|t| t.session_id == id)
+            || self.browsers.iter().any(|b| b.session_id == id)
+        {
+            return false;
+        }
+        match self.session_details.get(id) {
+            Some(detail) => {
+                detail.messages.is_empty()
+                    && detail.sections.is_empty()
+                    && detail.tools.is_empty()
+                    && detail.turns.is_empty()
+                    && detail.subagents.is_empty()
+                    && detail.browsers.is_empty()
+                    && !detail.active_turn
+            }
+            None => self.newly_created_sessions.contains(id),
+        }
+    }
+
+    fn cleanup_empty_session(&mut self, id: &str) {
+        self.client.call("session.delete", "session.delete", json!({ "id": id }));
+        self.sessions.retain(|x| x.id != id);
+        self.live_sessions.remove(id);
+        self.session_details.remove(id);
+        self.newly_created_sessions.remove(id);
+        self.drafts.remove(id);
+        self.draft_attachments.remove(id);
+        self.tilings.remove(id);
+        self.conv_scrolls.remove(id);
+    }
+
     fn select_session(&mut self, id: String, cx: &mut Context<Self>) {
         self.chat_smooth.cancel();
         let prev_id = self.active_session_id.clone();
         if prev_id.as_deref() != Some(id.as_str()) {
-            // Preserve per-session composer draft across tab switches.
+            // Preserve per-session composer draft across tab switches, or delete empty new sessions.
             if let Some(prev) = prev_id {
                 let cur_draft = self.chat_input.read(cx).value().to_string();
-                self.drafts.insert(prev.clone(), cur_draft);
-                self.draft_attachments.insert(prev, std::mem::take(&mut self.pending_attachments));
+                let cur_attachments = std::mem::take(&mut self.pending_attachments);
+                if self.is_empty_session(&prev, &cur_draft, &cur_attachments) {
+                    self.cleanup_empty_session(&prev);
+                } else {
+                    self.drafts.insert(prev.clone(), cur_draft);
+                    self.draft_attachments.insert(prev, cur_attachments);
+                }
             }
             let next_draft = self.drafts.get(&id).cloned().unwrap_or_default();
             self.pending_attachments = self.draft_attachments.get(&id).cloned().unwrap_or_default();
@@ -1852,7 +1898,9 @@ impl TeaCodeApp {
         self.sessions.retain(|x| x.id != id);
         self.live_sessions.remove(&id);
         self.session_details.remove(&id);
+        self.newly_created_sessions.remove(&id);
         self.drafts.remove(&id);
+        self.draft_attachments.remove(&id);
         self.terminals.retain(|t| t.session_id != id);
         if self.active_session_id.as_deref() == Some(id.as_str()) {
             self.active_session_id = None;
