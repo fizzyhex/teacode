@@ -84,7 +84,6 @@ const IMAGE_EXTENSIONS = new Set([
   ".ico",
   ".tiff",
   ".tif",
-  ".svg",
 ]);
 
 function isImagePath(p: string): boolean {

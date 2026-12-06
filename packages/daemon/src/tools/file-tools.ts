@@ -17,7 +17,6 @@ export const IMAGE_MIME_BY_EXT: Record<string, string> = {
   ".ico": "image/x-icon",
   ".tiff": "image/tiff",
   ".tif": "image/tiff",
-  ".svg": "image/svg+xml",
 };
 
 export const VIDEO_MIME_BY_EXT: Record<string, string> = {

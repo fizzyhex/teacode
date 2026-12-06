@@ -58,6 +58,14 @@ describe("Media detection & modality inference", () => {
     expect(detectMediaType("clip.mp4")).toEqual({ kind: "video", mimeType: "video/mp4" });
     expect(detectMediaType("voice.mp3")).toEqual({ kind: "audio", mimeType: "audio/mpeg" });
     expect(detectMediaType("readme.md")).toBeNull();
+    expect(detectMediaType("ember-fire.svg")).toBeNull();
+
+    const svgPath = join(root, "ember-fire.svg");
+    await writeFile(svgPath, "<svg>\n  <circle r=\"5\"/>\n</svg>\n", "utf8");
+    const svgRes = await executeReadFile({ path: svgPath, offset: 2, limit: 1 });
+    expect(svgRes.isMedia).toBe(false);
+    expect(svgRes.isImage).toBe(false);
+    expect(svgRes.outputText).toContain("<circle r=\"5\"/>");
 
     const vidPath = join(root, "sample.mp4");
     await writeFile(vidPath, new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]));
