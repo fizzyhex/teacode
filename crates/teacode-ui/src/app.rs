@@ -27,7 +27,7 @@ use crate::browser::{build_raw_browser_webview, create_browser_pane_from_webview
 use crate::browser::create_browser_pane;
 use crate::browser::{capture_webview_png, encode_frames_to_video, BrowserIpcEvent, BrowserPane};
 use crate::highlight::{color_for_highlight, highlight_code, HighlightSpan};
-use crate::icons::{icon, Icon};
+use crate::icons::{flipbook_book_icon, icon, Icon};
 use crate::input::{
     active_macro_query, active_mention_query_for_models, macro_ranges, media_token_ranges,
     mention_ranges, TextInput, TextInputEvent,
@@ -459,6 +459,7 @@ pub struct TeaCodeApp {
     picker_dismissed_at: Option<usize>,
     macro_picker: Option<MacroPicker>,
     macro_picker_dismissed_at: Option<usize>,
+    pending_macros: Option<Vec<MacroInfo>>,
     confirm_delete: Option<String>,
     lightbox: Option<ImageLightbox>,
     window_title: String,
@@ -650,6 +651,7 @@ impl TeaCodeApp {
             picker_dismissed_at: None,
             macro_picker: None,
             macro_picker_dismissed_at: None,
+            pending_macros: None,
             confirm_delete: None,
             lightbox: None,
             sidebar_collapsed: false,
@@ -1030,7 +1032,7 @@ impl TeaCodeApp {
                 self.connected = true;
                 self.status_error = None;
                 self.client.call("models.list", "models.list", json!({}));
-                self.client.call("macros.list", "macros.list", json!({}));
+                self.refresh_macros();
                 self.client.call("session.list", "session.list", json!({}));
             }
             RpcInbox::Disconnected(reason) => {
@@ -1062,11 +1064,9 @@ impl TeaCodeApp {
                             self.models = models;
                         }
                     }
-                    "macros.list" => {
+                    "macros.list" | "skills.setEnabled" => {
                         if let Ok(macros) = serde_json::from_value::<Vec<MacroInfo>>(val) {
-                            let names = Self::all_macro_names(&macros);
-                            self.chat_input.update(cx, |i, _| i.set_macro_names(names));
-                            self.macros = macros;
+                            self.apply_macros_update(macros, cx);
                         }
                     }
                     "session.list" => {
@@ -1772,6 +1772,7 @@ impl TeaCodeApp {
             self.sync_cwd_from_session(summary_cwd.as_deref(), cx);
         }
         self.client.call("session.get", "session.get", json!({ "id": id }));
+        self.refresh_macros();
     }
 
     fn close_subagent_tab(&mut self, subagent_id: String, cx: &mut Context<Self>) {
@@ -2067,6 +2068,7 @@ impl TeaCodeApp {
         self.chat_scroll.scroll_to_bottom();
         self.picker = None;
         self.macro_picker = None;
+        self.flush_pending_macros();
         self.cwd_picker = None;
     }
 
@@ -2253,6 +2255,72 @@ impl TeaCodeApp {
         }
     }
 
+    fn apply_macros_update(&mut self, macros: Vec<MacroInfo>, cx: &mut Context<Self>) {
+        let names = Self::all_macro_names(&macros);
+        self.chat_input.update(cx, |i, _| i.set_macro_names(names));
+        if self.macro_picker.is_some() {
+            // Preserve the current visual order while the picker is open so toggling
+            // a skill does not shift rows under the user's cursor; defer re-ordering
+            // until the menu closes.
+            let mut by_id: HashMap<String, MacroInfo> =
+                macros.iter().cloned().map(|m| (m.id.clone(), m)).collect();
+            let mut next = Vec::with_capacity(macros.len());
+            for existing in &self.macros {
+                if let Some(updated) = by_id.remove(&existing.id) {
+                    next.push(updated);
+                }
+            }
+            for m in &macros {
+                if let Some(added) = by_id.remove(&m.id) {
+                    next.push(added);
+                }
+            }
+            self.macros = next;
+            self.pending_macros = Some(macros);
+        } else {
+            self.macros = macros;
+            self.pending_macros = None;
+        }
+    }
+
+    fn flush_pending_macros(&mut self) {
+        if let Some(pending) = self.pending_macros.take() {
+            self.macros = pending;
+        }
+    }
+
+    fn refresh_macros(&self) {
+        let mut params = serde_json::Map::new();
+        if let Some(sid) = &self.active_session_id {
+            params.insert("sessionId".into(), json!(sid));
+        }
+        if let Some(cwd) = &self.active_cwd {
+            params.insert("cwd".into(), json!(cwd));
+        }
+        self.client.call("macros.list", "macros.list", serde_json::Value::Object(params));
+    }
+
+    fn toggle_skill_enabled(&mut self, skill_id: &str, enabled: bool, cx: &mut Context<Self>) {
+        if let Some(m) = self.macros.iter_mut().find(|m| m.id == skill_id) {
+            m.enabled = Some(enabled);
+        }
+        let mut params = serde_json::Map::new();
+        params.insert("skillId".into(), json!(skill_id));
+        params.insert("enabled".into(), json!(enabled));
+        if let Some(sid) = &self.active_session_id {
+            params.insert("sessionId".into(), json!(sid));
+        }
+        if let Some(cwd) = &self.active_cwd {
+            params.insert("cwd".into(), json!(cwd));
+        }
+        self.client.call(
+            "skills.setEnabled",
+            "skills.setEnabled",
+            serde_json::Value::Object(params),
+        );
+        cx.notify();
+    }
+
     fn all_macro_names(macros: &[MacroInfo]) -> Vec<String> {
         let mut names = Vec::new();
         for m in macros {
@@ -2292,11 +2360,13 @@ impl TeaCodeApp {
             self.macro_picker_dismissed_at = Some(p.range.start);
         }
         self.macro_picker = None;
+        self.flush_pending_macros();
     }
 
     fn choose_macro(&mut self, macro_info: &MacroInfo, window: &mut Window, cx: &mut Context<Self>) {
         let Some(picker) = self.macro_picker.take() else { return };
         self.macro_picker_dismissed_at = None;
+        self.flush_pending_macros();
         let token = format!("${} ", macro_info.name);
         self.chat_input.update(cx, |i, cx| i.replace_range(picker.range, &token, cx));
         self.focus_composer(window, cx);
@@ -2371,6 +2441,7 @@ impl TeaCodeApp {
             None => {
                 self.macro_picker_dismissed_at = None;
                 self.macro_picker = None;
+                self.flush_pending_macros();
             }
         }
     }
@@ -2526,6 +2597,7 @@ impl TeaCodeApp {
                 json!({ "sessionId": sid, "cwd": next }),
             );
         }
+        self.refresh_macros();
         self.cwd_picker = None;
         cx.notify();
     }
@@ -5782,8 +5854,36 @@ impl TeaCodeApp {
             "notify" => Icon::Bell,
             "user_send" => Icon::ChatCircle,
             "delegate" => Icon::Sparkle,
+            "skill" => Icon::BookOpen,
             _ => Icon::Terminal,
         }
+    }
+
+    fn is_skill_tool(t: &ToolRunInfo) -> bool {
+        if t.tool == "skill" {
+            return true;
+        }
+        if t.tool == "read" {
+            if let Some(p) = t.path.as_deref() {
+                let lower = p.to_ascii_lowercase();
+                if lower.ends_with("/skill.md") || lower.ends_with("\\skill.md") || lower == "skill.md" {
+                    return true;
+                }
+            }
+        }
+        if t.tool == "bash" {
+            if let Some(cmd) = t.command.as_deref() {
+                let trimmed = cmd.trim();
+                if trimmed.starts_with("tc skill ")
+                    || trimmed.starts_with("teacode skill ")
+                    || (Self::is_single_teacode_command(Some(trimmed))
+                        && trimmed.to_ascii_lowercase().contains("skill.md"))
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn is_single_teacode_command(cmd: Option<&str>) -> bool {
@@ -5878,10 +5978,11 @@ impl TeaCodeApp {
         } else {
             colors::ACCENT_GREEN()
         };
-        let kind_icon = Self::tool_icon(&t.tool);
+        let is_skill = Self::is_skill_tool(t);
+        let kind_icon = if is_skill { Icon::BookOpen } else { Self::tool_icon(&t.tool) };
         let status_label = match t.exit_code {
             Some(c) if !running && c != 0 => format!("exit {c}"),
-            Some(0) if !running && matches!(t.tool.as_str(), "read" | "edit" | "write" | "notify" | "user_send") => {
+            Some(0) if !running && matches!(t.tool.as_str(), "read" | "edit" | "write" | "notify" | "user_send" | "skill") => {
                 t.line_range
                     .clone()
                     .or_else(|| t.detail.clone())
@@ -5998,7 +6099,13 @@ impl TeaCodeApp {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(if running {
+                    .child(if running && is_skill {
+                        flipbook_book_icon(
+                            SharedString::from(format!("tc-book-{}", t.id)),
+                            14.0,
+                            accent,
+                        )
+                    } else if running {
                         pulse_dot(SharedString::from(format!("tc-p-{}", t.id)), accent).into_any_element()
                     } else if failed {
                         icon(Icon::X, 12.0, accent).into_any_element()
@@ -6054,9 +6161,26 @@ impl TeaCodeApp {
                     .flex_col()
                     .gap(px(4.0));
                 for child in children {
+                    let c_running = matches!(child.status.as_str(), "running" | "backgrounded");
                     let c_failed = matches!(child.status.as_str(), "failed" | "interrupted");
-                    let c_accent = if c_failed { colors::ACCENT_RED() } else { colors::ACCENT_GREEN() };
-                    let c_icon = Self::tool_icon(&child.tool);
+                    let c_accent = if c_running {
+                        colors::ACCENT_AMBER()
+                    } else if c_failed {
+                        colors::ACCENT_RED()
+                    } else {
+                        colors::ACCENT_GREEN()
+                    };
+                    let c_is_skill = Self::is_skill_tool(child);
+                    let c_icon = if c_is_skill { Icon::BookOpen } else { Self::tool_icon(&child.tool) };
+                    let c_icon_el: AnyElement = if c_running && c_is_skill {
+                        flipbook_book_icon(
+                            SharedString::from(format!("tc-sub-book-{}", child.id)),
+                            13.0,
+                            c_accent,
+                        )
+                    } else {
+                        icon(c_icon, 12.0, c_accent).into_any_element()
+                    };
                     let c_label = child.path.as_deref().unwrap_or(&child.title).to_string();
                     let c_diff_counts = match (child.added_lines, child.removed_lines) {
                         (Some(a), Some(r)) if a > 0 || r > 0 => Some((a, r)),
@@ -6081,7 +6205,7 @@ impl TeaCodeApp {
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
-                                .child(icon(c_icon, 12.0, c_accent))
+                                .child(c_icon_el)
                                 .child(pill(child.tool.clone(), colors::ACCENT_BLUE()))
                                 .child(
                                     div()
@@ -8098,6 +8222,25 @@ impl TeaCodeApp {
             .map(|(pos, m)| {
                 let highlighted = pos == picker.highlighted;
                 let chosen = m.clone();
+                let is_skill = m.kind.as_deref() == Some("skill");
+                let is_enabled = m.enabled.unwrap_or(true);
+                let toggle_id = m.id.clone();
+                let name_color = if is_skill && !is_enabled {
+                    colors::TEXT_MUTED()
+                } else {
+                    colors::ACCENT_PURPLE()
+                };
+                let icon_color = if is_enabled {
+                    colors::ACCENT_PURPLE()
+                } else {
+                    colors::TEXT_MUTED()
+                };
+                let scope_badge = if is_skill && m.scope.as_deref() == Some("project") {
+                    Some("cwd")
+                } else {
+                    None
+                };
+
                 div()
                     .id(SharedString::from(format!("macro-pick-{}", m.id)))
                     .mx(px(4.))
@@ -8108,31 +8251,98 @@ impl TeaCodeApp {
                     .when(highlighted, |d| d.bg(colors::BG_ACTIVE()))
                     .hover(|s| s.bg(colors::BG_HOVER()))
                     .flex()
-                    .flex_col()
-                    .gap(px(2.))
+                    .items_center()
+                    .gap(px(8.))
                     .on_click(cx.listener(move |this, _ev, window, cx| {
                         this.choose_macro(&chosen, window, cx);
                     }))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
-                            .items_center()
-                            .gap(px(6.))
+                            .flex_col()
+                            .gap(px(2.))
                             .child(
                                 div()
-                                    .font_family(MONO_FONT)
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(colors::ACCENT_PURPLE())
-                                    .child(format!("${}", m.name)),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .when(is_skill, |d| d.child(icon(Icon::BookOpen, 13.0, icon_color)))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(name_color)
+                                            .child(format!("${}", m.name)),
+                                    )
+                                    .when_some(scope_badge, |d, badge| {
+                                        d.child(
+                                            div()
+                                                .px(px(4.))
+                                                .py(px(1.))
+                                                .rounded(px(3.))
+                                                .bg(tint(colors::ACCENT_BLUE(), 0.16))
+                                                .text_size(px(9.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(colors::ACCENT_BLUE())
+                                                .child(badge),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(colors::TEXT_MUTED())
+                                    .child(m.description),
                             ),
                     )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(colors::TEXT_MUTED())
-                            .child(m.description),
-                    )
+                    .when(is_skill, |d| {
+                        let track_bg = if is_enabled {
+                            colors::ACCENT_PURPLE()
+                        } else {
+                            colors::BORDER_STRONG()
+                        };
+                        d.child(
+                            div()
+                                .id(SharedString::from(format!("skill-toggle-{}", m.id)))
+                                .flex_shrink_0()
+                                .w(px(28.))
+                                .h(px(16.))
+                                .p(px(2.))
+                                .rounded(px(999.))
+                                .bg(track_bg)
+                                .flex()
+                                .items_center()
+                                .when(is_enabled, |s| s.justify_end())
+                                .when(!is_enabled, |s| s.justify_start())
+                                .cursor_pointer()
+                                .tooltip(tooltip(
+                                    if is_enabled {
+                                        "Auto-discovery ON (click to hide from agent; still callable via $skill)"
+                                    } else {
+                                        "Auto-discovery OFF (click to enable for agent discovery)"
+                                    },
+                                    None,
+                                ))
+                                .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_skill_enabled(&toggle_id, !is_enabled, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .size(px(12.))
+                                        .rounded(px(999.))
+                                        .bg(colors::TEXT_PRIMARY()),
+                                ),
+                        )
+                    })
                     .into_any_element()
             })
             .collect();

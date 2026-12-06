@@ -385,7 +385,7 @@ pub fn macro_ranges(text: &str, names: &[String]) -> Vec<(Range<usize>, String)>
             if chars.next().is_some_and(|ch| ch.is_ascii_alphabetic()) {
                 let len: usize = rest
                     .chars()
-                    .take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+                    .take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | ':'))
                     .map(char::len_utf8)
                     .sum();
                 let token = &rest[..len];
@@ -414,7 +414,7 @@ pub fn active_macro_query(text: &str, cursor: usize) -> Option<(Range<usize>, St
         if !chars.next().is_some_and(|c| c.is_ascii_alphabetic()) {
             return None;
         }
-        if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
+        if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':')) {
             return None;
         }
     }
@@ -1328,5 +1328,15 @@ mod tests {
         assert_eq!(active_macro_query("cost $50", 8), None);
         assert_eq!(active_macro_query("foo$tun", 7), None);
         assert_eq!(active_macro_query("with $tuneables ", 16), None);
+        // Colon-prefixed skill macros
+        let skill_names = vec!["skill:do-anything".to_string()];
+        let s = "run $skill:do-anything please";
+        let s_ranges = macro_ranges(s, &skill_names);
+        assert_eq!(s_ranges.len(), 1);
+        assert_eq!(&s[s_ranges[0].0.clone()], "$skill:do-anything");
+        assert_eq!(
+            active_macro_query("use $skill:do", 13),
+            Some((4..13, "skill:do".into()))
+        );
     }
 }

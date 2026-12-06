@@ -101,6 +101,16 @@ pub struct MacroInfo {
     #[serde(default)]
     pub aliases: Vec<String>,
     pub description: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub skill_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

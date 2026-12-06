@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { access } from "node:fs/promises";
 import { basename } from "node:path";
-import { BROWSER_HELP, DELEGATE_HELP, TAB_HELP } from "../context/system-prompt.ts";
+import { BROWSER_HELP, DELEGATE_HELP, SKILL_HELP, TAB_HELP } from "../context/system-prompt.ts";
 import {
   executeEditFile,
   executeReadFile,
@@ -54,7 +54,9 @@ Tools:
   browser <new|page|exec|move|input|capture|resize|logs> [args...]
       Open and control interactive Browser tabs.
   tab <list|focus|close> [tab_id]
-      List, focus, or close tabs in the workspace.${researcherSection}
+      List, focus, or close tabs in the workspace.
+  skill <name|list>
+      Load a skill's full SKILL.md instructions or list enabled skills.${researcherSection}
 
 Run \`teacode <tool> --help\` for detailed options.`;
 }
@@ -89,6 +91,7 @@ Wake/trigger the agent with a <note> message. Reads stdin if no positional messa
   delegate: DELEGATE_HELP,
   browser: BROWSER_HELP,
   tab: TAB_HELP,
+  skill: SKILL_HELP,
   web_search: `Usage: teacode web_search <query> [--limit <N>]
 Search the web (researcher-only, backed by donsetch).`,
   web_fetch: `Usage: teacode web_fetch <url> [--focus <topic>]
@@ -931,6 +934,28 @@ async function cmdTab(args: string[]): Promise<void> {
   console.log(output);
 }
 
+async function cmdSkill(args: string[]): Promise<void> {
+  const arg = args[0];
+  if (!arg || arg === "--help" || arg === "-h" || arg === "help") {
+    console.log(TOOL_HELP.skill);
+    return;
+  }
+
+  if (!DAEMON_HTTP || !SESSION_ID) {
+    throw new Error("teacode skill requires an active teacode session.");
+  }
+
+  const action = arg === "list" ? "list" : "read";
+  const name = action === "read" ? arg : undefined;
+  const res = await postDaemon("/api/skill", { action, name });
+  const output = res && typeof res.output === "string" ? res.output : "";
+  if (res && res.isError) {
+    console.error(output || `skill ${arg} failed`);
+    process.exit(1);
+  }
+  console.log(output);
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const cmd = args[0];
@@ -971,6 +996,9 @@ async function main(): Promise<void> {
       break;
     case "tab":
       await cmdTab(rest);
+      break;
+    case "skill":
+      await cmdSkill(rest);
       break;
     default:
       console.error(`Unknown teacode tool: ${cmd}\n`);

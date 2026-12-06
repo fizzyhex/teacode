@@ -177,6 +177,17 @@ export class DaemonRpcServer {
               });
               return Response.json(result);
             }
+            if (url.pathname === "/api/skill") {
+              const action = body.action === "list" ? "list" : "read";
+              const result = await engine.runSkillCommand({
+                sessionId: String(body.sessionId ?? ""),
+                subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
+                parentToolId: typeof body.parentToolId === "string" ? body.parentToolId : undefined,
+                action,
+                name: typeof body.name === "string" ? body.name : undefined,
+              });
+              return Response.json(result);
+            }
             return Response.json({ error: `Unknown API route: ${url.pathname}` }, { status: 404 });
           } catch (err) {
             return Response.json(
@@ -472,7 +483,17 @@ export class DaemonRpcServer {
       case "models.list":
         return this.engine.registry.detect(Boolean(params.refresh));
       case "macros.list":
-        return this.engine.macros.list();
+        return this.engine.listMacros({
+          sessionId: params.sessionId as string | undefined,
+          cwd: params.cwd as string | undefined,
+        });
+      case "skills.setEnabled":
+        return this.engine.setSkillEnabled({
+          skillId: params.skillId as string,
+          enabled: Boolean(params.enabled),
+          sessionId: params.sessionId as string | undefined,
+          cwd: params.cwd as string | undefined,
+        });
       case "compaction.run":
         return this.engine.compactSession(
           params.sessionId as string,

@@ -1,9 +1,13 @@
 //! Embedded Phosphor SVG icons (https://phosphoricons.com) and GPUI AssetSource.
 
 use std::borrow::Cow;
+use std::time::Duration;
 
 use anyhow::Result;
-use gpui::{px, svg, AssetSource, Rgba, SharedString, Styled, Svg};
+use gpui::{
+    px, svg, Animation, AnimationExt, AnyElement, AssetSource, ElementId, IntoElement, Rgba,
+    SharedString, Styled, Svg,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
@@ -13,6 +17,13 @@ pub enum Icon {
     ArrowRight,
     At,
     Bell,
+    BookFlip0,
+    BookFlip1,
+    BookFlip2,
+    BookFlip3,
+    BookFlip4,
+    BookFlip5,
+    BookOpen,
     CaretDown,
     CaretUp,
     ChatCircle,
@@ -49,6 +60,13 @@ impl Icon {
             Self::ArrowRight => "icons/arrow-right.svg",
             Self::At => "icons/at.svg",
             Self::Bell => "icons/bell.svg",
+            Self::BookFlip0 => "icons/book-flip-0.svg",
+            Self::BookFlip1 => "icons/book-flip-1.svg",
+            Self::BookFlip2 => "icons/book-flip-2.svg",
+            Self::BookFlip3 => "icons/book-flip-3.svg",
+            Self::BookFlip4 => "icons/book-flip-4.svg",
+            Self::BookFlip5 => "icons/book-flip-5.svg",
+            Self::BookOpen => "icons/book-open.svg",
             Self::CaretDown => "icons/caret-down.svg",
             Self::CaretUp => "icons/caret-up.svg",
             Self::ChatCircle => "icons/chat-circle.svg",
@@ -85,6 +103,13 @@ const ALL_ICONS: &[(&str, &[u8])] = &[
     ("icons/arrow-right.svg", include_bytes!("../assets/icons/arrow-right.svg")),
     ("icons/at.svg", include_bytes!("../assets/icons/at.svg")),
     ("icons/bell.svg", include_bytes!("../assets/icons/bell.svg")),
+    ("icons/book-flip-0.svg", include_bytes!("../assets/icons/book-flip-0.svg")),
+    ("icons/book-flip-1.svg", include_bytes!("../assets/icons/book-flip-1.svg")),
+    ("icons/book-flip-2.svg", include_bytes!("../assets/icons/book-flip-2.svg")),
+    ("icons/book-flip-3.svg", include_bytes!("../assets/icons/book-flip-3.svg")),
+    ("icons/book-flip-4.svg", include_bytes!("../assets/icons/book-flip-4.svg")),
+    ("icons/book-flip-5.svg", include_bytes!("../assets/icons/book-flip-5.svg")),
+    ("icons/book-open.svg", include_bytes!("../assets/icons/book-open.svg")),
     ("icons/caret-down.svg", include_bytes!("../assets/icons/caret-down.svg")),
     ("icons/caret-up.svg", include_bytes!("../assets/icons/caret-up.svg")),
     ("icons/chat-circle.svg", include_bytes!("../assets/icons/chat-circle.svg")),
@@ -140,4 +165,32 @@ pub fn icon(which: Icon, size_px: f32, color: Rgba) -> Svg {
         .size(px(size_px))
         .flex_shrink_0()
         .text_color(color)
+}
+
+const BOOK_FLIP_FRAMES: [Icon; 6] = [
+    Icon::BookFlip0,
+    Icon::BookFlip1,
+    Icon::BookFlip2,
+    Icon::BookFlip3,
+    Icon::BookFlip4,
+    Icon::BookFlip5,
+];
+
+/// Flipbook-style animated book icon whose pages turn smoothly from right to left.
+pub fn flipbook_book_icon(id: impl Into<ElementId>, size_px: f32, color: Rgba) -> AnyElement {
+    svg()
+        .path(Icon::BookFlip0.path())
+        .size(px(size_px))
+        .flex_shrink_0()
+        .text_color(color)
+        .with_animation(
+            id,
+            Animation::new(Duration::from_millis(720)).repeat(),
+            move |el, delta| {
+                let idx = ((delta * BOOK_FLIP_FRAMES.len() as f32).floor() as usize)
+                    .min(BOOK_FLIP_FRAMES.len() - 1);
+                el.path(BOOK_FLIP_FRAMES[idx].path())
+            },
+        )
+        .into_any_element()
 }

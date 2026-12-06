@@ -12,6 +12,7 @@ You have \`bash\`. Inside \`bash\`, the \`teacode\` CLI (short alias \`tc\`) pro
 - \`tc delegate [--type <default|researcher>] [--model <id>] [--effort <level>] [--title <title>] [prompt]\`: spawn a subagent in a tab (use \`--type researcher\` for web research; defaults to parent model and medium effort)
 - \`tc browser <subcommand> [args...]\`: open and control interactive browser tabs (\`tc browser --help\` for subcommands)
 - \`tc tab <list|focus|close> [tab_id]\`: list, focus, or close tabs in the workspace
+- \`tc skill <name|list>\`: load a skill's instructions or list enabled skills
 
 Guidelines:
 - Use \`tc read\` to examine files instead of \`cat\` or \`sed\`.
@@ -121,6 +122,11 @@ Manage workspace tabs:
   list               List open tabs (chat, subagent, terminal, browser) with their Tab IDs, titles, and URLs.
   focus <tab_id>     Focus a tab by its Tab ID (e.g. \`<session>:browser:<id>\`).
   close <tab_id>     Close a tab by its Tab ID.`;
+
+export const SKILL_HELP = `Usage: tc skill <name|list>
+Load or list agent skills:
+  <name>             Load the full SKILL.md instructions for a skill (by slug or \`skill:<slug>\`).
+  list               List enabled skills available in this workspace.`;
 
 export function browserHelpNote(contextLine?: string): string {
   const prefix = contextLine ? `${contextLine}\n\n` : "";
