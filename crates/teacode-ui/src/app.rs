@@ -83,6 +83,7 @@ mod docs;
 mod files;
 mod git_switcher;
 mod providers;
+mod qr;
 mod queue;
 mod remote;
 mod titlebar;
@@ -91,6 +92,7 @@ mod workspace;
 use devices::{DevicesSheetSnapshot, DevicesUiState, PairingUiState};
 use git_switcher::GitPicker;
 use providers::ProviderUiState;
+use remote::{RemoteFocus, RemoteSheetSnapshot, RemoteUiState};
 
 use titlebar::{drag_region, TITLE_BAR_H};
 pub(crate) use titlebar::CUSTOM_CHROME;
@@ -657,6 +659,7 @@ pub struct TeaCodeApp {
     toasts: Vec<Toast>,
     next_toast: u64,
     devices_ui: DevicesUiState,
+    remote_ui: RemoteUiState,
 
     models: Vec<ModelInfo>,
     /// Native agent providers, approvals and the setup card.
@@ -791,6 +794,7 @@ pub struct TeaCodeApp {
     pub(crate) color_bubble_track: PopoverTrack<ColorBubbleState>,
     confirm_track: PopoverTrack<ConfirmDelete>,
     devices_track: PopoverTrack<DevicesSheetSnapshot>,
+    remote_track: PopoverTrack<RemoteSheetSnapshot>,
     lightbox_track: PopoverTrack<ImageLightbox>,
     /// The composer's leaf glow: lit while there's a draft or a reply is pending.
     composer_glow: std::cell::Cell<Fade>,
@@ -810,10 +814,17 @@ impl TeaCodeApp {
         let cwd_input = cx.new(|cx| TextInput::new("Type path (e.g. ~/projects) or browse…", false, cx));
         let git_input = cx.new(|cx| TextInput::new("Filter branches, or name a new one…", false, cx));
         let rename_device_input = cx.new(|cx| TextInput::new("Device name", false, cx));
+        let invite_label_input = cx.new(|cx| TextInput::new("Label (optional)", false, cx));
 
         cx.subscribe(&rename_device_input, |this, _input, ev, cx| match ev {
             TextInputEvent::Submit(_) => this.commit_rename_device(cx),
             _ => {}
+        })
+        .detach();
+
+        cx.subscribe(&invite_label_input, |this, input, ev, cx| match ev {
+            TextInputEvent::ContextMenu(pos) => this.open_input_menu(input, *pos, cx),
+            _ => cx.notify(),
         })
         .detach();
 
@@ -945,6 +956,7 @@ impl TeaCodeApp {
             toasts: Vec::new(),
             next_toast: 0,
             devices_ui: DevicesUiState::new(rename_device_input),
+            remote_ui: RemoteUiState::new(invite_label_input),
             models: Vec::new(),
             provider_ui: ProviderUiState::default(),
             macros: Vec::new(),
@@ -1047,6 +1059,7 @@ impl TeaCodeApp {
             color_bubble_track: PopoverTrack::default(),
             confirm_track: PopoverTrack::default(),
             devices_track: PopoverTrack::default(),
+            remote_track: PopoverTrack::default(),
             lightbox_track: PopoverTrack::default(),
             composer_glow: std::cell::Cell::new(Fade::new(Duration::from_millis(320), Duration::from_millis(900))),
             window_title: String::new(),
@@ -1104,11 +1117,31 @@ impl TeaCodeApp {
     fn on_capture_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = ev.keystroke.key.as_str();
 
+        if self.remote_ui.open && key == "escape" {
+            if self.remote_ui.session_picker_open {
+                self.remote_ui.session_picker_open = false;
+                cx.notify();
+            } else if self.remote_ui.confirm_revoke_id.is_some() {
+                self.remote_ui.confirm_revoke_id = None;
+                cx.notify();
+            } else if self.remote_ui.created_link.is_some() {
+                self.remote_ui.created_link = None;
+                cx.notify();
+            } else {
+                self.close_remote_sheet(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+
         if self.devices_ui.open && key == "escape" {
             if self.devices_ui.renaming_id.is_some() {
                 self.cancel_rename_device(cx);
             } else if self.devices_ui.confirm_revoke_id.is_some() {
                 self.devices_ui.confirm_revoke_id = None;
+                cx.notify();
+            } else if matches!(self.devices_ui.pairing, PairingUiState::ConfirmWarning) {
+                self.devices_ui.pairing = PairingUiState::Idle;
                 cx.notify();
             } else {
                 self.close_devices_sheet(cx);
@@ -1493,6 +1526,7 @@ impl TeaCodeApp {
                 self.client.call("session.list", "session.list", json!({}));
                 if self.is_owner() {
                     self.client.call("devices.list", "devices.list", json!({}));
+                    self.client.call("remote.status", "remote.status", json!({}));
                 }
             }
             RpcInbox::Disconnected(reason) => {
@@ -1513,6 +1547,9 @@ impl TeaCodeApp {
             }
             RpcInbox::Response { tag, result } if tag.starts_with("devices.") || tag.starts_with("pair.") => {
                 self.handle_devices_response(&tag, result, cx);
+            }
+            RpcInbox::Response { tag, result } if tag.starts_with("remote.") || tag.starts_with("invite.") => {
+                self.handle_remote_response(&tag, result, cx);
             }
             RpcInbox::Response { tag, result } => match result {
                 Ok(val) => match tag.as_str() {
@@ -2234,7 +2271,13 @@ impl TeaCodeApp {
             DaemonEvent::PairCompleted { device } => {
                 self.devices_ui.pairing = PairingUiState::Completed(device);
             }
-            DaemonEvent::InvitesUpdated { .. } => {}
+            DaemonEvent::RemoteUpdated { status } => {
+                self.apply_remote_status(status);
+            }
+            DaemonEvent::InvitesUpdated { invites } => {
+                self.remote_ui.invites = invites;
+                self.remote_ui.invites_loading = false;
+            }
             DaemonEvent::AccessRevoked { reason } => {
                 let hint = match reason.as_str() {
                     "device_revoked" => "This device was revoked",
@@ -8894,6 +8937,7 @@ impl TeaCodeApp {
                     .items_center()
                     .gap(px(2.0))
                     .pr(px(6.0))
+                    .children(self.render_remote_button(cx))
                     .children(self.render_devices_button(cx))
                     .child(self.render_layout_button(cx)),
             )
@@ -11532,6 +11576,9 @@ impl Render for TeaCodeApp {
                 },
             )
         }));
+        self.remote_track.sync(self.remote_ui.open.then(|| {
+            (self.remote_ui.opened_at, self.remote_snapshot())
+        }));
         self.lightbox_track
             .sync(self.lightbox.as_ref().map(|lb| (lb.opened_at, lb.clone())));
         let composer_placeholder = if self.is_active_streaming() {
@@ -11580,6 +11627,8 @@ impl Render for TeaCodeApp {
         let confirm = self.render_confirm(cx);
         let closing_devices = self.render_closing_devices_sheet(cx);
         let devices_sheet = self.render_devices_sheet(cx);
+        let closing_remote = self.render_closing_remote_sheet(cx);
+        let remote_sheet = self.render_remote_sheet(cx);
         let sidebar_w = if self.sidebar_collapsed { 0.0 } else { SIDEBAR_W };
         self.lit_from.set(point(px(sidebar_w), px(TITLE_BAR_H)));
         let views = self.views(cx);
@@ -11701,6 +11750,8 @@ impl Render for TeaCodeApp {
             .children(confirm)
             .children(closing_devices)
             .children(devices_sheet)
+            .children(closing_remote)
+            .children(remote_sheet)
             .children(self.file_drop.map(teabag_overlay))
             .child(dither_overlay())
             .when(frame_stats, |d| d.child(crate::frame_stats::end_of_frame()))
