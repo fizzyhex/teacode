@@ -11,13 +11,14 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    anchored, canvas, deferred, img, point, pulsating_between, px, rgba, Anchor as Corner,
+    anchored, deferred, img, point, pulsating_between, px, rgba, Anchor as Corner,
     Animation, AnimationExt, AnyElement, AppContext, Bounds, ClickEvent, ClipboardItem, Context,
     Entity, FocusHandle, FontWeight, Image, ImageFormat, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
     ParentElement, PathPromptOptions, Pixels, Point, Render, RenderImage, Rgba, ScrollDelta,
     ScrollHandle, ScrollWheelEvent, SharedString, SpringAnimation, SpringConfig, StatefulInteractiveElement,
-    Styled, StyledImage, Window, relative, App, DragMoveEvent, ExternalPaths,
+    Styled, StyledImage, Window, relative, App, DragMoveEvent, ExternalPaths, list, ListOffset,
+    StyleRefinement, Subscription, WeakEntity,
 };
 use serde_json::json;
 
@@ -54,9 +55,9 @@ use crate::svg_anim::{
     rasterize_smil_svg_cancellable, rasterize_static_svg,
 };
 use crate::theme::{
-    backdrop_grid, chat_bottom_fade, colors, dither_overlay, ease_out, float_shadow, Fade, leaf_glow, mix, pill_bg, rim_light,
+    chat_bottom_fade, colors, dither_overlay, ease_out, float_shadow, Fade, leaf_glow, mix, pill_bg, rim_light,
     shimmer_text,
-    sidebar_grain, tint, GridLight, MONO_FONT,
+    sidebar_grain, tint, BackdropGrid, GridLight, PointerGlow, MONO_FONT,
 };
 use crate::util::{
     clock_utc, complete_directories, cwd_folder_label, elapsed_secs_since_rfc3339,
@@ -65,7 +66,17 @@ use crate::util::{
     PickerEntry,
 };
 use crate::visual::{format_chart_value, resolve_visual_spec, InlineVisual};
-use crate::widgets::{div, drag_anchored, scrollbar, smooth_scroll, tooltip, ScrollbarState, SmoothScroll, StatefulHoverDiv};
+use crate::widgets::{div, drag_anchored, scrollbar, smooth_scroll, tooltip, ChatScroll, ScrollbarState, SmoothScroll, StatefulHoverDiv};
+
+/// `session_details`, for writing. Every change bumps `details_rev`, which
+/// tells the conversation models (see `conv_model`) to rebuild. A macro, not
+/// a method, so it borrows only those two fields.
+macro_rules! details_mut {
+    ($app:expr) => {{
+        $app.details_rev += 1;
+        &mut $app.session_details
+    }};
+}
 
 mod git_switcher;
 mod providers;
@@ -230,10 +241,6 @@ enum TimelineItem {
     TurnActive {
         id: String,
         started_at: String,
-        elapsed_secs: u64,
-        tokens_used: Option<u64>,
-        usage_percent: Option<f64>,
-        usage_label: Option<String>,
     },
     Section(ChatSection),
     Tool(ToolRunInfo),
@@ -259,6 +266,107 @@ impl TimelineItem {
             Self::TurnFinished(_) => 3,
         }
     }
+}
+
+/// The view scope conversation rows register their selectable text under.
+const WORKSPACE_SCOPE: &str = "workspace";
+
+/// Space above each conversation row, between it and the one before.
+const CHAT_ROW_GAP: f32 = 14.0;
+/// Space above the first conversation row.
+const CHAT_TOP_PAD: f32 = 18.0;
+/// Space below the last conversation row.
+const CHAT_BOTTOM_PAD: f32 = 40.0;
+
+/// One row of a conversation's virtualized list. Rows that show live state
+/// (the active turn's clock, thinking, streaming text) read it when drawn.
+enum ConvRow {
+    TopPad,
+    Interrupted,
+    Empty,
+    /// Consecutive image reads, shown side by side.
+    Images(Vec<(ToolRunInfo, PathBuf)>),
+    User(UserMessage),
+    Section(ChatSection),
+    Tool { tool: ToolRunInfo, children: Vec<ToolRunInfo> },
+    TurnActive { id: String, last_user_ts: Option<String> },
+    TurnFinished(TurnInfo),
+    /// The active turn's thinking, in this session.
+    Thinking(String),
+    /// A section still streaming in, by id.
+    Streaming(String),
+    Dots,
+    BottomPad,
+}
+
+impl ConvRow {
+    /// Stable identity, unique within a conversation.
+    fn key(&self) -> SharedString {
+        match self {
+            Self::TopPad => "pad:top".into(),
+            Self::BottomPad => "pad:bottom".into(),
+            Self::Interrupted => "interrupted".into(),
+            Self::Empty => "empty".into(),
+            Self::Images(images) => format!("img:{}", images[0].0.id).into(),
+            Self::User(m) => format!("u:{}", m.id).into(),
+            Self::Section(s) => format!("s:{}", s.id).into(),
+            Self::Tool { tool, .. } => format!("t:{}", tool.id).into(),
+            Self::TurnActive { id, .. } => format!("turn:{id}").into(),
+            Self::TurnFinished(t) => format!("turn:{}", t.id).into(),
+            Self::Thinking(sid) => format!("thinking:{sid}").into(),
+            // Shares its key with the section it becomes, so the card does
+            // not replay its entrance when it lands.
+            Self::Streaming(id) => format!("s:{id}").into(),
+            Self::Dots => "dots".into(),
+        }
+    }
+
+    /// A fingerprint of what the row was built from: a row whose fingerprint
+    /// changes has to be measured again. Live rows report a constant; they
+    /// sit at the bottom, in view, where the list re-measures every frame.
+    fn signature(&self) -> u64 {
+        fn of<T: serde::Serialize>(tag: u8, value: &T) -> u64 {
+            let mut h = DefaultHasher::new();
+            tag.hash(&mut h);
+            serde_json::to_vec(value).unwrap_or_default().hash(&mut h);
+            h.finish()
+        }
+        match self {
+            Self::Images(images) => {
+                let mut h = DefaultHasher::new();
+                for (tool, path) in images {
+                    of(0, tool).hash(&mut h);
+                    path.hash(&mut h);
+                }
+                h.finish()
+            }
+            Self::User(m) => of(1, m),
+            Self::Section(s) => of(2, s),
+            Self::Tool { tool, children } => of(3, &(tool, children)),
+            Self::TurnFinished(t) => of(4, t),
+            _ => 0,
+        }
+    }
+}
+
+/// What a conversation pane's rows were built from (see `conv_stamp`).
+#[derive(Clone, PartialEq)]
+struct ConvStamp {
+    session: String,
+    subagent: Option<String>,
+    details_rev: u64,
+    streaming: bool,
+    streaming_ids: Vec<String>,
+    thinking: bool,
+    turn: Option<(Option<String>, Option<String>)>,
+}
+
+/// The cached rows of one conversation pane.
+struct ConvModel {
+    stamp: ConvStamp,
+    rows: Vec<ConvRow>,
+    keys: Vec<SharedString>,
+    sigs: Vec<u64>,
 }
 
 /// A tab that was just closed, drawn falling out of the strip.
@@ -512,6 +620,8 @@ pub struct TeaCodeApp {
     sessions: Vec<SessionSummary>,
     pub(crate) active_session_id: Option<String>,
     session_details: HashMap<String, SessionDetail>,
+    /// Bumped on every change to `session_details` (see `details_mut!`).
+    details_rev: u64,
     newly_created_sessions: std::collections::HashSet<String>,
     drafts: HashMap<String, String>,
     closed_subagent_tabs: std::collections::HashSet<(String, String)>,
@@ -524,6 +634,8 @@ pub struct TeaCodeApp {
     /// Per-session pane layout (tab tiling).
     tilings: HashMap<String, Tiling>,
     conv_scrolls: HashMap<String, ConvScroll>,
+    /// Cached conversation rows per pane, keyed like `conv_scrolls`.
+    conv_models: RefCell<HashMap<String, Rc<ConvModel>>>,
     tile_motion: RefCell<TileMotion>,
     dragging_tab: Option<ActiveTab>,
     drop_hint: Option<DropHint>,
@@ -564,9 +676,8 @@ pub struct TeaCodeApp {
 
     focus_handle: FocusHandle,
     selection: SharedSelection,
-    chat_scroll: ScrollHandle,
+    chat_scroll: ChatScroll,
     chat_scrollbar: ScrollbarState,
-    section_bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     pending_scroll_section: Rc<RefCell<Option<String>>>,
     highlighted_section: Option<String>,
     highlight_seq: u64,
@@ -596,6 +707,10 @@ pub struct TeaCodeApp {
     // Motion & light
     sidebar_collapsed: bool,
     grid_light: GridLight,
+    /// Where the backdrop's pointer light may fall (it moves with the sidebar).
+    lit_from: Rc<std::cell::Cell<Point<Pixels>>>,
+    /// Parts of the window drawn as their own cached views, made on first render.
+    views: Option<AppViews>,
     chat_smooth: SmoothScroll,
     /// When each piece of content (timeline item, tab, session row) was first
     /// drawn, so it eases in once and stays put afterwards.
@@ -751,6 +866,7 @@ impl TeaCodeApp {
             sessions: Vec::new(),
             active_session_id: None,
             session_details: HashMap::new(),
+            details_rev: 0,
             newly_created_sessions: std::collections::HashSet::new(),
             drafts: HashMap::new(),
             closed_subagent_tabs: std::collections::HashSet::new(),
@@ -759,6 +875,7 @@ impl TeaCodeApp {
             active_tab: None,
             tilings: HashMap::new(),
             conv_scrolls: HashMap::new(),
+            conv_models: RefCell::new(HashMap::new()),
             tile_motion: RefCell::new(TileMotion::default()),
             dragging_tab: None,
             drop_hint: None,
@@ -792,9 +909,8 @@ impl TeaCodeApp {
             mention_overrides: HashMap::new(),
             focus_handle,
             selection,
-            chat_scroll: ScrollHandle::new(),
+            chat_scroll: ChatScroll::default(),
             chat_scrollbar: ScrollbarState::default(),
-            section_bounds: Rc::new(RefCell::new(HashMap::new())),
             pending_scroll_section: Rc::new(RefCell::new(None)),
             highlighted_section: None,
             highlight_seq: 0,
@@ -820,6 +936,8 @@ impl TeaCodeApp {
             lightbox: None,
             sidebar_collapsed: false,
             grid_light: GridLight::default(),
+            lit_from: Rc::new(std::cell::Cell::new(point(px(SIDEBAR_W), px(TITLE_BAR_H)))),
+            views: None,
             chat_smooth: SmoothScroll::default(),
             entrance_seen: RefCell::new(HashMap::new()),
             motion_live: std::cell::Cell::new(false),
@@ -1355,7 +1473,7 @@ impl TeaCodeApp {
                                 self.sync_cwd_from_session(detail.cwd.as_deref(), cx);
                                 self.chat_scroll.scroll_to_bottom();
                             }
-                            self.session_details.insert(id, detail);
+                            details_mut!(self).insert(id, detail);
                         }
                     }
                     "terminal.open" | "terminal.open.tab" => {
@@ -1576,7 +1694,7 @@ impl TeaCodeApp {
                 }
                 let is_active = self.is_active(&session.id);
                 let updated_cwd = session.cwd.clone();
-                if let Some(detail) = self.session_details.get_mut(&session.id) {
+                if let Some(detail) = details_mut!(self).get_mut(&session.id) {
                     detail.title = session.title;
                     detail.cwd = session.cwd;
                     detail.pinned_sections = session.pinned_sections;
@@ -1590,7 +1708,7 @@ impl TeaCodeApp {
                 }
             }
             DaemonEvent::UserMessage { session_id, message, subagent_id } => {
-                if let Some(detail) = self.session_details.get_mut(&session_id) {
+                if let Some(detail) = details_mut!(self).get_mut(&session_id) {
                     if let Some(sub_id) = subagent_id {
                         if let Some(sub) = detail.subagents.iter_mut().find(|s| s.id == sub_id) {
                             if !sub.messages.iter().any(|m| m.id == message.id) {
@@ -1648,7 +1766,7 @@ impl TeaCodeApp {
                 if let Some(live) = self.live_sessions.get_mut(&key) {
                     live.streaming_sections.retain(|s| s.0 != section.id);
                 }
-                if let Some(detail) = self.session_details.get_mut(&session_id) {
+                if let Some(detail) = details_mut!(self).get_mut(&session_id) {
                     if let Some(sub_id) = section.subagent_id.as_deref() {
                         if let Some(sub) = detail.subagents.iter_mut().find(|s| s.id == sub_id) {
                             if let Some(existing) = sub.sections.iter_mut().find(|s| s.path == section.path) {
@@ -1688,7 +1806,7 @@ impl TeaCodeApp {
                         term.busy = false;
                     }
                 }
-                if let Some(detail) = self.session_details.get_mut(&session_id) {
+                if let Some(detail) = details_mut!(self).get_mut(&session_id) {
                     if let Some(sub_id) = subagent_id.as_deref() {
                         if let Some(sub) = detail.subagents.iter_mut().find(|s| s.id == sub_id) {
                             if let Some(existing) = sub.tools.iter_mut().find(|t| t.id == tool.id) {
@@ -1767,7 +1885,7 @@ impl TeaCodeApp {
                 prompt,
             } => {
                 self.closed_subagent_tabs.remove(&(session_id.clone(), subagent_id.clone()));
-                if let Some(detail) = self.session_details.get_mut(&session_id) {
+                if let Some(detail) = details_mut!(self).get_mut(&session_id) {
                     if !detail.subagents.iter().any(|s| s.id == subagent_id) {
                         detail.subagents.push(SubagentDetail {
                             id: subagent_id.clone(),
@@ -1789,7 +1907,7 @@ impl TeaCodeApp {
                 }
             }
             DaemonEvent::SubagentFinished { session_id, subagent_id, stopped, closed_by_user, error, .. } => {
-                if let Some(detail) = self.session_details.get_mut(&session_id) {
+                if let Some(detail) = details_mut!(self).get_mut(&session_id) {
                     if let Some(sub) = detail.subagents.iter_mut().find(|s| s.id == subagent_id) {
                         sub.status = if error.is_some() {
                             "failed".to_string()
@@ -1870,7 +1988,7 @@ impl TeaCodeApp {
                     usage_label: usage_label.or(live_usage_lbl),
                     subagent_id: subagent_id.clone(),
                 };
-                if let Some(detail) = self.session_details.get_mut(&session_id) {
+                if let Some(detail) = details_mut!(self).get_mut(&session_id) {
                     let target_turns = if let Some(sub_id) = subagent_id.as_deref() {
                         detail.subagents.iter_mut().find(|s| s.id == sub_id).map(|s| &mut s.turns)
                     } else {
@@ -1919,7 +2037,7 @@ impl TeaCodeApp {
                 });
             }
             DaemonEvent::BrowserUpdated { session_id, browser } => {
-                if let Some(detail) = self.session_details.get_mut(&session_id) {
+                if let Some(detail) = details_mut!(self).get_mut(&session_id) {
                     if let Some(existing) = detail.browsers.iter_mut().find(|b| b.id == browser.id) {
                         *existing = browser;
                     } else {
@@ -1928,7 +2046,7 @@ impl TeaCodeApp {
                 }
             }
             DaemonEvent::BrowserClosed { session_id, browser_id, .. } => {
-                if let Some(detail) = self.session_details.get_mut(&session_id) {
+                if let Some(detail) = details_mut!(self).get_mut(&session_id) {
                     detail.browsers.retain(|b| b.id != browser_id);
                 }
                 self.browsers.retain(|b| b.id != browser_id);
@@ -1996,7 +2114,7 @@ impl TeaCodeApp {
         self.client.call("session.delete", "session.delete", json!({ "id": id }));
         self.sessions.retain(|x| x.id != id);
         self.live_sessions.remove(id);
-        self.session_details.remove(id);
+        details_mut!(self).remove(id);
         self.newly_created_sessions.remove(id);
         self.drafts.remove(id);
         self.draft_attachments.remove(id);
@@ -2075,7 +2193,7 @@ impl TeaCodeApp {
         self.client.call("session.delete", "session.delete", json!({ "id": id }));
         self.sessions.retain(|x| x.id != id);
         self.live_sessions.remove(&id);
-        self.session_details.remove(&id);
+        details_mut!(self).remove(&id);
         self.newly_created_sessions.remove(&id);
         self.drafts.remove(&id);
         self.draft_attachments.remove(&id);
@@ -2474,37 +2592,12 @@ impl TeaCodeApp {
             Some(sub_id) => ActiveTab::Subagent(sub_id),
             None => ActiveTab::Chat,
         };
-        let switched_tab = self.active_tab.as_ref() != Some(&target_tab);
-        if switched_tab {
+        if self.active_tab.as_ref() != Some(&target_tab) {
             self.active_tab = Some(target_tab);
-            self.section_bounds.borrow_mut().clear();
         }
-
-        let scrolled_now = if !switched_tab {
-            if let Some(card_bounds) = self.section_bounds.borrow().get(&section_id).copied() {
-                let scroll_bounds = self.chat_scroll.bounds();
-                if scroll_bounds.size.height > px(0.0) {
-                    let off = self.chat_scroll.offset();
-                    let max_y = self.chat_scroll.max_offset().y;
-                    let content_y = card_bounds.origin.y - scroll_bounds.origin.y - off.y;
-                    let target_y = -(content_y - px(16.0)).clamp(px(0.0), max_y);
-                    self.chat_scroll.set_offset(point(off.x, target_y));
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-
-        if !scrolled_now {
-            *self.pending_scroll_section.borrow_mut() = Some(section_id.clone());
-        } else {
-            *self.pending_scroll_section.borrow_mut() = None;
-        }
+        // The conversation view scrolls the section's row into view once the
+        // row exists (it may not yet, after switching tabs).
+        *self.pending_scroll_section.borrow_mut() = Some(section_id.clone());
 
         self.highlight_seq = self.highlight_seq.wrapping_add(1);
         let seq = self.highlight_seq;
@@ -2888,7 +2981,7 @@ impl TeaCodeApp {
             self.cwd_history.save();
         }
         if let Some(sid) = self.active_session_id.clone() {
-            if let Some(detail) = self.session_details.get_mut(&sid) {
+            if let Some(detail) = details_mut!(self).get_mut(&sid) {
                 detail.cwd = next.clone();
             }
             if let Some(summary) = self.sessions.iter_mut().find(|s| s.id == sid) {
@@ -6607,10 +6700,6 @@ impl TeaCodeApp {
         let group = if is_popout { GROUP_POPOUT } else { GROUP_CHAT };
         let sec_for_menu = section.clone();
         let (agent, agent_label) = self.section_author(section);
-        let bounds_map = self.section_bounds.clone();
-        let pending_scroll = self.pending_scroll_section.clone();
-        let scroll_handle = self.chat_scroll.clone();
-        let sec_id_for_bounds = section.id.clone();
 
         div()
             .id(SharedString::from(format!("card-{}-{}", where_, section.id)))
@@ -6620,6 +6709,8 @@ impl TeaCodeApp {
             .flex_shrink_0()
             .px(px(16.0))
             .py(px(14.0))
+            // Chat cards keep 10px more above the header than pinned ones.
+            .when(!is_popout, |d| d.pt(px(24.0)))
             .rounded(px(10.0))
             .bg(colors::BG_ELEVATED())
             .border_1()
@@ -6633,31 +6724,6 @@ impl TeaCodeApp {
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .when(!is_popout, |d| {
-                d.child(
-                    canvas(
-                        move |bounds, _window, _cx| {
-                            bounds_map.borrow_mut().insert(sec_id_for_bounds.clone(), bounds);
-                            let should_jump = pending_scroll.borrow().as_deref()
-                                == Some(sec_id_for_bounds.as_str());
-                            if should_jump {
-                                let scroll_bounds = scroll_handle.bounds();
-                                if scroll_bounds.size.height > px(0.0) {
-                                    let off = scroll_handle.offset();
-                                    let max_y = scroll_handle.max_offset().y;
-                                    let content_y = bounds.origin.y - scroll_bounds.origin.y - off.y;
-                                    let target_y = -(content_y - px(16.0)).clamp(px(0.0), max_y);
-                                    scroll_handle.set_offset(point(off.x, target_y));
-                                    *pending_scroll.borrow_mut() = None;
-                                }
-                            }
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .w_full()
-                    .h_0(),
-                )
-            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
@@ -7626,8 +7692,9 @@ impl TeaCodeApp {
         }
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let active_id = self.active_session_id.clone();
+    /// The sidebar's sliding frame. The panel inside is its own cached view
+    /// (see `render_sidebar_panel`), always `SIDEBAR_W` wide.
+    fn render_sidebar_shell(&self, panel: AnyElement) -> impl IntoElement {
         let target = px(if self.sidebar_collapsed { 0.0 } else { SIDEBAR_W });
         div()
             .id("sidebar-shell")
@@ -7644,7 +7711,13 @@ impl TeaCodeApp {
                     d.w(w).opacity(0.2 + 0.8 * f).when(f > 0.01, |d| d.border_r_1().border_color(colors::BORDER_SUBTLE()))
                 },
             )
-            .child(
+            .child(panel)
+    }
+
+    /// The sidebar's contents: search, sessions and usage.
+    fn render_sidebar_panel(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.selection.borrow_mut().begin_scope("sidebar");
+        let active_id = self.active_session_id.clone();
         div()
             .relative()
             .w(px(SIDEBAR_W))
@@ -7887,8 +7960,8 @@ impl TeaCodeApp {
                                     .child(div().h_full().rounded_full().bg(color).w(relative_px(pct / 100.0))),
                             )
                     })),
-            ),
             )
+            .into_any_element()
     }
 
     fn pinned_section(&self) -> Option<ChatSection> {
@@ -10400,48 +10473,212 @@ impl TeaCodeApp {
     /// The conversation (main chat or a subagent) named by `self.active_tab`.
     /// Several can be tiled at once: the workspace points `active_tab` and the
     /// scroll state at each conversation pane in turn while it is drawn.
+    ///
+    /// The conversation is a virtualized list. Its rows come from a cached
+    /// [`ConvModel`], rebuilt only when the session's data or live turn state
+    /// changes, and only rows near the viewport are rendered on each frame.
     fn render_conversation_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let tab = self.active_tab.clone().unwrap_or(ActiveTab::Chat);
+        let pane_key = self.conv_key(&tab);
+        let model = self.sync_conv_model(&pane_key);
+
         // Stick to the bottom while the user is already there.
         let max = self.chat_scroll.max_offset().y;
-        // A transient layout (e.g. the 0×0 first frame) can leave the offset past the end.
-        let off = self.chat_scroll.offset();
-        if -off.y > max {
-            self.chat_scroll.set_offset(point(off.x, -max));
-        }
         let effective_y = self.chat_smooth.target().unwrap_or(self.chat_scroll.offset().y);
         let at_bottom = max <= px(1.) || -effective_y >= max - px(32.);
         let streaming_active = self.is_active_streaming();
-        let streaming_sections = self.active_streaming_sections().to_vec();
-        let active_thinking_nonempty = !self.active_thinking_text().trim().is_empty();
-        if at_bottom
-            && self.pending_scroll_section.borrow().is_none()
-            && (streaming_active || !streaming_sections.is_empty())
-        {
+        let streaming = streaming_active || !self.active_streaming_sections().is_empty();
+        if at_bottom && self.pending_scroll_section.borrow().is_none() && streaming {
             self.chat_scroll.scroll_to_bottom();
         }
 
+        // A jump to a section waits until the section's row exists.
+        let pending = self.pending_scroll_section.borrow().clone();
+        if let Some(section_id) = pending {
+            let key = format!("s:{section_id}");
+            if let Some(ix) = model.keys.iter().position(|k| k.as_ref() == key) {
+                self.chat_smooth.cancel();
+                self.chat_scroll.list().scroll_to(ListOffset { item_ix: ix, offset_in_item: px(0.) });
+                *self.pending_scroll_section.borrow_mut() = None;
+            }
+        }
+
+        let pane = SharedString::from(pane_key);
+        self.selection.borrow_mut().set_pane_items(&pane, model.keys.iter().cloned());
+
+        let render_row = cx.processor(move |this: &mut Self, ix: usize, window: &mut Window, cx: &mut Context<Self>| {
+            this.render_conv_row(&tab, ix, window, cx)
+        });
+        let rows = list(self.chat_scroll.list().clone(), move |ix, window, cx| render_row(ix, window, cx)).size_full();
+
+        div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            // Comes before the list so it sees each wheel event after it.
+            .child(smooth_scroll(self.chat_scroll.clone(), self.chat_smooth.clone()))
+            .child(
+                div()
+                    .id("chat-scroll")
+                    .size_full()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
+                            let has_sel = this.selection.borrow().has_selection();
+                            let entries = vec![
+                                disabled_if(item("Copy", Some("Ctrl+C"), MenuAction::CopySelection), !has_sel),
+                                item("Select All", Some("Ctrl+A"), MenuAction::SelectAllChat),
+                                MenuEntry::Separator,
+                                item("Scroll to bottom", None, MenuAction::ScrollToBottom),
+                                item("New session", Some("Ctrl+N"), MenuAction::NewSession),
+                            ];
+                            this.open_menu(ev.position, entries, None, cx);
+                        }),
+                    )
+                    .child(rows),
+            )
+            .child(chat_bottom_fade())
+            .child(scrollbar(self.chat_scroll.clone(), self.chat_scrollbar.clone()))
+            .when(!at_bottom, |d| {
+                d.child(
+                    div().absolute().bottom(px(12.)).left_0().right_0().flex().justify_center().child(
+                        div()
+                            .id("jump-latest")
+                            .px(px(11.))
+                            .py(px(5.))
+                            .rounded_full()
+                            .bg(colors::BG_POPOVER())
+                            .border_1()
+                            .border_color(colors::BORDER_STRONG())
+                            .shadow(float_shadow())
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .text_size(px(11.5))
+                            .text_color(colors::TEXT_SECONDARY())
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(colors::TEXT_PRIMARY()).border_color(tint(colors::ACCENT_LEAF(), 0.3)))
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                let max = this.chat_scroll.max_offset().y;
+                                this.chat_smooth.glide_to(-max);
+                                cx.notify();
+                            }))
+                            .child(icon(Icon::ArrowDown, 12.0, colors::TEXT_SECONDARY()))
+                            .child("Latest"),
+                    ),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// What the conversation pane drawn now is built from: when it differs
+    /// from the cached model's, the rows are rebuilt.
+    fn conv_stamp(&self) -> ConvStamp {
+        let live = self.active_live();
+        let streaming = self.is_active_streaming();
+        ConvStamp {
+            session: self.active_session_id.clone().unwrap_or_default(),
+            subagent: self.active_subagent_id().map(str::to_string),
+            details_rev: self.details_rev,
+            streaming,
+            streaming_ids: self.active_streaming_sections().iter().map(|s| s.0.clone()).collect(),
+            thinking: streaming && !self.active_thinking_text().trim().is_empty(),
+            turn: streaming.then(|| {
+                (
+                    live.and_then(|l| l.active_turn_id.clone()),
+                    live.and_then(|l| l.active_turn_started_at.clone()),
+                )
+            }),
+        }
+    }
+
+    /// The rows of the conversation pane drawn now, rebuilding them if what
+    /// they show has changed. Rows that changed are re-measured, and rows
+    /// that came or went are spliced into the list, so the list keeps the
+    /// heights of every other row and the reader's scroll position.
+    fn sync_conv_model(&self, pane_key: &str) -> Rc<ConvModel> {
+        let to_bottom = self.chat_scroll.take_bottom_request();
+        let stamp = self.conv_stamp();
+        let old = self.conv_models.borrow().get(pane_key).cloned();
+        if let Some(old) = &old {
+            if old.stamp == stamp {
+                return old.clone();
+            }
+        }
+        let rows = self.build_conv_rows();
+        let keys: Vec<SharedString> = rows.iter().map(ConvRow::key).collect();
+        let sigs: Vec<u64> = rows.iter().map(ConvRow::signature).collect();
+        let list = self.chat_scroll.list();
+        match &old {
+            Some(old) if list.item_count() == old.keys.len() => {
+                // Common prefix and suffix by row identity; what lies between
+                // was inserted, removed or reordered.
+                let n_old = old.keys.len();
+                let n_new = keys.len();
+                let prefix = old.keys.iter().zip(&keys).take_while(|(a, b)| a == b).count();
+                let suffix = old.keys[prefix..]
+                    .iter()
+                    .rev()
+                    .zip(keys[prefix..].iter().rev())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let changed = |old_ix: usize, new_ix: usize| old.sigs[old_ix] != sigs[new_ix];
+                for i in 0..prefix {
+                    if changed(i, i) {
+                        list.remeasure_items(i..i + 1);
+                    }
+                }
+                for j in 0..suffix {
+                    let (oi, ni) = (n_old - 1 - j, n_new - 1 - j);
+                    if changed(oi, ni) {
+                        list.remeasure_items(oi..oi + 1);
+                    }
+                }
+                if prefix + suffix < n_old.max(n_new) {
+                    list.splice(prefix..n_old - suffix, n_new - prefix - suffix);
+                    // Measure the new rows on the next layout (an empty
+                    // remeasure re-arms the list's measure-everything pass,
+                    // which only lays out rows it has no height for).
+                    list.remeasure_items(0..0);
+                }
+            }
+            _ => {
+                list.reset(keys.len());
+                // A pane asked to start at the end (a session just opened)
+                // still does once it has rows.
+                if to_bottom {
+                    list.scroll_to_end();
+                }
+            }
+        }
+        let model = Rc::new(ConvModel { stamp, rows, keys, sigs });
+        self.conv_models.borrow_mut().insert(pane_key.to_string(), model.clone());
+        model
+    }
+
+    /// Builds the rows of the conversation pane drawn now, in display order.
+    fn build_conv_rows(&self) -> Vec<ConvRow> {
         let session_id = self.active_session_id.clone().unwrap_or_default();
         let detail = self.active_detail();
         let active_sub = self
             .active_subagent_id()
             .and_then(|sub_id| detail.and_then(|d| d.subagents.iter().find(|s| s.id == sub_id)));
         let has_interrupted = active_sub.is_none() && detail.map(|d| d.has_interrupted_work).unwrap_or(false);
-        let (sections, user_messages, tools, turns) = if let Some(sub) = active_sub {
-            (sub.sections.clone(), sub.messages.clone(), sub.tools.clone(), sub.turns.clone())
-        } else {
-            (
-                detail.map(|d| d.sections.clone()).unwrap_or_default(),
-                detail.map(|d| d.messages.clone()).unwrap_or_default(),
-                detail.map(|d| d.tools.clone()).unwrap_or_default(),
-                detail.map(|d| d.turns.clone()).unwrap_or_default(),
-            )
+        let empty_vecs = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (sections, user_messages, tools, turns) = match (active_sub, detail) {
+            (Some(sub), _) => (&sub.sections, &sub.messages, &sub.tools, &sub.turns),
+            (None, Some(d)) => (&d.sections, &d.messages, &d.tools, &d.turns),
+            (None, None) => (&empty_vecs.0, &empty_vecs.1, &empty_vecs.2, &empty_vecs.3),
         };
         let last_user_ts = user_messages.last().map(|m| m.timestamp.clone());
+        let streaming_active = self.is_active_streaming();
+        let streaming_sections = self.active_streaming_sections();
+        let active_thinking_nonempty = !self.active_thinking_text().trim().is_empty();
 
-        let tool_ids: std::collections::HashSet<&str> =
-            tools.iter().map(|t| t.id.as_str()).collect();
+        let tool_ids: std::collections::HashSet<&str> = tools.iter().map(|t| t.id.as_str()).collect();
         let mut children_by_parent: HashMap<String, Vec<ToolRunInfo>> = HashMap::new();
-        for t in &tools {
+        for t in tools {
             if let Some(pid) = t.parent_tool_id.as_deref() {
                 if tool_ids.contains(pid) {
                     children_by_parent.entry(pid.to_string()).or_default().push(t.clone());
@@ -10450,9 +10687,9 @@ impl TeaCodeApp {
         }
 
         let mut timeline: Vec<TimelineItem> = Vec::with_capacity(user_messages.len() + sections.len() + tools.len() + turns.len() + 1);
-        timeline.extend(user_messages.into_iter().map(TimelineItem::User));
+        timeline.extend(user_messages.iter().cloned().map(TimelineItem::User));
         timeline.extend(sections.iter().cloned().map(TimelineItem::Section));
-        for t in &tools {
+        for t in tools {
             if let Some(pid) = t.parent_tool_id.as_deref() {
                 if tool_ids.contains(pid) {
                     continue;
@@ -10470,260 +10707,204 @@ impl TeaCodeApp {
         }
         for turn in turns {
             if turn.finished_at.is_some() {
-                timeline.push(TimelineItem::TurnFinished(turn));
+                timeline.push(TimelineItem::TurnFinished(turn.clone()));
             }
         }
         if streaming_active {
             let live_key = Self::live_key(&session_id, self.active_subagent_id());
             let live = self.live_sessions.get(&live_key);
-            let turn_id = live
+            let id = live
                 .and_then(|l| l.active_turn_id.clone())
                 .unwrap_or_else(|| "active".to_string());
             let started_at = live
                 .and_then(|l| l.active_turn_started_at.clone())
-                .or(last_user_ts)
+                .or(last_user_ts.clone())
                 .unwrap_or_default();
-            let elapsed_secs = live
-                .and_then(|l| l.active_turn_started_instant.map(|i| i.elapsed().as_secs()))
-                .or_else(|| elapsed_secs_since_rfc3339(&started_at))
-                .unwrap_or(0);
-            let tokens_used = live.and_then(|l| (l.active_turn_tokens > 0).then_some(l.active_turn_tokens));
-            let usage_percent = live.and_then(|l| l.active_turn_usage_percent);
-            let usage_label = live.and_then(|l| l.active_turn_usage_label.clone());
-            timeline.push(TimelineItem::TurnActive {
-                id: turn_id,
-                started_at,
-                elapsed_secs,
-                tokens_used,
-                usage_percent,
-                usage_label,
-            });
+            timeline.push(TimelineItem::TurnActive { id, started_at });
         }
         timeline.sort_by(|a, b| a.timestamp().cmp(b.timestamp()).then_with(|| a.sort_order().cmp(&b.sort_order())));
 
-        let chat_area = match &self.active_tab {
-            Some(ActiveTab::Terminal(tid)) => match self.terminals.iter().find(|t| &t.id == tid) {
-                Some(term) => self.render_terminal_pane(term, true, cx).into_any_element(),
-                None => div().flex_1().into_any_element(),
-            },
-            Some(ActiveTab::Browser(bid)) => {
-                let bid = bid.clone();
-                self.render_browser_pane(&bid, cx).into_any_element()
-            }
-            Some(ActiveTab::Chat) | Some(ActiveTab::Subagent(_)) | None => {
-                let sid_resume = session_id.clone();
-                let session_cwd = detail.and_then(|d| d.cwd.as_deref());
-                let empty = timeline.is_empty() && streaming_sections.is_empty();
-                let mut items: Vec<AnyElement> = Vec::new();
-                let mut ti = 0;
-                while ti < timeline.len() {
-                    if let TimelineItem::Tool(tool) = &timeline[ti] {
-                        if let Some(first_path) = resolve_tool_image_path(tool, session_cwd) {
-                            let mut image_row: Vec<(&ToolRunInfo, PathBuf)> = vec![(tool, first_path)];
-                            ti += 1;
-                            while ti < timeline.len() {
-                                if let TimelineItem::Tool(next_tool) = &timeline[ti] {
-                                    if let Some(next_path) = resolve_tool_image_path(next_tool, session_cwd) {
-                                        image_row.push((next_tool, next_path));
-                                        ti += 1;
-                                        continue;
-                                    }
-                                }
-                                break;
-                            }
-                            let key = format!("img:{}", image_row[0].0.id);
-                            let el = self.render_image_row(&image_row, cx);
-                            items.push(self.enter_item(&key, el));
-                            continue;
+        let session_cwd = detail.and_then(|d| d.cwd.as_deref());
+        let empty = timeline.is_empty() && streaming_sections.is_empty();
+        let mut rows = vec![ConvRow::TopPad];
+        if has_interrupted {
+            rows.push(ConvRow::Interrupted);
+        }
+        if empty {
+            rows.push(ConvRow::Empty);
+        }
+        let mut items = timeline.into_iter().peekable();
+        while let Some(item) = items.next() {
+            match item {
+                TimelineItem::Tool(tool) => {
+                    // Consecutive image reads share one row.
+                    if let Some(first) = resolve_tool_image_path(&tool, session_cwd) {
+                        let mut images = vec![(tool, first)];
+                        while let Some(TimelineItem::Tool(next)) = items.peek() {
+                            let Some(path) = resolve_tool_image_path(next, session_cwd) else { break };
+                            let Some(TimelineItem::Tool(next)) = items.next() else { unreachable!() };
+                            images.push((next, path));
                         }
+                        rows.push(ConvRow::Images(images));
+                    } else {
+                        let children = children_by_parent.get(&tool.id).cloned().unwrap_or_default();
+                        rows.push(ConvRow::Tool { tool, children });
                     }
-                    let item_key = match &timeline[ti] {
-                        TimelineItem::User(m) => format!("u:{}", m.id),
-                        TimelineItem::Section(sec) => format!("s:{}", sec.id),
-                        TimelineItem::Tool(t) => format!("t:{}", t.id),
-                        TimelineItem::TurnActive { id, .. } => format!("turn:{id}"),
-                        TimelineItem::TurnFinished(turn) => format!("turn:{}", turn.id),
-                    };
-                    let el = match &timeline[ti] {
-                        TimelineItem::User(msg) => self.render_user_message(msg, cx),
-                        TimelineItem::TurnActive {
-                            id,
-                            elapsed_secs,
-                            tokens_used,
-                            usage_percent,
-                            usage_label,
-                            ..
-                        } => self.render_turn_subtext(
-                            id,
-                            true,
-                            *elapsed_secs,
-                            *tokens_used,
-                            *usage_percent,
-                            usage_label.as_deref(),
-                        ),
-                        TimelineItem::Section(sec) => self.render_section_card(&session_id, sec, false, cx),
-                        TimelineItem::Tool(tool) => {
-                            let children = children_by_parent
-                                .get(&tool.id)
-                                .map(|v| v.as_slice())
-                                .unwrap_or(&[]);
-                            self.render_tool_card(&session_id, tool, children, cx)
-                        }
-                        TimelineItem::TurnFinished(turn) => {
-                            let duration_secs = turn
-                                .duration_ms
-                                .map(|ms| ms / 1000)
-                                .or_else(|| {
-                                    let s = parse_rfc3339(&turn.started_at)?;
-                                    let f = parse_rfc3339(turn.finished_at.as_deref()?)?;
-                                    Some((f - s).max(0) as u64)
-                                })
-                                .unwrap_or(0);
-                            self.render_turn_subtext(
-                                &turn.id,
-                                false,
-                                duration_secs,
-                                turn.tokens_used,
-                                turn.usage_percent,
-                                turn.usage_label.as_deref(),
-                            )
-                        }
-                    };
-                    items.push(self.enter_item(&item_key, el));
-                    ti += 1;
                 }
-                if streaming_active && active_thinking_nonempty {
-                    let el = self.render_thinking(cx);
-                    items.push(self.enter_item(&format!("thinking:{session_id}"), el));
-                }
-                for (sec_id, path, buf) in &streaming_sections {
-                    let el = self.render_streaming_card(&session_id, sec_id, path, buf, cx);
-                    items.push(self.enter_item(&format!("s:{sec_id}"), el));
-                }
-                if streaming_active && streaming_sections.is_empty() && !active_thinking_nonempty {
-                    items.push(typing_dots("waiting-dots".into()).into_any_element());
-                }
+                TimelineItem::User(m) => rows.push(ConvRow::User(m)),
+                TimelineItem::Section(s) => rows.push(ConvRow::Section(s)),
+                TimelineItem::TurnFinished(t) => rows.push(ConvRow::TurnFinished(t)),
+                TimelineItem::TurnActive { id, .. } => rows.push(ConvRow::TurnActive { id, last_user_ts: last_user_ts.clone() }),
+            }
+        }
+        if streaming_active && active_thinking_nonempty {
+            rows.push(ConvRow::Thinking(session_id.clone()));
+        }
+        for (sec_id, _, _) in streaming_sections {
+            // A section that has landed is drawn as itself.
+            if !sections.iter().any(|s| &s.id == sec_id) {
+                rows.push(ConvRow::Streaming(sec_id.clone()));
+            }
+        }
+        if streaming_active && streaming_sections.is_empty() && !active_thinking_nonempty {
+            rows.push(ConvRow::Dots);
+        }
+        rows.push(ConvRow::BottomPad);
+        rows
+    }
 
+    /// Renders row `ix` of conversation pane `tab` for the list, drawing it as
+    /// that pane (see `with_conv_pane`).
+    fn render_conv_row(&mut self, tab: &ActiveTab, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let pane_key = self.conv_key(tab);
+        let Some(model) = self.conv_models.borrow().get(&pane_key).cloned() else {
+            return div().into_any_element();
+        };
+        let (Some(row), Some(key)) = (model.rows.get(ix), model.keys.get(ix)) else {
+            return div().into_any_element();
+        };
+        let pane = SharedString::from(pane_key);
+        self.with_conv_pane(tab, |this| {
+            this.selection.borrow_mut().begin_item(WORKSPACE_SCOPE, &pane, key);
+            // Animations inside a row ask the workspace view for their next frame.
+            let outer = this.motion_live.replace(false);
+            let el = this.render_conv_row_content(row, key, cx);
+            this.selection.borrow_mut().end_item();
+            if this.motion_live.get() {
+                window.request_animation_frame();
+            }
+            this.motion_live.set(outer || this.motion_live.get());
+            el
+        })
+    }
+
+    fn render_conv_row_content(&self, row: &ConvRow, key: &SharedString, cx: &mut Context<Self>) -> AnyElement {
+        let session_id = self.active_session_id.clone().unwrap_or_default();
+        let content: AnyElement = match row {
+            ConvRow::TopPad => return div().w_full().h(px(CHAT_TOP_PAD - CHAT_ROW_GAP)).into_any_element(),
+            ConvRow::BottomPad => return div().w_full().h(px(CHAT_BOTTOM_PAD)).into_any_element(),
+            ConvRow::Interrupted => {
+                let sid_resume = session_id.clone();
                 div()
-                    .relative()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    // Painted before the scroll view so it sees each wheel event after it.
-                    .child(smooth_scroll(self.chat_scroll.clone(), self.chat_smooth.clone()))
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(pill_bg(colors::ACCENT_AMBER()))
+                    .border_1()
+                    .border_color(tint(colors::ACCENT_AMBER(), 0.4))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_size(px(12.0)).text_color(colors::ACCENT_AMBER()).child("Previous run interrupted"))
                     .child(
-                        div()
-                            .id("chat-scroll")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.chat_scroll)
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
-                                    let has_sel = this.selection.borrow().has_selection();
-                                    let entries = vec![
-                                        disabled_if(item("Copy", Some("Ctrl+C"), MenuAction::CopySelection), !has_sel),
-                                        item("Select All", Some("Ctrl+A"), MenuAction::SelectAllChat),
-                                        MenuEntry::Separator,
-                                        item("Scroll to bottom", None, MenuAction::ScrollToBottom),
-                                        item("New session", Some("Ctrl+N"), MenuAction::NewSession),
-                                    ];
-                                    this.open_menu(ev.position, entries, None, cx);
-                                }),
-                            )
-                            .child({
-                                // Compute the clamped column width explicitly so Taffy's column-flex
-                                // flex-basis pass measures wrapped text at the final width instead of
-                                // the unclamped 100% viewport width (which under-measures scroll height
-                                // when the window is wider than CHAT_MAX_W).
-                                let scroll_w = f32::from(self.chat_scroll.bounds().size.width);
-                                let col_w = if scroll_w > 40.0 {
-                                    Some(px((scroll_w - 40.0).min(CHAT_MAX_W)))
-                                } else {
-                                    None
-                                };
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .px(px(20.0))
-                                    .pt(px(18.0))
-                                    .pb(px(40.0))
-                                    .child(
-                                        div()
-                                            .when_some(col_w, |d, w| d.w(w))
-                                            .when(col_w.is_none(), |d| d.w_full().max_w(px(CHAT_MAX_W)))
-                                            .min_w_0()
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(14.0))
-                                            .when(has_interrupted, |d| {
-                                                d.child(
-                                                    div()
-                                                        .w_full()
-                                                        .flex_shrink_0()
-                                                        .px(px(12.0))
-                                                        .py(px(8.0))
-                                                        .rounded(px(8.0))
-                                                        .bg(pill_bg(colors::ACCENT_AMBER()))
-                                                        .border_1()
-                                                        .border_color(tint(colors::ACCENT_AMBER(), 0.4))
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_between()
-                                                        .child(div().text_size(px(12.0)).text_color(colors::ACCENT_AMBER()).child("Previous run interrupted"))
-                                                        .child(
-                                                            toolbar_icon_button("resume-btn", Icon::PlayFill, Some("Resume".into())).on_click(cx.listener(move |this, _ev, _w, _cx| {
-                                                                this.client.call("session.resume", "session.resume", json!({ "id": sid_resume }));
-                                                            })),
-                                                        ),
-                                                )
-                                            })
-                                            .when(empty, |d| d.child(self.render_empty_state(cx)))
-                                            .children(items),
-                                    )
-                            }),
+                        toolbar_icon_button("resume-btn", Icon::PlayFill, Some("Resume".into())).on_click(cx.listener(move |this, _ev, _w, _cx| {
+                            this.client.call("session.resume", "session.resume", json!({ "id": sid_resume }));
+                        })),
                     )
-                    .child(chat_bottom_fade())
-                    .child(scrollbar(self.chat_scroll.clone(), self.chat_scrollbar.clone()))
-                    .when(!at_bottom, |d| {
-                        d.child(
-                            div().absolute().bottom(px(12.)).left_0().right_0().flex().justify_center().child(
-                                div()
-                                    .id("jump-latest")
-                                    .px(px(11.))
-                                    .py(px(5.))
-                                    .rounded_full()
-                                    .bg(colors::BG_POPOVER())
-                                    .border_1()
-                                    .border_color(colors::BORDER_STRONG())
-                                    .shadow(float_shadow())
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.))
-                                    .text_size(px(11.5))
-                                    .text_color(colors::TEXT_SECONDARY())
-                                    .cursor_pointer()
-                                    .hover(|s| s.text_color(colors::TEXT_PRIMARY()).border_color(tint(colors::ACCENT_LEAF(), 0.3)))
-                                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                                        let max = this.chat_scroll.max_offset().y;
-                                        this.chat_smooth.glide_to(-max);
-                                        cx.notify();
-                                    }))
-                                    .child(icon(Icon::ArrowDown, 12.0, colors::TEXT_SECONDARY()))
-                                    .child("Latest"),
-                            ),
-                        )
-                    })
                     .into_any_element()
             }
+            ConvRow::Empty => self.render_empty_state(cx).into_any_element(),
+            ConvRow::Images(images) => {
+                let images: Vec<(&ToolRunInfo, PathBuf)> = images.iter().map(|(t, p)| (t, p.clone())).collect();
+                let el = self.render_image_row(&images, cx);
+                self.enter_item(key, el)
+            }
+            ConvRow::User(msg) => {
+                let el = self.render_user_message(msg, cx);
+                self.enter_item(key, el)
+            }
+            ConvRow::Section(sec) => {
+                let el = self.render_section_card(&session_id, sec, false, cx);
+                self.enter_item(key, el)
+            }
+            ConvRow::Tool { tool, children } => {
+                let el = self.render_tool_card(&session_id, tool, children, cx);
+                self.enter_item(key, el)
+            }
+            ConvRow::TurnActive { id, last_user_ts } => {
+                // Live figures are read now, not when the row was built.
+                let live_key = Self::live_key(&session_id, self.active_subagent_id());
+                let live = self.live_sessions.get(&live_key);
+                let started_at = live
+                    .and_then(|l| l.active_turn_started_at.clone())
+                    .or(last_user_ts.clone())
+                    .unwrap_or_default();
+                let elapsed_secs = live
+                    .and_then(|l| l.active_turn_started_instant.map(|i| i.elapsed().as_secs()))
+                    .or_else(|| elapsed_secs_since_rfc3339(&started_at))
+                    .unwrap_or(0);
+                let tokens_used = live.and_then(|l| (l.active_turn_tokens > 0).then_some(l.active_turn_tokens));
+                let usage_percent = live.and_then(|l| l.active_turn_usage_percent);
+                let usage_label = live.and_then(|l| l.active_turn_usage_label.clone());
+                let el = self.render_turn_subtext(id, true, elapsed_secs, tokens_used, usage_percent, usage_label.as_deref());
+                self.enter_item(key, el)
+            }
+            ConvRow::TurnFinished(turn) => {
+                let duration_secs = turn
+                    .duration_ms
+                    .map(|ms| ms / 1000)
+                    .or_else(|| {
+                        let s = parse_rfc3339(&turn.started_at)?;
+                        let f = parse_rfc3339(turn.finished_at.as_deref()?)?;
+                        Some((f - s).max(0) as u64)
+                    })
+                    .unwrap_or(0);
+                let el = self.render_turn_subtext(
+                    &turn.id,
+                    false,
+                    duration_secs,
+                    turn.tokens_used,
+                    turn.usage_percent,
+                    turn.usage_label.as_deref(),
+                );
+                self.enter_item(key, el)
+            }
+            ConvRow::Thinking(_) => {
+                let el = self.render_thinking(cx);
+                self.enter_item(key, el)
+            }
+            ConvRow::Streaming(sec_id) => {
+                let Some((_, path, buf)) = self.active_streaming_sections().iter().find(|s| &s.0 == sec_id) else {
+                    return div().into_any_element();
+                };
+                let el = self.render_streaming_card(&session_id, sec_id, path, buf, cx);
+                self.enter_item(key, el)
+            }
+            ConvRow::Dots => typing_dots("waiting-dots".into()).into_any_element(),
         };
-
-        chat_area
+        // A centred column, CHAT_MAX_W at most. A row (not column) flex
+        // resolves the column's width before its text is measured.
+        div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .justify_center()
+            .px(px(20.0))
+            .pt(px(CHAT_ROW_GAP))
+            .child(div().flex_1().min_w_0().max_w(px(CHAT_MAX_W)).flex().flex_col().child(content))
+            .into_any_element()
     }
 
     fn render_confirm(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -10831,8 +11012,80 @@ impl TeaCodeApp {
     }
 }
 
+/// The parts of the window drawn as their own cached views. GPUI reuses a
+/// cached view's last frame until it is notified, so a frame caused by one of
+/// them (a scroll, a hover, the pointer light) redraws only that one.
+#[derive(Clone)]
+struct AppViews {
+    sidebar: Entity<AppRegion>,
+    workspace: Entity<AppRegion>,
+    grid: Entity<BackdropGrid>,
+    glow: Entity<PointerGlow>,
+}
+
+/// A region of the app drawn as its own view: `render` draws it from the
+/// app's state. It re-renders whenever the app notifies, or when something
+/// inside it notifies this view alone.
+pub(crate) struct AppRegion {
+    app: WeakEntity<TeaCodeApp>,
+    render: fn(&mut TeaCodeApp, &mut Window, &mut Context<TeaCodeApp>) -> AnyElement,
+    _follow_app: Subscription,
+}
+
+impl AppRegion {
+    fn new(
+        app: &Entity<TeaCodeApp>,
+        render: fn(&mut TeaCodeApp, &mut Window, &mut Context<TeaCodeApp>) -> AnyElement,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self { app: app.downgrade(), render, _follow_app: cx.observe(app, |_, _, cx| cx.notify()) }
+    }
+}
+
+impl Render for AppRegion {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(app) = self.app.upgrade() else {
+            return div().into_any_element();
+        };
+        let render = self.render;
+        let el = app.update(cx, |app, cx| {
+            // Motion inside this region asks this view, not the app, for its next frame.
+            let outer = app.motion_live.replace(false);
+            let el = render(app, window, cx);
+            if app.motion_live.get() {
+                window.request_animation_frame();
+            }
+            app.motion_live.set(outer || app.motion_live.get());
+            el
+        });
+        div().size_full().flex().child(el).into_any_element()
+    }
+}
+
+impl TeaCodeApp {
+    fn views(&mut self, cx: &mut Context<Self>) -> AppViews {
+        if let Some(v) = &self.views {
+            return v.clone();
+        }
+        let app = cx.entity();
+        let views = AppViews {
+            sidebar: cx.new(|cx| AppRegion::new(&app, Self::render_sidebar_panel, cx)),
+            workspace: cx.new(|cx| AppRegion::new(&app, |this, _window, cx| this.render_workspace(cx), cx)),
+            grid: cx.new(|_| BackdropGrid),
+            glow: cx.new(|_| PointerGlow { light: self.grid_light.clone(), lit_from: self.lit_from.clone() }),
+        };
+        self.selection.borrow_mut().root_view = Some(app.entity_id());
+        self.views = Some(views.clone());
+        views
+    }
+}
+
 impl Render for TeaCodeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let frame_stats = crate::frame_stats::enabled();
+        if frame_stats {
+            crate::frame_stats::begin_frame();
+        }
         self.selection.borrow_mut().begin_frame();
         self.motion_live.set(false);
         self.ghost_tabs.retain(|g| g.at.elapsed() < TAB_FALL);
@@ -10941,9 +11194,13 @@ impl Render for TeaCodeApp {
         let closing_confirm = self.render_closing_confirm(cx);
         let confirm = self.render_confirm(cx);
         let sidebar_w = if self.sidebar_collapsed { 0.0 } else { SIDEBAR_W };
-        let sidebar = self.render_sidebar(cx);
+        self.lit_from.set(point(px(sidebar_w), px(TITLE_BAR_H)));
+        let views = self.views(cx);
+        let sidebar = self.render_sidebar_shell(
+            views.sidebar.cached(StyleRefinement::default().w(px(SIDEBAR_W)).h_full()).into_any_element(),
+        );
         let title_bar = self.render_top_bar(window, cx);
-        let workspace = self.render_workspace(cx);
+        let workspace = views.workspace.cached(StyleRefinement::default().flex_1().min_w_0().h_full());
         if self.motion_live.get() {
             window.request_animation_frame();
         }
@@ -10990,7 +11247,8 @@ impl Render for TeaCodeApp {
             )
             .flex()
             .flex_col()
-            .child(backdrop_grid(self.grid_light.clone(), point(px(sidebar_w), px(TITLE_BAR_H))))
+            .child(views.grid.cached(StyleRefinement::default().absolute().size_full()))
+            .child(views.glow.cached(StyleRefinement::default().absolute().size_full()))
             .child(drag_tracker(self.selection.clone(), Some(self.chat_scroll.clone())))
             .child(title_bar)
             .child(
@@ -11057,6 +11315,7 @@ impl Render for TeaCodeApp {
             .children(confirm)
             .children(self.file_drop.map(teabag_overlay))
             .child(dither_overlay())
+            .when(frame_stats, |d| d.child(crate::frame_stats::end_of_frame()))
     }
 }
 

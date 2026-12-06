@@ -13,13 +13,14 @@ use std::rc::Rc;
 
 use gpui::{
     canvas, fill, point, px, App, AvailableSpace, Bounds, CursorStyle, DispatchPhase,
-    Element, ElementId, FocusHandle, FontStyle, FontWeight, GlobalElementId, Hitbox,
+    Element, ElementId, EntityId, FocusHandle, FontStyle, FontWeight, GlobalElementId, Hitbox,
     HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, SharedString, Size, Style, Styled,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, Style, Styled,
     TextAlign, TextRun, TextStyle, UnderlineStyle, WhiteSpace, Window, WrappedLine,
 };
 
 use crate::theme::{colors, MONO_FONT};
+use crate::widgets::Scrollable;
 
 // ---------------------------------------------------------------------------
 // Shared line geometry (also used by the text input)
@@ -247,13 +248,28 @@ pub struct ContextHit {
     pub link: Option<usize>,
 }
 
+/// The view scope blocks register into when no other scope is active.
+pub const ROOT_SCOPE: &str = "root";
+
 struct Block {
-    order: usize,
+    /// The view that registered it (see [`SelectionModel::begin_scope`]).
+    scope: SharedString,
+    /// The virtualized list row it belongs to, as `(pane, item)`.
+    item: Option<(SharedString, SharedString)>,
+    /// Registration sequence: document order within a scope or row.
+    seq: u64,
     group: u8,
     text: SharedString,
     lines: Option<Rc<TextLines>>,
 }
 
+/// Shared selection state for every [`SelectableText`].
+///
+/// Blocks come in two kinds. Plain blocks belong to the view that rendered
+/// them and are re-registered each time that view renders. Blocks of a
+/// virtualized list row persist, with the text they last had, while the row
+/// is scrolled out of view and not rendered: a selection can start or end off
+/// screen, and Select All covers the whole conversation.
 #[derive(Default)]
 pub struct SelectionModel {
     pub anchor: Option<SelPoint>,
@@ -261,8 +277,20 @@ pub struct SelectionModel {
     pub dragging: bool,
     pub focus: Option<FocusHandle>,
     pub context_hit: Option<ContextHit>,
+    /// The app's root view. A selection change can repaint blocks in any
+    /// view, so it notifies this one, which every other view follows.
+    pub root_view: Option<EntityId>,
     blocks: HashMap<SharedString, Block>,
-    ordered: Vec<SharedString>,
+    /// Block keys in document order; `None` when it must be rebuilt.
+    ordered: RefCell<Option<Rc<Vec<SharedString>>>>,
+    scope: SharedString,
+    item: Option<(SharedString, SharedString)>,
+    seq: u64,
+    scope_ranks: HashMap<SharedString, u32>,
+    /// Pane rank and row positions, per list pane.
+    panes: HashMap<SharedString, (u32, HashMap<SharedString, u32>)>,
+    /// Panes ranked since the current scope began.
+    panes_ranked: u32,
     pending_link: Option<(SharedString, usize)>,
     hovered_link: Option<(SharedString, usize)>,
 }
@@ -274,22 +302,127 @@ impl SelectionModel {
         Rc::new(RefCell::new(Self::default()))
     }
 
-    /// Called at the start of each app render; blocks re-register in document order.
+    /// Called at the start of each app render: re-registers the root view's blocks.
     pub fn begin_frame(&mut self) {
-        self.blocks.clear();
-        self.ordered.clear();
+        self.begin_scope(ROOT_SCOPE);
+    }
+
+    /// Called when a view starts rendering. Its plain blocks are dropped to be
+    /// registered again; its list rows keep their text but forget where they
+    /// were painted until they are painted again.
+    pub fn begin_scope(&mut self, scope: &'static str) {
+        let scope = SharedString::new_static(scope);
+        self.blocks.retain(|_, b| b.scope != scope || b.item.is_some());
+        for b in self.blocks.values_mut() {
+            if b.scope == scope {
+                b.lines = None;
+            }
+        }
+        let next = self.scope_ranks.len() as u32;
+        self.scope_ranks.entry(scope.clone()).or_insert(next);
+        self.scope = scope;
+        self.item = None;
+        self.panes_ranked = 0;
+        self.invalidate_order();
+    }
+
+    /// Declares the rows of list `pane`, top to bottom. Blocks of rows that
+    /// are gone are dropped.
+    pub fn set_pane_items(&mut self, pane: &SharedString, items: impl IntoIterator<Item = SharedString>) {
+        let rows: HashMap<SharedString, u32> = items.into_iter().enumerate().map(|(i, k)| (k, i as u32)).collect();
+        self.blocks.retain(|_, b| match &b.item {
+            Some((p, item)) if p == pane => rows.contains_key(item),
+            _ => true,
+        });
+        let rank = self.panes_ranked;
+        self.panes_ranked += 1;
+        self.panes.insert(pane.clone(), (rank, rows));
+        self.invalidate_order();
+    }
+
+    /// Drops the rows of every list pane of the current scope not in `live`.
+    pub fn retain_panes(&mut self, live: &[SharedString]) {
+        let scope = self.scope.clone();
+        self.blocks.retain(|_, b| match &b.item {
+            Some((p, _)) if b.scope == scope => live.contains(p),
+            _ => true,
+        });
+        let still_used: std::collections::HashSet<SharedString> =
+            self.blocks.values().filter_map(|b| b.item.as_ref().map(|(p, _)| p.clone())).collect();
+        self.panes.retain(|p, _| live.contains(p) || still_used.contains(p));
+        self.invalidate_order();
+    }
+
+    /// Starts (re-)registering the blocks of one list row in view `scope`.
+    pub fn begin_item(&mut self, scope: &'static str, pane: &SharedString, item: &SharedString) {
+        let id = (pane.clone(), item.clone());
+        self.blocks.retain(|_, b| b.item.as_ref() != Some(&id));
+        self.scope = SharedString::new_static(scope);
+        self.item = Some(id);
+        self.invalidate_order();
+    }
+
+    pub fn end_item(&mut self) {
+        self.item = None;
     }
 
     fn register(&mut self, key: SharedString, group: u8, text: SharedString) -> SharedString {
+        self.seq += 1;
         let key = if self.blocks.contains_key(&key) {
-            SharedString::from(format!("{}#{}", key, self.ordered.len()))
+            SharedString::from(format!("{}#{}", key, self.seq))
         } else {
             key
         };
-        let order = self.ordered.len();
-        self.ordered.push(key.clone());
-        self.blocks.insert(key.clone(), Block { order, group, text, lines: None });
+        let block = Block {
+            scope: self.scope.clone(),
+            item: self.item.clone(),
+            seq: self.seq,
+            group,
+            text,
+            lines: None,
+        };
+        self.blocks.insert(key.clone(), block);
+        self.invalidate_order();
         key
+    }
+
+    fn invalidate_order(&self) {
+        *self.ordered.borrow_mut() = None;
+    }
+
+    /// Document position of a block: view, then pane and row, then sequence.
+    fn order_of(&self, b: &Block) -> (u32, u32, u32, u64) {
+        let scope = self.scope_ranks.get(&b.scope).copied().unwrap_or(u32::MAX);
+        match &b.item {
+            None => (scope, 0, 0, b.seq),
+            Some((pane, item)) => {
+                let (rank, row) = self
+                    .panes
+                    .get(pane)
+                    .map(|(rank, rows)| (*rank, rows.get(item).copied().unwrap_or(u32::MAX)))
+                    .unwrap_or((u32::MAX - 1, u32::MAX));
+                (scope, rank.saturating_add(1), row, b.seq)
+            }
+        }
+    }
+
+    fn ordered(&self) -> Rc<Vec<SharedString>> {
+        if let Some(o) = self.ordered.borrow().as_ref() {
+            return o.clone();
+        }
+        let mut keys: Vec<(_, SharedString)> = self.blocks.iter().map(|(k, b)| (self.order_of(b), k.clone())).collect();
+        keys.sort_by(|a, b| a.0.cmp(&b.0));
+        let o = Rc::new(keys.into_iter().map(|(_, k)| k).collect::<Vec<_>>());
+        *self.ordered.borrow_mut() = Some(o.clone());
+        o
+    }
+
+    /// Repaints every view showing selectable text after the selection changed.
+    pub fn repaint(&self, window: &mut Window, cx: &mut App) {
+        match self.root_view {
+            Some(root) => cx.notify(root),
+            None => window.refresh(),
+        }
     }
 
     pub fn clear(&mut self) {
@@ -298,11 +431,12 @@ impl SelectionModel {
         self.dragging = false;
     }
 
-    fn normalized(&self) -> Option<((usize, usize), (usize, usize))> {
+    #[allow(clippy::type_complexity)]
+    fn normalized(&self) -> Option<(((u32, u32, u32, u64), usize), ((u32, u32, u32, u64), usize))> {
         let a = self.anchor.as_ref()?;
         let h = self.head.as_ref()?;
-        let oa = (self.blocks.get(&a.key)?.order, a.offset);
-        let oh = (self.blocks.get(&h.key)?.order, h.offset);
+        let oa = (self.order_of(self.blocks.get(&a.key)?), a.offset);
+        let oh = (self.order_of(self.blocks.get(&h.key)?), h.offset);
         if oa == oh {
             return None;
         }
@@ -316,27 +450,33 @@ impl SelectionModel {
     pub fn range_for(&self, key: &str) -> Option<Range<usize>> {
         let ((so, s_off), (eo, e_off)) = self.normalized()?;
         let b = self.blocks.get(key)?;
-        if b.order < so || b.order > eo {
+        let order = self.order_of(b);
+        if order < so || order > eo {
             return None;
         }
         let len = b.text.len();
-        let start = if b.order == so { s_off.min(len) } else { 0 };
-        let end = if b.order == eo { e_off.min(len) } else { len };
+        let start = if order == so { s_off.min(len) } else { 0 };
+        let end = if order == eo { e_off.min(len) } else { len };
         // A block that is merely crossed (selection ends at its start) still shows nothing.
-        (start < end || (b.order != eo && start <= end)).then_some(start..end)
+        (start < end || (order != eo && start <= end)).then_some(start..end)
     }
 
     pub fn selected_text(&self) -> Option<String> {
         let ((so, s_off), (eo, e_off)) = self.normalized()?;
         let mut out = String::new();
-        for (i, key) in self.ordered.iter().enumerate().take(eo + 1).skip(so) {
-            let text = &self.blocks[key].text;
-            let a = if i == so { s_off.min(text.len()) } else { 0 };
-            let b = if i == eo { e_off.min(text.len()) } else { text.len() };
-            if a < b {
-                out.push_str(&text[a..b]);
+        for key in self.ordered().iter() {
+            let b = &self.blocks[key];
+            let order = self.order_of(b);
+            if order < so || order > eo {
+                continue;
             }
-            if i != eo {
+            let text = &b.text;
+            let a = if order == so { s_off.min(text.len()) } else { 0 };
+            let z = if order == eo { e_off.min(text.len()) } else { text.len() };
+            if a < z {
+                out.push_str(&text[a..z]);
+            }
+            if order != eo {
                 out.push('\n');
             }
         }
@@ -350,11 +490,8 @@ impl SelectionModel {
 
     /// Selects every block in `group` (Ctrl+A over the chat).
     pub fn select_all(&mut self, group: u8) {
-        let keys: Vec<&SharedString> = self
-            .ordered
-            .iter()
-            .filter(|k| self.blocks[*k].group == group)
-            .collect();
+        let ordered = self.ordered();
+        let keys: Vec<&SharedString> = ordered.iter().filter(|k| self.blocks[*k].group == group).collect();
         if let (Some(first), Some(last)) = (keys.first(), keys.last()) {
             let len = self.blocks[*last].text.len();
             self.anchor = Some(SelPoint { key: (*first).clone(), offset: 0 });
@@ -362,14 +499,15 @@ impl SelectionModel {
         }
     }
 
-    /// Extends the head toward a window-space point while dragging.
+    /// Extends the head toward a window-space point while dragging. Only
+    /// blocks painted in the current frame take part.
     pub fn drag_to(&mut self, p: Point<Pixels>) -> bool {
         let Some(anchor) = &self.anchor else { return false };
         let Some(group) = self.blocks.get(&anchor.key).map(|b| b.group) else {
             return false;
         };
         let mut best: Option<SelPoint> = None;
-        for key in &self.ordered {
+        for key in self.ordered().iter() {
             let b = &self.blocks[key];
             if b.group != group {
                 continue;
@@ -652,7 +790,7 @@ impl Element for SelectableText {
                             window.focus(&f, cx);
                         }
                         cx.stop_propagation();
-                        window.refresh();
+                        model.borrow().repaint(window, cx);
                     }
                     MouseButton::Right => {
                         m.context_hit = Some(ContextHit { key: key.clone(), link });
@@ -695,7 +833,8 @@ impl Element for SelectableText {
             }
         });
 
-        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, _cx| {
+        let view = window.current_view();
+        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble {
                 return;
             }
@@ -706,7 +845,7 @@ impl Element for SelectableText {
             let next = link.map(|l| (key.clone(), l));
             if (mine && next.as_ref() != m.hovered_link.as_ref()) || (!mine && next.is_some()) {
                 m.hovered_link = next;
-                window.refresh();
+                cx.notify(view);
             }
         });
     }
@@ -714,12 +853,12 @@ impl Element for SelectableText {
 
 /// Window-level listener that extends a drag selection anywhere in the window
 /// (gaps between blocks included) and auto-scrolls `scroll` near its edges.
-pub fn drag_tracker(model: SharedSelection, scroll: Option<ScrollHandle>) -> impl IntoElement {
+pub fn drag_tracker<S: Scrollable>(model: SharedSelection, scroll: Option<S>) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |_bounds, _, window, _cx| {
             let m2 = model.clone();
-            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, _cx| {
+            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
                 if phase != DispatchPhase::Capture {
                     return;
                 }
@@ -731,12 +870,12 @@ pub fn drag_tracker(model: SharedSelection, scroll: Option<ScrollHandle>) -> imp
                     m.dragging = false;
                     return;
                 }
+                let mut moved = false;
                 if let Some(scroll) = &scroll {
                     let vb = scroll.bounds();
                     let mut off = scroll.offset();
                     let max = scroll.max_offset();
                     let edge = px(28.);
-                    let mut moved = false;
                     if ev.position.y < vb.top() + edge && off.y < px(0.) {
                         off.y = (off.y + px(18.)).min(px(0.));
                         moved = true;
@@ -748,8 +887,8 @@ pub fn drag_tracker(model: SharedSelection, scroll: Option<ScrollHandle>) -> imp
                         scroll.set_offset(off);
                     }
                 }
-                if m.drag_to(ev.position) {
-                    window.refresh();
+                if m.drag_to(ev.position) || moved {
+                    m.repaint(window, cx);
                 }
             });
             let m3 = model.clone();
@@ -803,5 +942,78 @@ mod tests {
         assert_ne!(k1, k2);
         m.select_all(0);
         assert_eq!(m.selected_text().unwrap(), "aa\nbb");
+    }
+
+    /// Registers the blocks of one list row, as the conversation list does.
+    fn row(m: &mut SelectionModel, pane: &SharedString, item: &str, blocks: &[(&str, &str)]) {
+        m.begin_item("workspace", pane, &item.into());
+        for (key, text) in blocks {
+            m.register((*key).into(), 0, (*text).into());
+        }
+        m.end_item();
+    }
+
+    #[test]
+    fn list_rows_keep_their_text_off_screen_and_order_by_row() {
+        let pane: SharedString = "s1/chat".into();
+        let mut m = SelectionModel::default();
+        m.begin_scope("workspace");
+        m.set_pane_items(&pane, ["r1".into(), "r2".into(), "r3".into()]);
+        // Rows render in any order (the list walks up from the scroll top).
+        row(&mut m, &pane, "r3", &[("c", "third")]);
+        row(&mut m, &pane, "r1", &[("a1", "one"), ("a2", "uno")]);
+        row(&mut m, &pane, "r2", &[("b", "two")]);
+        m.select_all(0);
+        assert_eq!(m.selected_text().unwrap(), "one\nuno\ntwo\nthird");
+
+        // Later frames re-render only the visible row; the others persist.
+        m.begin_frame();
+        m.begin_scope("workspace");
+        m.set_pane_items(&pane, ["r1".into(), "r2".into(), "r3".into()]);
+        row(&mut m, &pane, "r2", &[("b", "two!")]);
+        assert_eq!(m.selected_text().unwrap(), "one\nuno\ntwo!\nthird");
+    }
+
+    #[test]
+    fn re_rendering_a_view_drops_its_plain_blocks_but_not_others() {
+        let pane: SharedString = "p".into();
+        let mut m = SelectionModel::default();
+        m.begin_frame();
+        m.register("popout".into(), 1, "pinned".into());
+        m.begin_scope("workspace");
+        m.register("term".into(), 2, "$ ls".into());
+        m.set_pane_items(&pane, ["r".into()]);
+        row(&mut m, &pane, "r", &[("x", "chat")]);
+
+        // The root re-renders alone: the workspace's blocks are untouched.
+        m.begin_frame();
+        assert!(m.block_text("popout").is_none());
+        assert_eq!(m.block_text("term").as_deref(), Some("$ ls"));
+        assert_eq!(m.block_text("x").as_deref(), Some("chat"));
+
+        // The workspace re-renders: its plain blocks go, its rows stay.
+        m.begin_scope("workspace");
+        assert!(m.block_text("term").is_none());
+        assert_eq!(m.block_text("x").as_deref(), Some("chat"));
+    }
+
+    #[test]
+    fn rows_and_panes_that_are_gone_are_dropped() {
+        let (p1, p2): (SharedString, SharedString) = ("p1".into(), "p2".into());
+        let mut m = SelectionModel::default();
+        m.begin_scope("workspace");
+        m.set_pane_items(&p1, ["a".into(), "b".into()]);
+        row(&mut m, &p1, "a", &[("ka", "A")]);
+        row(&mut m, &p1, "b", &[("kb", "B")]);
+        m.set_pane_items(&p2, ["c".into()]);
+        row(&mut m, &p2, "c", &[("kc", "C")]);
+
+        m.set_pane_items(&p1, ["b".into()]);
+        assert!(m.block_text("ka").is_none());
+        assert_eq!(m.block_text("kb").as_deref(), Some("B"));
+
+        m.retain_panes(&[p1.clone()]);
+        assert!(m.block_text("kc").is_none());
+        assert_eq!(m.block_text("kb").as_deref(), Some("B"));
     }
 }

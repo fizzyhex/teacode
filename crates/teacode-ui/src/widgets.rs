@@ -1,4 +1,4 @@
-//! Small reusable widgets: tooltips and an overlay scrollbar.
+//! Small reusable widgets: tooltips, an overlay scrollbar and eased scrolling.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -6,7 +6,7 @@ use std::rc::Rc;
 use gpui::{
     canvas, fill, point, px, size, AnyElement, AnyView, App, AppContext, Bounds, Context,
     CursorStyle, DispatchPhase, Div, ElementId, HitboxBehavior, Hsla, InteractiveElement,
-    Interactivity, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Interactivity, IntoElement, ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement, StyleRefinement, Styled, Window,
 };
@@ -80,9 +80,111 @@ pub fn drag_anchored(grab: Point<Pixels>, anchor: Point<Pixels>, preview: impl I
 #[derive(Clone, Default)]
 pub struct ScrollbarState(Rc<Cell<Option<Pixels>>>);
 
+/// Something a scrollbar and eased wheel scrolling can drive: a plain
+/// scroll container's [`ScrollHandle`] or a virtualized list's [`ChatScroll`].
+/// Offsets are negative-down, like `ScrollHandle::offset().y`.
+pub trait Scrollable: Clone + 'static {
+    fn offset(&self) -> Point<Pixels>;
+    fn max_offset(&self) -> Point<Pixels>;
+    fn set_offset(&self, offset: Point<Pixels>);
+    /// The viewport, in window coordinates.
+    fn bounds(&self) -> Bounds<Pixels>;
+    fn thumb_drag_started(&self) {}
+    fn thumb_drag_ended(&self) {}
+}
+
+impl Scrollable for ScrollHandle {
+    fn offset(&self) -> Point<Pixels> {
+        ScrollHandle::offset(self)
+    }
+    fn max_offset(&self) -> Point<Pixels> {
+        ScrollHandle::max_offset(self)
+    }
+    fn set_offset(&self, offset: Point<Pixels>) {
+        ScrollHandle::set_offset(self, offset)
+    }
+    fn bounds(&self) -> Bounds<Pixels> {
+        ScrollHandle::bounds(self)
+    }
+}
+
+/// Scroll state of a virtualized conversation ([`gpui::list`]), with the
+/// pixel-offset API of a [`ScrollHandle`] so scroll code can treat both alike.
+///
+/// Every row is measured once (and again when it changes or the width does),
+/// so offsets, the scrollbar and jumps to a row are exact; only rows near the
+/// viewport are rendered on each frame.
+#[derive(Clone)]
+pub struct ChatScroll(ListState, Rc<Cell<bool>>);
+
+impl Default for ChatScroll {
+    fn default() -> Self {
+        Self(ListState::new(0, ListAlignment::Top, px(600.)).measure_all(), Rc::default())
+    }
+}
+
+impl ChatScroll {
+    pub fn list(&self) -> &ListState {
+        &self.0
+    }
+
+    /// Whether `scroll_to_bottom` was asked for since this was last called:
+    /// a list that gets its rows afterwards should still start at the end.
+    pub fn take_bottom_request(&self) -> bool {
+        self.1.take()
+    }
+
+    pub fn offset(&self) -> Point<Pixels> {
+        let max = self.max_offset().y;
+        // Right after `scroll_to_bottom` the list reports the full content
+        // height until its next layout settles the anchor: clamp it.
+        let y = self.0.scroll_px_offset_for_scrollbar().y;
+        point(px(0.), y.max(-max).min(px(0.)))
+    }
+
+    pub fn max_offset(&self) -> Point<Pixels> {
+        self.0.max_offset_for_scrollbar()
+    }
+
+    pub fn set_offset(&self, offset: Point<Pixels>) {
+        self.0.set_offset_from_scrollbar(offset);
+    }
+
+    pub fn bounds(&self) -> Bounds<Pixels> {
+        self.0.viewport_bounds()
+    }
+
+    /// Pins the view to the end, even while the last row is still growing.
+    pub fn scroll_to_bottom(&self) {
+        self.0.scroll_to_end();
+        self.1.set(true);
+    }
+}
+
+impl Scrollable for ChatScroll {
+    fn offset(&self) -> Point<Pixels> {
+        ChatScroll::offset(self)
+    }
+    fn max_offset(&self) -> Point<Pixels> {
+        ChatScroll::max_offset(self)
+    }
+    fn set_offset(&self, offset: Point<Pixels>) {
+        ChatScroll::set_offset(self, offset)
+    }
+    fn bounds(&self) -> Bounds<Pixels> {
+        ChatScroll::bounds(self)
+    }
+    fn thumb_drag_started(&self) {
+        self.0.scrollbar_drag_started();
+    }
+    fn thumb_drag_ended(&self) {
+        self.0.scrollbar_drag_ended();
+    }
+}
+
 /// A thin vertical scrollbar overlaid on the right edge of its (relative)
 /// parent, tracking `handle`. Drag the thumb or click the track to jump.
-pub fn scrollbar(handle: ScrollHandle, state: ScrollbarState) -> impl IntoElement {
+pub fn scrollbar<S: Scrollable>(handle: S, state: ScrollbarState) -> impl IntoElement {
     canvas(
         |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
         move |bounds, hitbox, window, _cx| {
@@ -90,6 +192,9 @@ pub fn scrollbar(handle: ScrollHandle, state: ScrollbarState) -> impl IntoElemen
             if max <= px(1.) {
                 return;
             }
+            // Repaint just the view this sits in, so a cached view is redrawn
+            // without invalidating every other one (as `window.refresh()` would).
+            let view = window.current_view();
             let track_h = bounds.size.height;
             let view_h = handle.bounds().size.height.max(px(1.));
             let thumb_h = (track_h * (view_h / (view_h + max))).max(px(28.)).min(track_h);
@@ -122,20 +227,23 @@ pub fn scrollbar(handle: ScrollHandle, state: ScrollbarState) -> impl IntoElemen
             window.on_mouse_event({
                 let state = state.clone();
                 let set = set_from_y.clone();
+                let handle = handle.clone();
                 move |ev: &MouseDownEvent, phase, window, cx| {
                     if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left || !hitbox.is_hovered(window) {
                         return;
                     }
                     let grab = if thumb.contains(&ev.position) { ev.position.y - thumb.top() } else { thumb_h / 2. };
                     state.0.set(Some(grab));
+                    handle.thumb_drag_started();
                     set(ev.position.y, grab);
                     cx.stop_propagation();
-                    window.refresh();
+                    cx.notify(view);
                 }
             });
             window.on_mouse_event({
                 let state = state.clone();
-                move |ev: &MouseMoveEvent, phase, window, _| {
+                let handle = handle.clone();
+                move |ev: &MouseMoveEvent, phase, _window, cx| {
                     if phase != DispatchPhase::Capture {
                         return;
                     }
@@ -144,16 +252,18 @@ pub fn scrollbar(handle: ScrollHandle, state: ScrollbarState) -> impl IntoElemen
                             set_from_y(ev.position.y, grab);
                         } else {
                             state.0.set(None);
+                            handle.thumb_drag_ended();
                         }
-                        window.refresh();
+                        cx.notify(view);
                     }
                 }
             });
             window.on_mouse_event({
                 let state = state.clone();
-                move |_: &MouseUpEvent, phase, window, _| {
+                move |_: &MouseUpEvent, phase, _window, cx| {
                     if phase == DispatchPhase::Capture && state.0.take().is_some() {
-                        window.refresh();
+                        handle.thumb_drag_ended();
+                        cx.notify(view);
                     }
                 }
             });
@@ -196,79 +306,83 @@ impl SmoothScroll {
 /// and would otherwise jump ~60px at a time; this lets the scroll container
 /// apply the wheel as usual, then winds the offset back and glides it to the
 /// same place over a few frames. Precise (touchpad) deltas pass straight
-/// through. Must be painted *before* the scroll container, so its bubble
-/// listener runs after the container's.
-pub fn smooth_scroll(handle: ScrollHandle, state: SmoothScroll) -> impl IntoElement {
-    canvas(
-        |_, _, _| {},
-        move |bounds, _, window, _cx| {
+/// through. Must come *before* the scroll container among its siblings: the
+/// glide then advances in prepaint ahead of the container's layout (so each
+/// frame shows the step it took), and its bubble listener runs after the
+/// container's.
+pub fn smooth_scroll<S: Scrollable>(handle: S, state: SmoothScroll) -> impl IntoElement {
+    let glide = {
+        let handle = handle.clone();
+        let state = state.clone();
+        move |_bounds: Bounds<Pixels>, window: &mut Window, _cx: &mut App| {
             // Advance an in-flight glide.
-            if let Some(target) = state.target.get() {
-                let now = std::time::Instant::now();
-                let dt = state
-                    .last_tick
-                    .get()
-                    .map(|t| (now - t).as_secs_f32().min(0.05))
-                    .unwrap_or(1.0 / 120.0);
-                state.last_tick.set(Some(now));
-                let max = handle.max_offset().y;
-                let target = target.clamp(-max, px(0.));
-                let mut off = handle.offset();
-                let k = 1.0 - (-dt * 16.0).exp();
-                let next = off.y + (target - off.y) * k;
-                if (target - next).abs() < px(0.5) {
-                    off.y = target;
-                    state.target.set(None);
-                    state.last_tick.set(None);
-                } else {
-                    off.y = next;
-                    window.request_animation_frame();
-                }
-                handle.set_offset(off);
+            let Some(target) = state.target.get() else { return };
+            let now = std::time::Instant::now();
+            let dt = state
+                .last_tick
+                .get()
+                .map(|t| (now - t).as_secs_f32().min(0.05))
+                .unwrap_or(1.0 / 120.0);
+            state.last_tick.set(Some(now));
+            let max = handle.max_offset().y;
+            let target = target.clamp(-max, px(0.));
+            let mut off = handle.offset();
+            let k = 1.0 - (-dt * 16.0).exp();
+            let next = off.y + (target - off.y) * k;
+            if (target - next).abs() < px(0.5) {
+                off.y = target;
+                state.target.set(None);
+                state.last_tick.set(None);
+            } else {
+                off.y = next;
+                window.request_animation_frame();
             }
-
-            window.on_mouse_event({
-                let handle = handle.clone();
-                let state = state.clone();
-                move |ev: &ScrollEvent, phase, _window, _cx| {
-                    if phase == DispatchPhase::Capture && bounds.contains(&ev.position) {
-                        state.before.set(Some(handle.offset().y));
-                    }
+            handle.set_offset(off);
+        }
+    };
+    canvas(glide, move |bounds, _, window, _cx| {
+        let view = window.current_view();
+        window.on_mouse_event({
+            let handle = handle.clone();
+            let state = state.clone();
+            move |ev: &ScrollEvent, phase, _window, _cx| {
+                if phase == DispatchPhase::Capture && bounds.contains(&ev.position) {
+                    state.before.set(Some(handle.offset().y));
                 }
-            });
-            window.on_mouse_event({
-                let handle = handle.clone();
-                let state = state.clone();
-                move |ev: &ScrollEvent, phase, window, _cx| {
-                    if phase != DispatchPhase::Bubble {
-                        return;
-                    }
-                    let Some(before) = state.before.take() else { return };
-                    let after = handle.offset().y;
-                    if after == before {
-                        return;
-                    }
-                    if !matches!(ev.delta, ScrollDelta::Lines(_)) {
-                        // Touchpads are already smooth; drop any glide so
-                        // the two don't fight.
-                        state.target.set(None);
-                        return;
-                    }
-                    let from = state.target.get().unwrap_or(before);
-                    let max = handle.max_offset().y;
-                    let target = (from + (after - before)).clamp(-max, px(0.));
-                    let mut off = handle.offset();
-                    off.y = before;
-                    handle.set_offset(off);
-                    if state.target.get().is_none() {
-                        state.last_tick.set(None);
-                    }
-                    state.target.set(Some(target));
-                    window.refresh();
+            }
+        });
+        window.on_mouse_event({
+            let handle = handle.clone();
+            let state = state.clone();
+            move |ev: &ScrollEvent, phase, _window, cx| {
+                if phase != DispatchPhase::Bubble {
+                    return;
                 }
-            });
-        },
-    )
+                let Some(before) = state.before.take() else { return };
+                let after = handle.offset().y;
+                if after == before {
+                    return;
+                }
+                if !matches!(ev.delta, ScrollDelta::Lines(_)) {
+                    // Touchpads are already smooth; drop any glide so
+                    // the two don't fight.
+                    state.target.set(None);
+                    return;
+                }
+                let from = state.target.get().unwrap_or(before);
+                let max = handle.max_offset().y;
+                let target = (from + (after - before)).clamp(-max, px(0.));
+                let mut off = handle.offset();
+                off.y = before;
+                handle.set_offset(off);
+                if state.target.get().is_none() {
+                    state.last_tick.set(None);
+                }
+                state.target.set(Some(target));
+                cx.notify(view);
+            }
+        });
+    })
     .absolute()
     .size_full()
 }
