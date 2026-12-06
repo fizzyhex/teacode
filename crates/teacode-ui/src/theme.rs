@@ -188,8 +188,9 @@ pub fn leaf_glow(alpha: f32, blur: f32, spread: f32) -> BoxShadow {
     }
 }
 
-/// Layered drop shadow for anything floating over the void (menus, popovers):
-/// a wide ambient falloff, a tight contact shadow, and a breath of leaf.
+/// Layered drop shadow for anything floating over the void (menus, popovers,
+/// the composer): a wide ambient falloff and a tight contact shadow. Purely
+/// dark: leaf green is reserved for glows.
 pub fn float_shadow() -> Vec<BoxShadow> {
     vec![
         BoxShadow {
@@ -206,7 +207,6 @@ pub fn float_shadow() -> Vec<BoxShadow> {
             spread_radius: px(0.),
             inset: false,
         },
-        leaf_glow(0.035, 22., 0.),
     ]
 }
 
