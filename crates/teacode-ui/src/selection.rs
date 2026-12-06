@@ -509,13 +509,6 @@ impl SelectableText {
     }
 }
 
-impl IntoElement for SelectableText {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for SelectableText {
     type RequestLayoutState = ();
     type PrepaintState = Option<(Hitbox, Rc<TextLines>)>;
@@ -655,7 +648,7 @@ impl Element for SelectableText {
                         let focus = m.focus.clone();
                         drop(m);
                         if let Some(f) = focus {
-                            window.focus(&f);
+                            window.focus(&f, cx);
                         }
                         cx.stop_propagation();
                         window.refresh();
@@ -739,8 +732,8 @@ pub fn drag_tracker(model: SharedSelection, scroll: Option<ScrollHandle>) -> imp
                     if ev.position.y < vb.top() + edge && off.y < px(0.) {
                         off.y = (off.y + px(18.)).min(px(0.));
                         moved = true;
-                    } else if ev.position.y > vb.bottom() - edge && -off.y < max.height {
-                        off.y = (off.y - px(18.)).max(-max.height);
+                    } else if ev.position.y > vb.bottom() - edge && -off.y < max.y {
+                        off.y = (off.y - px(18.)).max(-max.y);
                         moved = true;
                     }
                     if moved {

@@ -175,11 +175,26 @@ export const SubagentDetailSchema = z.object({
 });
 export type SubagentDetail = z.infer<typeof SubagentDetailSchema>;
 
+export const BrowserTabInfoSchema = z.object({
+  id: z.string(),
+  tabId: z.string(),
+  sessionId: z.string(),
+  title: z.string(),
+  url: z.string(),
+  width: z.number().int().positive().optional(),
+  height: z.number().int().positive().optional(),
+  ephemeral: z.boolean().optional(),
+  paused: z.boolean().optional(),
+  createdAt: z.string(),
+});
+export type BrowserTabInfo = z.infer<typeof BrowserTabInfoSchema>;
+
 export const SessionDetailSchema = SessionSummarySchema.extend({
   messages: z.array(UserMessageSchema),
   sections: z.array(ChatSectionSchema),
   tools: z.array(ToolRunInfoSchema),
   subagents: z.array(SubagentDetailSchema).default([]),
+  browsers: z.array(BrowserTabInfoSchema).default([]),
   hasInterruptedWork: z.boolean(),
 });
 export type SessionDetail = z.infer<typeof SessionDetailSchema>;
@@ -309,6 +324,36 @@ export const RpcMethods = {
   "compaction.run": z.object({
     sessionId: z.string(),
     instructions: z.string().optional(),
+  }),
+  "browser.opened": z.object({
+    sessionId: z.string(),
+    browser: BrowserTabInfoSchema,
+  }),
+  "browser.stateChanged": z.object({
+    sessionId: z.string(),
+    browserId: z.string(),
+    url: z.string().optional(),
+    title: z.string().optional(),
+    width: z.number().int().positive().nullable().optional(),
+    height: z.number().int().positive().nullable().optional(),
+    paused: z.boolean().optional(),
+    userNavigated: z.boolean().optional(),
+  }),
+  "browser.closed": z.object({
+    sessionId: z.string(),
+    browserId: z.string(),
+  }),
+  "browser.commandResult": z.object({
+    requestId: z.string(),
+    ok: z.boolean(),
+    result: z.unknown().optional(),
+    error: z.string().optional(),
+  }),
+  "tab.commandResult": z.object({
+    requestId: z.string(),
+    ok: z.boolean(),
+    result: z.unknown().optional(),
+    error: z.string().optional(),
   }),
 } as const;
 
@@ -445,6 +490,33 @@ export const DaemonEventSchema = z.discriminatedUnion("type", [
     type: z.literal("note.injected"),
     sessionId: z.string(),
     note: z.string(),
+  }),
+  z.object({
+    type: z.literal("browser.command"),
+    requestId: z.string(),
+    sessionId: z.string(),
+    subagentId: z.string().optional(),
+    action: z.enum(["new", "page", "exec", "move", "input", "capture", "resize", "logs"]),
+    tabId: z.string().optional(),
+    params: z.record(z.string(), z.unknown()).default({}),
+  }),
+  z.object({
+    type: z.literal("browser.updated"),
+    sessionId: z.string(),
+    browser: BrowserTabInfoSchema,
+  }),
+  z.object({
+    type: z.literal("browser.closed"),
+    sessionId: z.string(),
+    browserId: z.string(),
+    tabId: z.string(),
+  }),
+  z.object({
+    type: z.literal("tab.command"),
+    requestId: z.string(),
+    sessionId: z.string(),
+    action: z.enum(["list", "focus", "close"]),
+    tabId: z.string().optional(),
   }),
 ]);
 export type DaemonEvent = z.infer<typeof DaemonEventSchema>;

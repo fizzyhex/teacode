@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use gpui::{point, px, AnyWindowHandle, AsyncApp, Keystroke, Modifiers, MouseButton, Pixels, Point};
 
-pub fn spawn_if_requested(window: AnyWindowHandle, cx: &mut gpui::App) {
+pub fn spawn_if_requested(window: AnyWindowHandle, cx: &gpui::App) {
     let Ok(path) = std::env::var("TEACODE_AUTOMATION") else {
         return;
     };
@@ -32,7 +32,8 @@ pub fn spawn_if_requested(window: AnyWindowHandle, cx: &mut gpui::App) {
 
 async fn run(window: AnyWindowHandle, script: String, cx: &mut AsyncApp) {
     let mut mouse: Point<Pixels> = point(px(0.), px(0.));
-    for (lineno, raw) in script.lines().enumerate() {
+    let lines: Vec<String> = script.lines().map(|s| s.to_string()).collect();
+    for (lineno, raw) in lines.iter().enumerate() {
         let line = raw.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
@@ -81,7 +82,7 @@ async fn run(window: AnyWindowHandle, script: String, cx: &mut AsyncApp) {
                     sleep(cx, 12).await;
                 }
             }
-            "key" => match Keystroke::parse(rest.trim()) {
+            "key" => match Keystroke::parse(Box::leak(rest.trim().to_string().into_boxed_str())) {
                 Ok(ks) => {
                     let _ = window.update(cx, |_, w, cx| w.dispatch_keystroke(ks, cx));
                 }

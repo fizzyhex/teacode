@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseStreamingJson } from "@earendil-works/pi-ai";
 import type {
   AgentRole,
+  BrowserTabInfo,
   CacheStats,
   DaemonEvent,
   MediaAttachment,
@@ -32,12 +33,15 @@ import type { ResearchBackendKind, ToolResultMedia } from "../models/types.ts";
 import { buildMessagesFromLog, buildToolDefinitions } from "../context/prompt-builder.ts";
 import { planCompaction, summarizeEntries } from "../context/compaction.ts";
 import {
+  browserHelpNote,
+  browserUserNavigatedNote,
   delegateHelpNote,
   formatNote,
   interruptedToolsNote,
   sectionPinnedNote,
   sectionUnpinnedNote,
   shellCompletedNote,
+  tabHelpNote,
   userCheckboxToggledNote,
 } from "../context/system-prompt.ts";
 import { formatSize } from "../tools/file-tools.ts";
@@ -65,8 +69,18 @@ export class SessionEngine {
     { model: ModelInfo; reasoning: ReasoningLevel; role?: AgentRole; researchBackend?: ResearchBackendKind }
   >();
   private readonly closedSubagents = new Set<string>();
-  /** Media read via `tc read` during a bash tool execution, keyed by parentToolId. */
+  /** Media read via `tc read` or `tc browser capture` during a bash tool execution, keyed by parentToolId. */
   private readonly pendingToolMedia = new Map<string, ToolResultMedia[]>();
+  /** Pending UI-executed commands (browser & tab), keyed by requestId. */
+  private readonly pendingUiCommands = new Map<
+    string,
+    {
+      resolve: (val: { ok: boolean; result?: unknown; error?: string }) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+  /** Debounce timestamps for user-driven browser navigation notes, keyed by tabId. */
+  private readonly lastUserNavNoteAt = new Map<string, number>();
 
   constructor(opts: { store?: SessionStore; registry?: ModelRegistry } = {}) {
     this.store = opts.store ?? new SessionStore();
@@ -152,7 +166,12 @@ export class SessionEngine {
     let mediaSupported: boolean | undefined;
     let mediaHint: string | undefined;
 
-    if (opts.tool === "read" && opts.status === "completed" && opts.mediaPath && opts.mediaKind) {
+    if (
+      (opts.tool === "read" || opts.tool === "browser") &&
+      opts.status === "completed" &&
+      opts.mediaPath &&
+      opts.mediaKind
+    ) {
       const turnKey = opts.subagentId ? `${opts.sessionId}:${opts.subagentId}` : opts.sessionId;
       const activeModel = this.activeModels.get(turnKey)?.model;
       if (activeModel && !modelSupportsMedia(activeModel, opts.mediaKind)) {
@@ -774,6 +793,32 @@ export class SessionEngine {
     if (!meta.delegateTipSent && agentText.includes("<AGENT ")) {
       meta.delegateTipSent = true;
       agentText = `${agentText}\n\n${delegateHelpNote()}`;
+    }
+
+    // Inline tab/browser CLI help on first linked Tab ID (and surface linked browser URL/title)
+    const linkedTabs = extractLinkedTabIds(opts.text);
+    if (linkedTabs.length > 0) {
+      if (!meta.tabTipSent) {
+        meta.tabTipSent = true;
+        agentText = `${agentText}\n\n${tabHelpNote()}`;
+      }
+      const linkedBrowsers = linkedTabs.filter((t) => t.kind === "browser");
+      if (linkedBrowsers.length > 0) {
+        const known = meta.browsers ?? [];
+        const contextLines = linkedBrowsers.map((t) => {
+          const info = known.find((b) => b.tabId === t.tabId || b.id === t.targetId);
+          return info
+            ? `Linked browser tab ${t.tabId}: "${info.title || "Browser"}" (${info.url || "about:blank"})`
+            : `Linked browser tab ${t.tabId}`;
+        });
+        const contextBlock = contextLines.join("\n");
+        if (!meta.browserTipSent) {
+          meta.browserTipSent = true;
+          agentText = `${agentText}\n\n${browserHelpNote(contextBlock)}`;
+        } else {
+          agentText = `${agentText}\n\n${formatNote(contextBlock)}`;
+        }
+      }
     }
 
     await this.store.saveMeta(meta);
@@ -1703,11 +1748,402 @@ export class SessionEngine {
     return Array.from(map.values());
   }
 
+  // ---------------------------------------------------------------------------
+  // Browser & Tab Commands (Daemon <-> GPUI UI Bridge)
+  // ---------------------------------------------------------------------------
+
+  resolveUiCommand(
+    requestId: string,
+    payload: { ok: boolean; result?: unknown; error?: string },
+  ): boolean {
+    const pending = this.pendingUiCommands.get(requestId);
+    if (!pending) return false;
+    clearTimeout(pending.timer);
+    this.pendingUiCommands.delete(requestId);
+    pending.resolve(payload);
+    return true;
+  }
+
+  private sendUiCommand(
+    event: DaemonEvent & { requestId: string },
+    timeoutMs: number,
+  ): Promise<{ ok: boolean; result?: unknown; error?: string }> {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingUiCommands.delete(event.requestId);
+        resolve({
+          ok: false,
+          error:
+            "Timed out waiting for the teacode UI client to execute this command. Make sure the teacode desktop app is open and connected.",
+        });
+      }, timeoutMs);
+      this.pendingUiCommands.set(event.requestId, { resolve, timer });
+      this.emit(event);
+    });
+  }
+
+  async handleBrowserOpened(sessionId: string, browser: BrowserTabInfo): Promise<void> {
+    await this.store.upsertBrowserTab(sessionId, browser);
+    this.emit({ type: "browser.updated", sessionId, browser });
+  }
+
+  async handleBrowserStateChanged(opts: {
+    sessionId: string;
+    browserId: string;
+    url?: string;
+    title?: string;
+    width?: number | null;
+    height?: number | null;
+    paused?: boolean;
+    userNavigated?: boolean;
+  }): Promise<void> {
+    const meta = await this.store.loadMeta(opts.sessionId);
+    if (!meta) return;
+    const existing = (meta.browsers ?? []).find(
+      (b) => b.id === opts.browserId || b.tabId === opts.browserId,
+    );
+    const tabId = existing?.tabId ?? `${opts.sessionId}:browser:${opts.browserId}`;
+    const prevUrl = existing?.url ?? "";
+    const updated: BrowserTabInfo = {
+      id: existing?.id ?? opts.browserId,
+      tabId,
+      sessionId: opts.sessionId,
+      title: opts.title ?? existing?.title ?? "Browser",
+      url: opts.url ?? existing?.url ?? "about:blank",
+      width: opts.width === null ? undefined : (opts.width ?? existing?.width),
+      height: opts.height === null ? undefined : (opts.height ?? existing?.height),
+      ephemeral: existing?.ephemeral,
+      paused: opts.paused ?? existing?.paused,
+      createdAt: existing?.createdAt ?? new Date().toISOString(),
+    };
+    await this.store.upsertBrowserTab(opts.sessionId, updated);
+    this.emit({ type: "browser.updated", sessionId: opts.sessionId, browser: updated });
+
+    if (opts.userNavigated && opts.url && opts.url !== prevUrl && opts.url !== "about:blank") {
+      const now = Date.now();
+      const last = this.lastUserNavNoteAt.get(tabId) ?? 0;
+      if (now - last > 2000) {
+        this.lastUserNavNoteAt.set(tabId, now);
+        await this.injectNote(
+          opts.sessionId,
+          browserUserNavigatedNote(tabId, opts.url, opts.title),
+        );
+      }
+    }
+  }
+
+  async handleBrowserClosed(sessionId: string, browserId: string): Promise<void> {
+    const removed = await this.store.removeBrowserTab(sessionId, browserId);
+    const tabId = removed?.tabId ?? `${sessionId}:browser:${browserId}`;
+    this.emit({
+      type: "browser.closed",
+      sessionId,
+      browserId: removed?.id ?? browserId,
+      tabId,
+    });
+  }
+
+  async runBrowserCommand(opts: {
+    sessionId: string;
+    subagentId?: string;
+    parentToolId?: string;
+    action: "new" | "page" | "exec" | "move" | "input" | "capture" | "resize" | "logs";
+    tabId?: string;
+    params?: Record<string, unknown>;
+  }): Promise<{ ok: boolean; output: string; result?: unknown; isError?: boolean }> {
+    const meta = await this.store.loadMeta(opts.sessionId);
+    if (!meta) {
+      return { ok: false, output: `Session ${opts.sessionId} not found`, isError: true };
+    }
+
+    let targetTabId = opts.tabId?.trim() || undefined;
+    if (!targetTabId && opts.action !== "new") {
+      const browsers = meta.browsers ?? [];
+      if (browsers.length > 0) {
+        targetTabId = browsers[browsers.length - 1]!.tabId;
+      }
+    }
+
+    const params: Record<string, unknown> = { ...(opts.params ?? {}) };
+    let timeoutMs = 30_000;
+
+    if (opts.action === "capture") {
+      const tmpDir = getSessionTmpDir(this.store.paths, opts.sessionId, opts.subagentId);
+      await mkdir(tmpDir, { recursive: true });
+      const isVideo = Boolean(params.video) || (typeof params.duration === "number" && params.duration > 0);
+      const durationSec = typeof params.duration === "number" && params.duration > 0 ? params.duration : isVideo ? 3 : 0;
+      if (isVideo) {
+        params.video = true;
+        params.duration = durationSec;
+        timeoutMs = Math.max(30_000, Math.ceil((durationSec + 25) * 1000));
+      }
+      if (typeof params.outPath !== "string" || params.outPath.trim().length === 0) {
+        const ext = isVideo ? "mp4" : "png";
+        params.outPath = join(tmpDir, `browser-${randomUUID().slice(0, 8)}.${ext}`);
+      } else {
+        params.outPath = resolveFilePath(params.outPath);
+      }
+    }
+
+    const requestId = `br-${randomUUID().slice(0, 10)}`;
+    const uiRes = await this.sendUiCommand(
+      {
+        type: "browser.command",
+        requestId,
+        sessionId: opts.sessionId,
+        subagentId: opts.subagentId,
+        action: opts.action,
+        tabId: targetTabId,
+        params,
+      },
+      timeoutMs,
+    );
+
+    if (!uiRes.ok) {
+      const errMsg = uiRes.error || `Browser ${opts.action} failed`;
+      await this.reportCliToolEvent({
+        sessionId: opts.sessionId,
+        subagentId: opts.subagentId,
+        parentToolId: opts.parentToolId,
+        tool: "browser",
+        title: `browser ${opts.action}`,
+        status: "failed",
+        detail: errMsg,
+        output: errMsg,
+      });
+      return { ok: false, output: errMsg, isError: true };
+    }
+
+    const resObj =
+      uiRes.result && typeof uiRes.result === "object"
+        ? (uiRes.result as Record<string, unknown>)
+        : {};
+
+    // Keep persisted browser state in sync
+    if (opts.action === "new" && typeof resObj.id === "string" && typeof resObj.tabId === "string") {
+      const info: BrowserTabInfo = {
+        id: resObj.id,
+        tabId: resObj.tabId,
+        sessionId: opts.sessionId,
+        title: typeof resObj.title === "string" ? resObj.title : "Browser",
+        url: typeof resObj.url === "string" ? resObj.url : "about:blank",
+        width: typeof resObj.width === "number" ? resObj.width : undefined,
+        height: typeof resObj.height === "number" ? resObj.height : undefined,
+        ephemeral: Boolean(resObj.ephemeral),
+        createdAt: new Date().toISOString(),
+      };
+      await this.store.upsertBrowserTab(opts.sessionId, info);
+      this.emit({ type: "browser.updated", sessionId: opts.sessionId, browser: info });
+    } else if (
+      (opts.action === "page" || opts.action === "resize") &&
+      typeof resObj.id === "string"
+    ) {
+      await this.handleBrowserStateChanged({
+        sessionId: opts.sessionId,
+        browserId: resObj.id,
+        url: typeof resObj.url === "string" ? resObj.url : undefined,
+        title: typeof resObj.title === "string" ? resObj.title : undefined,
+        width:
+          resObj.width === null
+            ? null
+            : typeof resObj.width === "number"
+              ? resObj.width
+              : undefined,
+        height:
+          resObj.height === null
+            ? null
+            : typeof resObj.height === "number"
+              ? resObj.height
+              : undefined,
+        userNavigated: false,
+      });
+    }
+
+    let output = typeof resObj.output === "string" ? resObj.output : JSON.stringify(resObj);
+    let mediaPath: string | undefined;
+    let mediaKind: MediaKind | undefined;
+    let mimeType: string | undefined;
+    let sizeBytes: number | undefined;
+
+    if (opts.action === "capture" && typeof resObj.path === "string") {
+      mediaPath = resObj.path;
+      mediaKind = resObj.mediaKind === "video" ? "video" : "image";
+      mimeType =
+        typeof resObj.mimeType === "string"
+          ? resObj.mimeType
+          : mediaKind === "video"
+            ? "video/mp4"
+            : "image/png";
+      try {
+        const st = await stat(mediaPath);
+        sizeBytes = st.size;
+      } catch {
+        sizeBytes = typeof resObj.sizeBytes === "number" ? resObj.sizeBytes : 0;
+      }
+    }
+
+    const titleSummary =
+      opts.action === "new"
+        ? `browser new${typeof resObj.url === "string" && resObj.url !== "about:blank" ? ` ${resObj.url}` : ""}`
+        : opts.action === "page"
+          ? `browser page ${typeof resObj.url === "string" ? resObj.url : ""}`.trim()
+          : opts.action === "capture"
+            ? `browser capture${mediaKind === "video" ? " (video)" : ""}`
+            : `browser ${opts.action}`;
+
+    const reported = await this.reportCliToolEvent({
+      sessionId: opts.sessionId,
+      subagentId: opts.subagentId,
+      parentToolId: opts.parentToolId,
+      tool: "browser",
+      title: titleSummary,
+      status: "completed",
+      path: mediaPath,
+      imagePath: mediaKind === "image" ? mediaPath : undefined,
+      mediaPath,
+      mediaKind,
+      mimeType,
+      sizeBytes,
+      detail:
+        typeof resObj.detail === "string"
+          ? resObj.detail
+          : mediaPath && mimeType
+            ? `${mimeType} (${formatSize(sizeBytes ?? 0)})`
+            : typeof resObj.tabId === "string"
+              ? resObj.tabId
+              : targetTabId,
+      output,
+    });
+
+    if (reported.mediaHint) {
+      output = `${output}\n${reported.mediaHint}`;
+    } else if (mediaPath && reported.mediaSupported) {
+      output = `${output}\n[Captured ${mediaKind} attached directly to your context.]`;
+    }
+
+    return { ok: true, output, result: resObj };
+  }
+
+  async runTabCommand(opts: {
+    sessionId: string;
+    subagentId?: string;
+    parentToolId?: string;
+    action: "list" | "focus" | "close";
+    tabId?: string;
+  }): Promise<{ ok: boolean; output: string; result?: unknown; isError?: boolean }> {
+    const meta = await this.store.loadMeta(opts.sessionId);
+    if (!meta) {
+      return { ok: false, output: `Session ${opts.sessionId} not found`, isError: true };
+    }
+
+    const requestId = `tab-${randomUUID().slice(0, 10)}`;
+    const uiRes = await this.sendUiCommand(
+      {
+        type: "tab.command",
+        requestId,
+        sessionId: opts.sessionId,
+        action: opts.action,
+        tabId: opts.tabId,
+      },
+      10_000,
+    );
+
+    if (!uiRes.ok) {
+      // Fallback for `tab list` if UI is disconnected: list daemon-known tabs
+      if (opts.action === "list") {
+        const subagents = await this.store.listSubagents(opts.sessionId);
+        const browsers = meta.browsers ?? [];
+        const lines: string[] = [`- ${opts.sessionId}:chat (chat) "${meta.title}"`];
+        for (const s of subagents) {
+          lines.push(`- ${opts.sessionId}:sub:${s.id} (subagent, ${s.status}) "${s.title}"`);
+        }
+        for (const b of browsers) {
+          lines.push(`- ${b.tabId} (browser) "${b.title}" — ${b.url}`);
+        }
+        const output = lines.join("\n");
+        return { ok: true, output };
+      }
+      const errMsg = uiRes.error || `tab ${opts.action} failed`;
+      await this.reportCliToolEvent({
+        sessionId: opts.sessionId,
+        subagentId: opts.subagentId,
+        parentToolId: opts.parentToolId,
+        tool: "tab",
+        title: `tab ${opts.action}`,
+        status: "failed",
+        detail: errMsg,
+        output: errMsg,
+      });
+      return { ok: false, output: errMsg, isError: true };
+    }
+
+    if (opts.action === "close" && opts.tabId && opts.tabId.includes(":browser:")) {
+      const browserId = opts.tabId.split(":browser:")[1];
+      if (browserId) {
+        await this.store.removeBrowserTab(opts.sessionId, browserId);
+      }
+    }
+
+    const resObj =
+      uiRes.result && typeof uiRes.result === "object"
+        ? (uiRes.result as Record<string, unknown>)
+        : {};
+    const output = typeof resObj.output === "string" ? resObj.output : JSON.stringify(resObj);
+
+    await this.reportCliToolEvent({
+      sessionId: opts.sessionId,
+      subagentId: opts.subagentId,
+      parentToolId: opts.parentToolId,
+      tool: "tab",
+      title: opts.tabId ? `tab ${opts.action} ${opts.tabId}` : `tab ${opts.action}`,
+      status: "completed",
+      detail: opts.tabId,
+      output,
+    });
+
+    return { ok: true, output, result: resObj };
+  }
+
   async shutdown(): Promise<void> {
+    for (const pending of this.pendingUiCommands.values()) {
+      clearTimeout(pending.timer);
+      pending.resolve({ ok: false, error: "Daemon shutting down" });
+    }
+    this.pendingUiCommands.clear();
     for (const ctrl of this.activeTurns.values()) ctrl.abort();
     this.activeTurns.clear();
     this.shells.killAll();
     this.registry.shutdown();
     await this.watcher.closeAll();
   }
+}
+
+export interface LinkedTabRef {
+  tabId: string;
+  sessionId: string;
+  kind: "chat" | "sub" | "term" | "browser";
+  targetId?: string;
+}
+
+const TAB_ID_REGEX =
+  /(?:^|[\s(`"'\[])([a-zA-Z0-9_-]+:(chat|(?:sub|term|browser):[a-zA-Z0-9_-]+))(?=$|[\s)`"'\].,;:!?])/g;
+
+export function extractLinkedTabIds(text: string): LinkedTabRef[] {
+  const seen = new Set<string>();
+  const out: LinkedTabRef[] = [];
+  let match: RegExpExecArray | null;
+  const re = new RegExp(TAB_ID_REGEX.source, "g");
+  while ((match = re.exec(text)) !== null) {
+    const tabId = match[1]!;
+    if (seen.has(tabId)) continue;
+    const parts = tabId.split(":");
+    const sessionId = parts[0]!;
+    const kind = parts[1] as LinkedTabRef["kind"];
+    const targetId = parts[2];
+    if (kind === "chat" || kind === "sub" || kind === "term" || kind === "browser") {
+      seen.add(tabId);
+      out.push({ tabId, sessionId, kind, targetId });
+    }
+  }
+  return out;
 }

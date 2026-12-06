@@ -3,6 +3,7 @@ import { basename, extname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import type {
   AgentRole,
+  BrowserTabInfo,
   CacheStats,
   ChatSection,
   MediaAttachment,
@@ -103,8 +104,11 @@ export interface SessionMeta {
   activeAgents: Mention[];
   delegateUnlocked: boolean;
   delegateTipSent?: boolean;
+  browserTipSent?: boolean;
+  tabTipSent?: boolean;
   checkboxTipSent: boolean;
   responseEditTipSent?: boolean;
+  browsers?: BrowserTabInfo[];
   nextResponseSeq: number;
   lastCacheStats?: CacheStats;
   /** Non-null if a turn was in flight when the daemon last persisted state */
@@ -389,8 +393,37 @@ export class SessionStore {
       sections,
       tools,
       subagents,
+      browsers: meta.browsers ?? [],
       hasInterruptedWork,
     };
+  }
+
+  async upsertBrowserTab(sessionId: string, browser: BrowserTabInfo): Promise<BrowserTabInfo[]> {
+    const meta = await this.loadMeta(sessionId);
+    if (!meta) return [];
+    const list = [...(meta.browsers ?? [])];
+    const idx = list.findIndex((b) => b.id === browser.id);
+    if (idx >= 0) {
+      list[idx] = browser;
+    } else {
+      list.push(browser);
+    }
+    meta.browsers = list;
+    meta.updatedAt = new Date().toISOString();
+    await this.saveMeta(meta);
+    return list;
+  }
+
+  async removeBrowserTab(sessionId: string, browserId: string): Promise<BrowserTabInfo | null> {
+    const meta = await this.loadMeta(sessionId);
+    if (!meta) return null;
+    const list = meta.browsers ?? [];
+    const removed = list.find((b) => b.id === browserId || b.tabId === browserId) ?? null;
+    if (!removed) return null;
+    meta.browsers = list.filter((b) => b.id !== removed.id);
+    meta.updatedAt = new Date().toISOString();
+    await this.saveMeta(meta);
+    return removed;
   }
 
   // -------------------------------------------------------------------------

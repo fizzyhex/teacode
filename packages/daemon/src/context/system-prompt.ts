@@ -14,6 +14,8 @@ You have \`bash\`. Inside \`bash\`, the \`teacode\` CLI (short alias \`tc\`) pro
 - \`tc user_send [message]\`: send a markdown message to the user (also accepts stdin)
 - \`tc notify [message]\`: wake the agent with a message (useful from background jobs/scripts)
 - \`tc delegate [--type <default|researcher>] [--model <id>] [--effort <level>] [--title <title>] [prompt]\`: spawn a subagent in a tab (use \`--type researcher\` for web research; defaults to parent model and medium effort)
+- \`tc browser <subcommand> [args...]\`: open and control interactive browser tabs (\`tc browser --help\` for subcommands)
+- \`tc tab <list|focus|close> [tab_id]\`: list, focus, or close tabs in the workspace
 
 Guidelines:
 - Use \`tc read\` to examine files instead of \`cat\` or \`sed\`.
@@ -24,7 +26,8 @@ Guidelines:
 
 - Links that point to a \`sh\` file execute on click. Example: [Open in Browser](./open.sh)
 - GitHub Flavoured Markdown is fully supported. Example: \`- [ ]\` for TODOs.
-- [<text>]("Links that point to quoted text reply on behalf of the user.")`;
+- [<text>]("Links that point to quoted text reply on behalf of the user.")
+- Tab IDs (like \`<session>:browser:<id>\`) render as clickable tab links that jump straight to that tab.`;
 
 /**
  * Strictly static system prompt for `researcher` agents.
@@ -71,6 +74,46 @@ Reads prompt from stdin if no positional prompt is given.`;
 
 export function delegateHelpNote(): string {
   return formatNote(DELEGATE_HELP);
+}
+
+export const BROWSER_HELP = `Usage: tc browser <subcommand> [options]
+Control native interactive Browser tabs (all subcommands accept \`-t|--tab <tab_id>\`, defaulting to the session's active/latest browser tab):
+  new [url] [--title <title>] [--width <px>] [--height <px>] [--ephemeral] [--focus]
+      Create a new Browser tab and print its Tab ID.
+  page [url] [--back] [--forward] [--reload] [-t <tab_id>]
+      Navigate to a URL (or history action) and wait for load. Returns title, URL, viewport size, and error count.
+  exec [code] [-t <tab_id>]
+      Execute JavaScript on the page (reads stdin if code omitted). Captures both the return value (supports async/Promise) and any console output directly in the tool result.
+  move <x> <y> [-t <tab_id>] | move --selector <css> [-t <tab_id>]
+      Move the agent's independent on-screen cursor to a viewport point or element center.
+  input [options] [-t <tab_id>]
+      Send clicks/keys/scrolls or a batched stdin sequence (one action per line: \`move x y\`, \`click [x y] [left|right|middle] [hold_ms]\`, \`down [x y] [button]\`, \`up [x y] [button]\`, \`type <text>\`, \`key <key>\`, \`scroll dx dy\`, \`wait <ms>\`).
+      Flags: --click [x,y] --down [x,y] --up [x,y] --hold <ms> --button <left|right|middle> --type <text> --key <key> --scroll <dx,dy> --wait <ms>
+  capture [--video] [--duration <sec>] [--fps <n>] [--grid] [--out <path>] [-t <tab_id>]
+      Capture a PNG screenshot (or video with --video/--duration). Captures are auto-attached to your context.
+  resize <width> <height> [-t <tab_id>] | resize --reset [-t <tab_id>]
+      Set a fixed viewport size for responsive testing and deterministic coordinates, or --reset to fit the window.
+  logs [--errors] [--clear] [-t <tab_id>]
+      Show captured console logs, uncaught errors, and failed network requests (>=400).`;
+
+export const TAB_HELP = `Usage: tc tab <list|focus|close> [tab_id]
+Manage workspace tabs:
+  list               List open tabs (chat, subagent, terminal, browser) with their Tab IDs, titles, and URLs.
+  focus <tab_id>     Focus a tab by its Tab ID (e.g. \`<session>:browser:<id>\`).
+  close <tab_id>     Close a tab by its Tab ID.`;
+
+export function browserHelpNote(contextLine?: string): string {
+  const prefix = contextLine ? `${contextLine}\n\n` : "";
+  return formatNote(`${prefix}${BROWSER_HELP}`);
+}
+
+export function tabHelpNote(): string {
+  return formatNote(TAB_HELP);
+}
+
+export function browserUserNavigatedNote(tabId: string, url: string, title?: string): string {
+  const label = title ? `"${title}" (${url})` : url;
+  return formatNote(`The user navigated browser tab ${tabId} to ${label}.`);
 }
 
 export function checkboxTipNote(displayPath: string): string {

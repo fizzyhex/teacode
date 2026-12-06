@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    anchored, deferred, div, img, point, pulsating_between, px, rgba, Animation, AnimationExt,
-    AnyElement, AppContext, ClickEvent, ClipboardItem, Context, Corner, Entity, FocusHandle,
+    anchored, deferred, div, img, point, pulsating_between, px, rgba, Anchor as Corner, Animation,
+    AnimationExt, AnyElement, AppContext, ClickEvent, ClipboardItem, Context, Entity, FocusHandle,
     FontWeight, Image, ImageFormat, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, PathPromptOptions,
     Pixels, Point, Render, Rgba, ScrollDelta, ScrollHandle, ScrollWheelEvent, SharedString,
@@ -19,6 +19,9 @@ use gpui::{
 };
 use serde_json::json;
 
+use crate::browser::{
+    capture_webview_png, create_browser_pane, encode_frames_to_video, BrowserIpcEvent, BrowserPane,
+};
 use crate::highlight::{color_for_highlight, highlight_code, HighlightSpan};
 use crate::icons::{icon, Icon};
 use crate::input::{active_mention_query, media_token_ranges, mention_ranges, TextInput, TextInputEvent};
@@ -27,9 +30,9 @@ use crate::media::{
     base64_encode, format_bytes, next_attachment_name, PastedMedia, PendingAttachment,
 };
 use crate::protocol::{
-    CacheStats, ChatSection, DaemonEvent, MediaAttachment, MediaKind, Mention, ModelInfo,
-    ReasoningLevel, SessionDetail, SessionSummary, SubagentDetail, ToolRunInfo, UsageLimit,
-    UserMessage,
+    BrowserTabInfo, CacheStats, ChatSection, DaemonEvent, MediaAttachment, MediaKind, Mention,
+    ModelInfo, ReasoningLevel, SessionDetail, SessionSummary, SubagentDetail, ToolRunInfo,
+    UsageLimit, UserMessage,
 };
 use crate::rpc::{DaemonClient, RpcInbox};
 use crate::selection::{drag_tracker, SelectableText, SelectionModel, SharedSelection, SpanStyle};
@@ -51,6 +54,7 @@ enum ActiveTab {
     Chat,
     Subagent(String),
     Terminal(String),
+    Browser(String),
 }
 
 impl ActiveTab {
@@ -59,14 +63,29 @@ impl ActiveTab {
     /// - `<session_id>:chat`
     /// - `<session_id>:sub:<subagent_id>`
     /// - `<session_id>:term:<terminal_id>`
+    /// - `<session_id>:browser:<browser_id>`
     fn tab_id(&self, session_id: &str) -> String {
         let prefix = if session_id.is_empty() { "none" } else { session_id };
         match self {
             Self::Chat => format!("{}:chat", prefix),
             Self::Subagent(sub_id) => format!("{}:sub:{}", prefix, sub_id),
             Self::Terminal(term_id) => format!("{}:term:{}", prefix, term_id),
+            Self::Browser(browser_id) => format!("{}:browser:{}", prefix, browser_id),
         }
     }
+}
+
+struct PendingBrowserCommand {
+    request_id: String,
+    session_id: String,
+    action: String,
+    tab_id: Option<String>,
+    params: serde_json::Value,
+}
+
+struct PendingBrowserIpcWaiter {
+    rpc_request_id: String,
+    browser_id: String,
 }
 
 struct TerminalPane {
@@ -119,6 +138,7 @@ enum LinkAction {
     RunScript(String),
     Reply(String),
     Url(String),
+    FocusTab(String),
 }
 
 #[derive(Clone)]
@@ -142,6 +162,9 @@ enum MenuAction {
     DeleteSession(String),
     NewSession,
     NewTerminalTab,
+    NewBrowserTab,
+    CloseBrowserTab(String),
+    LinkTabInChat(String),
     OpenToolTerminal(String),
     ClearTerminal(String),
     CloseTerminal(String),
@@ -257,6 +280,11 @@ pub struct TeaCodeApp {
     active_tab: Option<ActiveTab>,
     tiled_terminal_id: Option<String>,
     terminals: Vec<TerminalPane>,
+    browsers: Vec<BrowserPane>,
+    next_browser_number: usize,
+    pending_browser_commands: Vec<PendingBrowserCommand>,
+    pending_browser_ipc: HashMap<String, PendingBrowserIpcWaiter>,
+    pending_page_loads: HashMap<String, Vec<String>>,
     running_codeblocks: HashMap<String, CodeBlockRun>,
     next_terminal_number: usize,
     popout_section_path: Option<String>,
@@ -336,6 +364,9 @@ impl TeaCodeApp {
             TextInputEvent::MediaClicked { name } => {
                 this.open_pending_attachment_preview(name, cx);
             }
+            TextInputEvent::TabLinkClicked { tab_id } => {
+                this.focus_tab_by_id(tab_id, cx);
+            }
             TextInputEvent::ContextMenu(pos) => this.open_input_menu(input, *pos, cx),
         })
         .detach();
@@ -399,6 +430,11 @@ impl TeaCodeApp {
             active_tab: None,
             tiled_terminal_id: None,
             terminals: Vec::new(),
+            browsers: Vec::new(),
+            next_browser_number: 1,
+            pending_browser_commands: Vec::new(),
+            pending_browser_ipc: HashMap::new(),
+            pending_page_loads: HashMap::new(),
             running_codeblocks: HashMap::new(),
             next_terminal_number: 1,
             popout_section_path: None,
@@ -440,16 +476,20 @@ impl TeaCodeApp {
             while let Ok(msg) = rx.try_recv() {
                 batch.push(msg);
             }
-            if !batch.is_empty() {
-                let updated = this.update(cx, |app, cx| {
-                    for msg in batch {
-                        app.handle_inbox(msg, cx);
-                    }
-                    cx.notify();
-                });
-                if updated.is_err() {
-                    break;
+            let updated = this.update(cx, |app, cx| {
+                let mut changed = !batch.is_empty();
+                for msg in batch {
+                    app.handle_inbox(msg, cx);
                 }
+                if app.drain_browser_ipc(cx) {
+                    changed = true;
+                }
+                if changed {
+                    cx.notify();
+                }
+            });
+            if updated.is_err() {
+                break;
             }
             cx.background_executor().timer(Duration::from_millis(16)).await;
         }
@@ -615,7 +655,7 @@ impl TeaCodeApp {
                 }
                 "k" => {
                     let handle = self.search_input.read(cx).focus_handle.clone();
-                    handle.focus(window);
+                    handle.focus(window, cx);
                     self.search_input.update(cx, |i, cx| i.select_all(cx));
                     true
                 }
@@ -634,6 +674,10 @@ impl TeaCodeApp {
                     }
                     Some(ActiveTab::Subagent(sub_id)) => {
                         self.close_subagent_tab(sub_id, cx);
+                        true
+                    }
+                    Some(ActiveTab::Browser(bid)) => {
+                        self.close_browser_tab(bid, cx);
                         true
                     }
                     _ => false,
@@ -672,7 +716,7 @@ impl TeaCodeApp {
 
     fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let handle = self.chat_input.read(cx).focus_handle.clone();
-        handle.focus(window);
+        handle.focus(window, cx);
     }
 
     // -----------------------------------------------------------------------
@@ -1230,6 +1274,48 @@ impl TeaCodeApp {
                     }
                 }
             }
+            DaemonEvent::BrowserCommand {
+                request_id,
+                session_id,
+                action,
+                tab_id,
+                params,
+                ..
+            } => {
+                self.pending_browser_commands.push(PendingBrowserCommand {
+                    request_id,
+                    session_id,
+                    action,
+                    tab_id,
+                    params,
+                });
+            }
+            DaemonEvent::BrowserUpdated { session_id, browser } => {
+                if let Some(detail) = self.session_details.get_mut(&session_id) {
+                    if let Some(existing) = detail.browsers.iter_mut().find(|b| b.id == browser.id) {
+                        *existing = browser;
+                    } else {
+                        detail.browsers.push(browser);
+                    }
+                }
+            }
+            DaemonEvent::BrowserClosed { session_id, browser_id, .. } => {
+                if let Some(detail) = self.session_details.get_mut(&session_id) {
+                    detail.browsers.retain(|b| b.id != browser_id);
+                }
+                self.browsers.retain(|b| b.id != browser_id);
+                if self.active_tab == Some(ActiveTab::Browser(browser_id)) {
+                    self.active_tab = Some(ActiveTab::Chat);
+                }
+            }
+            DaemonEvent::TabCommand {
+                request_id,
+                session_id,
+                action,
+                tab_id,
+            } => {
+                self.handle_tab_command(request_id, session_id, action, tab_id, cx);
+            }
             _ => {}
         }
     }
@@ -1570,6 +1656,9 @@ impl TeaCodeApp {
             }
             LinkAction::Reply(text) => self.send_chat_message(text, cx),
             LinkAction::Url(url) => cx.open_url(&url),
+            LinkAction::FocusTab(tab_id) => {
+                self.focus_tab_by_id(&tab_id, cx);
+            }
         }
         cx.notify();
     }
@@ -1776,7 +1865,7 @@ impl TeaCodeApp {
         self.cwd_input.update(cx, |i, cx| i.set_value(current, cx));
         self.cwd_picker = Some(CwdPicker { anchor, highlighted: 0 });
         let h = self.cwd_input.read(cx).focus_handle.clone();
-        h.focus(window);
+        h.focus(window, cx);
         cx.notify();
     }
 
@@ -1850,6 +1939,7 @@ impl TeaCodeApp {
         self.picker = None;
         let entries = vec![
             icon_item(Icon::ChatCircle, "Chat", Some("Ctrl+N"), MenuAction::NewSession),
+            icon_item(Icon::Globe, "Browser", None, MenuAction::NewBrowserTab),
             icon_item(Icon::Terminal, "Terminal", None, MenuAction::NewTerminalTab),
         ];
         self.context_menu = Some(ContextMenu {
@@ -1924,6 +2014,10 @@ impl TeaCodeApp {
                         entries.push(item("Send this reply", None, MenuAction::Link(link.clone())));
                         entries.push(item("Copy reply text", None, MenuAction::CopyText(t.clone(), "reply")));
                     }
+                    LinkAction::FocusTab(tid) => {
+                        entries.push(item("Focus tab", None, MenuAction::Link(link.clone())));
+                        entries.push(item("Copy Tab ID", None, MenuAction::CopyText(tid.clone(), "Tab ID")));
+                    }
                 }
             }
         }
@@ -1993,7 +2087,7 @@ impl TeaCodeApp {
             | MenuAction::InputSelectAll => {
                 if let Some(input) = input {
                     let handle = input.read(cx).focus_handle.clone();
-                    handle.focus(window);
+                    handle.focus(window, cx);
                     input.update(cx, |i, cx| match action {
                         MenuAction::InputUndo => i.undo(cx),
                         MenuAction::InputRedo => i.redo(cx),
@@ -2010,6 +2104,9 @@ impl TeaCodeApp {
             MenuAction::DeleteSession(id) => self.confirm_delete = Some(id),
             MenuAction::NewSession => self.create_session(cx),
             MenuAction::NewTerminalTab => self.open_new_terminal_tab(cx),
+            MenuAction::NewBrowserTab => self.queue_new_browser_tab(None, None, None, false, true, cx),
+            MenuAction::CloseBrowserTab(id) => self.close_browser_tab(id, cx),
+            MenuAction::LinkTabInChat(tab_id) => self.insert_tab_link_in_chat(&tab_id, cx),
             MenuAction::OpenToolTerminal(tool_id) => {
                 if let Some(sid) = &self.active_session_id {
                     self.client.call("terminal.open.tab", "terminal.open", json!({ "sessionId": sid, "shellId": tool_id }));
@@ -2075,6 +2172,1095 @@ impl TeaCodeApp {
                 _ => Some(ActiveTab::Chat),
             };
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Browser tabs (`gpui-webview`) & Tab management
+    // -----------------------------------------------------------------------
+
+    fn queue_new_browser_tab(
+        &mut self,
+        url: Option<String>,
+        title: Option<String>,
+        viewport: Option<(u32, u32)>,
+        ephemeral: bool,
+        focus: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let sid = self.active_session_id.clone().unwrap_or_default();
+        let mut params = json!({ "ephemeral": ephemeral, "focus": focus });
+        if let Some(u) = url {
+            params["url"] = json!(u);
+        }
+        if let Some(t) = title {
+            params["title"] = json!(t);
+        }
+        if let Some((w, h)) = viewport {
+            params["width"] = json!(w);
+            params["height"] = json!(h);
+        }
+        self.pending_browser_commands.push(PendingBrowserCommand {
+            request_id: String::new(),
+            session_id: sid,
+            action: "new".to_string(),
+            tab_id: None,
+            params,
+        });
+        cx.notify();
+    }
+
+    fn send_browser_cmd_result(&self, request_id: &str, ok: bool, result: Option<serde_json::Value>, error: Option<String>) {
+        if request_id.is_empty() {
+            return;
+        }
+        self.client.call(
+            "browser.commandResult",
+            "browser.commandResult",
+            json!({
+                "requestId": request_id,
+                "ok": ok,
+                "result": result,
+                "error": error,
+            }),
+        );
+    }
+
+    fn resolve_browser_index(&self, session_id: &str, tab_id: Option<&str>) -> Option<usize> {
+        if let Some(tid) = tab_id {
+            if let Some(idx) = self.browsers.iter().position(|b| b.tab_id() == tid || b.id == tid) {
+                return Some(idx);
+            }
+            if let Some((_, bid)) = tid.rsplit_once(":browser:") {
+                if let Some(idx) = self.browsers.iter().position(|b| b.id == bid) {
+                    return Some(idx);
+                }
+            }
+        }
+        if let Some(ActiveTab::Browser(ref active_bid)) = self.active_tab {
+            if let Some(idx) = self.browsers.iter().position(|b| &b.id == active_bid) {
+                return Some(idx);
+            }
+        }
+        self.browsers
+            .iter()
+            .rposition(|b| b.session_id == session_id || session_id.is_empty())
+    }
+
+    fn sync_browser_visibility(&self, cx: &mut Context<Self>) {
+        let modal_open = self.context_menu.is_some()
+            || self.lightbox.is_some()
+            || self.confirm_delete.is_some()
+            || self.picker.is_some()
+            || self.cwd_picker.is_some();
+        for b in &self.browsers {
+            let should_show = !modal_open && self.active_tab == Some(ActiveTab::Browser(b.id.clone()));
+            b.set_visible(should_show, cx);
+        }
+    }
+
+    fn process_pending_browser_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_browser_commands.is_empty() {
+            return;
+        }
+        let cmds = std::mem::take(&mut self.pending_browser_commands);
+        for cmd in cmds {
+            match cmd.action.as_str() {
+                "new" => {
+                    let bid = format!("b-{:04}", self.next_browser_number);
+                    self.next_browser_number += 1;
+                    let url = cmd
+                        .params
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("about:blank");
+                    let title = cmd
+                        .params
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    let width = cmd.params.get("width").and_then(|v| v.as_u64()).map(|n| n as u32);
+                    let height = cmd.params.get("height").and_then(|v| v.as_u64()).map(|n| n as u32);
+                    let viewport = width.zip(height);
+                    let ephemeral = cmd.params.get("ephemeral").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let focus = cmd.params.get("focus").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let sid = if cmd.session_id.is_empty() {
+                        self.active_session_id.clone().unwrap_or_default()
+                    } else {
+                        cmd.session_id.clone()
+                    };
+                    let created_at = now_iso_utc();
+                    match create_browser_pane(
+                        bid.clone(),
+                        sid.clone(),
+                        url,
+                        title,
+                        viewport,
+                        ephemeral,
+                        created_at.clone(),
+                        window,
+                        cx,
+                    ) {
+                        Ok(pane) => {
+                            let tab_id = pane.tab_id();
+                            let addr = pane.address_input.clone();
+                            let bid_sub = bid.clone();
+                            cx.subscribe(&addr, move |this, _input, ev, cx| {
+                                if let TextInputEvent::Submit(val) = ev {
+                                    let target = val.trim().to_string();
+                                    if !target.is_empty() {
+                                        if let Some(b) = this.browsers.iter_mut().find(|b| b.id == bid_sub) {
+                                            b.navigate(&target, false, cx);
+                                            cx.notify();
+                                        }
+                                    }
+                                }
+                            })
+                            .detach();
+
+                            let info = BrowserTabInfo {
+                                id: pane.id.clone(),
+                                tab_id: tab_id.clone(),
+                                session_id: sid.clone(),
+                                title: pane.title.clone(),
+                                url: pane.url.clone(),
+                                width: viewport.map(|(w, _)| w),
+                                height: viewport.map(|(_, h)| h),
+                                ephemeral: Some(ephemeral),
+                                paused: Some(false),
+                                created_at,
+                            };
+
+                            let res_url = pane.url.clone();
+                            let res_title = pane.title.clone();
+                            self.browsers.push(pane);
+                            if focus {
+                                self.active_tab = Some(ActiveTab::Browser(bid.clone()));
+                            }
+                            if !sid.is_empty() {
+                                self.client.call(
+                                    "browser.opened",
+                                    "browser.opened",
+                                    json!({ "sessionId": sid, "browser": info }),
+                                );
+                            }
+                            self.send_browser_cmd_result(
+                                &cmd.request_id,
+                                true,
+                                Some(json!({
+                                    "id": bid,
+                                    "tabId": tab_id,
+                                    "url": res_url,
+                                    "title": res_title,
+                                    "width": viewport.map(|(w, _)| w),
+                                    "height": viewport.map(|(_, h)| h),
+                                    "ephemeral": ephemeral,
+                                    "output": format!("Opened browser tab {} ({})", tab_id, res_url),
+                                })),
+                                None,
+                            );
+                        }
+                        Err(e) => {
+                            self.send_browser_cmd_result(
+                                &cmd.request_id,
+                                false,
+                                None,
+                                Some(format!("Failed to create browser tab: {e}")),
+                            );
+                        }
+                    }
+                }
+                "page" => {
+                    let Some(idx) = self.resolve_browser_index(&cmd.session_id, cmd.tab_id.as_deref()) else {
+                        self.send_browser_cmd_result(&cmd.request_id, false, None, Some("No open browser tab found. Run `tc browser new` first.".into()));
+                        continue;
+                    };
+                    if self.browsers[idx].paused {
+                        self.send_browser_cmd_result(&cmd.request_id, false, None, Some("Browser tab is paused by the user.".into()));
+                        continue;
+                    }
+                    let bid = self.browsers[idx].id.clone();
+                    self.browsers[idx].agent_active = true;
+                    if let Some(hist) = cmd.params.get("history").and_then(|v| v.as_str()) {
+                        match hist {
+                            "back" => self.browsers[idx].go_back(true, cx),
+                            "forward" => self.browsers[idx].go_forward(true, cx),
+                            _ => self.browsers[idx].reload(true, cx),
+                        }
+                    } else if let Some(url) = cmd.params.get("url").and_then(|v| v.as_str()) {
+                        self.browsers[idx].navigate(url, true, cx);
+                    }
+                    if !cmd.request_id.is_empty() {
+                        self.pending_page_loads.entry(bid).or_default().push(cmd.request_id);
+                    }
+                }
+                "exec" => {
+                    let Some(idx) = self.resolve_browser_index(&cmd.session_id, cmd.tab_id.as_deref()) else {
+                        self.send_browser_cmd_result(&cmd.request_id, false, None, Some("No open browser tab found.".into()));
+                        continue;
+                    };
+                    if self.browsers[idx].paused {
+                        self.send_browser_cmd_result(&cmd.request_id, false, None, Some("Browser tab is paused by the user.".into()));
+                        continue;
+                    }
+                    let code = cmd.params.get("code").and_then(|v| v.as_str()).unwrap_or("");
+                    let bid = self.browsers[idx].id.clone();
+                    self.browsers[idx].agent_active = true;
+                    let ipc_id = cmd.request_id.clone();
+                    if let Err(e) = self.browsers[idx].eval_exec(&ipc_id, code, cx) {
+                        self.browsers[idx].agent_active = false;
+                        self.send_browser_cmd_result(&cmd.request_id, false, None, Some(format!("exec failed: {e}")));
+                    } else {
+                        self.pending_browser_ipc.insert(
+                            ipc_id,
+                            PendingBrowserIpcWaiter {
+                                rpc_request_id: cmd.request_id,
+                                browser_id: bid,
+                            },
+                        );
+                    }
+                }
+                "move" => {
+                    let Some(idx) = self.resolve_browser_index(&cmd.session_id, cmd.tab_id.as_deref()) else {
+                        self.send_browser_cmd_result(&cmd.request_id, false, None, Some("No open browser tab found.".into()));
+                        continue;
+                    };
+                    if self.browsers[idx].paused {
+                        self.send_browser_cmd_result(&cmd.request_id, false, None, Some("Browser tab is paused by the user.".into()));
+                        continue;
+                    }
+                    let x = cmd.params.get("x").and_then(|v| v.as_f64());
+                    let y = cmd.params.get("y").and_then(|v| v.as_f64());
+                    let selector = cmd.params.get("selector").and_then(|v| v.as_str());
+                    let bid = self.browsers[idx].id.clone();
+                    self.browsers[idx].agent_active = true;
+                    let ipc_id = cmd.request_id.clone();
+                    if let Err(e) = self.browsers[idx].eval_move(&ipc_id, x, y, selector, cx) {
+                        self.browsers[idx].agent_active = false;
+                        self.send_browser_cmd_result(&cmd.request_id, false, None, Some(format!("move failed: {e}")));
+                    } else {
+                        self.pending_browser_ipc.insert(
+                            ipc_id,
+                            PendingBrowserIpcWaiter {
+                                rpc_request_id: cmd.request_id,
+                                browser_id: bid,
+                            },
+                        );
+                    }
+                }
+                "input" => {
+                    let Some(idx) = self.resolve_browser_index(&cmd.session_id, cmd.tab_id.as_deref()) else {
+                        self.send_browser_cmd_result(&cmd.request_id, false, None, Some("No open browser tab found.".into()));
+                        continue;
+                    };
+                    if self.browsers[idx].paused {
+                        self.send_browser_cmd_result(&cmd.request_id, false, None, Some("Browser tab is paused by the user.".into()));
+                        continue;
+                    }
+                    let actions = cmd.params.get("actions").cloned().unwrap_or_else(|| json!([]));
+                    let bid = self.browsers[idx].id.clone();
+                    self.browsers[idx].agent_active = true;
+                    let ipc_id = cmd.request_id.clone();
+                    if let Err(e) = self.browsers[idx].eval_input(&ipc_id, &actions, cx) {
+                        self.browsers[idx].agent_active = false;
+                        self.send_browser_cmd_result(&cmd.request_id, false, None, Some(format!("input failed: {e}")));
+                    } else {
+                        self.pending_browser_ipc.insert(
+                            ipc_id,
+                            PendingBrowserIpcWaiter {
+                                rpc_request_id: cmd.request_id,
+                                browser_id: bid,
+                            },
+                        );
+                    }
+                }
+                "resize" => {
+                    let Some(idx) = self.resolve_browser_index(&cmd.session_id, cmd.tab_id.as_deref()) else {
+                        self.send_browser_cmd_result(&cmd.request_id, false, None, Some("No open browser tab found.".into()));
+                        continue;
+                    };
+                    let reset = cmd.params.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let bid = self.browsers[idx].id.clone();
+                    if reset {
+                        self.browsers[idx].viewport = None;
+                        self.send_browser_cmd_result(
+                            &cmd.request_id,
+                            true,
+                            Some(json!({
+                                "id": bid,
+                                "width": serde_json::Value::Null,
+                                "height": serde_json::Value::Null,
+                                "output": "Browser viewport reset to fit window",
+                            })),
+                            None,
+                        );
+                    } else {
+                        let w = cmd.params.get("width").and_then(|v| v.as_u64()).unwrap_or(1280) as u32;
+                        let h = cmd.params.get("height").and_then(|v| v.as_u64()).unwrap_or(800) as u32;
+                        self.browsers[idx].viewport = Some((w, h));
+                        self.browsers[idx].last_viewport_size = (w, h);
+                        self.send_browser_cmd_result(
+                            &cmd.request_id,
+                            true,
+                            Some(json!({
+                                "id": bid,
+                                "width": w,
+                                "height": h,
+                                "output": format!("Browser viewport resized to {}x{}", w, h),
+                            })),
+                            None,
+                        );
+                    }
+                }
+                "logs" => {
+                    let Some(idx) = self.resolve_browser_index(&cmd.session_id, cmd.tab_id.as_deref()) else {
+                        self.send_browser_cmd_result(&cmd.request_id, false, None, Some("No open browser tab found.".into()));
+                        continue;
+                    };
+                    let errors_only = cmd.params.get("errorsOnly").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let clear = cmd.params.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let lines: Vec<String> = self.browsers[idx]
+                        .logs
+                        .iter()
+                        .filter(|e| !errors_only || e.kind == "error" || e.kind == "network")
+                        .map(|e| format!("[{} {}] {}", e.ts, e.kind, e.text))
+                        .collect();
+                    if clear {
+                        self.browsers[idx].logs.clear();
+                        self.browsers[idx].error_count = 0;
+                    }
+                    let output = if lines.is_empty() {
+                        "(no browser logs)".to_string()
+                    } else {
+                        lines.join("\n")
+                    };
+                    self.send_browser_cmd_result(
+                        &cmd.request_id,
+                        true,
+                        Some(json!({ "output": output, "count": lines.len() })),
+                        None,
+                    );
+                }
+                "capture" => {
+                    let Some(idx) = self.resolve_browser_index(&cmd.session_id, cmd.tab_id.as_deref()) else {
+                        self.send_browser_cmd_result(&cmd.request_id, false, None, Some("No open browser tab found.".into()));
+                        continue;
+                    };
+                    let out_path = PathBuf::from(
+                        cmd.params
+                            .get("outPath")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("browser-capture.png"),
+                    );
+                    let grid = cmd.params.get("grid").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let is_video = cmd.params.get("video").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let duration_sec = cmd.params.get("duration").and_then(|v| v.as_f64()).unwrap_or(3.0).clamp(0.5, 30.0);
+                    let fps = cmd.params.get("fps").and_then(|v| v.as_u64()).unwrap_or(6).clamp(1, 15) as u32;
+                    let wv_entity = self.browsers[idx].webview.clone();
+                    let tab_id = self.browsers[idx].tab_id();
+
+                    if grid {
+                        self.browsers[idx].set_grid_overlay(true, cx);
+                    }
+
+                    if !is_video {
+                        let res = wv_entity.read_with(cx, |wv, _| capture_webview_png(wv, &out_path));
+                        if grid {
+                            self.browsers[idx].set_grid_overlay(false, cx);
+                        }
+                        match res {
+                            Ok(bytes) => {
+                                self.send_browser_cmd_result(
+                                    &cmd.request_id,
+                                    true,
+                                    Some(json!({
+                                        "path": out_path.to_string_lossy(),
+                                        "mediaKind": "image",
+                                        "mimeType": "image/png",
+                                        "sizeBytes": bytes.len(),
+                                        "tabId": tab_id,
+                                        "output": format!("Captured screenshot of {} -> {}", tab_id, out_path.display()),
+                                    })),
+                                    None,
+                                );
+                            }
+                            Err(e) => {
+                                self.send_browser_cmd_result(&cmd.request_id, false, None, Some(format!("Capture failed: {e}")));
+                            }
+                        }
+                    } else {
+                        // Video capture: capture frames asynchronously on a timer, then encode to MP4/GIF
+                        let total_frames = ((duration_sec * fps as f64).ceil() as usize).max(2);
+                        let interval_ms = (1000 / fps.max(1)) as u64;
+                        let frames_dir = out_path
+                            .parent()
+                            .unwrap_or_else(|| Path::new("."))
+                            .join(format!("frames-{}", cmd.request_id));
+                        let _ = std::fs::create_dir_all(&frames_dir);
+                        let req_id = cmd.request_id.clone();
+                        let bid_for_grid = self.browsers[idx].id.clone();
+                        cx.spawn(async move |this, cx| {
+                            let mut frame_paths = Vec::with_capacity(total_frames);
+                            for i in 0..total_frames {
+                                let frame_path = frames_dir.join(format!("frame-{:04}.png", i));
+                                let ok = cx
+                                    .update(|cx| {
+                                        wv_entity.read_with(cx, |wv, _| capture_webview_png(wv, &frame_path)).is_ok()
+                                    });
+                                if ok {
+                                    frame_paths.push(frame_path);
+                                }
+                                if i + 1 < total_frames {
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(interval_ms))
+                                        .await;
+                                }
+                            }
+                            if grid {
+                                let _ = this.update(cx, |app, cx| {
+                                    if let Some(b) = app.browsers.iter().find(|b| b.id == bid_for_grid) {
+                                        b.set_grid_overlay(false, cx);
+                                    }
+                                });
+                            }
+                            let encoded = encode_frames_to_video(&frame_paths, fps, &out_path);
+                            let _ = std::fs::remove_dir_all(&frames_dir);
+                            let _ = this.update(cx, |app, _| match encoded {
+                                Ok((final_path, mime)) => {
+                                    let size_bytes = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+                                    let media_kind = if mime.starts_with("video/") { "video" } else { "image" };
+                                    app.send_browser_cmd_result(
+                                        &req_id,
+                                        true,
+                                        Some(json!({
+                                            "path": final_path.to_string_lossy(),
+                                            "mediaKind": media_kind,
+                                            "mimeType": mime,
+                                            "sizeBytes": size_bytes,
+                                            "tabId": tab_id,
+                                            "output": format!("Captured {:.1}s video ({} frames) of {} -> {}", duration_sec, frame_paths.len(), tab_id, final_path.display()),
+                                        })),
+                                        None,
+                                    );
+                                }
+                                Err(e) => {
+                                    app.send_browser_cmd_result(&req_id, false, None, Some(format!("Video capture failed: {e}")));
+                                }
+                            });
+                        })
+                        .detach();
+                    }
+                }
+                other => {
+                    self.send_browser_cmd_result(&cmd.request_id, false, None, Some(format!("Unknown browser action: {other}")));
+                }
+            }
+        }
+    }
+
+    fn drain_browser_ipc(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut any = false;
+        let mut events_by_idx: Vec<(usize, Vec<BrowserIpcEvent>)> = Vec::new();
+        for (i, b) in self.browsers.iter().enumerate() {
+            let mut evs = Vec::new();
+            while let Ok(ev) = b.ipc_rx.try_recv() {
+                evs.push(ev);
+            }
+            if !evs.is_empty() {
+                events_by_idx.push((i, evs));
+            }
+        }
+
+        for (idx, evs) in events_by_idx {
+            any = true;
+            for ev in evs {
+                let bid = self.browsers[idx].id.clone();
+                let sid = self.browsers[idx].session_id.clone();
+                let tab_id = self.browsers[idx].tab_id();
+                match ev {
+                    BrowserIpcEvent::ExecResult {
+                        req_id,
+                        ok,
+                        value,
+                        console,
+                        error,
+                    } => {
+                        self.browsers[idx].agent_active = false;
+                        if let Some(waiter) = self.pending_browser_ipc.remove(&req_id) {
+                            let mut parts = Vec::new();
+                            if !console.is_empty() {
+                                parts.push(console.join("\n"));
+                            }
+                            if ok {
+                                if !value.is_empty() && value != "undefined" {
+                                    parts.push(format!("=> {}", value));
+                                } else if parts.is_empty() {
+                                    parts.push("=> undefined".to_string());
+                                }
+                                let err_note = if self.browsers[idx].error_count > 0 {
+                                    format!("\n[{} console/network error(s)]", self.browsers[idx].error_count)
+                                } else {
+                                    String::new()
+                                };
+                                self.send_browser_cmd_result(
+                                    &waiter.rpc_request_id,
+                                    true,
+                                    Some(json!({ "output": format!("{}{}", parts.join("\n"), err_note) })),
+                                    None,
+                                );
+                            } else {
+                                let err_text = error.unwrap_or_else(|| "JavaScript error".into());
+                                let out = if parts.is_empty() {
+                                    err_text.clone()
+                                } else {
+                                    format!("{}\nError: {}", parts.join("\n"), err_text)
+                                };
+                                self.send_browser_cmd_result(&waiter.rpc_request_id, false, None, Some(out));
+                            }
+                        }
+                    }
+                    BrowserIpcEvent::MoveResult { req_id, ok, x, y, error } => {
+                        self.browsers[idx].agent_active = false;
+                        if let Some(waiter) = self.pending_browser_ipc.remove(&req_id) {
+                            if ok {
+                                self.send_browser_cmd_result(
+                                    &waiter.rpc_request_id,
+                                    true,
+                                    Some(json!({ "x": x, "y": y, "output": format!("Moved agent cursor to ({:.0}, {:.0})", x, y) })),
+                                    None,
+                                );
+                            } else {
+                                self.send_browser_cmd_result(&waiter.rpc_request_id, false, None, error);
+                            }
+                        }
+                    }
+                    BrowserIpcEvent::InputResult { req_id, ok, summary, error } => {
+                        self.browsers[idx].agent_active = false;
+                        if let Some(waiter) = self.pending_browser_ipc.remove(&req_id) {
+                            if ok {
+                                self.send_browser_cmd_result(
+                                    &waiter.rpc_request_id,
+                                    true,
+                                    Some(json!({ "output": summary })),
+                                    None,
+                                );
+                            } else {
+                                self.send_browser_cmd_result(&waiter.rpc_request_id, false, None, error);
+                            }
+                        }
+                    }
+                    BrowserIpcEvent::ConsoleLog { level, text } => {
+                        self.browsers[idx].push_log(level, text, now_iso_utc());
+                    }
+                    BrowserIpcEvent::NetworkError { method, url, status } => {
+                        self.browsers[idx].push_log("network", format!("{method} {url} -> {status}"), now_iso_utc());
+                    }
+                    BrowserIpcEvent::TitleChanged { title } => {
+                        if !title.trim().is_empty() {
+                            self.browsers[idx].title = title.clone();
+                            if !sid.is_empty() {
+                                self.client.call(
+                                    "browser.stateChanged",
+                                    "browser.stateChanged",
+                                    json!({ "sessionId": sid, "browserId": bid, "title": title }),
+                                );
+                            }
+                        }
+                    }
+                    BrowserIpcEvent::UrlNavigated { url } => {
+                        let user_nav = !self.browsers[idx].last_nav_by_agent;
+                        self.browsers[idx].url = url.clone();
+                        self.browsers[idx].address_input.update(cx, |inp, cx| {
+                            inp.set_value(&url, cx);
+                        });
+                        if !sid.is_empty() {
+                            self.client.call(
+                                "browser.stateChanged",
+                                "browser.stateChanged",
+                                json!({
+                                    "sessionId": sid,
+                                    "browserId": bid,
+                                    "url": url,
+                                    "userNavigated": user_nav,
+                                }),
+                            );
+                        }
+                    }
+                    BrowserIpcEvent::PageLoaded { url, title, width, height } => {
+                        let user_nav = !self.browsers[idx].last_nav_by_agent;
+                        self.browsers[idx].loading = false;
+                        self.browsers[idx].agent_active = false;
+                        self.browsers[idx].last_nav_by_agent = false;
+                        self.browsers[idx].url = url.clone();
+                        if !title.trim().is_empty() {
+                            self.browsers[idx].title = title.clone();
+                        }
+                        if width > 0 && height > 0 {
+                            self.browsers[idx].last_viewport_size = (width, height);
+                        }
+                        self.browsers[idx].address_input.update(cx, |inp, cx| {
+                            inp.set_value(&url, cx);
+                        });
+                        if !sid.is_empty() {
+                            self.client.call(
+                                "browser.stateChanged",
+                                "browser.stateChanged",
+                                json!({
+                                    "sessionId": sid,
+                                    "browserId": bid,
+                                    "url": url,
+                                    "title": self.browsers[idx].title,
+                                    "userNavigated": user_nav,
+                                }),
+                            );
+                        }
+                        if let Some(waiters) = self.pending_page_loads.remove(&bid) {
+                            let err_suffix = if self.browsers[idx].error_count > 0 {
+                                format!(" | {} error(s)", self.browsers[idx].error_count)
+                            } else {
+                                String::new()
+                            };
+                            let summary = format!(
+                                "Loaded | {} | {} | {}x{}{}",
+                                self.browsers[idx].title,
+                                self.browsers[idx].url,
+                                self.browsers[idx].last_viewport_size.0,
+                                self.browsers[idx].last_viewport_size.1,
+                                err_suffix
+                            );
+                            for req_id in waiters {
+                                self.send_browser_cmd_result(
+                                    &req_id,
+                                    true,
+                                    Some(json!({
+                                        "id": bid,
+                                        "tabId": tab_id,
+                                        "url": self.browsers[idx].url,
+                                        "title": self.browsers[idx].title,
+                                        "width": self.browsers[idx].last_viewport_size.0,
+                                        "height": self.browsers[idx].last_viewport_size.1,
+                                        "output": summary,
+                                    })),
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    BrowserIpcEvent::ElementPicked {
+                        selector,
+                        tag,
+                        text,
+                        x,
+                        y,
+                        width,
+                        height,
+                    } => {
+                        self.browsers[idx].picker_active = false;
+                        let snippet = if text.is_empty() {
+                            format!("{tab_id} `<{tag}>` `{selector}` ({x:.0}, {y:.0}, {width:.0}x{height:.0}) ")
+                        } else {
+                            format!("{tab_id} `{selector}` (\"{text}\", center {x:.0},{y:.0}) ")
+                        };
+                        self.chat_input.update(cx, |inp, cx| {
+                            inp.insert(&snippet, cx);
+                        });
+                        self.active_tab = Some(ActiveTab::Chat);
+                        self.toast("Element reference added to chat", false, cx);
+                    }
+                }
+            }
+        }
+        any
+    }
+
+    fn focus_tab_by_id(&mut self, tab_id: &str, cx: &mut Context<Self>) -> bool {
+        let parts: Vec<&str> = tab_id.split(':').collect();
+        if parts.len() < 2 {
+            return false;
+        }
+        let sid = parts[0];
+        if !sid.is_empty() && sid != "none" && self.active_session_id.as_deref() != Some(sid) {
+            if self.sessions.iter().any(|s| s.id == sid) {
+                self.select_session(sid.to_string(), cx);
+            }
+        }
+        match parts[1] {
+            "chat" => {
+                self.active_tab = Some(ActiveTab::Chat);
+                cx.notify();
+                true
+            }
+            "sub" if parts.len() >= 3 => {
+                let sub_id = parts[2].to_string();
+                self.closed_subagent_tabs.remove(&(sid.to_string(), sub_id.clone()));
+                self.active_tab = Some(ActiveTab::Subagent(sub_id));
+                cx.notify();
+                true
+            }
+            "term" if parts.len() >= 3 => {
+                let tid = parts[2].to_string();
+                if self.terminals.iter().any(|t| t.id == tid) {
+                    self.active_tab = Some(ActiveTab::Terminal(tid));
+                    cx.notify();
+                    true
+                } else {
+                    false
+                }
+            }
+            "browser" if parts.len() >= 3 => {
+                let bid = parts[2].to_string();
+                if self.browsers.iter().any(|b| b.id == bid) {
+                    self.active_tab = Some(ActiveTab::Browser(bid));
+                    cx.notify();
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn close_browser_tab(&mut self, bid: String, cx: &mut Context<Self>) {
+        if let Some(pos) = self.browsers.iter().position(|b| b.id == bid) {
+            let sid = self.browsers[pos].session_id.clone();
+            self.browsers[pos].set_visible(false, cx);
+            self.browsers.remove(pos);
+            if !sid.is_empty() {
+                self.client.call(
+                    "browser.closed",
+                    "browser.closed",
+                    json!({ "sessionId": sid, "browserId": bid }),
+                );
+            }
+            if self.active_tab == Some(ActiveTab::Browser(bid)) {
+                self.active_tab = Some(ActiveTab::Chat);
+            }
+            cx.notify();
+        }
+    }
+
+    fn insert_tab_link_in_chat(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        let token = format!("{} ", tab_id);
+        self.chat_input.update(cx, |inp, cx| {
+            inp.insert(&token, cx);
+        });
+        self.active_tab = Some(ActiveTab::Chat);
+        self.toast(format!("Linked {} in chat", tab_id), false, cx);
+        cx.notify();
+    }
+
+    fn handle_tab_command(
+        &mut self,
+        request_id: String,
+        session_id: String,
+        action: String,
+        tab_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let client = self.client.clone();
+        let reply = move |ok: bool, result: Option<serde_json::Value>, error: Option<String>| {
+            client.call(
+                "tab.commandResult",
+                "tab.commandResult",
+                json!({
+                    "requestId": request_id,
+                    "ok": ok,
+                    "result": result,
+                    "error": error,
+                }),
+            );
+        };
+
+        match action.as_str() {
+            "list" => {
+                let sid = if session_id.is_empty() {
+                    self.active_session_id.clone().unwrap_or_default()
+                } else {
+                    session_id
+                };
+                let active_id = self
+                    .active_tab
+                    .as_ref()
+                    .map(|t| t.tab_id(&sid))
+                    .unwrap_or_else(|| format!("{sid}:chat"));
+                let mut lines = Vec::new();
+                let chat_id = ActiveTab::Chat.tab_id(&sid);
+                let mark = |id: &str| if id == active_id { "*" } else { " " };
+                lines.push(format!("{} {} (chat) \"{}\"", mark(&chat_id), chat_id, self.session_tab_title(&sid)));
+                if let Some(detail) = self.session_details.get(&sid) {
+                    for s in &detail.subagents {
+                        if !self.closed_subagent_tabs.contains(&(sid.clone(), s.id.clone())) {
+                            let id = ActiveTab::Subagent(s.id.clone()).tab_id(&sid);
+                            lines.push(format!("{} {} (subagent, {}) \"{}\"", mark(&id), id, s.status, s.title));
+                        }
+                    }
+                }
+                for t in self.terminals.iter().filter(|t| t.session_id == sid || t.session_id.is_empty()) {
+                    let id = ActiveTab::Terminal(t.id.clone()).tab_id(&sid);
+                    lines.push(format!("{} {} (terminal) \"{}\"", mark(&id), id, t.title));
+                }
+                for b in self.browsers.iter().filter(|b| b.session_id == sid || b.session_id.is_empty()) {
+                    let id = b.tab_id();
+                    lines.push(format!("{} {} (browser) \"{}\" — {}", mark(&id), id, b.title, b.url));
+                }
+                reply(true, Some(json!({ "output": lines.join("\n") })), None);
+            }
+            "focus" => {
+                if let Some(tid) = tab_id {
+                    if self.focus_tab_by_id(&tid, cx) {
+                        reply(true, Some(json!({ "output": format!("Focused tab {tid}") })), None);
+                    } else {
+                        reply(false, None, Some(format!("Tab not found: {tid}")));
+                    }
+                } else {
+                    reply(false, None, Some("Missing tab_id".into()));
+                }
+            }
+            "close" => {
+                if let Some(tid) = tab_id {
+                    let parts: Vec<&str> = tid.split(':').collect();
+                    if parts.len() >= 3 {
+                        match parts[1] {
+                            "browser" => {
+                                self.close_browser_tab(parts[2].to_string(), cx);
+                                reply(true, Some(json!({ "output": format!("Closed tab {tid}") })), None);
+                            }
+                            "term" => {
+                                self.close_terminal(parts[2].to_string());
+                                reply(true, Some(json!({ "output": format!("Closed tab {tid}") })), None);
+                            }
+                            "sub" => {
+                                self.close_subagent_tab(parts[2].to_string(), cx);
+                                reply(true, Some(json!({ "output": format!("Closed tab {tid}") })), None);
+                            }
+                            _ => reply(false, None, Some(format!("Cannot close tab {tid}"))),
+                        }
+                    } else {
+                        reply(false, None, Some(format!("Cannot close tab {tid}")));
+                    }
+                } else {
+                    reply(false, None, Some("Missing tab_id".into()));
+                }
+            }
+            other => reply(false, None, Some(format!("Unknown tab action: {other}"))),
+        }
+    }
+
+    fn render_browser_pane(&self, bid: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(b) = self.browsers.iter().find(|b| b.id == bid) else {
+            return div().flex_1().into_any_element();
+        };
+        let bid_back = b.id.clone();
+        let bid_fwd = b.id.clone();
+        let bid_reload = b.id.clone();
+        let bid_picker = b.id.clone();
+        let bid_pause = b.id.clone();
+        let bid_reset_vp = b.id.clone();
+        let tab_id_link = b.tab_id();
+        let paused = b.paused;
+        let picker_active = b.picker_active;
+        let agent_active = b.agent_active;
+        let viewport = b.viewport;
+        let addr_input = b.address_input.clone();
+        let webview = b.webview.clone();
+
+        let nav_btn = |id: &'static str, ic: Icon, tip: &'static str| {
+            div()
+                .id(SharedString::from(format!("br-{id}-{bid}")))
+                .size(px(26.))
+                .rounded(px(5.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(colors::BG_HOVER()))
+                .tooltip(tooltip(tip, None))
+                .child(icon(ic, 13.5, colors::TEXT_SECONDARY()))
+        };
+
+        let toolbar = div()
+            .w_full()
+            .h(px(40.))
+            .flex_shrink_0()
+            .px(px(10.))
+            .bg(colors::BG_SURFACE())
+            .border_b_1()
+            .border_color(colors::BORDER_SUBTLE())
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(nav_btn("back", Icon::ArrowLeft, "Back").on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(b) = this.browsers.iter_mut().find(|b| b.id == bid_back) {
+                    b.go_back(false, cx);
+                }
+            })))
+            .child(nav_btn("fwd", Icon::ArrowRight, "Forward").on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(b) = this.browsers.iter_mut().find(|b| b.id == bid_fwd) {
+                    b.go_forward(false, cx);
+                }
+            })))
+            .child(nav_btn("reload", Icon::ArrowClockwise, "Reload").on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(b) = this.browsers.iter_mut().find(|b| b.id == bid_reload) {
+                    b.reload(false, cx);
+                }
+            })))
+            .child(div().flex_1().min_w_0().child(addr_input))
+            .when_some(viewport, |d, (w, h)| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("br-vp-{bid}")))
+                        .px(px(7.))
+                        .py(px(3.))
+                        .rounded(px(5.))
+                        .bg(colors::BG_ELEVATED())
+                        .border_1()
+                        .border_color(colors::BORDER_SUBTLE())
+                        .text_size(px(11.))
+                        .text_color(colors::TEXT_SECONDARY())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(colors::BG_HOVER()))
+                        .tooltip(tooltip("Fixed viewport — click to reset to fit window", None))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(b) = this.browsers.iter_mut().find(|b| b.id == bid_reset_vp) {
+                                b.viewport = None;
+                                cx.notify();
+                            }
+                        }))
+                        .child(format!("{w}×{h}")),
+                )
+            })
+            .child(
+                div()
+                    .id(SharedString::from(format!("br-pick-{bid}")))
+                    .size(px(26.))
+                    .rounded(px(5.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .when(picker_active, |d| d.bg(pill_bg(colors::ACCENT_BLUE())))
+                    .hover(|s| s.bg(colors::BG_HOVER()))
+                    .tooltip(tooltip("Pick element to send to chat", None))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(b) = this.browsers.iter_mut().find(|b| b.id == bid_picker) {
+                            let next = !b.picker_active;
+                            b.set_picker(next, cx);
+                            cx.notify();
+                        }
+                    }))
+                    .child(icon(
+                        Icon::Crosshair,
+                        14.0,
+                        if picker_active { colors::ACCENT_BLUE() } else { colors::TEXT_SECONDARY() },
+                    )),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("br-link-{bid}")))
+                    .size(px(26.))
+                    .rounded(px(5.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(colors::BG_HOVER()))
+                    .tooltip(tooltip("Reference this browser tab in chat", None))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.insert_tab_link_in_chat(&tab_id_link, cx);
+                    }))
+                    .child(icon(Icon::Link, 13.5, colors::TEXT_SECONDARY())),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("br-pause-{bid}")))
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(5.))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .cursor_pointer()
+                    .bg(if paused {
+                        pill_bg(colors::ACCENT_AMBER())
+                    } else if agent_active {
+                        pill_bg(colors::ACCENT_BLUE())
+                    } else {
+                        colors::BG_ELEVATED()
+                    })
+                    .border_1()
+                    .border_color(colors::BORDER_SUBTLE())
+                    .text_size(px(11.))
+                    .text_color(if paused {
+                        colors::ACCENT_AMBER()
+                    } else if agent_active {
+                        colors::ACCENT_BLUE()
+                    } else {
+                        colors::TEXT_SECONDARY()
+                    })
+                    .tooltip(tooltip(
+                        if paused {
+                            "Agent paused — click to resume agent control"
+                        } else {
+                            "Pause agent control to take over"
+                        },
+                        None,
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(b) = this.browsers.iter_mut().find(|b| b.id == bid_pause) {
+                            b.paused = !b.paused;
+                            let sid = b.session_id.clone();
+                            let bid = b.id.clone();
+                            let p = b.paused;
+                            if !sid.is_empty() {
+                                this.client.call(
+                                    "browser.stateChanged",
+                                    "browser.stateChanged",
+                                    json!({ "sessionId": sid, "browserId": bid, "paused": p }),
+                                );
+                            }
+                            cx.notify();
+                        }
+                    }))
+                    .child(if paused {
+                        "Paused"
+                    } else if agent_active {
+                        "Agent driving"
+                    } else {
+                        "Take over"
+                    }),
+            );
+
+        let body = if let Some((w, h)) = viewport {
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .bg(colors::BG_SURFACE())
+                .flex()
+                .items_center()
+                .justify_center()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .w(px(w as f32))
+                        .h(px(h as f32))
+                        .border_1()
+                        .border_color(colors::BORDER_STRONG())
+                        .child(webview),
+                )
+        } else {
+            div().flex_1().min_h_0().w_full().child(webview)
+        };
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(toolbar)
+            .child(body)
+            .into_any_element()
     }
 
     fn run_codeblock(
@@ -3975,6 +5161,12 @@ impl TeaCodeApp {
             .iter()
             .filter(|t| t.session_id == active_sid || t.session_id.is_empty())
             .collect();
+        let session_browsers: Vec<(String, String, String, bool, bool)> = self
+            .browsers
+            .iter()
+            .filter(|b| b.session_id == active_sid || b.session_id.is_empty())
+            .map(|b| (b.id.clone(), b.title.clone(), b.url.clone(), b.loading, b.agent_active))
+            .collect();
 
         div()
             .w_full()
@@ -4027,6 +5219,7 @@ impl TeaCodeApp {
                                     ),
                                     MenuEntry::Separator,
                                     icon_item(Icon::Plus, "New session", Some("Ctrl+N"), MenuAction::NewSession),
+                                    icon_item(Icon::Globe, "New browser tab", None, MenuAction::NewBrowserTab),
                                     icon_item(Icon::Terminal, "New terminal tab", None, MenuAction::NewTerminalTab),
                                 ];
                                 this.open_menu(ev.position, entries, None, cx);
@@ -4211,6 +5404,98 @@ impl TeaCodeApp {
                                     this.close_terminal(tid_close.clone());
                                     cx.stop_propagation();
                                     cx.notify();
+                                }))
+                                .child(icon(Icon::X, 11.0, colors::TEXT_MUTED())),
+                        )
+                    }))
+                    .children(session_browsers.into_iter().map(|(bid, btitle, burl, bloading, bagent)| {
+                        let (bid_click, bid_mid, bid_menu, bid_close) =
+                            (bid.clone(), bid.clone(), bid.clone(), bid.clone());
+                        let is_active = self.active_tab == Some(ActiveTab::Browser(bid.clone()));
+                        let group_name = SharedString::from(format!("btab-g-{}", bid));
+                        let icon_color = if bagent {
+                            colors::ACCENT_AMBER()
+                        } else if is_active {
+                            colors::ACCENT_BLUE()
+                        } else {
+                            tint(colors::ACCENT_BLUE(), 0.7)
+                        };
+                        let browser_tab_id = ActiveTab::Browser(bid.clone()).tab_id(&active_sid);
+                        let browser_tab_id_copy = browser_tab_id.clone();
+                        let browser_tab_id_link = browser_tab_id.clone();
+                        let tooltip_text = format!("{} — {} [{}]", btitle, burl, browser_tab_id);
+                        tab_item(
+                            SharedString::from(format!("btab-{}", bid)),
+                            Icon::Globe,
+                            icon_color,
+                            btitle,
+                            is_active,
+                        )
+                        .tooltip(tooltip(tooltip_text, None))
+                        .group(group_name.clone())
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.active_tab = Some(ActiveTab::Browser(bid_click.clone()));
+                            cx.notify();
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Middle,
+                            cx.listener(move |this, _ev, _w, cx| {
+                                this.close_browser_tab(bid_mid.clone(), cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                let entries = vec![
+                                    icon_item(
+                                        Icon::Link,
+                                        "Link tab in chat",
+                                        None,
+                                        MenuAction::LinkTabInChat(browser_tab_id_link.clone()),
+                                    ),
+                                    icon_item(
+                                        Icon::Copy,
+                                        "Copy Tab ID",
+                                        None,
+                                        MenuAction::CopyText(browser_tab_id_copy.clone(), "Tab ID"),
+                                    ),
+                                    MenuEntry::Separator,
+                                    MenuEntry::Item {
+                                        icon: Some(Icon::X),
+                                        label: "Close browser tab".into(),
+                                        hint: Some("Ctrl+W"),
+                                        action: MenuAction::CloseBrowserTab(bid_menu.clone()),
+                                        disabled: false,
+                                        danger: true,
+                                    },
+                                ];
+                                this.open_menu(ev.position, entries, None, cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .when(bloading || bagent, |d| {
+                            d.child(pulse_dot(
+                                SharedString::from(format!("btab-p-{}", bid)),
+                                if bagent { colors::ACCENT_AMBER() } else { colors::ACCENT_BLUE() },
+                            ))
+                        })
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("btabx-{}", bid)))
+                                .size(px(18.))
+                                .flex_shrink_0()
+                                .rounded(px(4.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .opacity(if is_active { 1.0 } else { 0.0 })
+                                .group_hover(group_name, |s| s.opacity(1.0))
+                                .text_color(colors::TEXT_MUTED())
+                                .hover(|s| s.text_color(colors::TEXT_PRIMARY()).bg(colors::BG_HOVER()))
+                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                    this.close_browser_tab(bid_close.clone(), cx);
+                                    cx.stop_propagation();
                                 }))
                                 .child(icon(Icon::X, 11.0, colors::TEXT_MUTED())),
                         )
@@ -5781,11 +7066,13 @@ impl TeaCodeApp {
 impl Render for TeaCodeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.selection.borrow_mut().begin_frame();
+        self.process_pending_browser_commands(window, cx);
+        self.sync_browser_visibility(cx);
 
         if !self.did_initial_focus {
             self.did_initial_focus = true;
             let h = self.chat_input.read(cx).focus_handle.clone();
-            h.focus(window);
+            h.focus(window, cx);
         }
 
         let title = match self.active_detail() {
@@ -5798,7 +7085,7 @@ impl Render for TeaCodeApp {
         }
 
         // Stick to the bottom while the user is already there.
-        let max = self.chat_scroll.max_offset().height;
+        let max = self.chat_scroll.max_offset().y;
         // A transient layout (e.g. the 0×0 first frame) can leave the offset past the end.
         let off = self.chat_scroll.offset();
         if -off.y > max {
@@ -5872,6 +7159,10 @@ impl Render for TeaCodeApp {
                 Some(term) => self.render_terminal_pane(term, cx).into_any_element(),
                 None => div().flex_1().into_any_element(),
             },
+            Some(ActiveTab::Browser(bid)) => {
+                let bid = bid.clone();
+                self.render_browser_pane(&bid, cx).into_any_element()
+            }
             Some(ActiveTab::Chat) | Some(ActiveTab::Subagent(_)) | None => {
                 let sid_resume = session_id.clone();
                 let session_cwd = detail.and_then(|d| d.cwd.as_deref());
@@ -6092,7 +7383,7 @@ impl Render for TeaCodeApp {
                 cx.listener(|this, _ev, window, cx| {
                     this.selection.borrow_mut().clear();
                     if window.focused(cx).is_none() {
-                        this.focus_handle.focus(window);
+                        this.focus_handle.focus(window, cx);
                     }
                     cx.notify();
                 }),
@@ -6242,11 +7533,52 @@ fn flatten_inlines(
                 }));
                 links.push((r, LinkAction::Url(url.clone())));
             }
+            InlineSpan::TabLink { label, tab_id } => {
+                let glyph = if tab_id.contains(":browser:") {
+                    "🌐"
+                } else if tab_id.contains(":term:") {
+                    "⌘"
+                } else if tab_id.contains(":sub:") {
+                    "✦"
+                } else {
+                    "💬"
+                };
+                let accent = if tab_id.contains(":browser:") {
+                    colors::ACCENT_BLUE()
+                } else if tab_id.contains(":term:") {
+                    colors::ACCENT_GREEN()
+                } else {
+                    colors::ACCENT_AMBER()
+                };
+                let r = push_span(
+                    text,
+                    styles,
+                    &format!("\u{a0}{glyph} {label}\u{a0}"),
+                    Some(SpanStyle {
+                        color: Some(accent.into()),
+                        background: Some(pill_bg(accent).into()),
+                        weight: Some(if bold { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }),
+                        ..Default::default()
+                    }),
+                );
+                links.push((r, LinkAction::FocusTab(tab_id.clone())));
+            }
             InlineSpan::StreamingPending => {
                 push_span(text, styles, "…", Some(SpanStyle { color: Some(colors::TEXT_MUTED().into()), ..Default::default() }));
             }
         }
     }
+}
+
+fn now_iso_utc() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let h = (secs / 3600) % 24;
+    let m = (secs / 60) % 60;
+    let s = secs % 60;
+    format!("2026-01-01T{:02}:{:02}:{:02}Z", h, m, s)
 }
 
 fn rgb_hsla(hex: u32) -> gpui::Hsla {
@@ -6541,7 +7873,7 @@ fn tab_item(
         .h_full()
         .w(px(184.0))
         .min_w(px(108.0))
-        .flex_shrink()
+        .flex_shrink_1()
         .flex()
         .items_center()
         .gap(px(8.0))

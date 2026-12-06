@@ -1,0 +1,1168 @@
+//! Native Browser tab backed by `gpui-webview` (Wry / WebView2 / WKWebView / WebKitGTK).
+//!
+//! Features:
+//! - Independent Shadow DOM Agent Cursor with click ripples (never occluded by native webview)
+//! - Interactive address bar, back/forward/reload, viewport resize presets, element picker
+//! - JS `exec` capturing both return value (sync/async) and console output in the tool result
+//! - Batched `move` & `input` (click, down, up, hold, type, key, scroll, wait)
+//! - Native WebView2 `CapturePreview` PNG screenshots and multi-frame video capture
+//! - Console/error/failed-network ring buffer
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+
+use gpui::{AppContext, Context, Entity, Window};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::input::TextInput;
+
+const MAX_LOG_ENTRIES: usize = 200;
+
+#[derive(Debug, Clone)]
+pub struct BrowserLogEntry {
+    pub kind: String, // "log" | "warn" | "error" | "network"
+    pub text: String,
+    pub ts: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum BrowserIpcEvent {
+    ExecResult {
+        req_id: String,
+        ok: bool,
+        value: String,
+        console: Vec<String>,
+        error: Option<String>,
+    },
+    InputResult {
+        req_id: String,
+        ok: bool,
+        summary: String,
+        error: Option<String>,
+    },
+    MoveResult {
+        req_id: String,
+        ok: bool,
+        x: f64,
+        y: f64,
+        error: Option<String>,
+    },
+    ConsoleLog {
+        level: String,
+        text: String,
+    },
+    NetworkError {
+        method: String,
+        url: String,
+        status: u16,
+    },
+    PageLoaded {
+        url: String,
+        title: String,
+        width: u32,
+        height: u32,
+    },
+    TitleChanged {
+        title: String,
+    },
+    UrlNavigated {
+        url: String,
+    },
+    ElementPicked {
+        selector: String,
+        tag: String,
+        text: String,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum RawIpcMessage {
+    ExecResult {
+        req_id: String,
+        ok: bool,
+        #[serde(default)]
+        value: String,
+        #[serde(default)]
+        console: Vec<String>,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    InputResult {
+        req_id: String,
+        ok: bool,
+        #[serde(default)]
+        summary: String,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    MoveResult {
+        req_id: String,
+        ok: bool,
+        #[serde(default)]
+        x: f64,
+        #[serde(default)]
+        y: f64,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    ConsoleLog {
+        level: String,
+        text: String,
+    },
+    NetworkError {
+        method: String,
+        url: String,
+        status: u16,
+    },
+    PageLoaded {
+        url: String,
+        title: String,
+        #[serde(default)]
+        width: u32,
+        #[serde(default)]
+        height: u32,
+    },
+    ElementPicked {
+        selector: String,
+        tag: String,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        x: f64,
+        #[serde(default)]
+        y: f64,
+        #[serde(default)]
+        width: f64,
+        #[serde(default)]
+        height: f64,
+    },
+}
+
+pub struct BrowserPane {
+    pub id: String,
+    pub session_id: String,
+    pub title: String,
+    pub url: String,
+    pub loading: bool,
+    pub ephemeral: bool,
+    pub paused: bool,
+    pub picker_active: bool,
+    pub agent_active: bool,
+    pub viewport: Option<(u32, u32)>,
+    pub last_viewport_size: (u32, u32),
+    pub webview: Entity<gpui_webview::WebView>,
+    pub address_input: Entity<TextInput>,
+    pub ipc_rx: mpsc::Receiver<BrowserIpcEvent>,
+    pub logs: VecDeque<BrowserLogEntry>,
+    pub error_count: usize,
+    pub last_nav_by_agent: bool,
+    pub created_at: String,
+}
+
+impl BrowserPane {
+    pub fn tab_id(&self) -> String {
+        format!("{}:browser:{}", self.session_id, self.id)
+    }
+
+    pub fn push_log(&mut self, kind: impl Into<String>, text: impl Into<String>, ts: String) {
+        let kind = kind.into();
+        if kind == "error" || kind == "network" {
+            self.error_count += 1;
+        }
+        if self.logs.len() >= MAX_LOG_ENTRIES {
+            self.logs.pop_front();
+        }
+        self.logs.push_back(BrowserLogEntry {
+            kind,
+            text: text.into(),
+            ts,
+        });
+    }
+
+    pub fn navigate(&mut self, raw_url: &str, by_agent: bool, cx: &mut gpui::App) {
+        let normalized = normalize_url(raw_url);
+        self.url = normalized.clone();
+        self.loading = true;
+        self.last_nav_by_agent = by_agent;
+        self.address_input.update(cx, |inp, cx| {
+            inp.set_value(&normalized, cx);
+        });
+        self.webview.update(cx, |wv, _| {
+            wv.load_url(&normalized);
+        });
+    }
+
+    pub fn go_back(&mut self, by_agent: bool, cx: &mut gpui::App) {
+        self.last_nav_by_agent = by_agent;
+        self.webview.update(cx, |wv, _| {
+            let _ = wv.back();
+        });
+    }
+
+    pub fn go_forward(&mut self, by_agent: bool, cx: &mut gpui::App) {
+        self.last_nav_by_agent = by_agent;
+        self.webview.update(cx, |wv, _| {
+            let _ = wv.forward();
+        });
+    }
+
+    pub fn reload(&mut self, by_agent: bool, cx: &mut gpui::App) {
+        self.loading = true;
+        self.last_nav_by_agent = by_agent;
+        self.webview.update(cx, |wv, _| {
+            let _ = wv.evaluate_script("location.reload();");
+        });
+    }
+
+    pub fn set_visible(&self, visible: bool, cx: &mut gpui::App) {
+        self.webview.update(cx, |wv, _| {
+            let _ = wv.set_visible(visible);
+        });
+    }
+
+    pub fn eval_exec(&self, req_id: &str, code: &str, cx: &mut gpui::App) -> anyhow::Result<()> {
+        let script = format!(
+            "window.__teacode && window.__teacode.exec({}, {});",
+            serde_json::to_string(req_id)?,
+            serde_json::to_string(code)?,
+        );
+        self.webview.update(cx, |wv, _| wv.evaluate_script(&script))?;
+        Ok(())
+    }
+
+    pub fn eval_move(
+        &self,
+        req_id: &str,
+        x: Option<f64>,
+        y: Option<f64>,
+        selector: Option<&str>,
+        cx: &mut gpui::App,
+    ) -> anyhow::Result<()> {
+        let payload = json!({
+            "x": x,
+            "y": y,
+            "selector": selector,
+        });
+        let script = format!(
+            "window.__teacode && window.__teacode.move({}, {});",
+            serde_json::to_string(req_id)?,
+            payload,
+        );
+        self.webview.update(cx, |wv, _| wv.evaluate_script(&script))?;
+        Ok(())
+    }
+
+    pub fn eval_input(&self, req_id: &str, actions: &Value, cx: &mut gpui::App) -> anyhow::Result<()> {
+        let script = format!(
+            "window.__teacode && window.__teacode.input({}, {});",
+            serde_json::to_string(req_id)?,
+            actions,
+        );
+        self.webview.update(cx, |wv, _| wv.evaluate_script(&script))?;
+        Ok(())
+    }
+
+    pub fn set_grid_overlay(&self, enabled: bool, cx: &mut gpui::App) {
+        let script = format!(
+            "window.__teacode && window.__teacode.setGrid({});",
+            if enabled { "true" } else { "false" }
+        );
+        self.webview.update(cx, |wv, _| {
+            let _ = wv.evaluate_script(&script);
+        });
+    }
+
+    pub fn set_picker(&mut self, enabled: bool, cx: &mut gpui::App) {
+        self.picker_active = enabled;
+        let script = format!(
+            "window.__teacode && window.__teacode.setPicker({});",
+            if enabled { "true" } else { "false" }
+        );
+        self.webview.update(cx, |wv, _| {
+            let _ = wv.evaluate_script(&script);
+        });
+    }
+}
+
+pub fn normalize_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "about:blank".to_string();
+    }
+    if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("about:")
+        || trimmed.starts_with("file://")
+        || trimmed.starts_with("data:")
+    {
+        return trimmed.to_string();
+    }
+    if trimmed.starts_with("localhost")
+        || trimmed.starts_with("127.0.0.1")
+        || trimmed.starts_with("0.0.0.0")
+        || trimmed.starts_with("[::1]")
+    {
+        return format!("http://{}", trimmed);
+    }
+    if trimmed.contains('.') && !trimmed.contains(' ') {
+        return format!("https://{}", trimmed);
+    }
+    // Treat plain words as a search query
+    let encoded: String = trimmed
+        .chars()
+        .map(|c| if c == ' ' { '+' } else { c })
+        .collect();
+    format!("https://duckduckgo.com/?q={}", encoded)
+}
+
+pub fn create_browser_pane<T: 'static>(
+    id: String,
+    session_id: String,
+    initial_url: &str,
+    title: Option<String>,
+    viewport: Option<(u32, u32)>,
+    ephemeral: bool,
+    created_at: String,
+    window: &mut Window,
+    cx: &mut Context<T>,
+) -> anyhow::Result<BrowserPane> {
+    let url = normalize_url(initial_url);
+    let (ipc_tx, ipc_rx) = mpsc::channel::<BrowserIpcEvent>();
+
+    let tx_ipc = ipc_tx.clone();
+    let tx_title = ipc_tx.clone();
+    let tx_nav = ipc_tx.clone();
+
+    let mut builder = wry::WebViewBuilder::new()
+        .with_url(&url)
+        .with_devtools(true)
+        .with_initialization_script(BROWSER_INIT_SCRIPT)
+        .with_ipc_handler(move |req| {
+            if let Ok(parsed) = serde_json::from_str::<RawIpcMessage>(req.body()) {
+                let ev = match parsed {
+                    RawIpcMessage::ExecResult {
+                        req_id,
+                        ok,
+                        value,
+                        console,
+                        error,
+                    } => BrowserIpcEvent::ExecResult {
+                        req_id,
+                        ok,
+                        value,
+                        console,
+                        error,
+                    },
+                    RawIpcMessage::InputResult {
+                        req_id,
+                        ok,
+                        summary,
+                        error,
+                    } => BrowserIpcEvent::InputResult {
+                        req_id,
+                        ok,
+                        summary,
+                        error,
+                    },
+                    RawIpcMessage::MoveResult {
+                        req_id,
+                        ok,
+                        x,
+                        y,
+                        error,
+                    } => BrowserIpcEvent::MoveResult {
+                        req_id,
+                        ok,
+                        x,
+                        y,
+                        error,
+                    },
+                    RawIpcMessage::ConsoleLog { level, text } => {
+                        BrowserIpcEvent::ConsoleLog { level, text }
+                    }
+                    RawIpcMessage::NetworkError {
+                        method,
+                        url,
+                        status,
+                    } => BrowserIpcEvent::NetworkError {
+                        method,
+                        url,
+                        status,
+                    },
+                    RawIpcMessage::PageLoaded {
+                        url,
+                        title,
+                        width,
+                        height,
+                    } => BrowserIpcEvent::PageLoaded {
+                        url,
+                        title,
+                        width,
+                        height,
+                    },
+                    RawIpcMessage::ElementPicked {
+                        selector,
+                        tag,
+                        text,
+                        x,
+                        y,
+                        width,
+                        height,
+                    } => BrowserIpcEvent::ElementPicked {
+                        selector,
+                        tag,
+                        text,
+                        x,
+                        y,
+                        width,
+                        height,
+                    },
+                };
+                let _ = tx_ipc.send(ev);
+            }
+        })
+        .with_document_title_changed_handler(move |t| {
+            let _ = tx_title.send(BrowserIpcEvent::TitleChanged { title: t });
+        })
+        .with_navigation_handler(move |nav_url| {
+            let _ = tx_nav.send(BrowserIpcEvent::UrlNavigated { url: nav_url });
+            true
+        });
+
+    if ephemeral {
+        builder = builder.with_incognito(true);
+    }
+
+    let webview_entity = cx.new(|cx| {
+        let wv = gpui_webview::WebView::build(builder, window, cx)
+            .expect("failed to build gpui-webview");
+        let _ = wv.set_theme(wry::Theme::Dark);
+        wv
+    });
+
+    let initial_addr = url.clone();
+    let address_input = cx.new(move |cx| {
+        let mut inp = TextInput::new("Enter URL or search…", false, cx);
+        inp.set_value(&initial_addr, cx);
+        inp
+    });
+
+    Ok(BrowserPane {
+        id,
+        session_id,
+        title: title.unwrap_or_else(|| "Browser".to_string()),
+        url,
+        loading: true,
+        ephemeral,
+        paused: false,
+        picker_active: false,
+        agent_active: false,
+        viewport,
+        last_viewport_size: viewport.unwrap_or((1280, 800)),
+        webview: webview_entity,
+        address_input,
+        ipc_rx,
+        logs: VecDeque::new(),
+        error_count: 0,
+        last_nav_by_agent: true,
+        created_at,
+    })
+}
+
+/// Capture a live PNG screenshot directly from the native WebView (works even when unfocused).
+#[cfg(target_os = "windows")]
+pub fn capture_webview_png(webview: &gpui_webview::WebView, out_path: &Path) -> anyhow::Result<Vec<u8>> {
+    use std::sync::mpsc;
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
+    use webview2_com::CapturePreviewCompletedHandler;
+    use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+    use windows::Win32::System::Com::{IStream, STREAM_SEEK_SET};
+    use wry::WebViewExtWindows as _;
+
+    let core = webview.webview();
+    let stream: IStream = unsafe { CreateStreamOnHGlobal(Default::default(), true)? };
+    let (tx, rx) = mpsc::channel::<Result<(), String>>();
+
+    let handler = CapturePreviewCompletedHandler::create(Box::new(move |res| {
+        let _ = tx.send(res.map_err(|e| e.to_string()));
+        Ok(())
+    }));
+
+    unsafe {
+        core.CapturePreview(
+            COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+            &stream,
+            &handler,
+        )?;
+    }
+
+    // Pump Windows messages briefly while waiting for WebView2's async COM callback on the UI thread.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let capture_res = loop {
+        if let Ok(res) = rx.try_recv() {
+            break res;
+        }
+        if std::time::Instant::now() >= deadline {
+            anyhow::bail!("Timed out waiting for WebView2 CapturePreview");
+        }
+        pump_win32_messages_briefly();
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    };
+
+    if let Err(e) = capture_res {
+        anyhow::bail!("WebView2 CapturePreview failed: {}", e);
+    }
+
+    // Read PNG bytes from COM IStream
+    let mut bytes = Vec::new();
+    unsafe {
+        let mut new_pos = 0u64;
+        stream.Seek(0, STREAM_SEEK_SET, Some(&mut new_pos))?;
+        let mut buf = [0u8; 16384];
+        loop {
+            let mut read = 0u32;
+            let hr = stream.Read(buf.as_mut_ptr() as *mut _, buf.len() as u32, Some(&mut read));
+            if read > 0 {
+                bytes.extend_from_slice(&buf[..read as usize]);
+            }
+            if hr.is_err() || read == 0 {
+                break;
+            }
+        }
+    }
+
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(out_path, &bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(target_os = "windows")]
+fn pump_win32_messages_briefly() {
+    // WebView2 COM callbacks fire on the UI thread message queue; dispatch pending messages safely.
+    // We use PeekMessage/DispatchMessage via a minimal extern block to avoid extra Win32 feature bloat.
+    #[repr(C)]
+    struct Msg {
+        hwnd: isize,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        time: u32,
+        pt_x: i32,
+        pt_y: i32,
+        lprivate: u32,
+    }
+    extern "system" {
+        fn PeekMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32, remove: u32) -> i32;
+        fn TranslateMessage(msg: *const Msg) -> i32;
+        fn DispatchMessageW(msg: *const Msg) -> isize;
+    }
+    unsafe {
+        let mut msg: Msg = std::mem::zeroed();
+        for _ in 0..32 {
+            if PeekMessageW(&mut msg, 0, 0, 0, 1) == 0 {
+                break;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn capture_webview_png(_webview: &gpui_webview::WebView, _out_path: &Path) -> anyhow::Result<Vec<u8>> {
+    anyhow::bail!("Native WebView capture is currently implemented for Windows WebView2")
+}
+
+/// Encode captured PNG frames into an MP4 (via `ffmpeg` if available) or animated GIF fallback.
+pub fn encode_frames_to_video(
+    frame_paths: &[PathBuf],
+    fps: u32,
+    requested_out: &Path,
+) -> anyhow::Result<(PathBuf, &'static str)> {
+    if frame_paths.is_empty() {
+        anyhow::bail!("No video frames captured");
+    }
+
+    // Try ffmpeg first for crisp, compact H.264 MP4
+    if let Some(frames_dir) = frame_paths[0].parent() {
+        let pattern = frames_dir.join("frame-%04d.png");
+        let mp4_path = requested_out.with_extension("mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-framerate",
+                &fps.to_string(),
+                "-i",
+                &pattern.to_string_lossy(),
+                "-vf",
+                "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                &mp4_path.to_string_lossy(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+
+        if let Ok(st) = status {
+            if st.success() && mp4_path.exists() {
+                return Ok((mp4_path, "video/mp4"));
+            }
+        }
+    }
+
+    // Pure-Rust animated GIF fallback via `image` crate
+    let gif_path = requested_out.with_extension("gif");
+    let file = std::fs::File::create(&gif_path)?;
+    let mut encoder = image::codecs::gif::GifEncoder::new_with_speed(file, 10);
+    encoder.set_repeat(image::codecs::gif::Repeat::Infinite)?;
+    let delay = image::Delay::from_numer_denom_ms(1000, fps.max(1));
+
+    for path in frame_paths {
+        let img = image::open(path)?.to_rgba8();
+        let frame = image::Frame::from_parts(img, 0, 0, delay);
+        encoder.encode_frame(frame)?;
+    }
+
+    Ok((gif_path, "image/gif"))
+}
+
+/// Initialization script injected into every page in a Browser tab.
+/// Provides:
+/// 1. Independent Shadow DOM Agent Cursor + click ripples + optional coordinate grid + element picker
+/// 2. Console/error/failed-network capture
+/// 3. `window.__teacode` RPC bridge for `exec`, `move`, `input`
+pub const BROWSER_INIT_SCRIPT: &str = r##"
+(() => {
+  if (window.__teacode) return;
+
+  const post = (obj) => {
+    try {
+      window.ipc.postMessage(JSON.stringify(obj));
+    } catch (_) {}
+  };
+
+  const formatVal = (v) => {
+    if (v === undefined) return "undefined";
+    if (v === null) return "null";
+    if (typeof v === "string") return v;
+    if (v instanceof Error) return v.stack || v.message || String(v);
+    try {
+      const s = JSON.stringify(v, null, 2);
+      return s !== undefined ? s : String(v);
+    } catch (_) {
+      return String(v);
+    }
+  };
+
+  // --- Console & Error Capture ---
+  let execCapture = null;
+  const origConsole = {
+    log: console.log.bind(console),
+    info: console.info.bind(console),
+    warn: console.warn.bind(console),
+    error: console.error.bind(console),
+  };
+
+  for (const level of ["log", "info", "warn", "error"]) {
+    console[level] = (...args) => {
+      const text = args.map(formatVal).join(" ");
+      if (execCapture) {
+        execCapture.push(`[console.${level}] ${text}`);
+      }
+      post({ type: "console_log", level, text });
+      origConsole[level](...args);
+    };
+  }
+
+  window.addEventListener("error", (ev) => {
+    const text = ev.message || (ev.error && ev.error.stack) || "Uncaught error";
+    if (execCapture) execCapture.push(`[error] ${text}`);
+    post({ type: "console_log", level: "error", text });
+  });
+
+  window.addEventListener("unhandledrejection", (ev) => {
+    const text = `Unhandled rejection: ${formatVal(ev.reason)}`;
+    if (execCapture) execCapture.push(`[error] ${text}`);
+    post({ type: "console_log", level: "error", text });
+  });
+
+  const origFetch = window.fetch ? window.fetch.bind(window) : null;
+  if (origFetch) {
+    window.fetch = async (...args) => {
+      const req = args[0];
+      const url = typeof req === "string" ? req : (req && req.url) || "";
+      const method = (args[1] && args[1].method) || (req && req.method) || "GET";
+      try {
+        const res = await origFetch(...args);
+        if (res.status >= 400) {
+          post({ type: "network_error", method, url, status: res.status });
+        }
+        return res;
+      } catch (err) {
+        post({ type: "network_error", method, url, status: 0 });
+        throw err;
+      }
+    };
+  }
+
+  // --- Shadow DOM Overlay: Independent Agent Cursor + Grid + Element Picker ---
+  let shadow = null;
+  let cursorEl = null;
+  let cursorRing = null;
+  let gridEl = null;
+  let pickerBox = null;
+  let pickerLabel = null;
+  let cursorX = 80;
+  let cursorY = 80;
+  let cursorVisible = false;
+  let pickerActive = false;
+
+  function ensureOverlay() {
+    if (shadow) return;
+    const host = document.createElement("div");
+    host.id = "__teacode_overlay_root";
+    host.style.cssText = "position:fixed;inset:0;pointer-events:none;z-index:2147483647;";
+    shadow = host.attachShadow({ mode: "closed" });
+    shadow.innerHTML = `
+      <style>
+        .cursor {
+          position: fixed;
+          top: 0; left: 0;
+          pointer-events: none;
+          transform: translate3d(-100px, -100px, 0);
+          transition: transform 90ms cubic-bezier(0.22, 1, 0.36, 1), opacity 150ms ease;
+          opacity: 0;
+          will-change: transform;
+          filter: drop-shadow(0 2px 5px rgba(0,0,0,0.45));
+        }
+        .cursor.visible { opacity: 1; }
+        .cursor.pressed svg { transform: scale(0.86); }
+        .cursor svg { transition: transform 60ms ease; display: block; }
+        .badge {
+          position: absolute;
+          left: 16px; top: 18px;
+          background: #38bdf8;
+          color: #0b1120;
+          font: 600 10px/1.2 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+          padding: 2px 5px;
+          border-radius: 4px;
+          white-space: nowrap;
+          box-shadow: 0 1px 4px rgba(0,0,0,0.35);
+        }
+        .ripple {
+          position: fixed;
+          width: 28px; height: 28px;
+          margin-left: -14px; margin-top: -14px;
+          border-radius: 50%;
+          border: 2px solid #38bdf8;
+          background: rgba(56, 189, 248, 0.22);
+          pointer-events: none;
+          opacity: 0;
+          transform: scale(0.4);
+        }
+        .ripple.pop {
+          animation: tc-ripple 380ms ease-out forwards;
+        }
+        @keyframes tc-ripple {
+          0% { opacity: 0.95; transform: scale(0.35); }
+          100% { opacity: 0; transform: scale(1.7); }
+        }
+        .grid {
+          position: fixed; inset: 0; pointer-events: none; display: none;
+          background-image:
+            linear-gradient(to right, rgba(56,189,248,0.22) 1px, transparent 1px),
+            linear-gradient(to bottom, rgba(56,189,248,0.22) 1px, transparent 1px);
+          background-size: 100px 100px;
+        }
+        .grid.on { display: block; }
+        .grid-label {
+          position: fixed;
+          font: 600 10px monospace;
+          color: #38bdf8;
+          background: rgba(11,17,32,0.72);
+          padding: 1px 3px;
+          border-radius: 2px;
+        }
+        .picker-box {
+          position: fixed; pointer-events: none; display: none;
+          border: 2px solid #a78bfa;
+          background: rgba(167, 139, 250, 0.16);
+          box-sizing: border-box;
+        }
+        .picker-label {
+          position: fixed; pointer-events: none; display: none;
+          background: #1e1b4b; color: #e0e7ff;
+          border: 1px solid #a78bfa;
+          font: 600 11px monospace;
+          padding: 2px 6px; border-radius: 4px;
+          max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        }
+      </style>
+      <div class="grid"></div>
+      <div class="picker-box"></div>
+      <div class="picker-label"></div>
+      <div class="ripple"></div>
+      <div class="cursor">
+        <svg width="20" height="22" viewBox="0 0 20 22" fill="none">
+          <path d="M2 1.5L17.5 11.2L10.4 12.6L7.2 19.5L2 1.5Z" fill="#38bdf8" stroke="#0b1120" stroke-width="1.6" stroke-linejoin="round"/>
+        </svg>
+        <div class="badge">Agent</div>
+      </div>
+    `;
+    cursorEl = shadow.querySelector(".cursor");
+    cursorRing = shadow.querySelector(".ripple");
+    gridEl = shadow.querySelector(".grid");
+    pickerBox = shadow.querySelector(".picker-box");
+    pickerLabel = shadow.querySelector(".picker-label");
+    (document.documentElement || document.body).appendChild(host);
+  }
+
+  function showCursorAt(x, y, pressed) {
+    ensureOverlay();
+    cursorX = x;
+    cursorY = y;
+    cursorVisible = true;
+    cursorEl.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+    cursorEl.classList.add("visible");
+    if (pressed === true) cursorEl.classList.add("pressed");
+    else if (pressed === false) cursorEl.classList.remove("pressed");
+  }
+
+  function triggerRipple(x, y) {
+    ensureOverlay();
+    cursorRing.style.left = `${x}px`;
+    cursorRing.style.top = `${y}px`;
+    cursorRing.classList.remove("pop");
+    void cursorRing.offsetWidth;
+    cursorRing.classList.add("pop");
+  }
+
+  function setGrid(on) {
+    ensureOverlay();
+    gridEl.innerHTML = "";
+    if (!on) {
+      gridEl.classList.remove("on");
+      return;
+    }
+    gridEl.classList.add("on");
+    for (let x = 100; x < window.innerWidth; x += 100) {
+      const l = document.createElement("div");
+      l.className = "grid-label";
+      l.style.left = `${x + 2}px`;
+      l.style.top = "2px";
+      l.textContent = String(x);
+      gridEl.appendChild(l);
+    }
+    for (let y = 100; y < window.innerHeight; y += 100) {
+      const l = document.createElement("div");
+      l.className = "grid-label";
+      l.style.left = "2px";
+      l.style.top = `${y + 2}px`;
+      l.textContent = String(y);
+      gridEl.appendChild(l);
+    }
+  }
+
+  function cssSelectorFor(el) {
+    if (!el || el.nodeType !== 1) return "";
+    if (el.id) return `#${CSS.escape(el.id)}`;
+    const parts = [];
+    let cur = el;
+    for (let depth = 0; cur && cur.nodeType === 1 && depth < 5; depth++) {
+      let part = cur.tagName.toLowerCase();
+      if (cur.id) {
+        parts.unshift(`#${CSS.escape(cur.id)}`);
+        break;
+      }
+      if (cur.classList && cur.classList.length > 0) {
+        const cls = Array.from(cur.classList).slice(0, 2).map((c) => `.${CSS.escape(c)}`).join("");
+        part += cls;
+      }
+      parts.unshift(part);
+      cur = cur.parentElement;
+    }
+    return parts.join(" > ");
+  }
+
+  function onPickerMove(e) {
+    if (!pickerActive) return;
+    ensureOverlay();
+    const el = document.elementFromPoint(e.clientX, e.clientY);
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    pickerBox.style.display = "block";
+    pickerBox.style.left = `${r.left}px`;
+    pickerBox.style.top = `${r.top}px`;
+    pickerBox.style.width = `${r.width}px`;
+    pickerBox.style.height = `${r.height}px`;
+    pickerLabel.style.display = "block";
+    pickerLabel.style.left = `${Math.max(4, r.left)}px`;
+    pickerLabel.style.top = `${Math.max(4, r.top - 24)}px`;
+    pickerLabel.textContent = `${cssSelectorFor(el)} (${Math.round(r.left)}, ${Math.round(r.top)} ${Math.round(r.width)}x${Math.round(r.height)})`;
+  }
+
+  function onPickerClick(e) {
+    if (!pickerActive) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const el = document.elementFromPoint(e.clientX, e.clientY);
+    setPicker(false);
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    post({
+      type: "element_picked",
+      selector: cssSelectorFor(el),
+      tag: el.tagName.toLowerCase(),
+      text: (el.innerText || el.textContent || "").trim().slice(0, 80),
+      x: Math.round(r.left + r.width / 2),
+      y: Math.round(r.top + r.height / 2),
+      width: Math.round(r.width),
+      height: Math.round(r.height),
+    });
+  }
+
+  function setPicker(on) {
+    pickerActive = Boolean(on);
+    ensureOverlay();
+    if (pickerActive) {
+      window.addEventListener("mousemove", onPickerMove, true);
+      window.addEventListener("click", onPickerClick, true);
+    } else {
+      window.removeEventListener("mousemove", onPickerMove, true);
+      window.removeEventListener("click", onPickerClick, true);
+      if (pickerBox) pickerBox.style.display = "none";
+      if (pickerLabel) pickerLabel.style.display = "none";
+    }
+  }
+
+  function buttonCode(name) {
+    if (name === "right") return 2;
+    if (name === "middle") return 1;
+    return 0;
+  }
+
+  function dispatchMouse(type, x, y, btnName) {
+    const target = document.elementFromPoint(x, y) || document.body || document.documentElement;
+    const btn = buttonCode(btnName || "left");
+    const init = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      clientX: x,
+      clientY: y,
+      button: btn,
+      buttons: type === "mouseup" || type === "pointerup" ? 0 : (1 << btn),
+      view: window,
+    };
+    if (type.startsWith("pointer")) {
+      target.dispatchEvent(new PointerEvent(type, { ...init, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+    } else {
+      target.dispatchEvent(new MouseEvent(type, init));
+    }
+    return target;
+  }
+
+  function sleep(ms) {
+    return new Promise((r) => setTimeout(r, ms));
+  }
+
+  function insertTextAtActive(text) {
+    const el = document.activeElement;
+    if (!el) return;
+    if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") {
+      const start = el.selectionStart ?? el.value.length;
+      const end = el.selectionEnd ?? el.value.length;
+      const next = el.value.slice(0, start) + text + el.value.slice(end);
+      const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const desc = Object.getOwnPropertyDescriptor(proto, "value");
+      if (desc && desc.set) desc.set.call(el, next);
+      else el.value = next;
+      try { el.setSelectionRange(start + text.length, start + text.length); } catch (_) {}
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    } else if (el.isContentEditable) {
+      document.execCommand("insertText", false, text);
+    }
+  }
+
+  function dispatchKey(keySpec) {
+    const parts = String(keySpec).split("+");
+    const rawKey = parts.pop() || "";
+    const mods = new Set(parts.map((p) => p.toLowerCase()));
+    const keyMap = { enter: "Enter", esc: "Escape", escape: "Escape", tab: "Tab", space: " ", backspace: "Backspace", delete: "Delete", up: "ArrowUp", down: "ArrowDown", left: "ArrowLeft", right: "ArrowRight" };
+    const key = keyMap[rawKey.toLowerCase()] || rawKey;
+    const el = document.activeElement || document.body || document.documentElement;
+    const init = {
+      key,
+      bubbles: true,
+      cancelable: true,
+      ctrlKey: mods.has("ctrl") || mods.has("control"),
+      shiftKey: mods.has("shift"),
+      altKey: mods.has("alt"),
+      metaKey: mods.has("meta") || mods.has("cmd"),
+    };
+    const kd = new KeyboardEvent("keydown", init);
+    el.dispatchEvent(kd);
+    if (key === "Backspace" && (el.tagName === "INPUT" || el.tagName === "TEXTAREA")) {
+      const s = el.selectionStart ?? el.value.length;
+      const e = el.selectionEnd ?? el.value.length;
+      if (s !== e || s > 0) {
+        const next = s !== e ? el.value.slice(0, s) + el.value.slice(e) : el.value.slice(0, s - 1) + el.value.slice(e);
+        el.value = next;
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    } else if (key === "Enter" && el.form && el.tagName === "INPUT") {
+      if (typeof el.form.requestSubmit === "function") el.form.requestSubmit();
+      else el.form.submit();
+    }
+    el.dispatchEvent(new KeyboardEvent("keyup", init));
+  }
+
+  window.__teacode = {
+    setGrid,
+    setPicker,
+    async exec(reqId, code) {
+      const captured = [];
+      const prev = execCapture;
+      execCapture = captured;
+      try {
+        let fn;
+        try {
+          fn = new Function(`return (async () => { return (${code}); })();`);
+        } catch (_) {
+          fn = new Function(`return (async () => {\n${code}\n})();`);
+        }
+        const val = await fn();
+        execCapture = prev;
+        post({
+          type: "exec_result",
+          req_id: reqId,
+          ok: true,
+          value: formatVal(val),
+          console: captured,
+        });
+      } catch (err) {
+        execCapture = prev;
+        post({
+          type: "exec_result",
+          req_id: reqId,
+          ok: false,
+          value: "",
+          console: captured,
+          error: formatVal(err),
+        });
+      }
+    },
+    move(reqId, opts) {
+      try {
+        let x = opts.x;
+        let y = opts.y;
+        if (opts.selector) {
+          const el = document.querySelector(opts.selector);
+          if (!el) {
+            post({ type: "move_result", req_id: reqId, ok: false, error: `Selector not found: ${opts.selector}` });
+            return;
+          }
+          el.scrollIntoView({ block: "nearest", inline: "nearest" });
+          const r = el.getBoundingClientRect();
+          x = Math.round(r.left + r.width / 2);
+          y = Math.round(r.top + r.height / 2);
+        }
+        showCursorAt(x, y, false);
+        dispatchMouse("pointermove", x, y, "left");
+        dispatchMouse("mousemove", x, y, "left");
+        dispatchMouse("mouseover", x, y, "left");
+        post({ type: "move_result", req_id: reqId, ok: true, x, y });
+      } catch (err) {
+        post({ type: "move_result", req_id: reqId, ok: false, error: formatVal(err) });
+      }
+    },
+    async input(reqId, actions) {
+      try {
+        let count = 0;
+        for (const act of actions || []) {
+          count++;
+          const x = typeof act.x === "number" ? act.x : cursorX;
+          const y = typeof act.y === "number" ? act.y : cursorY;
+          const btn = act.button || "left";
+          if (act.kind === "move") {
+            showCursorAt(x, y);
+            dispatchMouse("pointermove", x, y, btn);
+            dispatchMouse("mousemove", x, y, btn);
+          } else if (act.kind === "down") {
+            showCursorAt(x, y, true);
+            triggerRipple(x, y);
+            const t = dispatchMouse("pointerdown", x, y, btn);
+            dispatchMouse("mousedown", x, y, btn);
+            if (t && typeof t.focus === "function") t.focus();
+          } else if (act.kind === "up") {
+            showCursorAt(x, y, false);
+            dispatchMouse("pointerup", x, y, btn);
+            dispatchMouse("mouseup", x, y, btn);
+          } else if (act.kind === "click") {
+            showCursorAt(x, y, true);
+            triggerRipple(x, y);
+            const t = dispatchMouse("pointerdown", x, y, btn);
+            dispatchMouse("mousedown", x, y, btn);
+            if (t && typeof t.focus === "function") t.focus();
+            await sleep(typeof act.holdMs === "number" && act.holdMs > 0 ? act.holdMs : 30);
+            showCursorAt(x, y, false);
+            dispatchMouse("pointerup", x, y, btn);
+            dispatchMouse("mouseup", x, y, btn);
+            if (btn === "right") {
+              dispatchMouse("contextmenu", x, y, btn);
+            } else {
+              dispatchMouse("click", x, y, btn);
+            }
+          } else if (act.kind === "type") {
+            insertTextAtActive(act.text || "");
+          } else if (act.kind === "key") {
+            dispatchKey(act.key || "");
+          } else if (act.kind === "scroll") {
+            window.scrollBy(act.dx || 0, act.dy || 0);
+          } else if (act.kind === "wait") {
+            await sleep(typeof act.ms === "number" ? act.ms : 100);
+          }
+        }
+        post({
+          type: "input_result",
+          req_id: reqId,
+          ok: true,
+          summary: `Executed ${count} input action${count === 1 ? "" : "s"} at (${Math.round(cursorX)}, ${Math.round(cursorY)})`,
+        });
+      } catch (err) {
+        post({ type: "input_result", req_id: reqId, ok: false, error: formatVal(err) });
+      }
+    },
+  };
+
+  const reportLoaded = () => {
+    post({
+      type: "page_loaded",
+      url: location.href,
+      title: document.title || location.hostname || "Browser",
+      width: window.innerWidth,
+      height: window.innerHeight,
+    });
+  };
+
+  window.addEventListener("load", reportLoaded);
+  if (document.readyState === "complete") {
+    setTimeout(reportLoaded, 0);
+  }
+})();
+"##;
