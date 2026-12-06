@@ -43,7 +43,7 @@ use crate::prompt_link::{default_text, find_colors, insert_swatches, Rgba8};
 use crate::protocol::{
     BrowserTabInfo, CacheStats, ChatSection, DaemonEvent, MacroInfo, MediaAttachment, MediaKind,
     Mention, ModelInfo, ReasoningLevel, SessionDetail, SessionSummary, SubagentDetail, ToolRunInfo,
-    TurnInfo, UsageLimit, UserMessage,
+    GitStatus, TurnInfo, UsageLimit, UserMessage,
 };
 use crate::rpc::{DaemonClient, RpcInbox};
 use crate::selection::{drag_tracker, SelectableText, SelectionModel, SharedSelection, SpanStyle};
@@ -64,9 +64,11 @@ use crate::util::{
 };
 use crate::widgets::{div, drag_anchored, scrollbar, smooth_scroll, tooltip, ScrollbarState, SmoothScroll, StatefulHoverDiv};
 
+mod git_switcher;
 mod titlebar;
 mod workspace;
 
+use git_switcher::GitPicker;
 use titlebar::{drag_region, TITLE_BAR_H};
 pub(crate) use titlebar::CUSTOM_CHROME;
 use workspace::{ConvScroll, DropHint, TileMotion, Tiling};
@@ -460,6 +462,14 @@ pub struct TeaCodeApp {
     cwd_picker: Option<CwdPicker>,
     cwd_history: CwdHistory,
     active_cwd: Option<String>,
+    /// Repo status of `active_cwd` (branch switcher); `None` until the daemon answers.
+    git_status: Option<GitStatus>,
+    /// Normalized cwd of the last `git.status` request, to skip repeats.
+    git_status_key: Option<String>,
+    git_input: Entity<TextInput>,
+    git_picker: Option<GitPicker>,
+    /// Label of the git operation in flight, e.g. "Creating worktree".
+    git_busy: Option<String>,
     mention_overrides: HashMap<String, (String, ReasoningLevel)>,
 
     focus_handle: FocusHandle,
@@ -521,6 +531,7 @@ impl TeaCodeApp {
         });
         let terminal_input = cx.new(|cx| TextInput::new("Run command…", false, cx));
         let cwd_input = cx.new(|cx| TextInput::new("Type path (e.g. ~/projects) or browse…", false, cx));
+        let git_input = cx.new(|cx| TextInput::new("Filter branches, or name a new one…", false, cx));
 
         cx.subscribe(&search_input, |this, input, ev, cx| match ev {
             TextInputEvent::Changed(q) | TextInputEvent::Submit(q) => {
@@ -588,6 +599,16 @@ impl TeaCodeApp {
             }
             TextInputEvent::ContextMenu(pos) => this.open_input_menu(input, *pos, cx),
             _ => {}
+        })
+        .detach();
+
+        cx.subscribe(&git_input, |this, input, ev, cx| match ev {
+            TextInputEvent::ContextMenu(pos) => this.open_input_menu(input, *pos, cx),
+            TextInputEvent::Changed(_) => {
+                this.reset_git_highlight(cx);
+                cx.notify();
+            }
+            _ => cx.notify(),
         })
         .detach();
 
@@ -661,6 +682,11 @@ impl TeaCodeApp {
             cwd_picker: None,
             cwd_history: CwdHistory::load(),
             active_cwd: None,
+            git_status: None,
+            git_status_key: None,
+            git_input,
+            git_picker: None,
+            git_busy: None,
             mention_overrides: HashMap::new(),
             focus_handle,
             selection,
@@ -838,6 +864,14 @@ impl TeaCodeApp {
             }
             cx.stop_propagation();
             cx.notify();
+            return;
+        }
+
+        if self.git_picker.is_some() {
+            let m = &ev.keystroke.modifiers;
+            if self.git_picker_key(key, m.control || m.platform, window, cx) {
+                cx.stop_propagation();
+            }
             return;
         }
 
@@ -1085,6 +1119,9 @@ impl TeaCodeApp {
                 self.status_error = None;
                 self.client.call("models.list", "models.list", json!({}));
                 self.refresh_macros();
+                self.git_status_key = None;
+                self.git_busy = None;
+                self.refresh_git_status(true);
                 self.client.call("session.list", "session.list", json!({}));
             }
             RpcInbox::Disconnected(reason) => {
@@ -1097,6 +1134,9 @@ impl TeaCodeApp {
                 for live in self.live_sessions.values_mut() {
                     live.awaiting_reply = false;
                 }
+            }
+            RpcInbox::Response { tag, result } if tag.starts_with("git.") => {
+                self.handle_git_response(&tag, result, cx);
             }
             RpcInbox::Response { tag, result } => match result {
                 Ok(val) => match tag.as_str() {
@@ -1665,6 +1705,10 @@ impl TeaCodeApp {
                 subagent_id,
                 ..
             } => {
+                // The agent may have committed or switched branches.
+                if subagent_id.is_none() && self.is_active(&session_id) {
+                    self.refresh_git_status(true);
+                }
                 let key = Self::live_key(&session_id, subagent_id.as_deref());
                 let (live_started_at, live_elapsed_ms, live_tokens, live_usage_pct, live_usage_lbl) =
                     if let Some(live) = self.live_sessions.get_mut(&key) {
@@ -2661,6 +2705,7 @@ impl TeaCodeApp {
             self.cwd_history.record(p);
         }
         self.active_cwd = next.clone();
+        self.refresh_git_status(false);
         if self.cwd_picker.is_none() {
             let val = next.as_deref().unwrap_or("");
             if self.cwd_input.read(cx).value() != val {
@@ -2694,6 +2739,7 @@ impl TeaCodeApp {
             );
         }
         self.refresh_macros();
+        self.refresh_git_status(false);
         self.cwd_picker = None;
         cx.notify();
     }
@@ -2703,6 +2749,7 @@ impl TeaCodeApp {
         self.context_menu = None;
         let current = self.active_cwd.as_deref().unwrap_or("");
         self.cwd_input.update(cx, |i, cx| i.set_value(current, cx));
+        self.git_picker = None;
         self.cwd_picker = Some(CwdPicker { anchor, highlighted: 0 });
         let h = self.cwd_input.read(cx).focus_handle.clone();
         h.focus(window, cx);
@@ -3136,7 +3183,8 @@ impl TeaCodeApp {
             || self.lightbox.is_some()
             || self.confirm_delete.is_some()
             || self.picker.is_some()
-            || self.cwd_picker.is_some();
+            || self.cwd_picker.is_some()
+            || self.git_picker.is_some();
         for b in &self.browsers {
             // Webviews are native windows painted over ours: hide them while a tab
             // is dragged so the drop blueprint can be seen.
@@ -8042,6 +8090,7 @@ impl TeaCodeApp {
                                         )
                                     })
                             })
+                            .children(self.render_git_chip(cx))
                             .when(mentions.is_empty(), |d| {
                                 d.children(default_model.map(|name| {
                                     div()
@@ -8347,7 +8396,7 @@ impl TeaCodeApp {
                                     .justify_between()
                                     .text_size(px(10.5))
                                     .text_color(colors::TEXT_MUTED())
-                                    .child("↑↓ navigate · Tab complete · Enter select")
+                                    .child("Tab complete")
                                     .when(self.active_cwd.is_some(), |d| {
                                         d.child(
                                             div()
@@ -9792,6 +9841,7 @@ impl Render for TeaCodeApp {
         let picker = self.render_picker(cx);
         let macro_picker = self.render_macro_picker(cx);
         let cwd_picker = self.render_cwd_picker(cx);
+        let git_picker = self.render_git_picker(cx);
         let prompt_bubble = self.render_prompt_bubble(cx);
         let color_bubble = self.render_color_bubble(cx);
         let lightbox = self.render_lightbox(window, cx);
@@ -9880,6 +9930,7 @@ impl Render for TeaCodeApp {
             .children(picker)
             .children(macro_picker)
             .children(cwd_picker)
+            .children(git_picker)
             .children(prompt_bubble)
             .children(color_bubble)
             .children(lightbox)

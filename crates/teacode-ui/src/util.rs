@@ -646,8 +646,57 @@ pub fn is_existing_dir(raw: &str) -> bool {
     Path::new(&p).is_dir()
 }
 
+/// Turns free text into something `git check-ref-format --branch` accepts:
+/// whitespace becomes `-`, forbidden characters and sequences are dropped.
+/// "Fix login page!" becomes "Fix-login-page!". Returns "" when nothing is left.
+pub fn sanitize_branch_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.trim().chars() {
+        if c.is_whitespace() {
+            if !out.ends_with('-') {
+                out.push('-');
+            }
+        } else if c.is_control() || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\') {
+            continue;
+        } else {
+            out.push(c);
+        }
+    }
+    loop {
+        let before = out.len();
+        out = out.replace("..", ".").replace("//", "/").replace("@{", "{").replace("/.", "/");
+        if out.len() == before {
+            break;
+        }
+    }
+    let mut parts: Vec<String> = out
+        .split('/')
+        .map(|p| p.trim_start_matches(['.', '-']).trim_end_matches(['.', '-']).to_string())
+        .map(|p| p.strip_suffix(".lock").map(str::to_string).unwrap_or(p))
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.len() == 1 && parts[0] == "@" {
+        parts.clear();
+    }
+    parts.join("/")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sanitize_branch_name_cases() {
+        use super::sanitize_branch_name as b;
+        assert_eq!(b("feat/login"), "feat/login");
+        assert_eq!(b("  Fix login page  "), "Fix-login-page");
+        assert_eq!(b("a  b"), "a-b");
+        assert_eq!(b("x..y"), "x.y");
+        assert_eq!(b("/lead//trail/"), "lead/trail");
+        assert_eq!(b(".hidden/-dash/name.lock"), "hidden/dash/name");
+        assert_eq!(b("what? *now*: ~^["), "what-now");
+        assert_eq!(b("@"), "");
+        assert_eq!(b("   "), "");
+    }
+
     use super::*;
     use crate::protocol::ReasoningLevel;
 

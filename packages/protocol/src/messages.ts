@@ -378,6 +378,29 @@ export const RpcMethods = {
     sessionId: z.string().optional(),
     cwd: z.string().optional(),
   }),
+  "git.status": z.object({
+    cwd: z.string().nullable().optional(),
+  }),
+  "git.switch": z.object({
+    cwd: z.string().nullable().optional(),
+    branch: z.string(),
+  }),
+  "git.createBranch": z.object({
+    cwd: z.string().nullable().optional(),
+    branch: z.string(),
+    base: z.string().nullable().optional(),
+  }),
+  "git.createWorktree": z.object({
+    cwd: z.string().nullable().optional(),
+    branch: z.string(),
+    base: z.string().nullable().optional(),
+    path: z.string().nullable().optional(),
+  }),
+  "git.removeWorktree": z.object({
+    cwd: z.string().nullable().optional(),
+    path: z.string(),
+    force: z.boolean().optional(),
+  }),
   "compaction.run": z.object({
     sessionId: z.string(),
     instructions: z.string().optional(),
