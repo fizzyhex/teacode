@@ -7430,6 +7430,7 @@ name = "teacode-ui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "embed-resource",
  "futures-util",
  "gpui-kit",
  "gpui-webview",

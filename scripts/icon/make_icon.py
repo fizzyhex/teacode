@@ -119,6 +119,15 @@ def bez(p0, p1, p2, p3, n=40):
     return pts
 
 
+def closed_beziers(segments, n=44):
+    """Concatenate a closed loop of cubic Bezier segments [(p0, p1, p2, p3), ...]."""
+    pts = []
+    for i, (p0, p1, p2, p3) in enumerate(segments):
+        seg = bez(p0, p1, p2, p3, n)
+        pts.extend(seg if i == 0 else seg[1:])
+    return pts
+
+
 def wavy(p0, p1, amp, seed, n=48):
     """A hand-cut line: p0 to p1 with a few overlapping wobbles across it."""
     (x0, y0), (x1, y1) = p0, p1
@@ -248,24 +257,46 @@ def draw_cup(c, detail, steam_color):
     c.paint(mul(c.ellipse(CX + 4, BOT + 4, BRX + 10, BRY + 6), top), "#000000", 0.22)
 
     # --- handle (behind the cup) ---
-    # A rounded loop turned a little toward us, so the inside of its outer arm
-    # shows as a band down the left of the hole.
-    outer = c.ellipse(262, 540, 92, 108)
-    hole = c.ellipse(282, 540, 40, 64)
-    floor = c.ellipse(272, 540, 50, 70)      # where the face turns into the hole
+    # A hand-pulled stoneware ear-handle: arches gently off the upper wall into
+    # a fuller shoulder, swells widest above mid-height, and tapers as it sweeps
+    # inward to tuck cleanly into the cup's lower wall.
+    outer = c.poly(closed_beziers([
+        ((318, 444), (274, 424), (210, 424), (182, 464)),
+        ((182, 464), (156, 502), (170, 562), (212, 602)),
+        ((212, 602), (246, 634), (288, 646), (344, 634)),
+        ((344, 634), (336, 570), (326, 506), (318, 444)),
+    ]))
+    hole = c.poly(closed_beziers([
+        ((312, 480), (282, 462), (238, 464), (222, 492)),
+        ((222, 492), (208, 518), (222, 558), (254, 582)),
+        ((254, 582), (278, 600), (304, 608), (332, 604)),
+        ((332, 604), (324, 562), (318, 520), (312, 480)),
+    ]))
+    floor = c.poly(closed_beziers([  # where the face turns into the hole
+        ((314, 474), (278, 454), (228, 456), (210, 488)),
+        ((210, 488), (194, 518), (210, 564), (246, 591)),
+        ((246, 591), (272, 610), (302, 616), (335, 610)),
+        ((335, 610), (326, 564), (320, 518), (314, 474)),
+    ]))
     loop = sub(outer, hole)
     inner_wall = sub(floor, hole)
     hface = sub(loop, inner_wall)
     c.paint(loop, GLAZE["base"])
-    c.paint(sub(outer, c.ellipse(262, 548, 92, 106)), GLAZE["light"])          # top of the upper arm
-    # The inner wall faces away from the light; its lower end catches a little.
+    # Upper shoulder & crest lit plane (light from upper-left).
+    c.paint(mul(hface, sub(outer, ImageChops.offset(outer, int(5 * c.k), int(12 * c.k)))), GLAZE["light"])
+    c.paint(mul(hface, c.poly([(140, 400), (340, 400)] + wavy((340, 505), (140, 535), 6, 21))), GLAZE["light"], 0.4)
+    # The inner wall faces away from the light; its lower end catches a little bounce light.
     c.paint(inner_wall, GLAZE["shade"])
-    c.paint(mul(inner_wall, c.poly([(150, 380), (360, 380)] + wavy((360, 508), (150, 500), 6, 13))), GLAZE["deep"])
-    c.paint(mul(inner_wall, c.poly(wavy((150, 588), (360, 596), 6, 14) + [(360, 700), (150, 700)])), GLAZE["light"])
-    # The face rolls away from the light along its lower outer edge.
-    c.paint(mul(hface, sub(outer, c.ellipse(270, 532, 88, 104)),
-                c.poly(wavy((150, 470), (340, 660), 8, 15) + [(150, 700)])), GLAZE["shade"])
-    c.paint(mul(hface, stroke(c, arc(262, 540, 68, 88, 145, 255, 40), 3, 9)), GLAZE["spec"], 0.9)
+    c.paint(mul(inner_wall, c.poly([(150, 380), (360, 380)] + wavy((360, 508), (150, 498), 6, 13))), GLAZE["deep"])
+    c.paint(mul(inner_wall, c.poly(wavy((150, 576), (360, 588), 6, 14) + [(360, 700), (150, 700)])), GLAZE["light"], 0.8)
+    # The face rolls away from the light along its lower outer sweep and underside tuck.
+    c.paint(mul(hface, sub(outer, ImageChops.offset(outer, int(9 * c.k), int(-11 * c.k))),
+                c.poly(wavy((150, 490), (345, 646), 7, 15) + [(150, 700)])), GLAZE["shade"])
+    c.paint(mul(hface, sub(outer, ImageChops.offset(outer, int(4 * c.k), int(-16 * c.k))),
+                c.poly([(180, 592), (350, 592), (350, 680), (180, 680)])), GLAZE["deep"], 0.65)
+    # Glazed specular ridge hugging the upper-left crest.
+    c.paint(mul(hface, stroke(c, bez((284, 443), (238, 432), (192, 446), (179, 490), 40), 3, 8.0)), GLAZE["spec"], 0.92)
+    c.paint(mul(hface, stroke(c, bez((179, 490), (173, 512), (179, 536), (191, 558), 24), 6.5, 1.2)), GLAZE["spec"], 0.72)
 
     # --- cup ---
     outline = (arc(CX, TOP, TRX, TRY, 180, 360) + RIGHT_SIDE + arc(CX, BOT, BRX, BRY, 0, 180) + LEFT_SIDE[::-1])

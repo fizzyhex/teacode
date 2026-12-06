@@ -64,6 +64,7 @@ use crate::util::{
     parse_rfc3339, relative_time, search_picker_entries, strip_ansi, unique_aliases, CwdHistory,
     PickerEntry,
 };
+use crate::visual::{format_chart_value, resolve_visual_spec, InlineVisual};
 use crate::widgets::{div, drag_anchored, scrollbar, smooth_scroll, tooltip, ScrollbarState, SmoothScroll, StatefulHoverDiv};
 
 mod providers;
@@ -82,8 +83,67 @@ const GROUP_TERMINAL: u8 = 2;
 const CHAT_MAX_W: f32 = 880.0;
 const SIDEBAR_W: f32 = 260.0;
 const TAB_FALL: Duration = Duration::from_millis(260);
-const MENU_IN: Duration = Duration::from_millis(160);
-const MENU_OUT: Duration = Duration::from_millis(130);
+pub(crate) const MENU_IN: Duration = Duration::from_millis(160);
+pub(crate) const MENU_OUT: Duration = Duration::from_millis(130);
+
+/// Remembers the last rendered state of a floating surface so that when it
+/// closes (or is replaced by a freshly opened one), the outgoing surface
+/// lingers for `MENU_OUT` while fading back out.
+pub(crate) struct PopoverTrack<T> {
+    snapshot: Option<(Instant, T)>,
+    closing: Option<(T, Instant)>,
+}
+
+impl<T> Default for PopoverTrack<T> {
+    fn default() -> Self {
+        Self { snapshot: None, closing: None }
+    }
+}
+
+impl<T> PopoverTrack<T> {
+    /// Syncs with the currently open surface (if any). Call once per frame
+    /// before rendering.
+    pub(crate) fn sync(&mut self, current: Option<(Instant, T)>) {
+        let open_stamp = current.as_ref().map(|(at, _)| *at);
+        if let Some((prev_stamp, prev)) = self.snapshot.take() {
+            if open_stamp != Some(prev_stamp) {
+                self.closing = Some((prev, Instant::now()));
+            }
+        }
+        self.snapshot = current;
+        if self.closing.as_ref().is_some_and(|(_, at)| at.elapsed() >= MENU_OUT) {
+            self.closing = None;
+        }
+    }
+
+    /// Returns the outgoing surface and its current `presence` (1→0), if one
+    /// is still fading out, and marks `motion_live` for another frame.
+    pub(crate) fn closing(&self, motion_live: &std::cell::Cell<bool>) -> Option<(&T, f32)> {
+        let (item, at) = self.closing.as_ref()?;
+        let t = (at.elapsed().as_secs_f32() / MENU_OUT.as_secs_f32()).min(1.0);
+        motion_live.set(true);
+        Some((item, 1.0 - t))
+    }
+}
+
+pub(crate) fn popover_open_presence(opened_at: Instant, motion_live: &std::cell::Cell<bool>) -> f32 {
+    let t = opened_at.elapsed().as_secs_f32() / MENU_IN.as_secs_f32();
+    if t < 1.0 {
+        motion_live.set(true);
+    }
+    ease_out(t)
+}
+
+pub(crate) fn popover_shadow(presence: f32) -> Vec<gpui::BoxShadow> {
+    float_shadow()
+        .into_iter()
+        .map(|mut sh| {
+            sh.color.a *= presence;
+            sh.offset.y *= 0.4 + 0.6 * presence;
+            sh
+        })
+        .collect()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ActiveTab {
@@ -139,7 +199,9 @@ struct CodeBlockRun {
     run_id: String,
 }
 
+#[derive(Clone)]
 struct ImageLightbox {
+    opened_at: Instant,
     path: PathBuf,
     title: String,
     kind: MediaKind,
@@ -351,6 +413,7 @@ pub(crate) struct ContextMenu {
     is_new_tab: bool,
 }
 
+#[derive(Clone)]
 enum PickerMode {
     /// Typing `@query` in the composer; choosing replaces `range`.
     Insert { range: Range<usize> },
@@ -358,23 +421,43 @@ enum PickerMode {
     Edit { range: Option<Range<usize>>, alias: String },
 }
 
+#[derive(Clone)]
 struct ModelPicker {
+    opened_at: Instant,
     mode: PickerMode,
     query: String,
     highlighted: usize,
     anchor: Point<Pixels>,
 }
 
+#[derive(Clone)]
 struct MacroPicker {
+    opened_at: Instant,
     range: Range<usize>,
     query: String,
     highlighted: usize,
     anchor: Point<Pixels>,
 }
 
+#[derive(Clone)]
 struct CwdPicker {
+    opened_at: Instant,
     anchor: Point<Pixels>,
     highlighted: usize,
+}
+
+#[derive(Clone)]
+struct CwdPickerSnapshot {
+    picker: CwdPicker,
+    query: String,
+    entries: Vec<CwdSuggestionItem>,
+}
+
+#[derive(Clone)]
+struct ConfirmDelete {
+    opened_at: Instant,
+    session_id: String,
+    title: String,
 }
 
 #[derive(Clone)]
@@ -484,6 +567,7 @@ pub struct TeaCodeApp {
     svg_cancel_tokens: RefCell<HashMap<PathBuf, Arc<AtomicBool>>>,
     paused_animations: std::collections::HashSet<String>,
     dismissed_link_embeds: std::collections::HashSet<String>,
+    visual_tabs: HashMap<String, usize>,
     pub(crate) context_menu: Option<ContextMenu>,
     pub(crate) prompt_bubble: Option<PromptBubbleState>,
     pub(crate) staged_trays: HashMap<String, StagedResponseTray>,
@@ -494,7 +578,7 @@ pub struct TeaCodeApp {
     macro_picker: Option<MacroPicker>,
     macro_picker_dismissed_at: Option<usize>,
     pending_macros: Option<Vec<MacroInfo>>,
-    confirm_delete: Option<String>,
+    confirm_delete: Option<ConfirmDelete>,
     lightbox: Option<ImageLightbox>,
     window_title: String,
     did_initial_focus: bool,
@@ -507,13 +591,19 @@ pub struct TeaCodeApp {
     /// drawn, so it eases in once and stays put afterwards.
     entrance_seen: RefCell<HashMap<String, Instant>>,
     /// Set during render when anything is mid-transition and needs another frame.
-    motion_live: std::cell::Cell<bool>,
+    pub(crate) motion_live: std::cell::Cell<bool>,
     tab_order: RefCell<Vec<String>>,
     ghost_tabs: Vec<GhostTab>,
     /// Files dragged in from outside: the teabag overlay's state.
     file_drop: Option<TeabagPhase>,
-    menu_snapshot: Option<ContextMenu>,
-    menu_closing: Option<(ContextMenu, Instant)>,
+    menu_track: PopoverTrack<ContextMenu>,
+    picker_track: PopoverTrack<ModelPicker>,
+    macro_picker_track: PopoverTrack<MacroPicker>,
+    cwd_picker_track: PopoverTrack<CwdPickerSnapshot>,
+    pub(crate) prompt_bubble_track: PopoverTrack<PromptBubbleState>,
+    pub(crate) color_bubble_track: PopoverTrack<ColorBubbleState>,
+    confirm_track: PopoverTrack<ConfirmDelete>,
+    lightbox_track: PopoverTrack<ImageLightbox>,
     /// The composer's leaf glow: lit while there's a draft or a reply is pending.
     composer_glow: std::cell::Cell<Fade>,
 }
@@ -557,6 +647,7 @@ impl TeaCodeApp {
             }
             TextInputEvent::MentionClicked { range, alias, anchor } => {
                 this.picker = Some(ModelPicker {
+                    opened_at: Instant::now(),
                     mode: PickerMode::Edit { range: Some(range.clone()), alias: alias.clone() },
                     query: String::new(),
                     highlighted: this.current_model_index(alias).unwrap_or(0),
@@ -688,6 +779,7 @@ impl TeaCodeApp {
             svg_cancel_tokens: RefCell::new(HashMap::new()),
             paused_animations: std::collections::HashSet::new(),
             dismissed_link_embeds: std::collections::HashSet::new(),
+            visual_tabs: HashMap::new(),
             context_menu: None,
             prompt_bubble: None,
             staged_trays: HashMap::new(),
@@ -708,8 +800,14 @@ impl TeaCodeApp {
             tab_order: RefCell::new(Vec::new()),
             ghost_tabs: Vec::new(),
             file_drop: None,
-            menu_snapshot: None,
-            menu_closing: None,
+            menu_track: PopoverTrack::default(),
+            picker_track: PopoverTrack::default(),
+            macro_picker_track: PopoverTrack::default(),
+            cwd_picker_track: PopoverTrack::default(),
+            prompt_bubble_track: PopoverTrack::default(),
+            color_bubble_track: PopoverTrack::default(),
+            confirm_track: PopoverTrack::default(),
+            lightbox_track: PopoverTrack::default(),
             composer_glow: std::cell::Cell::new(Fade::new(Duration::from_millis(320), Duration::from_millis(900))),
             window_title: String::new(),
             did_initial_focus: false,
@@ -765,10 +863,10 @@ impl TeaCodeApp {
     fn on_capture_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = ev.keystroke.key.as_str();
 
-        if let Some(id) = self.confirm_delete.clone() {
+        if let Some(confirm) = self.confirm_delete.clone() {
             match key {
                 "escape" => self.confirm_delete = None,
-                "enter" => self.delete_session(id, cx),
+                "enter" => self.delete_session(confirm.session_id, cx),
                 _ => return,
             }
             cx.stop_propagation();
@@ -2552,7 +2650,14 @@ impl TeaCodeApp {
                     .or(self.picker.as_ref().map(|p| p.anchor))
                     .unwrap_or(point(px(280.), px(780.)));
                 let keep = self.picker.as_ref().filter(|p| p.query == query).map(|p| p.highlighted);
+                let opened_at = self
+                    .picker
+                    .as_ref()
+                    .filter(|p| matches!(&p.mode, PickerMode::Insert { range: r } if r.start == range.start))
+                    .map(|p| p.opened_at)
+                    .unwrap_or_else(Instant::now);
                 self.picker = Some(ModelPicker {
+                    opened_at,
                     mode: PickerMode::Insert { range },
                     query,
                     highlighted: keep.unwrap_or(0),
@@ -2575,7 +2680,14 @@ impl TeaCodeApp {
                     .or(self.macro_picker.as_ref().map(|p| p.anchor))
                     .unwrap_or(point(px(280.), px(780.)));
                 let keep = self.macro_picker.as_ref().filter(|p| p.query == query).map(|p| p.highlighted);
+                let opened_at = self
+                    .macro_picker
+                    .as_ref()
+                    .filter(|p| p.range.start == range.start)
+                    .map(|p| p.opened_at)
+                    .unwrap_or_else(Instant::now);
                 self.macro_picker = Some(MacroPicker {
+                    opened_at,
                     range,
                     query,
                     highlighted: keep.unwrap_or(0),
@@ -2679,6 +2791,7 @@ impl TeaCodeApp {
             .find(|(_, a)| a.eq_ignore_ascii_case(&alias))
             .map(|(r, _)| r);
         self.picker = Some(ModelPicker {
+            opened_at: Instant::now(),
             highlighted: self.current_model_index(&alias).unwrap_or(0),
             mode: PickerMode::Edit { range, alias },
             query: String::new(),
@@ -2752,7 +2865,7 @@ impl TeaCodeApp {
         self.context_menu = None;
         let current = self.active_cwd.as_deref().unwrap_or("");
         self.cwd_input.update(cx, |i, cx| i.set_value(current, cx));
-        self.cwd_picker = Some(CwdPicker { anchor, highlighted: 0 });
+        self.cwd_picker = Some(CwdPicker { opened_at: Instant::now(), anchor, highlighted: 0 });
         let h = self.cwd_input.read(cx).focus_handle.clone();
         h.focus(window, cx);
         cx.notify();
@@ -3004,7 +3117,7 @@ impl TeaCodeApp {
             MenuAction::InsertMention => self.begin_mention(window, cx),
             MenuAction::OpenSession(id) => self.select_session(id, cx),
             MenuAction::CloseSubagentTab(sub_id) => self.close_subagent_tab(sub_id, cx),
-            MenuAction::DeleteSession(id) => self.confirm_delete = Some(id),
+            MenuAction::DeleteSession(id) => self.open_confirm_delete(id),
             MenuAction::NewSession => self.create_session(cx),
             MenuAction::NewTerminalTab => self.open_new_terminal_tab(cx),
             MenuAction::NewBrowserTab => self.queue_new_browser_tab(None, None, None, false, true, cx),
@@ -4374,6 +4487,7 @@ impl TeaCodeApp {
         self.context_menu = None;
         self.picker = None;
         self.lightbox = Some(ImageLightbox {
+            opened_at: Instant::now(),
             path,
             title,
             kind,
@@ -4673,6 +4787,7 @@ impl TeaCodeApp {
                         .into_any_element()
                 }
                 MdBlock::CodeBlock { lang, code } => self.render_code_block(session_id, key.clone(), group, lang, code, cx),
+                MdBlock::Visual { spec } => self.render_visual_block(session_id, section_path, key.clone(), group, spec, cx),
                 MdBlock::Image { alt, src } => self.render_markdown_image(session_id, section_path, &key, alt, src, None, cx),
                 MdBlock::Svg { code } => self.render_inline_svg(&key, code, cx),
                 MdBlock::Paragraph { spans } => {
@@ -4853,6 +4968,711 @@ impl TeaCodeApp {
         })
         .detach();
         fallback_img
+    }
+
+    fn render_visual_image(
+        &self,
+        id: SharedString,
+        src: &str,
+        title: String,
+        cwd: Option<&str>,
+        section_path: &str,
+        max_h_px: f32,
+        fixed_square: Option<f32>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let resolved = resolve_markdown_media_path_for_section(src, cwd, Some(section_path));
+        let Some(path) = resolved.filter(|p| p.is_file()) else {
+            return div()
+                .px(px(10.0))
+                .py(px(14.0))
+                .rounded(px(6.0))
+                .bg(colors::BG_VOID())
+                .border_1()
+                .border_color(colors::BORDER_SUBTLE())
+                .text_size(px(11.0))
+                .text_color(colors::TEXT_MUTED())
+                .child(format!("Missing image: {src}"))
+                .into_any_element();
+        };
+
+        let animated = self.animated_svg_for_path(&path, cx);
+        let img_el: AnyElement = if let Some(render_img) = animated {
+            let mut el = img(render_img).id(id.clone()).object_fit(ObjectFit::Contain);
+            if let Some(sz) = fixed_square {
+                el = el.size(px(sz));
+            } else {
+                el = el.max_w_full().max_h(px(max_h_px));
+            }
+            el.into_any_element()
+        } else {
+            let mut el = img(path.clone())
+                .id(id.clone())
+                .object_fit(ObjectFit::Contain)
+                .with_fallback(|| {
+                    div()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .text_size(px(11.0))
+                        .text_color(colors::TEXT_MUTED())
+                        .child("Image unavailable")
+                        .into_any_element()
+                });
+            if let Some(sz) = fixed_square {
+                el = el.size(px(sz));
+            } else {
+                el = el.max_w_full().max_h(px(max_h_px));
+            }
+            el.into_any_element()
+        };
+
+        let path_click = path.clone();
+        let title_click = title;
+        div()
+            .id(SharedString::from(format!("{id}-wrap")))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.0))
+            .overflow_hidden()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                this.open_image_lightbox(
+                    path_click.clone(),
+                    title_click.clone(),
+                    None,
+                    cx,
+                );
+            }))
+            .child(img_el)
+            .into_any_element()
+    }
+
+    fn render_visual_block(
+        &self,
+        session_id: &str,
+        section_path: &str,
+        key: String,
+        group: u8,
+        spec_raw: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let cwd = self
+            .session_details
+            .get(session_id)
+            .and_then(|d| d.cwd.as_deref())
+            .or_else(|| self.active_detail().and_then(|d| d.cwd.as_deref()));
+
+        let Some(visual) = resolve_visual_spec(spec_raw, |rel| {
+            resolve_markdown_media_path_for_section(rel, cwd, Some(section_path))
+        }) else {
+            return self.render_code_block(session_id, key, group, "json", spec_raw, cx);
+        };
+
+        let card_shell = || {
+            div()
+                .relative()
+                .w_full()
+                .min_w_0()
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .bg(colors::BG_SURFACE())
+                .border_1()
+                .border_color(colors::BORDER_SUBTLE())
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(rim_light(0.05))
+        };
+
+        match visual {
+            InlineVisual::Compare { title, tabs, items, strip } => {
+                let has_tabs = !tabs.is_empty();
+                let active_tab = if has_tabs {
+                    self.visual_tabs
+                        .get(&key)
+                        .copied()
+                        .unwrap_or(0)
+                        .min(tabs.len().saturating_sub(1))
+                } else {
+                    0
+                };
+                let active_items: &[crate::visual::CompareItem] = if has_tabs {
+                    &tabs[active_tab].items
+                } else {
+                    &items
+                };
+
+                let header = (title.is_some() || tabs.len() > 1).then(|| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors::TEXT_PRIMARY())
+                                .child(title.clone().unwrap_or_default()),
+                        )
+                        .when(tabs.len() > 1, |d| {
+                            d.child(
+                                div()
+                                    .p(px(2.5))
+                                    .rounded(px(7.0))
+                                    .bg(colors::BG_VOID())
+                                    .border_1()
+                                    .border_color(colors::BORDER_SUBTLE())
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .children(tabs.iter().enumerate().map(|(ti, tab)| {
+                                        let on = ti == active_tab;
+                                        let key_c = key.clone();
+                                        div()
+                                            .id(SharedString::from(format!("vis-tab-{key}-{ti}")))
+                                            .px(px(9.0))
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .text_size(px(11.5))
+                                            .font_weight(if on { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                                            .when(on, |d| {
+                                                d.bg(colors::BG_ELEVATED())
+                                                    .text_color(colors::TEXT_PRIMARY())
+                                            })
+                                            .when(!on, |d| {
+                                                d.text_color(colors::TEXT_MUTED())
+                                                    .hover(|s| s.text_color(colors::TEXT_PRIMARY()))
+                                            })
+                                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                                this.visual_tabs.insert(key_c.clone(), ti);
+                                                cx.notify();
+                                            }))
+                                            .child(tab.label.clone())
+                                    })),
+                            )
+                        })
+                });
+
+                let panels = div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .gap(px(10.0))
+                    .children(active_items.iter().enumerate().map(|(ii, item)| {
+                        let item_title = if !item.label.is_empty() {
+                            item.label.clone()
+                        } else {
+                            item.src.clone()
+                        };
+                        let img_el = self.render_visual_image(
+                            SharedString::from(format!("vis-cmp-{key}-{active_tab}-{ii}")),
+                            &item.src,
+                            item_title,
+                            cwd,
+                            section_path,
+                            260.0,
+                            None,
+                            cx,
+                        );
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .p(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(colors::BG_ELEVATED())
+                            .border_1()
+                            .border_color(if item.accent {
+                                tint(colors::ACCENT_GREEN(), 0.35)
+                            } else {
+                                colors::BORDER_SUBTLE()
+                            })
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .when(!item.label.is_empty() || item.badge.is_some(), |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(colors::TEXT_PRIMARY())
+                                                .child(item.label.clone()),
+                                        )
+                                        .when_some(item.badge.clone(), |d, badge| {
+                                            d.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(6.5))
+                                                    .py(px(1.5))
+                                                    .rounded(px(999.0))
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .bg(if item.accent {
+                                                        pill_bg(colors::ACCENT_GREEN())
+                                                    } else {
+                                                        colors::BG_SURFACE()
+                                                    })
+                                                    .text_color(if item.accent {
+                                                        colors::ACCENT_GREEN()
+                                                    } else {
+                                                        colors::TEXT_SECONDARY()
+                                                    })
+                                                    .child(badge),
+                                            )
+                                        }),
+                                )
+                            })
+                            .child(img_el)
+                            .when_some(item.caption.clone(), |d, cap| {
+                                d.child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(colors::TEXT_MUTED())
+                                        .child(cap),
+                                )
+                            })
+                    }));
+
+                let strip_el = strip.filter(|s| !s.items.is_empty()).map(|s| {
+                    div()
+                        .w_full()
+                        .p(px(10.0))
+                        .rounded(px(8.0))
+                        .bg(colors::BG_VOID())
+                        .border_1()
+                        .border_color(colors::BORDER_SUBTLE())
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .when_some(s.title, |d, stitle| {
+                            d.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(colors::TEXT_SECONDARY())
+                                    .child(stitle),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_end()
+                                .flex_wrap()
+                                .gap(px(16.0))
+                                .children(s.items.iter().enumerate().map(|(si, it)| {
+                                    let sz = it.size.unwrap_or(32.0).clamp(12.0, 128.0);
+                                    let label = it.label.clone().unwrap_or_else(|| format!("{}px", sz as u32));
+                                    let img_el = self.render_visual_image(
+                                        SharedString::from(format!("vis-strip-{key}-{si}")),
+                                        &it.src,
+                                        label.clone(),
+                                        cwd,
+                                        section_path,
+                                        sz,
+                                        Some(sz),
+                                        cx,
+                                    );
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(img_el)
+                                        .child(
+                                            div()
+                                                .font_family(MONO_FONT)
+                                                .text_size(px(10.0))
+                                                .text_color(colors::TEXT_MUTED())
+                                                .child(label),
+                                        )
+                                })),
+                        )
+                });
+
+                card_shell()
+                    .children(header)
+                    .child(panels)
+                    .children(strip_el)
+                    .into_any_element()
+            }
+
+            InlineVisual::Carousel { title, slides } => {
+                if slides.is_empty() {
+                    return self.render_code_block(session_id, key, group, "json", spec_raw, cx);
+                }
+                let n = slides.len();
+                let idx = self.visual_tabs.get(&key).copied().unwrap_or(0).min(n - 1);
+                let slide = &slides[idx];
+                let slide_title = if !slide.label.is_empty() {
+                    slide.label.clone()
+                } else {
+                    format!("Slide {}", idx + 1)
+                };
+                let key_prev = key.clone();
+                let key_next = key.clone();
+
+                let img_el = self.render_visual_image(
+                    SharedString::from(format!("vis-car-{key}-{idx}")),
+                    &slide.src,
+                    slide_title.clone(),
+                    cwd,
+                    section_path,
+                    340.0,
+                    None,
+                    cx,
+                );
+
+                card_shell()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(colors::TEXT_PRIMARY())
+                                            .child(title.unwrap_or_else(|| slide_title.clone())),
+                                    )
+                                    .when(n > 1, |d| {
+                                        d.child(
+                                            div()
+                                                .font_family(MONO_FONT)
+                                                .text_size(px(10.5))
+                                                .text_color(colors::TEXT_MUTED())
+                                                .child(format!("{}/{}", idx + 1, n)),
+                                        )
+                                    }),
+                            )
+                            .when(n > 1, |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            icon_button(
+                                                SharedString::from(format!("vis-prev-{key}")),
+                                                Icon::ArrowLeft,
+                                                12.0,
+                                            )
+                                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                                let prev = if idx == 0 { n - 1 } else { idx - 1 };
+                                                this.visual_tabs.insert(key_prev.clone(), prev);
+                                                cx.notify();
+                                            })),
+                                        )
+                                        .child(
+                                            icon_button(
+                                                SharedString::from(format!("vis-next-{key}")),
+                                                Icon::ArrowRight,
+                                                12.0,
+                                            )
+                                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                                this.visual_tabs.insert(key_next.clone(), (idx + 1) % n);
+                                                cx.notify();
+                                            })),
+                                        ),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(colors::BG_ELEVATED())
+                            .border_1()
+                            .border_color(colors::BORDER_SUBTLE())
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(img_el)
+                            .when_some(slide.caption.clone(), |d, cap| {
+                                d.child(
+                                    div()
+                                        .w_full()
+                                        .text_size(px(11.5))
+                                        .text_color(colors::TEXT_SECONDARY())
+                                        .child(cap),
+                                )
+                            }),
+                    )
+                    .when(n > 1, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(4.0))
+                                .children(slides.iter().enumerate().map(|(si, sl)| {
+                                    let on = si == idx;
+                                    let key_c = key.clone();
+                                    let lbl = if !sl.label.is_empty() {
+                                        sl.label.clone()
+                                    } else {
+                                        format!("{}", si + 1)
+                                    };
+                                    div()
+                                        .id(SharedString::from(format!("vis-slide-{key}-{si}")))
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(999.0))
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .when(on, |d| {
+                                            d.bg(pill_bg(colors::ACCENT_GREEN()))
+                                                .text_color(colors::ACCENT_GREEN())
+                                        })
+                                        .when(!on, |d| {
+                                            d.bg(colors::BG_ELEVATED())
+                                                .text_color(colors::TEXT_MUTED())
+                                                .hover(|s| s.text_color(colors::TEXT_PRIMARY()))
+                                        })
+                                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                            this.visual_tabs.insert(key_c.clone(), si);
+                                            cx.notify();
+                                        }))
+                                        .child(lbl)
+                                })),
+                        )
+                    })
+                    .into_any_element()
+            }
+
+            InlineVisual::Metrics { title, items } => {
+                card_shell()
+                    .when_some(title, |d, t| {
+                        d.child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors::TEXT_PRIMARY())
+                                .child(t),
+                        )
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .children(items.into_iter().map(|m| {
+                                let accent = m.tone.color();
+                                div()
+                                    .flex_1()
+                                    .min_w(px(120.0))
+                                    .p(px(10.0))
+                                    .rounded(px(8.0))
+                                    .bg(colors::BG_ELEVATED())
+                                    .border_1()
+                                    .border_color(colors::BORDER_SUBTLE())
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(colors::TEXT_MUTED())
+                                            .child(m.label),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_baseline()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .font_family(MONO_FONT)
+                                                    .text_size(px(16.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(accent)
+                                                    .child(m.value),
+                                            )
+                                            .when_some(m.delta, |d, delta| {
+                                                d.child(
+                                                    div()
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(pill_bg(accent))
+                                                        .font_family(MONO_FONT)
+                                                        .text_size(px(10.0))
+                                                        .text_color(accent)
+                                                        .child(delta),
+                                                )
+                                            }),
+                                    )
+                            })),
+                    )
+                    .into_any_element()
+            }
+
+            InlineVisual::Chart { title, unit, bars } => {
+                let max_val = bars
+                    .iter()
+                    .map(|b| b.value.abs())
+                    .fold(0.0_f64, f64::max)
+                    .max(1e-9);
+                card_shell()
+                    .when_some(title, |d, t| {
+                        d.child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors::TEXT_PRIMARY())
+                                .child(t),
+                        )
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(7.0))
+                            .children(bars.into_iter().map(|b| {
+                                let frac = (b.value.abs() / max_val).clamp(0.02, 1.0) as f32;
+                                let bar_col = b.tone.bar_color();
+                                let val_str = b
+                                    .display
+                                    .unwrap_or_else(|| format_chart_value(b.value, unit.as_deref()));
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .w(px(120.0))
+                                            .flex_shrink_0()
+                                            .truncate()
+                                            .text_size(px(11.5))
+                                            .text_color(colors::TEXT_SECONDARY())
+                                            .child(b.label),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .h(px(10.0))
+                                            .rounded(px(5.0))
+                                            .bg(colors::BG_VOID())
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(relative(frac))
+                                                    .rounded(px(5.0))
+                                                    .bg(bar_col),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(68.0))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .justify_end()
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(11.0))
+                                            .text_color(colors::TEXT_PRIMARY())
+                                            .child(val_str),
+                                    )
+                            })),
+                    )
+                    .into_any_element()
+            }
+
+            InlineVisual::Table { title, columns, rows } => {
+                card_shell()
+                    .when_some(title, |d, t| {
+                        d.child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors::TEXT_PRIMARY())
+                                .child(t),
+                        )
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(colors::BORDER_SUBTLE())
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .when(!columns.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .w_full()
+                                        .px(px(10.0))
+                                        .py(px(6.5))
+                                        .bg(colors::BG_ELEVATED())
+                                        .border_b_1()
+                                        .border_color(colors::BORDER_SUBTLE())
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(10.0))
+                                        .children(columns.iter().map(|col| {
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(colors::TEXT_SECONDARY())
+                                                .child(col.clone())
+                                        })),
+                                )
+                            })
+                            .children(rows.into_iter().enumerate().map(|(ri, row)| {
+                                div()
+                                    .w_full()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .when(ri > 0, |d| {
+                                        d.border_t_1().border_color(colors::BORDER_SUBTLE())
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .children(row.into_iter().enumerate().map(|(ci, cell)| {
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(12.0))
+                                            .text_color(if ci == 0 {
+                                                colors::TEXT_PRIMARY()
+                                            } else {
+                                                colors::TEXT_SECONDARY()
+                                            })
+                                            .child(cell)
+                                    }))
+                            })),
+                    )
+                    .into_any_element()
+            }
+        }
     }
 
     fn render_markdown_image(
@@ -6955,7 +7775,7 @@ impl TeaCodeApp {
                                     .hover(|st| st.text_color(colors::ACCENT_RED()).bg(pill_bg(colors::ACCENT_RED())))
                                     .tooltip(tooltip("Delete", None))
                                     .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                        this.confirm_delete = Some(sid_del.clone());
+                                        this.open_confirm_delete(sid_del.clone());
                                         cx.stop_propagation();
                                         cx.notify();
                                     }))
@@ -8163,9 +8983,28 @@ impl TeaCodeApp {
 
     fn render_cwd_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let picker = self.cwd_picker.as_ref()?;
+        let presence = popover_open_presence(picker.opened_at, &self.motion_live);
         let entries = self.cwd_picker_entries(cx);
         let query = self.cwd_input.read(cx).value().trim().to_string();
+        Some(self.render_cwd_picker_panel(picker, &query, &entries, true, presence, cx))
+    }
+
+    fn render_closing_cwd_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (snap, presence) = self.cwd_picker_track.closing(&self.motion_live)?;
+        Some(self.render_cwd_picker_panel(&snap.picker, &snap.query, &snap.entries, false, presence, cx))
+    }
+
+    fn render_cwd_picker_panel(
+        &self,
+        picker: &CwdPicker,
+        query: &str,
+        entries: &[CwdSuggestionItem],
+        live: bool,
+        presence: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let active_key = self.active_cwd.as_deref().map(normalize_cwd_key);
+        let id_pfx = if live { "cwd" } else { "cwd-closing" };
 
         let mut rows: Vec<AnyElement> = Vec::new();
         let mut shown_recent_header = false;
@@ -8205,27 +9044,29 @@ impl TeaCodeApp {
             let label = cwd_folder_label(&entry.path);
             let path_for_pick = entry.path.clone();
             let path_for_remove = entry.path.clone();
-            let group_name = SharedString::from(format!("cwd-row-{pos}"));
+            let group_name = SharedString::from(format!("{id_pfx}-row-{pos}"));
 
             rows.push(
                 div()
-                    .id(SharedString::from(format!("cwd-pick-{pos}")))
+                    .id(SharedString::from(format!("{id_pfx}-pick-{pos}")))
                     .group(group_name.clone())
                     .flex_shrink_0()
                     .mx(px(4.))
                     .px(px(8.))
                     .py(px(6.))
                     .rounded(px(6.))
-                    .cursor_pointer()
                     .when(highlighted, |d| d.bg(colors::BG_ACTIVE()))
-                    .hover(|s| s.bg(colors::BG_HOVER()))
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .on_click(cx.listener(move |this, _ev, window, cx| {
-                        this.apply_cwd(Some(path_for_pick.clone()), cx);
-                        this.focus_composer(window, cx);
-                    }))
+                    .when(live, |d| {
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(colors::BG_HOVER()))
+                            .on_click(cx.listener(move |this, _ev, window, cx| {
+                                this.apply_cwd(Some(path_for_pick.clone()), cx);
+                                this.focus_composer(window, cx);
+                            }))
+                    })
                     .child(icon(
                         Icon::Folder,
                         13.0,
@@ -8255,10 +9096,10 @@ impl TeaCodeApp {
                             ),
                     )
                     .when(is_current, |d| d.child(icon(Icon::Check, 13.0, colors::ACCENT_GREEN())))
-                    .when(entry.is_recent, |d| {
+                    .when(live && entry.is_recent, |d| {
                         d.child(
                             div()
-                                .id(SharedString::from(format!("cwd-rem-{pos}")))
+                                .id(SharedString::from(format!("{id_pfx}-rem-{pos}")))
                                 .flex_shrink_0()
                                 .size(px(20.))
                                 .rounded(px(4.))
@@ -8298,148 +9139,206 @@ impl TeaCodeApp {
             );
         }
 
-        Some(
-            deferred(
-                anchored()
-                    .position(point(picker.anchor.x - px(6.), picker.anchor.y - px(6.)))
-                    .anchor(Corner::BottomLeft)
-                    .snap_to_window_with_margin(px(8.))
-                    .child(
-                        div()
-                            .id("cwd-picker")
-                            .occlude()
-                            .w(px(420.))
-                            .rounded(px(10.))
-                            .bg(colors::BG_POPOVER())
-                            .border_1()
-                            .border_color(colors::BORDER_STRONG())
-                            .shadow_lg()
-                            .flex()
-                            .flex_col()
-                            .overflow_hidden()
-                            .on_mouse_down_out(cx.listener(|this, _ev, _w, cx| {
+        let input_el: AnyElement = if live {
+            div().flex_1().min_w_0().child(self.cwd_input.clone()).into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_w_0()
+                .h(px(28.))
+                .px(px(8.))
+                .rounded(px(6.))
+                .bg(colors::BG_SURFACE())
+                .border_1()
+                .border_color(colors::BORDER_SUBTLE())
+                .flex()
+                .items_center()
+                .overflow_hidden()
+                .text_size(px(12.5))
+                .text_color(if query.is_empty() {
+                    colors::TEXT_MUTED()
+                } else {
+                    colors::TEXT_PRIMARY()
+                })
+                .child(if query.is_empty() {
+                    "Type a folder path or search…".to_string()
+                } else {
+                    query.to_string()
+                })
+                .into_any_element()
+        };
+
+        deferred(
+            anchored()
+                .position(point(picker.anchor.x - px(6.), picker.anchor.y - px(6.)))
+                .anchor(Corner::BottomLeft)
+                .snap_to_window_with_margin(px(8.))
+                .child(
+                    div()
+                        .id(if live { "cwd-picker" } else { "cwd-picker-closing" })
+                        .relative()
+                        .top(px((1.0 - presence) * 6.0))
+                        .opacity(presence)
+                        .when(live, |d| d.occlude())
+                        .w(px(420.))
+                        .rounded(px(10.))
+                        .bg(colors::BG_POPOVER())
+                        .border_1()
+                        .border_color(colors::BORDER_STRONG())
+                        .shadow(popover_shadow(presence))
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(rim_light(0.09))
+                        .when(live, |d| {
+                            d.on_mouse_down_out(cx.listener(|this, _ev, _w, cx| {
                                 this.cwd_picker = None;
                                 cx.notify();
                             }))
-                            .child(
-                                div()
-                                    .px(px(12.))
-                                    .py(px(8.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .border_b_1()
-                                    .border_color(colors::BORDER_SUBTLE())
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(colors::TEXT_PRIMARY())
-                                            .child("Working directory"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("cwd-browse-btn")
-                                            .px(px(8.))
-                                            .py(px(3.))
-                                            .rounded(px(5.))
-                                            .bg(colors::BG_SURFACE())
-                                            .border_1()
-                                            .border_color(colors::BORDER_SUBTLE())
-                                            .hover(|s| s.bg(colors::BG_HOVER()).border_color(colors::BORDER_STRONG()))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.))
-                                            .text_size(px(11.5))
-                                            .text_color(colors::TEXT_PRIMARY())
-                                            .tooltip(tooltip("Select folder in File Explorer", None))
-                                            .on_click(cx.listener(|this, _ev, _w, cx| {
-                                                this.browse_cwd_folder(cx);
-                                            }))
-                                            .child(icon(Icon::Folder, 12.0, colors::ACCENT_BLUE()))
-                                            .child("Browse…"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .px(px(10.))
-                                    .py(px(8.))
-                                    .border_b_1()
-                                    .border_color(colors::BORDER_SUBTLE())
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(div().flex_1().min_w_0().child(self.cwd_input.clone()))
-                                    .when(!query.is_empty(), |d| {
-                                        d.child(
-                                            icon_button("cwd-input-clear".into(), Icon::X, 11.0)
-                                                .tooltip(tooltip("Clear input", None))
-                                                .on_click(cx.listener(|this, _ev, _w, cx| {
-                                                    this.cwd_input.update(cx, |i, cx| i.clear(cx));
-                                                    if let Some(p) = &mut this.cwd_picker {
-                                                        p.highlighted = 0;
-                                                    }
-                                                    cx.notify();
-                                                })),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id("cwd-picker-list")
-                                    .max_h(px(260.))
-                                    .overflow_y_scroll()
-                                    .py(px(4.))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(1.))
-                                    .children(rows),
-                            )
-                            .child(
-                                div()
-                                    .px(px(10.))
-                                    .py(px(6.))
-                                    .border_t_1()
-                                    .border_color(colors::BORDER_SUBTLE())
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .text_size(px(10.5))
-                                    .text_color(colors::TEXT_MUTED())
-                                    .child("↑↓ navigate · Tab complete · Enter select")
-                                    .when(self.active_cwd.is_some(), |d| {
-                                        d.child(
-                                            div()
-                                                .id("cwd-reset-home")
-                                                .px(px(6.))
-                                                .py(px(2.))
-                                                .rounded(px(4.))
+                        })
+                        .child(
+                            div()
+                                .px(px(12.))
+                                .py(px(8.))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .border_b_1()
+                                .border_color(colors::BORDER_SUBTLE())
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors::TEXT_PRIMARY())
+                                        .child("Working directory"),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("{id_pfx}-browse-btn")))
+                                        .px(px(8.))
+                                        .py(px(3.))
+                                        .rounded(px(5.))
+                                        .bg(colors::BG_SURFACE())
+                                        .border_1()
+                                        .border_color(colors::BORDER_SUBTLE())
+                                        .when(live, |d| {
+                                            d.hover(|s| s.bg(colors::BG_HOVER()).border_color(colors::BORDER_STRONG()))
                                                 .cursor_pointer()
-                                                .text_color(colors::TEXT_SECONDARY())
-                                                .hover(|s| s.bg(colors::BG_HOVER()).text_color(colors::TEXT_PRIMARY()))
-                                                .on_click(cx.listener(|this, _ev, window, cx| {
-                                                    this.apply_cwd(None, cx);
-                                                    this.focus_composer(window, cx);
+                                                .tooltip(tooltip("Select folder in File Explorer", None))
+                                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                    this.browse_cwd_folder(cx);
                                                 }))
-                                                .child("Reset to ~"),
-                                        )
-                                    }),
-                            ),
-                    ),
-            )
-            .with_priority(2)
-            .into_any_element(),
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .text_size(px(11.5))
+                                        .text_color(colors::TEXT_PRIMARY())
+                                        .child(icon(Icon::Folder, 12.0, colors::ACCENT_BLUE()))
+                                        .child("Browse…"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px(px(10.))
+                                .py(px(8.))
+                                .border_b_1()
+                                .border_color(colors::BORDER_SUBTLE())
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(input_el)
+                                .when(live && !query.is_empty(), |d| {
+                                    d.child(
+                                        icon_button("cwd-input-clear".into(), Icon::X, 11.0)
+                                            .tooltip(tooltip("Clear input", None))
+                                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                                this.cwd_input.update(cx, |i, cx| i.clear(cx));
+                                                if let Some(p) = &mut this.cwd_picker {
+                                                    p.highlighted = 0;
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("{id_pfx}-picker-list")))
+                                .max_h(px(260.))
+                                .overflow_y_scroll()
+                                .py(px(4.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.))
+                                .children(rows),
+                        )
+                        .child(
+                            div()
+                                .px(px(10.))
+                                .py(px(6.))
+                                .border_t_1()
+                                .border_color(colors::BORDER_SUBTLE())
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_size(px(10.5))
+                                .text_color(colors::TEXT_MUTED())
+                                .child("↑↓ navigate · Tab complete · Enter select")
+                                .when(self.active_cwd.is_some(), |d| {
+                                    d.child(
+                                        div()
+                                            .id(SharedString::from(format!("{id_pfx}-reset-home")))
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .rounded(px(4.))
+                                            .text_color(colors::TEXT_SECONDARY())
+                                            .when(live, |d| {
+                                                d.cursor_pointer()
+                                                    .hover(|s| s.bg(colors::BG_HOVER()).text_color(colors::TEXT_PRIMARY()))
+                                                    .on_click(cx.listener(|this, _ev, window, cx| {
+                                                        this.apply_cwd(None, cx);
+                                                        this.focus_composer(window, cx);
+                                                    }))
+                                            })
+                                            .child("Reset to ~"),
+                                    )
+                                }),
+                        ),
+                ),
         )
+        .with_priority(2)
+        .into_any_element()
     }
 
     fn render_macro_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let picker = self.macro_picker.as_ref()?;
-        let items = self.macro_picker_items();
+        let items = self.macro_picker_items_for(&picker.query);
         if items.is_empty() {
             return None;
         }
+        let presence = popover_open_presence(picker.opened_at, &self.motion_live);
+        Some(self.render_macro_picker_panel(picker, items, true, presence, cx))
+    }
 
+    fn render_closing_macro_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (picker, presence) = self.macro_picker_track.closing(&self.motion_live)?;
+        let items = self.macro_picker_items_for(&picker.query);
+        if items.is_empty() {
+            return None;
+        }
+        Some(self.render_macro_picker_panel(picker, items, false, presence, cx))
+    }
+
+    fn render_macro_picker_panel(
+        &self,
+        picker: &MacroPicker,
+        items: Vec<MacroInfo>,
+        live: bool,
+        presence: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id_pfx = if live { "macro" } else { "macro-closing" };
         let rows: Vec<AnyElement> = items
             .into_iter()
             .enumerate()
@@ -8466,20 +9365,22 @@ impl TeaCodeApp {
                 };
 
                 div()
-                    .id(SharedString::from(format!("macro-pick-{}", m.id)))
+                    .id(SharedString::from(format!("{id_pfx}-pick-{}", m.id)))
                     .mx(px(4.))
                     .px(px(8.))
                     .py(px(6.))
                     .rounded(px(6.))
-                    .cursor_pointer()
                     .when(highlighted, |d| d.bg(colors::BG_ACTIVE()))
-                    .hover(|s| s.bg(colors::BG_HOVER()))
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .on_click(cx.listener(move |this, _ev, window, cx| {
-                        this.choose_macro(&chosen, window, cx);
-                    }))
+                    .when(live, |d| {
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(colors::BG_HOVER()))
+                            .on_click(cx.listener(move |this, _ev, window, cx| {
+                                this.choose_macro(&chosen, window, cx);
+                            }))
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -8532,7 +9433,7 @@ impl TeaCodeApp {
                         };
                         d.child(
                             div()
-                                .id(SharedString::from(format!("skill-toggle-{}", m.id)))
+                                .id(SharedString::from(format!("{id_pfx}-skill-toggle-{}", m.id)))
                                 .flex_shrink_0()
                                 .w(px(28.))
                                 .h(px(16.))
@@ -8543,22 +9444,24 @@ impl TeaCodeApp {
                                 .items_center()
                                 .when(is_enabled, |s| s.justify_end())
                                 .when(!is_enabled, |s| s.justify_start())
-                                .cursor_pointer()
-                                .tooltip(tooltip(
-                                    if is_enabled {
-                                        "Auto-discovery ON (click to hide from agent; still callable via $skill)"
-                                    } else {
-                                        "Auto-discovery OFF (click to enable for agent discovery)"
-                                    },
-                                    None,
-                                ))
-                                .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
-                                    cx.stop_propagation();
+                                .when(live, |d| {
+                                    d.cursor_pointer()
+                                        .tooltip(tooltip(
+                                            if is_enabled {
+                                                "Auto-discovery ON (click to hide from agent; still callable via $skill)"
+                                            } else {
+                                                "Auto-discovery OFF (click to enable for agent discovery)"
+                                            },
+                                            None,
+                                        ))
+                                        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_skill_enabled(&toggle_id, !is_enabled, cx);
+                                        }))
                                 })
-                                .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                    cx.stop_propagation();
-                                    this.toggle_skill_enabled(&toggle_id, !is_enabled, cx);
-                                }))
                                 .child(
                                     div()
                                         .size(px(12.))
@@ -8572,74 +9475,95 @@ impl TeaCodeApp {
             .collect();
 
         let query_label = format!("${}", picker.query);
-        Some(
-            deferred(
-                anchored()
-                    .position(point(picker.anchor.x - px(6.), picker.anchor.y - px(6.)))
-                    .anchor(Corner::BottomLeft)
-                    .snap_to_window_with_margin(px(8.))
-                    .child(
-                        div()
-                            .id("macro-picker")
-                            .occlude()
-                            .w(px(360.))
-                            .rounded(px(10.))
-                            .bg(colors::BG_POPOVER())
-                            .border_1()
-                            .border_color(colors::BORDER_STRONG())
-                            .shadow_lg()
-                            .flex()
-                            .flex_col()
-                            .overflow_hidden()
-                            .on_mouse_down_out(cx.listener(|this, _ev, _w, cx| {
+        deferred(
+            anchored()
+                .position(point(picker.anchor.x - px(6.), picker.anchor.y - px(6.)))
+                .anchor(Corner::BottomLeft)
+                .snap_to_window_with_margin(px(8.))
+                .child(
+                    div()
+                        .id(if live { "macro-picker" } else { "macro-picker-closing" })
+                        .relative()
+                        .top(px((1.0 - presence) * 6.0))
+                        .opacity(presence)
+                        .when(live, |d| d.occlude())
+                        .w(px(360.))
+                        .rounded(px(10.))
+                        .bg(colors::BG_POPOVER())
+                        .border_1()
+                        .border_color(colors::BORDER_STRONG())
+                        .shadow(popover_shadow(presence))
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(rim_light(0.09))
+                        .when(live, |d| {
+                            d.on_mouse_down_out(cx.listener(|this, _ev, _w, cx| {
                                 this.dismiss_macro_picker();
                                 cx.notify();
                             }))
-                            .child(
-                                div()
-                                    .px(px(12.))
-                                    .py(px(8.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .border_b_1()
-                                    .border_color(colors::BORDER_SUBTLE())
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(colors::TEXT_PRIMARY())
-                                            .child("Macros"),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(MONO_FONT)
-                                            .text_size(px(11.5))
-                                            .text_color(colors::ACCENT_PURPLE())
-                                            .child(query_label),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("macro-picker-list")
-                                    .max_h(px(260.))
-                                    .overflow_y_scroll()
-                                    .py(px(4.))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(1.))
-                                    .children(rows),
-                            ),
-                    ),
-            )
-            .with_priority(2)
-            .into_any_element(),
+                        })
+                        .child(
+                            div()
+                                .px(px(12.))
+                                .py(px(8.))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .border_b_1()
+                                .border_color(colors::BORDER_SUBTLE())
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors::TEXT_PRIMARY())
+                                        .child("Macros"),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(11.5))
+                                        .text_color(colors::ACCENT_PURPLE())
+                                        .child(query_label),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("{id_pfx}-picker-list")))
+                                .max_h(px(260.))
+                                .overflow_y_scroll()
+                                .py(px(4.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.))
+                                .children(rows),
+                        ),
+                ),
         )
+        .with_priority(2)
+        .into_any_element()
     }
 
     fn render_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let picker = self.picker.as_ref()?;
-        let items = self.picker_items();
+        let presence = popover_open_presence(picker.opened_at, &self.motion_live);
+        Some(self.render_picker_panel(picker, true, presence, cx))
+    }
+
+    fn render_closing_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (picker, presence) = self.picker_track.closing(&self.motion_live)?;
+        Some(self.render_picker_panel(picker, false, presence, cx))
+    }
+
+    fn render_picker_panel(
+        &self,
+        picker: &ModelPicker,
+        live: bool,
+        presence: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let items = self.picker_items_for(&picker.mode, &picker.query);
+        let id_pfx = if live { "pick" } else { "pick-closing" };
         let (title, edit_alias) = match &picker.mode {
             PickerMode::Insert { .. } => ("Mention a model".to_string(), None),
             PickerMode::Edit { alias, .. } => (format!("Model for @{alias}"), Some(alias.clone())),
@@ -8676,19 +9600,21 @@ impl TeaCodeApp {
                 let is_default = lvl == m.default_reasoning;
                 rows.push(
                     div()
-                        .id(SharedString::from(format!("pick-{}-{}", m.id, lvl.label())))
+                        .id(SharedString::from(format!("{id_pfx}-{}-{}", m.id, lvl.label())))
                         .mx(px(4.))
                         .pl(px(26.))
                         .pr(px(8.))
                         .py(px(3.))
                         .rounded(px(5.))
-                        .cursor_pointer()
                         .when(highlighted, |d| d.bg(colors::BG_ACTIVE()))
-                        .hover(|s| s.bg(colors::BG_HOVER()))
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .on_click(cx.listener(move |this, _ev, window, cx| this.choose_model(entry, window, cx)))
+                        .when(live, |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.bg(colors::BG_HOVER()))
+                                .on_click(cx.listener(move |this, _ev, window, cx| this.choose_model(entry, window, cx)))
+                        })
                         .child(div().text_size(px(10.5)).text_color(colors::TEXT_MUTED()).child("↳"))
                         .child(pill(lvl.label().to_string(), colors::ACCENT_AMBER()))
                         .when(is_default, |d| {
@@ -8702,8 +9628,8 @@ impl TeaCodeApp {
             let is_current = current_id.as_deref() == Some(m.id.as_str());
             let badge_level = entry.reasoning.or_else(|| m.supports_reasoning.then_some(m.default_reasoning));
             let row_id = match entry.reasoning {
-                Some(lvl) => format!("pick-{}-{}", m.id, lvl.label()),
-                None => format!("pick-{}", m.id),
+                Some(lvl) => format!("{id_pfx}-{}-{}", m.id, lvl.label()),
+                None => format!("{id_pfx}-{}", m.id),
             };
             rows.push(
                 div()
@@ -8712,13 +9638,15 @@ impl TeaCodeApp {
                     .px(px(8.))
                     .py(px(6.))
                     .rounded(px(6.))
-                    .cursor_pointer()
                     .when(highlighted, |d| d.bg(colors::BG_ACTIVE()))
-                    .hover(|s| s.bg(colors::BG_HOVER()))
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .on_click(cx.listener(move |this, _ev, window, cx| this.choose_model(entry, window, cx)))
+                    .when(live, |d| {
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(colors::BG_HOVER()))
+                            .on_click(cx.listener(move |this, _ev, window, cx| this.choose_model(entry, window, cx)))
+                    })
                     .child(self.provider_logo(&m.provider, 15.0))
                     .child(
                         div()
@@ -8779,18 +9707,21 @@ impl TeaCodeApp {
                                 let alias = alias.clone();
                                 let on = lvl == cur;
                                 div()
-                                    .id(SharedString::from(format!("rsn-{}", lvl.label())))
+                                    .id(SharedString::from(format!("{id_pfx}-rsn-{}", lvl.label())))
                                     .px(px(7.))
                                     .py(px(2.))
                                     .rounded(px(5.))
-                                    .cursor_pointer()
                                     .text_size(px(11.))
                                     .when(on, |d| d.bg(pill_bg(colors::ACCENT_AMBER())).text_color(colors::ACCENT_AMBER()))
-                                    .when(!on, |d| d.text_color(colors::TEXT_SECONDARY()).hover(|s| s.bg(colors::BG_HOVER())))
-                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                        this.set_reasoning(&alias, lvl);
-                                        cx.notify();
-                                    }))
+                                    .when(!on, |d| d.text_color(colors::TEXT_SECONDARY()))
+                                    .when(live, |d| {
+                                        d.cursor_pointer()
+                                            .when(!on, |d| d.hover(|s| s.bg(colors::BG_HOVER())))
+                                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                                this.set_reasoning(&alias, lvl);
+                                                cx.notify();
+                                            }))
+                                    })
                                     .child(lvl.label())
                             }),
                     ),
@@ -8803,75 +9734,74 @@ impl TeaCodeApp {
             PickerMode::Edit { .. } => String::new(),
         };
 
-        Some(
-            deferred(
-                anchored()
-                    .position(point(picker.anchor.x - px(6.), picker.anchor.y - px(6.)))
-                    .anchor(Corner::BottomLeft)
-                    .snap_to_window_with_margin(px(8.))
-                    .child(
-                        div()
-                            .id("model-picker")
-                            .occlude()
-                            .w(px(360.))
-                            .rounded(px(10.))
-                            .bg(colors::BG_POPOVER())
-                            .border_1()
-                            .border_color(colors::BORDER_STRONG())
-                            .shadow_lg()
-                            .flex()
-                            .flex_col()
-                            .overflow_hidden()
-                            .on_mouse_down_out(cx.listener(|this, _ev, _w, cx| {
+        deferred(
+            anchored()
+                .position(point(picker.anchor.x - px(6.), picker.anchor.y - px(6.)))
+                .anchor(Corner::BottomLeft)
+                .snap_to_window_with_margin(px(8.))
+                .child(
+                    div()
+                        .id(if live { "model-picker" } else { "model-picker-closing" })
+                        .relative()
+                        .top(px((1.0 - presence) * 6.0))
+                        .opacity(presence)
+                        .when(live, |d| d.occlude())
+                        .w(px(360.))
+                        .rounded(px(10.))
+                        .bg(colors::BG_POPOVER())
+                        .border_1()
+                        .border_color(colors::BORDER_STRONG())
+                        .shadow(popover_shadow(presence))
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(rim_light(0.09))
+                        .when(live, |d| {
+                            d.on_mouse_down_out(cx.listener(|this, _ev, _w, cx| {
                                 this.dismiss_picker();
                                 cx.notify();
                             }))
-                            .child(
-                                div()
-                                    .px(px(12.))
-                                    .py(px(8.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .border_b_1()
-                                    .border_color(colors::BORDER_SUBTLE())
-                                    .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(colors::TEXT_PRIMARY()).child(title))
-                                    .child(div().font_family(MONO_FONT).text_size(px(11.5)).text_color(colors::ACCENT_BLUE()).child(query_label)),
-                            )
-                            .child(
-                                div()
-                                    .id("model-picker-list")
-                                    .max_h(px(300.))
-                                    .overflow_y_scroll()
-                                    .py(px(4.))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(1.))
-                                    .children(rows),
-                            )
-                            .children(reasoning_row),
-                    ),
-            )
-            .with_priority(2)
-            .into_any_element(),
+                        })
+                        .child(
+                            div()
+                                .px(px(12.))
+                                .py(px(8.))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .border_b_1()
+                                .border_color(colors::BORDER_SUBTLE())
+                                .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(colors::TEXT_PRIMARY()).child(title))
+                                .child(div().font_family(MONO_FONT).text_size(px(11.5)).text_color(colors::ACCENT_BLUE()).child(query_label)),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("{id_pfx}-model-picker-list")))
+                                .max_h(px(300.))
+                                .overflow_y_scroll()
+                                .py(px(4.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.))
+                                .children(rows),
+                        )
+                        .children(reasoning_row),
+                ),
         )
+        .with_priority(2)
+        .into_any_element()
     }
 
     fn render_context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.context_menu.as_ref()?;
-        let t = menu.opened_at.elapsed().as_secs_f32() / MENU_IN.as_secs_f32();
-        if t < 1.0 {
-            self.motion_live.set(true);
-        }
-        Some(self.render_menu_panel(menu, true, ease_out(t), cx))
+        let presence = popover_open_presence(menu.opened_at, &self.motion_live);
+        Some(self.render_menu_panel(menu, true, presence, cx))
     }
 
     /// The menu fading back into the void after it closes.
     fn render_closing_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (menu, at) = self.menu_closing.as_ref()?;
-        let t = (at.elapsed().as_secs_f32() / MENU_OUT.as_secs_f32()).min(1.0);
-        self.motion_live.set(true);
-        Some(self.render_menu_panel(menu, false, 1.0 - t, cx))
+        let (menu, presence) = self.menu_track.closing(&self.motion_live)?;
+        Some(self.render_menu_panel(menu, false, presence, cx))
     }
 
     /// `presence` 0→1: how far the panel has materialised (opacity, a short
@@ -8901,7 +9831,11 @@ impl TeaCodeApp {
                         colors::TEXT_SECONDARY()
                     };
                     div()
-                        .id(SharedString::from(format!("menu-{i}")))
+                        .id(SharedString::from(if live {
+                            format!("menu-{i}")
+                        } else {
+                            format!("menu-closing-{i}")
+                        }))
                         .mx(px(4.))
                         .px(px(9.))
                         .py(px(5.))
@@ -8931,14 +9865,7 @@ impl TeaCodeApp {
                 }
             })
             .collect();
-        let shadow: Vec<gpui::BoxShadow> = float_shadow()
-            .into_iter()
-            .map(|mut sh| {
-                sh.color.a *= presence;
-                sh.offset.y *= 0.4 + 0.6 * presence;
-                sh
-            })
-            .collect();
+        let shadow = popover_shadow(presence);
         deferred(
                 anchored()
                     .position(menu.position)
@@ -8979,8 +9906,40 @@ impl TeaCodeApp {
             .into_any_element()
     }
 
+    fn open_confirm_delete(&mut self, id: String) {
+        let title = self
+            .sessions
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.title.clone())
+            .unwrap_or_else(|| id.clone());
+        self.confirm_delete = Some(ConfirmDelete {
+            opened_at: Instant::now(),
+            session_id: id,
+            title,
+        });
+    }
+
     fn render_lightbox(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let lb = self.lightbox.as_ref()?;
+        let presence = popover_open_presence(lb.opened_at, &self.motion_live);
+        Some(self.render_lightbox_panel(lb, true, presence, window, cx))
+    }
+
+    fn render_closing_lightbox(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (lb, presence) = self.lightbox_track.closing(&self.motion_live)?;
+        Some(self.render_lightbox_panel(lb, false, presence, window, cx))
+    }
+
+    fn render_lightbox_panel(
+        &self,
+        lb: &ImageLightbox,
+        live: bool,
+        presence: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let scrim_alpha = (0xcc as f32 * presence).round().clamp(0.0, 255.0) as u32;
         if lb.kind != MediaKind::Image {
             let path_for_open = lb.path.clone();
             let path_for_reveal = lb.path.clone();
@@ -8999,36 +9958,41 @@ impl TeaCodeApp {
                 .to_string();
             let full_path = lb.path.to_string_lossy().to_string();
 
-            return Some(
-                deferred(
-                    div()
-                        .id("media-preview-modal")
-                        .occlude()
-                        .absolute()
-                        .inset_0()
-                        .bg(rgba(0x000000cc))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .on_click(cx.listener(|this, _ev, _w, cx| {
+            return deferred(
+                div()
+                    .id(if live { "media-preview-modal" } else { "media-preview-modal-closing" })
+                    .when(live, |d| d.occlude())
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(scrim_alpha))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(live, |d| {
+                        d.on_click(cx.listener(|this, _ev, _w, cx| {
                             this.lightbox = None;
                             cx.notify();
                         }))
-                        .child(
-                            div()
-                                .id("media-preview-card")
-                                .w(px(460.0))
-                                .max_w(px(520.0))
-                                .p(px(20.0))
-                                .rounded(px(12.0))
-                                .bg(colors::BG_POPOVER())
-                                .border_1()
-                                .border_color(colors::BORDER_STRONG())
-                                .shadow_lg()
-                                .flex()
-                                .flex_col()
-                                .gap(px(14.0))
-                                .on_click(|_, _, cx| cx.stop_propagation())
+                    })
+                    .child(
+                        div()
+                            .id(if live { "media-preview-card" } else { "media-preview-card-closing" })
+                            .relative()
+                            .top(px((1.0 - presence) * -6.0))
+                            .opacity(presence)
+                            .w(px(460.0))
+                            .max_w(px(520.0))
+                            .p(px(20.0))
+                            .rounded(px(12.0))
+                            .bg(colors::BG_POPOVER())
+                            .border_1()
+                            .border_color(colors::BORDER_STRONG())
+                            .shadow(popover_shadow(presence))
+                            .flex()
+                            .flex_col()
+                            .gap(px(14.0))
+                            .child(rim_light(0.09))
+                            .when(live, |d| d.on_click(|_, _, cx| cx.stop_propagation()))
                                 .child(
                                     div()
                                         .flex()
@@ -9155,8 +10119,7 @@ impl TeaCodeApp {
                         ),
                 )
                 .with_priority(5)
-                .into_any_element(),
-            );
+                .into_any_element();
         }
         let viewport = window.viewport_size();
         let max_w = (f32::from(viewport.width) - 96.0).max(240.0);
@@ -9184,19 +10147,20 @@ impl TeaCodeApp {
         let pan = lb.pan;
         let is_zoomed = lb.zoom > 1.01;
 
-        Some(
-            deferred(
-                div()
-                    .id("image-lightbox")
-                    .occlude()
-                    .absolute()
-                    .inset_0()
-                    .bg(rgba(0x000000cc))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .overflow_hidden()
-                    .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _w, cx| {
+        deferred(
+            div()
+                .id(if live { "image-lightbox" } else { "image-lightbox-closing" })
+                .when(live, |d| d.occlude())
+                .absolute()
+                .inset_0()
+                .bg(rgba(scrim_alpha))
+                .opacity(presence)
+                .flex()
+                .items_center()
+                .justify_center()
+                .overflow_hidden()
+                .when(live, |d| {
+                    d.on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _w, cx| {
                         let dy = match ev.delta {
                             ScrollDelta::Lines(p) => p.y,
                             ScrollDelta::Pixels(p) => f32::from(p.y) / 40.0,
@@ -9245,12 +10209,13 @@ impl TeaCodeApp {
                         this.lightbox = None;
                         cx.notify();
                     }))
-                    .child(
-                        div()
-                            .id("lightbox-image-frame")
-                            .relative()
-                            .left(pan.x)
-                            .top(pan.y)
+                })
+                .child(
+                    div()
+                        .id(if live { "lightbox-image-frame" } else { "lightbox-image-frame-closing" })
+                        .relative()
+                        .left(pan.x)
+                        .top(pan.y + px((1.0 - presence) * -6.0))
                             .when(is_zoomed, |d| d.cursor_grab())
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -9380,8 +10345,7 @@ impl TeaCodeApp {
                     ),
             )
             .with_priority(4)
-            .into_any_element(),
-        )
+            .into_any_element()
     }
 
     /// The conversation (main chat or a subagent) named by `self.active_tab`.
@@ -9714,77 +10678,107 @@ impl TeaCodeApp {
     }
 
     fn render_confirm(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let id = self.confirm_delete.clone()?;
-        let title = self.sessions.iter().find(|s| s.id == id).map(|s| s.title.clone()).unwrap_or_else(|| id.clone());
-        Some(
-            deferred(
-                div()
-                    .id("confirm-overlay")
-                    .occlude()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .bg(gpui::rgba(0x000000a0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .on_click(cx.listener(|this, _ev, _w, cx| {
+        let confirm = self.confirm_delete.as_ref()?;
+        let presence = popover_open_presence(confirm.opened_at, &self.motion_live);
+        Some(self.render_confirm_panel(confirm, true, presence, cx))
+    }
+
+    fn render_closing_confirm(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (confirm, presence) = self.confirm_track.closing(&self.motion_live)?;
+        Some(self.render_confirm_panel(confirm, false, presence, cx))
+    }
+
+    fn render_confirm_panel(
+        &self,
+        confirm: &ConfirmDelete,
+        live: bool,
+        presence: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = confirm.session_id.clone();
+        let title = &confirm.title;
+        let scrim_alpha = (0xa0 as f32 * presence).round().clamp(0.0, 255.0) as u32;
+        let id_pfx = if live { "confirm" } else { "confirm-closing" };
+        deferred(
+            div()
+                .id(SharedString::from(format!("{id_pfx}-overlay")))
+                .when(live, |d| d.occlude())
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .bg(gpui::rgba(scrim_alpha))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(live, |d| {
+                    d.on_click(cx.listener(|this, _ev, _w, cx| {
                         this.confirm_delete = None;
                         cx.notify();
                     }))
-                    .child(
-                        div()
-                            .id("confirm-card")
-                            .w(px(380.))
-                            .p(px(18.))
-                            .rounded(px(12.))
-                            .bg(colors::BG_POPOVER())
-                            .border_1()
-                            .border_color(colors::BORDER_STRONG())
-                            .shadow_lg()
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.))
-                            .on_click(|_, _, cx| cx.stop_propagation())
-                            .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(colors::TEXT_PRIMARY()).child("Delete session?"))
-                            .child(div().text_size(px(12.5)).text_color(colors::TEXT_SECONDARY()).child(format!("Permanently delete “{title}”?")))
-                            .child(
-                                div()
-                                    .mt(px(6.))
-                                    .flex()
-                                    .justify_end()
-                                    .gap(px(8.))
-                                    .child(
-                                        toolbar_button("confirm-cancel", "Cancel")
-                                            .on_click(cx.listener(|this, _ev, _w, cx| {
-                                                this.confirm_delete = None;
-                                                cx.notify();
-                                            })),
+                })
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id_pfx}-card")))
+                        .relative()
+                        .top(px((1.0 - presence) * -6.0))
+                        .opacity(presence)
+                        .w(px(380.))
+                        .p(px(18.))
+                        .rounded(px(12.))
+                        .bg(colors::BG_POPOVER())
+                        .border_1()
+                        .border_color(colors::BORDER_STRONG())
+                        .shadow(popover_shadow(presence))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(rim_light(0.09))
+                        .when(live, |d| d.on_click(|_, _, cx| cx.stop_propagation()))
+                        .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(colors::TEXT_PRIMARY()).child("Delete session?"))
+                        .child(div().text_size(px(12.5)).text_color(colors::TEXT_SECONDARY()).child(format!("Permanently delete “{title}”?")))
+                        .child(
+                            div()
+                                .mt(px(6.))
+                                .flex()
+                                .justify_end()
+                                .gap(px(8.))
+                                .child(
+                                    toolbar_button(
+                                        if live { "confirm-cancel" } else { "confirm-closing-cancel" },
+                                        "Cancel",
                                     )
-                                    .child(
-                                        div()
-                                            .id("confirm-delete")
-                                            .px(px(12.))
-                                            .py(px(5.))
-                                            .rounded(px(7.))
-                                            .bg(colors::ACCENT_RED())
-                                            .hover(|s| s.bg(gpui::rgb(0xef4444)))
-                                            .text_size(px(12.5))
-                                            .text_color(colors::BG_VOID())
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                                this.delete_session(id.clone(), cx);
-                                                cx.notify();
-                                            }))
-                                            .child("Delete"),
-                                    ),
-                            ),
-                    ),
-            )
-            .with_priority(5)
-            .into_any_element(),
+                                    .when(live, |d| {
+                                        d.on_click(cx.listener(|this, _ev, _w, cx| {
+                                            this.confirm_delete = None;
+                                            cx.notify();
+                                        }))
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("{id_pfx}-delete")))
+                                        .px(px(12.))
+                                        .py(px(5.))
+                                        .rounded(px(7.))
+                                        .bg(colors::ACCENT_RED())
+                                        .text_size(px(12.5))
+                                        .text_color(colors::BG_VOID())
+                                        .when(live, |d| {
+                                            d.hover(|s| s.bg(gpui::rgb(0xef4444)))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                                    this.delete_session(id.clone(), cx);
+                                                    cx.notify();
+                                                }))
+                                        })
+                                        .child("Delete"),
+                                ),
+                        ),
+                ),
         )
+        .with_priority(5)
+        .into_any_element()
     }
 }
 
@@ -9803,17 +10797,36 @@ impl Render for TeaCodeApp {
         if self.file_drop.is_some() {
             self.motion_live.set(true);
         }
-        // A menu that just closed (or was replaced) lingers to fade out.
-        let open_stamp = self.context_menu.as_ref().map(|m| m.opened_at);
-        if let Some(prev) = self.menu_snapshot.take() {
-            if open_stamp != Some(prev.opened_at) {
-                self.menu_closing = Some((prev, Instant::now()));
-            }
-        }
-        self.menu_snapshot = self.context_menu.clone();
-        if self.menu_closing.as_ref().is_some_and(|(_, at)| at.elapsed() >= MENU_OUT) {
-            self.menu_closing = None;
-        }
+        // Floating surfaces that just closed (or were replaced) linger to fade out.
+        self.menu_track
+            .sync(self.context_menu.as_ref().map(|m| (m.opened_at, m.clone())));
+        self.picker_track
+            .sync(self.picker.as_ref().map(|p| (p.opened_at, p.clone())));
+        self.macro_picker_track.sync(
+            self.macro_picker
+                .as_ref()
+                .filter(|p| !self.macro_picker_items_for(&p.query).is_empty())
+                .map(|p| (p.opened_at, p.clone())),
+        );
+        let cwd_snap = self.cwd_picker.as_ref().map(|p| {
+            (
+                p.opened_at,
+                CwdPickerSnapshot {
+                    picker: p.clone(),
+                    query: self.cwd_input.read(cx).value().trim().to_string(),
+                    entries: self.cwd_picker_entries(cx),
+                },
+            )
+        });
+        self.cwd_picker_track.sync(cwd_snap);
+        self.prompt_bubble_track
+            .sync(self.prompt_bubble.as_ref().map(|b| (b.opened_at, b.clone())));
+        self.color_bubble_track
+            .sync(self.color_bubble.as_ref().map(|b| (b.opened_at, b.clone())));
+        self.confirm_track
+            .sync(self.confirm_delete.as_ref().map(|c| (c.opened_at, c.clone())));
+        self.lightbox_track
+            .sync(self.lightbox.as_ref().map(|lb| (lb.opened_at, lb.clone())));
         self.process_pending_browser_commands(window, cx);
         self.settle_drag_state(cx);
         self.reconcile_tiles();
@@ -9861,14 +10874,21 @@ impl Render for TeaCodeApp {
                 )
         });
 
+        let closing_picker = self.render_closing_picker(cx);
         let picker = self.render_picker(cx);
+        let closing_macro_picker = self.render_closing_macro_picker(cx);
         let macro_picker = self.render_macro_picker(cx);
+        let closing_cwd_picker = self.render_closing_cwd_picker(cx);
         let cwd_picker = self.render_cwd_picker(cx);
+        let closing_prompt_bubble = self.render_closing_prompt_bubble(cx);
         let prompt_bubble = self.render_prompt_bubble(cx);
+        let closing_color_bubble = self.render_closing_color_bubble(cx);
         let color_bubble = self.render_color_bubble(cx);
+        let closing_lightbox = self.render_closing_lightbox(window, cx);
         let lightbox = self.render_lightbox(window, cx);
         let menu = self.render_context_menu(cx);
         let closing_menu = self.render_closing_menu(cx);
+        let closing_confirm = self.render_closing_confirm(cx);
         let confirm = self.render_confirm(cx);
         let sidebar_w = if self.sidebar_collapsed { 0.0 } else { SIDEBAR_W };
         let sidebar = self.render_sidebar(cx);
@@ -9968,14 +10988,21 @@ impl Render for TeaCodeApp {
                         })),
                 )
             })
+            .children(closing_picker)
             .children(picker)
+            .children(closing_macro_picker)
             .children(macro_picker)
+            .children(closing_cwd_picker)
             .children(cwd_picker)
+            .children(closing_prompt_bubble)
             .children(prompt_bubble)
+            .children(closing_color_bubble)
             .children(color_bubble)
+            .children(closing_lightbox)
             .children(lightbox)
             .children(closing_menu)
             .children(menu)
+            .children(closing_confirm)
             .children(confirm)
             .children(self.file_drop.map(teabag_overlay))
             .child(dither_overlay())

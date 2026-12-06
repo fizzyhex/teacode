@@ -68,6 +68,7 @@ pub enum MdBlock {
     Checkbox { line_index: usize, checked: bool, spans: Vec<InlineSpan> },
     Bullet { spans: Vec<InlineSpan> },
     CodeBlock { lang: String, code: String },
+    Visual { spec: String },
     Image { alt: String, src: String },
     Svg { code: String },
     Paragraph { spans: Vec<InlineSpan> },
@@ -133,6 +134,8 @@ fn collect_blocks(node: Node, src: &str, is_streaming: bool, out: &mut Vec<MdBlo
 
                 if delimiter_count < 2 && is_streaming {
                     out.push(MdBlock::StreamingPending);
+                } else if lang.eq_ignore_ascii_case("visual") || lang.eq_ignore_ascii_case("teacode-visual") {
+                    out.push(MdBlock::Visual { spec: code });
                 } else {
                     out.push(MdBlock::CodeBlock { lang, code });
                 }
@@ -745,5 +748,19 @@ mod tests {
                 InlineSpan::Text(".".into()),
             ]
         );
+    }
+
+    #[test]
+    fn parses_visual_fenced_blocks_and_streams_pending_when_unclosed() {
+        let closed = parse_markdown("```visual\n{\"kind\":\"metrics\",\"items\":[]}\n```\n", false);
+        assert_eq!(
+            closed,
+            vec![MdBlock::Visual {
+                spec: "{\"kind\":\"metrics\",\"items\":[]}".into(),
+            }]
+        );
+
+        let streaming = parse_markdown("```visual\n{\"kind\":\"metrics\"", true);
+        assert_eq!(streaming, vec![MdBlock::StreamingPending]);
     }
 }

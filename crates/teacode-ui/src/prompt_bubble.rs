@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -14,7 +14,7 @@ use gpui::{
 };
 use serde_json::json;
 
-use crate::app::TeaCodeApp;
+use crate::app::{popover_open_presence, popover_shadow, TeaCodeApp};
 use crate::icons::{icon, Icon};
 use crate::input::{TextInput, TextInputEvent};
 use crate::prompt_link::{
@@ -23,7 +23,7 @@ use crate::prompt_link::{
     resolve, resolve_args, rgb_to_hsv, today_days, weekday, InputKind, Param, ParamOption,
     ParamState, Rgba8, Segment, MONTHS,
 };
-use crate::theme::{colors, pill_bg, tint, MONO_FONT};
+use crate::theme::{colors, pill_bg, rim_light, tint, MONO_FONT};
 use crate::widgets::div;
 
 // ---------------------------------------------------------------------------
@@ -43,6 +43,7 @@ pub enum ColorDrag {
     Alpha,
 }
 
+#[derive(Clone)]
 pub struct ColorPickerState {
     pub hue: f32,
     pub sat: f32,
@@ -194,7 +195,9 @@ pub enum ColorBubbleTarget {
     ChatInput { range: Range<usize> },
 }
 
+#[derive(Clone)]
 pub struct ColorBubbleState {
+    pub opened_at: Instant,
     pub anchor: Point<Pixels>,
     pub picker: ColorPickerState,
     pub target: ColorBubbleTarget,
@@ -257,7 +260,9 @@ pub fn staged_item_key(label: &str, template: &str, script_path: Option<&str>) -
 // Parameterised prompt / script link bubble
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 pub struct PromptBubbleState {
+    pub opened_at: Instant,
     pub section_id: Option<String>,
     pub label: String,
     pub template: String,
@@ -442,6 +447,7 @@ impl TeaCodeApp {
         );
 
         self.prompt_bubble = Some(PromptBubbleState {
+            opened_at: Instant::now(),
             section_id,
             label,
             template,
@@ -513,7 +519,7 @@ impl TeaCodeApp {
         .detach();
 
         let picker = ColorPickerState::new(color, true, prefer_rgba, color_input, cx);
-        self.color_bubble = Some(ColorBubbleState { anchor, picker, target });
+        self.color_bubble = Some(ColorBubbleState { opened_at: Instant::now(), anchor, picker, target });
         cx.notify();
     }
 
@@ -941,6 +947,22 @@ impl TeaCodeApp {
 
     pub fn render_prompt_bubble(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let b = self.prompt_bubble.as_ref()?;
+        let presence = popover_open_presence(b.opened_at, &self.motion_live);
+        Some(self.render_prompt_bubble_panel(b, true, presence, cx))
+    }
+
+    pub fn render_closing_prompt_bubble(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (b, presence) = self.prompt_bubble_track.closing(&self.motion_live)?;
+        Some(self.render_prompt_bubble_panel(b, false, presence, cx))
+    }
+
+    fn render_prompt_bubble_panel(
+        &self,
+        b: &PromptBubbleState,
+        live: bool,
+        presence: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let resolved = b.resolved();
         let ready = resolved.is_some();
 
@@ -1048,78 +1070,83 @@ impl TeaCodeApp {
         // Active parameter editor panel
         let editor_panel = self.render_active_param_editor(b, cx);
 
-        Some(
-            deferred(
-                anchored()
-                    .position(b.anchor)
-                    .anchor(Corner::TopLeft)
-                    .snap_to_window_with_margin(px(10.))
-                    .child(
-                        div()
-                            .id("prompt-bubble")
-                            .occlude()
-                            .w(px(340.))
-                            .rounded(px(12.))
-                            .bg(colors::BG_POPOVER())
-                            .border_1()
-                            .border_color(colors::BORDER_STRONG())
-                            .shadow_lg()
-                            .flex()
-                            .flex_col()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_mouse_down_out(cx.listener(|this, _ev, _w, cx| {
-                                this.close_prompt_bubble(cx);
-                            }))
-                            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
-                                let mut changed = false;
-                                if let Some(b) = &mut this.prompt_bubble {
-                                    if b.color_picker.dragging.is_some() {
-                                        if ev.pressed_button == Some(MouseButton::Left) {
-                                            if b.color_picker.apply_drag(ev.position, cx) {
-                                                let formatted = b.color_picker.formatted();
-                                                let pi = b.active_param;
-                                                if let Some(st) = b.states.get_mut(pi) {
-                                                    let sel = st.selected;
-                                                    if let Some(slot) = st.values.get_mut(sel) {
-                                                        *slot = formatted;
+        deferred(
+            anchored()
+                .position(b.anchor)
+                .anchor(Corner::TopLeft)
+                .snap_to_window_with_margin(px(10.))
+                .child(
+                    div()
+                        .id(if live { "prompt-bubble" } else { "prompt-bubble-closing" })
+                        .relative()
+                        .top(px((1.0 - presence) * -6.0))
+                        .opacity(presence)
+                        .when(live, |d| d.occlude())
+                        .w(px(340.))
+                        .rounded(px(12.))
+                        .bg(colors::BG_POPOVER())
+                        .border_1()
+                        .border_color(colors::BORDER_STRONG())
+                        .shadow(popover_shadow(presence))
+                        .flex()
+                        .flex_col()
+                        .child(rim_light(0.09))
+                        .when(live, |d| {
+                            d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_down_out(cx.listener(|this, _ev, _w, cx| {
+                                    this.close_prompt_bubble(cx);
+                                }))
+                                .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
+                                    let mut changed = false;
+                                    if let Some(b) = &mut this.prompt_bubble {
+                                        if b.color_picker.dragging.is_some() {
+                                            if ev.pressed_button == Some(MouseButton::Left) {
+                                                if b.color_picker.apply_drag(ev.position, cx) {
+                                                    let formatted = b.color_picker.formatted();
+                                                    let pi = b.active_param;
+                                                    if let Some(st) = b.states.get_mut(pi) {
+                                                        let sel = st.selected;
+                                                        if let Some(slot) = st.values.get_mut(sel) {
+                                                            *slot = formatted;
+                                                        }
                                                     }
+                                                    changed = true;
                                                 }
-                                                changed = true;
+                                            } else {
+                                                b.color_picker.dragging = None;
                                             }
-                                        } else {
-                                            b.color_picker.dragging = None;
+                                        } else if b.dragging_range {
+                                            if ev.pressed_button == Some(MouseButton::Left) {
+                                                if let Some(InputKind::Range(lo, hi)) =
+                                                    b.active_input_kind()
+                                                {
+                                                    this.update_prompt_range_from_pos(
+                                                        ev.position,
+                                                        lo,
+                                                        hi,
+                                                    );
+                                                    changed = true;
+                                                }
+                                            } else {
+                                                b.dragging_range = false;
+                                            }
                                         }
-                                    } else if b.dragging_range {
-                                        if ev.pressed_button == Some(MouseButton::Left) {
-                                            if let Some(InputKind::Range(lo, hi)) =
-                                                b.active_input_kind()
-                                            {
-                                                this.update_prompt_range_from_pos(
-                                                    ev.position,
-                                                    lo,
-                                                    hi,
-                                                );
-                                                changed = true;
-                                            }
-                                        } else {
+                                    }
+                                    if changed {
+                                        this.schedule_script_live_apply(cx);
+                                        cx.notify();
+                                    }
+                                }))
+                                .on_mouse_up(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _ev: &MouseUpEvent, _w, _cx| {
+                                        if let Some(b) = &mut this.prompt_bubble {
+                                            b.color_picker.dragging = None;
                                             b.dragging_range = false;
                                         }
-                                    }
-                                }
-                                if changed {
-                                    this.schedule_script_live_apply(cx);
-                                    cx.notify();
-                                }
-                            }))
-                            .on_mouse_up(
-                                MouseButton::Left,
-                                cx.listener(|this, _ev: &MouseUpEvent, _w, _cx| {
-                                    if let Some(b) = &mut this.prompt_bubble {
-                                        b.color_picker.dragging = None;
-                                        b.dragging_range = false;
-                                    }
-                                }),
-                            )
+                                    }),
+                                )
+                        })
                             // Header
                             .child({
                                 let is_script = b.is_script();
@@ -1352,8 +1379,7 @@ impl TeaCodeApp {
                     ),
             )
             .with_priority(7)
-            .into_any_element(),
-        )
+            .into_any_element()
     }
 
     fn render_active_param_editor(
@@ -2100,60 +2126,81 @@ impl TeaCodeApp {
 
     pub fn render_color_bubble(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let cb = self.color_bubble.as_ref()?;
+        let presence = popover_open_presence(cb.opened_at, &self.motion_live);
+        Some(self.render_color_bubble_panel(cb, true, presence, cx))
+    }
+
+    pub fn render_closing_color_bubble(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (cb, presence) = self.color_bubble_track.closing(&self.motion_live)?;
+        Some(self.render_color_bubble_panel(cb, false, presence, cx))
+    }
+
+    fn render_color_bubble_panel(
+        &self,
+        cb: &ColorBubbleState,
+        live: bool,
+        presence: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let c = cb.picker.rgba();
         let formatted = cb.picker.formatted();
         let hsl = c.hsl_css();
         let is_chat = matches!(cb.target, ColorBubbleTarget::ChatInput { .. });
 
-        Some(
-            deferred(
-                anchored()
-                    .position(cb.anchor)
-                    .anchor(Corner::TopLeft)
-                    .snap_to_window_with_margin(px(10.))
-                    .child(
-                        div()
-                            .id("color-bubble")
-                            .occlude()
-                            .w(px(268.))
-                            .rounded(px(12.))
-                            .bg(colors::BG_POPOVER())
-                            .border_1()
-                            .border_color(colors::BORDER_STRONG())
-                            .shadow_lg()
-                            .flex()
-                            .flex_col()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_mouse_down_out(cx.listener(|this, _ev, _w, cx| {
-                                this.color_bubble = None;
-                                cx.notify();
-                            }))
-                            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
-                                let mut next_val = None;
-                                if let Some(cb) = &mut this.color_bubble {
-                                    if cb.picker.dragging.is_some() {
-                                        if ev.pressed_button == Some(MouseButton::Left) {
-                                            if cb.picker.apply_drag(ev.position, cx) {
-                                                next_val = Some(cb.picker.formatted());
+        deferred(
+            anchored()
+                .position(cb.anchor)
+                .anchor(Corner::TopLeft)
+                .snap_to_window_with_margin(px(10.))
+                .child(
+                    div()
+                        .id(if live { "color-bubble" } else { "color-bubble-closing" })
+                        .relative()
+                        .top(px((1.0 - presence) * -6.0))
+                        .opacity(presence)
+                        .when(live, |d| d.occlude())
+                        .w(px(268.))
+                        .rounded(px(12.))
+                        .bg(colors::BG_POPOVER())
+                        .border_1()
+                        .border_color(colors::BORDER_STRONG())
+                        .shadow(popover_shadow(presence))
+                        .flex()
+                        .flex_col()
+                        .child(rim_light(0.09))
+                        .when(live, |d| {
+                            d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_down_out(cx.listener(|this, _ev, _w, cx| {
+                                    this.color_bubble = None;
+                                    cx.notify();
+                                }))
+                                .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
+                                    let mut next_val = None;
+                                    if let Some(cb) = &mut this.color_bubble {
+                                        if cb.picker.dragging.is_some() {
+                                            if ev.pressed_button == Some(MouseButton::Left) {
+                                                if cb.picker.apply_drag(ev.position, cx) {
+                                                    next_val = Some(cb.picker.formatted());
+                                                }
+                                            } else {
+                                                cb.picker.dragging = None;
                                             }
-                                        } else {
-                                            cb.picker.dragging = None;
                                         }
                                     }
-                                }
-                                if let Some(v) = next_val {
-                                    this.apply_color_bubble_to_chat(&v, cx);
-                                    cx.notify();
-                                }
-                            }))
-                            .on_mouse_up(
-                                MouseButton::Left,
-                                cx.listener(|this, _ev: &MouseUpEvent, _w, _cx| {
-                                    if let Some(cb) = &mut this.color_bubble {
-                                        cb.picker.dragging = None;
+                                    if let Some(v) = next_val {
+                                        this.apply_color_bubble_to_chat(&v, cx);
+                                        cx.notify();
                                     }
-                                }),
-                            )
+                                }))
+                                .on_mouse_up(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _ev: &MouseUpEvent, _w, _cx| {
+                                        if let Some(cb) = &mut this.color_bubble {
+                                            cb.picker.dragging = None;
+                                        }
+                                    }),
+                                )
+                        })
                             // Header
                             .child(
                                 div()
@@ -2210,7 +2257,7 @@ impl TeaCodeApp {
                             // Picker body
                             .child(div().p(px(10.)).child(self.render_color_picker_body(
                                 &cb.picker,
-                                "cb-cp",
+                                if live { "cb-cp" } else { "cb-cp-closing" },
                                 true,
                                 cx,
                             )))
@@ -2308,8 +2355,7 @@ impl TeaCodeApp {
                     ),
             )
             .with_priority(7)
-            .into_any_element(),
-        )
+            .into_any_element()
     }
 
     // -----------------------------------------------------------------------

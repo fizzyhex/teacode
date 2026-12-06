@@ -32,6 +32,11 @@ export const STATIC_SYSTEM_PROMPT = `${STATIC_SYSTEM_PROMPT_BASE}
 
 *Always embed media after creating something visual*
 ![SMIL Image](./image.svg)
+
+*Native visual cards: fenced \`visual\` JSON (or \`{"file":"./card.visual.json"}\`) renders native UI cards — prefer over building composite PNGs when comparing images or showing stats:*
+- compare: \`{"kind":"compare","title":"...","tabs":[{"label":"...","items":[{"label":"...","badge":"...","accent":true,"src":"./a.png"}]}],"strip":{"title":"...","items":[{"src":"./i.png","size":32,"label":"32px"}]}}\` (or top-level \`items\` without \`tabs\`)
+- carousel: \`{"kind":"carousel","title":"...","slides":[{"label":"...","src":"./a.png","caption":"..."}]}\`
+- chart / metrics / table: \`{"kind":"chart","title":"...","unit":"KB","bars":[{"label":"...","value":12,"tone":"green|blue|amber|purple|red"}]}\` · \`{"kind":"metrics","items":[{"label":"...","value":"...","delta":"...","tone":"green"}]}\` · \`{"kind":"table","columns":[...],"rows":[[...]]}\`
 \`\`\`
 `;
 
@@ -47,6 +52,11 @@ export const AGY_STATIC_SYSTEM_PROMPT = `${STATIC_SYSTEM_PROMPT_BASE}
 
 *Always embed media after creating something visual*
 ![SMIL Image](/path/to/image.svg)
+
+*Native visual cards: fenced \`visual\` JSON (or \`{"file":"/path/to/card.visual.json"}\`) renders native UI cards — prefer over building composite PNGs when comparing images or showing stats:*
+- compare: \`{"kind":"compare","title":"...","tabs":[{"label":"...","items":[{"label":"...","badge":"...","accent":true,"src":"/path/to/a.png"}]}],"strip":{"title":"...","items":[{"src":"/path/to/i.png","size":32,"label":"32px"}]}}\` (or top-level \`items\` without \`tabs\`)
+- carousel: \`{"kind":"carousel","title":"...","slides":[{"label":"...","src":"/path/to/a.png","caption":"..."}]}\`
+- chart / metrics / table: \`{"kind":"chart","title":"...","unit":"KB","bars":[{"label":"...","value":12,"tone":"green|blue|amber|purple|red"}]}\` · \`{"kind":"metrics","items":[{"label":"...","value":"...","delta":"...","tone":"green"}]}\` · \`{"kind":"table","columns":[...],"rows":[[...]]}\`
 \`\`\`
 `;
 
