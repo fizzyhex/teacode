@@ -11,12 +11,17 @@ use gpui::{canvas, DispatchPhase, ElementInputHandler, MouseMoveEvent as MoveEv,
 
 /// Widest a document's text column grows.
 const DOC_MAX_W: f32 = 720.0;
+/// Space above a document's first line.
+const DOC_PAD_TOP: f32 = 44.0;
 
 pub(super) struct DocTab {
     pub id: String,
     pub session_id: String,
     pub kind: DocKind,
     pub editor: Entity<DocEditor>,
+    /// The pane, drawn as its own cached view that redraws when the editor
+    /// changes (typing redraws the document, not the whole workspace).
+    pub view: Entity<super::AppRegion>,
     _sub: Subscription,
 }
 
@@ -171,12 +176,66 @@ enum Piece {
         quote: bool,
         code: Option<(bool, bool)>,
         placeholder: Option<SharedString>,
+        row: Option<u64>,
     },
     Widget {
         src: Range<usize>,
         kind: SegKind,
         body: String,
+        row: Option<u64>,
     },
+    /// Rows far off screen, as one block of their last drawn height.
+    Gap(Pixels),
+}
+
+/// The part of a document's column worth laying out, in column coordinates,
+/// and the column's width (row heights hold only at the width they were drawn).
+#[derive(Clone, Copy)]
+struct Viewport {
+    top: Pixels,
+    bottom: Pixels,
+    width: u32,
+}
+
+/// Rows past the viewport become one spacer, when their height is known.
+struct Culler {
+    view: Option<Viewport>,
+    /// Column y of the next row.
+    y: Pixels,
+    gap: Pixels,
+}
+
+impl Culler {
+    /// The key a row's height is kept under: its source and state, at this width.
+    fn key(&self, parts: impl Hash) -> Option<u64> {
+        let view = self.view?;
+        let mut h = DefaultHasher::new();
+        view.width.hash(&mut h);
+        parts.hash(&mut h);
+        Some(h.finish())
+    }
+
+    /// Whether the row (of height `known`, if drawn before) can be skipped; a
+    /// skipped row joins the pending gap. `keep` rows are always drawn.
+    fn skip(&mut self, known: Option<Pixels>, keep: bool) -> bool {
+        let Some(view) = self.view else { return false };
+        let Some(h) = known else {
+            self.y += px(24.);
+            return false;
+        };
+        let off = self.y + h < view.top || self.y > view.bottom;
+        self.y += h;
+        if off && !keep {
+            self.gap += h;
+        }
+        off && !keep
+    }
+
+    fn flush(&mut self, out: &mut Vec<Piece>) {
+        if self.gap > px(0.) {
+            out.push(Piece::Gap(std::mem::replace(&mut self.gap, px(0.))));
+        }
+    }
 }
 
 impl TeaCodeApp {
@@ -216,13 +275,27 @@ impl TeaCodeApp {
             DocEvent::FollowLink { label, target, image, anchor } => {
                 this.follow_doc_link(&doc_id, label.clone(), target.clone(), *image, *anchor, cx);
             }
-            DocEvent::Saved => {
-                this.persist_open_docs(cx);
-                cx.notify();
+            // The focused doc's view redraws on the editor's own notify, and
+            // the title bar (its tab's dirty mark) with it. A doc saved while
+            // out of view (save all) needs the app to redraw its tab.
+            DocEvent::Saved { new_file } => {
+                if *new_file {
+                    this.persist_open_docs(cx);
+                }
+                if this.focused_doc.as_deref() != Some(doc_id.as_str()) {
+                    cx.notify();
+                }
             }
             DocEvent::SaveFailed(msg) => this.toast(msg.clone(), true, cx),
         });
-        self.docs.push(DocTab { id: id.clone(), session_id: sid, kind, editor, _sub: sub });
+        let app = cx.entity();
+        let pane_id = id.clone();
+        let view = cx.new(|cx| {
+            let mut region = super::AppRegion::new(&app, move |this, _window, cx| this.render_doc_pane(&pane_id, cx), cx);
+            region.follow(&editor, cx);
+            region
+        });
+        self.docs.push(DocTab { id: id.clone(), session_id: sid, kind, editor, view, _sub: sub });
         id
     }
 
@@ -576,7 +649,7 @@ impl TeaCodeApp {
     }
 
     /// Lays a document out as lines and widgets.
-    fn doc_pieces(&self, editor: &DocEditor, focused: bool) -> Vec<Piece> {
+    fn doc_pieces(&self, editor: &DocEditor, focused: bool, view: Option<Viewport>) -> Vec<Piece> {
         let text = editor.text();
         let (lines, segs) = editor.structure();
         let sel = editor.ed.sel.clone();
@@ -585,7 +658,10 @@ impl TeaCodeApp {
         let blank_note = editor.kind == DocKind::Note && editor.is_blank() && lines.len() <= 1;
 
         let mut out = Vec::with_capacity(lines.len());
-        let push_line = |out: &mut Vec<Piece>, src: Range<usize>, styled: Rc<StyledLine>, look: LineLook, code: Option<(bool, bool)>, first: bool| {
+        let mut cull = Culler { view, y: px(0.), gap: px(0.) };
+        // The caret's row is always drawn: moving, revealing and IME all ask where it is.
+        let has_caret = |r: &Range<usize>| cursor >= r.start && cursor <= r.end;
+        let push_line = |out: &mut Vec<Piece>, src: Range<usize>, styled: Rc<StyledLine>, look: LineLook, code: Option<(bool, bool)>, first: bool, row: Option<u64>| {
             let active = touches(&src);
             let caret = (focused && cursor >= src.start && cursor <= src.end && sel.is_empty())
                 .then(|| styled.map.to_disp(cursor - src.start));
@@ -615,6 +691,7 @@ impl TeaCodeApp {
                 selection,
                 code,
                 placeholder: None,
+                row,
             });
         };
 
@@ -626,6 +703,11 @@ impl TeaCodeApp {
                 _ => None,
             };
             if widget.is_some() {
+                let row = cull.key(("widget", &text[src.clone()]));
+                if cull.skip(row.and_then(|k| editor.row_height(k)), has_caret(&src)) {
+                    continue;
+                }
+                cull.flush(&mut out);
                 let body = match &seg.kind {
                     SegKind::Fence { .. } => {
                         let inner_start = lines[seg.lines.start].end + 1;
@@ -634,7 +716,7 @@ impl TeaCodeApp {
                     }
                     _ => text[src.clone()].to_string(),
                 };
-                out.push(Piece::Widget { src, kind: seg.kind.clone(), body });
+                out.push(Piece::Widget { src, kind: seg.kind.clone(), body, row });
                 continue;
             }
             let is_code = matches!(seg.kind, SegKind::Fence { .. } | SegKind::Svg);
@@ -644,17 +726,29 @@ impl TeaCodeApp {
                 let line = &text[r.clone()];
                 if is_code {
                     let delim = matches!(seg.kind, SegKind::Fence { .. }) && (k == 0 || (k == n - 1 && n > 1));
+                    let edges = (k == 0, k == n - 1);
+                    let row = cull.key(("code", line, delim, edges));
+                    if cull.skip(row.and_then(|k| editor.row_height(k)), has_caret(&r)) {
+                        continue;
+                    }
+                    cull.flush(&mut out);
                     let styled = Rc::new(live_md::plain_line(line, if delim { live_md::MARKER } else { 0 }));
-                    push_line(&mut out, r, styled, code_look(), Some((k == 0, k == n - 1)), false);
+                    push_line(&mut out, r, styled, code_look(), Some(edges), false, row);
                 } else {
                     let prev_blank = li == 0 || text[lines[li - 1].clone()].trim().is_empty();
                     let active = touches(&r);
+                    let row = cull.key(("line", line, active, prev_blank, li == 0));
+                    if cull.skip(row.and_then(|k| editor.row_height(k)), has_caret(&r)) {
+                        continue;
+                    }
+                    cull.flush(&mut out);
                     let styled = editor.styled(line, active, prev_blank, &decorate);
                     let lk = look(styled.kind);
-                    push_line(&mut out, r, styled, lk, None, li == 0);
+                    push_line(&mut out, r, styled, lk, None, li == 0, row);
                 }
             }
         }
+        cull.flush(&mut out);
         if blank_note {
             if let Some(Piece::Line { placeholder, look: lk, .. }) = out.first_mut() {
                 *placeholder = Some("Untitled".into());
@@ -671,11 +765,24 @@ impl TeaCodeApp {
         let editor = doc.editor.clone();
         let sid = doc.session_id.clone();
         let focused = self.focused_doc.as_deref() == Some(id);
+        // Lay out what's within a screen of the viewport (as of the last frame);
+        // the rest is spacers. Until the pane has a size, everything is drawn.
+        let viewport = {
+            let e = editor.read(cx);
+            let view = e.scroll.bounds();
+            let scroll_w = f32::from(view.size.width);
+            let view_h = view.size.height;
+            (scroll_w > 80.0 && view_h > px(0.)).then(|| {
+                let col_w = (scroll_w - 96.0).min(DOC_MAX_W);
+                let top = -e.scroll.offset().y - px(DOC_PAD_TOP);
+                Viewport { top: top - view_h, bottom: top + view_h * 2., width: col_w.to_bits() }
+            })
+        };
         let (pieces, focus, scroll, bar, smooth, doc_path) = {
             let e = editor.read(cx);
             e.geoms.borrow_mut().clear();
             (
-                self.doc_pieces(e, focused),
+                self.doc_pieces(e, focused, viewport),
                 e.focus_handle.clone(),
                 e.scroll.clone(),
                 e.bar.clone(),
@@ -687,8 +794,12 @@ impl TeaCodeApp {
         let mut children: Vec<AnyElement> = Vec::with_capacity(pieces.len());
         for piece in pieces {
             match piece {
-                Piece::Line { src, styled, look, overrides, caret, selection, gap, quote, code, placeholder } => {
-                    let el = LineElement::new(editor.clone(), src, styled, look, overrides, placeholder, caret, selection, focused);
+                Piece::Line { src, styled, look, overrides, caret, selection, gap, quote, code, placeholder, row } => {
+                    // What the row adds around the text: its gap and a code block's padding.
+                    let extra = gap
+                        + code.map_or(0., |(first, last)| (if first { 8. } else { 0. }) + (if last { 8. } else { 0. }));
+                    let row = row.map(|k| (k, px(extra)));
+                    let el = LineElement::new(editor.clone(), src, styled, look, overrides, placeholder, caret, selection, focused, row);
                     let row = div().w_full().min_w_0().flex_shrink_0().pt(px(gap));
                     let row = match code {
                         Some((first, last)) => row.child(
@@ -707,9 +818,10 @@ impl TeaCodeApp {
                     };
                     children.push(row.into_any_element());
                 }
-                Piece::Widget { src, kind, body } => {
-                    children.push(self.render_doc_widget(&editor, id, &sid, &doc_path, src, kind, body, cx));
+                Piece::Widget { src, kind, body, row } => {
+                    children.push(self.render_doc_widget(&editor, id, &sid, &doc_path, src, kind, body, row, cx));
                 }
+                Piece::Gap(h) => children.push(div().w_full().flex_shrink_0().h(h).into_any_element()),
             }
         }
 
@@ -834,7 +946,7 @@ impl TeaCodeApp {
                             .flex()
                             .flex_col()
                             .items_center()
-                            .pt(px(44.))
+                            .pt(px(DOC_PAD_TOP))
                             .pb(px(160.))
                             .child(
                                 div()
@@ -866,6 +978,7 @@ impl TeaCodeApp {
         src: Range<usize>,
         kind: SegKind,
         body: String,
+        row: Option<u64>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let key = format!("doc:{doc_id}:{}", src.start);
@@ -884,7 +997,11 @@ impl TeaCodeApp {
             let src = src.clone();
             canvas(
                 move |bounds, _, cx| {
-                    editor.read(cx).geoms.borrow_mut().push(LineGeom { src: src.clone(), bounds, text: None });
+                    let e = editor.read(cx);
+                    e.geoms.borrow_mut().push(LineGeom { src: src.clone(), bounds, text: None });
+                    if let Some(key) = row {
+                        e.set_row_height(key, bounds.size.height);
+                    }
                 },
                 |_, _, _, _| {},
             )

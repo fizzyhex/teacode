@@ -890,10 +890,10 @@ impl TeaCodeApp {
                 let bid = bid.clone();
                 div().size_full().flex().child(self.render_browser_pane(&bid, cx)).into_any_element()
             }
-            ActiveTab::Doc(id) => {
-                let id = id.clone();
-                self.render_doc_pane(&id, cx)
-            }
+            ActiveTab::Doc(id) => match self.doc(id) {
+                Some(d) => d.view.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
+                None => div().size_full().into_any_element(),
+            },
         }
     }
 

@@ -11210,17 +11210,24 @@ struct AppViews {
 /// inside it notifies this view alone.
 pub(crate) struct AppRegion {
     app: WeakEntity<TeaCodeApp>,
-    render: fn(&mut TeaCodeApp, &mut Window, &mut Context<TeaCodeApp>) -> AnyElement,
-    _follow_app: Subscription,
+    render: Rc<dyn Fn(&mut TeaCodeApp, &mut Window, &mut Context<TeaCodeApp>) -> AnyElement>,
+    _follows: Vec<Subscription>,
 }
 
 impl AppRegion {
-    fn new(
+    pub(crate) fn new(
         app: &Entity<TeaCodeApp>,
-        render: fn(&mut TeaCodeApp, &mut Window, &mut Context<TeaCodeApp>) -> AnyElement,
+        render: impl Fn(&mut TeaCodeApp, &mut Window, &mut Context<TeaCodeApp>) -> AnyElement + 'static,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self { app: app.downgrade(), render, _follow_app: cx.observe(app, |_, _, cx| cx.notify()) }
+        Self { app: app.downgrade(), render: Rc::new(render), _follows: vec![cx.observe(app, |_, _, cx| cx.notify())] }
+    }
+
+    /// Also redraws when `entity` notifies. A cached view only knows its own
+    /// notifications: a model it merely reads (a document's editor) has to be
+    /// followed, or its changes wait for the next unrelated redraw.
+    pub(crate) fn follow<T: 'static>(&mut self, entity: &Entity<T>, cx: &mut Context<Self>) {
+        self._follows.push(cx.observe(entity, |_, _, cx| cx.notify()));
     }
 }
 
@@ -11229,7 +11236,7 @@ impl Render for AppRegion {
         let Some(app) = self.app.upgrade() else {
             return div().into_any_element();
         };
-        let render = self.render;
+        let render = self.render.clone();
         let el = app.update(cx, |app, cx| {
             // Motion inside this region asks this view, not the app, for its next frame.
             let outer = app.motion_live.replace(false);
