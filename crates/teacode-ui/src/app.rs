@@ -84,6 +84,7 @@ mod files;
 mod git_switcher;
 mod providers;
 mod queue;
+mod remote;
 mod titlebar;
 mod workspace;
 
