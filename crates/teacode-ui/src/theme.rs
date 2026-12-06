@@ -271,8 +271,8 @@ pub fn backdrop_grid(light: GridLight, lit_from: Point<Pixels>) -> impl IntoElem
         move |bounds: Bounds<Pixels>, _, window: &mut Window, _cx| {
             const STEP: f32 = 32.0;
             const RADIUS: f32 = 320.0;
-            const LINE_PEAK: f32 = 0.085;
-            const NODE_PEAK: f32 = 0.26;
+            const LINE_PEAK: f32 = 0.045;
+            const NODE_PEAK: f32 = 0.1;
             let width = f32::from(bounds.size.width);
             let height = f32::from(bounds.size.height);
             let ox = f32::from(bounds.origin.x);
