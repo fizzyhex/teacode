@@ -2,7 +2,8 @@
 //!
 //! Open documents and the session's notes are offered straight away; typing
 //! searches the working directory too. A chosen file reads `@name` in the
-//! composer and reaches the agent as its absolute path.
+//! composer and reaches the agent as its absolute path. A mention may name
+//! lines too (`@name:12-40`): typed by hand, or from a doc's selection.
 
 use super::*;
 use super::docs::{chat_root, is_markdown_path};
@@ -248,8 +249,32 @@ impl TeaCodeApp {
         cx.notify();
     }
 
-    /// "Mention in chat": `@file` at the composer's caret.
-    pub(super) fn mention_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    /// "Mention selection in chat" (Ctrl+L in a doc): `@file:12-40` for the
+    /// lines the doc's selection covers, or the whole file with none.
+    pub(super) fn mention_doc_selection(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(doc) = self.doc(id) else { return false };
+        let e = doc.editor.read(cx);
+        let Some(path) = e.path.clone() else {
+            if e.is_blank() {
+                return false;
+            }
+            // A note gets its file on its first save.
+            let editor = doc.editor.clone();
+            let lines = editor.read(cx).selected_line_numbers();
+            editor.update(cx, |e, cx| {
+                e.save_now(cx);
+            });
+            let Some(path) = editor.read(cx).path.clone() else { return false };
+            self.mention_file(path, lines, window, cx);
+            return true;
+        };
+        let lines = e.selected_line_numbers();
+        self.mention_file(path, lines, window, cx);
+        true
+    }
+
+    /// "Mention in chat": `@file` (or `@file:12-40`) at the composer's caret.
+    pub(super) fn mention_file(&mut self, path: PathBuf, lines: Option<(u32, u32)>, window: &mut Window, cx: &mut Context<Self>) {
         // Unsaved notes have nothing to point at yet.
         if let Some(d) = self.docs.iter().find(|d| d.editor.read(cx).path.as_deref() == Some(path.as_path())) {
             d.editor.clone().update(cx, |e, cx| {
@@ -262,7 +287,7 @@ impl TeaCodeApp {
             let i = self.chat_input.read(cx);
             i.value()[..i.cursor()].chars().next_back().is_some_and(|c| !c.is_whitespace())
         };
-        let token = format!("{}@{label} ", if needs_space { " " } else { "" });
+        let token = format!("{}@{label}{} ", if needs_space { " " } else { "" }, lines.map(line_suffix).unwrap_or_default());
         self.chat_input.update(cx, |i, cx| i.insert(&token, cx));
     }
 
@@ -318,18 +343,22 @@ impl TeaCodeApp {
         out
     }
 
-    /// A file token was clicked (composer or sent message): open it.
-    pub(super) fn open_mentioned_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    /// A file token was clicked (composer or sent message): open it, with
+    /// its lines selected when it names some.
+    pub(super) fn open_mentioned_file(&mut self, path: PathBuf, lines: Option<(u32, u32)>, cx: &mut Context<Self>) {
         if is_markdown_path(&path) {
-            self.open_doc_path(path, true, cx);
+            let Some(id) = self.open_doc_path(path, true, cx) else { return };
+            if let (Some((a, b)), Some(doc)) = (lines, self.doc(&id)) {
+                doc.editor.clone().update(cx, |e, cx| e.select_lines(a, b, cx));
+            }
         } else if let Err(e) = open_path_external(&path) {
             self.toast(format!("Could not open file: {e}"), true, cx);
         }
     }
 
-    pub(super) fn on_file_token_clicked(&mut self, label: &str, cx: &mut Context<Self>) {
+    pub(super) fn on_file_token_clicked(&mut self, label: &str, lines: Option<(u32, u32)>, cx: &mut Context<Self>) {
         if let Some(m) = self.file_mentions.iter().find(|m| m.label == label).cloned() {
-            self.open_mentioned_file(m.path, cx);
+            self.open_mentioned_file(m.path, lines, cx);
         }
     }
 
@@ -391,6 +420,11 @@ impl TeaCodeApp {
             .when(hit.open, |d| d.child(div().size(px(5.)).rounded_full().bg(colors::ACCENT_LEAF())))
             .into_any_element()
     }
+}
+
+/// `:12` for one line, `:12-40` for several.
+pub(super) fn line_suffix((a, b): (u32, u32)) -> String {
+    if a == b { format!(":{a}") } else { format!(":{a}-{b}") }
 }
 
 #[cfg(test)]

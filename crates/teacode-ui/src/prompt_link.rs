@@ -585,8 +585,41 @@ pub fn find_colors(text: &str) -> Vec<(Range<usize>, Rgba8)> {
 /// Stripped again from copied text by `strip_swatches`.
 pub const SWATCH: &str = "\u{25A0}\u{200A}";
 
+/// Stands in for `-` inside chips in rendered (read-only) text, so a token
+/// like `@response-00001.md` never wraps at its hyphen. Copied text gets `-` back.
+pub const NB_HYPHEN: char = '\u{2011}';
+
 pub fn strip_swatches(s: &str) -> String {
-    s.replace(SWATCH, "")
+    s.replace(SWATCH, "").replace(NB_HYPHEN, "-")
+}
+
+/// Swaps each `-` inside `within` for [`NB_HYPHEN`], remapping `ranges` and `within`.
+pub fn nobreak_hyphens<T: Clone>(
+    text: &str,
+    within: &[Range<usize>],
+    ranges: &[(Range<usize>, T)],
+) -> (String, Vec<(Range<usize>, T)>, Vec<Range<usize>>) {
+    let hits: Vec<usize> = text
+        .match_indices('-')
+        .map(|(i, _)| i)
+        .filter(|i| within.iter().any(|r| r.contains(i)))
+        .collect();
+    if hits.is_empty() {
+        return (text.to_string(), ranges.to_vec(), within.to_vec());
+    }
+    let grow = NB_HYPHEN.len_utf8() - 1;
+    let map = |p: usize| p + grow * hits.iter().filter(|&&h| h < p).count();
+    let mut out = String::with_capacity(text.len() + grow * hits.len());
+    let mut last = 0;
+    for &h in &hits {
+        out.push_str(&text[last..h]);
+        out.push(NB_HYPHEN);
+        last = h + 1;
+    }
+    out.push_str(&text[last..]);
+    let remapped = ranges.iter().map(|(r, t)| (map(r.start)..map(r.end), t.clone())).collect();
+    let within = within.iter().map(|r| map(r.start)..map(r.end)).collect();
+    (out, remapped, within)
 }
 
 /// Inserts a swatch glyph before every colour literal, remapping existing
@@ -802,6 +835,13 @@ mod tests {
         assert_eq!(&out[ranges[0].0.clone()], "#ff0000");
         assert_eq!(&out[sw[0].0.clone()], format!("{SWATCH}#ff0000"));
         assert_eq!(strip_swatches(&out), text);
+
+        let t = "a-b @x-y.md c-d";
+        let (out, r, within) = nobreak_hyphens(t, &[4..11], &[(4..11, ())]);
+        assert_eq!(out, "a-b @x\u{2011}y.md c-d");
+        assert_eq!(&out[r[0].0.clone()], "@x\u{2011}y.md");
+        assert_eq!(within, vec![r[0].0.clone()]);
+        assert_eq!(strip_swatches(&out), t);
     }
 
     #[test]

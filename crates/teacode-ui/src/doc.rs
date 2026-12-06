@@ -160,6 +160,34 @@ impl DocEditor {
         &self.ed.text
     }
 
+    /// The 1-based lines the selection covers, or `None` with nothing
+    /// selected. A selection ending at a line's very start leaves that line out.
+    pub fn selected_line_numbers(&self) -> Option<(u32, u32)> {
+        let sel = self.ed.sel.clone();
+        if sel.is_empty() {
+            return None;
+        }
+        let t = &self.ed.text;
+        let line_of = |ix: usize| t[..ix.min(t.len())].matches('\n').count() as u32 + 1;
+        let end = if t[..sel.end].ends_with('\n') { sel.end - 1 } else { sel.end };
+        Some((line_of(sel.start), line_of(end).max(line_of(sel.start))))
+    }
+
+    /// Selects lines `first..=last` (1-based, clamped to the file) and
+    /// scrolls the first into view.
+    pub fn select_lines(&mut self, first: u32, last: u32, cx: &mut Context<Self>) {
+        let t = &self.ed.text;
+        let starts: Vec<usize> = std::iter::once(0).chain(t.match_indices('\n').map(|(i, _)| i + 1)).collect();
+        let n = starts.len() as u32;
+        let (a, b) = (first.clamp(1, n), last.clamp(1, n).max(first.clamp(1, n)));
+        let start = starts[(a - 1) as usize];
+        let end = starts.get(b as usize).map(|s| s - 1).unwrap_or(t.len());
+        self.ed.select_range(start..end);
+        self.ed.reversed = true;
+        self.preferred_x = None;
+        self.moved(cx);
+    }
+
     pub fn is_dirty(&self) -> bool {
         match self.path {
             Some(_) => self.ed.text != self.saved,
