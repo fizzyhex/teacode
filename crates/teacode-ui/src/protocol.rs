@@ -296,8 +296,19 @@ pub struct UserMessage {
     pub sender: Option<String>,
     #[serde(default)]
     pub author: Option<Author>,
+    /// `None` on messages that started a turn (and older ones): read.
+    #[serde(default)]
+    pub delivery: Option<DeliveryState>,
+    #[serde(default)]
+    pub read_at: Option<String>,
     #[serde(default)]
     pub steered: bool,
+}
+
+impl UserMessage {
+    pub fn is_unread(&self) -> bool {
+        self.delivery == Some(DeliveryState::Unread)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -391,6 +402,9 @@ pub struct SessionDetail {
     #[serde(default)]
     pub browsers: Vec<BrowserTabInfo>,
     #[serde(default)]
+    pub schedules: Vec<ScheduleState>,
+    /// Deprecated phase-1 queue; removed by the scheduling change.
+    #[serde(default)]
     pub queues: Vec<QueueState>,
     pub has_interrupted_work: bool,
 }
@@ -481,6 +495,118 @@ pub struct InviteInfo {
     #[serde(default)]
     pub online: Vec<String>,
 }
+
+// ---- Sending, steering and scheduled messages --------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeliveryState {
+    Unread,
+    Read,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ScheduleTrigger {
+    /// When the current turn (and any turnEnd message ahead) finishes.
+    TurnEnd,
+    /// `minutes` after it was scheduled.
+    Delay { minutes: u32 },
+    /// At an ISO date-time.
+    At { at: String },
+    /// When the target agent's usage limit resets; `None` = the session's active agent.
+    UsageReset {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScheduleItemState {
+    Waiting,
+    Missed,
+}
+
+impl Default for ScheduleItemState {
+    fn default() -> Self {
+        Self::Waiting
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledMessage {
+    pub id: String,
+    pub text: String,
+    pub author: Author,
+    pub created_at: String,
+    pub trigger: ScheduleTrigger,
+    #[serde(default)]
+    pub fire_at: Option<String>,
+    #[serde(default)]
+    pub state: ScheduleItemState,
+    #[serde(default)]
+    pub attachment_count: u32,
+    #[serde(default)]
+    pub file_count: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleState {
+    #[serde(default)]
+    pub subagent_id: Option<String>,
+    #[serde(default)]
+    pub items: Vec<ScheduledMessage>,
+    #[serde(default)]
+    pub paused: bool,
+}
+
+// ---- Remote access (Tailscale) ------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TailscaleStatus {
+    pub installed: bool,
+    pub running: bool,
+    #[serde(default)]
+    pub dns_name: Option<String>,
+    #[serde(default)]
+    pub https_enabled: Option<bool>,
+    #[serde(default)]
+    pub funnel_allowed: Option<bool>,
+    #[serde(default)]
+    pub problem: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteServeStatus {
+    pub active: bool,
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteShareStatus {
+    pub active: bool,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteStatus {
+    pub tailscale: TailscaleStatus,
+    pub serve: RemoteServeStatus,
+    pub share: RemoteShareStatus,
+}
+
+// ---- Deprecated phase-1 queue (removed by the scheduling change) ------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -983,6 +1109,26 @@ pub enum DaemonEvent {
         queue: QueueState,
     },
 
+    #[serde(rename = "schedule.updated", rename_all = "camelCase")]
+    ScheduleUpdated {
+        session_id: String,
+        schedule: ScheduleState,
+    },
+
+    /// An unread message was read, edited or retracted (`message` is `None` when retracted).
+    #[serde(rename = "message.updated", rename_all = "camelCase")]
+    MessageUpdated {
+        session_id: String,
+        #[serde(default)]
+        subagent_id: Option<String>,
+        message_id: String,
+        #[serde(default)]
+        message: Option<UserMessage>,
+    },
+
+    #[serde(rename = "remote.updated", rename_all = "camelCase")]
+    RemoteUpdated { status: RemoteStatus },
+
     #[serde(rename = "devices.updated", rename_all = "camelCase")]
     DevicesUpdated { devices: Vec<DeviceInfo> },
 
@@ -1170,5 +1316,51 @@ mod tests {
             "foo": "bar"
         }));
         assert!(ev.is_none());
+    }
+
+    #[test]
+    fn parses_schedule_delivery_and_remote_events() {
+        let ev = parse_daemon_event(serde_json::json!({
+            "type": "schedule.updated",
+            "sessionId": "s1",
+            "schedule": { "items": [{
+                "id": "sch1", "text": "hi", "createdAt": "2026-12-06T00:00:00Z",
+                "author": { "id": "owner", "kind": "owner", "name": "me" },
+                "trigger": { "kind": "delay", "minutes": 25 },
+                "fireAt": "2026-12-06T00:25:00Z"
+            }, {
+                "id": "sch2", "text": "later", "createdAt": "2026-12-06T00:00:00Z",
+                "author": { "id": "owner", "kind": "owner", "name": "me" },
+                "trigger": { "kind": "usageReset" }, "state": "missed"
+            }], "paused": false }
+        }));
+        match ev {
+            Some(DaemonEvent::ScheduleUpdated { schedule, .. }) => {
+                assert_eq!(schedule.items[0].trigger, ScheduleTrigger::Delay { minutes: 25 });
+                assert_eq!(schedule.items[1].trigger, ScheduleTrigger::UsageReset { agent: None });
+                assert_eq!(schedule.items[1].state, ScheduleItemState::Missed);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(
+            serde_json::to_value(ScheduleTrigger::TurnEnd).unwrap(),
+            serde_json::json!({ "kind": "turnEnd" })
+        );
+        let ev = parse_daemon_event(serde_json::json!({
+            "type": "message.updated", "sessionId": "s1", "messageId": "m1",
+            "message": { "id": "m1", "text": "x", "mentions": [], "timestamp": "t",
+                         "delivery": "read", "readAt": "t2" }
+        }));
+        match ev {
+            Some(DaemonEvent::MessageUpdated { message: Some(m), .. }) => assert!(!m.is_unread()),
+            other => panic!("unexpected {other:?}"),
+        }
+        let ev = parse_daemon_event(serde_json::json!({
+            "type": "remote.updated",
+            "status": { "tailscale": { "installed": true, "running": true, "dnsName": "pc.ts.net" },
+                        "serve": { "active": true, "url": "https://pc.ts.net" },
+                        "share": { "active": false } }
+        }));
+        assert!(matches!(ev, Some(DaemonEvent::RemoteUpdated { status }) if status.serve.active));
     }
 }

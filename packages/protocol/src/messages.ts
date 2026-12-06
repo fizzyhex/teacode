@@ -334,8 +334,8 @@ export type FileRef = z.infer<typeof FileRefSchema>;
  * What a guest may do in the one session they were invited to. The owner and
  * the owner's paired devices always have full access.
  *  - view:  read the session as it unfolds.
- *  - chat:  view, plus send, queue and steer messages (and edit their own queued ones).
- *  - drive: chat, plus stop turns, answer approval prompts and manage everyone's queue.
+ *  - chat:  view, plus send, steer and schedule messages (and edit their own while unread or scheduled).
+ *  - drive: chat, plus stop turns, answer approval prompts and manage everyone's messages.
  */
 export const AccessLevelSchema = z.enum(["view", "chat", "drive"]);
 export type AccessLevel = z.infer<typeof AccessLevelSchema>;
@@ -390,16 +390,70 @@ export const InviteInfoSchema = z.object({
 export type InviteInfo = z.infer<typeof InviteInfoSchema>;
 
 // ---------------------------------------------------------------------------
-// Chat queue and steering
+// Sending, steering and scheduled messages
 // ---------------------------------------------------------------------------
+//
+// A plain send while the agent is busy is a *steer*: it lands in the transcript
+// at once, unread, and the agent reads it at its next step (or at once with
+// message.sendNow). A *scheduled* message waits outside the transcript until
+// its trigger fires, then is sent like a plain send.
 
 /**
- * queue: runs as its own turn once the current one (and anything ahead of it) finishes.
- * steer: joins the running turn at its next step; if the turn ends first, it runs next.
+ * unread: in the transcript, not yet seen by the agent.
+ * read:   delivered into the agent's context (see `readAt`).
+ * Messages that started a turn are read when sent.
  */
-export const QueueModeSchema = z.enum(["queue", "steer"]);
-export type QueueMode = z.infer<typeof QueueModeSchema>;
+export const DeliveryStateSchema = z.enum(["unread", "read"]);
+export type DeliveryState = z.infer<typeof DeliveryStateSchema>;
 
+/**
+ * turnEnd:    when the current turn (and any turnEnd message ahead of it) finishes. Order matters.
+ * delay:      `minutes` after it was scheduled.
+ * at:         at an ISO date-time.
+ * usageReset: when the target agent's exhausted usage limit resets. `agent` is the mention
+ *             alias (e.g. "Claude"); omitted = the session's active agent.
+ */
+export const ScheduleTriggerSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("turnEnd") }),
+  z.object({ kind: z.literal("delay"), minutes: z.number().int().positive().max(60 * 24 * 30) }),
+  z.object({ kind: z.literal("at"), at: z.string() }),
+  z.object({ kind: z.literal("usageReset"), agent: z.string().optional() }),
+]);
+export type ScheduleTrigger = z.infer<typeof ScheduleTriggerSchema>;
+
+export const ScheduledMessageSchema = z.object({
+  id: z.string(),
+  text: z.string(),
+  author: AuthorSchema,
+  createdAt: z.string(),
+  trigger: ScheduleTriggerSchema,
+  /** When it will fire, if known (delay/at, or usageReset once the reset time is known). */
+  fireAt: z.string().optional(),
+  /**
+   * waiting: will fire on its trigger.
+   * missed:  a time-based trigger passed while the daemon was off; held until sent or rescheduled.
+   */
+  state: z.enum(["waiting", "missed"]).default("waiting"),
+  attachmentCount: z.number().int().nonnegative().default(0),
+  fileCount: z.number().int().nonnegative().default(0),
+});
+export type ScheduledMessage = z.infer<typeof ScheduledMessageSchema>;
+
+export const ScheduleStateSchema = z.object({
+  subagentId: z.string().optional(),
+  /** turnEnd items first in run order, then the rest by fireAt. */
+  items: z.array(ScheduledMessageSchema),
+  /** Set when a turn was stopped: turnEnd items don't fire until resumed or a new message is sent. */
+  paused: z.boolean().default(false),
+});
+export type ScheduleState = z.infer<typeof ScheduleStateSchema>;
+
+// --- Deprecated: phase-1 queue. Removed by the scheduling change; do not use in new code. ---
+/** @deprecated */
+export const QueueModeSchema = z.enum(["queue", "steer"]);
+/** @deprecated */
+export type QueueMode = z.infer<typeof QueueModeSchema>;
+/** @deprecated */
 export const QueuedMessageSchema = z.object({
   id: z.string(),
   text: z.string(),
@@ -409,14 +463,15 @@ export const QueuedMessageSchema = z.object({
   attachmentCount: z.number().int().nonnegative().default(0),
   fileCount: z.number().int().nonnegative().default(0),
 });
+/** @deprecated */
 export type QueuedMessage = z.infer<typeof QueuedMessageSchema>;
-
+/** @deprecated */
 export const QueueStateSchema = z.object({
   subagentId: z.string().optional(),
   items: z.array(QueuedMessageSchema),
-  /** Set when the owner stopped a turn: nothing runs until resumed or a new message is sent. */
   paused: z.boolean().default(false),
 });
+/** @deprecated */
 export type QueueState = z.infer<typeof QueueStateSchema>;
 
 export const UserMessageSchema = z.object({
@@ -429,7 +484,11 @@ export const UserMessageSchema = z.object({
   sender: z.enum(["user", "parent"]).optional(),
   /** Who wrote it; absent on messages from before authors were recorded. */
   author: AuthorSchema.optional(),
-  /** Delivered into a running turn instead of starting one. */
+  /** Absent on messages that started a turn (and older messages): read. */
+  delivery: DeliveryStateSchema.optional(),
+  /** When the agent read it, for messages that were unread at first. */
+  readAt: z.string().optional(),
+  /** It arrived as a steer into a running turn rather than starting one. */
   steered: z.boolean().optional(),
 });
 export type UserMessage = z.infer<typeof UserMessageSchema>;
@@ -489,7 +548,9 @@ export const SessionDetailSchema = SessionSummarySchema.extend({
   turns: z.array(TurnInfoSchema).default([]),
   subagents: z.array(SubagentDetailSchema).default([]),
   browsers: z.array(BrowserTabInfoSchema).default([]),
-  /** Waiting messages for the session (no subagentId) and each subagent. */
+  /** Scheduled messages for the session (no subagentId) and each subagent with any. */
+  schedules: z.array(ScheduleStateSchema).default([]),
+  /** @deprecated phase-1 queue; removed by the scheduling change. */
   queues: z.array(QueueStateSchema).default([]),
   hasInterruptedWork: z.boolean(),
 });
@@ -572,7 +633,60 @@ export const RpcMethods = {
   /** Owner: end an invite and drop its guests. */
   "invite.revoke": z.object({ id: z.string() }),
 
-  // --- Queue. Guests at "chat" may only touch their own items; "drive" and the owner may touch all. ---
+  // --- Messages. Guests at "chat" may only touch messages they wrote; "drive" and the owner may touch all. ---
+  /** Deliver an unread message now: backgrounds the agent's running tasks, or interrupts vendor agents that can't. */
+  "message.sendNow": z.object({
+    sessionId: SafeIdSchema,
+    subagentId: SafeIdSchema.optional(),
+    messageId: z.string(),
+  }),
+  /** Author only, while unread. */
+  "message.edit": z.object({
+    sessionId: SafeIdSchema,
+    subagentId: SafeIdSchema.optional(),
+    messageId: z.string(),
+    text: z.string().min(1),
+  }),
+  /** Author only, while unread: removes it from the transcript. */
+  "message.retract": z.object({
+    sessionId: SafeIdSchema,
+    subagentId: SafeIdSchema.optional(),
+    messageId: z.string(),
+  }),
+
+  // --- Scheduled messages. Same authorship rules; only the author may change text. ---
+  "schedule.update": z.object({
+    sessionId: SafeIdSchema,
+    subagentId: SafeIdSchema.optional(),
+    itemId: z.string(),
+    text: z.string().min(1).optional(),
+    trigger: ScheduleTriggerSchema.optional(),
+  }),
+  "schedule.remove": z.object({
+    sessionId: SafeIdSchema,
+    subagentId: SafeIdSchema.optional(),
+    itemId: z.string(),
+  }),
+  /** Reorder turnEnd items: `index` among them (0 = next to fire). */
+  "schedule.move": z.object({
+    sessionId: SafeIdSchema,
+    subagentId: SafeIdSchema.optional(),
+    itemId: z.string(),
+    index: z.number().int().nonnegative(),
+  }),
+  /** Fire one item now (also how a missed item is sent). */
+  "schedule.sendNow": z.object({
+    sessionId: SafeIdSchema,
+    subagentId: SafeIdSchema.optional(),
+    itemId: z.string(),
+  }),
+  /** Unpause after a stop and fire the next turnEnd item if idle. */
+  "schedule.resume": z.object({
+    sessionId: SafeIdSchema,
+    subagentId: SafeIdSchema.optional(),
+  }),
+
+  // --- Deprecated phase-1 queue methods; removed by the scheduling change. ---
   "queue.update": z.object({
     sessionId: SafeIdSchema,
     subagentId: SafeIdSchema.optional(),
@@ -580,23 +694,35 @@ export const RpcMethods = {
     text: z.string().optional(),
     mode: QueueModeSchema.optional(),
   }),
-  "queue.remove": z.object({
-    sessionId: SafeIdSchema,
-    subagentId: SafeIdSchema.optional(),
-    itemId: z.string(),
-  }),
-  /** Move an item to `index` (0 = next to run). */
+  "queue.remove": z.object({ sessionId: SafeIdSchema, subagentId: SafeIdSchema.optional(), itemId: z.string() }),
   "queue.move": z.object({
     sessionId: SafeIdSchema,
     subagentId: SafeIdSchema.optional(),
     itemId: z.string(),
     index: z.number().int().nonnegative(),
   }),
-  /** Unpause after a stop and run the next item if idle. */
-  "queue.resume": z.object({
-    sessionId: SafeIdSchema,
-    subagentId: SafeIdSchema.optional(),
+  "queue.resume": z.object({ sessionId: SafeIdSchema, subagentId: SafeIdSchema.optional() }),
+
+  // --- Remote access (owner only). Results: RemoteStatus. ---
+  "remote.status": z.object({}),
+  /** Serve teacode on the tailnet (tailscale serve, HTTPS). */
+  "remote.serve.start": z.object({}),
+  "remote.serve.stop": z.object({}),
+  /** Share one session on the public internet (tailscale funnel) through the guest-only gateway. */
+  "remote.share.start": z.object({ sessionId: SafeIdSchema }),
+  "remote.share.stop": z.object({}),
+
+  // --- Web Push. Any signed-in principal; subscriptions belong to the device or invite. ---
+  /** Result: { publicKey } (VAPID, base64url). */
+  "push.key": z.object({}),
+  "push.subscribe": z.object({
+    subscription: z.object({
+      endpoint: z.string().url(),
+      keys: z.object({ p256dh: z.string(), auth: z.string() }),
+    }),
   }),
+  "push.unsubscribe": z.object({ endpoint: z.string().url() }),
+
   "session.create": z.object({
     cwd: z.string().optional(),
     title: z.string().optional(),
@@ -635,10 +761,11 @@ export const RpcMethods = {
     cwd: z.string().nullable().optional(),
     subagentId: SafeIdSchema.optional(),
     /**
-     * Only matters while a turn is running (or the queue is non-empty/paused):
-     * "queue" (default) waits its turn, "steer" joins the running turn.
-     * When idle with an empty queue the message always runs straight away.
+     * Omit to send now: runs at once when idle, otherwise lands unread as a steer.
+     * Result: { accepted: true, messageId } when sent, { accepted: true, scheduled: ScheduledMessage } when scheduled.
      */
+    schedule: ScheduleTriggerSchema.optional(),
+    /** @deprecated phase-1 queue; removed by the scheduling change. */
     mode: QueueModeSchema.optional(),
   }),
   "chat.stop": z.object({
@@ -812,10 +939,38 @@ export const PairingCodeSchema = z.object({
   /** Shown as XXXX-XXXX; accepted with or without the dash, any case. */
   code: z.string(),
   expiresAt: z.string(),
-  /** Addresses other devices could reach this daemon at, best first. */
+  /**
+   * Where another device can pair, best first. While served on the tailnet this is the
+   * HTTPS URL (open it and enter the code, or scan `${url}#pair=${code}`). Otherwise only
+   * the loopback ws:// URL (same machine). LAN addresses are never offered.
+   */
   addresses: z.array(z.string()),
 });
 export type PairingCode = z.infer<typeof PairingCodeSchema>;
+
+export const TailscaleStatusSchema = z.object({
+  installed: z.boolean(),
+  /** Running and logged in. */
+  running: z.boolean(),
+  /** e.g. "cayd-pc.tail1234.ts.net" (no trailing dot). */
+  dnsName: z.string().optional(),
+  /** HTTPS certificates are enabled for the tailnet (needed by serve and funnel). */
+  httpsEnabled: z.boolean().optional(),
+  /** This node may use Funnel (tailnet policy). */
+  funnelAllowed: z.boolean().optional(),
+  /** One short, actionable line when something blocks serve/share. */
+  problem: z.string().optional(),
+});
+export type TailscaleStatus = z.infer<typeof TailscaleStatusSchema>;
+
+export const RemoteStatusSchema = z.object({
+  tailscale: TailscaleStatusSchema,
+  /** Owner access from other tailnet devices (phone app + pairing). */
+  serve: z.object({ active: z.boolean(), url: z.string().optional() }),
+  /** One session on the public internet for invited guests. Invite links are `${url}#invite=${token}`. */
+  share: z.object({ active: z.boolean(), sessionId: z.string().optional(), url: z.string().optional() }),
+});
+export type RemoteStatus = z.infer<typeof RemoteStatusSchema>;
 
 /** JSON-RPC error codes the access layer uses. */
 export const RpcErrorCodes = {
@@ -1023,10 +1178,29 @@ export const DaemonEventSchema = z.discriminatedUnion("type", [
     /** For `open`: the absolute path of a markdown file. */
     path: z.string().optional(),
   }),
+  /** @deprecated phase-1 queue; removed by the scheduling change. */
   z.object({
     type: z.literal("queue.updated"),
     sessionId: z.string(),
     queue: QueueStateSchema,
+  }),
+  z.object({
+    type: z.literal("schedule.updated"),
+    sessionId: z.string(),
+    schedule: ScheduleStateSchema,
+  }),
+  /** An unread message was read, edited or retracted. `message` is absent when retracted. */
+  z.object({
+    type: z.literal("message.updated"),
+    sessionId: z.string(),
+    subagentId: z.string().optional(),
+    messageId: z.string(),
+    message: UserMessageSchema.optional(),
+  }),
+  /** Owner only. */
+  z.object({
+    type: z.literal("remote.updated"),
+    status: RemoteStatusSchema,
   }),
   /** Owner only. */
   z.object({

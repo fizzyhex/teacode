@@ -46,6 +46,27 @@ export const METHOD_RULES = {
   "queue.move": { kind: "guest", min: "chat", session: "sessionId", ownItems: true },
   "queue.resume": drive("sessionId"),
 
+  // Messages and schedules: chat guests touch only what they wrote.
+  "message.sendNow": { kind: "guest", min: "chat", session: "sessionId", ownItems: true },
+  "message.edit": { kind: "guest", min: "chat", session: "sessionId", ownItems: true },
+  "message.retract": { kind: "guest", min: "chat", session: "sessionId", ownItems: true },
+  "schedule.update": { kind: "guest", min: "chat", session: "sessionId", ownItems: true },
+  "schedule.remove": { kind: "guest", min: "chat", session: "sessionId", ownItems: true },
+  "schedule.move": { kind: "guest", min: "chat", session: "sessionId", ownItems: true },
+  "schedule.sendNow": { kind: "guest", min: "chat", session: "sessionId", ownItems: true },
+  "schedule.resume": drive("sessionId"),
+
+  "remote.status": owner,
+  "remote.serve.start": owner,
+  "remote.serve.stop": owner,
+  "remote.share.start": owner,
+  "remote.share.stop": owner,
+
+  // Subscriptions belong to the caller's device or invite.
+  "push.key": view("none"),
+  "push.subscribe": view("none"),
+  "push.unsubscribe": view("none"),
+
   "session.create": owner,
   "session.list": view("none"),
   "session.get": view("id"),

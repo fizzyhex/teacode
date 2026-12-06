@@ -488,6 +488,7 @@ export class SessionStore {
       browsers: meta.browsers ?? [],
       // Queues live in the engine (ChatQueues); it fills these in.
       queues: [],
+      schedules: [],
       hasInterruptedWork,
     };
   }
