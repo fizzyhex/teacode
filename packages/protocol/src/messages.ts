@@ -319,11 +319,19 @@ export const SessionSummarySchema = z.object({
 });
 export type SessionSummary = z.infer<typeof SessionSummarySchema>;
 
+/** A file the user mentioned as `@label`; `path` is absolute. */
+export const FileRefSchema = z.object({
+  label: z.string(),
+  path: z.string(),
+});
+export type FileRef = z.infer<typeof FileRefSchema>;
+
 export const UserMessageSchema = z.object({
   id: z.string(),
   text: z.string(),
   mentions: z.array(MentionSchema),
   attachments: z.array(MediaAttachmentSchema).optional(),
+  files: z.array(FileRefSchema).optional(),
   timestamp: z.string(),
   sender: z.enum(["user", "parent"]).optional(),
 });
@@ -450,6 +458,10 @@ export const RpcMethods = {
     text: z.string(),
     mentions: z.array(MentionSchema).default([]),
     attachments: z.array(MediaAttachmentInputSchema).optional(),
+    /** Files mentioned as `@label` in `text`. */
+    files: z.array(FileRefSchema).optional(),
+    /** Sections the user edited by hand since their last message (display paths). */
+    editedFiles: z.array(z.string()).optional(),
     cwd: z.string().nullable().optional(),
     subagentId: z.string().optional(),
   }),
@@ -803,8 +815,10 @@ export const DaemonEventSchema = z.discriminatedUnion("type", [
     type: z.literal("tab.command"),
     requestId: z.string(),
     sessionId: z.string(),
-    action: z.enum(["list", "focus", "close"]),
+    action: z.enum(["list", "focus", "close", "open"]),
     tabId: z.string().optional(),
+    /** For `open`: the absolute path of a markdown file. */
+    path: z.string().optional(),
   }),
 ]);
 export type DaemonEvent = z.infer<typeof DaemonEventSchema>;

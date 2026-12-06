@@ -17,6 +17,7 @@ import type {
   SubagentStatus,
   ToolRunInfo,
   TurnInfo,
+  FileRef,
 } from "@teacode/protocol";
 import {
   getDefaultStoragePaths,
@@ -42,6 +43,7 @@ export type SessionLogEntry =
       agentText?: string;
       mentions: Mention[];
       attachments?: MediaAttachment[];
+      files?: FileRef[];
       injectedMacros?: string[];
       sender?: "user" | "parent";
     }
@@ -337,6 +339,7 @@ export class SessionStore {
           text: e.text,
           mentions: e.mentions,
           attachments: e.attachments,
+          files: e.files,
           timestamp: e.timestamp,
           sender: e.sender,
         }));
@@ -463,6 +466,7 @@ export class SessionStore {
         text: e.text,
         mentions: e.mentions,
         attachments: e.attachments,
+        files: e.files,
         timestamp: e.timestamp,
         sender: e.sender,
       }));

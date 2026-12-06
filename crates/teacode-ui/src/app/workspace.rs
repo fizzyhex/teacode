@@ -146,6 +146,7 @@ pub(super) fn tab_key(tab: &ActiveTab) -> String {
         ActiveTab::Subagent(id) => format!("sub:{id}"),
         ActiveTab::Terminal(id) => format!("term:{id}"),
         ActiveTab::Browser(id) => format!("br:{id}"),
+        ActiveTab::Doc(id) => format!("doc:{id}"),
     }
 }
 
@@ -200,6 +201,7 @@ impl TeaCodeApp {
             ActiveTab::Browser(id) => {
                 self.browsers.iter().any(|b| &b.id == id && (b.session_id == sid || b.session_id.is_empty()))
             }
+            ActiveTab::Doc(id) => self.docs.iter().any(|d| &d.id == id && d.session_id == sid),
         }
     }
 
@@ -458,6 +460,8 @@ impl TeaCodeApp {
             ActiveTab::Terminal(id.into())
         } else if let Some(id) = key.strip_prefix("br:") {
             ActiveTab::Browser(id.into())
+        } else if let Some(id) = key.strip_prefix("doc:") {
+            ActiveTab::Doc(id.into())
         } else {
             return None;
         };
@@ -465,7 +469,7 @@ impl TeaCodeApp {
     }
 
     /// Icon, icon colour and title for a tab, as the strip draws it.
-    pub(super) fn tab_face(&self, tab: &ActiveTab) -> (Icon, Rgba, String) {
+    pub(super) fn tab_face(&self, tab: &ActiveTab, cx: &App) -> (Icon, Rgba, String) {
         let sid = self.session_key();
         match tab {
             ActiveTab::Chat => (
@@ -491,11 +495,12 @@ impl TeaCodeApp {
                 colors::ACCENT_BLUE(),
                 self.browsers.iter().find(|b| &b.id == id).map(|b| b.title.clone()).unwrap_or_else(|| "Browser".into()),
             ),
+            ActiveTab::Doc(id) => self.doc_face(id, cx),
         }
     }
 
-    pub(super) fn dragged_tab(&self, tab: &ActiveTab) -> DraggedTab {
-        let (icon, color, label) = self.tab_face(tab);
+    pub(super) fn dragged_tab(&self, tab: &ActiveTab, cx: &App) -> DraggedTab {
+        let (icon, color, label) = self.tab_face(tab, cx);
         DraggedTab { tab: tab.clone(), icon, color, label: label.into() }
     }
 
@@ -504,7 +509,7 @@ impl TeaCodeApp {
         let weak = cx.entity().downgrade();
         let lifted = self.dragging_tab.as_ref() == Some(tab);
         el.when(lifted, |d| d.opacity(0.35))
-            .on_drag(self.dragged_tab(tab), move |drag: &DraggedTab, grab, _window, cx: &mut App| {
+            .on_drag(self.dragged_tab(tab, cx), move |drag: &DraggedTab, grab, _window, cx: &mut App| {
                 let tab = drag.tab.clone();
                 let _ = weak.update(cx, |this, cx| {
                     this.dragging_tab = Some(tab);
@@ -885,6 +890,10 @@ impl TeaCodeApp {
                 let bid = bid.clone();
                 div().size_full().flex().child(self.render_browser_pane(&bid, cx)).into_any_element()
             }
+            ActiveTab::Doc(id) => {
+                let id = id.clone();
+                self.render_doc_pane(&id, cx)
+            }
         }
     }
 
@@ -973,7 +982,7 @@ impl TeaCodeApp {
     }
 
     /// While a tab is in flight: the layout a drop here would produce.
-    fn render_blueprint(&self, layout: &Layout<ActiveTab>, _cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_blueprint(&self, layout: &Layout<ActiveTab>, cx: &mut Context<Self>) -> Option<AnyElement> {
         let tab = self.dragging_tab.clone()?;
         let mut predicted = layout.clone();
         let mut landing_from: Option<Frac> = None;
@@ -1027,7 +1036,7 @@ impl TeaCodeApp {
 
         let scrim = div().absolute().size_full().bg(rgba(0x00000000 | ((0.62 * appear * 255.0) as u32)));
         let boxes = boxes.into_iter().map(|(t, r)| {
-            let (ic, color, label) = self.tab_face(&t);
+            let (ic, color, label) = self.tab_face(&t, cx);
             let is_dragged = t == tab;
             let lit = is_dragged && hinted;
             let card = div()

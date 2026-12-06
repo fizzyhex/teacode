@@ -27,7 +27,7 @@ pub fn is_tab_id(s: &str) -> bool {
     }
     match kind {
         "chat" => parts.next().is_none(),
-        "sub" | "term" | "browser" => {
+        "sub" | "term" | "browser" | "doc" => {
             let Some(target) = parts.next() else { return false };
             !target.is_empty() && target.bytes().all(is_tab_id_char) && parts.next().is_none()
         }

@@ -35,6 +35,10 @@ export class SectionWatcher {
 
     const handleFile = (filePath: string) => {
       if (!filePath.endsWith(".md")) return;
+      // Sections live at the top level or in a `sub-*` folder; anything else
+      // (the user's `notes/`, say) is not a response.
+      const parent = relative(dir, dirname(filePath));
+      if (parent && !(parent.startsWith("sub-") && !parent.includes(sep))) return;
 
       const existing = this.timers.get(filePath);
       if (existing) clearTimeout(existing);

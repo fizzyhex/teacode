@@ -175,13 +175,14 @@ export class DaemonRpcServer {
               return Response.json(result);
             }
             if (url.pathname === "/api/tab") {
-              const action = String(body.action ?? "") as "list" | "focus" | "close";
+              const action = String(body.action ?? "") as "list" | "focus" | "close" | "open";
               const result = await engine.runTabCommand({
                 sessionId: String(body.sessionId ?? ""),
                 subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
                 parentToolId: typeof body.parentToolId === "string" ? body.parentToolId : undefined,
                 action,
                 tabId: typeof body.tabId === "string" ? body.tabId : undefined,
+                path: typeof body.path === "string" ? body.path : undefined,
               });
               return Response.json(result);
             }
@@ -369,6 +370,8 @@ export class DaemonRpcServer {
             text: string;
             mentions?: [];
             attachments?: [];
+            files?: { label: string; path: string }[];
+            editedFiles?: string[];
             cwd?: string | null;
             subagentId?: string;
           },

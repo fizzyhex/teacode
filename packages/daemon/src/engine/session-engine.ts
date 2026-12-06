@@ -9,6 +9,7 @@ import type {
   BrowserTabInfo,
   CacheStats,
   DaemonEvent,
+  FileRef,
   MacroInfo,
   MediaAttachment,
   MediaAttachmentInput,
@@ -44,12 +45,14 @@ import {
   delegateHelpNote,
   formatNote,
   interruptedToolsNote,
+  sectionEditedNote,
   sectionPinnedNote,
   sectionUnpinnedNote,
   shellCompletedNote,
   tabHelpNote,
   userCheckboxToggledNote,
   userScriptRanNote,
+  withFilePaths,
 } from "../context/system-prompt.ts";
 import { formatSize } from "../tools/file-tools.ts";
 import { ShellManager } from "../tools/shell.ts";
@@ -812,6 +815,8 @@ export class SessionEngine {
     text: string;
     mentions?: Mention[];
     attachments?: MediaAttachmentInput[];
+    files?: FileRef[];
+    editedFiles?: string[];
     cwd?: string | null;
     subagentId?: string;
   }): Promise<void> {
@@ -819,6 +824,13 @@ export class SessionEngine {
     if (!meta) throw new Error(`Session ${opts.sessionId} not found`);
     this.watcher.watchSession(opts.sessionId);
     await this.registry.detect();
+
+    // `@plan.md` names a file, not an agent: the agent reads its path.
+    const files = opts.files && opts.files.length > 0 ? opts.files : undefined;
+    const textForAgent = withFilePaths(opts.text, files ?? []);
+    for (const edited of opts.editedFiles ?? []) {
+      await this.injectNote(opts.sessionId, sectionEditedNote(edited), opts.subagentId);
+    }
 
     const savedAttachments: MediaAttachment[] = [];
     if (opts.attachments && opts.attachments.length > 0) {
@@ -832,7 +844,7 @@ export class SessionEngine {
 
     if (opts.subagentId) {
       const subMeta = await this.store.loadSubagentMeta(opts.sessionId, opts.subagentId);
-      const mergedMentions = this.mergeMentions(opts.text, opts.mentions ?? []);
+      const mergedMentions = this.mergeMentions(textForAgent, opts.mentions ?? []);
       const resolvedSub =
         (mergedMentions[0] ? this.registry.resolveMention(mergedMentions[0]) : null) ??
         (subMeta
@@ -847,7 +859,7 @@ export class SessionEngine {
           : null);
       const subUnavailable = resolvedSub ? this.registry.unavailableReason(resolvedSub.model) : null;
       if (subUnavailable) throw new Error(subUnavailable);
-      let agentText = this.formatAgentFacingText(opts.text, opts.mentions ?? [], mergedMentions);
+      let agentText = this.formatAgentFacingText(textForAgent, opts.mentions ?? [], mergedMentions);
       if (attachmentsBlock) {
         agentText = agentText ? `${agentText}\n\n${attachmentsBlock}` : attachmentsBlock;
       }
@@ -868,6 +880,7 @@ export class SessionEngine {
           agentText,
           mentions: mergedMentions,
           attachments: savedAttachments.length > 0 ? savedAttachments : undefined,
+          files,
           injectedMacros: macroApplied.injectedMacros,
           sender: "user",
         },
@@ -883,6 +896,7 @@ export class SessionEngine {
           text: opts.text,
           mentions: mergedMentions,
           attachments: savedAttachments.length > 0 ? savedAttachments : undefined,
+          files,
           timestamp: userEntry.timestamp,
           sender: "user",
         },
@@ -930,7 +944,7 @@ export class SessionEngine {
     }
 
     // Merge explicit mentions + any `@Word` mentions in the text
-    const mergedMentions = this.mergeMentions(opts.text, opts.mentions ?? []);
+    const mergedMentions = this.mergeMentions(textForAgent, opts.mentions ?? []);
     if (mergedMentions.length > 0) {
       const seen = new Set<string>();
       const ordered: Mention[] = [];
@@ -951,7 +965,7 @@ export class SessionEngine {
       meta.activeAgents = ordered;
     }
 
-    let agentText = this.formatAgentFacingText(opts.text, opts.mentions ?? [], mergedMentions);
+    let agentText = this.formatAgentFacingText(textForAgent, opts.mentions ?? [], mergedMentions);
     if (attachmentsBlock) {
       agentText = agentText ? `${agentText}\n\n${attachmentsBlock}` : attachmentsBlock;
     }
@@ -1009,6 +1023,7 @@ export class SessionEngine {
       agentText,
       mentions: mergedMentions,
       attachments: savedAttachments.length > 0 ? savedAttachments : undefined,
+      files,
       injectedMacros: macroApplied.injectedMacros,
       sender: "user",
     });
@@ -1021,6 +1036,7 @@ export class SessionEngine {
         text: opts.text,
         mentions: mergedMentions,
         attachments: savedAttachments.length > 0 ? savedAttachments : undefined,
+        files,
         timestamp: userEntry.timestamp,
         sender: "user",
       },
@@ -2459,8 +2475,9 @@ export class SessionEngine {
     sessionId: string;
     subagentId?: string;
     parentToolId?: string;
-    action: "list" | "focus" | "close";
+    action: "list" | "focus" | "close" | "open";
     tabId?: string;
+    path?: string;
   }): Promise<{ ok: boolean; output: string; result?: unknown; isError?: boolean }> {
     const meta = await this.store.loadMeta(opts.sessionId);
     if (!meta) {
@@ -2475,6 +2492,7 @@ export class SessionEngine {
         sessionId: opts.sessionId,
         action: opts.action,
         tabId: opts.tabId,
+        path: opts.path,
       },
       10_000,
     );
@@ -2526,9 +2544,13 @@ export class SessionEngine {
       subagentId: opts.subagentId,
       parentToolId: opts.parentToolId,
       tool: "tab",
-      title: opts.tabId ? `tab ${opts.action} ${opts.tabId}` : `tab ${opts.action}`,
+      title: opts.tabId
+        ? `tab ${opts.action} ${opts.tabId}`
+        : opts.path
+          ? `tab ${opts.action} ${opts.path}`
+          : `tab ${opts.action}`,
       status: "completed",
-      detail: opts.tabId,
+      detail: opts.tabId ?? opts.path,
       output,
     });
 

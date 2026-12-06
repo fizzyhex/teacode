@@ -32,6 +32,8 @@ pub enum TextInputEvent {
     ColorClicked { range: Range<usize>, color: crate::prompt_link::Rgba8, anchor: Point<Pixels> },
     /// An inline Tab ID token (e.g. `s-abc:browser:b-1`) was clicked.
     TabLinkClicked { tab_id: String },
+    /// A mentioned file (`@plan.md`) was clicked.
+    FileClicked { label: String },
     ContextMenu(Point<Pixels>),
 }
 
@@ -199,7 +201,7 @@ impl Editor {
     }
 }
 
-fn clamp_boundary(s: &str, mut ix: usize) -> usize {
+pub(crate) fn clamp_boundary(s: &str, mut ix: usize) -> usize {
     ix = ix.min(s.len());
     while ix > 0 && !s.is_char_boundary(ix) {
         ix -= 1;
@@ -207,11 +209,11 @@ fn clamp_boundary(s: &str, mut ix: usize) -> usize {
     ix
 }
 
-fn prev_char(s: &str, ix: usize) -> usize {
+pub(crate) fn prev_char(s: &str, ix: usize) -> usize {
     s[..ix].char_indices().next_back().map(|(i, _)| i).unwrap_or(0)
 }
 
-fn next_char(s: &str, ix: usize) -> usize {
+pub(crate) fn next_char(s: &str, ix: usize) -> usize {
     s[ix..].chars().next().map(|c| ix + c.len_utf8()).unwrap_or(s.len())
 }
 
@@ -219,7 +221,7 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-fn prev_word(s: &str, ix: usize) -> usize {
+pub(crate) fn prev_word(s: &str, ix: usize) -> usize {
     let mut it = s[..ix].char_indices().rev().peekable();
     while let Some(&(_, c)) = it.peek() {
         if is_word_char(c) {
@@ -238,7 +240,7 @@ fn prev_word(s: &str, ix: usize) -> usize {
     pos.unwrap_or_else(|| it.peek().map(|(i, c)| i + c.len_utf8()).unwrap_or(0))
 }
 
-fn next_word(s: &str, ix: usize) -> usize {
+pub(crate) fn next_word(s: &str, ix: usize) -> usize {
     let mut it = s[ix..].char_indices().peekable();
     while let Some(&(_, c)) = it.peek() {
         if is_word_char(c) {
@@ -302,6 +304,27 @@ pub fn media_token_ranges(text: &str, names: &[String]) -> Vec<(Range<usize>, St
             let abs = start + pos;
             let end = abs + token.len();
             out.push((abs..end, name.clone()));
+            start = end;
+        }
+    }
+    out.sort_by_key(|(r, _)| r.start);
+    out
+}
+
+/// `@label` file mentions for the given labels, standing alone as words.
+pub fn file_token_ranges(text: &str, labels: &[String]) -> Vec<(Range<usize>, String)> {
+    let mut out = Vec::new();
+    for label in labels {
+        let token = format!("@{label}");
+        let mut start = 0;
+        while let Some(pos) = text[start..].find(&token) {
+            let abs = start + pos;
+            let end = abs + token.len();
+            let before_ok = text[..abs].chars().next_back().is_none_or(char::is_whitespace);
+            let after_ok = text[end..].chars().next().is_none_or(|c| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '!' | '?' | ')' | '.'));
+            if before_ok && after_ok {
+                out.push((abs..end, label.clone()));
+            }
             start = end;
         }
     }
@@ -436,6 +459,7 @@ pub struct TextInput {
     mention_aliases: Vec<String>,
     macro_names: Vec<String>,
     media_tokens: Vec<String>,
+    file_tokens: Vec<String>,
     accepts_media: bool,
     highlight_colors: bool,
     scroll: ScrollHandle,
@@ -461,6 +485,7 @@ impl TextInput {
             mention_aliases: Vec::new(),
             macro_names: Vec::new(),
             media_tokens: Vec::new(),
+            file_tokens: Vec::new(),
             accepts_media: false,
             highlight_colors: false,
             scroll: ScrollHandle::new(),
@@ -485,6 +510,10 @@ impl TextInput {
     pub fn with_color_swatches(mut self, enabled: bool) -> Self {
         self.highlight_colors = enabled;
         self
+    }
+
+    pub fn set_file_tokens(&mut self, labels: Vec<String>) {
+        self.file_tokens = labels;
     }
 
     pub fn set_media_tokens(&mut self, names: Vec<String>) {
@@ -747,10 +776,15 @@ impl TextInput {
                         } else {
                             self.ed.move_to(ix);
                             self.selecting = true;
+                            let file_hit = file_token_ranges(&self.ed.text, &self.file_tokens)
+                                .into_iter()
+                                .find(|(r, _)| ix >= r.start && ix < r.end);
                             let hit = mention_ranges(&self.ed.text, &self.mention_aliases)
                                 .into_iter()
                                 .find(|(r, _)| ix > r.start && ix < r.end || ix == r.start && ix < r.end);
-                            if let Some((range, alias)) = hit {
+                            if let Some((_, label)) = file_hit {
+                                cx.emit(TextInputEvent::FileClicked { label });
+                            } else if let Some((range, alias)) = hit {
                                 let anchor = self.point_for_index(range.start).unwrap_or(ev.position);
                                 cx.emit(TextInputEvent::MentionClicked { range, alias, anchor });
                             } else {
@@ -1017,6 +1051,19 @@ impl Element for InputElement {
                         },
                     ));
                 }
+            }
+            // A file mention outranks a model alias that happens to share its first word.
+            for (r, _) in file_token_ranges(&input.ed.text, &input.file_tokens) {
+                spans.retain(|(er, _)| !(er.start < r.end && r.start < er.end));
+                spans.push((
+                    r,
+                    SpanStyle {
+                        color: Some(colors::ACCENT_AMBER().into()),
+                        background: Some(pill_bg(colors::ACCENT_AMBER()).into()),
+                        weight: Some(FontWeight::SEMIBOLD),
+                        ..Default::default()
+                    },
+                ));
             }
             for (r, _) in media_token_ranges(&input.ed.text, &input.media_tokens) {
                 if !spans.iter().any(|(er, _)| er.start < r.end && r.start < er.end) {
@@ -1292,6 +1339,15 @@ mod tests {
             active_mention_query_for_models("@Claude fix", 11, &models, Some(0)),
             None
         );
+    }
+
+    #[test]
+    fn file_tokens_stand_alone() {
+        let labels = vec!["plan.md".to_string()];
+        let t = "see @plan.md, not x@plan.md or @plan.mdx";
+        let r = file_token_ranges(t, &labels);
+        assert_eq!(r.len(), 1);
+        assert_eq!(&t[r[0].0.clone()], "@plan.md");
     }
 
     #[test]
