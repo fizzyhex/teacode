@@ -1055,7 +1055,11 @@ impl TeaCodeApp {
         let mut entries = entries;
         if let Some(p) = path {
             entries.push(MenuEntry::Separator);
-            entries.push(item("Mention in chat", None, MenuAction::MentionFile(p.clone())));
+            if let Some((a, b)) = e.selected_line_numbers() {
+                let what = if a == b { format!("Mention line {a} in chat") } else { format!("Mention lines {a}\u{2013}{b} in chat") };
+                entries.push(item(what, Some("Ctrl+L"), MenuAction::MentionFileLines(p.clone(), (a, b))));
+            }
+            entries.push(item("Mention file in chat", if has_sel { None } else { Some("Ctrl+L") }, MenuAction::MentionFile(p.clone())));
             entries.push(item("Copy path", None, MenuAction::CopyText(p.to_string_lossy().into_owned(), "path")));
             entries.push(item("Reveal in folder", None, MenuAction::RevealInFolder(p)));
         }
