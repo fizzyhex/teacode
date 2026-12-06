@@ -53,6 +53,8 @@ pub enum ParamOption {
 pub struct Param {
     pub options: Vec<ParamOption>,
     pub default: usize,
+    /// Optional explicit default values from `{@type=default}` (parallel to `options`).
+    pub initial_values: Vec<Option<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -95,6 +97,7 @@ pub fn parse_template(src: &str) -> Vec<Segment> {
 
 fn parse_param(inner: &str) -> Option<Param> {
     let mut options = Vec::new();
+    let mut initial_values = Vec::new();
     let mut default = None;
     for raw in inner.split('|') {
         let mut t = raw.trim();
@@ -105,15 +108,29 @@ fn parse_param(inner: &str) -> Option<Param> {
             t = stripped.trim();
             default.get_or_insert(options.len());
         }
-        options.push(match t.strip_prefix('@') {
-            Some(kind) => ParamOption::Input(parse_kind(kind)),
-            None => ParamOption::Literal(t.to_string()),
-        });
+        match t.strip_prefix('@') {
+            Some(spec) => {
+                let (kind_raw, init_val) = match spec.split_once('=') {
+                    Some((k, v)) => (k, Some(v.trim().to_string())),
+                    None => (spec, None),
+                };
+                options.push(ParamOption::Input(parse_kind(kind_raw)));
+                initial_values.push(init_val);
+            }
+            None => {
+                options.push(ParamOption::Literal(t.to_string()));
+                initial_values.push(None);
+            }
+        }
     }
     if options.is_empty() {
         return None;
     }
-    Some(Param { default: default.unwrap_or(0).min(options.len() - 1), options })
+    Some(Param {
+        default: default.unwrap_or(0).min(options.len() - 1),
+        options,
+        initial_values,
+    })
 }
 
 fn parse_kind(raw: &str) -> InputKind {
@@ -163,8 +180,13 @@ impl ParamState {
             values: p
                 .options
                 .iter()
-                .map(|o| match o {
-                    ParamOption::Input(k) => k.initial_value(),
+                .enumerate()
+                .map(|(i, o)| match o {
+                    ParamOption::Input(k) => p
+                        .initial_values
+                        .get(i)
+                        .and_then(|v| v.clone())
+                        .unwrap_or_else(|| k.initial_value()),
                     ParamOption::Literal(_) => String::new(),
                 })
                 .collect(),
@@ -172,13 +194,20 @@ impl ParamState {
     }
 }
 
-/// Current display/resolved value of a parameter; `None` if an input is still empty.
+/// Current display/resolved value of a parameter; `None` if an input is still empty
+/// and did not declare an explicit default (`{@type=default}`).
 pub fn param_value(p: &Param, st: &ParamState) -> Option<String> {
     match p.options.get(st.selected)? {
         ParamOption::Literal(s) => Some(s.clone()),
         ParamOption::Input(_) => {
             let v = st.values.get(st.selected)?.trim();
-            (!v.is_empty()).then(|| v.to_string())
+            if !v.is_empty() {
+                Some(v.to_string())
+            } else if p.initial_values.get(st.selected).is_some_and(|d| d.is_some()) {
+                Some(String::new())
+            } else {
+                None
+            }
         }
     }
 }
@@ -199,6 +228,101 @@ pub fn resolve(segs: &[Segment], states: &[ParamState]) -> Option<String> {
     Some(out.trim().to_string())
 }
 
+/// Splits a static shell-style argument string into tokens, respecting single/double quotes.
+pub fn split_shell_tokens(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut has_token = false;
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q => {
+                quote = None;
+            }
+            Some(_) => {
+                cur.push(c);
+                has_token = true;
+            }
+            None => match c {
+                '"' | '\'' => {
+                    quote = Some(c);
+                    has_token = true;
+                }
+                c if c.is_ascii_whitespace() => {
+                    if has_token {
+                        out.push(std::mem::take(&mut cur));
+                        has_token = false;
+                    }
+                }
+                _ => {
+                    cur.push(c);
+                    has_token = true;
+                }
+            },
+        }
+    }
+    if has_token {
+        out.push(cur);
+    }
+    out
+}
+
+/// Resolves a parameterised script argument template into structured `argv` tokens.
+/// Each parameter value is spliced atomically into the current token so spaces/quotes
+/// inside `@text` values are never split or shell-interpreted.
+pub fn resolve_args(segs: &[Segment], states: &[ParamState]) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut has_token = false;
+    let mut quote: Option<char> = None;
+    let mut pi = 0;
+
+    for seg in segs {
+        match seg {
+            Segment::Text(t) => {
+                for c in t.chars() {
+                    match quote {
+                        Some(q) if c == q => {
+                            quote = None;
+                        }
+                        Some(_) => {
+                            cur.push(c);
+                            has_token = true;
+                        }
+                        None => match c {
+                            '"' | '\'' => {
+                                quote = Some(c);
+                                has_token = true;
+                            }
+                            c if c.is_ascii_whitespace() => {
+                                if has_token {
+                                    out.push(std::mem::take(&mut cur));
+                                    has_token = false;
+                                }
+                            }
+                            _ => {
+                                cur.push(c);
+                                has_token = true;
+                            }
+                        },
+                    }
+                }
+            }
+            Segment::Param(p) => {
+                let val = param_value(p, states.get(pi)?)?;
+                cur.push_str(&val);
+                has_token = true;
+                pi += 1;
+            }
+        }
+    }
+    if has_token {
+        out.push(cur);
+    }
+    Some(out)
+}
+
 /// Flat, human-readable version of a template using the defaults (for menus/copy).
 pub fn default_text(src: &str) -> String {
     let segs = parse_template(src);
@@ -209,9 +333,19 @@ pub fn default_text(src: &str) -> String {
             Segment::Param(p) => match &p.options[p.default] {
                 ParamOption::Literal(l) => out.push_str(l),
                 ParamOption::Input(k) => {
-                    out.push('{');
-                    out.push_str(&k.placeholder());
-                    out.push('}');
+                    if let Some(Some(init)) = p.initial_values.get(p.default) {
+                        if !init.is_empty() {
+                            out.push_str(init);
+                        } else {
+                            out.push('{');
+                            out.push_str(&k.placeholder());
+                            out.push('}');
+                        }
+                    } else {
+                        out.push('{');
+                        out.push_str(&k.placeholder());
+                        out.push('}');
+                    }
                 }
             },
         }
@@ -598,6 +732,58 @@ mod tests {
         assert_eq!(resolve(&segs, &st), None);
         st[0].values[0] = "Hello".into();
         assert_eq!(resolve(&segs, &st).as_deref(), Some("Title Hello"));
+    }
+
+    #[test]
+    fn resolves_script_args_atomically_without_splitting_param_spaces() {
+        let segs = parse_template("--title {@text} --dur {@range(1,10)}s --plaque {*OPEN|CLOSED}");
+        let mut states: Vec<ParamState> = segs
+            .iter()
+            .filter_map(|s| if let Segment::Param(p) = s { Some(ParamState::new(p)) } else { None })
+            .collect();
+        assert_eq!(resolve_args(&segs, &states), None);
+        states[0].values[0] = "Joe's \"Best\" Café".into();
+        states[1].values[0] = "6.2".into();
+        states[2].selected = 1;
+        assert_eq!(
+            resolve_args(&segs, &states),
+            Some(vec![
+                "--title".into(),
+                "Joe's \"Best\" Café".into(),
+                "--dur".into(),
+                "6.2s".into(),
+                "--plaque".into(),
+                "CLOSED".into(),
+            ])
+        );
+    }
+
+    #[test]
+    fn parses_and_prefills_typed_input_defaults() {
+        let segs = parse_template(
+            "--top-line {@text=} --title {@text=THE GOLDEN OAK} --angle {@range(0,25)=5.5} --color {@hex=#f7d06b}",
+        );
+        let states: Vec<ParamState> = segs
+            .iter()
+            .filter_map(|s| if let Segment::Param(p) = s { Some(ParamState::new(p)) } else { None })
+            .collect();
+        assert_eq!(
+            resolve_args(&segs, &states),
+            Some(vec![
+                "--top-line".into(),
+                "".into(),
+                "--title".into(),
+                "THE GOLDEN OAK".into(),
+                "--angle".into(),
+                "5.5".into(),
+                "--color".into(),
+                "#f7d06b".into(),
+            ])
+        );
+        assert_eq!(
+            default_text("Set title to {@text=THE GOLDEN OAK}"),
+            "Set title to THE GOLDEN OAK"
+        );
     }
 
     #[test]

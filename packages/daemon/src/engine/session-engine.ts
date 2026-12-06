@@ -1,6 +1,7 @@
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { extname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseStreamingJson } from "@earendil-works/pi-ai";
 import type {
@@ -44,6 +45,7 @@ import {
   shellCompletedNote,
   tabHelpNote,
   userCheckboxToggledNote,
+  userScriptRanNote,
 } from "../context/system-prompt.ts";
 import { formatSize } from "../tools/file-tools.ts";
 import { ShellManager } from "../tools/shell.ts";
@@ -629,7 +631,7 @@ export class SessionEngine {
     return true;
   }
 
-  async runScriptAction(sessionId: string, scriptPath: string): Promise<void> {
+  private resolveScriptPath(scriptPath: string): string {
     let resolvedScript = scriptPath.trim();
     if (/^file:\/\//i.test(resolvedScript)) {
       try {
@@ -640,14 +642,131 @@ export class SessionEngine {
     } else if (/^\/[a-zA-Z]:[\\/]/.test(resolvedScript)) {
       resolvedScript = resolvedScript.slice(1);
     }
+    return resolvedScript;
+  }
+
+  private resolveScriptCommand(scriptPath: string, args: string[]): { cmd: string; argv: string[] } {
+    const ext = extname(scriptPath).toLowerCase();
+    switch (ext) {
+      case ".py":
+        return { cmd: process.platform === "win32" ? "python" : "python3", argv: [scriptPath, ...args] };
+      case ".js":
+      case ".mjs":
+      case ".cjs":
+      case ".ts":
+        return { cmd: "bun", argv: [scriptPath, ...args] };
+      case ".ps1":
+        return {
+          cmd: "powershell",
+          argv: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", scriptPath, ...args],
+        };
+      case ".cmd":
+      case ".bat":
+        return { cmd: "cmd", argv: ["/c", scriptPath, ...args] };
+      case ".rb":
+        return { cmd: "ruby", argv: [scriptPath, ...args] };
+      case ".pl":
+        return { cmd: "perl", argv: [scriptPath, ...args] };
+      default:
+        return { cmd: "bash", argv: [scriptPath, ...args] };
+    }
+  }
+
+  private formatScriptDisplay(scriptPath: string, args: string[]): string {
+    const quote = (s: string) =>
+      /[\s"'\\$`]/.test(s) ? `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"` : s;
+    return [scriptPath, ...args.map(quote)].join(" ");
+  }
+
+  async runScriptAction(
+    sessionId: string,
+    scriptPath: string,
+    opts?: { args?: string[]; inline?: boolean; recordNote?: boolean },
+  ): Promise<{ ok: boolean; exitCode: number | null; stdout?: string; stderr?: string; durationMs?: number }> {
+    const resolvedScript = this.resolveScriptPath(scriptPath);
+    const args = opts?.args ?? [];
     const meta = await this.store.loadMeta(sessionId);
+    const cwd = meta?.cwd || undefined;
+
+    if (opts?.inline || args.length > 0) {
+      const { cmd, argv } = this.resolveScriptCommand(resolvedScript, args);
+      const started = Date.now();
+      const result = await new Promise<{ exitCode: number | null; stdout: string; stderr: string }>(
+        (resolve) => {
+          const child = spawn(cmd, argv, {
+            cwd,
+            stdio: ["ignore", "pipe", "pipe"],
+            windowsHide: true,
+          });
+          let stdout = "";
+          let stderr = "";
+          const cap = 4096;
+          child.stdout?.on("data", (chunk: Buffer) => {
+            if (stdout.length < cap) stdout += chunk.toString("utf8").slice(0, cap - stdout.length);
+          });
+          child.stderr?.on("data", (chunk: Buffer) => {
+            if (stderr.length < cap) stderr += chunk.toString("utf8").slice(0, cap - stderr.length);
+          });
+          const timer = setTimeout(() => {
+            child.kill();
+            resolve({ exitCode: null, stdout, stderr: stderr || "Script timed out after 15s" });
+          }, 15_000);
+          child.on("error", (err) => {
+            clearTimeout(timer);
+            resolve({ exitCode: -1, stdout, stderr: err.message });
+          });
+          child.on("close", (code) => {
+            clearTimeout(timer);
+            resolve({ exitCode: code, stdout, stderr });
+          });
+        },
+      );
+      const durationMs = Date.now() - started;
+      if (opts?.recordNote) {
+        const display = this.formatScriptDisplay(resolvedScript, args);
+        await this.injectNote(
+          sessionId,
+          userScriptRanNote(
+            display,
+            result.exitCode,
+            result.exitCode !== 0 ? result.stderr.slice(0, 400) : undefined,
+          ),
+        );
+      }
+      return {
+        ok: result.exitCode === 0,
+        exitCode: result.exitCode,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        durationMs,
+      };
+    }
+
+    const { cmd, argv } = this.resolveScriptCommand(resolvedScript, []);
+    const shellCmd = `${cmd} ${argv.map((a) => `"${a.replace(/"/g, '\\"')}"`).join(" ")}`;
     await this.shells.runShell({
       sessionId,
-      command: `bash "${resolvedScript}"`,
+      command: shellCmd,
       yieldSeconds: 0,
       title: `Run ${resolvedScript}`,
-      cwd: meta?.cwd,
+      cwd,
     });
+    return { ok: true, exitCode: 0 };
+  }
+
+  async recordScriptNoteAction(
+    sessionId: string,
+    scriptPath: string,
+    args: string[],
+    exitCode: number | null,
+    stderr?: string,
+  ): Promise<void> {
+    const resolvedScript = this.resolveScriptPath(scriptPath);
+    const display = this.formatScriptDisplay(resolvedScript, args);
+    await this.injectNote(
+      sessionId,
+      userScriptRanNote(display, exitCode, exitCode !== 0 ? stderr?.slice(0, 400) : undefined),
+    );
   }
 
   // -------------------------------------------------------------------------

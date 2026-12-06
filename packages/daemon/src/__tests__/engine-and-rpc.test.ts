@@ -366,4 +366,110 @@ describe("SessionEngine & DaemonRpcServer integration", () => {
       await engine.shutdown();
     }
   });
+
+  test("action.runScript passes args inline without waking the agent and action.recordScriptNote logs a silent note", async () => {
+    let modelCalls = 0;
+    const adapter: ModelProviderAdapter = {
+      async *stream(_req: StreamRequest): AsyncIterable<StreamChunk> {
+        modelCalls++;
+        yield { type: "text_delta", delta: "Unexpected wake!" };
+        yield { type: "done", stopReason: "stop" };
+      },
+    };
+    const registry = new ModelRegistry({
+      enableAgyProbe: false,
+      customAdapters: new Map([["mock", adapter]]),
+    });
+    registry.registerModels(TEST_MODELS);
+
+    const engine = new SessionEngine({ store, registry });
+    const server = new DaemonRpcServer(engine, { port: 0 });
+    const { url } = server.start();
+
+    const scriptPath = join(root, "echo-args.js");
+    const outPath = join(root, "out.json");
+    await Bun.write(
+      scriptPath,
+      `const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(outPath)}, JSON.stringify(process.argv.slice(2))); console.log("ok");\n`,
+    );
+
+    try {
+      const ws = new WebSocket(url);
+      await new Promise<void>((resolve, reject) => {
+        ws.onopen = () => resolve();
+        ws.onerror = (err) => reject(err);
+      });
+
+      let reqId = 1;
+      const pending = new Map<string, (res: { result?: unknown; error?: { message: string } }) => void>();
+      ws.onmessage = (ev) => {
+        const msg = JSON.parse(String(ev.data)) as {
+          id?: string;
+          result?: unknown;
+          error?: { message: string };
+        };
+        if (msg.id && pending.has(msg.id)) {
+          pending.get(msg.id)!(msg);
+          pending.delete(msg.id);
+        }
+      };
+
+      const rpc = <T>(method: string, params: unknown): Promise<T> =>
+        new Promise((resolve, reject) => {
+          const id = String(reqId++);
+          pending.set(id, (msg) => {
+            if (msg.error) reject(new Error(msg.error.message));
+            else resolve(msg.result as T);
+          });
+          ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+        });
+
+      const created = await rpc<{ id: string }>("session.create", { cwd: root, title: "Script Test" });
+
+      const runRes = await rpc<{ ok: boolean; exitCode: number; stdout: string }>("action.runScript", {
+        sessionId: created.id,
+        scriptPath,
+        args: ["--title", "Joe's Café", "--wind", "storm"],
+        inline: true,
+        recordNote: false,
+      });
+
+      expect(runRes.ok).toBe(true);
+      expect(runRes.exitCode).toBe(0);
+      expect(JSON.parse(await Bun.file(outPath).text())).toEqual([
+        "--title",
+        "Joe's Café",
+        "--wind",
+        "storm",
+      ]);
+
+      await rpc("action.recordScriptNote", {
+        sessionId: created.id,
+        scriptPath,
+        args: ["--title", "Joe's Café", "--wind", "storm"],
+        exitCode: 0,
+        stderr: null,
+      });
+
+      // Wait briefly to confirm no background turn is triggered.
+      await new Promise((r) => setTimeout(r, 150));
+      expect(modelCalls).toBe(0);
+
+      const log = await store.readLog(created.id);
+      expect(
+        log.some(
+          (e) =>
+            e.type === "note" &&
+            e.note.includes("The user ran local script") &&
+            e.note.includes("Joe's Café") &&
+            e.note.includes("exit 0"),
+        ),
+      ).toBe(true);
+
+      ws.close();
+    } finally {
+      await server.stop();
+      await engine.shutdown();
+    }
+  });
 });

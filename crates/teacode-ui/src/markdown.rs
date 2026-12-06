@@ -5,7 +5,9 @@ pub enum InlineSpan {
     Text(String),
     Code(String),
     Bold(Vec<InlineSpan>),
-    ScriptLink { label: String, script_path: String },
+    ScriptLink { label: String, script_path: String, args: Vec<String> },
+    /// Parameterised local script: `[Label](./update.py --text {@text} --color {*blue|@hex})`.
+    PromptScriptLink { label: String, script_path: String, args_template: String },
     QuotedReplyLink { label: String, reply_text: String },
     /// Parameterised follow-up: `[Label](Set {a|*b} to {@hex}.)`.
     PromptLink { label: String, template: String },
@@ -350,15 +352,32 @@ pub fn parse_inlines(input: &str, is_streaming_tail: bool) -> Vec<InlineSpan> {
                                 label,
                                 reply_text: target[1..target.len() - 1].to_string(),
                             }
+                        } else if let Some((script_path, rest)) = split_script_target(target) {
+                            if let Some(args_tpl) = rest {
+                                if crate::prompt_link::is_template(&args_tpl) {
+                                    InlineSpan::PromptScriptLink {
+                                        label,
+                                        script_path,
+                                        args_template: args_tpl,
+                                    }
+                                } else {
+                                    InlineSpan::ScriptLink {
+                                        label,
+                                        script_path,
+                                        args: crate::prompt_link::split_shell_tokens(&args_tpl),
+                                    }
+                                }
+                            } else {
+                                InlineSpan::ScriptLink {
+                                    label,
+                                    script_path,
+                                    args: Vec::new(),
+                                }
+                            }
                         } else if crate::prompt_link::is_template(target) {
                             InlineSpan::PromptLink {
                                 label,
                                 template: target.to_string(),
-                            }
-                        } else if target.ends_with(".sh") {
-                            InlineSpan::ScriptLink {
-                                label,
-                                script_path: target.to_string(),
                             }
                         } else if let Some(stripped) = target.strip_prefix("tab:") {
                             InlineSpan::TabLink {
@@ -480,6 +499,46 @@ fn find_target_close(s: &str) -> Option<usize> {
     None
 }
 
+fn is_script_path(head: &str) -> bool {
+    let lower = head.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("tab:")
+    {
+        return false;
+    }
+    const EXTS: &[&str] = &[
+        ".sh", ".py", ".js", ".ts", ".mjs", ".cjs", ".ps1", ".bat", ".cmd", ".rb", ".pl",
+    ];
+    EXTS.iter().any(|ext| lower.ends_with(ext))
+}
+
+/// Splits a link target into `(script_path, optional_args_str)` when the leading
+/// token points to a supported local script file.
+fn split_script_target(target: &str) -> Option<(String, Option<String>)> {
+    let t = target.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let (head, rest) = if let Some(quote) = t.chars().next().filter(|&c| c == '"' || c == '\'') {
+        let after = &t[1..];
+        let close = after.find(quote)?;
+        let h = &after[..close];
+        let r = after[close + 1..].trim();
+        (h, r)
+    } else if let Some(ws) = t.find(|c: char| c.is_ascii_whitespace()) {
+        (&t[..ws], t[ws..].trim())
+    } else {
+        (t, "")
+    };
+    if !is_script_path(head) {
+        return None;
+    }
+    let rest_opt = (!rest.is_empty()).then(|| rest.to_string());
+    Some((head.to_string(), rest_opt))
+}
+
 /// Bare natural-language targets (`[Retry](Try again with more detail.)`) act as
 /// follow-up replies rather than URLs or paths.
 fn is_prose_target(t: &str) -> bool {
@@ -512,6 +571,35 @@ mod tests {
                 InlineSpan::QuotedReplyLink {
                     label: "Retry".into(),
                     reply_text: "Try again.".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_parameterised_and_expanded_script_links() {
+        let spans = parse_inlines(
+            "[Update](./update-sign.py --plaque {*OPEN|CLOSED} --dur {@range(1,10)}s) and [Run](scripts/build.ts --release) and [Web](https://example.com/app.js)",
+            false,
+        );
+        assert_eq!(
+            spans,
+            vec![
+                InlineSpan::PromptScriptLink {
+                    label: "Update".into(),
+                    script_path: "./update-sign.py".into(),
+                    args_template: "--plaque {*OPEN|CLOSED} --dur {@range(1,10)}s".into(),
+                },
+                InlineSpan::Text(" and ".into()),
+                InlineSpan::ScriptLink {
+                    label: "Run".into(),
+                    script_path: "scripts/build.ts".into(),
+                    args: vec!["--release".into()],
+                },
+                InlineSpan::Text(" and ".into()),
+                InlineSpan::WebLink {
+                    label: "Web".into(),
+                    url: "https://example.com/app.js".into(),
                 },
             ]
         );
@@ -554,6 +642,7 @@ mod tests {
                     spans: vec![InlineSpan::ScriptLink {
                         label: "Run tests".into(),
                         script_path: "scripts/test.sh".into(),
+                        args: Vec::new(),
                     }],
                 },
                 MdBlock::Checkbox {

@@ -304,6 +304,16 @@ export const RpcMethods = {
   "action.runScript": z.object({
     sessionId: z.string(),
     scriptPath: z.string(),
+    args: z.array(z.string()).optional(),
+    inline: z.boolean().optional(),
+    recordNote: z.boolean().optional(),
+  }),
+  "action.recordScriptNote": z.object({
+    sessionId: z.string(),
+    scriptPath: z.string(),
+    args: z.array(z.string()).optional(),
+    exitCode: z.number().int().nullable().optional(),
+    stderr: z.string().nullable().optional(),
   }),
   "terminal.open": z.object({
     sessionId: z.string(),

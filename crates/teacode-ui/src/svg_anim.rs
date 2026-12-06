@@ -6,6 +6,7 @@
 //!   so GPUI's native animated-image path plays them smoothly on the GPU.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -96,9 +97,43 @@ pub fn rasterize_static_svg(svg_bytes: &[u8]) -> Option<Arc<RenderImage>> {
     Some(Arc::new(image))
 }
 
+/// Fast Stage-1 preview for SMIL-animated SVGs: renders only frame 0 (~15ms)
+/// so live edits / slider drags update immediately before the full loop bakes.
+pub fn rasterize_smil_first_frame(svg_text: &str) -> Option<Arc<RenderImage>> {
+    let doc = match Document::parse(svg_text) {
+        Ok(d) => d,
+        Err(_) => return rasterize_static_svg(svg_text.as_bytes()),
+    };
+    let frame0_xml = render_smil_frame_xml(&doc, 0.0);
+    let probe = render_svg_pixmap(frame0_xml.as_bytes(), 1.0)?;
+    let max_dim = probe.width().max(probe.height());
+    let pixmap = if max_dim <= 420 {
+        render_svg_pixmap(frame0_xml.as_bytes(), SVG_SCALE_2X).unwrap_or(probe)
+    } else {
+        probe
+    };
+    let buffer = pixmap_to_bgra_buffer(pixmap.width(), pixmap.height(), pixmap.take())?;
+    let image = RenderImage::new(SmallVec::from_elem(Frame::new(buffer), 1));
+    Some(Arc::new(image))
+}
+
 /// Rasterizes a SMIL-animated SVG into a multi-frame GPUI `RenderImage`.
 /// Falls back to `rasterize_static_svg` if no playable SMIL animations are found.
 pub fn rasterize_smil_svg(svg_text: &str) -> Option<Arc<RenderImage>> {
+    let never = AtomicBool::new(false);
+    rasterize_smil_svg_cancellable(svg_text, &never)
+}
+
+/// Parallel, cancellable multi-frame SMIL rasterizer.
+/// Uses `std::thread::scope` across available CPU cores and aborts early if
+/// `cancelled` is set (e.g. when a newer live-edit arrives for the same file).
+pub fn rasterize_smil_svg_cancellable(
+    svg_text: &str,
+    cancelled: &AtomicBool,
+) -> Option<Arc<RenderImage>> {
+    if cancelled.load(Ordering::Relaxed) {
+        return None;
+    }
     let doc = match Document::parse(svg_text) {
         Ok(d) => d,
         Err(_) => return rasterize_static_svg(svg_text.as_bytes()),
@@ -115,23 +150,64 @@ pub fn rasterize_smil_svg(svg_text: &str) -> Option<Arc<RenderImage>> {
 
     // Probe frame 0 dimensions to pick a memory-safe scale factor.
     let frame0_xml = render_smil_frame_xml(&doc, 0.0);
+    if cancelled.load(Ordering::Relaxed) {
+        return None;
+    }
     let probe = render_svg_pixmap(frame0_xml.as_bytes(), 1.0)?;
     let max_dim = probe.width().max(probe.height());
     let scale = if max_dim <= 420 { SVG_SCALE_2X } else { 1.0 };
 
-    let mut frames: SmallVec<[Frame; 1]> = SmallVec::with_capacity(frame_count);
-    for idx in 0..frame_count {
+    let mut frame_xmls: Vec<String> = Vec::with_capacity(frame_count);
+    frame_xmls.push(frame0_xml);
+    for idx in 1..frame_count {
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
         let t = idx as f64 * frame_dt;
-        let frame_xml = if idx == 0 {
-            frame0_xml.clone()
-        } else {
-            render_smil_frame_xml(&doc, t)
-        };
-        let Some(pixmap) = render_svg_pixmap(frame_xml.as_bytes(), scale) else {
-            continue;
-        };
-        if let Some(buf) = pixmap_to_bgra_buffer(pixmap.width(), pixmap.height(), pixmap.take()) {
-            frames.push(Frame::from_parts(buf, 0, 0, delay));
+        frame_xmls.push(render_smil_frame_xml(&doc, t));
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, 8)
+        .min(frame_count);
+
+    let chunk_size = (frame_count + workers - 1) / workers;
+    let rendered_chunks: Vec<Vec<Option<Frame>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = frame_xmls
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for xml in chunk {
+                        if cancelled.load(Ordering::Relaxed) {
+                            return out;
+                        }
+                        let frame = render_svg_pixmap(xml.as_bytes(), scale).and_then(|pixmap| {
+                            pixmap_to_bgra_buffer(pixmap.width(), pixmap.height(), pixmap.take())
+                                .map(|buf| Frame::from_parts(buf, 0, 0, delay))
+                        });
+                        out.push(frame);
+                    }
+                    out
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+
+    if cancelled.load(Ordering::Relaxed) {
+        return None;
+    }
+
+    let mut frames: SmallVec<[Frame; 1]> = SmallVec::with_capacity(frame_count);
+    for chunk in rendered_chunks {
+        for f in chunk.into_iter().flatten() {
+            frames.push(f);
         }
     }
 

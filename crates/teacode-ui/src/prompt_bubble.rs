@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -11,6 +12,7 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions, Pixels, Point,
     SharedString, StatefulInteractiveElement, Styled,
 };
+use serde_json::json;
 
 use crate::app::TeaCodeApp;
 use crate::icons::{icon, Icon};
@@ -18,8 +20,8 @@ use crate::input::{TextInput, TextInputEvent};
 use crate::prompt_link::{
     civil_from_days, days_from_civil, days_in_month, fmt_num, format_date, hsv_to_rgb,
     param_value, parse_color, parse_color_or_name, parse_date, parse_template, parse_time,
-    resolve, rgb_to_hsv, today_days, weekday, InputKind, Param, ParamOption, ParamState, Rgba8,
-    Segment, MONTHS,
+    resolve, resolve_args, rgb_to_hsv, today_days, weekday, InputKind, Param, ParamOption,
+    ParamState, Rgba8, Segment, MONTHS,
 };
 use crate::theme::{colors, pill_bg, tint, MONO_FONT};
 
@@ -198,11 +200,67 @@ pub struct ColorBubbleState {
 }
 
 // ---------------------------------------------------------------------------
-// Parameterised prompt link bubble
+// Attached per-response staging tray (staged prompts + applied script receipts)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct StagedPromptItem {
+    pub key: String,
+    pub label: String,
+    pub template: String,
+    pub states: Vec<ParamState>,
+    pub resolved: String,
+}
+
+#[derive(Clone)]
+pub struct AppliedScriptReceipt {
+    pub key: String,
+    pub label: String,
+    pub script_path: String,
+    pub args_template: String,
+    pub states: Vec<ParamState>,
+    pub summary: String,
+    pub ok: bool,
+    pub error: Option<String>,
+}
+
+pub struct StagedResponseTray {
+    pub items: Vec<StagedPromptItem>,
+    pub applied_scripts: Vec<AppliedScriptReceipt>,
+    pub note_input: Entity<TextInput>,
+}
+
+impl StagedResponseTray {
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty() && self.applied_scripts.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveScriptStatus {
+    Idle,
+    Pending,
+    Running,
+    Applied { duration_ms: Option<u64> },
+    Error(String),
+}
+
+pub fn staged_item_key(label: &str, template: &str, script_path: Option<&str>) -> String {
+    match script_path {
+        Some(sp) => format!("script\0{sp}\0{label}\0{template}"),
+        None => format!("prompt\0{label}\0{template}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parameterised prompt / script link bubble
 // ---------------------------------------------------------------------------
 
 pub struct PromptBubbleState {
+    pub section_id: Option<String>,
     pub label: String,
+    pub template: String,
+    pub script_path: Option<String>,
     pub segments: Vec<Segment>,
     pub states: Vec<ParamState>,
     pub active_param: usize,
@@ -214,9 +272,19 @@ pub struct PromptBubbleState {
     pub cal_year: i64,
     pub cal_month: u32,
     pub suppress_text_sync: bool,
+    pub live_apply_gen: u64,
+    pub live_status: LiveScriptStatus,
+    pub last_applied_args: Option<Vec<String>>,
+    pub last_exit_code: Option<i32>,
+    pub last_stderr: Option<String>,
+    pub recorded_note_args: Option<Vec<String>>,
 }
 
 impl PromptBubbleState {
+    pub fn is_script(&self) -> bool {
+        self.script_path.is_some()
+    }
+
     pub fn param_at(&self, idx: usize) -> Option<&Param> {
         self.segments
             .iter()
@@ -239,6 +307,10 @@ impl PromptBubbleState {
     pub fn resolved(&self) -> Option<String> {
         resolve(&self.segments, &self.states)
     }
+
+    pub fn resolved_args(&self) -> Option<Vec<String>> {
+        resolve_args(&self.segments, &self.states)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -248,22 +320,46 @@ impl PromptBubbleState {
 impl TeaCodeApp {
     pub fn open_prompt_bubble(
         &mut self,
+        section_id: Option<String>,
         label: String,
         template: String,
+        script_path: Option<String>,
         anchor: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        self.close_prompt_bubble(cx);
         self.color_bubble = None;
         self.context_menu = None;
 
         let segments = parse_template(&template);
-        let states: Vec<ParamState> = segments
+        let default_states: Vec<ParamState> = segments
             .iter()
             .filter_map(|s| match s {
                 Segment::Param(p) => Some(ParamState::new(p)),
                 _ => None,
             })
             .collect();
+
+        // Restore previously staged/applied parameter values when re-opening the same link.
+        let key = staged_item_key(&label, &template, script_path.as_deref());
+        let restored = section_id.as_deref().and_then(|sid| {
+            let tray = self.staged_trays.get(sid)?;
+            if script_path.is_some() {
+                tray.applied_scripts
+                    .iter()
+                    .find(|r| r.key == key)
+                    .map(|r| r.states.clone())
+            } else {
+                tray.items
+                    .iter()
+                    .find(|i| i.key == key)
+                    .map(|i| i.states.clone())
+            }
+        });
+        let states = match restored {
+            Some(prev) if prev.len() == default_states.len() => prev,
+            _ => default_states,
+        };
 
         // Pick the first unfilled input param as active, otherwise the first param.
         let mut active_param = 0;
@@ -283,6 +379,7 @@ impl TeaCodeApp {
 
         cx.subscribe(&text_input, |this, _, ev, cx| match ev {
             TextInputEvent::Changed(val) => {
+                let mut mutated = false;
                 if let Some(b) = &mut this.prompt_bubble {
                     if !b.suppress_text_sync {
                         let pi = b.active_param;
@@ -290,10 +387,14 @@ impl TeaCodeApp {
                             let sel = st.selected;
                             if let Some(slot) = st.values.get_mut(sel) {
                                 *slot = val.clone();
+                                mutated = true;
                             }
                         }
-                        cx.notify();
                     }
+                }
+                if mutated {
+                    this.schedule_script_live_apply(cx);
+                    cx.notify();
                 }
             }
             TextInputEvent::Submit(_) => {
@@ -305,6 +406,7 @@ impl TeaCodeApp {
 
         cx.subscribe(&color_input, |this, _, ev, cx| match ev {
             TextInputEvent::Changed(val) => {
+                let mut mutated = false;
                 if let Some(b) = &mut this.prompt_bubble {
                     if b.color_picker.apply_text(val) {
                         let pi = b.active_param;
@@ -312,10 +414,14 @@ impl TeaCodeApp {
                             let sel = st.selected;
                             if let Some(slot) = st.values.get_mut(sel) {
                                 *slot = val.trim().to_string();
+                                mutated = true;
                             }
                         }
-                        cx.notify();
                     }
+                }
+                if mutated {
+                    this.schedule_script_live_apply(cx);
+                    cx.notify();
                 }
             }
             TextInputEvent::Submit(_) => {
@@ -335,7 +441,10 @@ impl TeaCodeApp {
         );
 
         self.prompt_bubble = Some(PromptBubbleState {
+            section_id,
             label,
+            template,
+            script_path,
             segments,
             states,
             active_param,
@@ -347,6 +456,12 @@ impl TeaCodeApp {
             cal_year,
             cal_month,
             suppress_text_sync: false,
+            live_apply_gen: 0,
+            live_status: LiveScriptStatus::Idle,
+            last_applied_args: None,
+            last_exit_code: None,
+            last_stderr: None,
+            recorded_note_args: None,
         });
         self.sync_prompt_bubble_editor(cx);
         cx.notify();
@@ -484,16 +599,287 @@ impl TeaCodeApp {
         }
     }
 
-    pub fn submit_prompt_bubble(&mut self, insert_only: bool, cx: &mut Context<Self>) {
-        let Some(resolved) = self.prompt_bubble.as_ref().and_then(|b| b.resolved()) else {
-            return;
-        };
-        self.prompt_bubble = None;
-        if insert_only {
-            self.chat_input.update(cx, |i, cx| i.insert(&resolved, cx));
-        } else {
-            self.send_chat_message(resolved, cx);
+    pub fn close_prompt_bubble(&mut self, cx: &mut Context<Self>) {
+        let Some(b) = self.prompt_bubble.take() else { return };
+        if let Some(script_path) = b.script_path {
+            if let Some(args) = b.last_applied_args {
+                if b.recorded_note_args.as_ref() != Some(&args) {
+                    if let Some(sid) = self.active_session_id.clone() {
+                        self.client.call(
+                            "action.recordScriptNote",
+                            "action.recordScriptNote",
+                            json!({
+                                "sessionId": sid,
+                                "scriptPath": script_path,
+                                "args": args,
+                                "exitCode": b.last_exit_code.unwrap_or(0),
+                                "stderr": b.last_stderr,
+                            }),
+                        );
+                    }
+                }
+            }
         }
+        cx.notify();
+    }
+
+    /// Schedules a debounced (~140ms) local script execution when the active bubble
+    /// is a parameterised script link and all required parameters are filled.
+    pub fn schedule_script_live_apply(&mut self, cx: &mut Context<Self>) {
+        let Some(b) = &mut self.prompt_bubble else { return };
+        if !b.is_script() {
+            return;
+        }
+        let Some(args) = b.resolved_args() else { return };
+        if b.last_applied_args.as_ref() == Some(&args) && matches!(b.live_status, LiveScriptStatus::Applied { .. }) {
+            return;
+        }
+        b.live_apply_gen = b.live_apply_gen.wrapping_add(1);
+        let gen = b.live_apply_gen;
+        b.live_status = LiveScriptStatus::Pending;
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(140)).await;
+            let _ = this.update(cx, |app, cx| {
+                let Some(b) = &mut app.prompt_bubble else { return };
+                if b.live_apply_gen != gen {
+                    return;
+                }
+                let Some(script_path) = b.script_path.clone() else { return };
+                let Some(args) = b.resolved_args() else { return };
+                let Some(sid) = app.active_session_id.clone() else { return };
+                b.live_status = LiveScriptStatus::Running;
+                b.last_applied_args = Some(args.clone());
+                let rpc_key = format!("action.runScript.live:{gen}");
+                app.client.call(
+                    &rpc_key,
+                    "action.runScript",
+                    json!({
+                        "sessionId": sid,
+                        "scriptPath": script_path,
+                        "args": args,
+                        "inline": true,
+                        "recordNote": false,
+                    }),
+                );
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn handle_live_script_result(
+        &mut self,
+        gen: u64,
+        val: &serde_json::Value,
+        cx: &mut Context<Self>,
+    ) {
+        let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        let exit_code = val.get("exitCode").and_then(|v| v.as_i64()).map(|c| c as i32);
+        let duration_ms = val.get("durationMs").and_then(|v| v.as_u64());
+        let stderr = val
+            .get("stderr")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let receipt_info = if let Some(b) = &mut self.prompt_bubble {
+            if b.live_apply_gen == gen || gen == 0 {
+                b.last_exit_code = exit_code;
+                b.last_stderr = stderr.clone();
+                b.live_status = if ok {
+                    LiveScriptStatus::Applied { duration_ms }
+                } else {
+                    LiveScriptStatus::Error(
+                        stderr
+                            .clone()
+                            .unwrap_or_else(|| format!("exit {}", exit_code.unwrap_or(-1))),
+                    )
+                };
+            }
+            if let (Some(sec_id), Some(script_path), Some(args)) = (
+                b.section_id.clone(),
+                b.script_path.clone(),
+                b.resolved_args(),
+            ) {
+                let summary = b.resolved().unwrap_or_else(|| args.join(" "));
+                Some((
+                    sec_id,
+                    AppliedScriptReceipt {
+                        key: staged_item_key(&b.label, &b.template, Some(&script_path)),
+                        label: b.label.clone(),
+                        script_path,
+                        args_template: b.template.clone(),
+                        states: b.states.clone(),
+                        summary,
+                        ok,
+                        error: if ok { None } else { stderr.clone() },
+                    },
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((sec_id, receipt)) = receipt_info {
+            let tray = self.ensure_response_tray(&sec_id, cx);
+            if let Some(existing) = tray.applied_scripts.iter_mut().find(|r| r.key == receipt.key) {
+                *existing = receipt;
+            } else {
+                tray.applied_scripts.push(receipt);
+            }
+        }
+        // Trigger a re-render so any embedded SVG/image whose mtime changed refreshes immediately.
+        cx.notify();
+    }
+
+    pub fn ensure_response_tray(
+        &mut self,
+        section_id: &str,
+        cx: &mut Context<Self>,
+    ) -> &mut StagedResponseTray {
+        if !self.staged_trays.contains_key(section_id) {
+            let sec_key = section_id.to_string();
+            let note_input = cx.new(|cx| TextInput::new("Add a note… (optional)", false, cx));
+            cx.subscribe(&note_input, move |this, _, ev, cx| {
+                if let TextInputEvent::Submit(_) = ev {
+                    this.submit_response_tray(sec_key.clone(), cx);
+                }
+            })
+            .detach();
+            self.staged_trays.insert(
+                section_id.to_string(),
+                StagedResponseTray {
+                    items: Vec::new(),
+                    applied_scripts: Vec::new(),
+                    note_input,
+                },
+            );
+        }
+        self.staged_trays.get_mut(section_id).unwrap()
+    }
+
+    pub fn submit_prompt_bubble(&mut self, send_now: bool, cx: &mut Context<Self>) {
+        let Some(b) = self.prompt_bubble.as_ref() else { return };
+        if let Some(script_path) = b.script_path.clone() {
+            let Some(args) = b.resolved_args() else { return };
+            let already_ran = b.last_applied_args.as_ref() == Some(&args)
+                && matches!(b.live_status, LiveScriptStatus::Applied { .. });
+            let summary = b.resolved().unwrap_or_else(|| args.join(" "));
+            let sec_id = b.section_id.clone();
+            let label = b.label.clone();
+            let template = b.template.clone();
+            let states = b.states.clone();
+            let last_exit = b.last_exit_code;
+            let last_stderr = b.last_stderr.clone();
+
+            self.prompt_bubble = None;
+            if let Some(sid) = self.active_session_id.clone() {
+                if already_ran {
+                    self.client.call(
+                        "action.recordScriptNote",
+                        "action.recordScriptNote",
+                        json!({
+                            "sessionId": sid,
+                            "scriptPath": script_path,
+                            "args": args,
+                            "exitCode": last_exit.unwrap_or(0),
+                            "stderr": last_stderr,
+                        }),
+                    );
+                } else {
+                    if let Some(sec_id) = sec_id {
+                        let tray = self.ensure_response_tray(&sec_id, cx);
+                        let key = staged_item_key(&label, &template, Some(&script_path));
+                        let receipt = AppliedScriptReceipt {
+                            key: key.clone(),
+                            label,
+                            script_path: script_path.clone(),
+                            args_template: template,
+                            states,
+                            summary,
+                            ok: true,
+                            error: None,
+                        };
+                        if let Some(existing) = tray.applied_scripts.iter_mut().find(|r| r.key == key) {
+                            *existing = receipt;
+                        } else {
+                            tray.applied_scripts.push(receipt);
+                        }
+                    }
+                    self.client.call(
+                        "action.runScript.live:0",
+                        "action.runScript",
+                        json!({
+                            "sessionId": sid,
+                            "scriptPath": script_path,
+                            "args": args,
+                            "inline": true,
+                            "recordNote": true,
+                        }),
+                    );
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        let Some(resolved) = b.resolved() else { return };
+        let section_id = b.section_id.clone();
+        let label = b.label.clone();
+        let template = b.template.clone();
+        let states = b.states.clone();
+        self.prompt_bubble = None;
+
+        if send_now || section_id.is_none() {
+            self.send_chat_message(resolved, cx);
+        } else if let Some(sec_id) = section_id {
+            let key = staged_item_key(&label, &template, None);
+            let item = StagedPromptItem {
+                key: key.clone(),
+                label,
+                template,
+                states,
+                resolved,
+            };
+            let tray = self.ensure_response_tray(&sec_id, cx);
+            if let Some(existing) = tray.items.iter_mut().find(|i| i.key == key) {
+                *existing = item;
+            } else {
+                tray.items.push(item);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn submit_response_tray(&mut self, section_id: String, cx: &mut Context<Self>) {
+        let Some(tray) = self.staged_trays.get_mut(&section_id) else { return };
+        if tray.items.is_empty() {
+            return;
+        }
+        let items = std::mem::take(&mut tray.items);
+        let note = tray.note_input.read(cx).value().trim().to_string();
+        tray.note_input.update(cx, |i, cx| i.clear(cx));
+        if tray.is_empty() {
+            self.staged_trays.remove(&section_id);
+        }
+
+        let message = if items.len() == 1 && note.is_empty() {
+            items[0].resolved.clone()
+        } else {
+            let mut parts: Vec<String> = items
+                .into_iter()
+                .map(|i| format!("- {}", i.resolved))
+                .collect();
+            if !note.is_empty() {
+                parts.push(String::new());
+                parts.push(note);
+            }
+            parts.join("\n")
+        };
+        self.send_chat_message(message, cx);
         cx.notify();
     }
 
@@ -521,6 +907,7 @@ impl TeaCodeApp {
                     b.text_input.update(cx, |i, cx| i.set_value(&s, cx));
                     b.suppress_text_sync = false;
                 }
+                app.schedule_script_live_apply(cx);
                 cx.notify();
             });
         })
@@ -582,10 +969,13 @@ impl TeaCodeApp {
                     let st = &b.states[idx];
                     let active = idx == b.active_param;
                     let val = param_value(p, st);
-                    let display = val.clone().unwrap_or_else(|| match &p.options[st.selected] {
-                        ParamOption::Literal(l) => l.clone(),
-                        ParamOption::Input(k) => k.placeholder(),
-                    });
+                    let display = val
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| match &p.options[st.selected] {
+                            ParamOption::Literal(l) => l.clone(),
+                            ParamOption::Input(k) => k.placeholder(),
+                        });
                     let missing = val.is_none();
                     let swatch_col = val.as_deref().and_then(parse_color_or_name);
 
@@ -677,8 +1067,7 @@ impl TeaCodeApp {
                             .flex_col()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_mouse_down_out(cx.listener(|this, _ev, _w, cx| {
-                                this.prompt_bubble = None;
-                                cx.notify();
+                                this.close_prompt_bubble(cx);
                             }))
                             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
                                 let mut changed = false;
@@ -717,6 +1106,7 @@ impl TeaCodeApp {
                                     }
                                 }
                                 if changed {
+                                    this.schedule_script_live_apply(cx);
                                     cx.notify();
                                 }
                             }))
@@ -730,7 +1120,8 @@ impl TeaCodeApp {
                                 }),
                             )
                             // Header
-                            .child(
+                            .child({
+                                let is_script = b.is_script();
                                 div()
                                     .px(px(12.))
                                     .pt(px(10.))
@@ -745,7 +1136,11 @@ impl TeaCodeApp {
                                             .flex()
                                             .items_center()
                                             .gap(px(6.))
-                                            .child(icon(Icon::Sparkle, 13., colors::ACCENT_BLUE()))
+                                            .child(if is_script {
+                                                icon(Icon::PlayFill, 12., colors::ACCENT_GREEN())
+                                            } else {
+                                                icon(Icon::Sparkle, 13., colors::ACCENT_BLUE())
+                                            })
                                             .child(
                                                 div()
                                                     .text_size(px(12.5))
@@ -765,12 +1160,11 @@ impl TeaCodeApp {
                                             .cursor_pointer()
                                             .hover(|s| s.bg(colors::BG_HOVER()))
                                             .on_click(cx.listener(|this, _ev, _w, cx| {
-                                                this.prompt_bubble = None;
-                                                cx.notify();
+                                                this.close_prompt_bubble(cx);
                                             }))
                                             .child(icon(Icon::X, 12., colors::TEXT_SECONDARY())),
-                                    ),
-                            )
+                                    )
+                            })
                             // Interactive sentence preview
                             .child(
                                 div()
@@ -799,7 +1193,55 @@ impl TeaCodeApp {
                                 )
                             })
                             // Footer
-                            .child(
+                            .child({
+                                let is_script = b.is_script();
+                                let already_staged = !is_script
+                                    && b.section_id.as_deref().is_some_and(|sid| {
+                                        let key = staged_item_key(&b.label, &b.template, None);
+                                        self.staged_trays
+                                            .get(sid)
+                                            .is_some_and(|t| t.items.iter().any(|i| i.key == key))
+                                    });
+                                let (status_text, status_color) = if !ready {
+                                    ("Fill highlighted fields".to_string(), colors::ACCENT_AMBER())
+                                } else if is_script {
+                                    match &b.live_status {
+                                        LiveScriptStatus::Idle => {
+                                            ("Updates live as you edit".to_string(), colors::TEXT_MUTED())
+                                        }
+                                        LiveScriptStatus::Pending | LiveScriptStatus::Running => {
+                                            ("Applying…".to_string(), colors::ACCENT_AMBER())
+                                        }
+                                        LiveScriptStatus::Applied { duration_ms } => (
+                                            match duration_ms {
+                                                Some(ms) => format!("✓ Applied ({ms}ms)"),
+                                                None => "✓ Applied".to_string(),
+                                            },
+                                            colors::ACCENT_GREEN(),
+                                        ),
+                                        LiveScriptStatus::Error(err) => (
+                                            format!("Error: {}", err.chars().take(36).collect::<String>()),
+                                            colors::ACCENT_RED(),
+                                        ),
+                                    }
+                                } else {
+                                    ("Enter to stage · Esc".to_string(), colors::TEXT_MUTED())
+                                };
+                                let primary_bg = if !ready {
+                                    colors::BG_ACTIVE()
+                                } else if is_script {
+                                    colors::ACCENT_GREEN()
+                                } else {
+                                    colors::ACCENT_BLUE()
+                                };
+                                let primary_label = if is_script {
+                                    "Done"
+                                } else if already_staged {
+                                    "Update"
+                                } else {
+                                    "Stage"
+                                };
+
                                 div()
                                     .px(px(12.))
                                     .py(px(9.))
@@ -808,69 +1250,64 @@ impl TeaCodeApp {
                                     .flex()
                                     .items_center()
                                     .justify_between()
+                                    .gap(px(8.))
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
                                             .text_size(px(11.))
-                                            .text_color(if ready {
-                                                colors::TEXT_MUTED()
-                                            } else {
-                                                colors::ACCENT_AMBER()
-                                            })
-                                            .child(if ready {
-                                                "Enter to send · Esc"
-                                            } else {
-                                                "Fill highlighted fields"
-                                            }),
+                                            .text_color(status_color)
+                                            .child(status_text),
                                     )
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .flex()
                                             .items_center()
                                             .gap(px(6.))
+                                            .when(!is_script, |d| {
+                                                d.child(
+                                                    div()
+                                                        .id("pb-send-now")
+                                                        .px(px(9.))
+                                                        .py(px(4.5))
+                                                        .rounded(px(6.))
+                                                        .bg(colors::BG_ELEVATED())
+                                                        .border_1()
+                                                        .border_color(colors::BORDER_SUBTLE())
+                                                        .text_size(px(11.5))
+                                                        .text_color(if ready {
+                                                            colors::TEXT_SECONDARY()
+                                                        } else {
+                                                            colors::TEXT_MUTED()
+                                                        })
+                                                        .when(ready, |d| {
+                                                            d.cursor_pointer()
+                                                                .hover(|s| {
+                                                                    s.bg(colors::BG_HOVER())
+                                                                        .text_color(
+                                                                            colors::TEXT_PRIMARY(),
+                                                                        )
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    |this, _ev, _w, cx| {
+                                                                        this.submit_prompt_bubble(
+                                                                            true, cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                        })
+                                                        .child("Send now"),
+                                                )
+                                            })
                                             .child(
                                                 div()
-                                                    .id("pb-insert")
-                                                    .px(px(9.))
-                                                    .py(px(4.5))
-                                                    .rounded(px(6.))
-                                                    .bg(colors::BG_ELEVATED())
-                                                    .border_1()
-                                                    .border_color(colors::BORDER_SUBTLE())
-                                                    .text_size(px(11.5))
-                                                    .text_color(if ready {
-                                                        colors::TEXT_SECONDARY()
-                                                    } else {
-                                                        colors::TEXT_MUTED()
-                                                    })
-                                                    .when(ready, |d| {
-                                                        d.cursor_pointer()
-                                                            .hover(|s| {
-                                                                s.bg(colors::BG_HOVER())
-                                                                    .text_color(
-                                                                        colors::TEXT_PRIMARY(),
-                                                                    )
-                                                            })
-                                                            .on_click(cx.listener(
-                                                                |this, _ev, _w, cx| {
-                                                                    this.submit_prompt_bubble(
-                                                                        true, cx,
-                                                                    );
-                                                                },
-                                                            ))
-                                                    })
-                                                    .child("Insert"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("pb-send")
+                                                    .id("pb-primary")
                                                     .px(px(11.))
                                                     .py(px(4.5))
                                                     .rounded(px(6.))
-                                                    .bg(if ready {
-                                                        colors::ACCENT_BLUE()
-                                                    } else {
-                                                        colors::BG_ACTIVE()
-                                                    })
+                                                    .bg(primary_bg)
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(5.))
@@ -883,11 +1320,8 @@ impl TeaCodeApp {
                                                     })
                                                     .when(ready, |d| {
                                                         d.cursor_pointer()
-                                                            .hover(|s| {
-                                                                s.bg(tint(
-                                                                    colors::ACCENT_BLUE(),
-                                                                    0.85,
-                                                                ))
+                                                            .hover(move |s| {
+                                                                s.bg(tint(primary_bg, 0.85))
                                                             })
                                                             .on_click(cx.listener(
                                                                 |this, _ev, _w, cx| {
@@ -898,7 +1332,11 @@ impl TeaCodeApp {
                                                             ))
                                                     })
                                                     .child(icon(
-                                                        Icon::PaperPlaneRightFill,
+                                                        if is_script {
+                                                            Icon::Check
+                                                        } else {
+                                                            Icon::Plus
+                                                        },
                                                         11.,
                                                         if ready {
                                                             colors::BG_VOID()
@@ -906,10 +1344,10 @@ impl TeaCodeApp {
                                                             colors::TEXT_MUTED()
                                                         },
                                                     ))
-                                                    .child("Send"),
+                                                    .child(primary_label),
                                             ),
-                                    ),
-                            ),
+                                    )
+                            }),
                     ),
             )
             .with_priority(7)
@@ -986,6 +1424,7 @@ impl TeaCodeApp {
                                 }
                             }
                             this.sync_prompt_bubble_editor(cx);
+                            this.schedule_script_live_apply(cx);
                             cx.notify();
                         }))
                         .when_some(swatch, |d, c| {
@@ -1061,6 +1500,7 @@ impl TeaCodeApp {
                                         b.text_input.update(cx, |i, cx| i.set_value(&next, cx));
                                         b.suppress_text_sync = false;
                                     }
+                                    this.schedule_script_live_apply(cx);
                                     cx.notify();
                                 }))
                                 .child("−"),
@@ -1104,6 +1544,7 @@ impl TeaCodeApp {
                                         b.text_input.update(cx, |i, cx| i.set_value(&next, cx));
                                         b.suppress_text_sync = false;
                                     }
+                                    this.schedule_script_live_apply(cx);
                                     cx.notify();
                                 }))
                                 .child("+"),
@@ -1158,6 +1599,7 @@ impl TeaCodeApp {
                                             b.dragging_range = true;
                                         }
                                         this.update_prompt_range_from_pos(ev.position, lo, hi);
+                                        this.schedule_script_live_apply(cx);
                                         cx.stop_propagation();
                                         cx.notify();
                                     }),
@@ -1324,6 +1766,7 @@ impl TeaCodeApp {
                                 st.values[sel] = formatted.clone();
                             }
                         }
+                        this.schedule_script_live_apply(cx);
                         cx.notify();
                     }))
                     .child(day.to_string())
@@ -1392,6 +1835,7 @@ impl TeaCodeApp {
                                         st.values[sel] = fmt.clone();
                                     }
                                 }
+                                this.schedule_script_live_apply(cx);
                                 cx.notify();
                             }))
                             .child(lbl)
@@ -1532,6 +1976,7 @@ impl TeaCodeApp {
                                     st.values[sel] = dec_s.clone();
                                 }
                             }
+                            this.schedule_script_live_apply(cx);
                             cx.notify();
                         }))
                         .child("−"),
@@ -1573,6 +2018,7 @@ impl TeaCodeApp {
                                     st.values[sel] = inc_s.clone();
                                 }
                             }
+                            this.schedule_script_live_apply(cx);
                             cx.notify();
                         }))
                         .child("+"),
@@ -1638,6 +2084,7 @@ impl TeaCodeApp {
                                         st.values[sel] = t.to_string();
                                     }
                                 }
+                                this.schedule_script_live_apply(cx);
                                 cx.notify();
                             }))
                             .child(t)
@@ -2213,6 +2660,7 @@ impl TeaCodeApp {
                     }
                 }
             }
+            self.schedule_script_live_apply(cx);
         }
         cx.notify();
     }
@@ -2237,6 +2685,7 @@ impl TeaCodeApp {
                     *slot = formatted;
                 }
             }
+            self.schedule_script_live_apply(cx);
         }
         cx.notify();
     }
@@ -2269,7 +2718,324 @@ impl TeaCodeApp {
                     *slot = formatted;
                 }
             }
+            self.schedule_script_live_apply(cx);
         }
         cx.notify();
+    }
+
+    // -----------------------------------------------------------------------
+    // Rendering: Attached per-response staging tray
+    // -----------------------------------------------------------------------
+
+    pub fn render_response_tray(
+        &self,
+        section_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let tray = self.staged_trays.get(section_id)?;
+        if tray.is_empty() {
+            return None;
+        }
+
+        let sec_id = section_id.to_string();
+        let item_count = tray.items.len();
+
+        let applied_pills: Vec<AnyElement> = tray
+            .applied_scripts
+            .iter()
+            .enumerate()
+            .map(|(idx, r)| {
+                let sec_for_edit = sec_id.clone();
+                let sec_for_rm = sec_id.clone();
+                let key_for_rm = r.key.clone();
+                let label = r.label.clone();
+                let tpl = r.args_template.clone();
+                let sp = r.script_path.clone();
+                let accent = if r.ok {
+                    colors::ACCENT_GREEN()
+                } else {
+                    colors::ACCENT_RED()
+                };
+                let summary = if let Some(err) = &r.error {
+                    format!("{} — {}", r.label, err)
+                } else {
+                    format!("{} · {}", r.label, r.summary)
+                };
+                div()
+                    .id(SharedString::from(format!("tray-script-{section_id}-{idx}")))
+                    .px(px(8.))
+                    .py(px(3.5))
+                    .rounded(px(6.))
+                    .bg(tint(accent, 0.12))
+                    .border_1()
+                    .border_color(tint(accent, 0.35))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .hover(move |s| s.border_color(accent))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                            this.open_prompt_bubble(
+                                Some(sec_for_edit.clone()),
+                                label.clone(),
+                                tpl.clone(),
+                                Some(sp.clone()),
+                                ev.position,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(icon(if r.ok { Icon::Check } else { Icon::X }, 11., accent))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(colors::TEXT_PRIMARY())
+                            .child(summary),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("tray-script-rm-{section_id}-{idx}")))
+                            .size(px(16.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(colors::BG_HOVER()))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                if let Some(t) = this.staged_trays.get_mut(&sec_for_rm) {
+                                    t.applied_scripts.retain(|x| x.key != key_for_rm);
+                                    if t.is_empty() {
+                                        this.staged_trays.remove(&sec_for_rm);
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                            .child(icon(Icon::X, 10., colors::TEXT_MUTED())),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let staged_rows: Vec<AnyElement> = tray
+            .items
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                let sec_for_edit = sec_id.clone();
+                let sec_for_rm = sec_id.clone();
+                let key_for_rm = item.key.clone();
+                let label = item.label.clone();
+                let tpl = item.template.clone();
+                div()
+                    .id(SharedString::from(format!("tray-item-{section_id}-{idx}")))
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(6.5))
+                    .rounded(px(7.))
+                    .bg(colors::BG_ELEVATED())
+                    .border_1()
+                    .border_color(colors::BORDER_SUBTLE())
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(colors::ACCENT_PURPLE()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                            this.open_prompt_bubble(
+                                Some(sec_for_edit.clone()),
+                                label.clone(),
+                                tpl.clone(),
+                                None,
+                                ev.position,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(6.))
+                            .py(px(1.5))
+                            .rounded(px(5.))
+                            .bg(pill_bg(colors::ACCENT_PURPLE()))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(colors::ACCENT_PURPLE())
+                            .child(item.label.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.5))
+                            .text_color(colors::TEXT_PRIMARY())
+                            .child(item.resolved.clone()),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("tray-item-rm-{section_id}-{idx}")))
+                            .flex_shrink_0()
+                            .size(px(20.))
+                            .rounded(px(5.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(colors::BG_HOVER()))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                if let Some(t) = this.staged_trays.get_mut(&sec_for_rm) {
+                                    t.items.retain(|x| x.key != key_for_rm);
+                                    if t.is_empty() {
+                                        this.staged_trays.remove(&sec_for_rm);
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                            .child(icon(Icon::X, 11., colors::TEXT_MUTED())),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let sec_for_clear = sec_id.clone();
+        let sec_for_submit = sec_id.clone();
+        let submit_label = if item_count == 1 {
+            "Send 1 change".to_string()
+        } else {
+            format!("Send {item_count} changes")
+        };
+
+        Some(
+            div()
+                .id(SharedString::from(format!("response-tray-{section_id}")))
+                .w_full()
+                .mt(px(4.))
+                .px(px(12.))
+                .py(px(10.))
+                .rounded(px(8.))
+                .bg(colors::BG_SURFACE())
+                .border_1()
+                .border_color(colors::BORDER_STRONG())
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .when(!applied_pills.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.))
+                            .children(applied_pills),
+                    )
+                })
+                .when(!staged_rows.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(icon(Icon::Sparkle, 12., colors::ACCENT_PURPLE()))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(colors::TEXT_SECONDARY())
+                                            .child(format!(
+                                                "Staged follow-up ({item_count})"
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("tray-clear-{section_id}")))
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .text_size(px(11.))
+                                    .text_color(colors::TEXT_MUTED())
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(colors::BG_HOVER()).text_color(colors::TEXT_PRIMARY())
+                                    })
+                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                        if let Some(t) = this.staged_trays.get_mut(&sec_for_clear) {
+                                            t.items.clear();
+                                            t.note_input.update(cx, |i, cx| i.clear(cx));
+                                            if t.is_empty() {
+                                                this.staged_trays.remove(&sec_for_clear);
+                                            }
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("Clear"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.))
+                            .children(staged_rows),
+                    )
+                    .child(
+                        div()
+                            .pt(px(2.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px(px(9.))
+                                    .py(px(5.))
+                                    .rounded(px(6.))
+                                    .bg(colors::BG_ELEVATED())
+                                    .border_1()
+                                    .border_color(colors::BORDER_SUBTLE())
+                                    .text_size(px(12.))
+                                    .child(tray.note_input.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("tray-submit-{section_id}")))
+                                    .flex_shrink_0()
+                                    .px(px(11.))
+                                    .py(px(5.5))
+                                    .rounded(px(6.))
+                                    .bg(colors::ACCENT_BLUE())
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(colors::BG_VOID())
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(tint(colors::ACCENT_BLUE(), 0.85)))
+                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                        this.submit_response_tray(sec_for_submit.clone(), cx);
+                                    }))
+                                    .child(icon(Icon::PaperPlaneRightFill, 11., colors::BG_VOID()))
+                                    .child(submit_label),
+                            ),
+                    )
+                })
+                .into_any_element(),
+        )
     }
 }

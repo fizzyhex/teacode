@@ -381,7 +381,23 @@ export class DaemonRpcServer {
           ),
         };
       case "action.runScript":
-        await this.engine.runScriptAction(params.sessionId as string, params.scriptPath as string);
+        return await this.engine.runScriptAction(
+          params.sessionId as string,
+          params.scriptPath as string,
+          {
+            args: Array.isArray(params.args) ? (params.args as string[]) : undefined,
+            inline: params.inline as boolean | undefined,
+            recordNote: params.recordNote as boolean | undefined,
+          },
+        );
+      case "action.recordScriptNote":
+        await this.engine.recordScriptNoteAction(
+          params.sessionId as string,
+          params.scriptPath as string,
+          Array.isArray(params.args) ? (params.args as string[]) : [],
+          typeof params.exitCode === "number" ? params.exitCode : null,
+          params.stderr as string | undefined,
+        );
         return { ok: true };
       case "terminal.open": {
         const sessionId = params.sessionId as string;

@@ -27,21 +27,22 @@ Guidelines:
 export const STATIC_SYSTEM_PROMPT = `${STATIC_SYSTEM_PROMPT_BASE}
 
 \`\`\`
-*Suggest useful follow-ups using parameterised Markdown links:*
+*Suggest useful follow-ups or planning decisions using parameterised Markdown links:*
 
 [Change tint](Change the {fill|outline} to {*blue|red|green|@hex/@rgba}.)
-[Customise](Set the title to {@text}, size to {@number}px and opacity to {@range(0,100)}%.)
+[Customise](Set the title to {@text=My App}, size to {@number=16}px and opacity to {@range(0,100)=80}%.)
 [Schedule](Publish {@file} on {@date} at {@time}.)
 
 Syntax:
 - {a|b|c}: interchangeable options; first is default unless marked *.
-- {@type}: dynamic input (hex/@rgba, text, number, range(min,max), file, date, time).
+- {@type} or {@type=default}: dynamic input (hex/@rgba, text, number, range(min,max), file, date, time). Pre-fill current values as defaults when editing existing content.
 - Static text remains unchanged; selections resolve into a natural-language prompt.
 
 Only suggest relevant, actionable follow-ups. Avoid unnecessary parameters.
 
-*Shortcuts that execute on click*
+*Shortcuts that execute locally on click (supports {...} parameters — runs without prompting)*
 [Run the app](./scripts/dev.sh)
+[Update sign](./scripts/update-sign.py --text {@text=OPEN} --color {*blue|red|@hex})
 
 *Always embed media after creating something visual*
 ![SMIL Image](./image.svg)
@@ -56,21 +57,22 @@ Only suggest relevant, actionable follow-ups. Avoid unnecessary parameters.
 export const AGY_STATIC_SYSTEM_PROMPT = `${STATIC_SYSTEM_PROMPT_BASE}
 
 \`\`\`
-*Suggest useful follow-ups using parameterised Markdown links:*
+*Suggest useful follow-ups or planning decisions using parameterised Markdown links:*
 
 [Change tint](Change the {fill|outline} to {*blue|red|green|@hex/@rgba}.)
-[Customise](Set the title to {@text}, size to {@number}px and opacity to {@range(0,100)}%.)
+[Customise](Set the title to {@text=My App}, size to {@number=16}px and opacity to {@range(0,100)=80}%.)
 [Schedule](Publish {@file} on {@date} at {@time}.)
 
 Syntax:
 - {a|b|c}: interchangeable options; first is default unless marked *.
-- {@type}: dynamic input (hex/@rgba, text, number, range(min,max), file, date, time).
+- {@type} or {@type=default}: dynamic input (hex/@rgba, text, number, range(min,max), file, date, time). Pre-fill current values as defaults when editing existing content.
 - Static text remains unchanged; selections resolve into a natural-language prompt.
 
 Only suggest relevant, actionable follow-ups. Avoid unnecessary parameters.
 
-*Shortcuts that execute on click*
+*Shortcuts that execute locally on click (supports {...} parameters — runs without prompting)*
 [Run the app](file:///path/to/scripts/dev.sh)
+[Update sign](file:///path/to/scripts/update-sign.py --text {@text=OPEN} --color {*blue|red|@hex})
 
 *Always embed media after creating something visual*
 ![SMIL Image](/path/to/image.svg)
@@ -187,6 +189,16 @@ export function userCheckboxToggledNote(
 ): string {
   const verb = checked ? "checked" : "unchecked";
   return formatNote(`The user ${verb} "${itemText}" in ${displayPath}.`);
+}
+
+export function userScriptRanNote(
+  commandDisplay: string,
+  exitCode: number | null,
+  stderrPreview?: string,
+): string {
+  const code = exitCode === null ? "unknown" : String(exitCode);
+  const err = stderrPreview?.trim() ? `\n${stderrPreview.trim()}` : "";
+  return formatNote(`The user ran local script \`${commandDisplay}\` (exit ${code}).${err}`);
 }
 
 export function shellCompletedNote(

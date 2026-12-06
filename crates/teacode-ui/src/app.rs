@@ -5,6 +5,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -32,7 +33,9 @@ use crate::markdown::{parse_markdown, InlineSpan, MdBlock};
 use crate::media::{
     base64_encode, format_bytes, next_attachment_name, PastedMedia, PendingAttachment,
 };
-use crate::prompt_bubble::{ColorBubbleState, ColorBubbleTarget, PromptBubbleState};
+use crate::prompt_bubble::{
+    ColorBubbleState, ColorBubbleTarget, PromptBubbleState, StagedResponseTray,
+};
 use crate::prompt_link::{default_text, find_colors, insert_swatches, Rgba8};
 use crate::protocol::{
     BrowserTabInfo, CacheStats, ChatSection, DaemonEvent, MediaAttachment, MediaKind, Mention,
@@ -42,7 +45,10 @@ use crate::protocol::{
 };
 use crate::rpc::{DaemonClient, RpcInbox};
 use crate::selection::{drag_tracker, SelectableText, SelectionModel, SharedSelection, SpanStyle};
-use crate::svg_anim::{has_smil_animation, rasterize_smil_svg, rasterize_static_svg};
+use crate::svg_anim::{
+    has_smil_animation, rasterize_smil_first_frame, rasterize_smil_svg,
+    rasterize_smil_svg_cancellable, rasterize_static_svg,
+};
 use crate::theme::{backdrop_grid_and_noise, chat_bottom_fade, colors, pill_bg, tint, MONO_FONT};
 use crate::util::{
     clock_utc, complete_directories, cwd_folder_label, elapsed_secs_since_rfc3339,
@@ -170,8 +176,58 @@ impl TimelineItem {
 }
 
 #[derive(Clone)]
+struct DragMediaFile {
+    path: PathBuf,
+    title: String,
+}
+
+struct DragMediaPreview {
+    title: String,
+}
+
+impl Render for DragMediaPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(7.0))
+            .bg(colors::BG_POPOVER())
+            .border_1()
+            .border_color(colors::ACCENT_BLUE())
+            .shadow_md()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .text_size(px(12.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(colors::TEXT_PRIMARY())
+            .child(icon(Icon::Globe, 12.0, colors::ACCENT_BLUE()))
+            .child(format!("Open {} in browser", self.title))
+    }
+}
+
+fn path_to_file_url(path: &Path) -> String {
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut s = abs.to_string_lossy().replace('\\', "/");
+    if let Some(stripped) = s.strip_prefix("//?/") {
+        s = stripped.to_string();
+    }
+    let encoded = s
+        .replace('%', "%25")
+        .replace(' ', "%20")
+        .replace('#', "%23")
+        .replace('?', "%3F");
+    if encoded.starts_with('/') {
+        format!("file://{encoded}")
+    } else {
+        format!("file:///{encoded}")
+    }
+}
+
+#[derive(Clone)]
 enum LinkAction {
-    RunScript(String),
+    RunScript { script_path: String, args: Vec<String> },
+    PromptScript { label: String, script_path: String, args_template: String },
     Reply(String),
     Prompt { label: String, template: String },
     Color { color: Rgba8, raw: String },
@@ -303,7 +359,7 @@ struct SessionLiveState {
 }
 
 pub struct TeaCodeApp {
-    client: DaemonClient,
+    pub(crate) client: DaemonClient,
     connected: bool,
     status_error: Option<String>,
     toasts: Vec<Toast>,
@@ -313,7 +369,7 @@ pub struct TeaCodeApp {
     usage_limits: Vec<UsageLimit>,
 
     sessions: Vec<SessionSummary>,
-    active_session_id: Option<String>,
+    pub(crate) active_session_id: Option<String>,
     session_details: HashMap<String, SessionDetail>,
     drafts: HashMap<String, String>,
     closed_subagent_tabs: std::collections::HashSet<(String, String)>,
@@ -357,10 +413,13 @@ pub struct TeaCodeApp {
     md_cache: RefCell<HashMap<u64, Rc<Vec<MdBlock>>>>,
     hl_cache: RefCell<HashMap<u64, Rc<(String, Vec<(Range<usize>, SpanStyle)>)>>>,
     svg_cache: RefCell<HashMap<u64, SvgCacheEntry>>,
+    svg_last_image: RefCell<HashMap<PathBuf, Arc<RenderImage>>>,
+    svg_cancel_tokens: RefCell<HashMap<PathBuf, Arc<AtomicBool>>>,
     paused_animations: std::collections::HashSet<String>,
     dismissed_link_embeds: std::collections::HashSet<String>,
     pub(crate) context_menu: Option<ContextMenu>,
     pub(crate) prompt_bubble: Option<PromptBubbleState>,
+    pub(crate) staged_trays: HashMap<String, StagedResponseTray>,
     pub(crate) color_bubble: Option<ColorBubbleState>,
     suppress_new_tab_click: bool,
     picker: Option<ModelPicker>,
@@ -526,10 +585,13 @@ impl TeaCodeApp {
             md_cache: RefCell::new(HashMap::new()),
             hl_cache: RefCell::new(HashMap::new()),
             svg_cache: RefCell::new(HashMap::new()),
+            svg_last_image: RefCell::new(HashMap::new()),
+            svg_cancel_tokens: RefCell::new(HashMap::new()),
             paused_animations: std::collections::HashSet::new(),
             dismissed_link_embeds: std::collections::HashSet::new(),
             context_menu: None,
             prompt_bubble: None,
+            staged_trays: HashMap::new(),
             color_bubble: None,
             suppress_new_tab_click: false,
             picker: None,
@@ -610,9 +672,8 @@ impl TeaCodeApp {
 
         if self.prompt_bubble.is_some() {
             if key == "escape" {
-                self.prompt_bubble = None;
+                self.close_prompt_bubble(cx);
                 cx.stop_propagation();
-                cx.notify();
                 return;
             }
             if key == "enter" && !ev.keystroke.modifiers.shift {
@@ -1036,6 +1097,14 @@ impl TeaCodeApp {
                         }
                     }
                     "action.runScript" => self.toast("Script started", false, cx),
+                    "action.recordScriptNote" => {}
+                    other if other.starts_with("action.runScript.live:") => {
+                        let gen = other
+                            .trim_start_matches("action.runScript.live:")
+                            .parse::<u64>()
+                            .unwrap_or(0);
+                        self.handle_live_script_result(gen, &val, cx);
+                    }
                     other if other.starts_with("terminal.run:") => {
                         let run_key = other.trim_start_matches("terminal.run:").to_string();
                         if let Some(tid) = val.get("terminalId").and_then(|v| v.as_str()) {
@@ -1888,21 +1957,57 @@ impl TeaCodeApp {
         self.cwd_picker = None;
     }
 
-    fn run_link(&mut self, action: LinkAction, anchor: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+    fn run_link(
+        &mut self,
+        action: LinkAction,
+        section_id: Option<String>,
+        anchor: Option<Point<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
         let fallback = point(px(320.), px(220.));
         match action {
-            LinkAction::RunScript(path) => {
+            LinkAction::RunScript { script_path, args } => {
                 if let Some(sid) = &self.active_session_id {
+                    let inline = !args.is_empty();
+                    let rpc_key = if inline {
+                        "action.runScript.live:0"
+                    } else {
+                        "action.runScript"
+                    };
                     self.client.call(
+                        rpc_key,
                         "action.runScript",
-                        "action.runScript",
-                        json!({ "sessionId": sid, "scriptPath": path }),
+                        json!({
+                            "sessionId": sid,
+                            "scriptPath": script_path,
+                            "args": args,
+                            "inline": inline,
+                            "recordNote": inline,
+                        }),
                     );
                 }
             }
+            LinkAction::PromptScript { label, script_path, args_template } => {
+                self.open_prompt_bubble(
+                    section_id,
+                    label,
+                    args_template,
+                    Some(script_path),
+                    anchor.unwrap_or(fallback),
+                    cx,
+                );
+                return;
+            }
             LinkAction::Reply(text) => self.send_chat_message(text, cx),
             LinkAction::Prompt { label, template } => {
-                self.open_prompt_bubble(label, template, anchor.unwrap_or(fallback), cx);
+                self.open_prompt_bubble(
+                    section_id,
+                    label,
+                    template,
+                    None,
+                    anchor.unwrap_or(fallback),
+                    cx,
+                );
                 return;
             }
             LinkAction::Color { color, raw } => {
@@ -2374,16 +2479,20 @@ impl TeaCodeApp {
                         entries.push(item("Open link", None, MenuAction::Link(link.clone())));
                         entries.push(item("Copy link address", None, MenuAction::CopyText(u.clone(), "link")));
                     }
-                    LinkAction::RunScript(p) => {
+                    LinkAction::RunScript { script_path, .. } => {
                         entries.push(item("Run script", None, MenuAction::Link(link.clone())));
-                        entries.push(item("Copy script path", None, MenuAction::CopyText(p.clone(), "path")));
+                        entries.push(item("Copy script path", None, MenuAction::CopyText(script_path.clone(), "path")));
+                    }
+                    LinkAction::PromptScript { script_path, args_template, .. } => {
+                        entries.push(item("Configure & run…", None, MenuAction::Link(link.clone())));
+                        entries.push(item("Copy command", None, MenuAction::CopyText(format!("{script_path} {}", default_text(args_template)), "command")));
                     }
                     LinkAction::Reply(t) => {
                         entries.push(item("Send this reply", None, MenuAction::Link(link.clone())));
                         entries.push(item("Copy reply text", None, MenuAction::CopyText(t.clone(), "reply")));
                     }
                     LinkAction::Prompt { template, .. } => {
-                        entries.push(item("Customise & send…", None, MenuAction::Link(link.clone())));
+                        entries.push(item("Customise & stage…", None, MenuAction::Link(link.clone())));
                         entries.push(item("Copy prompt", None, MenuAction::CopyText(default_text(template), "prompt")));
                     }
                     LinkAction::Color { raw, .. } => {
@@ -2455,7 +2564,7 @@ impl TeaCodeApp {
             MenuAction::CopyText(text, label) => self.copy_with_toast(text, label, cx),
             MenuAction::Pin(path) => self.set_pinned(path, true),
             MenuAction::Unpin(path) => self.set_pinned(path, false),
-            MenuAction::Link(link) => self.run_link(link, Some(menu_pos), cx),
+            MenuAction::Link(link) => self.run_link(link, None, Some(menu_pos), cx),
             MenuAction::InputUndo
             | MenuAction::InputRedo
             | MenuAction::InputCut
@@ -3975,6 +4084,7 @@ impl TeaCodeApp {
     // -----------------------------------------------------------------------
 
     fn rich_text(&self, key: String, group: u8, spans: &[InlineSpan], cx: &mut Context<Self>) -> AnyElement {
+        let section_id = section_id_from_key(&key);
         let (text, styles, links) = rich_from_inlines(spans);
         let st = SelectableText::new(&self.selection, key, group, text).spans(styles);
         let el = if links.is_empty() {
@@ -3984,7 +4094,8 @@ impl TeaCodeApp {
             let (ranges, actions): (Vec<_>, Vec<_>) = links.into_iter().unzip();
             st.links(ranges, move |ix, anchor, _window, cx| {
                 if let Some(a) = actions.get(ix).cloned() {
-                    let _ = weak.update(cx, |this, cx| this.run_link(a, Some(anchor), cx));
+                    let sec_id = section_id.clone();
+                    let _ = weak.update(cx, |this, cx| this.run_link(a, sec_id, Some(anchor), cx));
                 }
             })
         };
@@ -4182,6 +4293,9 @@ impl TeaCodeApp {
 
     /// Returns a cached multi-frame `RenderImage` if `path` is a SMIL-animated SVG.
     /// Static SVGs return `None` so Option A (`gpui::img(path)`) renders them directly.
+    /// Uses two-stage progressive rasterization: frame 0 renders immediately (~15ms)
+    /// for instant feedback during live edits, followed by a cancellable parallel
+    /// multi-frame bake once edits settle.
     fn animated_svg_for_path(&self, path: &Path, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
         let is_svg = path
             .extension()
@@ -4194,44 +4308,97 @@ impl TeaCodeApp {
         if let Some(entry) = self.svg_cache.borrow().get(&cache_key) {
             return match entry {
                 SvgCacheEntry::Ready(img) => Some(img.clone()),
-                SvgCacheEntry::Loading | SvgCacheEntry::Static | SvgCacheEntry::Failed => None,
+                SvgCacheEntry::Loading => self.svg_last_image.borrow().get(path).cloned(),
+                SvgCacheEntry::Static | SvgCacheEntry::Failed => None,
             };
+        }
+
+        // Cancel any in-flight multi-frame bake for an older version of this file.
+        let path_owned = path.to_path_buf();
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Some(prev) = self
+            .svg_cancel_tokens
+            .borrow_mut()
+            .insert(path_owned.clone(), cancel.clone())
+        {
+            prev.store(true, Ordering::Relaxed);
         }
 
         self.svg_cache
             .borrow_mut()
             .insert(cache_key, SvgCacheEntry::Loading);
-        let path_owned = path.to_path_buf();
+        let fallback_img = self.svg_last_image.borrow().get(path).cloned();
+
         cx.spawn(async move |this, cx| {
-            let entry = cx
+            // Stage 1: read file and render frame 0 immediately (~15ms).
+            let p1 = path_owned.clone();
+            let stage1 = cx
                 .background_executor()
                 .spawn(async move {
-                    let Ok(svg_text) = std::fs::read_to_string(&path_owned) else {
-                        return SvgCacheEntry::Failed;
+                    let Ok(svg_text) = std::fs::read_to_string(&p1) else {
+                        return (None, SvgCacheEntry::Failed);
                     };
                     if !has_smil_animation(&svg_text) {
-                        return SvgCacheEntry::Static;
+                        return (None, SvgCacheEntry::Static);
                     }
-                    match rasterize_smil_svg(&svg_text) {
-                        Some(img) => SvgCacheEntry::Ready(img),
-                        None => SvgCacheEntry::Static,
+                    let preview = rasterize_smil_first_frame(&svg_text);
+                    match preview {
+                        Some(img) => (Some(svg_text), SvgCacheEntry::Ready(img)),
+                        None => (None, SvgCacheEntry::Static),
                     }
                 })
                 .await;
+
+            let (svg_text_opt, entry1) = stage1;
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
             let _ = this.update(cx, |app, cx| {
                 let mut cache = app.svg_cache.borrow_mut();
                 if cache.len() > 64 {
                     cache.clear();
                 }
-                let notify = matches!(entry, SvgCacheEntry::Ready(_));
-                cache.insert(cache_key, entry);
+                if let SvgCacheEntry::Ready(img) = &entry1 {
+                    app.svg_last_image
+                        .borrow_mut()
+                        .insert(path_owned.clone(), img.clone());
+                }
+                let notify = matches!(entry1, SvgCacheEntry::Ready(_));
+                cache.insert(cache_key, entry1);
                 if notify {
                     cx.notify();
                 }
             });
+
+            // Stage 2: brief settle so rapid slider drags only render frame 0,
+            // then bake the full SMIL loop in parallel across CPU cores.
+            let Some(svg_text) = svg_text_opt else { return };
+            cx.background_executor().timer(Duration::from_millis(80)).await;
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let cancel_bg = cancel.clone();
+            let full_img = cx
+                .background_executor()
+                .spawn(async move { rasterize_smil_svg_cancellable(&svg_text, &cancel_bg) })
+                .await;
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Some(img) = full_img {
+                let _ = this.update(cx, |app, cx| {
+                    app.svg_last_image
+                        .borrow_mut()
+                        .insert(path_owned.clone(), img.clone());
+                    app.svg_cache
+                        .borrow_mut()
+                        .insert(cache_key, SvgCacheEntry::Ready(img));
+                    cx.notify();
+                });
+            }
         })
         .detach();
-        None
+        fallback_img
     }
 
     fn render_markdown_image(
@@ -4260,7 +4427,7 @@ impl TeaCodeApp {
                 .text_color(colors::ACCENT_BLUE())
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _ev, _w, cx| {
-                    this.run_link(LinkAction::Url(url.clone()), None, cx);
+                    this.run_link(LinkAction::Url(url.clone()), None, None, cx);
                 }))
                 .child(label)
                 .into_any_element();
@@ -4317,6 +4484,10 @@ impl TeaCodeApp {
         let title_click = title.clone();
         let path_menu = path.clone();
         let title_menu = title.clone();
+        let drag_payload = DragMediaFile {
+            path: path.clone(),
+            title: title.clone(),
+        };
 
         div()
             .id(SharedString::from(format!("md-img-{key}")))
@@ -4333,6 +4504,10 @@ impl TeaCodeApp {
             .flex()
             .flex_col()
             .items_start()
+            .on_drag(drag_payload, |drag, _offset, _window, cx| {
+                let title = drag.title.clone();
+                cx.new(|_| DragMediaPreview { title })
+            })
             .on_click(cx.listener(move |this, _ev, _w, cx| {
                 this.open_image_lightbox(path_click.clone(), title_click.clone(), None, cx);
             }))
@@ -4901,7 +5076,7 @@ impl TeaCodeApp {
                                     let (ranges, actions): (Vec<_>, Vec<_>) = color_links.into_iter().unzip();
                                     st.links(ranges, move |ix, anchor, _window, cx| {
                                         if let Some(a) = actions.get(ix).cloned() {
-                                            let _ = weak.update(cx, |this, cx| this.run_link(a, Some(anchor), cx));
+                                            let _ = weak.update(cx, |this, cx| this.run_link(a, None, Some(anchor), cx));
                                         }
                                     })
                                 }
@@ -5216,6 +5391,7 @@ impl TeaCodeApp {
                     ),
             )
             .child(self.render_markdown_blocks(&key_prefix, group, session_id, &section.path, &section.content, false, cx))
+            .when_some(self.render_response_tray(&section.id, cx), |d, tray| d.child(tray))
             .into_any_element()
     }
 
@@ -6556,6 +6732,22 @@ impl TeaCodeApp {
                             .cursor_pointer()
                             .when(new_tab_open, |d| d.bg(colors::BG_ELEVATED()))
                             .hover(|s| s.bg(colors::BG_HOVER()))
+                            .drag_over::<DragMediaFile>(|s, _, _, _| {
+                                s.bg(pill_bg(colors::ACCENT_BLUE()))
+                                    .border_1()
+                                    .border_color(colors::ACCENT_BLUE())
+                            })
+                            .on_drop(cx.listener(|this, drag: &DragMediaFile, _w, cx| {
+                                let url = path_to_file_url(&drag.path);
+                                this.queue_new_browser_tab(
+                                    Some(url),
+                                    Some(drag.title.clone()),
+                                    None,
+                                    false,
+                                    true,
+                                    cx,
+                                );
+                            }))
                             .tooltip(tooltip("New tab", None))
                             .on_click(cx.listener(|this, ev: &ClickEvent, _w, cx| {
                                 if std::mem::take(&mut this.suppress_new_tab_click) {
@@ -6574,6 +6766,29 @@ impl TeaCodeApp {
                                 13.5,
                                 if new_tab_open { colors::TEXT_PRIMARY() } else { colors::TEXT_SECONDARY() },
                             )),
+                    )
+                    .child(
+                        div()
+                            .id("new-tab-drop-zone")
+                            .h_full()
+                            .flex_1()
+                            .min_w(px(24.0))
+                            .drag_over::<DragMediaFile>(|s, _, _, _| {
+                                s.bg(tint(colors::ACCENT_BLUE(), 0.14))
+                                    .border_b_2()
+                                    .border_color(colors::ACCENT_BLUE())
+                            })
+                            .on_drop(cx.listener(|this, drag: &DragMediaFile, _w, cx| {
+                                let url = path_to_file_url(&drag.path);
+                                this.queue_new_browser_tab(
+                                    Some(url),
+                                    Some(drag.title.clone()),
+                                    None,
+                                    false,
+                                    true,
+                                    cx,
+                                );
+                            })),
                     ),
             )
             .when(has_status_pills, |d| {
@@ -8686,6 +8901,14 @@ impl Render for TeaCodeApp {
 
 /// Flattens inline markdown spans into one string with style and link ranges,
 /// inserting colour swatches (`■`) next to hex/rgba literals in non-link text/code.
+fn section_id_from_key(key: &str) -> Option<String> {
+    let rest = key
+        .strip_prefix("pop:sec:")
+        .or_else(|| key.strip_prefix("sec:"))?;
+    let id = rest.split(':').next()?;
+    (!id.is_empty()).then(|| id.to_string())
+}
+
 fn rich_from_inlines(spans: &[InlineSpan]) -> (String, Vec<(Range<usize>, SpanStyle)>, Vec<(Range<usize>, LinkAction)>) {
     let mut text = String::new();
     let mut styles = Vec::new();
@@ -8770,14 +8993,36 @@ fn flatten_inlines(
                     ..Default::default()
                 }));
             }
-            InlineSpan::ScriptLink { label, script_path } => {
+            InlineSpan::ScriptLink { label, script_path, args } => {
                 let r = push_span(text, styles, &format!("\u{a0}▶ {label}\u{a0}"), Some(SpanStyle {
                     color: Some(colors::ACCENT_AMBER().into()),
                     background: Some(pill_bg(colors::ACCENT_AMBER()).into()),
                     weight: Some(if bold { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }),
                     ..Default::default()
                 }));
-                links.push((r, LinkAction::RunScript(script_path.clone())));
+                links.push((
+                    r,
+                    LinkAction::RunScript {
+                        script_path: script_path.clone(),
+                        args: args.clone(),
+                    },
+                ));
+            }
+            InlineSpan::PromptScriptLink { label, script_path, args_template } => {
+                let r = push_span(text, styles, &format!("\u{a0}▶ {label} ▾\u{a0}"), Some(SpanStyle {
+                    color: Some(colors::ACCENT_GREEN().into()),
+                    background: Some(pill_bg(colors::ACCENT_GREEN()).into()),
+                    weight: Some(if bold { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }),
+                    ..Default::default()
+                }));
+                links.push((
+                    r,
+                    LinkAction::PromptScript {
+                        label: label.clone(),
+                        script_path: script_path.clone(),
+                        args_template: args_template.clone(),
+                    },
+                ));
             }
             InlineSpan::QuotedReplyLink { label, reply_text } => {
                 let r = push_span(text, styles, &format!("\u{a0}↩ {label}\u{a0}"), Some(SpanStyle {
