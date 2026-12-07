@@ -11761,15 +11761,18 @@ impl TeaCodeApp {
     fn render_conversation_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let tab = self.active_tab.clone().unwrap_or(ActiveTab::Chat);
         let pane_key = self.conv_key(&tab);
+        let rows_before = self.conv_models.borrow().get(&pane_key).map(|m| m.keys.len());
         let model = self.sync_conv_model(&pane_key);
+        let grew = rows_before.is_some_and(|n| model.keys.len() > n);
 
-        // Stick to the bottom while the user is already there.
+        // Stick to the bottom while the user is already there: as a reply
+        // streams in, and when a row lands without streaming.
         let max = self.chat_scroll.max_offset().y;
         let effective_y = self.chat_smooth.target().unwrap_or(self.chat_scroll.offset().y);
         let at_bottom = max <= px(1.) || -effective_y >= max - px(32.);
         let streaming_active = self.is_active_streaming();
         let streaming = streaming_active || !self.active_streaming_sections().is_empty();
-        if at_bottom && self.pending_scroll_section.borrow().is_none() && streaming {
+        if at_bottom && self.pending_scroll_section.borrow().is_none() && (streaming || grew) {
             self.chat_scroll.scroll_to_bottom();
         }
 
