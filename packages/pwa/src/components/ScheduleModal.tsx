@@ -17,10 +17,10 @@ interface ScheduleModalProps {
 }
 
 const TRIGGERS: Array<{ kind: TriggerKind; icon: IconName; title: string; hint: string }> = [
-  { kind: "turnEnd", icon: "arrow-bend-down-right", title: "After this turn", hint: "Waits in order until the agent finishes." },
-  { kind: "delay", icon: "timer", title: "After a delay", hint: "Sends after a set number of minutes." },
-  { kind: "at", icon: "calendar-blank", title: "At a time", hint: "Sends at a date and time you pick." },
-  { kind: "usageReset", icon: "battery-charging", title: "When usage resets", hint: "Sends once the agent's usage limit resets." },
+  { kind: "turnEnd", icon: "arrow-bend-down-right", title: "After this turn", hint: "Waits in order until the agent finishes" },
+  { kind: "delay", icon: "timer", title: "After a delay", hint: "Sends after the minutes or hours you set" },
+  { kind: "at", icon: "calendar-blank", title: "At a time", hint: "Sends at a date and time you pick" },
+  { kind: "usageReset", icon: "battery-charging", title: "When usage resets", hint: "Sends once the agent's usage limit resets" },
 ];
 
 function defaultDateTimeLocal(): string {

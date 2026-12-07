@@ -507,8 +507,8 @@ export function Composer() {
       ...outgoing(text),
       schedule: trigger,
     });
+    // The scheduled tray above the composer shows it: no toast to say so again.
     clearComposer();
-    showToast("Message scheduled.");
   };
 
   const handleFilesSelected = async (e: Event) => {

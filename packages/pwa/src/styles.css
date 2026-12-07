@@ -42,6 +42,8 @@
   --h-lg: 44px;
   /* Smallest comfortable touch target. Small controls reach it through an invisible hit area. */
   --hit: 44px;
+  /* A message's floating action bar: its buttons plus the bar's padding and border. */
+  --msg-bar-h: calc(var(--h-xs) + 8px);
 
   /* One gutter for the transcript and the dock so their edges line up. */
   --gutter: 14px;
@@ -60,6 +62,7 @@
   :root {
     --h-md: 40px;
     --gutter: 12px;
+    --msg-bar-h: calc(var(--h-sm) + 8px);
   }
 }
 
@@ -269,6 +272,7 @@ button:disabled {
   padding: 28px 24px;
   box-shadow: var(--shadow-float);
   position: relative;
+  animation: sheet-pop var(--dur-slow) var(--ease-out);
 }
 
 .auth-card::before,
@@ -335,10 +339,6 @@ button:disabled {
 
 .auth-card > :last-child {
   margin-bottom: 0;
-}
-
-.auth-card {
-  animation: sheet-pop var(--dur-slow) var(--ease-out);
 }
 
 .recovery-origin {
@@ -592,8 +592,7 @@ button:disabled {
   .text-btn::after,
   .btn-xs::after,
   .btn-sm::after,
-  .switch::after,
-  .chip-btn::after {
+  .switch::after {
     content: "";
     position: absolute;
     left: 50%;
@@ -655,19 +654,9 @@ button:disabled {
   white-space: nowrap;
 }
 
-.chip-leaf {
-  background: rgba(168, 255, 187, 0.12);
-  color: var(--accent-leaf);
-}
-
 .chip-amber {
   background: rgba(251, 191, 36, 0.14);
   color: var(--accent-amber);
-}
-
-.chip-purple {
-  background: rgba(192, 132, 252, 0.14);
-  color: var(--accent-purple);
 }
 
 /* ---------------------------------------------------------------------------
@@ -852,12 +841,6 @@ button:disabled {
   }
 }
 
-.session-live {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
 .brand-meta {
   display: flex;
   flex-direction: column;
@@ -948,6 +931,8 @@ button:disabled {
 }
 
 .session-row {
+  /* What the status cluster's tiles cut their outline from. */
+  --row-bg: var(--bg-surface);
   width: 100%;
   text-align: left;
   background: transparent;
@@ -964,11 +949,17 @@ button:disabled {
 }
 
 .session-row:hover {
+  --row-bg: var(--bg-hover);
   background: var(--bg-hover);
 }
 
 .session-row:active {
   transform: scale(0.99);
+}
+
+.session-row-active,
+.session-row-active:hover {
+  --row-bg: var(--bg-active);
 }
 
 .session-row-active {
@@ -1001,8 +992,9 @@ button:disabled {
 .session-row-meta {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 6px;
-  min-height: 18px;
+  min-height: 22px;
   min-width: 0;
 }
 
@@ -1021,11 +1013,6 @@ button:disabled {
 .session-cwd > span {
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.session-live {
-  font-size: 12px;
-  font-weight: 500;
 }
 
 .pane-footer {
@@ -1178,9 +1165,13 @@ button:disabled {
 }
 
 .transcript-items {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 12px;
+  /* A slot under the last item for its action bar or, while a turn runs, the
+     thinking row: both float there, so neither shifts the chat as it comes and goes. */
+  padding-bottom: calc(6px + var(--msg-bar-h));
 }
 
 /* New messages, answers and tools ease in as they arrive. */
@@ -1228,7 +1219,9 @@ button:disabled {
 
 .msg-row-user {
   display: flex;
+  flex-direction: column;
   justify-content: flex-end;
+  align-items: flex-end;
 }
 
 .msg-user-card {
@@ -1247,29 +1240,6 @@ button:disabled {
   border-color: rgba(251, 191, 36, 0.3);
 }
 
-.mention {
-  border-radius: 4px;
-  padding: 0 2px;
-  margin: 0 -2px;
-}
-
-.mention-agent {
-  color: var(--accent-blue);
-  font-weight: 500;
-}
-
-.mention-file {
-  color: var(--text-primary);
-  background: rgba(255, 255, 255, 0.07);
-  font-family: var(--font-mono);
-  font-size: 0.9em;
-}
-
-/* "Read 12:04" arrives with a short fade once the agent picks a steer up. */
-.msg-read-stamp {
-  animation: fade-in var(--dur-slow) var(--ease-out);
-}
-
 .msg-user-meta {
   display: flex;
   align-items: center;
@@ -1283,14 +1253,6 @@ button:disabled {
   font-weight: 500;
 }
 
-.unread-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  color: var(--accent-amber);
-  font-weight: 500;
-}
-
 .msg-user-text {
   margin: 0;
   white-space: pre-wrap;
@@ -1301,20 +1263,14 @@ button:disabled {
 .msg-user-footer {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  justify-content: flex-end;
+  gap: 5px;
   flex-wrap: wrap;
 }
 
 .msg-time {
   font-size: 11px;
   color: var(--text-muted);
-}
-
-.msg-actions {
-  display: flex;
-  align-items: center;
-  gap: 2px;
 }
 
 .msg-edit-box {
@@ -1669,10 +1625,15 @@ button:disabled {
 /* Thinking row */
 
 .thinking-row {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: var(--msg-bar-h);
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 6px 2px;
+  padding: 0 2px;
   font-size: 13px;
 }
 
@@ -2505,12 +2466,6 @@ button:disabled {
   background: var(--bg-active);
 }
 
-.picker-agent {
-  font-weight: 600;
-  color: var(--accent-blue);
-  flex-shrink: 0;
-}
-
 .picker-name {
   flex-shrink: 0;
   max-width: 60%;
@@ -2911,13 +2866,10 @@ button:disabled {
 }
 
 .trigger-detail {
-  animation: rise-in var(--dur) var(--ease-out);
-}
-
-.trigger-detail {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  animation: rise-in var(--dur) var(--ease-out);
 }
 
 .preset-row {
@@ -3043,11 +2995,12 @@ button:disabled {
   max-width: 100%;
   min-height: 22px;
   margin: 1px 0;
-  padding: 0 7px;
+  padding: 0 6px;
   vertical-align: 1px;
-  border: none;
+  /* Tint and edge as on the desktop (selection.rs chip quads). */
+  border: 1px solid color-mix(in srgb, var(--chip) 28%, transparent);
   border-radius: var(--radius-xs);
-  background: color-mix(in srgb, var(--chip) 14%, transparent);
+  background: color-mix(in srgb, var(--chip) 13%, transparent);
   color: var(--chip);
   font: inherit;
   font-size: 0.88em;
@@ -3055,7 +3008,10 @@ button:disabled {
   line-height: 1.2;
   white-space: nowrap;
   text-decoration: none;
-  transition: background var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out);
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    opacity var(--dur-fast) var(--ease-out);
 }
 
 button.md-chip,
@@ -3068,12 +3024,14 @@ button.tc-chip {
 button.md-chip:active,
 button.tc-chip:active {
   background: color-mix(in srgb, var(--chip) 26%, transparent);
+  border-color: color-mix(in srgb, var(--chip) 40%, transparent);
 }
 
 @media (hover: hover) {
   button.md-chip:hover,
   button.tc-chip:hover {
     background: color-mix(in srgb, var(--chip) 22%, transparent);
+    border-color: color-mix(in srgb, var(--chip) 40%, transparent);
   }
 }
 
@@ -3120,8 +3078,17 @@ button.tc-chip:active {
   --chip: var(--text-muted);
   text-decoration: line-through;
   text-decoration-color: color-mix(in srgb, var(--chip) 70%, transparent);
-  outline: 1px dashed color-mix(in srgb, var(--chip) 60%, transparent);
-  outline-offset: -1px;
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--chip) 55%, transparent);
+  background: color-mix(in srgb, var(--chip) 8%, transparent);
+}
+
+@media (hover: hover) {
+  button.md-chip.is-unavailable:hover,
+  button.tc-chip.is-unavailable:hover {
+    background: color-mix(in srgb, var(--chip) 14%, transparent);
+    border-color: color-mix(in srgb, var(--chip) 70%, transparent);
+  }
 }
 
 .file-unavailable {
@@ -3218,7 +3185,7 @@ button.tc-chip:active {
 /* Chips inside a sent message read as words of it: same size, no extra lift. */
 .msg-user-text .tc-chip {
   font-size: 0.93em;
-  padding: 0 5px;
+  padding: 0 4px;
   min-height: 0;
   vertical-align: 0;
 }
@@ -3685,20 +3652,13 @@ button.tc-chip:active {
   display: flex;
   align-items: center;
   gap: 7px;
-  padding: 10px 8px 4px;
+  /* The group's logo centred over its rows' larger logos. */
+  padding: 10px 8px 4px 12px;
 }
 
 .model-group-header .model-group-title {
   padding: 0;
   color: color-mix(in srgb, var(--provider-brand, var(--text-muted)) 55%, var(--text-secondary));
-}
-
-.model-group-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  flex-shrink: 0;
-  background: var(--provider-brand, var(--text-muted));
 }
 
 .model-row-meta {
@@ -3855,11 +3815,6 @@ button.tc-chip:active {
   position: relative;
 }
 
-.msg-row-user {
-  flex-direction: column;
-  align-items: flex-end;
-}
-
 .msg-action-bar-wrap {
   display: flex;
   align-items: center;
@@ -3878,6 +3833,21 @@ button.tc-chip:active {
   animation: pop-in var(--dur) var(--ease-out);
 }
 
+/* The last item's bar floats in the slot `.transcript-items` keeps for it. */
+.msg-action-bar-docked {
+  position: absolute;
+  top: 100%;
+  z-index: 6;
+}
+
+.msg-action-bar-docked.msg-action-bar-right {
+  right: 0;
+}
+
+.msg-action-bar-docked.msg-action-bar-left {
+  left: 0;
+}
+
 .msg-action-bar-hover {
   display: none;
 }
@@ -3886,8 +3856,7 @@ button.tc-chip:active {
   .msg-action-bar-hover {
     display: flex;
     position: absolute;
-    top: calc(100% + 4px);
-    margin-top: 0;
+    top: 100%;
     z-index: 6;
     opacity: 0;
     pointer-events: none;
@@ -4026,29 +3995,35 @@ button.tc-chip:active {
 
 .msg-action-tip-center {
   left: 50%;
-  transform: translateX(-50%) translateY(3px);
+  transform: translateX(calc(-50% + var(--tip-dx, 0px))) translateY(3px);
 }
 
 .msg-action-tip-center.msg-action-tip-open {
-  transform: translateX(-50%) translateY(0);
+  transform: translateX(calc(-50% + var(--tip-dx, 0px)));
 }
 
 .msg-action-tip-left {
   left: 0;
-  transform: translateY(3px);
-}
-
-.msg-action-tip-left.msg-action-tip-open {
-  transform: translateY(0);
 }
 
 .msg-action-tip-right {
   right: 0;
-  transform: translateY(3px);
 }
 
+.msg-action-tip-left,
+.msg-action-tip-right {
+  transform: translateX(var(--tip-dx, 0px)) translateY(3px);
+}
+
+.msg-action-tip-left.msg-action-tip-open,
 .msg-action-tip-right.msg-action-tip-open {
-  transform: translateY(0);
+  transform: translateX(var(--tip-dx, 0px));
+}
+
+/* No room above (the message sits at the top of the transcript): open below instead. */
+.msg-action-tip-below {
+  bottom: auto;
+  top: calc(100% + 7px);
 }
 
 .msg-action-tip-open {
@@ -4059,11 +4034,6 @@ button.tc-chip:active {
 /* ---------------------------------------------------------------------------
    Message delivery ticks & read-receipt popover
    --------------------------------------------------------------------------- */
-
-.msg-user-footer {
-  justify-content: flex-end;
-  gap: 5px;
-}
 
 .delivery-wrap {
   position: relative;
@@ -4180,24 +4150,6 @@ button.tc-chip:active {
   position: relative;
 }
 
-.session-row {
-  --row-bg: var(--bg-surface);
-}
-
-.session-row:hover {
-  --row-bg: var(--bg-hover);
-}
-
-.session-row-active,
-.session-row-active:hover {
-  --row-bg: var(--bg-active);
-}
-
-.session-row-meta {
-  justify-content: space-between;
-  min-height: 22px;
-}
-
 .session-status-cluster {
   margin-left: auto;
   flex-shrink: 0;
@@ -4312,15 +4264,6 @@ button.tc-chip:active {
   color: var(--accent-green);
 }
 
-.agent-tile-term-icon {
-  width: 12px;
-  height: 12px;
-}
-
-.agent-tile-terminal.agent-tile-working .agent-tile-term-icon {
-  animation: term-pulse 1.4s ease-in-out infinite;
-}
-
 .agent-throbber {
   position: absolute;
   right: -3px;
@@ -4405,17 +4348,13 @@ button.tc-chip:active {
   filter: grayscale(1);
 }
 
-/* Terminals sit on their still idle frame instead of blinking. */
-.session-status-quiet .terminal-sprite-frame {
-  animation: none !important;
-}
-
-.session-status-quiet .terminal-sprite-idle .terminal-sprite-frame:nth-child(1) {
-  opacity: 1;
-}
-
+/* Terminals sit on their still idle frame instead of blinking. The cursor's
+   blink keeps running underneath (hidden through filter, which the blink's
+   opacity keyframes don't touch), so hovering the row shows it mid-cycle
+   instead of restarting it. */
 .session-status-quiet .terminal-sprite-idle .terminal-sprite-frame:nth-child(2) {
-  opacity: 0;
+  filter: opacity(0);
+  transition: filter var(--status-fade, 200ms) ease;
 }
 
 /* A mouse hovering a quiet row restores its colour (touch has no hover). */
@@ -4456,7 +4395,7 @@ button.tc-chip:active {
   }
 
   .session-row:hover .session-status-quiet .terminal-sprite-idle .terminal-sprite-frame:nth-child(2) {
-    animation: terminal-sprite-idle-fade 2400ms ease-in-out infinite !important;
+    filter: none;
   }
 }
 
@@ -4494,15 +4433,6 @@ button.tc-chip:active {
   }
   50% {
     opacity: 0.45;
-  }
-}
-
-@keyframes term-pulse {
-  0%, 100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.65;
   }
 }
 

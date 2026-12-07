@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { showToast } from "../state/store.ts";
 import { Icon, type IconName } from "./Icon.tsx";
 
@@ -19,6 +19,42 @@ const LONG_PRESS_MS = 450;
 const HOVER_DELAY_MS = 280;
 const TOUCH_TIP_HOLD_MS = 1400;
 const MOVE_CANCEL_PX = 10;
+/** Room a tooltip keeps from the edges of the area it shows in. */
+const TIP_EDGE_PX = 8;
+
+/**
+ * Keep an open tooltip inside the transcript (or the window): nudge it
+ * sideways off an edge, and show it under the button when there's no room above.
+ */
+function useTipPlacement(open: boolean, label: string) {
+  const tipRef = useRef<HTMLSpanElement | null>(null);
+  const [placement, setPlacement] = useState<{ dx: number; below: boolean }>({ dx: 0, below: false });
+
+  useLayoutEffect(() => {
+    const tip = tipRef.current;
+    if (!open || !tip) {
+      setPlacement((p) => (p.dx === 0 && !p.below ? p : { dx: 0, below: false }));
+      return;
+    }
+    const area = tip.closest(".transcript-scroll")?.getBoundingClientRect() ?? {
+      left: 0,
+      right: document.documentElement.clientWidth,
+      top: 0,
+    };
+    const button = tip.parentElement?.getBoundingClientRect();
+    const rect = tip.getBoundingClientRect();
+    // Measured as placed by the stylesheet alone, before any nudge of ours.
+    const left = rect.left - placement.dx;
+    const right = rect.right - placement.dx;
+    let dx = 0;
+    if (left < area.left + TIP_EDGE_PX) dx = area.left + TIP_EDGE_PX - left;
+    else if (right > area.right - TIP_EDGE_PX) dx = area.right - TIP_EDGE_PX - right;
+    const below = Boolean(button && button.top - rect.height - TIP_EDGE_PX < area.top);
+    if (dx !== placement.dx || below !== placement.below) setPlacement({ dx, below });
+  }, [open, label]);
+
+  return { tipRef, ...placement };
+}
 
 export async function copyTextToClipboard(text: string): Promise<boolean> {
   try {
@@ -211,6 +247,9 @@ function ActionIconButton({
         ? " msg-action-btn-danger"
         : "";
 
+  const tipOpen = tipVisible || Boolean(item.armed);
+  const { tipRef, dx, below } = useTipPlacement(tipOpen, item.label);
+
   const tipClass = [
     "msg-action-tip",
     tipAlign === "left"
@@ -218,7 +257,8 @@ function ActionIconButton({
       : tipAlign === "right"
         ? "msg-action-tip-right"
         : "msg-action-tip-center",
-    tipVisible || item.armed ? "msg-action-tip-open" : "",
+    tipOpen ? "msg-action-tip-open" : "",
+    below ? "msg-action-tip-below" : "",
   ]
     .filter(Boolean)
     .join(" ");
@@ -248,7 +288,13 @@ function ActionIconButton({
       onClick={handleClick}
     >
       <Icon name={item.icon} class="icon-xs" />
-      <span class={tipClass} role="tooltip" aria-hidden={!tipVisible && !item.armed}>
+      <span
+        ref={tipRef}
+        class={tipClass}
+        style={dx ? { "--tip-dx": `${dx}px` } : undefined}
+        role="tooltip"
+        aria-hidden={!tipOpen}
+      >
         {item.label}
       </span>
     </button>
@@ -259,11 +305,14 @@ export function MessageActionBar({
   actions,
   align,
   visible,
+  docked = false,
   ariaLabel = "Message actions",
 }: {
   actions: MessageActionItem[];
   align: "left" | "right";
   visible: boolean;
+  /** Floats in the slot the transcript keeps under its last item instead of taking room below the message. */
+  docked?: boolean;
   ariaLabel?: string;
 }) {
   if (actions.length === 0) return null;
@@ -271,7 +320,7 @@ export function MessageActionBar({
   const wrapClass = [
     "msg-action-bar-wrap",
     align === "right" ? "msg-action-bar-right" : "msg-action-bar-left",
-    visible ? "msg-action-bar-visible" : "msg-action-bar-hover",
+    visible ? (docked ? "msg-action-bar-visible msg-action-bar-docked" : "msg-action-bar-visible") : "msg-action-bar-hover",
   ].join(" ");
 
   return (

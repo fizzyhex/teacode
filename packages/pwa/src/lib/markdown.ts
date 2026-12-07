@@ -49,9 +49,35 @@ export function isImagePath(path: string): boolean {
 
 type LinkKind = "web" | "file" | "dead";
 
+/** `www.example.com`, `README.md` or `example.com/docs`: a web address missing its scheme. */
+const SCHEMELESS_HOST = /^(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?::\d+)?(?:[/?#]|$)/;
+
+/**
+ * Whether a link without a web scheme names a local file (the desktop's rule):
+ * `file:`, a drive letter, a start of `/` `\` `./` `../` or `~`, or a path
+ * separator and a name with an extension. Anything else (`www.example.com`,
+ * `example.com/docs`, a bare `README.md`) is not a file.
+ */
+export function looksLikeFileTarget(raw: string): boolean {
+  let t = raw.trim();
+  if (t.startsWith("<") && t.endsWith(">")) t = t.slice(1, -1).trim();
+  if (/^file:/i.test(t) || /^[A-Za-z]:[\\/]/.test(t) || /^(?:[\\/]|\.{1,2}[\\/]|~(?:[\\/]|$))/.test(t)) return true;
+  const bare = t.replace(/#L\d+(?:-L?\d+)?$/i, "").replace(/[?#].*$/, "");
+  const segments = bare.split(/[\\/]/);
+  return segments.length > 1 && /\.[A-Za-z0-9]{1,8}$/.test(segments[segments.length - 1]!);
+}
+
+/** Where a web link goes: the link itself, or `https://` + a bare host; null when it isn't one. */
+export function webLinkHref(raw: string): string | null {
+  const t = raw.trim();
+  if (isSafeUrl(t)) return t;
+  if (SCHEMELESS_HOST.test(t) && !looksLikeFileTarget(t) && isSafeUrl(`https://${t}`)) return `https://${t}`;
+  return null;
+}
+
 function linkKind(href: string): LinkKind {
-  if (isSafeUrl(href)) return "web";
-  if (fileLinkPath(href)) return "file";
+  if (webLinkHref(href)) return "web";
+  if (looksLikeFileTarget(href) && fileLinkPath(href)) return "file";
   return "dead";
 }
 
@@ -195,6 +221,7 @@ function teacodeCore(state: StateCore): void {
         const href = t.attrGet("href") ?? "";
         const kind = linkKind(href);
         t.meta = { ...(t.meta ?? {}), kind };
+        if (kind === "web") t.attrSet("href", webLinkHref(href)!);
         stack.push(kind);
         if (kind === "file") {
           const path = fileLinkPath(href)!;
@@ -291,8 +318,9 @@ function createMarkdownRenderer(): MarkdownIt {
     typographer: false,
   });
 
-  // Web links and local files parse as links; everything else (javascript:, data:, …) stays text.
-  md.validateLink = (url: string) => linkKind(url) !== "dead";
+  // Web links and local files parse as links; other schemes (javascript:, data:, …) stay text.
+  // A scheme-less target that is neither (`[dir](src/lib)`) shows as its plain label.
+  md.validateLink = (url: string) => linkKind(url) !== "dead" || !/^[A-Za-z][A-Za-z0-9+.-]*:/.test(url.trim());
 
   md.block.ruler.before("paragraph", "tc_svg", svgBlock, { alt: ["paragraph"] });
   md.inline.ruler.before("link", "tc_special_link", specialLink);
