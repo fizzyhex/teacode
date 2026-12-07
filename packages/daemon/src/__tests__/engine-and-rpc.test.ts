@@ -489,6 +489,34 @@ describe("SessionEngine & DaemonRpcServer integration", () => {
     }
   });
 
+  test("a send right after a turn ends starts its own turn instead of becoming a steer", async () => {
+    let calls = 0;
+    const adapter: ModelProviderAdapter = {
+      async *stream(): AsyncIterable<StreamChunk> {
+        calls++;
+        yield { type: "text_delta", delta: `reply ${calls}` };
+        yield { type: "done", stopReason: "stop" };
+      },
+    };
+    const registry = new ModelRegistry({ enableAgyProbe: false, customAdapters: new Map([["mock", adapter]]) });
+    registry.registerModels(TEST_MODELS);
+    const engine = new SessionEngine({ store, registry });
+    try {
+      const created = await engine.createSession({ cwd: root, title: "Back to back" });
+      await engine.sendMessage({ sessionId: created.id, text: "@Claude go" });
+      for (let i = 2; i <= 8; i++) {
+        // The previous turn's post-turn drain may still hold the key here.
+        await engine.sendMessage({ sessionId: created.id, text: `prompt ${i}` });
+        expect(calls).toBe(i);
+      }
+      const log = await store.readLog(created.id);
+      const steered = log.filter((e) => e.type === "user" && (e as { steered?: boolean }).steered);
+      expect(steered).toEqual([]);
+    } finally {
+      await engine.shutdown();
+    }
+  });
+
   test("injects editable-response note once on first plain-text response and re-triggers after compaction", async () => {
     const seenLastUserMessages: string[] = [];
     let turnCount = 0;

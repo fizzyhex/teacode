@@ -116,6 +116,9 @@ export const METHOD_RULES = {
   "ask.list": view("sessionId"),
   "macros.list": view("optional"),
   "files.search": chat("sessionId"),
+  // Path chips: whether linked files exist (and where). Owner devices only;
+  // guests keep to /files, which applies their stricter rules per file.
+  "files.stat": owner,
   "approvals.set": owner,
   "licensing.set": owner,
   "skills.setEnabled": owner,

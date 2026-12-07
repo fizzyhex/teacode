@@ -22,6 +22,7 @@ export type {
   FileRef,
   FileSearchHit,
   FileSearchResult,
+  FilesStatResult,
   MacroInfo,
   McpServerInfo,
   McpServerSource,

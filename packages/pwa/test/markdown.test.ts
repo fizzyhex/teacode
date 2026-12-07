@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { fileLinkPath, fileRefId, referencedFilePaths } from "@teacode/protocol/file-links";
+import { fileLinkPath, fileRefId, mentionedFilePaths, referencedFilePaths } from "@teacode/protocol/file-links";
 import { classifyLinkTarget, findColors, templateDefaultText, tokenizeUserText } from "../src/lib/chips.ts";
 import { highlightToHtml, tokenize } from "../src/lib/highlight.ts";
 import { isSafeUrl, renderMarkdown } from "../src/lib/markdown.ts";
@@ -254,5 +254,61 @@ describe("sent messages", () => {
   test("not chips: unknown names, mid-word triggers, money", () => {
     const parts = tokenizeUserText("mail me@Claude.com, @Nobody, costs $50 or x$licensing", opts);
     expect(parts.every((p) => p.kind === "text")).toBe(true);
+  });
+});
+
+describe("tables and ordered lists", () => {
+  test("table column alignment uses classes, never inline styles (CSP)", () => {
+    const html = renderMarkdown("| Name | Kind | Size |\n|:--|:-:|--:|\n| a | **b** | 3 |\n");
+    expect(html).toContain("<table>");
+    expect(html).not.toContain("style=");
+    expect(html).toContain('<th class="md-align-left">Name</th>');
+    expect(html).toContain('<th class="md-align-center">Kind</th>');
+    expect(html).toContain('<td class="md-align-right">3</td>');
+    expect(html).toContain('<td class="md-align-center"><strong>b</strong></td>');
+  });
+
+  test("ordered lists keep their start number and nest", () => {
+    const html = renderMarkdown("3. three\n4. four\n   1. sub\n      - deep\n5. five\n");
+    expect(html).toContain('<ol start="3">');
+    expect(html).toMatch(/<li>four\s*<ol>\s*<li>sub\s*<ul>\s*<li>deep<\/li>/);
+  });
+});
+
+describe("path chips", () => {
+  test("a path in inline code is a file chip marked as a path; other code stays code", () => {
+    const html = renderMarkdown("Edited `src/app.rs:12` and ran `cargo build` on `1.2.3`.");
+    expect(html).toContain('data-tc-file="src/app.rs" data-tc-path');
+    expect(html).toContain('<span class="md-chip-label">src/app.rs</span><span class="tc-chip-suffix">:12</span>');
+    expect(html).toContain("<code>cargo build</code>");
+    expect(html).toContain("<code>1.2.3</code>");
+  });
+
+  test("Windows paths read with forward slashes; folders get the folder icon", () => {
+    const html = renderMarkdown("See `C:\\work\\repo\\` and `C:\\work\\notes.txt`.");
+    expect(html).toContain('data-tc-file="C:/work/repo/"');
+    expect(html).toContain('data-ico="folder"');
+    expect(html).toContain('<span class="md-chip-label">C:/work/notes.txt</span>');
+  });
+
+  test("a fence holding one path, and bare drive and home paths in prose", () => {
+    expect(renderMarkdown("```\n~/notes/todo.md\n```\n")).toContain('data-tc-file="~/notes/todo.md" data-tc-path');
+    expect(renderMarkdown("```sh\n~/notes/todo.md\n```\n")).not.toContain("data-tc-path");
+    const prose = renderMarkdown("Saved to C:\\out\\report.pdf. Also ~/plans/q3.md, not a/b.");
+    expect(prose).toContain('data-tc-file="C:/out/report.pdf"');
+    expect(prose).toContain('data-tc-file="~/plans/q3.md"');
+    expect(prose).toContain("report.pdf</span></button>. Also");
+    expect(prose).toContain("not a/b.");
+  });
+
+  test("URLs are links, not path chips", () => {
+    const html = renderMarkdown("`https://example.com/a/b.png` and https://example.com/c.md");
+    expect(html).not.toContain("data-tc-path");
+  });
+
+  test("the daemon answers for the same paths the chips ask about", () => {
+    const md = "Edited `src/app.rs:12`, `C:\\work\\notes.txt` and ~/plans/q3.md.";
+    const asked = [...renderMarkdown(md).matchAll(/data-tc-file="([^"]+)"/g)].map((m) => m[1]!);
+    expect(asked.sort()).toEqual(mentionedFilePaths(md).sort());
   });
 });

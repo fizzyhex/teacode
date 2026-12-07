@@ -84,6 +84,196 @@ export function referencedFilePaths(markdown: string): string[] {
   return [...seen];
 }
 
+// ---------------------------------------------------------------------------
+// Paths named without a link: `inline code`, a one-line fence, bare prose.
+// Mirrored by the desktop (crates/teacode-ui/src/markdown.rs `code_span_path`).
+// ---------------------------------------------------------------------------
+
+/** A path a reply names, normalised (forward slashes), and the lines it points at. */
+export interface NamedPath {
+  path: string;
+  lines?: [number, number];
+}
+
+/** Shell, glob and template characters: `src/*.ts`, `$HOME/x`, `a|b` are never one file. */
+const NOT_A_PATH = /[<>|"*?$`{}\0\r\n\t;]/;
+/** First segments that make a POSIX path without an extension unambiguous (`/etc/hosts`). */
+const POSIX_ROOTS = new Set([
+  "Applications", "Library", "Users", "Volumes", "bin", "dev", "etc", "home", "lib", "mnt", "nix",
+  "opt", "private", "proc", "root", "sbin", "srv", "sys", "tmp", "usr", "var", "workspace", "workspaces",
+]);
+/** One segment of a relative path: letters, digits and `_ . @ + ~ -` (no spaces, no `:`). */
+const SEGMENT = /^[\p{L}\p{N}_.@+~-]+$/u;
+
+/** A file name with an extension (`app.rs`, `.eslintrc.json`) or a dotfile (`.env`). */
+function hasExtension(name: string): boolean {
+  const m = /^(.+)\.([A-Za-z][A-Za-z0-9_-]{0,11})$/.exec(name);
+  if (m) return /[^.]/.test(m[1]!);
+  return /^\.[A-Za-z][\w-]*$/.test(name);
+}
+
+/** `app.rs:12`, `app.rs:12-40`, `app.rs:12:4`, `app.rs#L12-L40` → the path and its lines. */
+function splitLineSuffix(t: string): NamedPath {
+  const m = /^(.+?)#L(\d+)(?:-L?(\d+))?$/i.exec(t) ?? /^(.+?):(\d+)(?:-(\d+))?(?::\d+)?$/.exec(t);
+  if (m && hasExtension(fileBaseName(m[1]!))) {
+    const a = Number(m[2]);
+    const b = m[3] ? Number(m[3]) : a;
+    if (a > 0) return { path: m[1]!, lines: [a, Math.max(a, b)] };
+  }
+  return { path: t };
+}
+
+/** Whether a normalised (forward-slash) string reads as a path and nothing else. */
+function pathShape(p: string): boolean {
+  const drive = /^[A-Za-z]:\//.test(p);
+  const home = p === "~" || p.startsWith("~/");
+  if ((drive ? p.slice(2) : p).includes(":") || p.includes("//")) return false;
+  // Drive and home paths are unambiguous, spaces and all (`C:/Program Files (x86)/x`).
+  if (drive || home) return true;
+  if (p.startsWith("~")) return false;
+  const segs = p.split("/").filter(Boolean);
+  const last = segs[segs.length - 1] ?? "";
+  if (p.startsWith("/")) {
+    const known = POSIX_ROOTS.has(segs[0] ?? "");
+    if (/\s/.test(p) && !known) return false;
+    // `/etc/hosts`, `/srv/app/run.sh`; not `/api/users` or a lone `/tmp`.
+    return segs.length >= 2 && (known || hasExtension(last));
+  }
+  if (!segs.every((s) => SEGMENT.test(s))) return false;
+  if (p.startsWith("./") || p.startsWith("../")) return segs.length >= 2;
+  // Version numbers and fractions (`1.2/3.4`) are not paths.
+  if (segs.every((s) => /^[\d.]+$/.test(s))) return false;
+  // A folder: `packages/pwa/`.
+  if (p.endsWith("/")) return segs.every((s) => /\p{L}/u.test(s));
+  // `src/app.rs`, `.github/workflows/ci.yml`; not prose like `and/or` or `km/h`.
+  return segs.length >= 2 && hasExtension(last);
+}
+
+/**
+ * The path an inline code span names, or null when it is anything else
+ * (code, a URL, a version number, a glob, prose like `a/b`). Windows drive
+ * paths, `~` paths, absolute POSIX paths that are clearly paths, `./x`,
+ * `../x`, and relative paths with a separator and a file extension (or a
+ * trailing `/` for a folder). A trailing `:12`, `:12-40` or `#L12` names lines.
+ */
+export function codeSpanPath(code: string): NamedPath | null {
+  const raw = code.trim();
+  if (!raw || raw.length > 400 || NOT_A_PATH.test(raw) || raw.includes("://")) return null;
+  if (isNonLocalPath(raw)) return null;
+  const named = splitLineSuffix(raw);
+  const path = named.path.replaceAll("\\", "/");
+  if (!pathShape(path)) return null;
+  return named.lines ? { path, lines: named.lines } : { path };
+}
+
+/** The languages a fence may carry and still be "just a path". */
+const PLAIN_FENCE = /^(?:|text|txt|plain|plaintext|path)$/i;
+
+/** The path a fenced code block holds, when it holds exactly one and nothing else. */
+export function fencedPath(lang: string, code: string): NamedPath | null {
+  const body = code.trim();
+  if (!PLAIN_FENCE.test(lang.trim()) || !body || body.includes("\n")) return null;
+  return codeSpanPath(body);
+}
+
+/** Characters that may come before a bare path in prose. */
+const BEFORE_BARE = /[\s("'\u201C[]/;
+
+/**
+ * Paths named bare in prose, where that is unambiguous: a Windows drive path
+ * ending in a file with an extension (`C:\work\notes.txt`) or a home path
+ * (`~/notes/todo.md`). No spaces; trailing sentence punctuation stays prose.
+ */
+export function textPaths(text: string): Array<NamedPath & { start: number; end: number }> {
+  const out: Array<NamedPath & { start: number; end: number }> = [];
+  const re = /(?:[A-Za-z]:[\\/]|~[\\/])[^\s<>"`|*]*/g;
+  for (const m of text.matchAll(re)) {
+    const start = m.index!;
+    if (start > 0 && !BEFORE_BARE.test(text[start - 1]!)) continue;
+    let t = m[0];
+    for (;;) {
+      const last = t[t.length - 1];
+      const unbalanced = last === ")" && t.split("(").length < t.split(")").length;
+      if (last && (/[.,;:!?'\]\u201D]/.test(last) || unbalanced)) t = t.slice(0, -1);
+      else break;
+    }
+    const named = codeSpanPath(t);
+    if (!named) continue;
+    const drive = /^[A-Za-z]:/.test(named.path);
+    if (drive && !hasExtension(fileBaseName(named.path))) continue;
+    if (!drive && named.path.length <= 2) continue;
+    out.push({ ...named, start, end: start + t.length });
+  }
+  return out;
+}
+
+/**
+ * The paths a markdown body names without a link: inline code spans,
+ * one-path fences and bare drive and home paths in prose (normalised like
+ * `fileLinkPath`, de-duplicated). With `referencedFilePaths`, what /files
+ * and `files.stat` will answer for.
+ */
+export function mentionedFilePaths(markdown: string): string[] {
+  const seen = new Set<string>();
+  const add = (named: NamedPath | null) => {
+    const p = named && fileLinkPath(named.path);
+    if (p) seen.add(p);
+  };
+  const prose: string[] = [];
+  const lines = markdown.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(lines[i]!);
+    if (!open) {
+      prose.push(lines[i]!);
+      continue;
+    }
+    const fence = open[1]!;
+    const body: string[] = [];
+    let j = i + 1;
+    while (j < lines.length && !new RegExp(`^ {0,3}${fence[0]}{${fence.length},}\\s*$`).test(lines[j]!)) body.push(lines[j++]!);
+    add(fencedPath(open[2]!.trim().split(/\s+/)[0] ?? "", body.join("\n")));
+    i = j;
+  }
+  const text = prose.join("\n").replace(/(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)/g, (_m, _ticks: string, code: string) => {
+    add(codeSpanPath(code));
+    return " ";
+  });
+  for (const named of textPaths(text)) add(named);
+  return [...seen];
+}
+
+/** Where a path is shown from: the session's folder, its repository and the home folder. */
+export interface PathBases {
+  cwd?: string | null;
+  repoRoot?: string | null;
+  home?: string | null;
+}
+
+/** `path` relative to `base` when it is inside it (case-insensitive for drive paths), else null. */
+function insideOf(path: string, base: string | null | undefined): string | null {
+  const b = base?.replaceAll("\\", "/").replace(/\/+$/, "");
+  if (!b) return null;
+  const drive = /^[A-Za-z]:/.test(b);
+  const [p, root] = drive ? [path.toLowerCase(), b.toLowerCase()] : [path, b];
+  if (!p.startsWith(`${root}/`)) return null;
+  const rest = path.slice(b.length + 1);
+  return rest && rest !== "/" ? rest : null;
+}
+
+/**
+ * How a path chip reads: relative to the session's folder, else to its
+ * repository, else `~/…` in the home folder, else in full. Always forward
+ * slashes. Relative and `~` paths read as written.
+ */
+export function displayPath(path: string, bases: PathBases = {}): string {
+  const p = path.replaceAll("\\", "/");
+  if (!isAbsoluteFilePath(p) || p === "~" || p.startsWith("~/")) return p;
+  const rel = insideOf(p, bases.cwd) ?? insideOf(p, bases.repoRoot);
+  if (rel) return rel;
+  const inHome = insideOf(p, bases.home);
+  return inHome ? `~/${inHome}` : p;
+}
+
 /**
  * The opaque name a referenced file goes by in `/files/<sessionId>/<ref>`:
  * the first 32 hex digits of SHA-256 of its normalised path. The daemon

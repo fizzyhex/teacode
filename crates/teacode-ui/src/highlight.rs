@@ -7,7 +7,7 @@
 //! - `queries/<lang>.scm`: highlight queries (scripts/sync-highlight-queries.ts);
 //! - `palette.json`: which capture names map to which kind, and its colour.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::{rgb, Rgba};
@@ -32,6 +32,65 @@ struct LanguagesFile {
 #[derive(Deserialize)]
 struct LanguageEntry {
     aliases: Vec<String>,
+    #[serde(default)]
+    fallback: Option<FallbackSpec>,
+}
+
+/// languages.json `fallback`: a small keyword tokeniser for languages the
+/// desktop has no Tree-sitter grammar for (the phone app uses the same one).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FallbackSpec {
+    #[serde(default)]
+    keywords: String,
+    #[serde(default)]
+    constants: String,
+    #[serde(default)]
+    types: String,
+    #[serde(default)]
+    line_comment: Option<String>,
+    #[serde(default)]
+    block_comment: bool,
+    #[serde(default)]
+    quotes: String,
+    #[serde(default)]
+    case_insensitive: bool,
+    #[serde(default = "default_true")]
+    backslash_escapes: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+struct Fallback {
+    keywords: HashSet<String>,
+    constants: HashSet<String>,
+    types: HashSet<String>,
+    line_comment: Option<String>,
+    block_comment: bool,
+    quotes: Vec<char>,
+    case_insensitive: bool,
+    backslash_escapes: bool,
+}
+
+impl Fallback {
+    fn new(f: FallbackSpec) -> Self {
+        let ci = f.case_insensitive;
+        let set = |s: &str| -> HashSet<String> {
+            s.split_whitespace().map(|w| if ci { w.to_ascii_lowercase() } else { w.to_string() }).collect()
+        };
+        Fallback {
+            keywords: set(&f.keywords),
+            constants: set(&f.constants),
+            types: set(&f.types),
+            line_comment: f.line_comment.filter(|c| !c.is_empty()),
+            block_comment: f.block_comment,
+            quotes: f.quotes.chars().collect(),
+            case_insensitive: ci,
+            backslash_escapes: f.backslash_escapes,
+        }
+    }
 }
 
 struct Palette {
@@ -65,21 +124,34 @@ fn palette() -> &'static Palette {
     })
 }
 
-fn aliases() -> &'static HashMap<String, &'static str> {
-    static A: OnceLock<HashMap<String, &'static str>> = OnceLock::new();
-    A.get_or_init(|| {
+struct Languages {
+    aliases: HashMap<String, &'static str>,
+    fallbacks: HashMap<&'static str, Fallback>,
+}
+
+fn languages() -> &'static Languages {
+    static L: OnceLock<Languages> = OnceLock::new();
+    L.get_or_init(|| {
         let file: LanguagesFile =
             serde_json::from_str(include_str!("../../../assets/highlight/languages.json")).expect("languages.json");
-        let mut out = HashMap::new();
+        let mut aliases = HashMap::new();
+        let mut fallbacks = HashMap::new();
         for (name, entry) in file.languages {
             let name: &'static str = Box::leak(name.into_boxed_str());
-            out.insert(name.to_string(), name);
+            aliases.insert(name.to_string(), name);
             for a in entry.aliases {
-                out.insert(a, name);
+                aliases.insert(a, name);
+            }
+            if let Some(f) = entry.fallback {
+                fallbacks.insert(name, Fallback::new(f));
             }
         }
-        out
+        Languages { aliases, fallbacks }
     })
+}
+
+fn aliases() -> &'static HashMap<String, &'static str> {
+    &languages().aliases
 }
 
 /// The language a fence's info string asks for (`py`, `ZSH title=x`, `rust,ignore`), if we highlight it.
@@ -92,7 +164,9 @@ pub fn canonical_lang(info: &str) -> Option<&'static str> {
     aliases().get(&lower).copied()
 }
 
-/// The grammar and query of a canonical language name.
+/// The grammar and query of a canonical language name. Languages marked
+/// `"desktop": false` in languages.json (SQL, C#: large native parsers) have
+/// none here and use their keyword `fallback` instead.
 fn grammar(lang: &str) -> Option<(tree_sitter::Language, &'static str)> {
     macro_rules! q {
         ($f:literal) => {
@@ -103,7 +177,6 @@ fn grammar(lang: &str) -> Option<(tree_sitter::Language, &'static str)> {
         "bash" => (tree_sitter_bash::LANGUAGE.into(), q!("bash")),
         "c" => (tree_sitter_c::LANGUAGE.into(), q!("c")),
         "cpp" => (tree_sitter_cpp::LANGUAGE.into(), q!("cpp")),
-        "c_sharp" => (tree_sitter_c_sharp::LANGUAGE.into(), q!("c_sharp")),
         "css" => (tree_sitter_css::LANGUAGE.into(), q!("css")),
         "diff" => (tree_sitter_diff::LANGUAGE.into(), q!("diff")),
         "go" => (tree_sitter_go::LANGUAGE.into(), q!("go")),
@@ -117,7 +190,6 @@ fn grammar(lang: &str) -> Option<(tree_sitter::Language, &'static str)> {
         "powershell" => (tree_sitter_powershell::LANGUAGE.into(), q!("powershell")),
         "python" => (tree_sitter_python::LANGUAGE.into(), q!("python")),
         "rust" => (tree_sitter_rust::LANGUAGE.into(), q!("rust")),
-        "sql" => (tree_sitter_sequel::LANGUAGE.into(), q!("sql")),
         "toml" => (tree_sitter_toml_ng::LANGUAGE.into(), q!("toml")),
         "tsx" => (tree_sitter_typescript::LANGUAGE_TSX.into(), q!("tsx")),
         "typescript" => (tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(), q!("typescript")),
@@ -176,11 +248,98 @@ fn plain_lines(code: &str) -> Vec<Vec<HighlightSpan>> {
         .collect()
 }
 
+/// Appends `text` (which may span lines) to `lines` with highlight `idx`.
+fn push_span(lines: &mut Vec<Vec<HighlightSpan>>, idx: Option<usize>, text: &str) {
+    let mut parts = text.split('\n').peekable();
+    while let Some(part) = parts.next() {
+        let part = part.trim_end_matches('\r');
+        if !part.is_empty() {
+            let line = lines.last_mut().expect("at least one line");
+            match line.last_mut() {
+                Some(last) if last.highlight_idx == idx => last.text.push_str(part),
+                _ => line.push(HighlightSpan { text: part.to_string(), highlight_idx: idx }),
+            }
+        }
+        if parts.peek().is_some() {
+            lines.push(Vec::new());
+        }
+    }
+}
+
+/// The highlight index of a palette kind (`keyword` → a capture name of that kind).
+fn index_of_kind(kind: &str) -> Option<usize> {
+    palette().kinds.iter().position(|k| k == kind)
+}
+
+/// Byte length of a quoted string starting at `rest[0]` (unterminated: the rest).
+fn string_len(spec: &Fallback, rest: &str, quote: char) -> usize {
+    let mut chars = rest.char_indices().skip(1);
+    while let Some((j, ch)) = chars.next() {
+        if spec.backslash_escapes && ch == '\\' {
+            chars.next();
+        } else if ch == quote {
+            return j + ch.len_utf8();
+        }
+    }
+    rest.len()
+}
+
+/// The keyword tokeniser of a language with no grammar here (languages.json
+/// `fallback`); mirrors `tokenize` in packages/pwa/src/lib/highlight.ts.
+fn fallback_lines(spec: &Fallback, code: &str) -> Vec<Vec<HighlightSpan>> {
+    let mut lines: Vec<Vec<HighlightSpan>> = vec![Vec::new()];
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut i = 0;
+    while i < code.len() {
+        let rest = &code[i..];
+        let c = rest.chars().next().expect("non-empty");
+        let after_word = code[..i].chars().next_back().is_some_and(is_word);
+        let (kind, len) = if spec.line_comment.as_deref().is_some_and(|lc| rest.starts_with(lc)) {
+            (Some("comment"), rest.find('\n').unwrap_or(rest.len()))
+        } else if spec.block_comment && rest.starts_with("/*") {
+            (Some("comment"), rest[2..].find("*/").map_or(rest.len(), |e| e + 4))
+        } else if spec.quotes.contains(&c) {
+            (Some("string"), string_len(spec, rest, c))
+        } else if c.is_ascii_digit() && !after_word {
+            (Some("number"), rest.find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '.' || ch == '_')).unwrap_or(rest.len()))
+        } else if (c.is_alphabetic() || c == '_') && !after_word {
+            let end = rest.char_indices().find(|&(_, ch)| !is_word(ch)).map_or(rest.len(), |(e, _)| e);
+            let word = &rest[..end];
+            let key = if spec.case_insensitive { word.to_ascii_lowercase() } else { word.to_string() };
+            let kind = if spec.keywords.contains(&key) {
+                Some("keyword")
+            } else if spec.constants.contains(&key) {
+                Some("number")
+            } else if spec.types.contains(&key) {
+                Some("type")
+            } else if rest[end..].trim_start().starts_with('(') {
+                Some("function")
+            } else {
+                None
+            };
+            (kind, end)
+        } else if c.is_ascii_punctuation() {
+            (Some("punct"), 1)
+        } else {
+            (None, c.len_utf8())
+        };
+        push_span(&mut lines, kind.and_then(index_of_kind), &rest[..len]);
+        i += len;
+    }
+    lines
+}
+
 /// Highlights code into lines of coloured spans. Unknown languages, failed
 /// parses and code over [`MAX_HIGHLIGHT_BYTES`] come back as plain lines.
 pub fn highlight_code(lang: &str, code: &str) -> Vec<Vec<HighlightSpan>> {
-    let Some(cfg) = canonical_lang(lang).filter(|_| code.len() <= MAX_HIGHLIGHT_BYTES).and_then(config) else {
+    let Some(name) = canonical_lang(lang).filter(|_| code.len() <= MAX_HIGHLIGHT_BYTES) else {
         return plain_lines(code);
+    };
+    let Some(cfg) = config(name) else {
+        return match languages().fallbacks.get(name) {
+            Some(spec) => fallback_lines(spec, code),
+            None => plain_lines(code),
+        };
     };
 
     let mut highlighter = Highlighter::new();
@@ -198,24 +357,7 @@ pub fn highlight_code(lang: &str, code: &str) -> Vec<Vec<HighlightSpan>> {
             HighlightEvent::HighlightEnd => {
                 stack.pop();
             }
-            HighlightEvent::Source { start, end } => {
-                let slice = &code[start..end];
-                let current_hl = stack.last().copied();
-                let mut parts = slice.split('\n').peekable();
-                while let Some(part) = parts.next() {
-                    let part = part.trim_end_matches('\r');
-                    if !part.is_empty() {
-                        let line = lines.last_mut().unwrap();
-                        match line.last_mut() {
-                            Some(last) if last.highlight_idx == current_hl => last.text.push_str(part),
-                            _ => line.push(HighlightSpan { text: part.to_string(), highlight_idx: current_hl }),
-                        }
-                    }
-                    if parts.peek().is_some() {
-                        lines.push(Vec::new());
-                    }
-                }
-            }
+            HighlightEvent::Source { start, end } => push_span(&mut lines, stack.last().copied(), &code[start..end]),
         }
     }
 
@@ -307,7 +449,6 @@ mod tests {
             ("bash", "echo \"hi\" # note"),
             ("c", "int main(void) { return 0; }"),
             ("cpp", "class A { public: int x = 1; };"),
-            ("c_sharp", "public class A { int X() { return 1; } }"),
             ("css", ".a { color: red; }"),
             ("diff", "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new"),
             ("go", "package main\nfunc main() { return }"),
@@ -321,7 +462,6 @@ mod tests {
             ("powershell", "$x = Get-Item \"a\""),
             ("python", "def f():\n    return 'x'"),
             ("rust", "fn main() { let x = 42; }"),
-            ("sql", "SELECT a FROM t WHERE b = 1;"),
             ("toml", "[a]\nb = \"c\""),
             ("tsx", "const A = () => <div />;"),
             ("typescript", "const x: number = 1;"),
@@ -332,6 +472,42 @@ mod tests {
             let spans = kinds(lang, code);
             assert!(spans.iter().any(|(_, k)| k.is_some()), "{lang}: nothing highlighted in {spans:?}");
         }
+    }
+
+    /// Every language either has a grammar here or a keyword fallback, never neither.
+    #[test]
+    fn grammarless_languages_use_the_keyword_fallback() {
+        let raw: serde_json::Value =
+            serde_json::from_str(include_str!("../../../assets/highlight/languages.json")).unwrap();
+        for (name, entry) in raw["languages"].as_object().unwrap() {
+            let desktop = entry.get("desktop").and_then(|v| v.as_bool()).unwrap_or(true);
+            assert_eq!(grammar(name).is_some(), desktop, "{name}: `desktop` and grammar() disagree");
+            if !desktop {
+                assert!(languages().fallbacks.contains_key(name.as_str()), "{name}: no fallback");
+            }
+        }
+
+        let sql = kinds("sql", "select name, 'it''s' -- why\nFROM users WHERE id = 42 AND count(x) IS NULL;");
+        assert_eq!(kind_of(&sql, "select"), Some("keyword"), "{sql:?}");
+        assert_eq!(kind_of(&sql, "FROM"), Some("keyword"));
+        assert_eq!(kind_of(&sql, "'it''s'"), Some("string"));
+        assert_eq!(kind_of(&sql, "-- why"), Some("comment"));
+        assert_eq!(kind_of(&sql, "42"), Some("number"));
+        assert_eq!(kind_of(&sql, "count"), Some("function"));
+        assert_eq!(kind_of(&sql, "NULL"), Some("number"));
+        assert_eq!(kind_of(&sql, "users"), None);
+
+        let cs = kinds("cs", "public class A { string X() => \"a\\\"b\"; } // done");
+        assert_eq!(kind_of(&cs, "public"), Some("keyword"), "{cs:?}");
+        assert_eq!(kind_of(&cs, "string"), Some("type"));
+        assert_eq!(kind_of(&cs, "\"a\\\"b\""), Some("string"));
+        assert_eq!(kind_of(&cs, "// done"), Some("comment"));
+
+        // Text survives the tokeniser exactly.
+        let code = "SELECT 1;\r\n/* multi\nline */ SELECT 'x";
+        let joined: Vec<String> =
+            highlight_code("sql", code).iter().map(|l| l.iter().map(|s| s.text.as_str()).collect()).collect();
+        assert_eq!(joined.join("\n"), code.replace('\r', ""));
     }
 
     #[test]

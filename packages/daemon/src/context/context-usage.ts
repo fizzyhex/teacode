@@ -100,10 +100,14 @@ export interface ContextUsageInput {
   tools?: ToolDefinition[];
 }
 
+/** What teacode sends as-is each turn: measured, never stretched to fit the provider's total. */
+const FIXED_KEYS: readonly ContextCategoryKey[] = ["system", "tools", "skills"];
+
 /**
  * What fills a session's context, by kind. Every figure starts as characters
- * / 4; when the provider measured the context, they're scaled to match its
- * total. Vendor agents' own prompt and tools are invisible to teacode: what
+ * / 4; when the provider measured the context, the conversation kinds are
+ * scaled (together) so the total matches, while the system prompt, tools and
+ * skills/notes keep their measured size. Vendor agents' own prompt and tools are invisible to teacode: what
  * the measurement leaves over goes to "other", and the split is approximate.
  */
 export function computeContextUsage(input: ContextUsageInput): ContextUsage {
@@ -169,12 +173,20 @@ export function computeContextUsage(input: ContextUsageInput): ContextUsage {
   const measured = currentContextSize(entries, vendor);
   const window = measured.window ?? input.model?.contextWindow ?? 128_000;
   let used = estimated;
-  let scale = 1;
+  // How much each kind is stretched to match the measurement. Fixed parts are
+  // text teacode sends verbatim, so their size is known; only the conversation
+  // (where tokenisation, images and tool output make chars/4 rough) moves.
+  const scale = { fixed: 1, conversation: 1 };
   if (measured.source === "provider") {
     used = measured.tokens;
+    const fixed = FIXED_KEYS.reduce((n, k) => n + (cats.get(k) ?? 0), 0);
+    const conversation = estimated - fixed;
     if (vendor && used > estimated) add("other", used - estimated);
-    else if (estimated > 0) scale = used / estimated;
+    else if (conversation > 0 && used >= fixed) scale.conversation = (used - fixed) / conversation;
+    // Nothing to absorb the difference, or the measurement is below even the fixed parts.
+    else if (estimated > 0) scale.fixed = scale.conversation = used / estimated;
   }
+  const scaleOf = (k: ContextCategoryKey) => (k === "other" ? 1 : FIXED_KEYS.includes(k) ? scale.fixed : scale.conversation);
 
   const order: ContextCategoryKey[] = [
     "system",
@@ -190,11 +202,11 @@ export function computeContextUsage(input: ContextUsageInput): ContextUsage {
   ];
   const categories = order
     .filter((k) => (cats.get(k) ?? 0) > 0)
-    .map((k) => ({ key: k, label: CONTEXT_LABELS[k], tokens: Math.round((cats.get(k) ?? 0) * (k === "other" ? 1 : scale)) }));
+    .map((k) => ({ key: k, label: CONTEXT_LABELS[k], tokens: Math.round((cats.get(k) ?? 0) * scaleOf(k)) }));
   const topTools = [...byTool.entries()]
     .sort((a, b) => b[1] - a[1])
     .slice(0, 4)
-    .map(([name, n]) => ({ name, tokens: Math.round(n * scale) }));
+    .map(([name, n]) => ({ name, tokens: Math.round(n * scale.conversation) }));
 
   const policy = input.model ? autoCompactPolicy(input.model, measured.window) : null;
   return {

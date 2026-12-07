@@ -39,6 +39,26 @@ describe("languages", () => {
     expect(canonicalLang("")).toBeNull();
   });
 
+  test("SQL and C# use the shared keyword fallback (as the desktop does)", () => {
+    const kindOf = (toks: Array<[string | null, string]>, text: string) => toks.find(([, t]) => t.trim() === text)?.[0] ?? null;
+    const code = "select name, 'it''s' -- why\nFROM users WHERE id = 42 AND count(x) IS NULL;";
+    const sql = tokensNow("sql", code);
+    expect(sql.map(([, t]) => t).join("")).toBe(code);
+    expect(kindOf(sql, "select")).toBe("keyword");
+    expect(kindOf(sql, "FROM")).toBe("keyword");
+    expect(kindOf(sql, "'it''s'")).toBe("string");
+    expect(kindOf(sql, "-- why")).toBe("comment");
+    expect(kindOf(sql, "42")).toBe("number");
+    expect(kindOf(sql, "count")).toBe("function");
+    expect(kindOf(sql, "NULL")).toBe("number");
+    expect(kindOf(sql, "users")).toBeNull();
+    const cs = tokensNow("cs", 'public class A { string X() => "a\\"b"; } // done');
+    expect(kindOf(cs, "public")).toBe("keyword");
+    expect(kindOf(cs, "string")).toBe("type");
+    expect(kindOf(cs, '"a\\"b"')).toBe("string");
+    expect(kindOf(cs, "// done")).toBe("comment");
+  });
+
   test("names a capture's colour by its most specific palette entry", () => {
     expect(kindForCapture("keyword")).toBe("keyword");
     expect(kindForCapture("keyword.function")).toBe("keyword");

@@ -50,7 +50,6 @@ const LANGS: Record<string, string[]> = {
   bash: ["tree-sitter-bash:queries/highlights.scm"],
   c: ["tree-sitter-c:queries/highlights.scm"],
   cpp: ["tree-sitter-c:queries/highlights.scm", "tree-sitter-cpp:queries/highlights.scm"],
-  c_sharp: ["tree-sitter-c-sharp:queries/highlights.scm"],
   css: ["tree-sitter-css:queries/highlights.scm"],
   diff: ["tree-sitter-diff:queries/highlights.scm"],
   go: ["tree-sitter-go:queries/highlights.scm"],
@@ -68,7 +67,6 @@ const LANGS: Record<string, string[]> = {
   powershell: ["tree-sitter-powershell:queries/highlights.scm"],
   python: ["tree-sitter-python:queries/highlights.scm"],
   rust: ["tree-sitter-rust:queries/highlights.scm"],
-  sql: ["tree-sitter-sequel:queries/highlights.scm"],
   toml: ["tree-sitter-toml-ng:queries/highlights.scm"],
   typescript: [
     "tree-sitter-javascript:queries/highlights.scm",

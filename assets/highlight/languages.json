@@ -3,13 +3,28 @@
     "The languages code blocks are highlighted in, on the desktop and the phone app alike.",
     "A fence's info string (```py title=x) is matched by its first word, lowercased, against",
     "`aliases`. `query` is queries/<query>.scm; `wasm` is the phone app's grammar",
-    "(packages/pwa/grammars.ts), null where none is published (it then uses its plain fallback)."
+    "(packages/pwa/grammars.ts), null where none is shipped (it then uses its plain fallback).",
+    "`desktop: false`: no Tree-sitter grammar on either app (SQL and C# parsers are 13.5 MB and",
+    "7.4 MB native, 7.3 MB as C# wasm). Both apps colour it with `fallback` instead, a small",
+    "keyword tokeniser (highlight.rs `fallback_lines`, highlight.ts `tokenize`)."
   ],
   "languages": {
     "bash": { "aliases": ["bash", "sh", "zsh", "shell", "console", "shellsession", "terminal", "ksh", "dash"], "wasm": "tree-sitter-bash.wasm" },
     "c": { "aliases": ["c", "h"], "wasm": "tree-sitter-c.wasm" },
     "cpp": { "aliases": ["cpp", "c++", "cc", "cxx", "hpp", "hh", "hxx"], "wasm": "tree-sitter-cpp.wasm" },
-    "c_sharp": { "aliases": ["cs", "csharp", "c#"], "wasm": "tree-sitter-c_sharp.wasm" },
+    "c_sharp": {
+      "aliases": ["cs", "csharp", "c#"],
+      "wasm": null,
+      "desktop": false,
+      "fallback": {
+        "keywords": "abstract as async await base break case catch checked class const continue default delegate do else enum event explicit extern finally fixed for foreach get goto if implicit in init interface internal is lock nameof namespace new operator out override params partial private protected public readonly record ref required return sealed set sizeof stackalloc static struct switch this throw try typeof unchecked unsafe using var virtual void volatile when where while with yield",
+        "constants": "true false null",
+        "types": "bool byte char decimal double dynamic float int long nint nuint object sbyte short string uint ulong ushort",
+        "lineComment": "//",
+        "blockComment": true,
+        "quotes": "\"'"
+      }
+    },
     "css": { "aliases": ["css"], "wasm": "tree-sitter-css.wasm" },
     "diff": { "aliases": ["diff", "patch", "udiff"], "wasm": "tree-sitter-diff.wasm" },
     "go": { "aliases": ["go", "golang"], "wasm": "tree-sitter-go.wasm" },
@@ -23,7 +38,21 @@
     "powershell": { "aliases": ["powershell", "ps1", "pwsh", "ps", "psm1", "psd1"], "wasm": "tree-sitter-powershell.wasm" },
     "python": { "aliases": ["python", "py", "python3", "py3", "pyi"], "wasm": "tree-sitter-python.wasm" },
     "rust": { "aliases": ["rust", "rs"], "wasm": "tree-sitter-rust.wasm" },
-    "sql": { "aliases": ["sql", "postgres", "postgresql", "psql", "mysql", "sqlite", "plpgsql"], "wasm": null },
+    "sql": {
+      "aliases": ["sql", "postgres", "postgresql", "psql", "mysql", "sqlite", "plpgsql"],
+      "wasm": null,
+      "desktop": false,
+      "fallback": {
+        "keywords": "add all alter and any as asc begin between by case cast check column commit constraint create cross database default delete desc distinct drop else end except exists explain foreign from full group having if in index inner insert intersect into is join key left like limit not offset on or order outer over partition primary references replace returning right rollback select set table then to transaction trigger truncate union unique update using values view when where window with",
+        "constants": "null true false",
+        "types": "bigint binary bit blob boolean char date datetime decimal double float int integer interval json jsonb money numeric real serial smallint text time timestamp timestamptz uuid varchar",
+        "lineComment": "--",
+        "blockComment": true,
+        "quotes": "'\"`",
+        "caseInsensitive": true,
+        "backslashEscapes": false
+      }
+    },
     "toml": { "aliases": ["toml"], "wasm": "tree-sitter-toml.wasm" },
     "tsx": { "aliases": ["tsx"], "wasm": "tree-sitter-tsx.wasm" },
     "typescript": { "aliases": ["typescript", "ts", "mts", "cts"], "wasm": "tree-sitter-typescript.wasm" },

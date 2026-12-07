@@ -91,6 +91,7 @@ mod files;
 mod finder;
 mod git_switcher;
 mod mcp;
+mod md_blocks;
 mod mesh_demo;
 mod message_actions;
 mod providers;
@@ -607,6 +608,8 @@ enum MenuAction {
     CopyImage(PathBuf),
     OpenPathExternal(PathBuf),
     RevealInFolder(PathBuf),
+    /// Open a markdown file in a tab of its own (not tiled beside).
+    OpenDocTab(PathBuf),
     ScrollToBottom,
     NewNote,
     OpenMarkdown,
@@ -4301,9 +4304,7 @@ impl TeaCodeApp {
                         entries.push(item("Copy path", None, MenuAction::CopyText(p.to_string_lossy().into_owned(), "path")));
                     }
                     LinkAction::LinkedFile(url) => {
-                        let path = file_chips::file_link_target(url).map(|t| t.path).unwrap_or_else(|| url.clone());
-                        entries.push(item("Open file", None, MenuAction::Link(link.clone())));
-                        entries.push(item("Copy path", None, MenuAction::CopyText(path, "path")));
+                        entries.extend(self.linked_file_menu(&link, url, section.map(|s| s.id.as_str())));
                     }
                 }
             }
@@ -4332,15 +4333,17 @@ impl TeaCodeApp {
             self.active_streaming_sections().iter().find(|s| s.0 == sec_id).map(|s| s.2.clone())
         })?;
         let text = self.selection.borrow().block_text(&key)?;
+        // Flattened as drawn: a path chip's label depends on what the disk says.
+        let (cwd, section_path) = self.link_base(Some(sec_id));
+        let look = |t: &file_chips::FileTarget| Some(file_chips::look_up_file(&t.path, cwd.as_deref(), section_path.as_deref()));
         // Find the block whose flattened text matches, then index its links.
         for block in parse_markdown(&content, false) {
-            let spans = match block {
-                MdBlock::Paragraph { spans } | MdBlock::Bullet { spans } | MdBlock::Checkbox { spans, .. } => spans,
-                _ => continue,
-            };
-            let (t, _, links) = rich_from_inlines(&spans);
-            if t == text.as_ref() {
-                return links.into_iter().nth(link_ix).map(|(_, a)| a);
+            for spans in block.span_runs() {
+                let rich = rich_from_inlines_with(spans, &look);
+                let (t, links) = (rich.text, rich.links);
+                if t == text.as_ref() {
+                    return links.into_iter().nth(link_ix).map(|(_, a, _)| a);
+                }
             }
         }
         None
@@ -4424,6 +4427,9 @@ impl TeaCodeApp {
                 if let Err(err) = reveal_in_folder(&path) {
                     self.toast(format!("Could not reveal file: {err}"), true, cx);
                 }
+            }
+            MenuAction::OpenDocTab(path) => {
+                self.open_doc_path(path, false, cx);
             }
             MenuAction::ScrollToBottom => self.chat_scroll.scroll_to_bottom(),
             MenuAction::NewNote => self.new_note(cx),
@@ -6057,12 +6063,13 @@ impl TeaCodeApp {
                         .child(SelectableText::new(&self.selection, key.clone(), group, text.clone()))
                         .into_any_element()
                 }
-                MdBlock::Checkbox { line_index, checked, spans } => {
+                MdBlock::Checkbox { line_index, checked, spans, depth } => {
                     linked_spans = Some(spans);
                     let (sid, spath, line, checked) = (session_id.to_string(), section_path.to_string(), *line_index, *checked);
                     div()
                         .w_full()
                         .min_w_0()
+                        .pl(px(*depth as f32 * 22.0))
                         .flex()
                         .items_start()
                         .gap(px(9.0))
@@ -6100,27 +6107,11 @@ impl TeaCodeApp {
                         )
                         .into_any_element()
                 }
-                MdBlock::Bullet { spans } => {
+                MdBlock::ListItem { depth, marker, spans } => {
                     linked_spans = Some(spans);
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .items_start()
-                        .gap(px(9.0))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .w(px(16.0))
-                                .h(px(21.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(div().size(px(5.0)).rounded_full().bg(colors::TEXT_SECONDARY())),
-                        )
-                        .child(div().flex_1().min_w_0().child(self.rich_text(key.clone(), group, spans, cx)))
-                        .into_any_element()
+                    self.render_list_item(key.clone(), group, *depth, *marker, spans, cx)
                 }
+                MdBlock::Table { align, header, rows } => self.render_md_table(key.clone(), group, align, header, rows, cx),
                 MdBlock::CodeBlock { lang, code } => self.render_code_block(session_id, key.clone(), group, lang, code, cx),
                 MdBlock::Mermaid { code } => self.render_mermaid_block(session_id, key.clone(), group, code, cx),
                 MdBlock::Visual { spec } => self.render_visual_block(session_id, section_path, key.clone(), group, spec, cx),
@@ -8577,16 +8568,21 @@ impl TeaCodeApp {
         let is_skill = Self::is_skill_tool(t);
         let kind_icon = if is_skill { Icon::BookOpen } else { Self::tool_icon(&t.tool) };
         let status_badge = tool_status_badge(t);
-        let live_full = self.live_sessions.get(session_id).and_then(|l| l.tool_outputs.get(&t.id)).cloned();
+        // Streamed output while this client watched; otherwise what the daemon kept (reloads).
+        let live_full = self
+            .live_sessions
+            .get(session_id)
+            .and_then(|l| l.tool_outputs.get(&t.id))
+            .cloned()
+            .or_else(|| t.output.clone());
         let live_output = if t.diff.is_some()
             || !children.is_empty()
             || matches!(t.status, ToolRunStatus::Interrupted | ToolRunStatus::Backgrounded)
         {
             None
         } else {
-            self.live_sessions
-                .get(session_id)
-                .and_then(|l| l.tool_outputs.get(&t.id))
+            live_full
+                .as_deref()
                 .map(|s| {
                     let lines: Vec<&str> = s.trim_end().lines().collect();
                     let start = lines.len().saturating_sub(4);
@@ -13649,15 +13645,15 @@ fn flatten_inlines(
                 if let Some(target) = file_chips::file_link_target(url) {
                     let look = files(&target);
                     let muted = look.as_ref().is_some_and(|l| !l.exists);
-                    let (name, suffix) = file_chips::chip_label(label, &target);
-                    let icon = if look.as_ref().is_some_and(|l| l.dir) {
+                    let (name, suffix) = file_chips::chip_label(label, &target, look.as_ref().map(|l| l.display.as_str()));
+                    let icon = if look.as_ref().is_some_and(|l| l.dir) || (look.is_none() && target.path.ends_with(['/', '\\'])) {
                         Icon::Folder
                     } else if file_chips::is_image_name(&target.path) {
                         Icon::Image
                     } else {
                         Icon::File
                     };
-                    let full = look.map(|l| l.path.to_string_lossy().into_owned()).unwrap_or_else(|| target.path.clone());
+                    let full = look.map(|l| l.full).unwrap_or_else(|| target.path.clone());
                     let mut c = chip(icon, colors::ACCENT_AMBER(), &name, false, bold, LinkAction::LinkedFile(url.clone()));
                     c.suffix = suffix.as_deref();
                     c.muted = muted;
@@ -13750,6 +13746,8 @@ fn runnable_codeblock_shell(lang: &str) -> Option<&'static str> {
 fn collect_linked_image_urls(spans: &[InlineSpan], out: &mut Vec<(String, String)>) {
     for span in spans {
         match span {
+            // A path merely named in code is a chip, not a picture to show (as on the PWA).
+            InlineSpan::WebLink { label, url } if crate::markdown::code_span_path(label).as_deref() == Some(url.as_str()) => {}
             InlineSpan::WebLink { label, url } => {
                 out.push((label.clone(), url.clone()));
             }
@@ -14812,6 +14810,7 @@ mod tests {
             line_range: None,
             detail: None,
             exit_code: Some(0),
+            output: None,
             started_at: "2026-01-01T00:00:00Z".into(),
             finished_at: None,
         };

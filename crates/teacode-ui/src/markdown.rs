@@ -62,11 +62,30 @@ fn match_tab_id_at(input: &str, start: usize) -> Option<usize> {
     }
 }
 
+/// What starts a list item: a bullet, or its number in an ordered list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListMarker {
+    Bullet,
+    Number(u64),
+}
+
+/// A table column's alignment, from its delimiter cell (`:--`, `:-:`, `--:`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableAlign {
+    None,
+    Left,
+    Center,
+    Right,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MdBlock {
     Heading { level: u8, text: String },
-    Checkbox { line_index: usize, checked: bool, spans: Vec<InlineSpan> },
-    Bullet { spans: Vec<InlineSpan> },
+    /// `depth`: 0 for a top-level item, 1 inside another item, and so on.
+    Checkbox { line_index: usize, checked: bool, spans: Vec<InlineSpan>, depth: u8 },
+    ListItem { depth: u8, marker: ListMarker, spans: Vec<InlineSpan> },
+    /// A GFM pipe table; every row has as many cells as `header`.
+    Table { align: Vec<TableAlign>, header: Vec<Vec<InlineSpan>>, rows: Vec<Vec<Vec<InlineSpan>>> },
     CodeBlock { lang: String, code: String },
     /// A ```mermaid fence: drawn as a diagram (see crate::mermaid).
     Mermaid { code: String },
@@ -140,6 +159,9 @@ fn collect_blocks(node: Node, src: &str, is_streaming: bool, out: &mut Vec<MdBlo
                     out.push(MdBlock::Visual { spec: code });
                 } else if crate::mermaid::is_mermaid_fence(&lang) {
                     out.push(MdBlock::Mermaid { code });
+                } else if let Some(url) = fenced_path(&lang, &code) {
+                    // A fence holding just a path reads as its chip.
+                    out.push(MdBlock::Paragraph { spans: vec![InlineSpan::WebLink { label: code.trim().to_string(), url }] });
                 } else {
                     out.push(MdBlock::CodeBlock { lang, code });
                 }
@@ -161,39 +183,8 @@ fn collect_blocks(node: Node, src: &str, is_streaming: bool, out: &mut Vec<MdBlo
                     });
                 }
             }
-            "list" => {
-                let mut lc = child.walk();
-                let items: Vec<Node> = child.children(&mut lc).collect();
-                let item_total = items.len();
-                for (i_idx, item) in items.into_iter().enumerate() {
-                    if item.kind() != "list_item" {
-                        continue;
-                    }
-                    let item_is_last = is_last && (i_idx + 1 == item_total);
-                    let mut checkbox: Option<bool> = None;
-                    let mut text_parts = Vec::new();
-                    let mut ic = item.walk();
-                    for sub in item.children(&mut ic) {
-                        match sub.kind() {
-                            "task_list_marker_unchecked" => checkbox = Some(false),
-                            "task_list_marker_checked" => checkbox = Some(true),
-                            "paragraph" => text_parts.push(node_text(sub, src).trim().to_string()),
-                            _ => {}
-                        }
-                    }
-                    let joined = text_parts.join(" ");
-                    let spans = parse_inlines(&joined, is_streaming && item_is_last);
-                    if let Some(checked) = checkbox {
-                        out.push(MdBlock::Checkbox {
-                            line_index: item.start_position().row,
-                            checked,
-                            spans,
-                        });
-                    } else if !spans.is_empty() {
-                        out.push(MdBlock::Bullet { spans });
-                    }
-                }
-            }
+            "list" => collect_list(child, src, is_streaming && is_last, 0, out),
+            "pipe_table" => out.push(parse_table(child, src)),
             "paragraph" => {
                 let raw = node_text(child, src).trim();
                 if raw.is_empty() {
@@ -216,6 +207,118 @@ fn collect_blocks(node: Node, src: &str, is_streaming: bool, out: &mut Vec<MdBlo
                     out.push(MdBlock::StreamingPending);
                 }
             }
+        }
+    }
+}
+
+/// The number of an ordered list marker (`3.`, `12)`), if it is one.
+fn marker_number(text: &str) -> Option<u64> {
+    let digits = text.trim().trim_end_matches(['.', ')']);
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then(|| digits.parse().ok()).flatten()
+}
+
+/// A list's items, in order, with nested lists right after their parent item.
+/// Ordered lists count up from their first number, as GFM renders them.
+fn collect_list(list: Node, src: &str, streaming_tail: bool, depth: u8, out: &mut Vec<MdBlock>) {
+    let mut lc = list.walk();
+    let items: Vec<Node> = list.children(&mut lc).filter(|n| n.kind() == "list_item").collect();
+    let total = items.len();
+    let mut next_number: Option<u64> = None;
+    for (i, item) in items.into_iter().enumerate() {
+        let item_is_last = streaming_tail && i + 1 == total;
+        let mut checkbox: Option<bool> = None;
+        let mut marker = ListMarker::Bullet;
+        let mut text_parts = Vec::new();
+        let mut nested = Vec::new();
+        let mut ic = item.walk();
+        for sub in item.children(&mut ic) {
+            match sub.kind() {
+                "task_list_marker_unchecked" => checkbox = Some(false),
+                "task_list_marker_checked" => checkbox = Some(true),
+                "list_marker_dot" | "list_marker_parenthesis" => {
+                    if let Some(n) = marker_number(node_text(sub, src)) {
+                        let n = *next_number.get_or_insert(n);
+                        marker = ListMarker::Number(n);
+                        next_number = Some(n.saturating_add(1));
+                    }
+                }
+                "paragraph" => text_parts.push(node_text(sub, src).trim().to_string()),
+                "list" => nested.push(sub),
+                _ => {}
+            }
+        }
+        let joined = text_parts.join(" ");
+        let spans = parse_inlines(&joined, item_is_last && nested.is_empty());
+        if let Some(checked) = checkbox {
+            out.push(MdBlock::Checkbox { line_index: item.start_position().row, checked, spans, depth });
+        } else if !spans.is_empty() || !nested.is_empty() {
+            out.push(MdBlock::ListItem { depth, marker, spans });
+        }
+        let nested_total = nested.len();
+        for (j, sub) in nested.into_iter().enumerate() {
+            collect_list(sub, src, item_is_last && j + 1 == nested_total, depth.saturating_add(1), out);
+        }
+    }
+}
+
+/// A `pipe_table` node as a [`MdBlock::Table`].
+fn parse_table(table: Node, src: &str) -> MdBlock {
+    let cells = |row: Node| -> Vec<Vec<InlineSpan>> {
+        let mut c = row.walk();
+        row.children(&mut c)
+            .filter(|n| n.kind() == "pipe_table_cell")
+            .map(|cell| parse_inlines(&node_text(cell, src).trim().replace("\\|", "|"), false))
+            .collect()
+    };
+    let mut header = Vec::new();
+    let mut align = Vec::new();
+    let mut rows = Vec::new();
+    let mut tc = table.walk();
+    for part in table.children(&mut tc) {
+        match part.kind() {
+            "pipe_table_header" => header = cells(part),
+            "pipe_table_delimiter_row" => {
+                let mut dc = part.walk();
+                align = part
+                    .children(&mut dc)
+                    .filter(|n| n.kind() == "pipe_table_delimiter_cell")
+                    .map(|cell| {
+                        let mut k = cell.walk();
+                        let kinds: Vec<&str> = cell.children(&mut k).map(|n| n.kind()).collect();
+                        match (kinds.contains(&"pipe_table_align_left"), kinds.contains(&"pipe_table_align_right")) {
+                            (true, true) => TableAlign::Center,
+                            (true, false) => TableAlign::Left,
+                            (false, true) => TableAlign::Right,
+                            (false, false) => TableAlign::None,
+                        }
+                    })
+                    .collect();
+            }
+            "pipe_table_row" => rows.push(cells(part)),
+            _ => {}
+        }
+    }
+    let width = header.len().max(1);
+    header.resize(width, Vec::new());
+    align.resize(width, TableAlign::None);
+    for row in &mut rows {
+        row.resize(width, Vec::new());
+    }
+    MdBlock::Table { align, header, rows }
+}
+
+impl MdBlock {
+    /// Every run of inline text in the block (a table has one per cell), for
+    /// finding links under the pointer.
+    pub fn span_runs(&self) -> Vec<&[InlineSpan]> {
+        match self {
+            MdBlock::Paragraph { spans } | MdBlock::ListItem { spans, .. } | MdBlock::Checkbox { spans, .. } => {
+                vec![spans.as_slice()]
+            }
+            MdBlock::Table { header, rows, .. } => {
+                header.iter().chain(rows.iter().flatten()).map(Vec::as_slice).collect()
+            }
+            _ => Vec::new(),
         }
     }
 }
@@ -437,6 +540,8 @@ pub fn parse_inlines(input: &str, is_streaming_tail: bool) -> Vec<InlineSpan> {
                         label: code.to_string(),
                         tab_id: code.to_string(),
                     });
+                } else if let Some(url) = code_span_path(code) {
+                    spans.push(InlineSpan::WebLink { label: code.trim().to_string(), url });
                 } else {
                     spans.push(InlineSpan::Code(code.to_string()));
                 }
@@ -495,10 +600,147 @@ pub fn parse_inlines(input: &str, is_streaming_tail: bool) -> Vec<InlineSpan> {
     spans
 }
 
+// ---------------------------------------------------------------------------
+// Paths named without a link (mirrors packages/protocol/src/file-links.ts
+// `codeSpanPath`, `fencedPath`, `textPaths`; keep the two in step)
+// ---------------------------------------------------------------------------
+
+/// First segments that make a POSIX path without an extension unambiguous (`/etc/hosts`).
+const POSIX_ROOTS: &[&str] = &[
+    "Applications", "Library", "Users", "Volumes", "bin", "dev", "etc", "home", "lib", "mnt", "nix",
+    "opt", "private", "proc", "root", "sbin", "srv", "sys", "tmp", "usr", "var", "workspace", "workspaces",
+];
+
+/// A file name with an extension (`app.rs`, `.eslintrc.json`) or a dotfile (`.env`).
+fn has_extension(name: &str) -> bool {
+    let word = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if let Some((stem, ext)) = name.rsplit_once('.') {
+        let ext_ok = (1..=12).contains(&ext.len()) && ext.as_bytes()[0].is_ascii_alphabetic() && word(ext);
+        if ext_ok && !stem.is_empty() {
+            return stem.bytes().any(|b| b != b'.');
+        }
+    }
+    name.len() > 1 && name.starts_with('.') && name.as_bytes()[1].is_ascii_alphabetic() && word(&name[1..])
+}
+
+fn base_name(p: &str) -> &str {
+    p.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(p)
+}
+
+/// `app.rs:12`, `app.rs:12-40`, `app.rs:12:4`, `app.rs#L12-L40` → the path and its lines.
+fn split_line_suffix(t: &str) -> (&str, Option<(u32, u32)>) {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let parsed = (|| {
+        if let Some((head, frag)) = t.rsplit_once('#') {
+            let frag = frag.strip_prefix(['L', 'l'])?;
+            let (a, b) = frag.split_once('-').map(|(a, b)| (a, b.trim_start_matches(['L', 'l']))).unwrap_or((frag, frag));
+            return (digits(a) && digits(b)).then_some((head, a, b));
+        }
+        let drive = t.len() > 2 && t.as_bytes()[0].is_ascii_alphabetic() && t.as_bytes()[1] == b':';
+        let skip = if drive { 2 } else { 0 };
+        let colon = skip + t[skip..].find(':')?;
+        let (head, tail) = (&t[..colon], &t[colon + 1..]);
+        let range = match tail.split_once(':') {
+            Some((range, col)) if digits(col) => range,
+            Some(_) => return None,
+            None => tail,
+        };
+        let (a, b) = range.split_once('-').unwrap_or((range, range));
+        (digits(a) && digits(b)).then_some((head, a, b))
+    })();
+    if let Some((head, a, b)) = parsed {
+        if has_extension(base_name(head)) {
+            if let (Ok(a), Ok(b)) = (a.parse::<u32>(), b.parse::<u32>()) {
+                if a > 0 {
+                    return (head, Some((a, b.max(a))));
+                }
+            }
+        }
+    }
+    (t, None)
+}
+
+/// Whether a forward-slash string reads as a path and nothing else.
+fn path_shape(p: &str) -> bool {
+    let b = p.as_bytes();
+    let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/';
+    let home = p == "~" || p.starts_with("~/");
+    if (if drive { &p[2..] } else { p }).contains(':') || p.contains("//") {
+        return false;
+    }
+    // Drive and home paths are unambiguous, spaces and all.
+    if drive || home {
+        return true;
+    }
+    if p.starts_with('~') {
+        return false;
+    }
+    let segs: Vec<&str> = p.split('/').filter(|s| !s.is_empty()).collect();
+    let last = segs.last().copied().unwrap_or("");
+    if p.starts_with('/') {
+        let known = segs.first().is_some_and(|s| POSIX_ROOTS.contains(s));
+        if p.contains(char::is_whitespace) && !known {
+            return false;
+        }
+        return segs.len() >= 2 && (known || has_extension(last));
+    }
+    let segment_ok = |s: &&str| s.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '@' | '+' | '~' | '-'));
+    if !segs.iter().all(segment_ok) {
+        return false;
+    }
+    if p.starts_with("./") || p.starts_with("../") {
+        return segs.len() >= 2;
+    }
+    if segs.iter().all(|s| s.bytes().all(|b| b.is_ascii_digit() || b == b'.')) {
+        return false;
+    }
+    if p.ends_with('/') {
+        return segs.iter().all(|s| s.chars().any(char::is_alphabetic));
+    }
+    segs.len() >= 2 && has_extension(last)
+}
+
+/// The path an inline code span names, as a `file:` link target (forward
+/// slashes, then `:12-40` when it names lines), or `None` when it is
+/// anything else: code, a URL, a version number, a glob, prose like `a/b`.
+/// The `file:` says "a file" outright, so `packages/pwa/` is never taken
+/// for a web address.
+pub fn code_span_path(code: &str) -> Option<String> {
+    let raw = code.trim();
+    if raw.is_empty()
+        || raw.len() > 400
+        || raw.contains("://")
+        || raw.chars().any(|c| matches!(c, '<' | '>' | '|' | '"' | '*' | '?' | '$' | '`' | '{' | '}' | '\0' | '\r' | '\n' | '\t' | ';'))
+        || crate::util::is_non_local_path(raw)
+    {
+        return None;
+    }
+    let (head, lines) = split_line_suffix(raw);
+    let path = head.replace('\\', "/");
+    if !path_shape(&path) {
+        return None;
+    }
+    Some(match lines {
+        Some((a, b)) if a == b => format!("file:{path}:{a}"),
+        Some((a, b)) => format!("file:{path}:{a}-{b}"),
+        None => format!("file:{path}"),
+    })
+}
+
+/// The path a fenced code block holds, when it holds exactly one and nothing else.
+pub fn fenced_path(lang: &str, code: &str) -> Option<String> {
+    let lang = lang.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    let body = code.trim();
+    if !matches!(lang.as_str(), "" | "text" | "txt" | "plain" | "plaintext" | "path") || body.is_empty() || body.contains('\n') {
+        return None;
+    }
+    code_span_path(body)
+}
+
 /// A local file named bare in prose at `start`: a `<file:…>` autolink, a
-/// `file://` URL, or a Windows drive path ending in a file name with an
-/// extension. Returns where it ends and its target. Trailing sentence
-/// punctuation stays prose.
+/// `file://` URL, a Windows drive path ending in a file name with an
+/// extension, or a home path (`~/notes/todo.md`). Returns where it ends and
+/// its target. Trailing sentence punctuation stays prose.
 fn match_bare_file_at(input: &str, start: usize) -> Option<(usize, String)> {
     let rest = &input[start..];
     let prev = input[..start].chars().next_back();
@@ -521,7 +763,8 @@ fn match_bare_file_at(input: &str, start: usize) -> Option<(usize, String)> {
         && bytes[1] == b':'
         && matches!(bytes[2], b'\\' | b'/')
         && !bytes.get(3).is_some_and(|b| b.is_ascii_whitespace());
-    if !is_url && !is_drive {
+    let is_home = rest.len() > 2 && (rest.starts_with("~/") || rest.starts_with("~\\"));
+    if !is_url && !is_drive && !is_home {
         return None;
     }
     let mut end = rest
@@ -545,6 +788,10 @@ fn match_bare_file_at(input: &str, start: usize) -> Option<(usize, String)> {
         if ext.is_empty() || ext.len() > 8 || !ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return None;
         }
+    }
+    if is_drive || is_home {
+        // Same rules as a path in code (no `$`, `;`, globs …), so the PWA agrees.
+        code_span_path(target)?;
     } else if target.len() <= "file://".len() {
         return None;
     }
@@ -730,6 +977,7 @@ mod tests {
                         script_path: "scripts/test.sh".into(),
                         args: Vec::new(),
                     }],
+                    depth: 0,
                 },
                 MdBlock::Checkbox {
                     line_index: 1,
@@ -738,6 +986,7 @@ mod tests {
                         label: "Approve".into(),
                         reply_text: "Looks great, ship it!".into(),
                     }],
+                    depth: 0,
                 },
             ]
         );
@@ -850,6 +1099,60 @@ mod tests {
         assert_eq!(spans.last(), Some(&InlineSpan::Text("). Not C:\\Program or a:b.".into())));
     }
 
+    /// Mirrors packages/daemon/src/__tests__/path-chips.test.ts.
+    #[test]
+    fn paths_in_inline_code_are_detected_like_the_pwa() {
+        let p = |s: &str| code_span_path(s);
+        // Windows
+        assert_eq!(p("C:\\Users\\me\\notes.txt").as_deref(), Some("file:C:/Users/me/notes.txt"));
+        assert_eq!(p("C:/Program Files (x86)/Tool/tool.exe").as_deref(), Some("file:C:/Program Files (x86)/Tool/tool.exe"));
+        assert_eq!(p("E:\\Dev\\teacode\\").as_deref(), Some("file:E:/Dev/teacode/"));
+        assert_eq!(p("d:/src/app.rs:12-40").as_deref(), Some("file:d:/src/app.rs:12-40"));
+        // POSIX
+        assert_eq!(p("/etc/hosts").as_deref(), Some("file:/etc/hosts"));
+        assert_eq!(p("/Users/me/My Notes/todo.md").as_deref(), Some("file:/Users/me/My Notes/todo.md"));
+        assert_eq!(p("/srv/app/run.sh").as_deref(), Some("file:/srv/app/run.sh"));
+        // Home
+        assert_eq!(p("~").as_deref(), Some("file:~"));
+        assert_eq!(p("~\\Documents\\plan.md").as_deref(), Some("file:~/Documents/plan.md"));
+        // Relative
+        assert_eq!(p("src/app.rs").as_deref(), Some("file:src/app.rs"));
+        assert_eq!(p("src\\app.rs:12").as_deref(), Some("file:src/app.rs:12"));
+        assert_eq!(p("src/app.rs#L3-L9").as_deref(), Some("file:src/app.rs:3-9"));
+        assert_eq!(p("src/app.rs:12:4").as_deref(), Some("file:src/app.rs:12"));
+        assert_eq!(p("./run.sh").as_deref(), Some("file:./run.sh"));
+        assert_eq!(p("../README").as_deref(), Some("file:../README"));
+        assert_eq!(p(".github/workflows/ci.yml").as_deref(), Some("file:.github/workflows/ci.yml"));
+        assert_eq!(p("packages/pwa/").as_deref(), Some("file:packages/pwa/"));
+        assert_eq!(p("config/.env").as_deref(), Some("file:config/.env"));
+        // False positives
+        for code in [
+            "https://example.com/a/b.png", "file://host/share/x.txt", "//cdn.example.com/x.js", "\\\\server\\share\\x.txt",
+            "1.2.3", "v1.2/3.4", "1/2", "a/b", "and/or", "km/h", "TCP/IP", "@types/node", "react-dom/client",
+            "/api/users", "/tmp", "/", "./", "package.json", "std::fs::read", "src/*.ts", "$HOME/x.txt",
+            "a | b/c.txt", "cd src/app.rs", "x = a/b.c", "{a,b}/c.txt", "~user/x.txt", "",
+        ] {
+            assert_eq!(p(code), None, "{code}");
+        }
+    }
+
+    #[test]
+    fn path_code_spans_and_fences_become_file_links() {
+        let spans = parse_inlines("Edited `src/app.rs:12`, ran `cargo build`.", false);
+        assert_eq!(spans[1], InlineSpan::WebLink { label: "src/app.rs:12".into(), url: "file:src/app.rs:12".into() });
+        assert_eq!(spans[3], InlineSpan::Code("cargo build".into()));
+        let blocks = parse_markdown("```\n~/notes/todo.md\n```\n", false);
+        assert_eq!(
+            blocks,
+            vec![MdBlock::Paragraph { spans: vec![InlineSpan::WebLink { label: "~/notes/todo.md".into(), url: "file:~/notes/todo.md".into() }] }]
+        );
+        assert!(matches!(parse_markdown("```sh\n~/notes/todo.md\n```\n", false)[0], MdBlock::CodeBlock { .. }));
+        // Bare home paths in prose too, without the sentence's full stop.
+        let spans = parse_inlines("Also ~/plans/q3.md. Not a/b.", false);
+        assert_eq!(spans[1], InlineSpan::WebLink { label: "~/plans/q3.md".into(), url: "~/plans/q3.md".into() });
+        assert_eq!(spans[2], InlineSpan::Text(". Not a/b.".into()));
+    }
+
     #[test]
     fn parses_visual_fenced_blocks_and_streams_pending_when_unclosed() {
         let closed = parse_markdown("```visual\n{\"kind\":\"metrics\",\"items\":[]}\n```\n", false);
@@ -862,5 +1165,73 @@ mod tests {
 
         let streaming = parse_markdown("```visual\n{\"kind\":\"metrics\"", true);
         assert_eq!(streaming, vec![MdBlock::StreamingPending]);
+    }
+
+    fn text(s: &str) -> Vec<InlineSpan> {
+        vec![InlineSpan::Text(s.into())]
+    }
+
+    #[test]
+    fn parses_gfm_tables_with_alignment() {
+        let md = "| Name | Kind | Size |\n|:--|:-:|--:|\n| a.rs | **file** | `12` |\n| b | |\n| esc \\| pipe | x | 3 |\n";
+        let blocks = parse_markdown(md, false);
+        assert_eq!(blocks.len(), 1, "{blocks:?}");
+        let MdBlock::Table { align, header, rows } = &blocks[0] else { panic!("{blocks:?}") };
+        assert_eq!(align, &vec![TableAlign::Left, TableAlign::Center, TableAlign::Right]);
+        assert_eq!(header, &vec![text("Name"), text("Kind"), text("Size")]);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0][1], vec![InlineSpan::Bold(text("file"))]);
+        assert_eq!(rows[0][2], vec![InlineSpan::Code("12".into())]);
+        // Short rows are padded to the header's width.
+        assert_eq!(rows[1].len(), 3);
+        assert!(rows[1][2].is_empty());
+        assert_eq!(rows[2][0], text("esc | pipe"));
+
+        let plain = parse_markdown("| a | b |\n|---|---|\n| 1 | 2 |\n", false);
+        let MdBlock::Table { align, .. } = &plain[0] else { panic!("{plain:?}") };
+        assert_eq!(align, &vec![TableAlign::None, TableAlign::None]);
+    }
+
+    #[test]
+    fn parses_ordered_lists_with_start_numbers_and_nesting() {
+        let md = "3. three\n9. four\n   1. sub\n   2. sub two\n      - deep\n5. five\n\n- top\n  - nested\n";
+        let blocks = parse_markdown(md, false);
+        let items: Vec<(u8, ListMarker, Vec<InlineSpan>)> = blocks
+            .iter()
+            .map(|b| match b {
+                MdBlock::ListItem { depth, marker, spans } => (*depth, *marker, spans.clone()),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            items,
+            vec![
+                (0, ListMarker::Number(3), text("three")),
+                (0, ListMarker::Number(4), text("four")),
+                (1, ListMarker::Number(1), text("sub")),
+                (1, ListMarker::Number(2), text("sub two")),
+                (2, ListMarker::Bullet, text("deep")),
+                (0, ListMarker::Number(5), text("five")),
+                (0, ListMarker::Bullet, text("top")),
+                (1, ListMarker::Bullet, text("nested")),
+            ]
+        );
+        // `0.` and `1)` start numbering too.
+        let zero = parse_markdown("0. a\n1. b\n", false);
+        assert!(matches!(zero[1], MdBlock::ListItem { marker: ListMarker::Number(1), .. }), "{zero:?}");
+        let paren = parse_markdown("7) a\n8) b\n", false);
+        assert!(matches!(paren[0], MdBlock::ListItem { marker: ListMarker::Number(7), .. }), "{paren:?}");
+    }
+
+    #[test]
+    fn nested_checkboxes_keep_their_line_and_depth() {
+        let blocks = parse_markdown("- [ ] top\n  - [x] inner\n", false);
+        assert_eq!(
+            blocks,
+            vec![
+                MdBlock::Checkbox { line_index: 0, checked: false, spans: text("top"), depth: 0 },
+                MdBlock::Checkbox { line_index: 1, checked: true, spans: text("inner"), depth: 1 },
+            ]
+        );
     }
 }

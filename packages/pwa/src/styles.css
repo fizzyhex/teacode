@@ -1467,24 +1467,82 @@ button:disabled {
   line-height: 1.5;
 }
 
+/* Tables: a bordered card sized to its columns, scrolling sideways when wider
+   than the reply; long cells wrap past 340px (as on the desktop). */
 .md-body table {
   display: block;
+  width: max-content;
   max-width: 100%;
   overflow-x: auto;
-  border-collapse: collapse;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  border-collapse: separate;
+  border-spacing: 0;
+  background: var(--bg-surface);
   margin: 10px 0;
   font-size: 13px;
 }
 
 .md-body th,
 .md-body td {
-  border: 1px solid var(--border-subtle);
+  border: 0;
+  border-top: 1px solid var(--border-subtle);
+  border-left: 1px solid var(--border-subtle);
   padding: 6px 10px;
+  min-width: 44px;
+  max-width: 340px;
   text-align: left;
+  vertical-align: top;
+  /* Words stay whole: a narrow screen scrolls the table instead of splitting them. */
+  overflow-wrap: normal;
+  word-break: normal;
+}
+
+.md-body thead tr:first-child > *,
+.md-body table > tr:first-child > *,
+.md-body tbody:first-child tr:first-child > * {
+  border-top: 0;
+}
+
+.md-body tr > :first-child {
+  border-left: 0;
 }
 
 .md-body th {
   background: var(--bg-elevated);
+  font-weight: 600;
+}
+
+.md-body .md-align-center {
+  text-align: center;
+}
+
+.md-body .md-align-right {
+  text-align: right;
+}
+
+.md-body ol ol,
+.md-body ul ul,
+.md-body ol ul,
+.md-body ul ol {
+  margin: 4px 0 0;
+}
+
+.md-body ul ul {
+  list-style-type: circle;
+}
+
+.md-body ul ul ul {
+  list-style-type: square;
+}
+
+.md-body ol > li::marker {
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.md-body ul > li::marker {
+  color: var(--text-secondary);
 }
 
 .md-body hr {
@@ -2792,6 +2850,18 @@ button:disabled {
   -webkit-user-select: none;
   user-select: none;
   touch-action: manipulation;
+}
+
+/* A file chip's menu (right-click or long-press), where it was opened. */
+.md-body-wrap {
+  position: relative;
+}
+
+.path-menu {
+  min-width: 200px;
+  padding: 4px;
+  transform-origin: top left;
+  z-index: 40;
 }
 
 .send-menu {

@@ -114,8 +114,138 @@ fn kind_name(kind: DiagramKind) -> String {
     }
 }
 
+/// One edge operator found on a flowchart line: its byte range, label included.
+struct EdgeOp {
+    start: usize,
+    end: usize,
+    has_label: bool,
+}
+
+/// The edge operators (`-->`, `-.->`, `==>`, `---`, `<-->`, `--o`, with an
+/// optional `|label|`) on one flowchart line, outside node text and quotes.
+fn edge_ops(line: &str) -> Vec<EdgeOp> {
+    let b = line.as_bytes();
+    let mut ops = Vec::new();
+    let (mut depth, mut quoted) = (0i32, false);
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        match c {
+            b'"' => quoted = !quoted,
+            b'[' | b'(' | b'{' if !quoted => depth += 1,
+            b']' | b')' | b'}' if !quoted => depth -= 1,
+            b'<' | b'-' | b'=' if !quoted && depth == 0 => {
+                let start = i;
+                let mut j = i + usize::from(c == b'<');
+                while j < b.len() && matches!(b[j], b'-' | b'=' | b'.') {
+                    j += 1;
+                }
+                let run = &line[start..j];
+                if run.contains("--") || run.contains("==") || run.contains(".-") {
+                    // An arrow head; `o`/`x` only when the word ends there.
+                    if j < b.len() && (b[j] == b'>' || (matches!(b[j], b'o' | b'x') && b.get(j + 1).is_none_or(|n| n.is_ascii_whitespace() || *n == b'|'))) {
+                        j += 1;
+                    }
+                    let mut end = j;
+                    let mut k = j;
+                    while k < b.len() && b[k] == b' ' {
+                        k += 1;
+                    }
+                    let mut has_label = false;
+                    if b.get(k) == Some(&b'|') {
+                        if let Some(close) = line[k + 1..].find('|') {
+                            end = k + 1 + close + 1;
+                            has_label = true;
+                        }
+                    }
+                    ops.push(EdgeOp { start, end, has_label });
+                    i = end;
+                    continue;
+                }
+                i = j.max(i + 1);
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    ops
+}
+
+/// A node reference's id: `D[Render]` → `D`, `x:::hot` → `x`.
+fn node_id(node: &str) -> &str {
+    let end = node.find(['[', '(', '{', '>', ':']).unwrap_or(node.len());
+    node[..end].trim()
+}
+
+/// mermaid-rs-renderer misreads a chain that has a labelled edge
+/// (`B -->|no| D[Render] --> C` draws a node named "D[Render]" and drops the
+/// last edge), so such chains become one edge per line first.
+pub fn split_labelled_chains(source: &str) -> std::borrow::Cow<'_, str> {
+    let first = source.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("%%")).unwrap_or("");
+    let lower = first.to_ascii_lowercase();
+    if !(lower.starts_with("flowchart") || lower.starts_with("graph")) {
+        return source.into();
+    }
+    let mut changed = false;
+    let mut out = String::with_capacity(source.len() + 32);
+    for (n, line) in source.split('\n').enumerate() {
+        if n > 0 {
+            out.push('\n');
+        }
+        let body = line.trim_start();
+        let indent = &line[..line.len() - body.len()];
+        let ops = if body.contains('&') || n == 0 { Vec::new() } else { edge_ops(body) };
+        if ops.len() < 2 || !ops.iter().any(|o| o.has_label) {
+            out.push_str(line);
+            continue;
+        }
+        let mut nodes = Vec::with_capacity(ops.len() + 1);
+        let mut from = 0;
+        for op in &ops {
+            nodes.push(body[from..op.start].trim());
+            from = op.end;
+        }
+        nodes.push(body[from..].trim_end_matches(';').trim());
+        if nodes.iter().any(|n| n.is_empty()) {
+            out.push_str(line);
+            continue;
+        }
+        changed = true;
+        for (k, op) in ops.iter().enumerate() {
+            if k > 0 {
+                out.push('\n');
+            }
+            let left = if k == 0 { nodes[0] } else { node_id(nodes[k]) };
+            out.push_str(&format!("{indent}{left} {} {}", body[op.start..op.end].trim(), nodes[k + 1]));
+        }
+    }
+    if changed {
+        out.into()
+    } else {
+        source.into()
+    }
+}
+
+/// Colours the renderer writes as literals rather than from the theme.
+fn theme_literals(svg: String) -> String {
+    // Gantt grid and row lines, and the quadrant chart's light quadrants,
+    // borders and near-black text: made for a light page, wrong on teacode's dark.
+    const SWAPS: &[(&str, &str)] = &[
+        ("stroke=\"#E2E8F0\"", "stroke=\"#27272a\""),
+        ("fill=\"#ECECFF\"", "fill=\"#1c1c22\""),
+        ("fill=\"#f1f1ff\"", "fill=\"#18181d\""),
+        ("fill=\"#f6f6ff\"", "fill=\"#141418\""),
+        ("fill=\"#fbfbff\"", "fill=\"#111114\""),
+        ("stroke=\"#c7c7f1\"", "stroke=\"#3f3f46\""),
+        ("fill=\"#131300\"", "fill=\"#a1a1aa\""),
+    ];
+    SWAPS.iter().fold(svg, |s, (from, to)| if s.contains(from) { s.replace(from, to) } else { s })
+}
+
 /// Renders mermaid source to SVG, or says why it stays source.
 pub fn render_mermaid_svg(source: &str) -> Result<String, MermaidError> {
+    let source = &*split_labelled_chains(source);
     let parsed = parse_mermaid(source).map_err(|e| MermaidError::Invalid(e.to_string()))?;
     let kind = parsed.graph.kind;
     if !DRAWN.contains(&kind) {
@@ -126,7 +256,7 @@ pub fn render_mermaid_svg(source: &str) -> Result<String, MermaidError> {
     let svg = std::panic::catch_unwind(move || render_strict(&source, options()))
         .map_err(|_| MermaidError::Invalid("renderer failed".into()))?
         .map_err(|e| MermaidError::Invalid(e.to_string()))?;
-    Ok(svg)
+    Ok(theme_literals(svg))
 }
 
 #[cfg(test)]
@@ -158,6 +288,42 @@ mod tests {
             assert!(svg.contains("<svg"), "{src}");
             assert!(!svg.contains("#1f2020"), "dark-theme default left in: {src}");
         }
+    }
+
+    #[test]
+    fn splits_chains_with_labelled_edges() {
+        assert_eq!(
+            split_labelled_chains(FLOWCHART),
+            "flowchart LR\n  A[Request] --> B{Cached?}\n  B -->|yes| C[Serve]\n  B -->|no| D[Render]\n  D --> C"
+        );
+        let more = "graph TD\n  a(\"x --> y\") -.->|maybe| b[B] ==> c:::hot --o d;\n";
+        assert_eq!(
+            split_labelled_chains(more),
+            "graph TD\n  a(\"x --> y\") -.->|maybe| b[B]\n  b ==> c:::hot\n  c --o d\n"
+        );
+        // Unlabelled chains, `&` lists, `-- text -->` edges and other kinds are left alone.
+        for src in [
+            "flowchart LR\n  A --> B --> C",
+            "flowchart LR\n  A & B -->|x| C --> D",
+            "flowchart LR\n  A -- yes --> B",
+            "sequenceDiagram\n  A->>B: hi -->|x| y --> z",
+        ] {
+            assert!(matches!(split_labelled_chains(src), std::borrow::Cow::Borrowed(_)), "{src}");
+        }
+    }
+
+    #[test]
+    fn chained_labelled_edge_draws_the_node_label_and_the_last_edge() {
+        let svg = render_mermaid_svg(FLOWCHART).unwrap();
+        assert!(!svg.contains("D[Render]"), "node id leaked into the label");
+        assert!(svg.contains(">Render<"), "{svg}");
+    }
+
+    #[test]
+    fn gantt_grid_uses_the_palette() {
+        let svg = render_mermaid_svg("gantt\n  title Plan\n  dateFormat YYYY-MM-DD\n  section A\n  Build :a1, 2024-01-01, 3d").unwrap();
+        assert!(!svg.to_ascii_uppercase().contains("#E2E8F0"), "light grid colour left in");
+        assert!(svg.contains("stroke=\"#27272a\""));
     }
 
     #[test]

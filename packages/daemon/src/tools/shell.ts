@@ -8,6 +8,7 @@ import { getSessionChatDir, getSessionTmpDir, resolveCwd, toDisplayPath } from "
 import type { SessionStore } from "../storage/session-store.ts";
 import { longToolResultNote, movedToBackgroundNote, shellYieldNote } from "../context/system-prompt.ts";
 import { ensureTeacodeBinShims } from "./bin-shims.ts";
+import { keptOutput } from "./kept-output.ts";
 
 export const MAX_INLINE_TOOL_OUTPUT = 2048;
 
@@ -386,7 +387,13 @@ export class ShellManager {
       if (scriptPath) void rm(scriptPath, { force: true }).catch(() => {});
       const message = `[teacode] Could not start the shell: ${err instanceof Error ? err.message : String(err)}`;
       await appendFile(logPath, `${message}\n`, "utf8").catch(() => {});
-      const failed: ToolRunInfo = { ...info, status: "failed", exitCode: -1, finishedAt: new Date().toISOString() };
+      const failed: ToolRunInfo = {
+        ...info,
+        status: "failed",
+        exitCode: -1,
+        output: keptOutput(message),
+        finishedAt: new Date().toISOString(),
+      };
       await this.store.appendLog(opts.sessionId, { type: "tool_state", tool: failed }, opts.subagentId);
       this.callbacks.onFinished?.(opts.sessionId, failed, message, logDisplayPath, false, opts.subagentId);
       return { tool: failed, backgrounded: false, outputForAgent: `[exit -1]\n${message}`, logDisplayPath };
@@ -441,6 +448,7 @@ export class ShellManager {
         ...entry.info,
         status: exitCode === 0 && !truncatedNote ? "completed" : "failed",
         exitCode,
+        output: keptOutput(entry.outputBuffer),
         finishedAt: new Date().toISOString(),
       };
       entry.info = finished;

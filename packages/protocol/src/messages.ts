@@ -411,6 +411,12 @@ export const ToolRunInfoSchema = z.object({
   lineRange: z.string().optional(),
   detail: z.string().optional(),
   exitCode: z.number().nullable().optional(),
+  /**
+   * The end of a finished command's output (ANSI codes removed, a few KB at
+   * most), kept so a reloaded or newly opened session still shows it. Live
+   * output arrives as `tool.output` events.
+   */
+  output: z.string().optional(),
   startedAt: z.string(),
   finishedAt: z.string().optional(),
 });
@@ -1410,6 +1416,16 @@ export const RpcMethods = {
     query: z.string().max(200),
     limit: z.number().int().min(1).max(50).optional(),
   }),
+  /**
+   * Owner only. Whether files the session's transcript names (see
+   * `transcriptFilePaths`) are there and which are folders, for path chips,
+   * plus the folders a chip's label is shown relative to. A path the
+   * transcript doesn't name reads as missing. Result: FilesStatResult.
+   */
+  "files.stat": z.object({
+    sessionId: z.string(),
+    paths: z.array(z.string().max(1024)).max(64),
+  }),
   /** Owner only. Turns approval prompts from vendor agents on or off for every session. */
   "approvals.set": z.object({
     enabled: z.boolean(),
@@ -1669,6 +1685,27 @@ export const FileSearchResultSchema = z.object({
   files: z.array(FileSearchHitSchema),
 });
 export type FileSearchResult = z.infer<typeof FileSearchResultSchema>;
+
+export const FileStatEntrySchema = z.object({
+  /** As asked. */
+  path: z.string(),
+  /** Where it resolves on the daemon's machine; absent for a path the transcript doesn't name. */
+  absolutePath: z.string().optional(),
+  exists: z.boolean(),
+  dir: z.boolean(),
+});
+export type FileStatEntry = z.infer<typeof FileStatEntrySchema>;
+
+export const FilesStatResultSchema = z.object({
+  /** The daemon user's home folder. */
+  home: z.string(),
+  /** The session's working folder, resolved. */
+  cwd: z.string().nullable(),
+  /** The git repository holding `cwd`, if any. */
+  repoRoot: z.string().nullable(),
+  entries: z.array(FileStatEntrySchema),
+});
+export type FilesStatResult = z.infer<typeof FilesStatResultSchema>;
 
 export const PairingCodeSchema = z.object({
   /** Shown as XXXX-XXXX; accepted with or without the dash, any case. */

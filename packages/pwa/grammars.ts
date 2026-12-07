@@ -40,7 +40,6 @@ const release = (repo: string, tag: string, wasm: string, sha256: string): Gramm
 export const GRAMMARS: GrammarSource[] = [
   npm("tree-sitter-bash", "0.25.1", "tree-sitter-bash.wasm", "8292919c88a0f7d3fb31d0cd0253ca5a9531bc1ede82b0537f2c63dd8abe6a7a"),
   npm("tree-sitter-c", "0.24.1", "tree-sitter-c.wasm", "c852c2a85ebf2beb636aa3b0ef7f7e70458684d74f6741b20dcb296885bed9f9"),
-  npm("tree-sitter-c-sharp", "0.24.0", "tree-sitter-c_sharp.wasm", "e137386fcdfc2562a058f8048c76ab77b0663a318cb62d8026cd4d2e94944231"),
   npm("tree-sitter-cpp", "0.23.4", "tree-sitter-cpp.wasm", "174eb0deb75b2ec7881bcacda9f995648d8e683956e5c2267e69ab6dc503fcbf"),
   npm("tree-sitter-css", "0.25.0", "tree-sitter-css.wasm", "8a23977fe271357cce6f254ef88c9bebf3854602d8046605aef6a45c02135c59"),
   npm("tree-sitter-go", "0.25.0", "tree-sitter-go.wasm", "9504573f352b20be7f2f1911754d710622aedc15afff16d5ed8fb5645681aee7"),

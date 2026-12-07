@@ -259,6 +259,12 @@ export class SessionEngine {
    * closes the gap where two sends could both start a loop.
    */
   private readonly busyKeys = new Set<string>();
+  /**
+   * A drain holds the key while it looks for waiting work; settles once it
+   * either starts a turn or lets the key go. A send arriving meanwhile waits for
+   * that decision instead of mistaking the idle key for a running turn.
+   */
+  private readonly drainProbes = new Map<string, Promise<void>>();
   private shuttingDown = false;
   /** Debounce timestamps for user-driven browser navigation notes, keyed by tabId. */
   private readonly lastUserNavNoteAt = new Map<string, number>();
@@ -1480,6 +1486,10 @@ export class SessionEngine {
     const key = scheduleKey(sessionId, subagentId);
     if (!fired) this.userTookOver(sessionId, subagentId);
 
+    // A drain that is only checking for waiting work (right after a turn ends)
+    // isn't a running turn: wait for it to decide, or this send would become a steer.
+    for (let probe = this.drainProbes.get(key); probe; probe = this.drainProbes.get(key)) await probe;
+
     // Synchronous from the busy check until the key is reserved, so two sends
     // can never both start a loop.
     if (!this.isBusy(key)) {
@@ -1826,20 +1836,34 @@ export class SessionEngine {
   private drain(sessionId: string, subagentId?: string): void {
     const key = scheduleKey(sessionId, subagentId);
     if (this.shuttingDown || this.isBusy(key)) return;
+    let settle!: () => void;
+    const probe = new Promise<void>((resolve) => (settle = resolve));
+    this.drainProbes.set(key, probe);
+    const decided = () => {
+      if (this.drainProbes.get(key) === probe) this.drainProbes.delete(key);
+      settle();
+    };
     void this.holdTurn(
       sessionId,
       subagentId,
       async () => {
-        if (await this.startTurn(sessionId, subagentId)) return true;
+        if (await this.startTurn(sessionId, subagentId, undefined, undefined, decided)) return true;
         const item = this.schedules.takeNextTurnEnd(sessionId, subagentId);
         if (!item) return false;
-        await this.startTurn(sessionId, subagentId, { author: item.author, payload: item.payload }, (messageId) =>
-          this.emitScheduleFired({ sessionId, subagentId, item: toScheduledMessage(item), messageId }),
+        await this.startTurn(
+          sessionId,
+          subagentId,
+          { author: item.author, payload: item.payload },
+          (messageId) => this.emitScheduleFired({ sessionId, subagentId, item: toScheduledMessage(item), messageId }),
+          decided,
         );
         return true;
       },
       (ran) => ran,
-    ).catch(() => {});
+    )
+      .catch(() => {})
+      // Nothing ran: the key is free again (holdTurn released it first).
+      .finally(decided);
   }
 
   /**
@@ -1853,6 +1877,8 @@ export class SessionEngine {
     subagentId: string | undefined,
     first?: { author: Author; payload: ChatSendPayload },
     onMessageId?: (id: string) => void,
+    /** Called once a turn is certain to run, just before it starts. */
+    onRunning?: () => void,
   ): Promise<boolean> {
     const key = scheduleKey(sessionId, subagentId);
     let runOpts = this.stoppedKeys.has(key) ? null : await this.readUnread(sessionId, subagentId, { needsFollowUp: !first });
@@ -1870,6 +1896,7 @@ export class SessionEngine {
       runOpts = prepared.runOpts;
     }
     if (!runOpts) return false;
+    onRunning?.();
     await this.runTurn(sessionId, subagentId, runOpts);
     return true;
   }

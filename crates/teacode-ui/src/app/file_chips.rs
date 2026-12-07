@@ -55,8 +55,7 @@ fn looks_like_path(p: &str) -> bool {
     let rest = p.trim_start_matches('.');
     if p.starts_with('~') || (p.len() - rest.len() <= 2 && rest.starts_with(['/', '\\'])) {
         return true;
-    }
-    let Some((_, name)) = p.rsplit_once(['/', '\\']) else { return false };
+    }    let Some((_, name)) = p.rsplit_once(['/', '\\']) else { return false };
     name.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
 }
 
@@ -186,13 +185,25 @@ pub(super) fn lines_suffix(lines: (u32, u32)) -> String {
 
 /// A chip's name and line suffix. A label that already ends in its lines
 /// (`app.rs:12-40`) has them split off and dimmed rather than repeated; a
-/// label that is the whole path or URL shows just the file's name.
-pub(super) fn chip_label(label: &str, target: &FileTarget) -> (String, Option<String>) {
+/// label that is the whole path or URL (a path named in code or prose)
+/// shows `display` (the path relative to the session's folders, see
+/// `FileLook::display`), or just the file's name without one.
+pub(super) fn chip_label(label: &str, target: &FileTarget, display: Option<&str>) -> (String, Option<String>) {
     let label = label.trim();
+    let slash = |s: &str| s.trim().replace('\\', "/");
     let looks_like_target = label.is_empty()
-        || label.eq_ignore_ascii_case(target.path.trim())
-        || label.to_ascii_lowercase().starts_with("file:");
-    let name = if looks_like_target { file_base_name(&target.path) } else { label.to_string() };
+        || slash(label).eq_ignore_ascii_case(&slash(&target.path))
+        || label.to_ascii_lowercase().starts_with("file:")
+        || file_link_target(label).is_some_and(|t| slash(&t.path).eq_ignore_ascii_case(&slash(&target.path)));
+    let name = if looks_like_target {
+        display.map(str::to_string).unwrap_or_else(|| file_base_name(&target.path))
+    } else {
+        label.to_string()
+    };
+    if looks_like_target {
+        // A path's lines are the dimmed suffix, never part of its name.
+        return (name, target.lines.map(lines_suffix));
+    }
     let Some(lines) = target.lines else { return (name, None) };
     let suffix = lines_suffix(lines);
     match name.strip_suffix(suffix.as_str()) {
@@ -228,6 +239,84 @@ pub(super) struct FileLook {
     pub dir: bool,
     /// For a file named like a picture: whether its first bytes are one.
     pub real_image: bool,
+    /// The full path, `.` and `..` folded away, in this system's separators
+    /// (what "Copy path" copies and a chip's tooltip shows).
+    pub full: String,
+    /// How a chip that shows the path itself reads it: relative to the
+    /// session folder, else its repository, else `~/…`, else in full, always
+    /// with forward slashes (packages/protocol file-links `displayPath`).
+    pub display: String,
+}
+
+/// A path with `.` and `..` folded away, in forward slashes.
+fn lexical_slash(path: &str) -> String {
+    let p = path.replace('\\', "/");
+    let (prefix, rest) = match p.strip_prefix('/') {
+        Some(rest) => ("/", rest),
+        None => ("", p.as_str()),
+    };
+    let mut out: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." if out.last().is_some_and(|s| *s != ".." && !s.ends_with(':')) => {
+                out.pop();
+            }
+            ".." if out.last().is_some_and(|s| s.ends_with(':')) => {}
+            s => out.push(s),
+        }
+    }
+    let joined = out.join("/");
+    // `C:` alone is the drive's current folder; its root is `C:/`.
+    if joined.len() == 2 && joined.ends_with(':') { format!("{joined}/") } else { format!("{prefix}{joined}") }
+}
+
+/// `path` relative to `base` when it is inside it (case-insensitive for
+/// drive paths), else `None`. Both in forward slashes.
+fn inside_of(path: &str, base: Option<&str>) -> Option<String> {
+    let b = base?.trim_end_matches('/');
+    if b.is_empty() {
+        return None;
+    }
+    let drive = b.as_bytes().get(1) == Some(&b':');
+    let inside = path.len() > b.len() + 1
+        && path.as_bytes()[b.len()] == b'/'
+        && if drive { path[..b.len()].eq_ignore_ascii_case(b) } else { &path[..b.len()] == b };
+    inside.then(|| path[b.len() + 1..].to_string()).filter(|r| !r.is_empty() && r != "/")
+}
+
+/// How a path chip reads (see `FileLook::display`). `path` is absolute.
+pub(super) fn display_path(path: &str, cwd: Option<&str>, repo_root: Option<&str>, home: Option<&str>) -> String {
+    let p = lexical_slash(path);
+    let base = |b: Option<&str>| b.map(lexical_slash);
+    let (cwd, repo_root, home) = (base(cwd), base(repo_root), base(home));
+    if let Some(rel) = inside_of(&p, cwd.as_deref()).or_else(|| inside_of(&p, repo_root.as_deref())) {
+        return rel;
+    }
+    match inside_of(&p, home.as_deref()) {
+        Some(rel) => format!("~/{rel}"),
+        None => p,
+    }
+}
+
+thread_local! {
+    static REPO_ROOTS: RefCell<HashMap<PathBuf, Option<PathBuf>>> = RefCell::new(HashMap::new());
+}
+
+/// The git repository holding `dir` (the nearest folder up with a `.git`), remembered.
+fn repo_root_of(dir: &Path) -> Option<PathBuf> {
+    if let Some(hit) = REPO_ROOTS.with(|m| m.borrow().get(dir).cloned()) {
+        return hit;
+    }
+    let root = dir.ancestors().find(|d| !crate::util::is_non_local(d) && d.join(".git").exists()).map(Path::to_path_buf);
+    REPO_ROOTS.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() > 64 {
+            m.clear();
+        }
+        m.insert(dir.to_path_buf(), root.clone());
+    });
+    root
 }
 
 type LookKey = (String, String, String);
@@ -262,9 +351,23 @@ pub(super) fn forget_file(raw: &str) {
 
 fn look_on_disk(raw: &str, cwd: Option<&str>, section_path: Option<&str>) -> FileLook {
     let primary = resolve_candidate_path(&expand_tilde_path(raw), cwd);
-    let missing = |path: PathBuf| FileLook { path, exists: false, dir: false, real_image: false };
     // Never ask the disk about a share: that alone connects to the host.
-    if crate::util::is_non_local_path(raw) || crate::util::is_non_local(&primary) {
+    let local = !(crate::util::is_non_local_path(raw) || crate::util::is_non_local(&primary));
+    let cwd_path = cwd.map(str::trim).filter(|c| !c.is_empty()).map(crate::util::expand_tilde);
+    let repo_root = cwd_path.as_deref().filter(|_| local).and_then(repo_root_of);
+    let home = crate::util::home_dir();
+    let names = |path: &Path| {
+        let slash = lexical_slash(&path.to_string_lossy());
+        let lossy = |p: &Option<PathBuf>| p.as_ref().map(|p| p.to_string_lossy().into_owned());
+        let display = display_path(&slash, lossy(&cwd_path).as_deref(), lossy(&repo_root).as_deref(), lossy(&home).as_deref());
+        let full = if cfg!(windows) { slash.replace('/', "\\") } else { slash };
+        (full, display)
+    };
+    let missing = |path: PathBuf| {
+        let (full, display) = names(&path);
+        FileLook { path, exists: false, dir: false, real_image: false, full, display }
+    };
+    if !local {
         return missing(primary);
     }
     let mut found = primary.exists().then(|| primary.clone());
@@ -280,7 +383,8 @@ fn look_on_disk(raw: &str, cwd: Option<&str>, section_path: Option<&str>) -> Fil
         Some(path) => {
             let dir = path.is_dir();
             let real_image = !dir && is_image_extension(&path) && sniff_image(&path);
-            FileLook { path, exists: true, dir, real_image }
+            let (full, display) = names(&path);
+            FileLook { path, exists: true, dir, real_image, full, display }
         }
         None => missing(primary),
     }
@@ -427,6 +531,28 @@ impl TeaCodeApp {
         (cwd, section_path)
     }
 
+    /// A file chip's menu: open it (a markdown file in a new tab of its own,
+    /// anything else with its app), copy its full native path, reveal it in
+    /// the file manager. A missing file only offers its path.
+    pub(super) fn linked_file_menu(&self, link: &LinkAction, url: &str, section_id: Option<&str>) -> Vec<MenuEntry> {
+        let Some(target) = file_link_target(url) else { return Vec::new() };
+        let (cwd, section_path) = self.link_base(section_id);
+        let look = look_up_file(&target.path, cwd.as_deref(), section_path.as_deref());
+        let mut out = Vec::new();
+        if look.exists {
+            if !look.dir && super::docs::is_markdown_path(&look.path) {
+                out.push(item("Open in new tab", None, MenuAction::OpenDocTab(look.path.clone())));
+            } else {
+                out.push(item(if look.dir { "Open folder" } else { "Open file" }, None, MenuAction::Link(link.clone())));
+            }
+        }
+        out.push(item("Copy path", None, MenuAction::CopyText(look.full.clone(), "path")));
+        if look.exists {
+            out.push(item("Reveal in file explorer", None, MenuAction::RevealInFolder(PathBuf::from(&look.full))));
+        }
+        out
+    }
+
     /// Opens a file a reply links to as before (a reply file jumps to its
     /// section, markdown opens in a tab, anything else with its app), or says
     /// why it can't when it isn't there any more.
@@ -520,10 +646,39 @@ mod tests {
     #[test]
     fn chip_labels_split_off_lines_and_shorten_paths() {
         let t = file_link_target("file:///C:/src/app.rs#L12-L40").unwrap();
-        assert_eq!(chip_label("app.rs:12-40", &t), ("app.rs".into(), Some(":12-40".into())));
-        assert_eq!(chip_label("the app", &t), ("the app".into(), Some(":12-40".into())));
+        assert_eq!(chip_label("app.rs:12-40", &t, None), ("app.rs".into(), Some(":12-40".into())));
+        assert_eq!(chip_label("the app", &t, None), ("the app".into(), Some(":12-40".into())));
         let t = file_link_target("file:///C:/a/b/out.png").unwrap();
-        assert_eq!(chip_label("file:///C:/a/b/out.png", &t), ("out.png".into(), None));
+        assert_eq!(chip_label("file:///C:/a/b/out.png", &t, None), ("out.png".into(), None));
+    }
+
+    /// Mirrors packages/daemon/src/__tests__/path-chips.test.ts "how a path chip reads".
+    #[test]
+    fn path_chips_read_relative_to_the_session_repo_or_home() {
+        let d = |p: &str| display_path(p, Some("C:\\work\\repo\\app"), Some("C:/work/repo"), Some("C:/Users/me"));
+        assert_eq!(d("C:\\work\\repo\\app\\src\\main.rs"), "src/main.rs");
+        assert_eq!(d("c:/WORK/repo/app/src/main.rs"), "src/main.rs");
+        assert_eq!(d("C:/work/repo/docs/plan.md"), "docs/plan.md");
+        assert_eq!(d("C:/work/repo/app/../README.md"), "README.md");
+        assert_eq!(d("C:/Users/me/notes/todo.md"), "~/notes/todo.md");
+        assert_eq!(d("D:\\other\\x.txt"), "D:/other/x.txt");
+        assert_eq!(d("C:/work/repo/app"), "app");
+        assert_eq!(d("C:/Users/me"), "C:/Users/me");
+        let posix = |p: &str| display_path(p, Some("/home/me/repo"), None, Some("/home/me"));
+        assert_eq!(posix("/home/me/repo/src/a.ts"), "src/a.ts");
+        assert_eq!(posix("/home/me/Repo/src/a.ts"), "~/Repo/src/a.ts");
+        assert_eq!(posix("/etc/hosts"), "/etc/hosts");
+    }
+
+    #[test]
+    fn path_chips_show_the_trimmed_path_and_dim_their_lines() {
+        let t = file_link_target("file:src/app.rs:12").unwrap();
+        assert_eq!((t.path.as_str(), t.lines), ("src/app.rs", Some((12, 12))));
+        assert_eq!(chip_label("src/app.rs:12", &t, Some("src/app.rs")), ("src/app.rs".into(), Some(":12".into())));
+        let t = file_link_target("file:C:/work/notes.txt").unwrap();
+        assert_eq!(chip_label("C:\\work\\notes.txt", &t, Some("~/notes.txt")), ("~/notes.txt".into(), None));
+        // A folder named in code is still a file target, never a web address.
+        assert_eq!(file_link_target("file:packages/pwa/").unwrap().path, "packages/pwa/");
     }
 
     #[test]

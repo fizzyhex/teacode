@@ -3,7 +3,13 @@ import { homedir } from "node:os";
 import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Principal } from "@teacode/protocol";
-import { fileLinkPath, fileRefId, isAbsoluteFilePath, referencedFilePaths } from "@teacode/protocol/file-links";
+import {
+  fileLinkPath,
+  fileRefId,
+  isAbsoluteFilePath,
+  mentionedFilePaths,
+  referencedFilePaths,
+} from "@teacode/protocol/file-links";
 import { hardLinkNames } from "./hard-links.ts";
 import { getSessionChatDir, getSessionTmpDir, isSafeId, resolveCwd, type StoragePaths } from "../storage/paths.ts";
 import { isCompiled, shippedPwaDir } from "../runtime.ts";
@@ -395,14 +401,18 @@ export interface SessionFileTranscript {
 }
 
 /**
- * Every local file the transcript names: section links/images and `@file`
+ * Every local file the transcript names: section links/images, paths a
+ * section names in inline code, a one-path fence or bare prose, and `@file`
  * mentions. With `forGuest`, a guest's own mentions don't count: a share-link
  * guest may only fetch what the agents or the owner linked, so naming a path
  * in a message can't make it fetchable (or reveal whether it exists).
  */
 export function transcriptFilePaths(t: SessionFileTranscript, opts: { forGuest?: boolean } = {}): string[] {
   const out = new Set<string>();
-  for (const s of t.sections) for (const p of referencedFilePaths(s.content)) out.add(p);
+  for (const s of t.sections) {
+    for (const p of referencedFilePaths(s.content)) out.add(p);
+    for (const p of mentionedFilePaths(s.content)) out.add(p);
+  }
   for (const m of t.messages) {
     if (opts.forGuest && m.author?.kind === "guest") continue;
     for (const f of m.files ?? []) {
