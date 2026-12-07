@@ -472,7 +472,7 @@ export function looksLikeMedia(ext: string, head: Uint8Array): boolean {
     case ".webm":
       return at(0, "\x1a\x45\xdf\xa3");
     case ".mp3":
-      return at(0, "ID3") || (head.length >= 2 && head[0] === 0xff && (head[1]! & 0xe0) === 0xe0);
+      return at(0, "ID3") || isMp3Frame(head);
     case ".wav":
       return at(0, "RIFF") && at(8, "WAVE");
     case ".ogg":
@@ -484,6 +484,23 @@ export function looksLikeMedia(ext: string, head: Uint8Array): boolean {
     default:
       return false;
   }
+}
+
+/**
+ * An MPEG audio Layer III frame header: the 11-bit sync, a known MPEG
+ * version, Layer III, and a usable bitrate and sample rate. Checking the
+ * layer keeps a UTF-16LE text file (which starts FF FE) from passing.
+ */
+function isMp3Frame(head: Uint8Array): boolean {
+  if (head.length < 3 || head[0] !== 0xff) return false;
+  const b1 = head[1]!;
+  const b2 = head[2]!;
+  const sync = (b1 & 0xe0) === 0xe0;
+  const version = (b1 >> 3) & 0x3; // 01 is reserved
+  const layer = (b1 >> 1) & 0x3; // 01 is Layer III
+  const bitrate = b2 >> 4; // 1111 is invalid
+  const sampleRate = (b2 >> 2) & 0x3; // 11 is reserved
+  return sync && version !== 1 && layer === 1 && bitrate !== 0xf && sampleRate !== 3;
 }
 
 /** The first bytes of an open file (enough to tell its format). */

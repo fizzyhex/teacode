@@ -1,5 +1,7 @@
 /// <reference lib="webworker" />
 
+import { bypassesServiceWorker } from "./lib/sw-bypass.ts";
+
 declare const self: ServiceWorkerGlobalScope;
 declare const __TEACODE_SW_CACHE__: string;
 declare const __TEACODE_SW_ASSETS__: string[];
@@ -41,16 +43,8 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
-  // Never cache WebSocket, media, API, health, or dynamic manifest requests.
-  if (
-    url.pathname === "/ws" ||
-    url.pathname === "/health" ||
-    url.pathname.startsWith("/media/") ||
-    url.pathname.startsWith("/api/") ||
-    (url.pathname === "/manifest.webmanifest" && url.search.length > 0)
-  ) {
-    return;
-  }
+  // Never cache WebSocket, media, linked files, API, health, or dynamic manifest requests.
+  if (bypassesServiceWorker(url.pathname, url.search)) return;
 
   if (req.mode === "navigate") {
     event.respondWith(handleNavigation(req));

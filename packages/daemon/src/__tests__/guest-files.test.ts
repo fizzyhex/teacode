@@ -7,7 +7,7 @@ import { linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileLinkPath, fileRefId } from "@teacode/protocol/file-links";
-import { serveSessionFile, type SessionFileTranscript } from "../server/web.ts";
+import { looksLikeMedia, serveSessionFile, type SessionFileTranscript } from "../server/web.ts";
 
 let root: string;
 let ws: string;
@@ -167,6 +167,24 @@ describe("links and junctions", () => {
     if (process.platform === "win32") expect(both).toEqual({ status: 200, body: "inside twice" });
     // Elsewhere a file's other names can't be listed, so any hard link is refused.
     else expect(both).toEqual({ status: 403, body: "denied-link" });
+  });
+});
+
+describe("media from outside the folder is checked by its bytes", () => {
+  test("an .mp3 must be MPEG Layer III audio: UTF-16 text doesn't pass", async () => {
+    const mp3 = (...bytes: number[]) => looksLikeMedia(".mp3", new Uint8Array(bytes));
+    expect(mp3(0x49, 0x44, 0x33, 0x04)).toBe(true); // ID3 tag
+    expect(mp3(0xff, 0xfb, 0x90, 0x64)).toBe(true); // MPEG-1 Layer III, 128 kbit/s, 44.1 kHz
+    expect(mp3(0xff, 0xf3, 0x48, 0xc4)).toBe(true); // MPEG-2 Layer III
+    expect(mp3(0xff, 0xfe, 0x61, 0x00)).toBe(false); // UTF-16LE BOM, then "a"
+    expect(mp3(0xff, 0xfe)).toBe(false);
+    expect(mp3(0xff, 0xfb, 0xf0, 0x00)).toBe(false); // bad bitrate
+    expect(mp3(0xff, 0xfb, 0x9c, 0x00)).toBe(false); // reserved sample rate
+    expect(mp3(0xff, 0xeb, 0x90, 0x00)).toBe(false); // reserved version
+
+    const text = join(outside, "secret.mp3");
+    writeFileSync(text, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("API_KEY=hunter2", "utf16le")]));
+    expect(await get(text)).toEqual({ status: 403, body: "not-media" });
   });
 });
 
