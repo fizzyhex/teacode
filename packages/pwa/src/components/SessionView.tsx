@@ -45,6 +45,22 @@ export function SessionView() {
     }
   }, [contentCount, atBottom, subId, session?.id]);
 
+  // Stay pinned to the latest message when the transcript grows or the pane
+  // resizes without new content (pictures and code loading, rotation, the keyboard).
+  const atBottomRef = useRef(atBottom);
+  atBottomRef.current = atBottom;
+  const hasSession = Boolean(session);
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      if (atBottomRef.current) el.scrollTop = el.scrollHeight;
+    });
+    observer.observe(el);
+    if (el.firstElementChild) observer.observe(el.firstElementChild);
+    return () => observer.disconnect();
+  }, [hasSession]);
+
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
