@@ -4,7 +4,6 @@ import type { DaemonEvent, Principal } from "@teacode/protocol";
 import type { AccessStore } from "../auth/access-store.ts";
 import { writePrivateFileAtomic } from "../auth/tokens.ts";
 import type { SessionEngine } from "../engine/session-engine.ts";
-import { onScheduledMessageFired } from "./hooks.ts";
 import {
   encryptPayload,
   utf8,
@@ -288,7 +287,7 @@ export class PushService {
       // The main conversation only, and not when someone pressed stop.
       else if (event.type === "turn.finished" && !event.subagentId && !event.stopped) send(event.sessionId, "finished");
     });
-    const offScheduled = onScheduledMessageFired(engine, (info) => send(info.sessionId, "scheduled"));
+    const offScheduled = engine.onScheduleFired((event) => send(event.sessionId, "scheduled"));
     return () => {
       offEvents();
       offScheduled();

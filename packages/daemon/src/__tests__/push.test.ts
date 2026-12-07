@@ -9,10 +9,9 @@ import { RpcErrorCodes, type ModelInfo } from "@teacode/protocol";
 import { SessionStore } from "../storage/session-store.ts";
 import { ModelRegistry } from "../models/registry.ts";
 import type { ModelProviderAdapter, StreamChunk } from "../models/types.ts";
-import { SessionEngine } from "../engine/session-engine.ts";
+import { SessionEngine, type ScheduleFiredEvent } from "../engine/session-engine.ts";
 import { DaemonRpcServer } from "../server/rpc-server.ts";
 import { bytes, concatBytes, encryptPayload, fromBase64url, toBase64url, utf8 } from "../push/web-push.ts";
-import { scheduledMessageFired } from "../push/hooks.ts";
 import { defaultEndpointAllowed, type PushPayload } from "../push/push-service.ts";
 import { standardPermissionOptions } from "../models/native/permissions.ts";
 import { rpcErrorCode, TestClient } from "./support/rpc-client.ts";
@@ -281,7 +280,7 @@ describe("notifications", () => {
     expect(approval).toMatchObject({ title: "A", body: "Needs your approval", url: `/#session=${a.id}` });
 
     received = [];
-    scheduledMessageFired(engine, { sessionId: a.id, itemId: "item-1" });
+    fireSchedule(a.id, "item-1");
     await new Promise((r) => setTimeout(r, 50));
     await server.push.idle();
     expect(received.map((r) => r.path).sort()).toEqual(["/driver-a", "/owner", "/viewer-a"]);
@@ -303,7 +302,7 @@ describe("notifications", () => {
     );
 
     // The push service says the subscription is gone.
-    scheduledMessageFired(engine, { sessionId: a.id, itemId: "x" });
+    fireSchedule(a.id, "x");
     await new Promise((r) => setTimeout(r, 50));
     await server.push.idle();
     expect(server.push.list().some((s) => s.endpoint.endsWith("/gone"))).toBe(false);
@@ -346,3 +345,12 @@ describe("notifications", () => {
     expect(await rpcErrorCode(c.call("push.key"))).toBe(RpcErrorCodes.unauthenticated);
   });
 });
+
+/** Stand in for the engine's scheduler firing an item on its own. */
+function fireSchedule(sessionId: string, itemId: string): void {
+  const e = engine as unknown as { emitScheduleFired(event: ScheduleFiredEvent): void };
+  e.emitScheduleFired({
+    sessionId,
+    item: { id: itemId, text: "", trigger: { kind: "turnEnd" }, state: "waiting", createdAt: new Date().toISOString() } as ScheduleFiredEvent["item"],
+  });
+}
