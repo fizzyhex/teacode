@@ -121,7 +121,17 @@ fn client_hostname() -> String {
 const HELLO_ID: u64 = 0;
 
 impl DaemonClient {
+    /// The window's connection: it executes browser and tab commands for agents.
     pub fn spawn(url: String) -> (Self, mpsc::Receiver<RpcInbox>) {
+        Self::spawn_with_capabilities(url, &["browser", "tabs"])
+    }
+
+    /// A connection that advertises only `capabilities` (the tray passes none, so the
+    /// daemon never routes UI commands to it).
+    pub fn spawn_with_capabilities(
+        url: String,
+        capabilities: &'static [&'static str],
+    ) -> (Self, mpsc::Receiver<RpcInbox>) {
         let (out_tx, mut out_rx) = tokio_mpsc::unbounded_channel::<OutgoingCall>();
         let (in_tx, in_rx) = mpsc::channel::<RpcInbox>();
 
@@ -153,7 +163,7 @@ impl DaemonClient {
                                     "client": {
                                         "name": client_hostname(),
                                         "kind": "desktop",
-                                        "capabilities": ["browser", "tabs"],
+                                        "capabilities": capabilities,
                                     }
                                 }
                             })
