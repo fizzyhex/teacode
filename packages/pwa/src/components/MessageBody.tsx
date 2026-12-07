@@ -6,7 +6,7 @@ import { render, type ComponentChild } from "preact";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { parseColor, templateDefaultText, tokenizeUserText, cssColor } from "../lib/chips.ts";
 import { modelForMention, reasoningLabel, uniqueAliases, usableModels } from "../lib/composer.ts";
-import { fetchSessionFile } from "../lib/files.ts";
+import { fetchSessionFile, fileUnavailableCopy, type FileUnavailable } from "../lib/files.ts";
 import { isImagePath, renderMarkdown } from "../lib/markdown.ts";
 import type { ChatSection, FileRef, UserMessage } from "../lib/protocol.ts";
 import { canChat, canDrive, macros, models, rpc, sendChatMessage, showToast, storedAuth } from "../state/store.ts";
@@ -48,16 +48,35 @@ function svgAsImage(blobUrl: string): Promise<string | null> {
 }
 
 /**
+ * Mark a file chip as one the daemon won't hand out: greyed, with the reason
+ * on hover and for screen readers. Tapping it again explains (see openSessionFile).
+ */
+function markChipUnavailable(chip: HTMLElement, reason: FileUnavailable): void {
+  const { label } = fileUnavailableCopy(reason);
+  chip.classList.add("is-unavailable");
+  chip.dataset.unavailable = reason;
+  const name = (chip.querySelector(".md-chip-label") ?? chip.querySelector("span:not(.md-ico)"))?.textContent ?? "";
+  chip.title = `${label}. Tap for why.`;
+  chip.setAttribute("aria-label", `${name}: ${label}`);
+}
+
+/** Say, in words, why a file can't be opened. */
+function explainUnavailable(reason: FileUnavailable): void {
+  showToast(fileUnavailableCopy(reason).detail);
+}
+
+/**
  * Open a file the transcript links to: pictures, video and sound in a new
  * tab, anything else as a download. If the daemon won't hand it out (moved,
- * deleted, too big, a secret), copy its path instead.
+ * deleted, too big, a secret, outside a guest's reach), mark the chip and say why.
  */
 async function openSessionFile(sessionId: string, path: string, chip?: HTMLElement): Promise<void> {
   chip?.classList.add("is-busy");
-  const file = await fetchSessionFile(sessionId, path, storedAuth.value?.token ?? "");
+  const { file, unavailable } = await fetchSessionFile(sessionId, path, storedAuth.value?.token ?? "");
   chip?.classList.remove("is-busy");
   if (!file) {
-    await copyText(path, "This file isn't available here. Path copied.", `This file isn't available here: ${path}`);
+    if (chip) markChipUnavailable(chip, unavailable);
+    explainUnavailable(unavailable);
     return;
   }
   const a = document.createElement("a");
@@ -74,30 +93,77 @@ async function openSessionFile(sessionId: string, path: string, chip?: HTMLEleme
 // Pictures
 // ---------------------------------------------------------------------------
 
-/** A picture the transcript links to, fetched through the daemon; quiet ones vanish if missing. */
-export function SessionFileImage({ sessionId, path, alt, quiet }: { sessionId: string; path: string; alt: string; quiet?: boolean }) {
+/**
+ * A linked file the daemon won't hand out, in place of its picture: what it
+ * is, a short reason, and on tap (or hover) the reason in full.
+ */
+export function FileUnavailableCard({ path, reason, alt }: { path: string; reason: FileUnavailable; alt?: string }) {
+  const { label, detail } = fileUnavailableCopy(reason);
+  const name = alt || fileBaseName(path);
+  const blocked = reason === "outside-workspace" || reason === "sensitive" || reason === "link";
+  return (
+    <button
+      type="button"
+      class="file-unavailable"
+      data-reason={reason}
+      title={detail}
+      aria-label={`${name}: ${label}. ${detail}`}
+      onClick={() => explainUnavailable(reason)}
+    >
+      <Icon name={blocked ? "shield-check" : "warning"} class="icon-xs" />
+      <span class="file-unavailable-text">
+        <span class="file-unavailable-name">{name}</span>
+        <span class="file-unavailable-reason">{label}</span>
+      </span>
+    </button>
+  );
+}
+
+/**
+ * A picture the transcript links to, fetched through the daemon. If it can't
+ * be shown, a placeholder that says why; quiet ones (previews of a file chip)
+ * leave that to the chip, via `onUnavailable`.
+ */
+export function SessionFileImage({
+  sessionId,
+  path,
+  alt,
+  quiet,
+  onUnavailable,
+}: {
+  sessionId: string;
+  path: string;
+  alt: string;
+  quiet?: boolean;
+  onUnavailable?: (reason: FileUnavailable) => void;
+}) {
   const [src, setSrc] = useState<string | null>(null);
-  const [failed, setFailed] = useState(false);
+  const [failed, setFailed] = useState<FileUnavailable | null>(null);
   const token = storedAuth.value?.token ?? "";
   const svg = /\.svg$/i.test(path);
 
   useEffect(() => {
     let live = true;
-    setFailed(false);
+    setFailed(null);
     setSrc(null);
-    void fetchSessionFile(sessionId, path, token)
-      .then((f) => (f && svg ? svgAsImage(f.url) : (f?.url ?? null)))
-      .then((url) => {
-        if (!live) return;
-        if (url) setSrc(url);
-        else setFailed(true);
-      });
+    void (async () => {
+      const r = await fetchSessionFile(sessionId, path, token);
+      const url = r.file ? (svg ? await svgAsImage(r.file.url) : r.file.url) : null;
+      if (!live) return;
+      if (url) {
+        setSrc(url);
+        return;
+      }
+      const reason: FileUnavailable = r.unavailable ?? "missing";
+      setFailed(reason);
+      onUnavailable?.(reason);
+    })();
     return () => {
       live = false;
     };
   }, [sessionId, path, token, svg]);
 
-  if (failed) return quiet ? null : <span class="media-fallback">{alt}</span>;
+  if (failed) return quiet ? null : <FileUnavailableCard path={path} reason={failed} alt={alt} />;
   if (!src) return <span class="md-embed-loading" aria-label="Loading image" />;
   return (
     <button
@@ -146,13 +212,25 @@ export function MarkdownBody({ sessionId, section }: { sessionId: string; sectio
       mount(el, <Icon name={el.dataset.ico as IconName} class="icon-xs" />);
     }
     for (const el of root.querySelectorAll<HTMLElement>("[data-tc-img]")) {
+      const path = el.dataset.tcImg!;
+      const quiet = el.classList.contains("md-embed-quiet");
       mount(
         el,
         <SessionFileImage
           sessionId={sessionId}
-          path={el.dataset.tcImg!}
+          path={path}
           alt={el.dataset.alt ?? ""}
-          quiet={el.classList.contains("md-embed-quiet")}
+          quiet={quiet}
+          // A quiet preview that can't be shown marks its chip instead.
+          onUnavailable={
+            quiet
+              ? (reason) => {
+                  for (const chip of root.querySelectorAll<HTMLElement>("[data-tc-file]")) {
+                    if (chip.dataset.tcFile === path) markChipUnavailable(chip, reason);
+                  }
+                }
+              : undefined
+          }
         />,
       );
     }

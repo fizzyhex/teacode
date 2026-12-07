@@ -4,6 +4,66 @@ import { fileLinkPath, fileRefId, referencedFilePaths } from "@teacode/protocol/
 import { classifyLinkTarget, findColors, templateDefaultText, tokenizeUserText } from "../src/lib/chips.ts";
 import { highlightToHtml, tokenize } from "../src/lib/highlight.ts";
 import { isSafeUrl, renderMarkdown } from "../src/lib/markdown.ts";
+import {
+  clearSessionFileCache,
+  fetchSessionFile,
+  fileUnavailableCopy,
+  fileUnavailableFrom,
+  type FileUnavailable,
+} from "../src/lib/files.ts";
+
+describe("files the daemon won't hand out", () => {
+  test("each refusal reason maps to a placeholder reason", () => {
+    expect(fileUnavailableFrom(403, { reason: "outside-workspace" })).toBe("outside-workspace");
+    expect(fileUnavailableFrom(403, { reason: "denied-name" })).toBe("sensitive");
+    expect(fileUnavailableFrom(403, { reason: "denied-path" })).toBe("sensitive");
+    expect(fileUnavailableFrom(403, { reason: "denied-link" })).toBe("link");
+    expect(fileUnavailableFrom(404, { reason: "missing" })).toBe("missing");
+    expect(fileUnavailableFrom(413, { reason: "too-large" })).toBe("too-large");
+    // Older daemons, or bodies that aren't JSON.
+    expect(fileUnavailableFrom(413, null)).toBe("too-large");
+    expect(fileUnavailableFrom(404, null)).toBe("missing");
+    expect(fileUnavailableFrom(403, { reason: 42 })).toBe("missing");
+  });
+
+  test("every reason has its own plain explanation", () => {
+    const reasons: FileUnavailable[] = ["outside-workspace", "sensitive", "link", "missing", "too-large", "unreachable"];
+    const copy = reasons.map(fileUnavailableCopy);
+    expect(new Set(copy.map((c) => c.label)).size).toBe(reasons.length);
+    expect(new Set(copy.map((c) => c.detail)).size).toBe(reasons.length);
+    expect(fileUnavailableCopy("outside-workspace").detail).toContain(
+      "Shared guests can only open images, video and audio from outside this session's folder.",
+    );
+    expect(fileUnavailableCopy("sensitive").label).toBe("Blocked as sensitive");
+    expect(fileUnavailableCopy("missing").label).toBe("File not available");
+    expect(fileUnavailableCopy("too-large").label).toBe("Too large to open here");
+  });
+
+  test("a refused fetch reports why, and isn't cached", async () => {
+    const realFetch = globalThis.fetch;
+    let answer: Response = Response.json({ reason: "outside-workspace" }, { status: 403 });
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls++;
+      return answer;
+    }) as unknown as typeof fetch;
+    try {
+      clearSessionFileCache();
+      expect(await fetchSessionFile("s1", "C:/x/notes.txt", "tok")).toEqual({ unavailable: "outside-workspace" });
+      answer = new Response("Not found", { status: 404 });
+      expect(await fetchSessionFile("s1", "C:/x/notes.txt", "tok")).toEqual({ unavailable: "missing" });
+      expect(calls).toBe(2);
+      globalThis.fetch = (async () => {
+        throw new TypeError("offline");
+      }) as unknown as typeof fetch;
+      expect(await fetchSessionFile("s1", "C:/x/notes.txt", "tok")).toEqual({ unavailable: "unreachable" });
+      expect(await fetchSessionFile("s1", "C:/x/notes.txt", "")).toEqual({ unavailable: "missing" });
+    } finally {
+      globalThis.fetch = realFetch;
+      clearSessionFileCache();
+    }
+  });
+});
 
 const POPCORN =
   "C:/Users/cayde/.gemini/antigravity-cli/brain/6144b41f-f313-49f9-8a1b-7f33cb296540/popcorn_empire_embroidery.png";
