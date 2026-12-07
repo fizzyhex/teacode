@@ -1838,7 +1838,7 @@ impl TeaCodeApp {
                                         .justify_center()
                                         .cursor_pointer()
                                         .hover(|s| s.bg(colors::BG_ACTIVE()))
-                                        .tooltip(tooltip("Edit trigger", None))
+                                        .when(self.schedule_popover.is_none(), |d| d.tooltip(tooltip("Edit trigger", None)))
                                         .on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
                                             this.open_schedule_popover_for_edit(
                                                 sid_trig.clone(),

@@ -391,7 +391,7 @@ impl TeaCodeApp {
                 .hover(|s| s.border_color(colors::BORDER_STRONG()).text_color(colors::TEXT_PRIMARY()))
                 .text_size(px(12.0))
                 .text_color(colors::TEXT_PRIMARY())
-                .tooltip(tooltip(tip, None))
+                .when(!open, |d| d.tooltip(tooltip(tip, None)))
                 .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
                     if this.git_picker.is_some() {
                         this.close_git_picker(window, cx);
