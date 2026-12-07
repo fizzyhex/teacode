@@ -32,7 +32,7 @@ const SCHIP_H: f32 = 30.0;
 
 impl Render for DraggedScheduleItemView {
     fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let t = (self.born.elapsed().as_secs_f32() / 0.16).min(1.0);
+        let t = if crate::theme::reduce_motion() { 1.0 } else { (self.born.elapsed().as_secs_f32() / 0.16).min(1.0) };
         let e = ease_out(t);
         if t < 1.0 {
             window.request_animation_frame();
@@ -100,6 +100,22 @@ pub(super) struct SchedulePopover {
     pub delay_unit: DelayUnit,
     pub usage_agent: Option<String>,
 }
+
+/// A scheduled message on its way out of the tray: it fired (its message is
+/// now in the chat) or was removed. Drawn for `SCHEDULE_LEAVE` as it lifts
+/// toward the chat and fades while the tray closes the gap.
+#[derive(Clone)]
+pub(super) struct LeavingScheduleItem {
+    pub session_id: String,
+    pub subagent_id: Option<String>,
+    pub item: ScheduledMessage,
+    pub at: Instant,
+    /// It was sent (lifts toward the chat with a send glyph), not removed
+    /// (just closes its slot).
+    pub sent: bool,
+}
+
+pub(super) const SCHEDULE_LEAVE: Duration = Duration::from_millis(220);
 
 #[derive(Clone)]
 pub(super) struct EditingScheduleItem {
@@ -313,8 +329,25 @@ impl TeaCodeApp {
     }
 
     pub(super) fn upsert_schedule(&mut self, session_id: &str, schedule: ScheduleState) {
+        self.schedule_leaving.retain(|l| l.at.elapsed() < SCHEDULE_LEAVE);
         if let Some(detail) = details_mut!(self).get_mut(session_id) {
             let sub = schedule.subagent_id.clone();
+            if let Some(old) = detail.schedules.iter().find(|s| s.subagent_id == sub) {
+                let now = Instant::now();
+                for item in old.items.iter().filter(|o| !schedule.items.iter().any(|n| n.id == o.id)) {
+                    let removed = self.schedule_removing.contains(&item.id);
+                    self.schedule_removing.retain(|id| id != &item.id);
+                    if !crate::theme::reduce_motion() {
+                        self.schedule_leaving.push(LeavingScheduleItem {
+                            session_id: session_id.to_string(),
+                            subagent_id: sub.clone(),
+                            item: item.clone(),
+                            at: now,
+                            sent: !removed,
+                        });
+                    }
+                }
+            }
             if schedule.items.is_empty() && !schedule.paused {
                 detail.schedules.retain(|s| s.subagent_id != sub);
             } else if let Some(existing) = detail.schedules.iter_mut().find(|s| s.subagent_id == sub) {
@@ -563,6 +596,7 @@ impl TeaCodeApp {
         if let Some(sub) = subagent_id {
             params["subagentId"] = json!(sub);
         }
+        self.schedule_removing.push(item_id);
         self.client.call("schedule.remove", "schedule.remove", params);
     }
 
@@ -1340,10 +1374,28 @@ impl TeaCodeApp {
     /// Hidden when empty and not paused.
     pub(super) fn render_schedule_tray(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let session_id = self.active_session_id.clone()?;
-        let schedule = self.active_schedule()?;
-        if schedule.items.is_empty() && !schedule.paused {
+        let sub_now = self.active_subagent_id().map(str::to_string);
+        let leaving: Vec<(&LeavingScheduleItem, f32)> = self
+            .schedule_leaving
+            .iter()
+            .filter(|l| l.session_id == session_id && l.subagent_id == sub_now)
+            .map(|l| (l, (l.at.elapsed().as_secs_f32() / SCHEDULE_LEAVE.as_secs_f32()).min(1.0)))
+            .filter(|(_, t)| *t < 1.0)
+            .collect();
+        if !leaving.is_empty() {
+            self.motion_live.set(true);
+        }
+        let empty_state = ScheduleState { subagent_id: sub_now.clone(), paused: false, items: Vec::new() };
+        let schedule = self.active_schedule().unwrap_or(&empty_state);
+        if schedule.items.is_empty() && !schedule.paused && leaving.is_empty() {
             return None;
         }
+        // The last item leaving takes the whole tray with it.
+        let tray_fade = if schedule.items.is_empty() && !schedule.paused {
+            leaving.iter().map(|(_, t)| 1.0 - ease_out(*t)).fold(0.0, f32::max)
+        } else {
+            1.0
+        };
         let subagent_id = schedule.subagent_id.clone();
         let paused = schedule.paused;
         let can_resume = self.can_resume_schedule();
@@ -1398,49 +1450,22 @@ impl TeaCodeApp {
                         .id(SharedString::from(format!("sched-edit-row-{}", item.id)))
                         .w_full()
                         .min_w_0()
-                        .px(px(6.0))
-                        .py(px(4.0))
-                        .rounded(px(6.0))
-                        .bg(colors::BG_ELEVATED())
-                        .border_1()
-                        .border_color(tint(colors::ACCENT_LEAF(), 0.45))
+                        .py(px(2.0))
                         .flex()
                         .items_center()
                         .gap(px(6.0))
                         .child(div().flex_1().min_w_0().child(self.schedule_edit_input.clone()))
                         .child(
-                            div()
-                                .id(SharedString::from(format!("sched-edit-cancel-{}", item.id)))
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .text_size(px(11.0))
-                                .text_color(colors::TEXT_MUTED())
-                                .cursor_pointer()
-                                .hover(|s| s.bg(colors::BG_HOVER()).text_color(colors::TEXT_PRIMARY()))
+                            inline_action(SharedString::from(format!("sched-edit-cancel-{}", item.id)), "Cancel", ActionTone::Quiet)
                                 .on_click(cx.listener(|this, _ev, _w, cx| {
                                     this.cancel_edit_schedule_text(cx);
-                                }))
-                                .child("Cancel"),
+                                })),
                         )
                         .child(
-                            div()
-                                .id(SharedString::from(format!("sched-edit-save-{}", item.id)))
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(tint(colors::ACCENT_LEAF(), 0.16))
-                                .border_1()
-                                .border_color(tint(colors::ACCENT_LEAF(), 0.4))
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(colors::ACCENT_LEAF())
-                                .cursor_pointer()
-                                .hover(|s| s.bg(tint(colors::ACCENT_LEAF(), 0.26)))
+                            inline_action(SharedString::from(format!("sched-edit-save-{}", item.id)), "Save", ActionTone::Primary)
                                 .on_click(cx.listener(|this, _ev, _w, cx| {
                                     this.commit_edit_schedule_text(cx);
-                                }))
-                                .child("Save"),
+                                })),
                         )
                         .into_any_element();
                 }
@@ -1495,12 +1520,12 @@ impl TeaCodeApp {
                     .relative()
                     .w_full()
                     .min_w_0()
-                    .h(px(28.0))
+                    .h(px(scale::CONTROL))
                     .px(px(6.0))
-                    .rounded(px(6.0))
+                    .rounded(px(scale::RADIUS))
                     .flex()
                     .items_center()
-                    .gap(px(7.0))
+                    .gap(px(8.0))
                     .when(lifted, |d| d.opacity(0.35))
                     .hover(|s| s.bg(colors::BG_HOVER()))
                     .when(manageable && is_turn_end && turn_end_count > 1, |d| {
@@ -1649,7 +1674,7 @@ impl TeaCodeApp {
                             .flex_shrink_0()
                             .px(px(6.0))
                             .py(px(1.5))
-                            .rounded(px(4.5))
+                            .rounded(px(scale::RADIUS_SM))
                             .bg(if is_missed {
                                 tint(colors::ACCENT_AMBER(), 0.16)
                             } else {
@@ -1715,42 +1740,7 @@ impl TeaCodeApp {
                                 .items_center()
                                 .gap(px(4.0))
                                 .child(
-                                    div()
-                                        .id(SharedString::from(format!("sched-miss-now-{}", item.id)))
-                                        .px(px(7.0))
-                                        .py(px(1.5))
-                                        .rounded(px(4.5))
-                                        .bg(tint(colors::ACCENT_LEAF(), 0.14))
-                                        .border_1()
-                                        .border_color(tint(colors::ACCENT_LEAF(), 0.38))
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(colors::ACCENT_LEAF())
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(tint(colors::ACCENT_LEAF(), 0.24)))
-                                        .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                            this.schedule_send_now(
-                                                sid_now2.clone(),
-                                                sub_now2.clone(),
-                                                id_now2.clone(),
-                                            );
-                                            cx.stop_propagation();
-                                        }))
-                                        .child("Send now"),
-                                )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("sched-miss-resched-{}", item.id)))
-                                        .px(px(7.0))
-                                        .py(px(1.5))
-                                        .rounded(px(4.5))
-                                        .bg(colors::BG_ELEVATED())
-                                        .border_1()
-                                        .border_color(colors::BORDER_SUBTLE())
-                                        .text_size(px(10.5))
-                                        .text_color(colors::TEXT_SECONDARY())
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(colors::BG_ACTIVE()).text_color(colors::TEXT_PRIMARY()))
+                                    inline_action(SharedString::from(format!("sched-miss-resched-{}", item.id)), "Reschedule", ActionTone::Quiet)
                                         .on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
                                             this.open_schedule_popover_for_edit(
                                                 sid_trig2.clone(),
@@ -1760,8 +1750,18 @@ impl TeaCodeApp {
                                                 cx,
                                             );
                                             cx.stop_propagation();
-                                        }))
-                                        .child("Reschedule"),
+                                        })),
+                                )
+                                .child(
+                                    inline_action(SharedString::from(format!("sched-miss-now-{}", item.id)), "Send now", ActionTone::Primary)
+                                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                            this.schedule_send_now(
+                                                sid_now2.clone(),
+                                                sub_now2.clone(),
+                                                id_now2.clone(),
+                                            );
+                                            cx.stop_propagation();
+                                        })),
                                 ),
                         )
                     })
@@ -1773,18 +1773,11 @@ impl TeaCodeApp {
                                 .flex()
                                 .items_center()
                                 .gap(px(2.0))
+                                .mr(px(-2.0))
                                 .opacity(0.0)
                                 .group_hover(row_group, |s| s.opacity(1.0))
                                 .child(
-                                    div()
-                                        .id(SharedString::from(format!("sched-now-{}", item.id)))
-                                        .size(px(22.0))
-                                        .rounded(px(4.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(colors::BG_ACTIVE()))
+                                    row_icon_button(SharedString::from(format!("sched-now-{}", item.id)), Icon::PaperPlaneRightFill, colors::ACCENT_LEAF(), false)
                                         .tooltip(tooltip("Send now", None))
                                         .on_click(cx.listener(move |this, _ev, _w, cx| {
                                             this.schedule_send_now(
@@ -1793,19 +1786,10 @@ impl TeaCodeApp {
                                                 id_now.clone(),
                                             );
                                             cx.stop_propagation();
-                                        }))
-                                        .child(icon(Icon::PaperPlaneRightFill, 11.0, colors::ACCENT_LEAF())),
+                                        })),
                                 )
                                 .child(
-                                    div()
-                                        .id(SharedString::from(format!("sched-trig-{}", item.id)))
-                                        .size(px(22.0))
-                                        .rounded(px(4.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(colors::BG_ACTIVE()))
+                                    row_icon_button(SharedString::from(format!("sched-trig-{}", item.id)), Icon::CalendarBlank, colors::TEXT_SECONDARY(), false)
                                         .when(self.schedule_popover.is_none(), |d| d.tooltip(tooltip("Edit trigger", None)))
                                         .on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
                                             this.open_schedule_popover_for_edit(
@@ -1816,20 +1800,11 @@ impl TeaCodeApp {
                                                 cx,
                                             );
                                             cx.stop_propagation();
-                                        }))
-                                        .child(icon(Icon::CalendarBlank, 11.5, colors::TEXT_SECONDARY())),
+                                        })),
                                 )
                                 .when(can_edit_text, |d| {
                                     d.child(
-                                        div()
-                                            .id(SharedString::from(format!("sched-edit-{}", item.id)))
-                                            .size(px(22.0))
-                                            .rounded(px(4.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(colors::BG_ACTIVE()))
+                                        row_icon_button(SharedString::from(format!("sched-edit-{}", item.id)), Icon::PencilSimple, colors::TEXT_SECONDARY(), false)
                                             .tooltip(tooltip("Edit text", None))
                                             .on_click(cx.listener(move |this, _ev, window, cx| {
                                                 this.begin_edit_schedule_text(
@@ -1841,20 +1816,11 @@ impl TeaCodeApp {
                                                     cx,
                                                 );
                                                 cx.stop_propagation();
-                                            }))
-                                            .child(icon(Icon::PencilSimple, 11.5, colors::TEXT_SECONDARY())),
+                                            })),
                                     )
                                 })
                                 .child(
-                                    div()
-                                        .id(SharedString::from(format!("sched-rm-{}", item.id)))
-                                        .size(px(22.0))
-                                        .rounded(px(4.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(colors::BG_ACTIVE()))
+                                    row_icon_button(SharedString::from(format!("sched-rm-{}", item.id)), Icon::X, colors::TEXT_MUTED(), true)
                                         .tooltip(tooltip("Remove", None))
                                         .on_click(cx.listener(move |this, _ev, _w, cx| {
                                             this.schedule_remove(
@@ -1863,8 +1829,7 @@ impl TeaCodeApp {
                                                 id_rm.clone(),
                                             );
                                             cx.stop_propagation();
-                                        }))
-                                        .child(icon(Icon::X, 11.5, colors::TEXT_MUTED())),
+                                        })),
                                 ),
                         )
                     })
@@ -1898,28 +1863,55 @@ impl TeaCodeApp {
                 )
                 .when(can_resume, |d| {
                     d.child(
-                        div()
-                            .id("schedule-resume-btn")
-                            .px(px(7.5))
-                            .py(px(2.0))
-                            .rounded(px(5.0))
-                            .bg(tint(colors::ACCENT_LEAF(), 0.14))
-                            .border_1()
-                            .border_color(tint(colors::ACCENT_LEAF(), 0.35))
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(colors::ACCENT_LEAF())
-                            .cursor_pointer()
-                            .hover(|s| s.bg(tint(colors::ACCENT_LEAF(), 0.24)))
-                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        inline_action("schedule-resume-btn", "Resume", ActionTone::Primary).on_click(cx.listener(
+                            move |this, _ev, _w, cx| {
                                 this.schedule_resume(sid_r.clone(), sub_r.clone());
                                 cx.stop_propagation();
-                            }))
-                            .child("Resume"),
+                            },
+                        )),
                     )
                 })
                 .into_any_element()
         };
+
+        // Items that just fired (or were removed) lift toward the chat and
+        // fade while their slot closes; the message itself eases into the chat.
+        let leaving_rows: Vec<AnyElement> = leaving
+            .iter()
+            .map(|(l, t)| {
+                let e = ease_out(*t);
+                let preview = single_line_preview(&l.item.text);
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .h(px(scale::CONTROL * (1.0 - e)))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .relative()
+                            .top(px(-10.0 * e))
+                            .h(px(scale::CONTROL))
+                            .px(px(6.0))
+                            .rounded(px(scale::RADIUS))
+                            .when(l.sent, |d| d.bg(tint(colors::ACCENT_LEAF(), 0.10 * (1.0 - e))))
+                            .opacity(1.0 - e)
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .when(l.sent, |d| d.child(icon(Icon::PaperPlaneRightFill, scale::ICON_SM, colors::ACCENT_LEAF())))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .text_color(colors::TEXT_SECONDARY())
+                                    .child(if preview.is_empty() { "(attachment)".to_string() } else { preview }),
+                            ),
+                    )
+                    .into_any_element()
+            })
+            .collect();
 
         let (turn_end_rows, other_rows): (Vec<AnyElement>, Vec<AnyElement>) = {
             let mut all = rows;
@@ -1934,35 +1926,31 @@ impl TeaCodeApp {
                 .min_w_0()
                 .px(px(6.0))
                 .py(px(5.0))
-                .rounded(px(10.0))
+                .rounded(px(scale::RADIUS_FLOAT))
                 .bg(colors::BG_SURFACE())
                 .border_1()
                 .border_color(colors::BORDER_SUBTLE())
+                .opacity(tray_fade)
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
                 .child(
                     div()
                         .w_full()
+                        .min_h(px(scale::CONTROL_SM))
                         .px(px(6.0))
-                        .py(px(2.5))
                         .flex()
                         .items_center()
                         .justify_between()
                         .gap(px(8.0))
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(colors::TEXT_MUTED())
-                                .child(if total_count == 0 {
-                                    "Scheduled".to_string()
-                                } else {
-                                    format!("Scheduled · {total_count}")
-                                }),
-                        )
+                        .child(section_label(if total_count == 0 {
+                            "Scheduled".to_string()
+                        } else {
+                            format!("Scheduled · {total_count}")
+                        }))
                         .when(paused && !has_other_items, |d| d.child(paused_controls())),
                 )
+                .children(leaving_rows)
                 .when(!turn_end_rows.is_empty(), |d| {
                     if show_turn_end_paused && has_other_items {
                         d.child(
@@ -1980,22 +1968,17 @@ impl TeaCodeApp {
                                 .child(
                                     div()
                                         .w_full()
+                                        .min_h(px(scale::CONTROL_SM))
                                         .px(px(4.0))
-                                        .py(px(1.5))
                                         .flex()
                                         .items_center()
                                         .justify_between()
                                         .gap(px(8.0))
-                                        .child(
-                                            div()
-                                                .text_size(px(10.5))
-                                                .text_color(colors::TEXT_MUTED())
-                                                .child(if turn_end_count == 1 {
-                                                    "After this turn".to_string()
-                                                } else {
-                                                    format!("After this turn · {turn_end_count}")
-                                                }),
-                                        )
+                                        .child(section_label(if turn_end_count == 1 {
+                                            "After this turn".to_string()
+                                        } else {
+                                            format!("After this turn · {turn_end_count}")
+                                        }))
                                         .child(paused_controls()),
                                 )
                                 .children(turn_end_rows),

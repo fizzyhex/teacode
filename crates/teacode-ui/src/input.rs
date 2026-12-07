@@ -520,6 +520,9 @@ pub struct TextInput {
     preferred_x: Option<Pixels>,
     max_height: Pixels,
     leading_icon: Option<Icon>,
+    /// Sized like the other 32px fields (search, sheet fields) instead of a
+    /// roomier message line.
+    field: bool,
     id: SharedString,
 }
 
@@ -546,12 +549,19 @@ impl TextInput {
             preferred_x: None,
             max_height: if multiline { px(220.) } else { px(22.) },
             leading_icon: None,
+            field: false,
             id: SharedString::from(format!("text-input-{n}")),
         }
     }
 
     pub fn with_leading_icon(mut self, which: Icon) -> Self {
         self.leading_icon = Some(which);
+        self
+    }
+
+    /// A 32px field, to sit in a row beside 32px buttons.
+    pub fn with_field_height(mut self) -> Self {
+        self.field = true;
         self
     }
 
@@ -1029,7 +1039,7 @@ impl Render for TextInput {
             .px(px(10.0) - CHIP_PAD_X)
             // Search-style fields (with a leading glyph) sit in toolbars beside
             // 32px buttons; message fields keep a roomier line.
-            .py(px(if self.leading_icon.is_some() { 5.0 } else { 7.0 }))
+            .py(px(if self.leading_icon.is_some() || self.field { 5.0 } else { 7.0 }))
             .rounded(px(crate::theme::scale::RADIUS))
             .bg(colors::BG_SURFACE())
             .border_1()

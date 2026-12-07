@@ -336,75 +336,44 @@ impl TeaCodeApp {
         presence: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let scrim_alpha = (0xa0 as f32 * presence).round().clamp(0.0, 255.0) as u32;
         let id_pfx = if live { "devices" } else { "devices-closing" };
         let copied_recently = self
             .devices_ui
             .copied_at
             .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+        let card = |border: Rgba, bg: Rgba| {
+            div()
+                .w_full()
+                .p(px(14.0))
+                .rounded(px(scale::RADIUS_CARD))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+        };
+        let heading = |title: SharedString, detail: &'static str| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(div().min_w_0().truncate().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(colors::TEXT_PRIMARY()).child(title))
+                .child(div().text_size(px(11.5)).text_color(colors::TEXT_MUTED()).child(detail))
+        };
 
         let pairing_section: AnyElement = match &snap.pairing {
-            PairingUiState::Idle => div()
-                .w_full()
-                .p(px(12.0))
-                .rounded(px(9.0))
-                .bg(colors::BG_SURFACE())
-                .border_1()
-                .border_color(colors::BORDER_SUBTLE())
+            PairingUiState::Idle => card(colors::BORDER_SUBTLE(), colors::BG_SURFACE())
                 .flex()
                 .items_center()
-                .justify_between()
                 .gap(px(12.0))
+                .child(heading("Add a device".into(), "Connect a phone, browser, or CLI"))
                 .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(colors::TEXT_PRIMARY())
-                                .child("Add a device"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(colors::TEXT_MUTED())
-                                .child("Connect a phone, browser, or CLI"),
-                        ),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("{id_pfx}-pair-btn")))
-                        .flex_shrink_0()
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(7.0))
-                        .bg(tint(colors::ACCENT_LEAF(), 0.16))
-                        .border_1()
-                        .border_color(tint(colors::ACCENT_LEAF(), 0.42))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(colors::ACCENT_LEAF())
-                        .when(live, |d| {
-                            d.cursor_pointer()
-                                .hover(|s| s.bg(tint(colors::ACCENT_LEAF(), 0.25)))
-                                .on_click(cx.listener(|this, _ev, _w, cx| {
-                                    this.prompt_pairing_warning(cx);
-                                }))
-                        })
-                        .child("Pair a device"),
+                    sheet_button(SharedString::from(format!("{id_pfx}-pair-btn")), None, "Pair a device", ActionTone::Primary, live)
+                        .when(live, |d| d.on_click(cx.listener(|this, _ev, _w, cx| this.prompt_pairing_warning(cx)))),
                 )
                 .into_any_element(),
 
-            PairingUiState::ConfirmWarning => div()
-                .w_full()
-                .p(px(14.0))
-                .rounded(px(9.0))
-                .bg(tint(colors::ACCENT_AMBER(), 0.08))
-                .border_1()
-                .border_color(tint(colors::ACCENT_AMBER(), 0.38))
+            PairingUiState::ConfirmWarning => card(tint(colors::ACCENT_AMBER(), 0.38), tint(colors::ACCENT_AMBER(), 0.08))
                 .flex()
                 .flex_col()
                 .gap(px(12.0))
@@ -413,12 +382,7 @@ impl TeaCodeApp {
                         .flex()
                         .items_start()
                         .gap(px(10.0))
-                        .child(
-                            div()
-                                .mt(px(1.5))
-                                .flex_shrink_0()
-                                .child(icon(Icon::Warning, 16.0, colors::ACCENT_AMBER())),
-                        )
+                        .child(div().mt(px(1.0)).flex_shrink_0().child(icon(Icon::Warning, scale::ICON_LG, colors::ACCENT_AMBER())))
                         .child(
                             div()
                                 .flex_1()
@@ -436,62 +400,27 @@ impl TeaCodeApp {
                         .justify_end()
                         .gap(px(8.0))
                         .child(
-                            toolbar_button(
-                                if live {
-                                    "devices-warn-cancel"
-                                } else {
-                                    "devices-closing-warn-cancel"
-                                },
-                                "Cancel",
-                            )
-                            .when(live, |d| {
-                                d.on_click(cx.listener(|this, _ev, _w, cx| {
-                                    this.devices_ui.pairing = PairingUiState::Idle;
-                                    cx.notify();
-                                }))
-                            }),
+                            sheet_button(SharedString::from(format!("{id_pfx}-warn-cancel")), None, "Cancel", ActionTone::Secondary, live)
+                                .when(live, |d| {
+                                    d.on_click(cx.listener(|this, _ev, _w, cx| {
+                                        this.devices_ui.pairing = PairingUiState::Idle;
+                                        cx.notify();
+                                    }))
+                                }),
                         )
                         .child(
-                            div()
-                                .id(SharedString::from(format!("{id_pfx}-warn-confirm")))
-                                .px(px(12.0))
-                                .py(px(6.0))
-                                .rounded(px(7.0))
-                                .bg(tint(colors::ACCENT_LEAF(), 0.16))
-                                .border_1()
-                                .border_color(tint(colors::ACCENT_LEAF(), 0.42))
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(colors::ACCENT_LEAF())
-                                .when(live, |d| {
-                                    d.cursor_pointer()
-                                        .hover(|s| s.bg(tint(colors::ACCENT_LEAF(), 0.25)))
-                                        .on_click(cx.listener(|this, _ev, _w, cx| {
-                                            this.begin_pairing(cx);
-                                        }))
-                                })
-                                .child("Pair a device"),
+                            sheet_button(SharedString::from(format!("{id_pfx}-warn-confirm")), None, "Pair a device", ActionTone::Primary, live)
+                                .when(live, |d| d.on_click(cx.listener(|this, _ev, _w, cx| this.begin_pairing(cx)))),
                         ),
                 )
                 .into_any_element(),
 
-            PairingUiState::Requesting => div()
-                .w_full()
-                .p(px(14.0))
-                .rounded(px(9.0))
-                .bg(colors::BG_SURFACE())
-                .border_1()
-                .border_color(colors::BORDER_SUBTLE())
+            PairingUiState::Requesting => card(colors::BORDER_SUBTLE(), colors::BG_SURFACE())
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .child(icon(Icon::ArrowClockwise, 13.0, colors::TEXT_SECONDARY()))
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .text_color(colors::TEXT_SECONDARY())
-                        .child("Generating pairing code…"),
-                )
+                .child(icon(Icon::ArrowClockwise, scale::ICON, colors::TEXT_SECONDARY()))
+                .child(div().text_size(px(12.5)).text_color(colors::TEXT_SECONDARY()).child("Generating pairing code…"))
                 .into_any_element(),
 
             PairingUiState::Active(code) => {
@@ -501,194 +430,118 @@ impl TeaCodeApp {
                 let (address, qr_payload) =
                     pairing_address_and_qr(&code.addresses, &self.remote_ui.status.serve, &code.code);
                 let qr_el = (!expired)
-                    .then(|| qr_payload.as_deref().and_then(|p| qr::render_qr(p, 148.0)))
+                    .then(|| qr_payload.as_deref().and_then(|p| qr::render_qr(p, 132.0)))
                     .flatten();
 
-                div()
-                    .w_full()
-                    .p(px(14.0))
-                    .rounded(px(9.0))
-                    .bg(colors::BG_SURFACE())
-                    .border_1()
-                    .border_color(if expired {
-                        tint(colors::ACCENT_AMBER(), 0.35)
-                    } else {
-                        tint(colors::ACCENT_LEAF(), 0.28)
-                    })
-                    .flex()
-                    .items_stretch()
-                    .gap(px(14.0))
-                    // Left column: code, countdown, address, actions.
-                    // Right slot stays naturally open for a future QR code.
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(colors::TEXT_SECONDARY())
-                                            .child("Pairing code"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .font_family(MONO_FONT)
-                                            .text_color(if expired {
-                                                colors::ACCENT_AMBER()
-                                            } else {
-                                                colors::TEXT_MUTED()
-                                            })
-                                            .child(if expired {
-                                                "Expired".to_string()
-                                            } else {
-                                                format!("Expires in {}", format_countdown(remaining))
-                                            }),
-                                    ),
-                            )
-                            .child(render_pairing_code_glyphs(&code.code, expired))
-                            .when_some(address, |d, addr| {
-                                d.child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .truncate()
-                                        .font_family(MONO_FONT)
-                                        .text_size(px(11.5))
-                                        .text_color(colors::TEXT_MUTED())
-                                        .child(addr),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .mt(px(4.0))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .when(!expired, |d| {
-                                        d.child(
-                                            div()
-                                                .id(SharedString::from(format!("{id_pfx}-copy-code")))
-                                                .px(px(10.0))
-                                                .py(px(5.0))
-                                                .rounded(px(6.0))
-                                                .bg(colors::BG_ELEVATED())
-                                                .border_1()
-                                                .border_color(colors::BORDER_STRONG())
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(5.0))
-                                                .text_size(px(12.0))
-                                                .text_color(colors::TEXT_PRIMARY())
-                                                .when(live, |d| {
-                                                    d.cursor_pointer()
-                                                        .hover(|s| s.bg(colors::BG_HOVER()))
-                                                        .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                                            this.devices_ui.copied_at = Some(Instant::now());
-                                                            this.copy_with_toast(raw_code.clone(), "pairing code", cx);
-                                                        }))
-                                                })
-                                                .child(icon(
-                                                    if copied_recently { Icon::Check } else { Icon::Copy },
-                                                    12.5,
-                                                    if copied_recently {
-                                                        colors::ACCENT_GREEN()
-                                                    } else {
-                                                        colors::TEXT_SECONDARY()
-                                                    },
-                                                ))
-                                                .child(if copied_recently { "Copied" } else { "Copy" }),
-                                        )
-                                    })
-                                    .when(expired, |d| {
-                                        d.child(
-                                            div()
-                                                .id(SharedString::from(format!("{id_pfx}-new-code")))
-                                                .px(px(10.0))
-                                                .py(px(5.0))
-                                                .rounded(px(6.0))
-                                                .bg(tint(colors::ACCENT_LEAF(), 0.16))
-                                                .border_1()
-                                                .border_color(tint(colors::ACCENT_LEAF(), 0.42))
-                                                .text_size(px(12.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(colors::ACCENT_LEAF())
-                                                .when(live, |d| {
-                                                    d.cursor_pointer()
-                                                        .hover(|s| s.bg(tint(colors::ACCENT_LEAF(), 0.25)))
-                                                        .on_click(cx.listener(|this, _ev, _w, cx| {
-                                                            this.begin_pairing(cx);
-                                                        }))
-                                                })
-                                                .child("New code"),
-                                        )
-                                    })
-                                    .child(
-                                        toolbar_button(
-                                            if live { "devices-pair-cancel" } else { "devices-closing-pair-cancel" },
-                                            "Cancel",
-                                        )
-                                        .when(live, |d| {
-                                            d.on_click(cx.listener(|this, _ev, _w, cx| {
-                                                this.cancel_pairing(cx);
-                                            }))
-                                        }),
-                                    ),
-                            ),
-                    )
-                    // QR code when serving over Tailscale HTTPS.
-                    .children(qr_el)
-                    .into_any_element()
-            }
-
-            PairingUiState::Completed(dev) => div()
-                .w_full()
-                .p(px(12.0))
-                .rounded(px(9.0))
-                .bg(tint(colors::ACCENT_GREEN(), 0.08))
-                .border_1()
-                .border_color(tint(colors::ACCENT_GREEN(), 0.35))
+                card(
+                    if expired { tint(colors::ACCENT_AMBER(), 0.35) } else { tint(colors::ACCENT_LEAF(), 0.28) },
+                    colors::BG_SURFACE(),
+                )
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap(px(10.0))
+                .gap(px(14.0))
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
+                        .flex_1()
                         .min_w_0()
-                        .child(icon(Icon::Check, 15.0, colors::ACCENT_GREEN()))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
                         .child(
                             div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(colors::TEXT_PRIMARY())
-                                .child(format!("Paired {}", dev.name)),
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(section_label("Pairing code"))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_family(MONO_FONT)
+                                        .text_color(if expired { colors::ACCENT_AMBER() } else { colors::TEXT_MUTED() })
+                                        .child(if expired {
+                                            "Expired".to_string()
+                                        } else {
+                                            format!("Expires in {}", format_countdown(remaining))
+                                        }),
+                                ),
+                        )
+                        .child(render_pairing_code_glyphs(&code.code, expired))
+                        .when_some(address, |d, addr| {
+                            d.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(11.5))
+                                    .text_color(colors::TEXT_MUTED())
+                                    .child(addr),
+                            )
+                        })
+                        // While the code is live, say what happens next; no
+                        // pulse here, that dot means an agent is working.
+                        .when(!expired, |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(colors::TEXT_SECONDARY())
+                                    .child("Waiting for a device…"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .mt(px(2.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .when(!expired, |d| {
+                                    d.child(
+                                        sheet_button(
+                                            SharedString::from(format!("{id_pfx}-copy-code")),
+                                            Some(if copied_recently { Icon::Check } else { Icon::Copy }),
+                                            if copied_recently { "Copied" } else { "Copy code" },
+                                            ActionTone::Secondary,
+                                            live,
+                                        )
+                                        .when(live, |d| {
+                                            d.on_click(cx.listener(move |this, _ev, _w, cx| {
+                                                this.devices_ui.copied_at = Some(Instant::now());
+                                                this.copy_with_toast(raw_code.clone(), "pairing code", cx);
+                                            }))
+                                        }),
+                                    )
+                                })
+                                .when(expired, |d| {
+                                    d.child(
+                                        sheet_button(SharedString::from(format!("{id_pfx}-new-code")), None, "New code", ActionTone::Primary, live)
+                                            .when(live, |d| d.on_click(cx.listener(|this, _ev, _w, cx| this.begin_pairing(cx)))),
+                                    )
+                                })
+                                .child(
+                                    sheet_button(SharedString::from(format!("{id_pfx}-pair-cancel")), None, "Cancel", ActionTone::Quiet, live)
+                                        .when(live, |d| d.on_click(cx.listener(|this, _ev, _w, cx| this.cancel_pairing(cx)))),
+                                ),
                         ),
                 )
+                // QR code when serving over Tailscale HTTPS.
+                .children(qr_el)
+                .into_any_element()
+            }
+
+            PairingUiState::Completed(dev) => card(tint(colors::ACCENT_GREEN(), 0.35), tint(colors::ACCENT_GREEN(), 0.08))
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(icon(Icon::Check, scale::ICON_LG, colors::ACCENT_GREEN()))
+                .child(heading(format!("Paired {}", dev.name).into(), "It can connect from now on"))
                 .child(
-                    toolbar_button(
-                        if live { "devices-pair-done" } else { "devices-closing-pair-done" },
-                        "Done",
-                    )
-                    .when(live, |d| {
-                        d.on_click(cx.listener(|this, _ev, _w, cx| {
-                            this.devices_ui.pairing = PairingUiState::Idle;
-                            cx.notify();
-                        }))
-                    }),
+                    sheet_button(SharedString::from(format!("{id_pfx}-pair-done")), None, "Done", ActionTone::Secondary, live)
+                        .when(live, |d| {
+                            d.on_click(cx.listener(|this, _ev, _w, cx| {
+                                this.devices_ui.pairing = PairingUiState::Idle;
+                                cx.notify();
+                            }))
+                        }),
                 )
                 .into_any_element(),
         };
@@ -703,14 +556,9 @@ impl TeaCodeApp {
                 let dev_name_rename = dev.name.clone();
                 let dev_id_revoke = dev.id.clone();
                 let dev_id_confirm = dev.id.clone();
-                let row_group = SharedString::from(format!("{id_pfx}-dev-g-{}", dev.id));
 
-                let status_line: AnyElement = if dev.online {
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(colors::ACCENT_LEAF())
-                        .child("Online")
-                        .into_any_element()
+                let status_line = if dev.online {
+                    div().text_size(px(11.5)).text_color(colors::ACCENT_LEAF()).child("Online")
                 } else {
                     let seen = dev
                         .last_seen_at
@@ -718,341 +566,163 @@ impl TeaCodeApp {
                         .map(relative_time)
                         .filter(|s| !s.is_empty())
                         .map(|s| format!("Last seen {s}"))
-                        .unwrap_or_else(|| "Never seen".to_string());
+                        .unwrap_or_else(|| "Not connected yet".to_string());
+                    div().text_size(px(11.5)).text_color(colors::TEXT_MUTED()).child(seen)
+                };
+
+                let controls: AnyElement = if is_renaming {
                     div()
-                        .text_size(px(11.5))
-                        .text_color(colors::TEXT_MUTED())
-                        .child(seen)
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            inline_action(SharedString::from(format!("{id_pfx}-rcancel-{}", dev.id)), "Cancel", ActionTone::Quiet)
+                                .on_click(cx.listener(|this, _ev, _w, cx| this.cancel_rename_device(cx))),
+                        )
+                        .child(
+                            inline_action(SharedString::from(format!("{id_pfx}-save-{}", dev.id)), "Save", ActionTone::Primary)
+                                .on_click(cx.listener(|this, _ev, _w, cx| this.commit_rename_device(cx))),
+                        )
+                        .into_any_element()
+                } else if is_confirming {
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            inline_action(SharedString::from(format!("{id_pfx}-rev-cancel-{}", dev.id)), "Cancel", ActionTone::Quiet)
+                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                    this.devices_ui.confirm_revoke_id = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            inline_action(SharedString::from(format!("{id_pfx}-rev-confirm-{}", dev.id)), "Revoke", ActionTone::Destructive)
+                                .on_click(cx.listener(move |this, _ev, _w, cx| this.revoke_device(dev_id_confirm.clone(), cx))),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .when(live, |d| {
+                            d.child(
+                                row_icon_button(SharedString::from(format!("{id_pfx}-ren-{}", dev.id)), Icon::PencilSimple, colors::TEXT_SECONDARY(), false)
+                                    .tooltip(tooltip("Rename", None))
+                                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                                        this.start_rename_device(dev_id_rename.clone(), dev_name_rename.clone(), window, cx);
+                                    })),
+                            )
+                            .child(
+                                row_icon_button(SharedString::from(format!("{id_pfx}-rev-{}", dev.id)), Icon::Trash, colors::TEXT_MUTED(), true)
+                                    .tooltip(tooltip("Revoke access", None))
+                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                        this.devices_ui.renaming_id = None;
+                                        this.devices_ui.confirm_revoke_id = Some(dev_id_revoke.clone());
+                                        cx.notify();
+                                    })),
+                            )
+                        })
                         .into_any_element()
                 };
 
                 div()
                     .id(SharedString::from(format!("{id_pfx}-dev-{}", dev.id)))
-                    .group(row_group.clone())
                     .w_full()
+                    .h(px(52.0))
                     .px(px(10.0))
-                    .py(px(8.0))
-                    .rounded(px(8.0))
+                    .rounded(px(scale::RADIUS_CARD))
                     .bg(colors::BG_SURFACE())
                     .border_1()
-                    .border_color(if is_confirming {
-                        tint(colors::ACCENT_RED(), 0.35)
-                    } else {
-                        colors::BORDER_SUBTLE()
-                    })
+                    .border_color(if is_confirming { tint(colors::ACCENT_RED(), 0.35) } else { colors::BORDER_SUBTLE() })
                     .flex()
                     .items_center()
                     .gap(px(10.0))
                     .child(
                         div()
-                            .size(px(28.0))
+                            .size(px(scale::CONTROL))
                             .flex_shrink_0()
-                            .rounded(px(6.0))
-                            .bg(if dev.online {
-                                tint(colors::ACCENT_LEAF(), 0.10)
-                            } else {
-                                colors::BG_ELEVATED()
-                            })
+                            .rounded(px(scale::RADIUS))
+                            .bg(if dev.online { tint(colors::ACCENT_LEAF(), 0.10) } else { colors::BG_ELEVATED() })
                             .border_1()
-                            .border_color(if dev.online {
-                                tint(colors::ACCENT_LEAF(), 0.28)
-                            } else {
-                                colors::BORDER_SUBTLE()
-                            })
+                            .border_color(if dev.online { tint(colors::ACCENT_LEAF(), 0.28) } else { colors::BORDER_SUBTLE() })
                             .flex()
                             .items_center()
                             .justify_center()
                             .child(icon(
                                 device_icon(dev.kind),
-                                14.0,
-                                if dev.online {
-                                    colors::ACCENT_LEAF()
-                                } else {
-                                    colors::TEXT_MUTED()
-                                },
+                                scale::ICON,
+                                if dev.online { colors::ACCENT_LEAF() } else { colors::TEXT_MUTED() },
                             )),
                     )
-                    .child(
+                    .child(if is_renaming {
+                        // The field takes the name and status lines' place, so
+                        // the row keeps its height while renaming.
+                        div().flex_1().min_w_0().child(self.devices_ui.rename_input.clone()).into_any_element()
+                    } else {
                         div()
                             .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
-                            .child(if is_renaming {
-                                div()
-                                    .w_full()
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(5.0))
-                                    .bg(colors::BG_ELEVATED())
-                                    .border_1()
-                                    .border_color(colors::BORDER_STRONG())
-                                    .child(self.devices_ui.rename_input.clone())
-                                    .into_any_element()
-                            } else {
+                            .child(
                                 div()
                                     .min_w_0()
                                     .truncate()
                                     .text_size(px(13.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(colors::TEXT_PRIMARY())
-                                    .child(dev.name.clone())
-                                    .into_any_element()
-                            })
-                            .child(status_line),
-                    )
-                    .child(if is_renaming {
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("{id_pfx}-save-{}", dev.id)))
-                                    .px(px(8.0))
-                                    .py(px(4.0))
-                                    .rounded(px(5.0))
-                                    .bg(tint(colors::ACCENT_LEAF(), 0.16))
-                                    .text_size(px(11.5))
-                                    .text_color(colors::ACCENT_LEAF())
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(tint(colors::ACCENT_LEAF(), 0.26)))
-                                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                                        this.commit_rename_device(cx);
-                                    }))
-                                    .child("Save"),
+                                    .child(dev.name.clone()),
                             )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("{id_pfx}-rcancel-{}", dev.id)))
-                                    .px(px(7.0))
-                                    .py(px(4.0))
-                                    .rounded(px(5.0))
-                                    .text_size(px(11.5))
-                                    .text_color(colors::TEXT_MUTED())
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(colors::BG_HOVER()).text_color(colors::TEXT_PRIMARY()))
-                                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                                        this.cancel_rename_device(cx);
-                                    }))
-                                    .child("Cancel"),
-                            )
-                            .into_any_element()
-                    } else if is_confirming {
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("{id_pfx}-rev-cancel-{}", dev.id)))
-                                    .px(px(8.0))
-                                    .py(px(4.0))
-                                    .rounded(px(5.0))
-                                    .border_1()
-                                    .border_color(colors::BORDER_SUBTLE())
-                                    .text_size(px(11.5))
-                                    .text_color(colors::TEXT_SECONDARY())
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(colors::BG_HOVER()).text_color(colors::TEXT_PRIMARY()))
-                                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                                        this.devices_ui.confirm_revoke_id = None;
-                                        cx.notify();
-                                    }))
-                                    .child("Cancel"),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("{id_pfx}-rev-confirm-{}", dev.id)))
-                                    .px(px(9.0))
-                                    .py(px(4.0))
-                                    .rounded(px(5.0))
-                                    .bg(colors::ACCENT_RED())
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(colors::BG_VOID())
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(gpui::rgb(0xef4444)))
-                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                        this.revoke_device(dev_id_confirm.clone(), cx);
-                                    }))
-                                    .child("Revoke"),
-                            )
-                            .into_any_element()
-                    } else {
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("{id_pfx}-ren-{}", dev.id)))
-                                    .size(px(26.0))
-                                    .rounded(px(6.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .when(live, |d| {
-                                        d.cursor_pointer()
-                                            .hover(|s| s.bg(colors::BG_HOVER()))
-                                            .tooltip(tooltip("Rename", None))
-                                            .on_click(cx.listener(move |this, _ev, window, cx| {
-                                                this.start_rename_device(
-                                                    dev_id_rename.clone(),
-                                                    dev_name_rename.clone(),
-                                                    window,
-                                                    cx,
-                                                );
-                                            }))
-                                    })
-                                    .child(icon(Icon::PencilSimple, 13.0, colors::TEXT_SECONDARY())),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("{id_pfx}-rev-{}", dev.id)))
-                                    .size(px(26.0))
-                                    .rounded(px(6.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .when(live, |d| {
-                                        d.cursor_pointer()
-                                            .hover(|s| s.bg(tint(colors::ACCENT_RED(), 0.14)))
-                                            .tooltip(tooltip("Revoke access", None))
-                                            .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                                this.devices_ui.renaming_id = None;
-                                                this.devices_ui.confirm_revoke_id = Some(dev_id_revoke.clone());
-                                                cx.notify();
-                                            }))
-                                    })
-                                    .child(icon(Icon::Trash, 13.0, colors::TEXT_MUTED())),
-                            )
+                            .child(status_line)
                             .into_any_element()
                     })
+                    .child(controls)
                     .into_any_element()
             })
             .collect();
 
-        deferred(
-            div()
-                .id(SharedString::from(format!("{id_pfx}-overlay")))
-                .when(live, |d| d.occlude())
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .bg(gpui::rgba(scrim_alpha))
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(live, |d| {
-                    d.on_click(cx.listener(|this, _ev, _w, cx| {
-                        this.close_devices_sheet(cx);
-                    }))
-                })
-                .child(
-                    div()
-                        .id(SharedString::from(format!("{id_pfx}-card")))
-                        .relative()
-                        .top(px((1.0 - presence) * -6.0))
-                        .opacity(presence)
-                        .w(px(scale::SHEET_W))
-                        .max_h(px(scale::SHEET_MAX_H))
-                        .p(px(18.0))
-                        .rounded(px(scale::RADIUS_LG))
-                        .bg(colors::BG_POPOVER())
-                        .border_1()
-                        .border_color(colors::BORDER_STRONG())
-                        .shadow(popover_shadow(presence))
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.0))
-                        .child(rim_light(0.09))
-                        .when(live, |d| d.on_click(|_, _, cx| cx.stop_propagation()))
-                        // Header
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .child(icon(Icon::Laptop, 16.0, colors::TEXT_SECONDARY()))
-                                        .child(
-                                            div()
-                                                .text_size(px(15.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(colors::TEXT_PRIMARY())
-                                                .child("Devices"),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("{id_pfx}-close")))
-                                        .size(px(scale::CONTROL))
-                                        .rounded(px(6.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .when(live, |d| {
-                                            d.cursor_pointer()
-                                                .hover(|s| s.bg(colors::BG_HOVER()))
-                                                .tooltip(tooltip("Close", Some("Esc")))
-                                                .on_click(cx.listener(|this, _ev, _w, cx| {
-                                                    this.close_devices_sheet(cx);
-                                                }))
-                                        })
-                                        .child(icon(Icon::X, 13.0, colors::TEXT_MUTED())),
-                                ),
-                        )
-                        // Pair a device section
-                        .child(pairing_section)
-                        // Paired devices list
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(colors::TEXT_MUTED())
-                                        .child("Paired devices"),
-                                )
-                                .child(if device_rows.is_empty() {
-                                    div()
-                                        .py(px(16.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(12.5))
-                                        .text_color(colors::TEXT_MUTED())
-                                        .child(if self.devices_ui.loading {
-                                            "Loading…"
-                                        } else {
-                                            "No paired devices"
-                                        })
-                                        .into_any_element()
-                                } else {
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(6.0))
-                                        .children(device_rows)
-                                        .into_any_element()
-                                }),
-                        ),
-                ),
+        let header = sheet_header(
+            id_pfx,
+            icon(Icon::Laptop, scale::ICON_LG, colors::TEXT_SECONDARY()).into_any_element(),
+            "Devices",
+            live,
+            cx.listener(|this, _ev, _w, cx| this.close_devices_sheet(cx)),
+        );
+        let list = div()
+            .id(SharedString::from(format!("{id_pfx}-scroll")))
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(section_label("Paired devices").px(px(2.0)))
+            .child(if device_rows.is_empty() {
+                div()
+                    .py(px(16.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.0))
+                    .text_color(colors::TEXT_MUTED())
+                    .child(if self.devices_ui.loading { "Loading…" } else { "No paired devices" })
+                    .into_any_element()
+            } else {
+                div().flex().flex_col().gap(px(6.0)).children(device_rows).into_any_element()
+            });
+        self.sheet_frame(
+            id_pfx,
+            live,
+            presence,
+            cx.listener(|this, _ev, _w, cx| this.close_devices_sheet(cx)),
+            vec![header, pairing_section, list.into_any_element()],
         )
-        .into_any_element()
     }
 }
 

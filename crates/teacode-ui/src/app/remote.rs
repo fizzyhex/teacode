@@ -161,23 +161,7 @@ fn format_invite_expiry(expires_at: Option<&str>) -> String {
     let Some(secs) = super::devices::remaining_secs_until(iso) else {
         return "Expires soon".to_string();
     };
-    if secs <= 0 {
-        return "Expired".to_string();
-    }
-    let mins = (secs + 59) / 60;
-    if mins < 60 {
-        format!("Expires in {mins}m")
-    } else if mins < 60 * 24 {
-        let hrs = (mins + 30) / 60;
-        format!("Expires in {hrs}h")
-    } else {
-        let days = (mins + 60 * 12) / (60 * 24);
-        if days == 1 {
-            "Expires in 1 day".to_string()
-        } else {
-            format!("Expires in {days} days")
-        }
-    }
+    expiry_words(secs)
 }
 
 fn build_invite_url(share_url: &str, token: &str) -> String {
@@ -495,7 +479,6 @@ impl TeaCodeApp {
         presence: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let scrim_alpha = (0xa0 as f32 * presence).round().clamp(0.0, 255.0) as u32;
         let id_pfx = if live { "remote" } else { "remote-closing" };
         let ts = &snap.status.tailscale;
         let blocked = snap.has_status.then(|| tailscale_blocked_reason(ts)).flatten();
@@ -506,107 +489,36 @@ impl TeaCodeApp {
             RemoteFocus::Serve => self.render_serve_section(snap, blocked.is_some(), live, id_pfx, cx),
             RemoteFocus::Share => self.render_share_section(snap, blocked.is_some(), live, id_pfx, cx),
         };
-
-        deferred(
-            div()
-                .id(SharedString::from(format!("{id_pfx}-overlay")))
-                .when(live, |d| d.occlude())
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .bg(gpui::rgba(scrim_alpha))
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(live, |d| {
-                    d.on_click(cx.listener(|this, _ev, _w, cx| {
-                        this.close_remote_sheet(cx);
-                    }))
-                })
-                .child(
-                    div()
-                        .id(SharedString::from(format!("{id_pfx}-card")))
-                        .relative()
-                        .top(px((1.0 - presence) * -6.0))
-                        .opacity(presence)
-                        .w(px(scale::SHEET_W))
-                        .max_h(px(scale::SHEET_MAX_H))
-                        .p(px(18.0))
-                        .rounded(px(scale::RADIUS_LG))
-                        .bg(colors::BG_POPOVER())
-                        .border_1()
-                        .border_color(colors::BORDER_STRONG())
-                        .shadow(popover_shadow(presence))
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.0))
-                        .child(rim_light(0.09))
-                        .when(live, |d| d.on_click(|_, _, cx| cx.stop_propagation()))
-                        // Header
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .child(icon(
-                                            Icon::Broadcast,
-                                            16.0,
-                                            if snap.status.serve.active || snap.status.share.active {
-                                                colors::ACCENT_LEAF()
-                                            } else {
-                                                colors::TEXT_SECONDARY()
-                                            },
-                                        ))
-                                        .child(
-                                            div()
-                                                .text_size(px(15.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(colors::TEXT_PRIMARY())
-                                                .child("Remote"),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("{id_pfx}-close")))
-                                        .size(px(scale::CONTROL))
-                                        .rounded(px(6.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .when(live, |d| {
-                                            d.cursor_pointer()
-                                                .hover(|s| s.bg(colors::BG_HOVER()))
-                                                .tooltip(tooltip("Close", Some("Esc")))
-                                                .on_click(cx.listener(|this, _ev, _w, cx| {
-                                                    this.close_remote_sheet(cx);
-                                                }))
-                                        })
-                                        .child(icon(Icon::X, 13.0, colors::TEXT_MUTED())),
-                                ),
-                        )
-                        // Tailscale status row
-                        .child(status_row)
-                        // Serve / Share switcher
-                        .child(tab_bar)
-                        // Scrollable content body
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("{id_pfx}-scroll")))
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_y_scroll()
-                                .when(live, |d| d.track_scroll(&self.remote_ui.scroll))
-                                .child(body),
-                        ),
-                ),
+        let header = sheet_header(
+            id_pfx,
+            icon(
+                Icon::Broadcast,
+                scale::ICON_LG,
+                if snap.status.serve.active || snap.status.share.active {
+                    colors::ACCENT_LEAF()
+                } else {
+                    colors::TEXT_SECONDARY()
+                },
+            )
+            .into_any_element(),
+            "Remote",
+            live,
+            cx.listener(|this, _ev, _w, cx| this.close_remote_sheet(cx)),
+        );
+        let scroll = div()
+            .id(SharedString::from(format!("{id_pfx}-scroll")))
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .when(live, |d| d.track_scroll(&self.remote_ui.scroll))
+            .child(body);
+        self.sheet_frame(
+            id_pfx,
+            live,
+            presence,
+            cx.listener(|this, _ev, _w, cx| this.close_remote_sheet(cx)),
+            vec![header, status_row, tab_bar, scroll.into_any_element()],
         )
-        .into_any_element()
     }
 
     fn render_tailscale_status_row(
@@ -615,46 +527,32 @@ impl TeaCodeApp {
         blocked: Option<&str>,
         _id_pfx: &str,
     ) -> AnyElement {
-        if snap.loading && !snap.has_status {
-            return div()
+        let row = || {
+            div()
                 .w_full()
+                .min_h(px(36.0))
                 .px(px(12.0))
-                .py(px(9.0))
-                .rounded(px(8.0))
-                .bg(colors::BG_SURFACE())
+                .py(px(8.0))
+                .rounded(px(scale::RADIUS_CARD))
                 .border_1()
-                .border_color(colors::BORDER_SUBTLE())
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .child(icon(Icon::ArrowClockwise, 13.0, colors::TEXT_MUTED()))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(colors::TEXT_SECONDARY())
-                        .child("Checking Tailscale…"),
-                )
+        };
+        if snap.loading && !snap.has_status {
+            return row()
+                .bg(colors::BG_SURFACE())
+                .border_color(colors::BORDER_SUBTLE())
+                .child(icon(Icon::ArrowClockwise, scale::ICON_SM, colors::TEXT_MUTED()))
+                .child(div().text_size(px(12.0)).text_color(colors::TEXT_SECONDARY()).child("Checking Tailscale…"))
                 .into_any_element();
         }
-
         if let Some(problem) = blocked {
-            return div()
-                .w_full()
-                .px(px(12.0))
-                .py(px(9.0))
-                .rounded(px(8.0))
-                .bg(tint(colors::ACCENT_AMBER(), 0.07))
-                .border_1()
-                .border_color(tint(colors::ACCENT_AMBER(), 0.30))
-                .flex()
+            return row()
                 .items_start()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .mt(px(1.5))
-                        .flex_shrink_0()
-                        .child(icon(Icon::Warning, 14.0, colors::ACCENT_AMBER())),
-                )
+                .bg(tint(colors::ACCENT_AMBER(), 0.07))
+                .border_color(tint(colors::ACCENT_AMBER(), 0.30))
+                .child(div().mt(px(2.0)).flex_shrink_0().child(icon(Icon::Warning, scale::ICON, colors::ACCENT_AMBER())))
                 .child(
                     div()
                         .flex_1()
@@ -666,26 +564,12 @@ impl TeaCodeApp {
                 )
                 .into_any_element();
         }
-
         let dns = snap.status.tailscale.dns_name.clone();
-        div()
-            .w_full()
-            .px(px(12.0))
-            .py(px(8.0))
-            .rounded(px(8.0))
-            .bg(colors::BG_SURFACE())
-            .border_1()
-            .border_color(colors::BORDER_SUBTLE())
-            .flex()
-            .items_center()
+        row()
             .justify_between()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .text_size(px(12.0))
-                    .text_color(colors::TEXT_SECONDARY())
-                    .child("Tailscale"),
-            )
+            .bg(colors::BG_SURFACE())
+            .border_color(colors::BORDER_SUBTLE())
+            .child(div().text_size(px(12.0)).text_color(colors::TEXT_SECONDARY()).child("Tailscale"))
             .child(
                 div()
                     .min_w_0()
@@ -707,68 +591,95 @@ impl TeaCodeApp {
     ) -> AnyElement {
         let tab = |which: RemoteFocus, idle_label: &'static str, live_label: &'static str, is_live: bool, id: &'static str| {
             let selected = snap.focus == which;
-            div()
-                .id(SharedString::from(format!("{id_pfx}-{id}")))
+            segment(SharedString::from(format!("{id_pfx}-{id}")), selected, live)
                 .flex_1()
-                .py(px(6.0))
-                .px(px(10.0))
-                .rounded(px(6.0))
-                .bg(if selected {
-                    colors::BG_ELEVATED()
-                } else {
-                    gpui::rgba(0x00000000)
-                })
-                .border_1()
-                .border_color(if selected {
-                    colors::BORDER_STRONG()
-                } else {
-                    gpui::rgba(0x00000000)
-                })
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(6.0))
-                .text_size(px(12.5))
-                .font_weight(if selected || is_live {
-                    FontWeight::MEDIUM
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(if selected {
-                    colors::TEXT_PRIMARY()
-                } else if is_live {
-                    colors::ACCENT_LEAF()
-                } else {
-                    colors::TEXT_SECONDARY()
-                })
+                .when(is_live && !selected, |d| d.text_color(colors::ACCENT_LEAF()))
                 .when(live && !selected, |d| {
-                    d.cursor_pointer()
-                        .hover(|s| s.text_color(colors::TEXT_PRIMARY()))
-                        .on_click(cx.listener(move |this, _ev, _w, cx| {
-                            this.remote_ui.focus = which;
-                            this.remote_ui.session_picker_open = false;
-                            cx.notify();
-                        }))
+                    d.on_click(cx.listener(move |this, _ev, _w, cx| {
+                        this.remote_ui.focus = which;
+                        this.remote_ui.session_picker_open = false;
+                        cx.notify();
+                    }))
                 })
-                .when(is_live, |d| {
-                    d.child(icon(Icon::Broadcast, 12.5, colors::ACCENT_LEAF()))
-                })
+                .when(is_live, |d| d.child(icon(Icon::Broadcast, scale::ICON_SM, colors::ACCENT_LEAF())))
                 .child(if is_live { live_label } else { idle_label })
         };
-
-        div()
+        segmented_track()
             .w_full()
-            .p(px(3.0))
-            .rounded(px(8.0))
-            .bg(colors::BG_SURFACE())
-            .border_1()
-            .border_color(colors::BORDER_SUBTLE())
-            .flex()
-            .items_center()
-            .gap(px(3.0))
             .child(tab(RemoteFocus::Serve, "Serve", "Serving", snap.status.serve.active, "tab-serve"))
             .child(tab(RemoteFocus::Share, "Share", "Sharing", snap.status.share.active, "tab-share"))
             .into_any_element()
+    }
+
+    /// A read-only value in a 32px field (a URL), with a copy button beside it.
+    fn copy_field(&self, id: String, value: String, key: &'static str, what: &'static str, live: bool, cx: &mut Context<Self>) -> AnyElement {
+        let copied = self.copied_recently(key);
+        let text = value.clone();
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(scale::CONTROL_LG))
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(scale::RADIUS))
+                    .bg(colors::BG_ELEVATED())
+                    .border_1()
+                    .border_color(colors::BORDER_SUBTLE())
+                    .font_family(MONO_FONT)
+                    .text_size(px(11.5))
+                    .text_color(colors::TEXT_PRIMARY())
+                    .child(div().min_w_0().truncate().child(value)),
+            )
+            .child(
+                sheet_button(
+                    id,
+                    Some(if copied { Icon::Check } else { Icon::Copy }),
+                    if copied { "Copied" } else { "Copy" },
+                    ActionTone::Secondary,
+                    live,
+                )
+                .when(live, |d| {
+                    d.on_click(cx.listener(move |this, _ev, _w, cx| {
+                        this.remote_ui.copied_key = Some((key.to_string(), Instant::now()));
+                        this.copy_with_toast(text.clone(), what, cx);
+                    }))
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// A sheet card: surface, subtle border (leaf while live), 14px padding.
+    fn sheet_card(active: bool) -> crate::widgets::HoverDiv {
+        div()
+            .w_full()
+            .p(px(14.0))
+            .rounded(px(scale::RADIUS_CARD))
+            .bg(colors::BG_SURFACE())
+            .border_1()
+            .border_color(if active { tint(colors::ACCENT_LEAF(), 0.28) } else { colors::BORDER_SUBTLE() })
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+    }
+
+    /// Title and one line of explanation, left of a card's action.
+    fn card_heading(title: impl Into<SharedString>, detail: impl Into<SharedString>) -> crate::widgets::HoverDiv {
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(colors::TEXT_PRIMARY()).child(title.into()))
+            .child(div().text_size(px(11.5)).text_color(colors::TEXT_MUTED()).child(detail.into()))
     }
 
     fn render_serve_section(
@@ -782,208 +693,69 @@ impl TeaCodeApp {
         let serving = snap.status.serve.active;
         let https_blocked = snap.status.tailscale.https_enabled == Some(false);
         let can_toggle = !snap.serve_busy && (serving || (!blocked && !https_blocked && snap.has_status));
-        let serve_url = snap.status.serve.url.clone();
-        let copied_serve = self.copied_recently("serve-url");
+        let serve_url = snap.status.serve.url.clone().filter(|_| serving);
 
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            // Toggle card
-            .child(
+        let toggle_label = match (snap.serve_busy, serving) {
+            (true, true) => "Stopping…",
+            (true, false) => "Starting…",
+            (false, true) => "Stop serving",
+            (false, false) => "Start serving",
+        };
+        let toggle = sheet_button(
+            SharedString::from(format!("{id_pfx}-serve-toggle")),
+            None,
+            toggle_label,
+            if serving { ActionTone::Secondary } else { ActionTone::Primary },
+            live && can_toggle,
+        )
+        .when(live && can_toggle, |d| d.on_click(cx.listener(|this, _ev, _w, cx| this.toggle_serve(cx))));
+
+        let mut card = Self::sheet_card(serving).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .child(Self::card_heading("Serve on your tailnet", "Reach your sessions from your phone and other devices"))
+                .child(toggle),
+        );
+        if let Some(url) = serve_url {
+            let qr_el = qr::render_qr(&url, 132.0);
+            card = card.child(div().h(px(1.0)).w_full().bg(colors::BORDER_SUBTLE())).child(
                 div()
-                    .w_full()
-                    .p(px(14.0))
-                    .rounded(px(9.0))
-                    .bg(colors::BG_SURFACE())
-                    .border_1()
-                    .border_color(if serving {
-                        tint(colors::ACCENT_LEAF(), 0.28)
-                    } else {
-                        colors::BORDER_SUBTLE()
-                    })
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
+                    .gap(px(14.0))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(3.0))
+                            .gap(px(8.0))
+                            .child(section_label("Tailnet URL"))
+                            .child(self.copy_field(format!("{id_pfx}-serve-copy"), url, "serve-url", "tailnet URL", live, cx))
                             .child(
+                                // One click to the next step: pairing a phone happens in Devices.
                                 div()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(colors::TEXT_PRIMARY())
-                                    .child("Serve on your tailnet"),
-                            )
-                            .child(
-                                div()
+                                    .id(SharedString::from(format!("{id_pfx}-to-devices")))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
                                     .text_size(px(11.5))
                                     .text_color(colors::TEXT_MUTED())
-                                    .child("Reach your sessions from your phone and other devices"),
+                                    .when(live, |d| {
+                                        d.cursor_pointer()
+                                            .hover(|s| s.text_color(colors::TEXT_PRIMARY()))
+                                            .on_click(cx.listener(|this, _ev, _w, cx| this.open_devices_sheet(cx)))
+                                    })
+                                    .child("Pair a phone in Devices")
+                                    .child(icon(Icon::ArrowRight, scale::ICON_SM, colors::TEXT_MUTED())),
                             ),
                     )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("{id_pfx}-serve-toggle")))
-                            .flex_shrink_0()
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .rounded(px(7.0))
-                            .bg(if serving {
-                                colors::BG_ELEVATED()
-                            } else if can_toggle {
-                                tint(colors::ACCENT_LEAF(), 0.16)
-                            } else {
-                                colors::BG_ELEVATED()
-                            })
-                            .border_1()
-                            .border_color(if serving {
-                                colors::BORDER_STRONG()
-                            } else if can_toggle {
-                                tint(colors::ACCENT_LEAF(), 0.42)
-                            } else {
-                                colors::BORDER_SUBTLE()
-                            })
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if serving {
-                                colors::TEXT_PRIMARY()
-                            } else if can_toggle {
-                                colors::ACCENT_LEAF()
-                            } else {
-                                colors::TEXT_MUTED()
-                            })
-                            .when(live && can_toggle, |d| {
-                                d.cursor_pointer()
-                                    .hover(|s| {
-                                        if serving {
-                                            s.bg(colors::BG_HOVER())
-                                        } else {
-                                            s.bg(tint(colors::ACCENT_LEAF(), 0.25))
-                                        }
-                                    })
-                                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                                        this.toggle_serve(cx);
-                                    }))
-                            })
-                            .child(if snap.serve_busy {
-                                if serving { "Stopping…" } else { "Starting…" }
-                            } else if serving {
-                                "Stop serving"
-                            } else {
-                                "Start serving"
-                            }),
-                    ),
-            )
-            // URL + QR card when active
-            .when_some(
-                serving.then_some(serve_url).flatten(),
-                |d, url| {
-                    let qr_el = qr::render_qr(&url, 152.0);
-                    let url_copy = url.clone();
-                    d.child(
-                        div()
-                            .w_full()
-                            .p(px(14.0))
-                            .rounded(px(9.0))
-                            .bg(colors::BG_SURFACE())
-                            .border_1()
-                            .border_color(colors::BORDER_SUBTLE())
-                            .flex()
-                            .items_center()
-                            .gap(px(14.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(colors::TEXT_SECONDARY())
-                                            .child("Tailnet URL"),
-                                    )
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .min_w_0()
-                                            .px(px(9.0))
-                                            .py(px(6.0))
-                                            .rounded(px(6.0))
-                                            .bg(colors::BG_ELEVATED())
-                                            .border_1()
-                                            .border_color(colors::BORDER_SUBTLE())
-                                            .font_family(MONO_FONT)
-                                            .text_size(px(11.5))
-                                            .text_color(colors::TEXT_PRIMARY())
-                                            .truncate()
-                                            .child(url),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.0))
-                                            .child(
-                                                div()
-                                                    .id(SharedString::from(format!("{id_pfx}-serve-copy")))
-                                                    .px(px(10.0))
-                                                    .py(px(5.0))
-                                                    .rounded(px(6.0))
-                                                    .bg(colors::BG_ELEVATED())
-                                                    .border_1()
-                                                    .border_color(colors::BORDER_STRONG())
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(5.0))
-                                                    .text_size(px(12.0))
-                                                    .text_color(colors::TEXT_PRIMARY())
-                                                    .when(live, |d| {
-                                                        d.cursor_pointer()
-                                                            .hover(|s| s.bg(colors::BG_HOVER()))
-                                                            .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                                                this.remote_ui.copied_key =
-                                                                    Some(("serve-url".to_string(), Instant::now()));
-                                                                this.copy_with_toast(
-                                                                    url_copy.clone(),
-                                                                    "tailnet URL",
-                                                                    cx,
-                                                                );
-                                                            }))
-                                                    })
-                                                    .child(icon(
-                                                        if copied_serve { Icon::Check } else { Icon::Copy },
-                                                        12.5,
-                                                        if copied_serve {
-                                                            colors::ACCENT_GREEN()
-                                                        } else {
-                                                            colors::TEXT_SECONDARY()
-                                                        },
-                                                    ))
-                                                    .child(if copied_serve { "Copied" } else { "Copy URL" }),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(colors::TEXT_MUTED())
-                                            .child("Open Devices to pair a phone with a QR code"),
-                                    ),
-                            )
-                            .children(qr_el),
-                    )
-                },
-            )
-            .into_any_element()
+                    .children(qr_el),
+            );
+        }
+        card.into_any_element()
     }
 
     fn render_share_section(
@@ -1008,24 +780,18 @@ impl TeaCodeApp {
             .as_deref()
             .map(|id| self.session_title_for(id))
             .unwrap_or_else(|| "No session selected".to_string());
-        let can_start = !snap.share_busy
-            && !blocked
-            && !funnel_blocked
-            && snap.has_status
-            && target_session_id.is_some();
+        let can_start = !snap.share_busy && !blocked && !funnel_blocked && snap.has_status && target_session_id.is_some();
         let share_url = snap.status.share.url.clone();
-        let copied_share = self.copied_recently("share-url");
 
         let mut col = div().w_full().flex().flex_col().gap(px(12.0));
 
-        // Funnel warning if tailscale is otherwise ready
         if funnel_blocked && !sharing {
             col = col.child(
                 div()
                     .w_full()
                     .px(px(12.0))
                     .py(px(8.0))
-                    .rounded(px(8.0))
+                    .rounded(px(scale::RADIUS_CARD))
                     .bg(tint(colors::ACCENT_AMBER(), 0.07))
                     .border_1()
                     .border_color(tint(colors::ACCENT_AMBER(), 0.28))
@@ -1035,295 +801,140 @@ impl TeaCodeApp {
             );
         }
 
-        // Session + Start/Stop card
+        let toggle_label = match (snap.share_busy, sharing) {
+            (true, true) => "Stopping…",
+            (true, false) => "Starting…",
+            (false, true) => "Stop sharing",
+            (false, false) => "Start sharing",
+        };
+        let toggle_live = live && (sharing || can_start) && !snap.share_busy;
+        let toggle = sheet_button(
+            SharedString::from(format!("{id_pfx}-share-toggle")),
+            None,
+            toggle_label,
+            if sharing { ActionTone::Secondary } else { ActionTone::Primary },
+            toggle_live,
+        )
+        .when(toggle_live, |d| {
+            d.on_click(cx.listener(move |this, _ev, _w, cx| {
+                if sharing {
+                    this.stop_share(cx);
+                } else {
+                    this.start_share(cx);
+                }
+            }))
+        });
+
         let picker_open = live && !sharing && self.remote_ui.session_picker_open;
         let can_pick_session = live && !sharing && self.sessions.len() > 1;
-        col = col.child(
-            div()
-                .w_full()
-                .p(px(14.0))
-                .rounded(px(9.0))
-                .bg(colors::BG_SURFACE())
-                .border_1()
-                .border_color(if sharing {
-                    tint(colors::ACCENT_LEAF(), 0.28)
-                } else {
-                    colors::BORDER_SUBTLE()
-                })
-                .flex()
-                .flex_col()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(colors::TEXT_SECONDARY())
-                                        .child(if sharing { "Sharing session" } else { "Session to share" }),
-                                )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("{id_pfx}-session-select")))
-                                        .w_full()
-                                        .px(px(9.0))
-                                        .py(px(5.5))
-                                        .rounded(px(6.0))
-                                        .bg(colors::BG_ELEVATED())
-                                        .border_1()
-                                        .border_color(if picker_open {
-                                            colors::BORDER_STRONG()
-                                        } else {
-                                            colors::BORDER_SUBTLE()
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(6.0))
-                                        .when(can_pick_session, |d| {
-                                            d.cursor_pointer()
-                                                .hover(|s| s.bg(colors::BG_HOVER()))
-                                                .on_click(cx.listener(|this, _ev, _w, cx| {
-                                                    this.remote_ui.session_picker_open =
-                                                        !this.remote_ui.session_picker_open;
-                                                    cx.notify();
-                                                }))
-                                        })
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_size(px(12.5))
-                                                .text_color(if target_session_id.is_some() {
-                                                    colors::TEXT_PRIMARY()
-                                                } else {
-                                                    colors::TEXT_MUTED()
-                                                })
-                                                .child(target_title),
-                                        )
-                                        .when(can_pick_session, |d| {
-                                            d.child(icon(
-                                                if picker_open { Icon::CaretUp } else { Icon::CaretDown },
-                                                12.0,
-                                                colors::TEXT_MUTED(),
-                                            ))
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("{id_pfx}-share-toggle")))
-                                .flex_shrink_0()
-                                .mt(px(16.0))
-                                .px(px(12.0))
-                                .py(px(6.0))
-                                .rounded(px(7.0))
-                                .bg(if sharing {
-                                    colors::BG_ELEVATED()
-                                } else if can_start {
-                                    tint(colors::ACCENT_LEAF(), 0.16)
-                                } else {
-                                    colors::BG_ELEVATED()
-                                })
-                                .border_1()
-                                .border_color(if sharing {
-                                    colors::BORDER_STRONG()
-                                } else if can_start {
-                                    tint(colors::ACCENT_LEAF(), 0.42)
-                                } else {
-                                    colors::BORDER_SUBTLE()
-                                })
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if sharing {
-                                    colors::TEXT_PRIMARY()
-                                } else if can_start {
-                                    colors::ACCENT_LEAF()
-                                } else {
-                                    colors::TEXT_MUTED()
-                                })
-                                .when(live && (sharing || can_start) && !snap.share_busy, |d| {
-                                    d.cursor_pointer()
-                                        .hover(|s| {
-                                            if sharing {
-                                                s.bg(colors::BG_HOVER())
-                                            } else {
-                                                s.bg(tint(colors::ACCENT_LEAF(), 0.25))
-                                            }
-                                        })
-                                        .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                            if sharing {
-                                                this.stop_share(cx);
-                                            } else {
-                                                this.start_share(cx);
-                                            }
-                                        }))
-                                })
-                                .child(if snap.share_busy {
-                                    if sharing { "Stopping…" } else { "Starting…" }
-                                } else if sharing {
-                                    "Stop sharing"
-                                } else {
-                                    "Start sharing"
-                                }),
-                        ),
-                )
-                // Inline session picker dropdown
-                .when(picker_open, |d| {
-                    d.child(
+        let mut card = Self::sheet_card(sharing);
+        if sharing {
+            // While sharing, the session is a fact, not a choice: say which one.
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(Self::card_heading(target_title, "Shared publicly · guests join with an invite"))
+                    .child(toggle),
+            );
+            if let Some(url) = share_url {
+                card = card.child(self.copy_field(format!("{id_pfx}-share-copy"), url, "share-url", "public URL", live, cx));
+            }
+        } else {
+            card = card.child(section_label("Session to share")).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
                         div()
-                            .id(SharedString::from(format!("{id_pfx}-session-list")))
-                            .w_full()
-                            .max_h(px(140.0))
-                            .overflow_y_scroll()
-                            .p(px(4.0))
-                            .rounded(px(7.0))
+                            .id(SharedString::from(format!("{id_pfx}-session-select")))
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(scale::CONTROL_LG))
+                            .px(px(10.0))
+                            .rounded(px(scale::RADIUS))
                             .bg(colors::BG_ELEVATED())
                             .border_1()
-                            .border_color(colors::BORDER_STRONG())
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .children(self.sessions.iter().map(|s| {
-                                let sid = s.id.clone();
-                                let is_selected = target_session_id.as_deref() == Some(s.id.as_str());
-                                let title = if s.title.trim().is_empty() {
-                                    s.id.clone()
-                                } else {
-                                    s.title.clone()
-                                };
-                                div()
-                                    .id(SharedString::from(format!("{id_pfx}-pick-{}", s.id)))
-                                    .w_full()
-                                    .px(px(8.0))
-                                    .py(px(5.0))
-                                    .rounded(px(5.0))
-                                    .bg(if is_selected {
-                                        colors::BG_ACTIVE()
-                                    } else {
-                                        gpui::rgba(0x00000000)
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.0))
-                                    .cursor_pointer()
-                                    .hover(|st| st.bg(colors::BG_HOVER()))
-                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                        this.remote_ui.selected_session_id = Some(sid.clone());
-                                        this.remote_ui.session_picker_open = false;
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(px(12.0))
-                                            .text_color(colors::TEXT_PRIMARY())
-                                            .child(title),
-                                    )
-                                    .when(is_selected, |el| {
-                                        el.child(icon(Icon::Check, 12.0, colors::ACCENT_LEAF()))
-                                    })
-                            })),
-                    )
-                })
-                // Public URL row when sharing
-                .when_some(sharing.then_some(share_url).flatten(), |d, url| {
-                    let url_copy = url.clone();
-                    d.child(
-                        div()
-                            .pt(px(8.0))
-                            .border_t_1()
-                            .border_color(colors::BORDER_SUBTLE())
+                            .border_color(if picker_open { colors::BORDER_STRONG() } else { colors::BORDER_SUBTLE() })
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .justify_between()
+                            .gap(px(6.0))
+                            .when(can_pick_session, |d| {
+                                d.cursor_pointer().hover(|s| s.bg(colors::BG_HOVER())).on_click(cx.listener(|this, _ev, _w, cx| {
+                                    this.remote_ui.session_picker_open = !this.remote_ui.session_picker_open;
+                                    cx.notify();
+                                }))
+                            })
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .px(px(9.0))
-                                    .py(px(5.5))
-                                    .rounded(px(6.0))
-                                    .bg(colors::BG_ELEVATED())
-                                    .border_1()
-                                    .border_color(colors::BORDER_SUBTLE())
-                                    .font_family(MONO_FONT)
-                                    .text_size(px(11.5))
-                                    .text_color(colors::TEXT_SECONDARY())
                                     .truncate()
-                                    .child(url),
+                                    .text_size(px(12.5))
+                                    .text_color(if target_session_id.is_some() { colors::TEXT_PRIMARY() } else { colors::TEXT_MUTED() })
+                                    .child(target_title),
                             )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("{id_pfx}-share-copy")))
-                                    .flex_shrink_0()
-                                    .px(px(9.0))
-                                    .py(px(5.5))
-                                    .rounded(px(6.0))
-                                    .bg(colors::BG_ELEVATED())
-                                    .border_1()
-                                    .border_color(colors::BORDER_STRONG())
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .text_size(px(11.5))
-                                    .text_color(colors::TEXT_PRIMARY())
-                                    .when(live, |el| {
-                                        el.cursor_pointer()
-                                            .hover(|s| s.bg(colors::BG_HOVER()))
-                                            .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                                this.remote_ui.copied_key =
-                                                    Some(("share-url".to_string(), Instant::now()));
-                                                this.copy_with_toast(
-                                                    url_copy.clone(),
-                                                    "public URL",
-                                                    cx,
-                                                );
-                                            }))
-                                    })
-                                    .child(icon(
-                                        if copied_share { Icon::Check } else { Icon::Copy },
-                                        12.0,
-                                        if copied_share {
-                                            colors::ACCENT_GREEN()
-                                        } else {
-                                            colors::TEXT_SECONDARY()
-                                        },
-                                    ))
-                                    .child(if copied_share { "Copied" } else { "Copy" }),
-                            ),
+                            .when(can_pick_session, |d| {
+                                d.child(icon(if picker_open { Icon::CaretUp } else { Icon::CaretDown }, scale::ICON_SM, colors::TEXT_MUTED()))
+                            }),
                     )
-                }),
-        );
-
-        // Invite screen when sharing is active
-        if sharing {
-            if let Some(created) = &snap.created_link {
-                col = col.child(self.render_created_invite_card(created, live, id_pfx, cx));
+                    .child(toggle),
+            );
+            if picker_open {
+                card = card.child(
+                    div()
+                        .id(SharedString::from(format!("{id_pfx}-session-list")))
+                        .w_full()
+                        .max_h(px(140.0))
+                        .overflow_y_scroll()
+                        .p(px(4.0))
+                        .rounded(px(scale::RADIUS_CARD))
+                        .bg(colors::BG_ELEVATED())
+                        .border_1()
+                        .border_color(colors::BORDER_STRONG())
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .children(self.sessions.iter().map(|s| {
+                            let sid = s.id.clone();
+                            let is_selected = target_session_id.as_deref() == Some(s.id.as_str());
+                            let title = if s.title.trim().is_empty() { s.id.clone() } else { s.title.clone() };
+                            div()
+                                .id(SharedString::from(format!("{id_pfx}-pick-{}", s.id)))
+                                .w_full()
+                                .h(px(scale::CONTROL))
+                                .px(px(8.0))
+                                .rounded(px(scale::RADIUS))
+                                .when(is_selected, |d| d.bg(colors::BG_ACTIVE()))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .cursor_pointer()
+                                .hover(|st| st.bg(colors::BG_HOVER()))
+                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                    this.remote_ui.selected_session_id = Some(sid.clone());
+                                    this.remote_ui.session_picker_open = false;
+                                    cx.notify();
+                                }))
+                                .child(div().flex_1().min_w_0().truncate().text_size(px(12.0)).text_color(colors::TEXT_PRIMARY()).child(title))
+                                .when(is_selected, |el| el.child(icon(Icon::Check, scale::ICON_SM, colors::ACCENT_LEAF())))
+                        })),
+                );
             }
-            col = col.child(self.render_create_invite_card(snap, live, id_pfx, cx));
-            col = col.child(self.render_invites_list(
-                snap,
-                target_session_id.as_deref(),
-                live,
-                id_pfx,
-                cx,
-            ));
+        }
+        col = col.child(card);
+
+        if sharing {
+            // A fresh invite takes the form's place until Done: one thing at a time.
+            match &snap.created_link {
+                Some(created) => col = col.child(self.render_created_invite_card(created, live, id_pfx, cx)),
+                None => col = col.child(self.render_create_invite_card(snap, live, id_pfx, cx)),
+            }
+            col = col.child(self.render_invites_list(snap, target_session_id.as_deref(), live, id_pfx, cx));
         }
 
         col.into_any_element()
@@ -1338,18 +949,13 @@ impl TeaCodeApp {
     ) -> AnyElement {
         let copied = self.copied_recently("created-invite");
         let url_copy = created.url.clone();
-        let qr_el = qr::render_qr(&created.url, 152.0);
-        let label_text = created
-            .invite
-            .label
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("New invite");
+        let qr_el = qr::render_qr(&created.url, 132.0);
+        let label_text = created.invite.label.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("New invite");
 
         div()
             .w_full()
             .p(px(14.0))
-            .rounded(px(9.0))
+            .rounded(px(scale::RADIUS_CARD))
             .bg(tint(colors::ACCENT_LEAF(), 0.05))
             .border_1()
             .border_color(tint(colors::ACCENT_LEAF(), 0.35))
@@ -1363,47 +969,26 @@ impl TeaCodeApp {
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(colors::TEXT_PRIMARY())
-                                    .child(format!(
-                                        "{label_text} · {}",
-                                        access_level_label(created.invite.level)
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(11.0))
-                                    .text_color(colors::TEXT_MUTED())
-                                    .child("Shown once"),
-                            ),
-                    )
+                    .child(Self::card_heading(
+                        format!("{label_text} · {}", access_level_label(created.invite.level)),
+                        format!("{} · shown once", format_invite_expiry(created.invite.expires_at.as_deref())),
+                    ))
                     .child(
                         div()
                             .w_full()
                             .min_w_0()
-                            .px(px(9.0))
-                            .py(px(6.0))
-                            .rounded(px(6.0))
+                            .h(px(scale::CONTROL_LG))
+                            .px(px(10.0))
+                            .flex()
+                            .items_center()
+                            .rounded(px(scale::RADIUS))
                             .bg(colors::BG_ELEVATED())
                             .border_1()
                             .border_color(colors::BORDER_SUBTLE())
                             .font_family(MONO_FONT)
                             .text_size(px(11.0))
                             .text_color(colors::TEXT_PRIMARY())
-                            .truncate()
-                            .child(created.url.clone()),
+                            .child(div().min_w_0().truncate().child(created.url.clone())),
                     )
                     .child(
                         div()
@@ -1411,61 +996,28 @@ impl TeaCodeApp {
                             .items_center()
                             .gap(px(8.0))
                             .child(
-                                div()
-                                    .id(SharedString::from(format!("{id_pfx}-copy-invite")))
-                                    .px(px(10.0))
-                                    .py(px(5.0))
-                                    .rounded(px(6.0))
-                                    .bg(tint(colors::ACCENT_LEAF(), 0.16))
-                                    .border_1()
-                                    .border_color(tint(colors::ACCENT_LEAF(), 0.42))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(colors::ACCENT_LEAF())
-                                    .when(live, |d| {
-                                        d.cursor_pointer()
-                                            .hover(|s| s.bg(tint(colors::ACCENT_LEAF(), 0.25)))
-                                            .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                                this.remote_ui.copied_key = Some((
-                                                    "created-invite".to_string(),
-                                                    Instant::now(),
-                                                ));
-                                                this.copy_with_toast(
-                                                    url_copy.clone(),
-                                                    "invite link",
-                                                    cx,
-                                                );
-                                            }))
-                                    })
-                                    .child(icon(
-                                        if copied { Icon::Check } else { Icon::Copy },
-                                        12.5,
-                                        if copied {
-                                            colors::ACCENT_GREEN()
-                                        } else {
-                                            colors::ACCENT_LEAF()
-                                        },
-                                    ))
-                                    .child(if copied { "Copied" } else { "Copy link" }),
-                            )
-                            .child(
-                                toolbar_button(
-                                    if live {
-                                        "remote-invite-done"
-                                    } else {
-                                        "remote-closing-invite-done"
-                                    },
-                                    "Done",
+                                sheet_button(
+                                    SharedString::from(format!("{id_pfx}-copy-invite")),
+                                    Some(if copied { Icon::Check } else { Icon::Copy }),
+                                    if copied { "Copied" } else { "Copy link" },
+                                    ActionTone::Primary,
+                                    live,
                                 )
                                 .when(live, |d| {
-                                    d.on_click(cx.listener(|this, _ev, _w, cx| {
-                                        this.remote_ui.created_link = None;
-                                        cx.notify();
+                                    d.on_click(cx.listener(move |this, _ev, _w, cx| {
+                                        this.remote_ui.copied_key = Some(("created-invite".to_string(), Instant::now()));
+                                        this.copy_with_toast(url_copy.clone(), "invite link", cx);
                                     }))
                                 }),
+                            )
+                            .child(
+                                sheet_button(SharedString::from(format!("{id_pfx}-invite-done")), None, "Done", ActionTone::Secondary, live)
+                                    .when(live, |d| {
+                                        d.on_click(cx.listener(|this, _ev, _w, cx| {
+                                            this.remote_ui.created_link = None;
+                                            cx.notify();
+                                        }))
+                                    }),
                             ),
                     ),
             )
@@ -1482,184 +1034,76 @@ impl TeaCodeApp {
     ) -> AnyElement {
         let levels = [AccessLevel::View, AccessLevel::Chat, AccessLevel::Drive];
         let show_agent_warning = matches!(snap.level, AccessLevel::Chat | AccessLevel::Drive);
+        let can_create = live && !snap.creating_invite;
 
-        div()
-            .w_full()
-            .p(px(14.0))
-            .rounded(px(9.0))
-            .bg(colors::BG_SURFACE())
-            .border_1()
-            .border_color(colors::BORDER_SUBTLE())
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
+        Self::sheet_card(false)
+            .child(section_label("Create an invite"))
+            .child(self.remote_ui.label_input.clone())
             .child(
-                div()
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(colors::TEXT_PRIMARY())
-                    .child("Create an invite"),
+                segmented_track().w_full().children(levels.into_iter().map(|lvl| {
+                    let selected = snap.level == lvl;
+                    segment(SharedString::from(format!("{id_pfx}-lvl-{}", access_level_wire(lvl))), selected, live)
+                        .flex_1()
+                        .when(live && !selected, |d| {
+                            d.on_click(cx.listener(move |this, _ev, _w, cx| {
+                                this.remote_ui.level = lvl;
+                                cx.notify();
+                            }))
+                        })
+                        .child(access_level_label(lvl))
+                })),
             )
-            // Optional label
+            // What the level allows and, for Chat and Drive, what that means.
+            // Both lines' space is kept for every level, so switching levels
+            // never moves the buttons below.
             .child(
                 div()
-                    .w_full()
-                    .px(px(9.0))
-                    .py(px(5.0))
-                    .rounded(px(6.0))
-                    .bg(colors::BG_ELEVATED())
-                    .border_1()
-                    .border_color(colors::BORDER_SUBTLE())
-                    .child(self.remote_ui.label_input.clone()),
-            )
-            // Access level segmented control + description + warning
-            .child(
-                div()
+                    .h(px(34.0))
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .w_full()
-                            .p(px(2.5))
-                            .rounded(px(7.0))
-                            .bg(colors::BG_ELEVATED())
-                            .border_1()
-                            .border_color(colors::BORDER_SUBTLE())
-                            .flex()
-                            .items_center()
-                            .gap(px(2.0))
-                            .children(levels.into_iter().map(|lvl| {
-                                let selected = snap.level == lvl;
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "{id_pfx}-lvl-{}",
-                                        access_level_wire(lvl)
-                                    )))
-                                    .flex_1()
-                                    .py(px(5.0))
-                                    .rounded(px(5.0))
-                                    .bg(if selected {
-                                        colors::BG_ACTIVE()
-                                    } else {
-                                        gpui::rgba(0x00000000)
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(12.0))
-                                    .font_weight(if selected {
-                                        FontWeight::MEDIUM
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if selected {
-                                        colors::TEXT_PRIMARY()
-                                    } else {
-                                        colors::TEXT_SECONDARY()
-                                    })
-                                    .when(live && !selected, |d| {
-                                        d.cursor_pointer()
-                                            .hover(|s| s.text_color(colors::TEXT_PRIMARY()))
-                                            .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                                this.remote_ui.level = lvl;
-                                                cx.notify();
-                                            }))
-                                    })
-                                    .child(access_level_label(lvl))
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(colors::TEXT_MUTED())
-                            .child(access_level_description(snap.level)),
-                    )
+                    .gap(px(2.0))
+                    .text_size(px(11.5))
+                    .line_height(px(16.0))
+                    .child(div().text_color(colors::TEXT_MUTED()).child(access_level_description(snap.level)))
                     .when(show_agent_warning, |d| {
                         d.child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
-                                .text_size(px(11.5))
                                 .text_color(colors::ACCENT_AMBER())
-                                .child(icon(Icon::Warning, 12.5, colors::ACCENT_AMBER()))
+                                .child(icon(Icon::Warning, scale::ICON_SM, colors::ACCENT_AMBER()))
                                 .child(INVITE_AGENT_WARNING),
                         )
                     }),
             )
-            // Expiry pills + Create button
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .children(InviteExpiry::ALL.into_iter().map(|exp| {
-                                let selected = snap.expiry == exp;
-                                div()
-                                    .id(SharedString::from(format!("{id_pfx}-exp-{}", exp.label())))
-                                    .px(px(8.0))
-                                    .py(px(4.5))
-                                    .rounded(px(6.0))
-                                    .bg(if selected {
-                                        colors::BG_ACTIVE()
-                                    } else {
-                                        colors::BG_ELEVATED()
-                                    })
-                                    .border_1()
-                                    .border_color(if selected {
-                                        colors::BORDER_STRONG()
-                                    } else {
-                                        colors::BORDER_SUBTLE()
-                                    })
-                                    .text_size(px(11.5))
-                                    .text_color(if selected {
-                                        colors::TEXT_PRIMARY()
-                                    } else {
-                                        colors::TEXT_SECONDARY()
-                                    })
-                                    .when(live && !selected, |d| {
-                                        d.cursor_pointer()
-                                            .hover(|s| s.bg(colors::BG_HOVER()))
-                                            .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                                this.remote_ui.expiry = exp;
-                                                cx.notify();
-                                            }))
-                                    })
-                                    .child(exp.label())
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("{id_pfx}-create-invite")))
-                            .flex_shrink_0()
-                            .px(px(12.0))
-                            .py(px(5.5))
-                            .rounded(px(7.0))
-                            .bg(tint(colors::ACCENT_LEAF(), 0.16))
-                            .border_1()
-                            .border_color(tint(colors::ACCENT_LEAF(), 0.42))
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(colors::ACCENT_LEAF())
-                            .when(live && !snap.creating_invite, |d| {
-                                d.cursor_pointer()
-                                    .hover(|s| s.bg(tint(colors::ACCENT_LEAF(), 0.25)))
-                                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                                        this.create_invite(cx);
-                                    }))
+                    .child(segmented_track().children(InviteExpiry::ALL.into_iter().map(|exp| {
+                        let selected = snap.expiry == exp;
+                        segment(SharedString::from(format!("{id_pfx}-exp-{}", exp.label())), selected, live)
+                            .px(px(8.0))
+                            .when(live && !selected, |d| {
+                                d.on_click(cx.listener(move |this, _ev, _w, cx| {
+                                    this.remote_ui.expiry = exp;
+                                    cx.notify();
+                                }))
                             })
-                            .child(if snap.creating_invite {
-                                "Creating…"
-                            } else {
-                                "Create invite"
-                            }),
+                            .child(exp.label())
+                    })))
+                    .child(
+                        sheet_button(
+                            SharedString::from(format!("{id_pfx}-create-invite")),
+                            None,
+                            if snap.creating_invite { "Creating…" } else { "Create invite" },
+                            ActionTone::Primary,
+                            can_create,
+                        )
+                        .when(can_create, |d| d.on_click(cx.listener(|this, _ev, _w, cx| this.create_invite(cx)))),
                     ),
             )
             .into_any_element()
@@ -1673,135 +1117,49 @@ impl TeaCodeApp {
         id_pfx: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let filtered: Vec<&InviteInfo> = snap
+        let rows: Vec<AnyElement> = snap
             .invites
             .iter()
             .filter(|i| session_id.is_none_or(|sid| i.session_id == sid))
-            .collect();
-
-        let rows: Vec<AnyElement> = filtered
-            .into_iter()
             .map(|inv| {
-                let is_confirming =
-                    live && self.remote_ui.confirm_revoke_id.as_deref() == Some(inv.id.as_str());
+                let is_confirming = live && self.remote_ui.confirm_revoke_id.as_deref() == Some(inv.id.as_str());
                 let inv_id_revoke = inv.id.clone();
                 let inv_id_confirm = inv.id.clone();
-                let title = inv
-                    .label
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("Invite")
-                    .to_string();
+                let title = inv.label.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("Invite").to_string();
                 let expiry_text = format_invite_expiry(inv.expires_at.as_deref());
 
-                let guests_line: AnyElement = if inv.online.is_empty() {
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(colors::TEXT_MUTED())
-                        .child(format!("No guests connected · {expiry_text}"))
-                        .into_any_element()
-                } else {
-                    let chips: Vec<AnyElement> = inv
-                        .online
-                        .iter()
-                        .map(|name| {
-                            let initial = name
-                                .trim()
-                                .chars()
-                                .next()
-                                .map(|c| c.to_uppercase().to_string())
-                                .unwrap_or_else(|| "?".to_string());
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.5))
-                                .pl(px(2.0))
-                                .pr(px(6.5))
-                                .py(px(1.5))
-                                .rounded(px(5.0))
-                                .bg(colors::BG_ELEVATED())
-                                .border_1()
-                                .border_color(colors::BORDER_SUBTLE())
-                                .child(
-                                    div()
-                                        .size(px(15.0))
-                                        .rounded(px(3.5))
-                                        .bg(tint(colors::ACCENT_LEAF(), 0.16))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(9.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(colors::ACCENT_LEAF())
-                                        .child(initial),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(colors::TEXT_PRIMARY())
-                                        .child(name.clone()),
-                                )
-                                .into_any_element()
-                        })
-                        .collect();
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(5.0))
-                        .min_w_0()
-                        .children(chips)
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(11.5))
-                                .text_color(colors::TEXT_MUTED())
-                                .child(format!("Connected · {expiry_text}")),
-                        )
-                        .into_any_element()
-                };
+                // Who is here now: identity chips for connected guests, words otherwise.
+                let guests_line = div()
+                    .h(px(18.0))
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(11.5))
+                    .text_color(colors::TEXT_MUTED())
+                    .children(inv.online.iter().map(|name| guest_chip(name)))
+                    .child(div().ml(px(if inv.online.is_empty() { 0.0 } else { 2.0 })).truncate().child(if inv.online.is_empty() {
+                        format!("No one connected · {expiry_text}")
+                    } else {
+                        expiry_text.clone()
+                    }));
 
                 let right_controls: AnyElement = if is_confirming {
                     div()
                         .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(4.0))
                         .child(
-                            div()
-                                .id(SharedString::from(format!("{id_pfx}-inv-cancel-{}", inv.id)))
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded(px(5.0))
-                                .border_1()
-                                .border_color(colors::BORDER_SUBTLE())
-                                .text_size(px(11.5))
-                                .text_color(colors::TEXT_SECONDARY())
-                                .cursor_pointer()
-                                .hover(|s| s.bg(colors::BG_HOVER()).text_color(colors::TEXT_PRIMARY()))
+                            inline_action(SharedString::from(format!("{id_pfx}-inv-cancel-{}", inv.id)), "Cancel", ActionTone::Quiet)
                                 .on_click(cx.listener(|this, _ev, _w, cx| {
                                     this.remote_ui.confirm_revoke_id = None;
                                     cx.notify();
-                                }))
-                                .child("Cancel"),
+                                })),
                         )
                         .child(
-                            div()
-                                .id(SharedString::from(format!("{id_pfx}-inv-confirm-{}", inv.id)))
-                                .px(px(9.0))
-                                .py(px(4.0))
-                                .rounded(px(5.0))
-                                .bg(colors::ACCENT_RED())
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(colors::BG_VOID())
-                                .cursor_pointer()
-                                .hover(|s| s.bg(gpui::rgb(0xef4444)))
-                                .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                    this.revoke_invite(inv_id_confirm.clone(), cx);
-                                }))
-                                .child("Revoke"),
+                            inline_action(SharedString::from(format!("{id_pfx}-inv-confirm-{}", inv.id)), "Revoke", ActionTone::Destructive)
+                                .on_click(cx.listener(move |this, _ev, _w, cx| this.revoke_invite(inv_id_confirm.clone(), cx))),
                         )
                         .into_any_element()
                 } else {
@@ -1810,78 +1168,28 @@ impl TeaCodeApp {
                         .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .p(px(2.0))
-                                .rounded(px(6.0))
-                                .bg(colors::BG_ELEVATED())
-                                .border_1()
-                                .border_color(colors::BORDER_SUBTLE())
-                                .flex()
-                                .items_center()
-                                .gap(px(1.5))
-                                .children(levels.into_iter().map(|lvl| {
-                                    let active = inv.level == lvl;
-                                    let id_for_click = inv.id.clone();
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "{id_pfx}-inv-{}-{}",
-                                            inv.id,
-                                            access_level_wire(lvl)
-                                        )))
-                                        .px(px(6.5))
-                                        .py(px(3.0))
-                                        .rounded(px(4.0))
-                                        .bg(if active {
-                                            colors::BG_ACTIVE()
-                                        } else {
-                                            gpui::rgba(0x00000000)
-                                        })
-                                        .text_size(px(11.0))
-                                        .font_weight(if active {
-                                            FontWeight::MEDIUM
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(if active {
-                                            colors::TEXT_PRIMARY()
-                                        } else {
-                                            colors::TEXT_MUTED()
-                                        })
-                                        .when(live && !active, |d| {
-                                            d.cursor_pointer()
-                                                .hover(|s| s.text_color(colors::TEXT_PRIMARY()))
-                                                .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                                    this.update_invite_level(
-                                                        id_for_click.clone(),
-                                                        lvl,
-                                                        cx,
-                                                    );
-                                                }))
-                                        })
-                                        .child(access_level_label(lvl))
-                                })),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("{id_pfx}-inv-rev-{}", inv.id)))
-                                .size(px(26.0))
-                                .rounded(px(6.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .when(live, |d| {
-                                    d.cursor_pointer()
-                                        .hover(|s| s.bg(tint(colors::ACCENT_RED(), 0.14)))
-                                        .tooltip(tooltip("Revoke invite", None))
-                                        .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                            this.remote_ui.confirm_revoke_id =
-                                                Some(inv_id_revoke.clone());
-                                            cx.notify();
-                                        }))
+                        .gap(px(4.0))
+                        .child(segmented_track().children(levels.into_iter().map(|lvl| {
+                            let active = inv.level == lvl;
+                            let id_for_click = inv.id.clone();
+                            segment(SharedString::from(format!("{id_pfx}-inv-{}-{}", inv.id, access_level_wire(lvl))), active, live)
+                                .px(px(8.0))
+                                .text_size(px(11.5))
+                                .when(live && !active, |d| {
+                                    d.on_click(cx.listener(move |this, _ev, _w, cx| {
+                                        this.update_invite_level(id_for_click.clone(), lvl, cx);
+                                    }))
                                 })
-                                .child(icon(Icon::Trash, 13.0, colors::TEXT_MUTED())),
+                                .child(access_level_label(lvl))
+                        })))
+                        .child(
+                            row_icon_button(SharedString::from(format!("{id_pfx}-inv-rev-{}", inv.id)), Icon::Trash, colors::TEXT_MUTED(), true)
+                                .when(live, |d| {
+                                    d.tooltip(tooltip("Revoke invite", None)).on_click(cx.listener(move |this, _ev, _w, cx| {
+                                        this.remote_ui.confirm_revoke_id = Some(inv_id_revoke.clone());
+                                        cx.notify();
+                                    }))
+                                }),
                         )
                         .into_any_element()
                 };
@@ -1889,16 +1197,12 @@ impl TeaCodeApp {
                 div()
                     .id(SharedString::from(format!("{id_pfx}-inv-{}", inv.id)))
                     .w_full()
-                    .px(px(10.0))
+                    .px(px(12.0))
                     .py(px(8.0))
-                    .rounded(px(8.0))
+                    .rounded(px(scale::RADIUS_CARD))
                     .bg(colors::BG_SURFACE())
                     .border_1()
-                    .border_color(if is_confirming {
-                        tint(colors::ACCENT_RED(), 0.35)
-                    } else {
-                        colors::BORDER_SUBTLE()
-                    })
+                    .border_color(if is_confirming { tint(colors::ACCENT_RED(), 0.35) } else { colors::BORDER_SUBTLE() })
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1931,13 +1235,7 @@ impl TeaCodeApp {
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(colors::TEXT_MUTED())
-                    .child("Active invites"),
-            )
+            .child(section_label("Active invites").px(px(2.0)))
             .child(if rows.is_empty() {
                 div()
                     .py(px(12.0))
@@ -1946,21 +1244,61 @@ impl TeaCodeApp {
                     .justify_center()
                     .text_size(px(12.0))
                     .text_color(colors::TEXT_MUTED())
-                    .child(if snap.invites_loading {
-                        "Loading…"
-                    } else {
-                        "No active invites"
-                    })
+                    .child(if snap.invites_loading { "Loading…" } else { "No active invites" })
                     .into_any_element()
             } else {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .children(rows)
-                    .into_any_element()
+                div().flex().flex_col().gap(px(6.0)).children(rows).into_any_element()
             })
             .into_any_element()
+    }
+}
+
+/// A connected guest: initial and name, the same identity chip as elsewhere.
+fn guest_chip(name: &str) -> AnyElement {
+    let initial = name.trim().chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "?".to_string());
+    div()
+        .flex_shrink_0()
+        .h(px(18.0))
+        .pl(px(2.0))
+        .pr(px(6.0))
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .rounded(px(scale::RADIUS_SM))
+        .bg(colors::BG_ELEVATED())
+        .border_1()
+        .border_color(colors::BORDER_SUBTLE())
+        .child(
+            div()
+                .size(px(14.0))
+                .rounded(px(3.0))
+                .bg(tint(colors::ACCENT_LEAF(), 0.16))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(9.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(colors::ACCENT_LEAF())
+                .child(initial),
+        )
+        .child(div().text_size(px(11.0)).font_weight(FontWeight::MEDIUM).text_color(colors::TEXT_PRIMARY()).child(name.to_string()))
+        .into_any_element()
+}
+
+/// Words for the time left on an invite: "Expires in 45 minutes", "in 3 hours", "in 2 days".
+fn expiry_words(secs: i64) -> String {
+    if secs <= 0 {
+        return "Expired".to_string();
+    }
+    let plural = |n: i64, unit: &str| if n == 1 { format!("Expires in 1 {unit}") } else { format!("Expires in {n} {unit}s") };
+    let mins = (secs + 59) / 60;
+    if mins < 60 {
+        plural(mins, "minute")
+    } else if mins < 60 * 24 - 30 {
+        // Rounded to the nearest hour; 23.5 hours and up reads as a day.
+        plural((mins + 30) / 60, "hour")
+    } else {
+        plural((mins + 60 * 12) / (60 * 24), "day")
     }
 }
 
@@ -1968,6 +1306,19 @@ impl TeaCodeApp {
 mod tests {
     use super::*;
     use crate::protocol::TailscaleStatus;
+
+    #[test]
+    fn invite_expiry_reads_in_words() {
+        assert_eq!(expiry_words(0), "Expired");
+        assert_eq!(expiry_words(30), "Expires in 1 minute");
+        assert_eq!(expiry_words(45 * 60), "Expires in 45 minutes");
+        assert_eq!(expiry_words(60 * 60), "Expires in 1 hour");
+        assert_eq!(expiry_words(5 * 3600), "Expires in 5 hours");
+        assert_eq!(expiry_words(24 * 3600), "Expires in 1 day");
+        assert_eq!(expiry_words(23 * 3600 + 50 * 60), "Expires in 1 day");
+        assert_eq!(expiry_words(23 * 3600 + 10 * 60), "Expires in 23 hours");
+        assert_eq!(expiry_words(7 * 24 * 3600 - 30), "Expires in 7 days");
+    }
 
     #[test]
     fn invite_url_strips_trailing_slash() {
