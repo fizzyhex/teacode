@@ -130,6 +130,50 @@ impl TextLines {
         out
     }
 
+    /// Rounded, padded chips behind inline tokens (mentions, files, media),
+    /// painted under the selection and glyphs. Each chip is its accent at a
+    /// low alpha with a faint edge, so tokens read as objects rather than
+    /// highlighted text.
+    /// A chip's rows. A token starting right at a soft wrap is drawn on the
+    /// next row, but its start index also names the end of the row before:
+    /// drop that empty sliver. Chip tokens start with an ASCII sigil (`@`, `$`, `[`).
+    fn chip_rects(&self, range: Range<usize>) -> Vec<Bounds<Pixels>> {
+        let mut rects = self.selection_rects(range.clone());
+        if rects.len() > 1 && range.len() > 1 {
+            let second_glyph = self.position_for_index(range.start + 1);
+            if second_glyph.y >= rects[0].bottom() - px(0.5) {
+                rects.remove(0);
+            }
+        }
+        rects
+    }
+
+    pub fn paint_chips(&self, window: &mut Window, chips: &[(Range<usize>, Hsla)]) {
+        let mut rects: Vec<(Bounds<Pixels>, Hsla)> = chips
+            .iter()
+            .flat_map(|(range, accent)| self.chip_rects(range.clone()).into_iter().map(move |r| (r, *accent)))
+            .collect();
+        rects.sort_by(|a, b| (a.0.top(), a.0.left()).partial_cmp(&(b.0.top(), b.0.left())).unwrap_or(std::cmp::Ordering::Equal));
+        // Chips a single space apart would touch at full padding: share the gap.
+        let pad_between = |l: &Bounds<Pixels>, r: &Bounds<Pixels>| {
+            if l.top() != r.top() {
+                return CHIP_PAD_X;
+            }
+            ((r.left() - l.right() - CHIP_GAP) / 2.).clamp(px(0.), CHIP_PAD_X)
+        };
+        for (i, (r, accent)) in rects.iter().enumerate() {
+            let left = if i > 0 { pad_between(&rects[i - 1].0, r) } else { CHIP_PAD_X };
+            let right = rects.get(i + 1).map(|n| pad_between(r, &n.0)).unwrap_or(CHIP_PAD_X);
+            let b = Bounds::from_corners(
+                point(r.left() - left, r.top() + px(1.)),
+                point(r.right() + right, r.bottom() - px(1.)),
+            );
+            let bg = Hsla { a: 0.13, ..*accent };
+            let edge = Hsla { a: 0.28, ..*accent };
+            window.paint_quad(fill(b, bg).corner_radii(px(4.)).border_widths(px(1.)).border_color(edge));
+        }
+    }
+
     pub fn paint(&self, window: &mut Window, cx: &mut App, backgrounds_only: bool) {
         let mut origin = self.bounds.origin;
         for line in &self.lines {
@@ -559,6 +603,21 @@ pub fn word_range(text: &str, offset: usize) -> Range<usize> {
     start..end
 }
 
+/// How far a chip reaches past its glyphs on either side.
+pub const CHIP_PAD_X: Pixels = px(2.);
+/// The least clear space kept between two neighbouring chips.
+pub const CHIP_GAP: Pixels = px(2.);
+
+/// Text style for a token drawn as a chip in `accent`.
+pub fn chip_text(accent: gpui::Rgba) -> SpanStyle {
+    SpanStyle { color: Some(accent.into()), weight: Some(FontWeight::SEMIBOLD), ..Default::default() }
+}
+
+/// A file chip's `:12-40` line suffix: lighter, so the file name reads first.
+pub fn chip_suffix_text(accent: gpui::Rgba) -> SpanStyle {
+    SpanStyle { color: Some(Hsla::from(accent).alpha(0.72)), weight: Some(FontWeight::NORMAL), ..Default::default() }
+}
+
 // ---------------------------------------------------------------------------
 // SelectableText element
 // ---------------------------------------------------------------------------
@@ -571,6 +630,7 @@ pub struct SelectableText {
     text: SharedString,
     spans: Vec<(Range<usize>, SpanStyle)>,
     links: Vec<Range<usize>>,
+    chips: Vec<(Range<usize>, Hsla)>,
     on_link: Option<LinkHandler>,
     measured: Rc<RefCell<Option<Shaped>>>,
 }
@@ -627,6 +687,7 @@ impl SelectableText {
             text,
             spans: Vec::new(),
             links: Vec::new(),
+            chips: Vec::new(),
             on_link: None,
             measured: Rc::new(RefCell::new(None)),
         }
@@ -634,6 +695,12 @@ impl SelectableText {
 
     pub fn spans(mut self, spans: Vec<(Range<usize>, SpanStyle)>) -> Self {
         self.spans = spans;
+        self
+    }
+
+    /// Tokens drawn as rounded chips (see [`TextLines::paint_chips`]).
+    pub fn chips(mut self, chips: Vec<(Range<usize>, Hsla)>) -> Self {
+        self.chips = chips;
         self
     }
 
@@ -725,8 +792,9 @@ impl Element for SelectableText {
     ) {
         let Some((hitbox, lines)) = prepaint.take() else { return };
 
-        // Inline backgrounds (code spans, pills), then selection, then glyphs.
+        // Inline backgrounds (code spans, pills, chips), then selection, then glyphs.
         lines.paint(window, cx, true);
+        lines.paint_chips(window, &self.chips);
         if let Some(range) = self.model.borrow().range_for(&self.key) {
             let sel: Hsla = colors::SELECTION().into();
             for r in lines.selection_rects(range) {

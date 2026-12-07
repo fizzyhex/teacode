@@ -8,16 +8,16 @@ use std::rc::Rc;
 use gpui::{
     div, fill, point, px, size, App, AvailableSpace, Bounds, ClipboardItem, Context, CursorStyle,
     Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
-    Focusable, FontWeight, GlobalElementId, Hsla, InspectorElementId, InteractiveElement,
+    Focusable, GlobalElementId, Hsla, InspectorElementId, InteractiveElement,
     IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement, Pixels, Point, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
-    Style, Styled, UTF16Selection, Window,
+    Rgba, Style, Styled, UTF16Selection, Window,
 };
 
 use crate::icons::{icon, Icon};
 use crate::media::{read_files_from_clipboard, IncomingFiles};
-use crate::selection::{build_runs, word_range, Shaped, SpanStyle, TextLines};
-use crate::theme::{colors, pill_bg};
+use crate::selection::{build_runs, chip_suffix_text, chip_text, CHIP_PAD_X, word_range, Shaped, SpanStyle, TextLines};
+use crate::theme::colors;
 
 pub enum TextInputEvent {
     Submit(String),
@@ -32,8 +32,8 @@ pub enum TextInputEvent {
     ColorClicked { range: Range<usize>, color: crate::prompt_link::Rgba8, anchor: Point<Pixels> },
     /// An inline Tab ID token (e.g. `s-abc:browser:b-1`) was clicked.
     TabLinkClicked { tab_id: String },
-    /// A mentioned file (`@plan.md`) was clicked.
-    FileClicked { label: String },
+    /// A mentioned file (`@plan.md`, `@plan.md:12-40`) was clicked.
+    FileClicked { label: String, lines: Option<(u32, u32)> },
     ContextMenu(Point<Pixels>),
 }
 
@@ -311,18 +311,49 @@ pub fn media_token_ranges(text: &str, names: &[String]) -> Vec<(Range<usize>, St
     out
 }
 
-/// `@label` file mentions for the given labels, standing alone as words.
+/// Length of a `:12` / `:12-40` line suffix at the start of `rest` (0 if none).
+/// A trailing `-` still being typed (`:12-`) counts, so the chip holds while typing.
+pub fn line_suffix_len(rest: &str) -> usize {
+    let Some(after) = rest.strip_prefix(':') else { return 0 };
+    let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+    let a = digits(after);
+    if a == 0 {
+        return 0;
+    }
+    let mut len = 1 + a;
+    if let Some(tail) = after[a..].strip_prefix('-') {
+        len += 1 + digits(tail);
+    }
+    len
+}
+
+/// The lines a `:12` / `:12-40` suffix names, 1-based and ordered.
+pub fn parse_line_suffix(suffix: &str) -> Option<(u32, u32)> {
+    let body = suffix.strip_prefix(':')?;
+    let (a, b) = body.split_once('-').unwrap_or((body, ""));
+    let a: u32 = a.parse().ok().filter(|n| *n > 0)?;
+    let b: u32 = b.parse().ok().filter(|n| *n > 0).unwrap_or(a);
+    Some((a.min(b), a.max(b)))
+}
+
+/// `@label` file mentions for the given labels, standing alone as words. A
+/// token may carry a line range (`@plan.md:12-40`), included in its range.
 pub fn file_token_ranges(text: &str, labels: &[String]) -> Vec<(Range<usize>, String)> {
-    let mut out = Vec::new();
+    let mut out: Vec<(Range<usize>, String)> = Vec::new();
+    // Longest first, so `@docs/plan.md` wins over a `@plan.md` inside it.
+    let mut labels: Vec<&String> = labels.iter().collect();
+    labels.sort_by_key(|l| std::cmp::Reverse(l.len()));
     for label in labels {
         let token = format!("@{label}");
         let mut start = 0;
         while let Some(pos) = text[start..].find(&token) {
             let abs = start + pos;
-            let end = abs + token.len();
+            let mut end = abs + token.len();
+            end += line_suffix_len(&text[end..]);
             let before_ok = text[..abs].chars().next_back().is_none_or(char::is_whitespace);
             let after_ok = text[end..].chars().next().is_none_or(|c| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '!' | '?' | ')' | '.'));
-            if before_ok && after_ok {
+            let free = !out.iter().any(|(r, _)| r.start < end && abs < r.end);
+            if before_ok && after_ok && free {
                 out.push((abs..end, label.clone()));
             }
             start = end;
@@ -330,6 +361,13 @@ pub fn file_token_ranges(text: &str, labels: &[String]) -> Vec<(Range<usize>, St
     }
     out.sort_by_key(|(r, _)| r.start);
     out
+}
+
+/// Where a file token's line suffix starts and the lines it names, if it has one.
+pub fn file_token_lines(text: &str, range: &Range<usize>, label: &str) -> Option<(Range<usize>, (u32, u32))> {
+    let suffix_start = range.start + 1 + label.len();
+    let suffix = text.get(suffix_start..range.end).filter(|s| !s.is_empty())?;
+    parse_line_suffix(suffix).map(|lines| (suffix_start..range.end, lines))
 }
 
 /// The `@query` being typed at `cursor`, if any: (range of `@query`, query).
@@ -800,12 +838,16 @@ impl TextInput {
                             self.selecting = true;
                             let file_hit = file_token_ranges(&self.ed.text, &self.file_tokens)
                                 .into_iter()
-                                .find(|(r, _)| ix >= r.start && ix < r.end);
+                                .find(|(r, _)| ix >= r.start && ix < r.end)
+                                .map(|(r, label)| {
+                                    let lines = file_token_lines(&self.ed.text, &r, &label).map(|(_, l)| l);
+                                    (label, lines)
+                                });
                             let hit = mention_ranges(&self.ed.text, &self.mention_aliases)
                                 .into_iter()
                                 .find(|(r, _)| ix > r.start && ix < r.end || ix == r.start && ix < r.end);
-                            if let Some((_, label)) = file_hit {
-                                cx.emit(TextInputEvent::FileClicked { label });
+                            if let Some((label, lines)) = file_hit {
+                                cx.emit(TextInputEvent::FileClicked { label, lines });
                             } else if let Some((range, alias)) = hit {
                                 let anchor = self.point_for_index(range.start).unwrap_or(ev.position);
                                 cx.emit(TextInputEvent::MentionClicked { range, alias, anchor });
@@ -984,7 +1026,7 @@ impl Render for TextInput {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
             .min_w_0()
-            .px(px(10.0))
+            .px(px(10.0) - CHIP_PAD_X)
             .py(px(7.0))
             .rounded(px(6.0))
             .bg(colors::BG_SURFACE())
@@ -1005,7 +1047,8 @@ impl Render for TextInput {
                     .max_h(self.max_height)
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .child(InputElement { input: cx.entity() }),
+                    // Room for a chip's padding at the edges, inside the scroll's clip.
+                    .child(div().px(CHIP_PAD_X).child(InputElement { input: cx.entity(), chips: Vec::new() })),
             )
     }
 }
@@ -1016,6 +1059,8 @@ impl Render for TextInput {
 
 struct InputElement {
     input: Entity<TextInput>,
+    /// Tokens to draw as chips, found while laying out the text.
+    chips: Vec<(Range<usize>, Hsla)>,
 }
 
 type Measured = Rc<RefCell<Option<Shaped>>>;
@@ -1050,70 +1095,42 @@ impl Element for InputElement {
             let runs = build_runs(&ph, &style, &spans);
             (ph, runs)
         } else {
-            let mut spans: Vec<(Range<usize>, SpanStyle)> = mention_ranges(&input.ed.text, &input.mention_aliases)
-                .into_iter()
-                .map(|(r, _)| {
-                    (r, SpanStyle {
-                        color: Some(colors::ACCENT_BLUE().into()),
-                        background: Some(pill_bg(colors::ACCENT_BLUE()).into()),
-                        weight: Some(FontWeight::SEMIBOLD),
-                        ..Default::default()
-                    })
-                })
+            let text = &input.ed.text;
+            // Each token once, earlier kinds first; a file outranks a model
+            // alias that happens to share its first word.
+            let mut tokens: Vec<(Range<usize>, Rgba, Option<Range<usize>>)> = Vec::new();
+            for (r, label) in file_token_ranges(text, &input.file_tokens) {
+                let suffix = file_token_lines(text, &r, &label).map(|(s, _)| s);
+                tokens.push((r, colors::ACCENT_AMBER(), suffix));
+            }
+            let kinds: [(Vec<Range<usize>>, Rgba); 4] = [
+                (mention_ranges(text, &input.mention_aliases).into_iter().map(|(r, _)| r).collect(), colors::ACCENT_BLUE()),
+                (macro_ranges(text, &input.macro_names).into_iter().map(|(r, _)| r).collect(), colors::ACCENT_PURPLE()),
+                (media_token_ranges(text, &input.media_tokens).into_iter().map(|(r, _)| r).collect(), colors::ACCENT_GREEN()),
+                (tab_id_ranges(text).into_iter().map(|(r, _)| r).collect(), colors::ACCENT_BLUE()),
+            ];
+            for (ranges, accent) in kinds {
+                for r in ranges {
+                    if !tokens.iter().any(|(er, _, _)| er.start < r.end && r.start < er.end) {
+                        tokens.push((r, accent, None));
+                    }
+                }
+            }
+            let mut spans: Vec<(Range<usize>, SpanStyle)> = Vec::new();
+            for (r, accent, suffix) in &tokens {
+                match suffix {
+                    Some(sfx) => {
+                        spans.push((r.start..sfx.start, chip_text(*accent)));
+                        spans.push((sfx.clone(), chip_suffix_text(*accent)));
+                    }
+                    None => spans.push((r.clone(), chip_text(*accent))),
+                }
+            }
+            self.chips = tokens
+                .iter()
+                .filter(|(r, _, _)| input.marked.as_ref().is_none_or(|m| r.end <= m.start || r.start >= m.end))
+                .map(|(r, accent, _)| (r.clone(), Hsla::from(*accent)))
                 .collect();
-            for (r, _) in macro_ranges(&input.ed.text, &input.macro_names) {
-                if !spans.iter().any(|(er, _)| er.start < r.end && r.start < er.end) {
-                    spans.push((
-                        r,
-                        SpanStyle {
-                            color: Some(colors::ACCENT_PURPLE().into()),
-                            background: Some(pill_bg(colors::ACCENT_PURPLE()).into()),
-                            weight: Some(FontWeight::SEMIBOLD),
-                            ..Default::default()
-                        },
-                    ));
-                }
-            }
-            // A file mention outranks a model alias that happens to share its first word.
-            for (r, _) in file_token_ranges(&input.ed.text, &input.file_tokens) {
-                spans.retain(|(er, _)| !(er.start < r.end && r.start < er.end));
-                spans.push((
-                    r,
-                    SpanStyle {
-                        color: Some(colors::ACCENT_AMBER().into()),
-                        background: Some(pill_bg(colors::ACCENT_AMBER()).into()),
-                        weight: Some(FontWeight::SEMIBOLD),
-                        ..Default::default()
-                    },
-                ));
-            }
-            for (r, _) in media_token_ranges(&input.ed.text, &input.media_tokens) {
-                if !spans.iter().any(|(er, _)| er.start < r.end && r.start < er.end) {
-                    spans.push((
-                        r,
-                        SpanStyle {
-                            color: Some(colors::ACCENT_GREEN().into()),
-                            background: Some(pill_bg(colors::ACCENT_GREEN()).into()),
-                            weight: Some(FontWeight::SEMIBOLD),
-                            ..Default::default()
-                        },
-                    ));
-                }
-            }
-            for (r, _) in tab_id_ranges(&input.ed.text) {
-                if !spans.iter().any(|(er, _)| er.start < r.end && r.start < er.end) {
-                    spans.push((
-                        r,
-                        SpanStyle {
-                            color: Some(colors::ACCENT_BLUE().into()),
-                            background: Some(pill_bg(colors::ACCENT_BLUE()).into()),
-                            weight: Some(FontWeight::SEMIBOLD),
-                            underline: true,
-                            ..Default::default()
-                        },
-                    ));
-                }
-            }
             spans.sort_by_key(|(r, _)| r.start);
             if let Some(m) = &input.marked {
                 spans.retain(|(r, _)| r.end <= m.start || r.start >= m.end);
@@ -1205,6 +1222,9 @@ impl Element for InputElement {
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.input.clone()), cx);
 
         lines.paint(window, cx, true);
+        if !empty {
+            lines.paint_chips(window, &self.chips);
+        }
         if !sel.is_empty() && !empty {
             let c: Hsla = if focused { colors::SELECTION().into() } else { crate::theme::tint(colors::SELECTION(), 0.22).into() };
             for r in lines.selection_rects(sel) {
@@ -1302,6 +1322,26 @@ mod tests {
         e.select_to(5);
         assert_eq!(e.sel, 3..5);
         assert_eq!(e.selected_text(), Some("de"));
+    }
+
+    #[test]
+    fn file_tokens_carry_optional_line_ranges() {
+        let labels = vec!["plan.md".to_string(), "docs/plan.md".to_string()];
+        let t = "see @plan.md:12-40, @docs/plan.md and @plan.md:7.";
+        let hits = file_token_ranges(t, &labels);
+        let got: Vec<(&str, &str)> = hits.iter().map(|(r, l)| (&t[r.clone()], l.as_str())).collect();
+        assert_eq!(got, vec![("@plan.md:12-40", "plan.md"), ("@docs/plan.md", "docs/plan.md"), ("@plan.md:7", "plan.md")]);
+        assert_eq!(file_token_lines(t, &hits[0].0, "plan.md").map(|(r, l)| (&t[r], l)), Some((":12-40", (12, 40))));
+        assert_eq!(file_token_lines(t, &hits[1].0, "docs/plan.md"), None);
+        assert_eq!(file_token_lines(t, &hits[2].0, "plan.md").map(|(_, l)| l), Some((7, 7)));
+        // Still typing the end of the range: the chip (and the mention) holds.
+        assert_eq!(file_token_ranges("@plan.md:12-", &labels).len(), 1);
+        assert_eq!(parse_line_suffix(":12-"), Some((12, 12)));
+        assert_eq!(parse_line_suffix(":40-12"), Some((12, 40)));
+        assert_eq!(parse_line_suffix(":0"), None);
+        // A colon ending a sentence is not a range.
+        assert_eq!(file_token_ranges("read @plan.md: now", &labels)[0].0, 5..13);
+        assert!(file_token_ranges("@plan.md:12x", &labels).is_empty());
     }
 
     #[test]

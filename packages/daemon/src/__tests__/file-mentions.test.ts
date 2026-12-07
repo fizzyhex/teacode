@@ -30,6 +30,14 @@ describe("file mentions", () => {
     );
   });
 
+  test("a line suffix names lines next to the path", () => {
+    expect(withFilePaths("See @plan.md:12-40, @plan.md:7 and @plan.md:9-3.", files)).toBe(
+      "See `/work/plan.md` (lines 12-40), `/work/plan.md` (line 7) and `/work/plan.md` (lines 3-9).",
+    );
+    expect(withFilePaths("Fix @docs/plan.md:5- now", files)).toBe("Fix `/work/docs/plan.md` (line 5) now");
+    expect(withFilePaths("Read @plan.md: then stop", files)).toBe("Read `/work/plan.md`: then stop");
+  });
+
   test("no files, no change", () => {
     expect(withFilePaths("@plan.md", [])).toBe("@plan.md");
   });

@@ -50,7 +50,7 @@ use crate::protocol::{
     UsageLimit, UserMessage,
 };
 use crate::rpc::{DaemonClient, RpcInbox};
-use crate::selection::{drag_tracker, SelectableText, SelectionModel, SharedSelection, SpanStyle};
+use crate::selection::{chip_suffix_text, chip_text, CHIP_PAD_X, drag_tracker, SelectableText, SelectionModel, SharedSelection, SpanStyle};
 use crate::teabag::{teabag_overlay, TeabagPhase};
 use crate::svg_anim::{
     has_smil_animation, rasterize_smil_first_frame, rasterize_smil_svg,
@@ -458,8 +458,8 @@ enum LinkAction {
     Color { color: Rgba8, raw: String },
     Url(String),
     FocusTab(String),
-    /// A file mentioned as `@name`.
-    OpenFile(PathBuf),
+    /// A file mentioned as `@name`, or `@name:12-40` with lines.
+    OpenFile(PathBuf, Option<(u32, u32)>),
 }
 
 #[derive(Clone)]
@@ -510,6 +510,8 @@ enum MenuAction {
     CloseDoc(String),
     DocEdit(String, DocOp),
     MentionFile(PathBuf),
+    /// Mention lines of a file (1-based, inclusive).
+    MentionFileLines(PathBuf, (u32, u32)),
     TileBeside(ActiveTab),
     Untile(ActiveTab),
     TileNext,
@@ -916,8 +918,8 @@ impl TeaCodeApp {
                 this.sync_picker_with_input(cx);
                 cx.notify();
             }
-            TextInputEvent::FileClicked { label } => {
-                this.on_file_token_clicked(label, cx);
+            TextInputEvent::FileClicked { label, lines } => {
+                this.on_file_token_clicked(label, *lines, cx);
             }
             TextInputEvent::MentionClicked { range, alias, anchor } => {
                 this.picker = Some(ModelPicker {
@@ -1495,7 +1497,11 @@ impl TeaCodeApp {
                     true
                 }
                 "l" => {
-                    self.focus_composer(window, cx);
+                    // In a doc, Ctrl+L brings its selection (or the file) along.
+                    let doc = self.focused_doc.clone();
+                    if !doc.is_some_and(|id| self.mention_doc_selection(&id, window, cx)) {
+                        self.focus_composer(window, cx);
+                    }
                     true
                 }
                 "b" => {
@@ -2967,7 +2973,7 @@ impl TeaCodeApp {
             LinkAction::FocusTab(tab_id) => {
                 self.focus_tab_by_id(&tab_id, cx);
             }
-            LinkAction::OpenFile(path) => self.open_mentioned_file(path, cx),
+            LinkAction::OpenFile(path, lines) => self.open_mentioned_file(path, lines, cx),
         }
         cx.notify();
     }
@@ -3654,7 +3660,7 @@ impl TeaCodeApp {
                         entries.push(item("Focus tab", None, MenuAction::Link(link.clone())));
                         entries.push(item("Copy Tab ID", None, MenuAction::CopyText(tid.clone(), "Tab ID")));
                     }
-                    LinkAction::OpenFile(p) => {
+                    LinkAction::OpenFile(p, _) => {
                         entries.push(item("Open file", None, MenuAction::Link(link.clone())));
                         entries.push(item("Copy path", None, MenuAction::CopyText(p.to_string_lossy().into_owned(), "path")));
                     }
@@ -3782,7 +3788,8 @@ impl TeaCodeApp {
             MenuAction::OpenMarkdown => self.open_markdown_dialog(cx),
             MenuAction::CloseDoc(id) => self.close_doc(id, cx),
             MenuAction::DocEdit(id, op) => self.doc_edit(&id, op, window, cx),
-            MenuAction::MentionFile(path) => self.mention_file(path, window, cx),
+            MenuAction::MentionFile(path) => self.mention_file(path, None, window, cx),
+            MenuAction::MentionFileLines(path, lines) => self.mention_file(path, Some(lines), window, cx),
             MenuAction::TileBeside(tab) => self.open_beside(tab, cx),
             MenuAction::Untile(tab) => self.untile(tab, cx),
             MenuAction::TileNext => self.tile_next_tab(cx),
@@ -6963,71 +6970,67 @@ impl TeaCodeApp {
 
     fn render_user_message(&self, msg: &UserMessage, cx: &mut Context<Self>) -> AnyElement {
         let aliases = unique_aliases(&self.models);
-        let mut spans: Vec<(Range<usize>, SpanStyle)> = mention_ranges(&msg.text, &aliases)
-            .into_iter()
-            .map(|(r, _)| (r, SpanStyle { color: Some(colors::ACCENT_BLUE().into()), weight: Some(FontWeight::SEMIBOLD), ..Default::default() }))
-            .collect();
-        let macro_names = Self::all_macro_names(&self.macros);
-        for (r, _) in macro_ranges(&msg.text, &macro_names) {
-            if !spans.iter().any(|(er, _)| er.start < r.end && r.start < er.end) {
-                spans.push((
-                    r,
-                    SpanStyle {
-                        color: Some(colors::ACCENT_PURPLE().into()),
-                        background: Some(pill_bg(colors::ACCENT_PURPLE()).into()),
-                        weight: Some(FontWeight::SEMIBOLD),
-                        ..Default::default()
-                    },
-                ));
-            }
-        }
+        let text = &msg.text;
+        // Each token once, files first (they outrank a model alias sharing
+        // their first word), each a chip in its accent.
+        let mut tokens: Vec<(Range<usize>, Rgba, Option<Range<usize>>, Option<LinkAction>)> = Vec::new();
         let file_labels: Vec<String> = msg.files.iter().map(|f| f.label.clone()).collect();
-        let file_hits = crate::input::file_token_ranges(&msg.text, &file_labels);
-        for (r, _) in &file_hits {
-            spans.retain(|(er, _)| !(er.start < r.end && r.start < er.end));
-            spans.push((
-                r.clone(),
-                SpanStyle {
-                    color: Some(colors::ACCENT_AMBER().into()),
-                    background: Some(pill_bg(colors::ACCENT_AMBER()).into()),
-                    weight: Some(FontWeight::SEMIBOLD),
-                    ..Default::default()
-                },
-            ));
+        for (r, label) in crate::input::file_token_ranges(text, &file_labels) {
+            let at = crate::input::file_token_lines(text, &r, &label);
+            let link = msg
+                .files
+                .iter()
+                .find(|f| f.label == label)
+                .map(|f| LinkAction::OpenFile(PathBuf::from(&f.path), at.as_ref().map(|(_, l)| *l)));
+            tokens.push((r, colors::ACCENT_AMBER(), at.map(|(s, _)| s), link));
         }
+        let macro_names = Self::all_macro_names(&self.macros);
         let att_names: Vec<String> = msg.attachments.iter().map(|a| a.name.clone()).collect();
-        for (r, _) in media_token_ranges(&msg.text, &att_names) {
-            if !spans.iter().any(|(er, _)| er.start < r.end && r.start < er.end) {
-                spans.push((
-                    r,
-                    SpanStyle {
-                        color: Some(colors::ACCENT_GREEN().into()),
-                        background: Some(pill_bg(colors::ACCENT_GREEN()).into()),
-                        weight: Some(FontWeight::SEMIBOLD),
-                        ..Default::default()
-                    },
-                ));
+        let kinds: [(Vec<Range<usize>>, Rgba); 3] = [
+            (mention_ranges(text, &aliases).into_iter().map(|(r, _)| r).collect(), colors::ACCENT_BLUE()),
+            (macro_ranges(text, &macro_names).into_iter().map(|(r, _)| r).collect(), colors::ACCENT_PURPLE()),
+            (media_token_ranges(text, &att_names).into_iter().map(|(r, _)| r).collect(), colors::ACCENT_GREEN()),
+        ];
+        for (ranges, accent) in kinds {
+            for r in ranges {
+                if !tokens.iter().any(|(er, ..)| er.start < r.end && r.start < er.end) {
+                    tokens.push((r, accent, None, None));
+                }
             }
         }
-        spans.sort_by_key(|(r, _)| r.start);
-        let skip: Vec<Range<usize>> = spans.iter().map(|(r, _)| r.clone()).collect();
-        // File chips are links too; carry them through the swatch insertion.
-        let mut tagged: Vec<(Range<usize>, Option<SpanStyle>, Option<LinkAction>)> =
-            spans.iter().map(|(r, st)| (r.clone(), Some(st.clone()), None)).collect();
-        for (r, label) in &file_hits {
-            if let Some(f) = msg.files.iter().find(|f| &f.label == label) {
-                tagged.push((r.clone(), None, Some(LinkAction::OpenFile(PathBuf::from(&f.path)))));
+        tokens.sort_by_key(|(r, ..)| r.start);
+        let skip: Vec<Range<usize>> = tokens.iter().map(|(r, ..)| r.clone()).collect();
+        // Styled pieces, chips and links all ride through the swatch insertion.
+        #[derive(Clone)]
+        enum Tag {
+            Style(SpanStyle),
+            Chip(gpui::Hsla),
+            Link(LinkAction),
+        }
+        let mut tagged: Vec<(Range<usize>, Tag)> = Vec::new();
+        for (r, accent, suffix, link) in &tokens {
+            match suffix {
+                Some(sfx) => {
+                    tagged.push((r.start..sfx.start, Tag::Style(chip_text(*accent))));
+                    tagged.push((sfx.clone(), Tag::Style(chip_suffix_text(*accent))));
+                }
+                None => tagged.push((r.clone(), Tag::Style(chip_text(*accent)))),
+            }
+            tagged.push((r.clone(), Tag::Chip((*accent).into())));
+            if let Some(l) = link {
+                tagged.push((r.clone(), Tag::Link(l.clone())));
             }
         }
-        let (text, remapped, swatches) = insert_swatches(&msg.text, &tagged.iter().map(|(r, st, l)| (r.clone(), (st.clone(), l.clone()))).collect::<Vec<_>>(), &skip);
+        let (text, tagged, skip) = crate::prompt_link::nobreak_hyphens(text, &skip, &tagged);
+        let (text, remapped, swatches) = insert_swatches(&text, &tagged, &skip);
         let mut spans: Vec<(Range<usize>, SpanStyle)> = Vec::new();
+        let mut chips: Vec<(Range<usize>, gpui::Hsla)> = Vec::new();
         let mut color_links: Vec<(Range<usize>, LinkAction)> = Vec::new();
-        for (r, (st, l)) in remapped {
-            if let Some(st) = st {
-                spans.push((r.clone(), st));
-            }
-            if let Some(l) = l {
-                color_links.push((r, l));
+        for (r, tag) in remapped {
+            match tag {
+                Tag::Style(st) => spans.push((r, st)),
+                Tag::Chip(c) => chips.push((r, c)),
+                Tag::Link(l) => color_links.push((r, l)),
             }
         }
         for (full_r, sw_len, c) in swatches {
@@ -7260,11 +7263,14 @@ impl TeaCodeApp {
                         d.child(
                             div()
                                 .min_w_0()
+                                // Room for chip padding at the edges, with the text kept in line.
+                                .mx(-CHIP_PAD_X)
+                                .px(CHIP_PAD_X)
                                 .text_size(px(13.5))
                                 .line_height(px(21.0))
                                 .text_color(colors::TEXT_PRIMARY())
                                 .child({
-                                    let st = SelectableText::new(&self.selection, format!("msg:{}", msg.id), GROUP_CHAT, text).spans(spans);
+                                    let st = SelectableText::new(&self.selection, format!("msg:{}", msg.id), GROUP_CHAT, text).spans(spans).chips(chips);
                                     if color_links.is_empty() {
                                         st
                                     } else {
