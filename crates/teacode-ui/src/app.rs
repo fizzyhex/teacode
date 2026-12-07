@@ -16,7 +16,7 @@ use gpui::{
     Entity, FocusHandle, FontWeight, Image, ImageFormat, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
     ParentElement, PathPromptOptions, Pixels, Point, Render, RenderImage, Rgba, ScrollDelta,
-    ScrollHandle, ScrollWheelEvent, SharedString, SpringAnimation, SpringConfig, StatefulInteractiveElement,
+    ScrollEvent, ScrollHandle, SharedString, SpringAnimation, SpringConfig, StatefulInteractiveElement,
     Styled, StyledImage, Window, relative, App, DragMoveEvent, ExternalPaths, list, ListOffset,
     StyleRefinement, Subscription, WeakEntity,
 };
@@ -224,7 +224,6 @@ struct PendingBrowserCommand {
 
 struct PendingBrowserIpcWaiter {
     rpc_request_id: String,
-    browser_id: String,
 }
 
 struct TerminalPane {
@@ -296,6 +295,20 @@ impl TimelineItem {
             Self::TurnFinished(_) => 3,
         }
     }
+}
+
+/// A chip in a sent message: a file, an agent, a macro or an attachment.
+struct UserToken {
+    range: Range<usize>,
+    accent: Rgba,
+    /// A file's dimmed `:12-40`.
+    suffix: Option<Range<usize>>,
+    link: Option<LinkAction>,
+    /// The room left for a file's icon, and which icon.
+    icon: Option<(Range<usize>, Icon)>,
+    /// A file that isn't there any more: struck through, dashed edge.
+    missing: bool,
+    tip: Option<(SharedString, Option<&'static str>)>,
 }
 
 /// The view scope conversation rows register their selectable text under.
@@ -397,8 +410,11 @@ struct ConvModel {
     rows: Vec<ConvRow>,
     keys: Vec<SharedString>,
     sigs: Vec<u64>,
-    /// The last message or section: it keeps its action bar in the layout.
+    /// The last message or section, when only turn summaries follow it: its
+    /// action bar is docked in the bottom pad.
     latest: Option<SharedString>,
+    /// Row index of `latest`.
+    latest_ix: Option<usize>,
 }
 
 /// A tab that was just closed, drawn falling out of the strip.
@@ -1778,6 +1794,7 @@ impl TeaCodeApp {
                     "session.list" => {
                         if let Ok(list) = serde_json::from_value::<Vec<SessionSummary>>(val) {
                             self.sessions = list;
+                            self.session_status.forget_unlisted(&self.sessions);
                             if self.active_session_id.is_none() {
                                 if let Some(first) = self.sessions.first().map(|s| s.id.clone()) {
                                     self.select_session(first, cx);
@@ -2560,6 +2577,7 @@ impl TeaCodeApp {
     fn cleanup_empty_session(&mut self, id: &str) {
         self.client.call("session.delete", "session.delete", json!({ "id": id }));
         self.sessions.retain(|x| x.id != id);
+        self.session_status.forget_unlisted(&self.sessions);
         self.live_sessions.remove(id);
         details_mut!(self).remove(id);
         self.newly_created_sessions.remove(id);
@@ -2647,6 +2665,7 @@ impl TeaCodeApp {
         self.confirm_delete = None;
         self.client.call("session.delete", "session.delete", json!({ "id": id }));
         self.sessions.retain(|x| x.id != id);
+        self.session_status.forget_unlisted(&self.sessions);
         self.live_sessions.remove(&id);
         details_mut!(self).remove(&id);
         self.newly_created_sessions.remove(&id);
@@ -3048,8 +3067,15 @@ impl TeaCodeApp {
                     self.jump_to_section(subagent_id, section_id, cx);
                 } else if let Some(path) = local_md {
                     self.open_doc_path(path, true, cx);
+                } else if let Some(path) = (!url.contains(':'))
+                    .then(|| resolve_candidate_path(&url, self.active_cwd.as_deref()))
+                    .filter(|p| p.is_file())
+                {
+                    // A bare name like `main.rs` reads as a web address, but
+                    // one that names a file here opens that file.
+                    self.open_mentioned_file(path, None, cx);
                 } else {
-                    cx.open_url(&url);
+                    cx.open_url(&file_chips::web_url(&url));
                 }
             }
             LinkAction::FocusTab(tab_id) => {
@@ -4434,7 +4460,6 @@ impl TeaCodeApp {
                         continue;
                     }
                     let code = cmd.params.get("code").and_then(|v| v.as_str()).unwrap_or("");
-                    let bid = self.browsers[idx].id.clone();
                     self.browsers[idx].agent_active = true;
                     let ipc_id = cmd.request_id.clone();
                     if let Err(e) = self.browsers[idx].eval_exec(&ipc_id, code, cx) {
@@ -4445,7 +4470,6 @@ impl TeaCodeApp {
                             ipc_id,
                             PendingBrowserIpcWaiter {
                                 rpc_request_id: cmd.request_id,
-                                browser_id: bid,
                             },
                         );
                     }
@@ -4462,7 +4486,6 @@ impl TeaCodeApp {
                     let x = cmd.params.get("x").and_then(|v| v.as_f64());
                     let y = cmd.params.get("y").and_then(|v| v.as_f64());
                     let selector = cmd.params.get("selector").and_then(|v| v.as_str());
-                    let bid = self.browsers[idx].id.clone();
                     self.browsers[idx].agent_active = true;
                     let ipc_id = cmd.request_id.clone();
                     if let Err(e) = self.browsers[idx].eval_move(&ipc_id, x, y, selector, cx) {
@@ -4473,7 +4496,6 @@ impl TeaCodeApp {
                             ipc_id,
                             PendingBrowserIpcWaiter {
                                 rpc_request_id: cmd.request_id,
-                                browser_id: bid,
                             },
                         );
                     }
@@ -4488,7 +4510,6 @@ impl TeaCodeApp {
                         continue;
                     }
                     let actions = cmd.params.get("actions").cloned().unwrap_or_else(|| json!([]));
-                    let bid = self.browsers[idx].id.clone();
                     self.browsers[idx].agent_active = true;
                     let ipc_id = cmd.request_id.clone();
                     if let Err(e) = self.browsers[idx].eval_input(&ipc_id, &actions, cx) {
@@ -4499,7 +4520,6 @@ impl TeaCodeApp {
                             ipc_id,
                             PendingBrowserIpcWaiter {
                                 rpc_request_id: cmd.request_id,
-                                browser_id: bid,
                             },
                         );
                     }
@@ -5657,7 +5677,7 @@ impl TeaCodeApp {
         let mut seen_image_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
         for block in blocks.iter() {
             if let MdBlock::Image { src, .. } = block {
-                if let Some(t) = file_chips::file_link_target(src) {
+                if let Some(t) = file_chips::image_src_target(src) {
                     let look = file_chips::look_up_file(&t.path, cwd, Some(section_path));
                     seen_image_paths.insert(normalize_path_cmp(&look.path.to_string_lossy()));
                 }
@@ -6658,7 +6678,7 @@ impl TeaCodeApp {
             .get(session_id)
             .and_then(|d| d.cwd.as_deref())
             .or_else(|| self.active_detail().and_then(|d| d.cwd.as_deref()));
-        let target = file_chips::file_link_target(src);
+        let target = file_chips::image_src_target(src);
         let look = target.as_ref().map(|t| file_chips::look_up_file(&t.path, cwd, Some(section_path)));
         let card_name = || {
             if !alt.is_empty() {
@@ -7250,20 +7270,55 @@ impl TeaCodeApp {
 
     fn render_user_message(&self, msg: &UserMessage, cx: &mut Context<Self>) -> AnyElement {
         let aliases = unique_aliases(&self.models);
-        let text = &msg.text;
         // Each token once, files first (they outrank a model alias sharing
         // their first word), each a chip in its accent.
-        let mut tokens: Vec<(Range<usize>, Rgba, Option<Range<usize>>, Option<LinkAction>)> = Vec::new();
+        let mut tokens: Vec<UserToken> = Vec::new();
+        // A file token `@src/app.rs:12` reads like a reply's file chip: an
+        // icon in place of the `@`, the name, the lines dimmed; struck
+        // through when the file is gone.
         let file_labels: Vec<String> = msg.files.iter().map(|f| f.label.clone()).collect();
-        for (r, label) in crate::input::file_token_ranges(text, &file_labels) {
-            let at = crate::input::file_token_lines(text, &r, &label);
-            let link = msg
-                .files
-                .iter()
-                .find(|f| f.label == label)
-                .map(|f| LinkAction::OpenFile(PathBuf::from(&f.path), at.as_ref().map(|(_, l)| *l)));
-            tokens.push((r, colors::ACCENT_AMBER(), at.map(|(s, _)| s), link));
+        let cwd = self.active_detail().and_then(|d| d.cwd.as_deref());
+        let mut text = String::with_capacity(msg.text.len());
+        let mut last = 0;
+        for (r, label) in crate::input::file_token_ranges(&msg.text, &file_labels) {
+            let Some(file) = msg.files.iter().find(|f| f.label == label) else { continue };
+            let at = crate::input::file_token_lines(&msg.text, &r, &label);
+            let look = file_chips::look_up_file(&file.path, cwd, None);
+            let accent = if look.exists { colors::ACCENT_AMBER() } else { colors::TEXT_MUTED() };
+            text.push_str(&msg.text[last..r.start]);
+            last = r.end;
+            let start = text.len();
+            text.push_str(file_chips::CHIP_PAD);
+            let icon_at = text.len();
+            text.push_str(file_chips::CHIP_ICON_ROOM);
+            let icon_r = icon_at..text.len();
+            text.push_str(&label.replace(' ', "\u{a0}"));
+            let suffix = at.as_ref().map(|(s, _)| {
+                let sfx_start = text.len();
+                text.push_str(&msg.text[s.clone()]);
+                sfx_start..text.len()
+            });
+            text.push_str(file_chips::CHIP_PAD);
+            let glyph = if look.dir {
+                Icon::Folder
+            } else if file_chips::is_image_name(&file.path) {
+                Icon::Image
+            } else {
+                Icon::File
+            };
+            let tip: SharedString = look.path.to_string_lossy().into_owned().into();
+            tokens.push(UserToken {
+                range: start..text.len(),
+                accent,
+                suffix,
+                link: Some(LinkAction::OpenFile(PathBuf::from(&file.path), at.map(|(_, l)| l))),
+                icon: Some((icon_r, glyph)),
+                missing: !look.exists,
+                tip: Some((tip, (!look.exists).then_some(file_chips::FileUnavailable::Missing.label()))),
+            });
         }
+        text.push_str(&msg.text[last..]);
+        let text = &text;
         let macro_names = Self::all_macro_names(&self.macros);
         let att_names: Vec<String> = msg.attachments.iter().map(|a| a.name.clone()).collect();
         let kinds: [(Vec<Range<usize>>, Rgba); 3] = [
@@ -7273,54 +7328,75 @@ impl TeaCodeApp {
         ];
         for (ranges, accent) in kinds {
             for r in ranges {
-                if !tokens.iter().any(|(er, ..)| er.start < r.end && r.start < er.end) {
-                    tokens.push((r, accent, None, None));
+                if !tokens.iter().any(|t| t.range.start < r.end && r.start < t.range.end) {
+                    tokens.push(UserToken { range: r, accent, suffix: None, link: None, icon: None, missing: false, tip: None });
                 }
             }
         }
-        tokens.sort_by_key(|(r, ..)| r.start);
-        let skip: Vec<Range<usize>> = tokens.iter().map(|(r, ..)| r.clone()).collect();
-        // Styled pieces, chips and links all ride through the swatch insertion.
+        tokens.sort_by_key(|t| t.range.start);
+        let skip: Vec<Range<usize>> = tokens.iter().map(|t| t.range.clone()).collect();
+        // Styled pieces, chips, icons and links all ride through the swatch insertion.
         #[derive(Clone)]
         enum Tag {
             Style(SpanStyle),
-            Chip(gpui::Hsla),
-            Link(LinkAction),
+            Chip(gpui::Hsla, bool),
+            Icon(Icon, gpui::Hsla),
+            Link(LinkAction, Option<(SharedString, Option<&'static str>)>),
         }
         let mut tagged: Vec<(Range<usize>, Tag)> = Vec::new();
-        for (r, accent, suffix, link) in &tokens {
-            match suffix {
+        for t in &tokens {
+            let (r, accent) = (&t.range, t.accent);
+            let mut label = chip_text(accent);
+            label.strikethrough = t.missing;
+            match &t.suffix {
                 Some(sfx) => {
-                    tagged.push((r.start..sfx.start, Tag::Style(chip_text(*accent))));
-                    tagged.push((sfx.clone(), Tag::Style(chip_suffix_text(*accent))));
+                    tagged.push((r.start..sfx.start, Tag::Style(label)));
+                    let mut st = chip_suffix_text(accent);
+                    st.strikethrough = t.missing;
+                    tagged.push((sfx.clone(), Tag::Style(st)));
                 }
-                None => tagged.push((r.clone(), Tag::Style(chip_text(*accent)))),
+                None => tagged.push((r.clone(), Tag::Style(label))),
             }
-            tagged.push((r.clone(), Tag::Chip((*accent).into())));
-            if let Some(l) = link {
-                tagged.push((r.clone(), Tag::Link(l.clone())));
+            tagged.push((r.clone(), Tag::Chip(accent.into(), t.missing)));
+            if let Some((icon_r, glyph)) = &t.icon {
+                tagged.push((icon_r.clone(), Tag::Icon(*glyph, accent.into())));
+            }
+            if let Some(l) = &t.link {
+                tagged.push((r.clone(), Tag::Link(l.clone(), t.tip.clone())));
             }
         }
         let (text, tagged, skip) = crate::prompt_link::nobreak_hyphens(text, &skip, &tagged);
         let (text, remapped, swatches) = insert_swatches(&text, &tagged, &skip);
         let mut spans: Vec<(Range<usize>, SpanStyle)> = Vec::new();
         let mut chips: Vec<(Range<usize>, gpui::Hsla)> = Vec::new();
-        let mut color_links: Vec<(Range<usize>, LinkAction)> = Vec::new();
+        let mut dashed: Vec<bool> = Vec::new();
+        let mut icons: Vec<crate::selection::InlineIcon> = Vec::new();
+        let mut color_links: Vec<(Range<usize>, LinkAction, Option<(SharedString, Option<&'static str>)>)> = Vec::new();
         for (r, tag) in remapped {
             match tag {
                 Tag::Style(st) => spans.push((r, st)),
-                Tag::Chip(c) => chips.push((r, c)),
-                Tag::Link(l) => color_links.push((r, l)),
+                Tag::Chip(c, d) => {
+                    chips.push((r, c));
+                    dashed.push(d);
+                }
+                Tag::Icon(glyph, color) => icons.push(crate::selection::InlineIcon {
+                    at: r,
+                    path: glyph.path().into(),
+                    color,
+                    size: px(file_chips::CHIP_ICON),
+                    inset: px(0.5),
+                }),
+                Tag::Link(l, tip) => color_links.push((r, l, tip)),
             }
         }
         for (full_r, sw_len, c) in swatches {
             let sw_r = full_r.start..full_r.start + sw_len;
             let raw = text[full_r.start + sw_len..full_r.end].to_string();
             spans.push((sw_r, SpanStyle { color: Some(rgba(c.to_u32()).into()), ..Default::default() }));
-            color_links.push((full_r, LinkAction::Color { color: c, raw }));
+            color_links.push((full_r, LinkAction::Color { color: c, raw }, None));
         }
         spans.sort_by_key(|(r, _)| r.start);
-        color_links.sort_by_key(|(r, _)| r.start);
+        color_links.sort_by_key(|(r, ..)| r.start);
         let text_for_menu = msg.text.clone();
         let is_unread = msg.is_unread();
         // Read in the last moment: the amber "unread" edge fades out once.
@@ -7501,13 +7577,24 @@ impl TeaCodeApp {
                                 .line_height(px(21.0))
                                 .text_color(colors::TEXT_PRIMARY())
                                 .child({
-                                    let st = SelectableText::new(&self.selection, format!("msg:{}", msg.id), GROUP_CHAT, text).spans(spans).chips(chips);
+                                    let st = SelectableText::new(&self.selection, format!("msg:{}", msg.id), GROUP_CHAT, text)
+                                        .spans(spans)
+                                        .chips(chips)
+                                        .dashed_chips(dashed)
+                                        .icons(icons);
                                     if color_links.is_empty() {
                                         st
                                     } else {
                                         let weak = cx.entity().downgrade();
-                                        let (ranges, actions): (Vec<_>, Vec<_>) = color_links.into_iter().unzip();
-                                        st.links(ranges, move |ix, anchor, _window, cx| {
+                                        let mut ranges = Vec::with_capacity(color_links.len());
+                                        let mut actions = Vec::with_capacity(color_links.len());
+                                        let mut tips = Vec::with_capacity(color_links.len());
+                                        for (r, a, t) in color_links {
+                                            ranges.push(r);
+                                            actions.push(a);
+                                            tips.push(t);
+                                        }
+                                        st.link_tips(tips).links(ranges, move |ix, anchor, _window, cx| {
                                             if let Some(a) = actions.get(ix).cloned() {
                                                 let _ = weak.update(cx, |this, cx| this.run_link(a, None, Some(anchor), cx));
                                             }
@@ -8778,7 +8865,7 @@ impl TeaCodeApp {
                     .items_center()
                     .justify_between()
                     .child(section_label("Sessions"))
-                    .child(section_label(self.sessions.len().to_string())),
+                    .when(!self.sessions.is_empty(), |d| d.child(section_label(self.sessions.len().to_string()))),
             )
             .child(
                 div()
@@ -8793,14 +8880,11 @@ impl TeaCodeApp {
                     .flex_col()
                     .gap(px(2.0))
                     .when(searching.is_none() && self.connected, |d| d.child(self.render_new_session_row(cx)))
-                    .when(self.sessions.is_empty(), |d| {
-                        d.child(div().px(px(8.)).py(px(12.)).text_size(px(12.)).text_color(colors::TEXT_MUTED()).child(if self.connected {
-                            "No sessions".to_string()
-                        } else if let Some(hint) = &self.auth_error {
-                            hint.clone()
-                        } else {
-                            "Connecting…".to_string()
-                        }))
+                    // A sign-in failure is told once, by the banner over the composer.
+                    .when(self.sessions.is_empty() && (self.connected || self.auth_error.is_none()), |d| {
+                        d.child(div().px(px(8.)).py(px(12.)).text_size(px(12.)).text_color(colors::TEXT_MUTED()).child(
+                            if self.connected { "No sessions" } else { "Connecting…" },
+                        ))
                     })
                     .children(self.sessions.iter().map(|s| {
                         let (sid, sid_del, sid_menu, sid_hover) = (s.id.clone(), s.id.clone(), s.id.clone(), s.id.clone());
@@ -11469,7 +11553,7 @@ impl TeaCodeApp {
                 .justify_center()
                 .overflow_hidden()
                 .when(live, |d| {
-                    d.on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _w, cx| {
+                    d.on_scroll(cx.listener(|this, ev: &ScrollEvent, _w, cx| {
                         let dy = match ev.delta {
                             ScrollDelta::Lines(p) => p.y,
                             ScrollDelta::Pixels(p) => f32::from(p.y) / 40.0,
@@ -11667,15 +11751,18 @@ impl TeaCodeApp {
     fn render_conversation_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let tab = self.active_tab.clone().unwrap_or(ActiveTab::Chat);
         let pane_key = self.conv_key(&tab);
+        let rows_before = self.conv_models.borrow().get(&pane_key).map(|m| m.keys.len());
         let model = self.sync_conv_model(&pane_key);
+        let grew = rows_before.is_some_and(|n| model.keys.len() > n);
 
-        // Stick to the bottom while the user is already there.
+        // Stick to the bottom while the user is already there: as a reply
+        // streams in, and when a row lands without streaming.
         let max = self.chat_scroll.max_offset().y;
         let effective_y = self.chat_smooth.target().unwrap_or(self.chat_scroll.offset().y);
         let at_bottom = max <= px(1.) || -effective_y >= max - px(32.);
         let streaming_active = self.is_active_streaming();
         let streaming = streaming_active || !self.active_streaming_sections().is_empty();
-        if at_bottom && self.pending_scroll_section.borrow().is_none() && streaming {
+        if at_bottom && self.pending_scroll_section.borrow().is_none() && (streaming || grew) {
             self.chat_scroll.scroll_to_bottom();
         }
 
@@ -11795,13 +11882,15 @@ impl TeaCodeApp {
         }
         let rows = self.build_conv_rows();
         let keys: Vec<SharedString> = rows.iter().map(ConvRow::key).collect();
-        let mut sigs: Vec<u64> = rows.iter().map(ConvRow::signature).collect();
-        // The latest message lays its action bar out below it: being latest
-        // changes its height.
-        let latest_ix = rows.iter().rposition(|r| matches!(r, ConvRow::User(_) | ConvRow::Section(_)));
-        if let Some(ix) = latest_ix {
-            sigs[ix] ^= 0x9e37_79b9_7f4a_7c15;
-        }
+        let sigs: Vec<u64> = rows.iter().map(ConvRow::signature).collect();
+        // The latest message docks its action bar in the bottom pad, which
+        // keeps room for it either way: no row changes height when the bar
+        // moves on to a new reply. While anything but a turn summary follows
+        // that message (a turn is running), its bar shows on hover only.
+        let latest_ix = rows
+            .iter()
+            .rposition(|r| matches!(r, ConvRow::User(_) | ConvRow::Section(_)))
+            .filter(|&ix| rows[ix + 1..].iter().all(|r| matches!(r, ConvRow::TurnFinished(_) | ConvRow::BottomPad)));
         let latest = latest_ix.map(|ix| keys[ix].clone());
         let list = self.chat_scroll.list();
         match &old {
@@ -11846,7 +11935,7 @@ impl TeaCodeApp {
                 }
             }
         }
-        let model = Rc::new(ConvModel { stamp, rows, keys, sigs, latest });
+        let model = Rc::new(ConvModel { stamp, rows, keys, sigs, latest, latest_ix });
         self.conv_models.borrow_mut().insert(pane_key.to_string(), model.clone());
         model
     }
@@ -11960,7 +12049,10 @@ impl TeaCodeApp {
                 rows.push(ConvRow::Streaming(sec_id.clone()));
             }
         }
-        if streaming_active && streaming_sections.is_empty() && !active_thinking_nonempty {
+        // Dots say the turn is still going when its "Working for …" line has
+        // scrolled up behind tool rows; right below that line they'd repeat it.
+        let after_turn_line = matches!(rows.last(), Some(ConvRow::TurnActive { .. }));
+        if streaming_active && streaming_sections.is_empty() && !active_thinking_nonempty && !after_turn_line {
             rows.push(ConvRow::Dots);
         }
         rows.push(ConvRow::BottomPad);
@@ -11983,7 +12075,10 @@ impl TeaCodeApp {
             // Animations inside a row ask the workspace view for their next frame.
             let outer = this.motion_live.replace(false);
             this.msg_actions.latest = model.latest.clone();
-            let el = this.render_conv_row_content(row, key, cx);
+            let el = match row {
+                ConvRow::BottomPad => this.render_bottom_pad(model.latest_ix.and_then(|i| model.rows.get(i)), cx),
+                _ => this.render_conv_row_content(row, key, cx),
+            };
             this.selection.borrow_mut().end_item();
             if this.motion_live.get() {
                 window.request_animation_frame();
@@ -11997,7 +12092,7 @@ impl TeaCodeApp {
         let session_id = self.active_session_id.clone().unwrap_or_default();
         let content: AnyElement = match row {
             ConvRow::TopPad => return div().w_full().h(px(CHAT_TOP_PAD - CHAT_ROW_GAP)).into_any_element(),
-            ConvRow::BottomPad => return div().w_full().h(px(CHAT_BOTTOM_PAD)).into_any_element(),
+            ConvRow::BottomPad => return self.render_bottom_pad(None, cx),
             ConvRow::Interrupted => {
                 let sid_resume = session_id.clone();
                 div()
@@ -12100,6 +12195,21 @@ impl TeaCodeApp {
             .px(px(20.0))
             .pt(px(CHAT_ROW_GAP))
             .child(div().flex_1().min_w_0().max_w(px(CHAT_MAX_W)).flex().flex_col().child(content))
+            .into_any_element()
+    }
+
+    /// The room below the last row: the latest message's docked action bar
+    /// (`latest`'s), then `CHAT_BOTTOM_PAD`. Always the same height.
+    fn render_bottom_pad(&self, latest: Option<&ConvRow>, cx: &mut Context<Self>) -> AnyElement {
+        let bar = latest.and_then(|row| self.render_docked_bar(row, cx));
+        div()
+            .w_full()
+            .h(px(message_actions::BAR_SLOT + CHAT_BOTTOM_PAD))
+            .flex()
+            .flex_row()
+            .justify_center()
+            .px(px(20.0))
+            .child(div().flex_1().min_w_0().max_w(px(CHAT_MAX_W)).children(bar))
             .into_any_element()
     }
 
@@ -12763,7 +12873,8 @@ fn flatten_inlines(
                     weight,
                     ..Default::default()
                 }));
-                let tip = url.starts_with("http").then(|| (SharedString::from(url.clone()), None));
+                let web = file_chips::web_url(url);
+                let tip = web.starts_with("http").then(|| (SharedString::from(web), None));
                 items.push((r, RichItem::Link(LinkAction::Url(url.clone()), tip)));
             }
             InlineSpan::TabLink { label, tab_id } => {

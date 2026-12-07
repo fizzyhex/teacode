@@ -271,6 +271,12 @@ impl SessionStatusState {
         }
     }
 
+    /// Forgets the colour fades of sessions no longer listed (a listed one
+    /// that comes back starts at rest).
+    pub(super) fn forget_unlisted(&self, listed: &[SessionSummary]) {
+        self.fades.borrow_mut().retain(|id, _| listed.iter().any(|s| &s.id == id));
+    }
+
     pub(super) fn is_unread(&self, s: &SessionSummary, is_active: bool) -> bool {
         if is_active {
             return false;

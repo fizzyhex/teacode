@@ -344,7 +344,7 @@ impl TeaCodeApp {
             None if in_notes => DocKind::Note,
             None => DocKind::File,
         };
-        let editor = self.load_doc(&sid, kind, path.clone(), cx).map_err(|e| {
+        let editor = self.load_doc(kind, path.clone(), cx).map_err(|e| {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             format!("Couldn't open {name}: {e}")
         })?;
@@ -359,7 +359,7 @@ impl TeaCodeApp {
         Ok(id)
     }
 
-    fn load_doc(&mut self, sid: &str, kind: DocKind, path: PathBuf, cx: &mut Context<Self>) -> std::io::Result<Entity<DocEditor>> {
+    fn load_doc(&mut self, kind: DocKind, path: PathBuf, cx: &mut Context<Self>) -> std::io::Result<Entity<DocEditor>> {
         let raw = std::fs::read_to_string(&path)?;
         let id = self.next_doc_id();
         Ok(cx.new(move |cx| DocEditor::open(id, kind, path, raw, cx)))
@@ -466,7 +466,7 @@ impl TeaCodeApp {
                     } else {
                         DocKind::File
                     };
-                    if let Ok(editor) = self.load_doc(sid, kind, p, cx) {
+                    if let Ok(editor) = self.load_doc(kind, p, cx) {
                         self.adopt_doc(sid.to_string(), editor, cx);
                     }
                 }
@@ -477,7 +477,7 @@ impl TeaCodeApp {
             if self.section_doc(&display_path).is_none() {
                 if let Some(path) = self.section_file(&display_path).filter(|p| p.is_file()) {
                     let kind = DocKind::Section { display_path };
-                    if let Ok(editor) = self.load_doc(sid, kind, path, cx) {
+                    if let Ok(editor) = self.load_doc(kind, path, cx) {
                         self.adopt_doc(sid.to_string(), editor, cx);
                     }
                 }

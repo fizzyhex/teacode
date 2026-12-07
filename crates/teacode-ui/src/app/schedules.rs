@@ -1273,29 +1273,29 @@ impl TeaCodeApp {
                                 .child(option_row(
                                     ScheduleTriggerKind::TurnEnd,
                                     Icon::ArrowBendDownRight,
-                                    "When this turn ends",
-                                    "Runs in order after the current turn",
+                                    "After this turn",
+                                    "Waits in order until the agent finishes",
                                     cx,
                                 ))
                                 .child(option_row(
                                     ScheduleTriggerKind::Delay,
                                     Icon::Timer,
-                                    "After…",
-                                    "Send after a delay in minutes or hours",
+                                    "After a delay",
+                                    "Sends after the minutes or hours you set",
                                     cx,
                                 ))
                                 .child(option_row(
                                     ScheduleTriggerKind::At,
                                     Icon::CalendarBlank,
-                                    "At…",
-                                    "Send at a specific date and time",
+                                    "At a time",
+                                    "Sends at a date and time you pick",
                                     cx,
                                 ))
                                 .child(option_row(
                                     ScheduleTriggerKind::UsageReset,
                                     Icon::BatteryCharging,
                                     "When usage resets",
-                                    "Send once the agent's usage limit resets",
+                                    "Sends once the agent's usage limit resets",
                                     cx,
                                 ))
                                 .children(detail_section),

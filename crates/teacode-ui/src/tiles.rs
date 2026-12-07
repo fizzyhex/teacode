@@ -129,6 +129,7 @@ impl<T: Clone + PartialEq> Layout<T> {
     }
 
     /// Whether dropping `tab` on `target` at `zone` would change anything.
+    #[cfg(test)]
     pub fn accepts(&self, tab: &T, target: &T, zone: Zone) -> bool {
         let mut probe = self.clone();
         if !probe.apply_drop(tab.clone(), target, zone) {
