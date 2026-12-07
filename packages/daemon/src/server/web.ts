@@ -337,7 +337,7 @@ const INLINE_FILE_TYPES: Record<string, string> = {
   ".m4a": "audio/mp4",
 };
 
-/** Never handed out, even when an agent links to them: keys, credentials, secrets. */
+/** Not handed to share-link guests, even when an agent links to them: keys, credentials, secrets. */
 const SECRET_SEGMENT = /^(?:\.ssh|\.gnupg|\.aws|\.azure|\.kube|\.docker|\.password-store|\.netrc|\.npmrc|\.pypirc|\.git-credentials|\.env(?:\..*)?|id_[a-z0-9]+(?:\.pub)?|known_hosts|authorized_keys|credentials(?:\.json)?|.*\.(?:pem|key|p12|pfx|kdbx|keystore|jks))$/i;
 
 export interface SessionFileSource {
@@ -377,7 +377,7 @@ export type SessionFileRefusal =
   | "outside-workspace"
   /** A share-link guest asked for a file named like media from outside the folder whose bytes aren't that media. */
   | "not-media"
-  /** Looks like a key, credential or secret (by name). */
+  /** A share-link guest asked for a file named like a key, credential or secret. */
   | "denied-name"
   /** Inside the daemon's own home (tokens, settings). */
   | "denied-path"
@@ -541,7 +541,9 @@ export async function serveSessionFile(
   else if (transcript.cwd) abs = resolve(resolveCwd(transcript.cwd), named);
   else return refuse(404, "missing");
 
-  if (abs.split(/[\\/]/).some((seg) => SECRET_SEGMENT.test(seg))) return refuse(403, "denied-name");
+  // Sensitive-looking names are refused to share-link guests only: the owner
+  // and paired devices may open such a file when their own transcript links it.
+  if (guest && abs.split(/[\\/]/).some((seg) => SECRET_SEGMENT.test(seg))) return refuse(403, "denied-name");
   if ((opts.denyRoots ?? []).some((root) => isInside(abs, root))) return refuse(403, "denied-path");
 
   const ext = extname(abs).toLowerCase();

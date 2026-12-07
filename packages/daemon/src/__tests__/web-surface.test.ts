@@ -348,10 +348,12 @@ describe("files a transcript links to", () => {
     }
   });
 
-  test("linked secrets, directories, the daemon's own files and symlinks are refused", async () => {
+  test("the owner opens their own linked sensitive-named files; directories, the daemon's own files and symlinks are refused", async () => {
     const { a, work, ref } = await setup();
     const owner = server.access.getOwnerToken();
-    expect((await get(`/files/${a.id}/${ref(join(work, ".ssh", "id_rsa"))}`, owner)).status).toBe(403);
+    const key = await get(`/files/${a.id}/${ref(join(work, ".ssh", "id_rsa"))}`, owner);
+    expect(key.status).toBe(200);
+    expect(await key.text()).toBe("PRIVATE KEY");
     expect((await get(`/files/${a.id}/${ref(join(work, "folder.png"))}`, owner)).status).toBe(404);
 
     const daemonHome = join(root, "home");
@@ -488,7 +490,7 @@ describe("files a transcript links to", () => {
       // A relative link that climbs out of the folder.
       const rel = await get(`/files/${a.id}/${fileRefId("../elsewhere/notes.txt")}`, guestA);
       expect(await reason(rel)).toBe("outside-workspace");
-      // Secrets still say so, for guests and owners alike.
+      // Sensitive names stay refused for guests (the owner may open them).
       const key = await get(`/files/${a.id}/${ref(join(realpathSync(root), "work", ".ssh", "id_rsa"))}`, guestA);
       expect(key.status).toBe(403);
       expect(await reason(key)).toBe("denied-name");
