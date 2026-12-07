@@ -82,7 +82,7 @@ export function fileUnavailableCopy(reason: FileUnavailable): { label: string; d
       return {
         label: "Blocked as sensitive",
         detail:
-          "teacode never hands this file out: it looks like a key, password or other secret, or holds teacode's own settings.",
+          "This file was detected as sensitive. For security, it can't be opened. Sorry!",
       };
     case "link":
       return {
