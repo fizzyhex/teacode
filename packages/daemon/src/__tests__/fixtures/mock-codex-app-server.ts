@@ -2,6 +2,7 @@
 // and in each turn asks to run a command, then reports the policy the turn ran
 // under and the approval decision as the agent's message.
 import { createInterface } from "node:readline";
+import { describeInput } from "./describe-input.ts";
 
 const rl = createInterface({ input: process.stdin });
 let nextId = 1000;
@@ -35,6 +36,12 @@ async function runTurn(threadId: string, params: any): Promise<void> {
   const turnId = `turn-${nextId++}`;
   send({ method: "turn/started", params: { threadId, turn: { id: turnId } } });
   if (JSON.stringify(params.input).includes("RUN_TOOL")) return runInterruptedTurn(threadId, turnId);
+  if (JSON.stringify(params.input).includes("REPORT_INPUT")) {
+    const report = await describeInput(params.input);
+    send({ method: "item/agentMessage/delta", params: { threadId, delta: JSON.stringify(report) } });
+    send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed" } } });
+    return;
+  }
   // Codex only asks when its approval policy lets it.
   let decision = "none";
   if (params.approvalPolicy !== "never") {

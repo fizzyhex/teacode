@@ -1,6 +1,6 @@
 import type { AgentRole } from "@teacode/protocol";
 import type { SessionLogEntry } from "../storage/session-store.ts";
-import type { CanonicalMessage, ToolDefinition } from "../models/types.ts";
+import type { CanonicalMessage, ToolDefinition, ToolResultMedia } from "../models/types.ts";
 import { RESEARCHER_SYSTEM_PROMPT, STATIC_SYSTEM_PROMPT } from "./system-prompt.ts";
 
 /**
@@ -60,6 +60,16 @@ export function buildMessagesFromLog(
   }
 
   const messages: CanonicalMessage[] = [];
+  // Attachments of a message read mid-turn live on its original user entry.
+  const attachmentsById = new Map<string, ToolResultMedia[]>();
+  for (const e of entries) {
+    if (e.type === "user" && e.attachments?.length) {
+      attachmentsById.set(
+        e.id,
+        e.attachments.map((a) => ({ kind: a.kind, path: a.path, mimeType: a.mimeType })),
+      );
+    }
+  }
 
   if (compactionSummary) {
     messages.push({
@@ -84,11 +94,13 @@ export function buildMessagesFromLog(
       // Merge with any preceding pending <note> user turn to preserve strict alternation
       // and ensure single-turn transports (like ACP) receive both notes and the prompt.
       const text = userText;
+      const media = attachmentsById.get(e.type === "user" ? e.id : e.type === "message_state" ? e.messageId : "");
       const prev = messages[messages.length - 1];
       if (prev && prev.role === "user") {
         prev.content = `${prev.content}\n\n${text}`;
+        if (media) prev.media = [...(prev.media ?? []), ...media];
       } else {
-        messages.push({ role: "user", content: text });
+        messages.push(media ? { role: "user", content: text, media } : { role: "user", content: text });
       }
     } else if (e.type === "note") {
       // Notes are appended as user messages (or merged if immediately following a user message)

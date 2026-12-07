@@ -1,6 +1,7 @@
 // A tiny ACP agent for tests: answers initialize / session/new / set_config_option,
 // and on session/prompt streams text, a tool call that needs approval, a plan and a diff.
 import { createInterface } from "node:readline";
+import { describeInput } from "./describe-input.ts";
 
 const rl = createInterface({ input: process.stdin });
 let nextId = 1000;
@@ -61,7 +62,10 @@ async function handle(msg: any): Promise<void> {
         id,
         result: {
           protocolVersion: 1,
-          agentCapabilities: { loadSession: false },
+          agentCapabilities: {
+            loadSession: false,
+            ...(process.env.MOCK_ACP_IMAGES === "1" ? { promptCapabilities: { image: true } } : {}),
+          },
           agentInfo: { name: "mock", version: "9.9.9" },
           authMethods: [{ id: "mock-login", name: "Mock login" }],
         },
@@ -92,6 +96,12 @@ async function handle(msg: any): Promise<void> {
     case "session/prompt": {
       const sid = params.sessionId as string;
       const s = sessions.get(sid)!;
+      if (JSON.stringify(params.prompt).includes("REPORT_INPUT")) {
+        const report = await describeInput(params.prompt);
+        update(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: JSON.stringify(report) } });
+        send({ id, result: { stopReason: "end_turn" } });
+        return;
+      }
       if (JSON.stringify(params.prompt).includes("RUN_TOOL")) {
         // A long tool the user interrupts: the agent fails it with a rejection.
         update(sid, { sessionUpdate: "tool_call", toolCallId: "t9", title: "Run sleep", kind: "execute", status: "in_progress", rawInput: { command: "sleep 100" } });

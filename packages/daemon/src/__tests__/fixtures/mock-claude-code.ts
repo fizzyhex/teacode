@@ -5,6 +5,7 @@
 // control request then rejects the tool the way Claude Code does.
 import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
+import { describeInput } from "./describe-input.ts";
 
 const argv = process.argv.slice(2);
 const resumeAt = argv.indexOf("--resume");
@@ -46,7 +47,15 @@ function rl(): void {
     if (!line.trim()) return;
     const msg = JSON.parse(line);
     if (msg.type === "user") {
-      const text = (msg.message?.content ?? []).map((c: { text?: string }) => c.text ?? "").join("");
+      const content = msg.message?.content ?? [];
+      const text = content.map((c: { text?: string }) => c.text ?? "").join("");
+      if (text.includes("REPORT_INPUT")) {
+        void describeInput(content).then((report) => {
+          send({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: JSON.stringify(report) } } });
+          result();
+        });
+        return;
+      }
       onUser(text);
     } else if (msg.type === "control_request") {
       send({ type: "control_response", response: { subtype: "success", request_id: msg.request_id, response: {} } });

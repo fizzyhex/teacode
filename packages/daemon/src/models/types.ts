@@ -19,7 +19,12 @@ export interface ToolDefinition {
 }
 
 export type CanonicalMessage =
-  | { role: "user"; content: string }
+  | {
+      role: "user";
+      content: string;
+      /** Files the user attached (already listed in `content`); transports that accept images inline send them natively. */
+      media?: ToolResultMedia[];
+    }
   | {
       role: "assistant";
       content: string;

@@ -5,8 +5,9 @@ import { isAbsolute, join, resolve } from "node:path";
 import type { ModelInfo, PermissionOption, ReasoningLevel, UsageLimit } from "@teacode/protocol";
 import type { ProviderSpec } from "../../providers/catalog.ts";
 import { resolveCwd } from "../../storage/paths.ts";
+import { inlineImagesNote, latestUserImages, prepareImageForModel } from "../image-prep.ts";
 import { inferModelModalities } from "../modalities.ts";
-import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "../types.ts";
+import type { CanonicalMessage, ModelProviderAdapter, StreamChunk, StreamRequest } from "../types.ts";
 import {
   buildDiff,
   ChunkQueue,
@@ -25,6 +26,24 @@ import { writePrivateFileAtomic } from "../../auth/tokens.ts";
 import type { PermissionBroker } from "./permissions.ts";
 
 const IDLE_PROCESS_MS = 20 * 60_000;
+
+/**
+ * The newest user message's attached images as Anthropic `image` blocks
+ * (stream-json user messages take the Messages API content shape).
+ */
+export async function claudeImageBlocks(messages: CanonicalMessage[]): Promise<Array<Record<string, unknown>>> {
+  const blocks: Array<Record<string, unknown>> = [];
+  for (const media of latestUserImages(messages)) {
+    const prepared = await prepareImageForModel(media.path, media.mimeType);
+    if (!prepared) continue;
+    blocks.push({
+      type: "image",
+      source: { type: "base64", media_type: prepared.mimeType, data: Buffer.from(prepared.bytes).toString("base64") },
+    });
+  }
+  return blocks;
+}
+
 const REASONING_ORDER: ReasoningLevel[] = ["none", "low", "medium", "high", "xhigh"];
 
 export interface ClaudeProbeResult {
@@ -378,14 +397,15 @@ class ClaudeCodeSession {
     });
   }
 
-  runTurn(req: StreamRequest, queue: ChunkQueue, text: string): void {
+  runTurn(req: StreamRequest, queue: ChunkQueue, text: string, images: Array<Record<string, unknown>> = []): void {
     if (this.idleTimer) clearTimeout(this.idleTimer);
     this.turn = { queue, req, cwd: resolveCwd(req.cwd), tools: new Map(), limits: [], interrupted: false };
+    const fullText = images.length > 0 ? `${text}\n\n${inlineImagesNote(images.length)}` : text;
     this.proc.send({
       type: "user",
       session_id: this.vendorSessionId ?? "",
       parent_tool_use_id: null,
-      message: { role: "user", content: [{ type: "text", text }] },
+      message: { role: "user", content: [{ type: "text", text: fullText }, ...images] },
     });
   }
 
@@ -629,7 +649,9 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
   async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
     const queue = new ChunkQueue();
     try {
-      this.startTurn(req, queue);
+      // Only await when there are images, so a plain turn starts its process synchronously.
+      const images = latestUserImages(req.messages).length > 0 ? await claudeImageBlocks(req.messages) : [];
+      this.startTurn(req, queue, images);
     } catch (err) {
       yield { type: "error", message: err instanceof Error ? err.message : String(err) };
       return;
@@ -640,7 +662,7 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
     }
   }
 
-  private startTurn(req: StreamRequest, queue: ChunkQueue): void {
+  private startTurn(req: StreamRequest, queue: ChunkQueue, images: Array<Record<string, unknown>> = []): void {
     const key = `${req.sessionKey ?? "default"}:${req.role ?? "default"}`;
     const cwd = resolveCwd(req.cwd);
     const effort = req.model.supportsReasoning && req.reasoning !== "none" ? req.reasoning : undefined;
@@ -706,7 +728,7 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
       req.signal?.removeEventListener("abort", onAbort);
       this.permissions.cancelSession(req.sessionId ?? "", req.subagentId);
     });
-    active.runTurn(req, queue, promptForTurn(req.messages, { fresh }));
+    active.runTurn(req, queue, promptForTurn(req.messages, { fresh }), images);
   }
 
   shutdown(): void {
