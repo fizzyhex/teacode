@@ -1,5 +1,5 @@
 import { existsSync, realpathSync, statSync } from "node:fs";
-import { basename, join, resolve, sep } from "node:path";
+import { basename, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Principal } from "@teacode/protocol";
 import { getSessionChatDir, getSessionTmpDir, isSafeId, type StoragePaths } from "../storage/paths.ts";
@@ -184,13 +184,39 @@ export class PwaAssets {
 // Authenticated media
 // ---------------------------------------------------------------------------
 
-/** Types a browser could run as a page are sent as plain text instead. */
-const ACTIVE_TYPES = /^(?:text\/html|application\/xhtml\+xml|application\/xml|text\/xml|application\/javascript|text\/javascript)/i;
+/** Types a browser could run as a page (SVG included) are sent as plain text instead. */
+const ACTIVE_TYPES =
+  /^(?:text\/html|application\/xhtml\+xml|application\/xml|text\/xml|application\/javascript|text\/javascript|image\/svg\+xml)/i;
+
+/** What /media serves: pictures, video and sound (attachments, tool images, captures). Never logs, JSON, transcripts. */
+const MEDIA_EXTENSIONS = new Set([
+  ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tiff", ".tif", ".svg", ".heic", ".avif",
+  ".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v",
+  ".mp3", ".wav", ".ogg", ".m4a", ".flac", ".aac", ".opus", ".weba",
+]);
+
+/** A subagent's own folder inside its session's chat or tmp dir. */
+const SUBAGENT_DIR = /^sub-[A-Za-z0-9_-]+$/;
 
 /**
- * `GET /media/<sessionId>/<path in that session's chat or tmp dir>` with
+ * Where media lives, relative to the session: uploads in the chat dir's
+ * `media/` (`[sub-<id>/]media/<file>`), tool images and browser captures at
+ * the top of the tmp dir (`[sub-<id>/]<file>`). Null for anything else.
+ */
+function mediaLocation(segments: string[]): "chat" | "tmp" | null {
+  const rest = segments.length > 1 && SUBAGENT_DIR.test(segments[0]!) ? segments.slice(1) : segments;
+  const name = rest[rest.length - 1]!;
+  if (!MEDIA_EXTENSIONS.has(extname(name).toLowerCase())) return null;
+  if (rest.length === 2 && rest[0] === "media") return "chat";
+  if (rest.length === 1) return "tmp";
+  return null;
+}
+
+/**
+ * `GET /media/<sessionId>/<media path>` (see mediaLocation) with
  * `Authorization: Bearer <token>`. `principal` is who the token belongs to
  * (null if none or invalid); `onlySession` limits a gateway to one session.
+ * Only media files: never the session's own records (meta, transcript, schedule, logs).
  */
 export function serveMedia(
   req: Request,
@@ -222,11 +248,10 @@ export function serveMedia(
 
   const segments = safeSegments(rest.slice(slash + 1));
   if (!segments) return notFound();
-  let file: string | null = null;
-  for (const root of [getSessionChatDir(opts.paths, sessionId), getSessionTmpDir(opts.paths, sessionId)]) {
-    file = containedFile(root, segments);
-    if (file) break;
-  }
+  const location = mediaLocation(segments);
+  if (!location) return notFound();
+  const root = location === "chat" ? getSessionChatDir(opts.paths, sessionId) : getSessionTmpDir(opts.paths, sessionId);
+  const file = containedFile(root, segments);
   if (!file) return notFound();
 
   const body = Bun.file(file);

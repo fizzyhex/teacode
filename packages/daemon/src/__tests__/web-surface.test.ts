@@ -149,6 +149,7 @@ describe("authenticated media", () => {
     await mkdir(join(chatDir, "media"), { recursive: true });
     await writeFile(join(chatDir, "media", "pic one.png"), new Uint8Array([0x89, 0x50, 0x4e, 0x47]));
     await writeFile(join(chatDir, "page.html"), "<script>alert(1)</script>");
+    await writeFile(join(chatDir, "media", "x.svg"), "<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>");
     const tmpDir = getSessionTmpDir(store.paths, a.id);
     await mkdir(tmpDir, { recursive: true });
     await writeFile(join(tmpDir, "shot.jpg"), "jpg");
@@ -171,8 +172,33 @@ describe("authenticated media", () => {
     expectSecurityHeaders(res);
     expect(res.headers.get("content-security-policy")).toEndWith("; sandbox");
     expect((await get(`/media/${a.id}/shot.jpg`, owner)).headers.get("content-type")).toBe("image/jpeg");
-    // Pages are never served as pages.
-    expect((await get(`/media/${a.id}/page.html`, owner)).headers.get("content-type")).toStartWith("text/plain");
+    // Pages are never served at all; SVG (which can run script) only as text.
+    expect((await get(`/media/${a.id}/page.html`, owner)).status).toBe(404);
+    const svg = await get(`/media/${a.id}/media/x.svg`, owner);
+    expect(svg.status).toBe(200);
+    expect(svg.headers.get("content-type")).toStartWith("text/plain");
+  });
+
+  test("only media: never the session's own records, logs, or files outside the media folders", async () => {
+    const { a, chatDir } = await setup();
+    const owner = server.access.getOwnerToken();
+    const tmpDir = getSessionTmpDir(store.paths, a.id);
+    await writeFile(join(chatDir, "meta.json"), "{}");
+    await writeFile(join(chatDir, "session.jsonl"), "{}");
+    await writeFile(join(chatDir, "schedule.json"), "{}");
+    await writeFile(join(chatDir, "pic.png"), "png outside media/");
+    await writeFile(join(tmpDir, "tc-1.log"), "tool output");
+    await writeFile(join(chatDir, "media", "notes.txt"), "not media");
+    await mkdir(join(chatDir, "sub-abc", "media"), { recursive: true });
+    await writeFile(join(chatDir, "sub-abc", "media", "s.png"), "png");
+    await mkdir(join(tmpDir, "sub-abc"), { recursive: true });
+    await writeFile(join(tmpDir, "sub-abc", "cap.png"), "png");
+    for (const path of ["meta.json", "session.jsonl", "schedule.json", "pic.png", "tc-1.log", "media/notes.txt"]) {
+      expect((await get(`/media/${a.id}/${path}`, owner)).status).toBe(404);
+    }
+    // Subagents' uploads and captures still work.
+    expect((await get(`/media/${a.id}/sub-abc/media/s.png`, owner)).status).toBe(200);
+    expect((await get(`/media/${a.id}/sub-abc/cap.png`, owner)).status).toBe(200);
   });
 
   test("requires a valid token; agents' callback token is not one", async () => {
@@ -212,11 +238,11 @@ describe("authenticated media", () => {
   test("a symlink out of the session is refused", async () => {
     const { a, chatDir } = await setup();
     try {
-      symlinkSync(join(root, "secret.txt"), join(chatDir, "link.txt"));
+      symlinkSync(join(root, "secret.txt"), join(chatDir, "media", "link.png"));
     } catch {
       return; // No symlink rights on this machine.
     }
-    expect((await get(`/media/${a.id}/link.txt`, server.access.getOwnerToken())).status).toBe(404);
+    expect((await get(`/media/${a.id}/media/link.png`, server.access.getOwnerToken())).status).toBe(404);
   });
 
   test("segment parser", () => {
