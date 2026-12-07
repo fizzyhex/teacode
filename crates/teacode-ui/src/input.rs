@@ -730,10 +730,37 @@ impl TextInput {
         true
     }
 
+    /// Everything drawn as a chip in the current text, each token once and
+    /// earlier kinds first; a file outranks a model alias that happens to
+    /// share its first word. The optional range is a file token's line suffix.
+    fn chip_tokens(&self) -> Vec<(Range<usize>, Rgba, Option<Range<usize>>)> {
+        let text = &self.ed.text;
+        let mut tokens: Vec<(Range<usize>, Rgba, Option<Range<usize>>)> = Vec::new();
+        for (r, label) in file_token_ranges(text, &self.file_tokens) {
+            let suffix = file_token_lines(text, &r, &label).map(|(s, _)| s);
+            tokens.push((r, colors::ACCENT_AMBER(), suffix));
+        }
+        let kinds: [(Vec<Range<usize>>, Rgba); 4] = [
+            (mention_ranges(text, &self.mention_aliases).into_iter().map(|(r, _)| r).collect(), colors::ACCENT_BLUE()),
+            (macro_ranges(text, &self.macro_names).into_iter().map(|(r, _)| r).collect(), colors::ACCENT_PURPLE()),
+            (media_token_ranges(text, &self.media_tokens).into_iter().map(|(r, _)| r).collect(), colors::ACCENT_GREEN()),
+            (tab_id_ranges(text).into_iter().map(|(r, _)| r).collect(), colors::ACCENT_BLUE()),
+        ];
+        for (ranges, accent) in kinds {
+            for r in ranges {
+                if !tokens.iter().any(|(er, _, _)| er.start < r.end && r.start < er.end) {
+                    tokens.push((r, accent, None));
+                }
+            }
+        }
+        tokens
+    }
+
     /// Markdown shortcuts go first, so they win over the app's global
     /// bindings while this input has focus. Returns whether the key was taken.
     fn markdown_key(&mut self, m: Modifiers, key: &str, cx: &mut Context<Self>) -> bool {
-        match markdown_shortcut(&mut self.ed, m, key) {
+        let chips: Vec<Range<usize>> = if self.markdown { self.chip_tokens().into_iter().map(|(r, _, _)| r).collect() } else { Vec::new() };
+        match markdown_shortcut(&mut self.ed, m, key, &chips) {
             Some(changed) => {
                 if changed {
                     self.changed(cx);
@@ -1153,26 +1180,7 @@ impl Element for InputElement {
             (ph, runs)
         } else {
             let text = &input.ed.text;
-            // Each token once, earlier kinds first; a file outranks a model
-            // alias that happens to share its first word.
-            let mut tokens: Vec<(Range<usize>, Rgba, Option<Range<usize>>)> = Vec::new();
-            for (r, label) in file_token_ranges(text, &input.file_tokens) {
-                let suffix = file_token_lines(text, &r, &label).map(|(s, _)| s);
-                tokens.push((r, colors::ACCENT_AMBER(), suffix));
-            }
-            let kinds: [(Vec<Range<usize>>, Rgba); 4] = [
-                (mention_ranges(text, &input.mention_aliases).into_iter().map(|(r, _)| r).collect(), colors::ACCENT_BLUE()),
-                (macro_ranges(text, &input.macro_names).into_iter().map(|(r, _)| r).collect(), colors::ACCENT_PURPLE()),
-                (media_token_ranges(text, &input.media_tokens).into_iter().map(|(r, _)| r).collect(), colors::ACCENT_GREEN()),
-                (tab_id_ranges(text).into_iter().map(|(r, _)| r).collect(), colors::ACCENT_BLUE()),
-            ];
-            for (ranges, accent) in kinds {
-                for r in ranges {
-                    if !tokens.iter().any(|(er, _, _)| er.start < r.end && r.start < er.end) {
-                        tokens.push((r, accent, None));
-                    }
-                }
-            }
+            let tokens = input.chip_tokens();
             let mut spans: Vec<(Range<usize>, SpanStyle)> = Vec::new();
             for (r, accent, suffix) in &tokens {
                 match suffix {
@@ -1322,29 +1330,24 @@ impl Element for InputElement {
 /// A markdown input's formatting keys (the doc editor's set, see `md_edit`):
 /// `None` when `key` isn't one, else whether the text changed. Keys taken here
 /// never reach the app's global bindings (Ctrl+B is bold here, not the sidebar).
-pub(crate) fn markdown_shortcut(ed: &mut Editor, m: Modifiers, key: &str) -> Option<bool> {
+pub(crate) fn markdown_shortcut(ed: &mut Editor, m: Modifiers, key: &str, chips: &[Range<usize>]) -> Option<bool> {
     let ctrl = m.control || m.platform;
     let changed = if ctrl && !m.alt {
         match key {
             "b" if !m.shift => {
-                md_edit::toggle_wrap(ed, "**");
-                true
+                md_edit::toggle_wrap_around(ed, "**", chips)
             }
             "i" if !m.shift => {
-                md_edit::toggle_wrap(ed, "*");
-                true
+                md_edit::toggle_wrap_around(ed, "*", chips)
             }
             "e" if !m.shift => {
-                md_edit::toggle_wrap(ed, "`");
-                true
+                md_edit::toggle_wrap_around(ed, "`", chips)
             }
             "x" if m.shift => {
-                md_edit::toggle_wrap(ed, "~~");
-                true
+                md_edit::toggle_wrap_around(ed, "~~", chips)
             }
             "k" if !m.shift => {
-                md_edit::insert_link(ed);
-                true
+                md_edit::insert_link_around(ed, chips)
             }
             "enter" if !m.shift => md_edit::cycle_task(ed),
             "0" | "1" | "2" | "3" | "4" | "5" | "6" if !m.shift => {
@@ -1666,36 +1669,51 @@ mod tests {
     }
 
     #[test]
+    fn composer_bold_leaves_a_leading_mention_outside() {
+        let mut e = typed("@Claude fix this");
+        e.select_all();
+        let chips: Vec<Range<usize>> =
+            mention_ranges(&e.text, &["Claude".to_string()]).into_iter().map(|(r, _)| r).collect();
+        assert_eq!(markdown_shortcut(&mut e, mods("ctrl"), "b", &chips), Some(true));
+        assert_eq!(e.text, "@Claude **fix this**");
+        // Only a mention selected: nothing to format, and the key is still taken.
+        let mut e = typed("@Claude");
+        e.select_all();
+        assert_eq!(markdown_shortcut(&mut e, mods("ctrl"), "b", &[0..7]), Some(false));
+        assert_eq!(e.text, "@Claude");
+    }
+
+    #[test]
     fn composer_shortcuts_take_their_keys_before_the_app() {
         // Ctrl+B / Cmd+B bold the selection and are consumed, so the global
         // sidebar toggle never sees them; Ctrl+Shift+B is left for it.
         let mut e = typed("hello");
         e.select_range(0..5);
-        assert_eq!(markdown_shortcut(&mut e, mods("ctrl"), "b"), Some(true));
+        assert_eq!(markdown_shortcut(&mut e, mods("ctrl"), "b", &[]), Some(true));
         assert_eq!(e.text, "**hello**");
-        assert_eq!(markdown_shortcut(&mut e, mods("cmd"), "b"), Some(true));
+        assert_eq!(markdown_shortcut(&mut e, mods("cmd"), "b", &[]), Some(true));
         assert_eq!(e.text, "hello");
-        assert_eq!(markdown_shortcut(&mut e, mods("ctrl shift"), "b"), None);
+        assert_eq!(markdown_shortcut(&mut e, mods("ctrl shift"), "b", &[]), None);
         // Ctrl+K is a link here; Ctrl+Shift+K still reaches search.
-        assert_eq!(markdown_shortcut(&mut e, mods("ctrl"), "k"), Some(true));
+        assert_eq!(markdown_shortcut(&mut e, mods("ctrl"), "k", &[]), Some(true));
         assert_eq!(e.text, "[hello]()");
-        assert_eq!(markdown_shortcut(&mut e, mods("ctrl shift"), "k"), None);
+        assert_eq!(markdown_shortcut(&mut e, mods("ctrl shift"), "k", &[]), None);
 
         let mut e = typed("x");
         e.select_range(0..1);
-        assert_eq!(markdown_shortcut(&mut e, mods("ctrl"), "i"), Some(true));
+        assert_eq!(markdown_shortcut(&mut e, mods("ctrl"), "i", &[]), Some(true));
         assert_eq!(e.text, "*x*");
         e.select_all();
-        assert_eq!(markdown_shortcut(&mut e, mods("ctrl"), "e"), Some(true));
+        assert_eq!(markdown_shortcut(&mut e, mods("ctrl"), "e", &[]), Some(true));
         assert_eq!(e.text, "`*x*`");
         e.select_all();
-        assert_eq!(markdown_shortcut(&mut e, mods("ctrl shift"), "x"), Some(true));
+        assert_eq!(markdown_shortcut(&mut e, mods("ctrl shift"), "x", &[]), Some(true));
         assert_eq!(e.text, "~~`*x*`~~");
         // Plain Ctrl+X, Ctrl+Z, Ctrl+A... stay with the input's own handling.
         for k in ["x", "z", "a", "c", "v"] {
-            assert_eq!(markdown_shortcut(&mut e, mods("ctrl"), k), None, "{k}");
+            assert_eq!(markdown_shortcut(&mut e, mods("ctrl"), k, &[]), None, "{k}");
         }
-        assert_eq!(markdown_shortcut(&mut e, mods("ctrl"), "2"), Some(true));
+        assert_eq!(markdown_shortcut(&mut e, mods("ctrl"), "2", &[]), Some(true));
         assert_eq!(e.text, "## ~~`*x*`~~");
     }
 
@@ -1703,29 +1721,29 @@ mod tests {
     fn composer_enter_sends_except_in_code_and_shift_continues_lists() {
         // Enter outside a fence is not taken: the input sends.
         let mut e = typed("- item");
-        assert_eq!(markdown_shortcut(&mut e, mods(""), "enter"), None);
+        assert_eq!(markdown_shortcut(&mut e, mods(""), "enter", &[]), None);
         // Shift+Enter continues the list, and ends it on an empty item.
-        assert_eq!(markdown_shortcut(&mut e, mods("shift"), "enter"), Some(true));
+        assert_eq!(markdown_shortcut(&mut e, mods("shift"), "enter", &[]), Some(true));
         assert_eq!(e.text, "- item\n- ");
-        assert_eq!(markdown_shortcut(&mut e, mods("shift"), "enter"), Some(true));
+        assert_eq!(markdown_shortcut(&mut e, mods("shift"), "enter", &[]), Some(true));
         assert_eq!(e.text, "- item\n");
         // Inside a code fence Enter breaks the line, without list continuation.
         let mut e = typed("```rust\n- x");
-        assert_eq!(markdown_shortcut(&mut e, mods(""), "enter"), Some(true));
+        assert_eq!(markdown_shortcut(&mut e, mods(""), "enter", &[]), Some(true));
         assert_eq!(e.text, "```rust\n- x\n");
         // Once the fence is closed, Enter after it sends again.
         let mut e = typed("```\ncode\n```");
-        assert_eq!(markdown_shortcut(&mut e, mods(""), "enter"), None);
+        assert_eq!(markdown_shortcut(&mut e, mods(""), "enter", &[]), None);
         // Tab indents list items, and is left alone in plain text.
         let mut e = typed("- a");
-        assert_eq!(markdown_shortcut(&mut e, mods(""), "tab"), Some(true));
+        assert_eq!(markdown_shortcut(&mut e, mods(""), "tab", &[]), Some(true));
         assert_eq!(e.text, "  - a");
         let mut e = typed("plain");
-        assert_eq!(markdown_shortcut(&mut e, mods(""), "tab"), None);
+        assert_eq!(markdown_shortcut(&mut e, mods(""), "tab", &[]), None);
         // Undo takes a format back as one step.
         let mut e = typed("word");
         e.select_all();
-        markdown_shortcut(&mut e, mods("ctrl"), "b");
+        markdown_shortcut(&mut e, mods("ctrl"), "b", &[]);
         assert!(e.undo());
         assert_eq!(e.text, "word");
     }

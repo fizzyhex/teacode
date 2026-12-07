@@ -154,51 +154,132 @@ pub fn move_lines(ed: &mut Editor, up: bool) -> bool {
     true
 }
 
+/// Narrows `sel` for formatting: grows over a chip it cuts into (so a chip is
+/// never split), then drops spaces and chips at either end. Same rules as the
+/// web composer's `settleSelection` (packages/pwa/src/lib/composer-md.ts).
+/// `chips` are byte ranges of the @agent / @file / $macro / [media] tokens;
+/// the doc editor has none and passes `&[]`, which leaves only the spaces.
+pub fn settle_selection(text: &str, sel: Range<usize>, chips: &[Range<usize>]) -> Range<usize> {
+    let (mut s, mut e) = (sel.start, sel.end);
+    for c in chips {
+        if c.start < s && s < c.end {
+            s = c.start;
+        }
+        if c.start < e && e < c.end {
+            e = c.end;
+        }
+    }
+    loop {
+        let mut moved = false;
+        while s < e {
+            match text[s..].chars().next() {
+                Some(c) if c.is_whitespace() => {
+                    s += c.len_utf8();
+                    moved = true;
+                }
+                _ => break,
+            }
+        }
+        while e > s {
+            match text[..e].chars().next_back() {
+                Some(c) if c.is_whitespace() => {
+                    e -= c.len_utf8();
+                    moved = true;
+                }
+                _ => break,
+            }
+        }
+        if let Some(head) = chips.iter().find(|c| c.start == s && c.end <= e) {
+            s = head.end;
+            moved = true;
+        }
+        if let Some(tail) = chips.iter().find(|c| c.end == e && c.start >= s) {
+            e = tail.start;
+            moved = true;
+        }
+        if !moved || s >= e {
+            break;
+        }
+    }
+    s..e.max(s)
+}
+
+/// Ctrl+B / Ctrl+I / Ctrl+E / Ctrl+Shift+X in the doc editor (no chips).
+pub fn toggle_wrap(ed: &mut Editor, m: &str) {
+    toggle_wrap_around(ed, m, &[]);
+}
+
 /// Ctrl+B / Ctrl+I / Ctrl+E / Ctrl+Shift+X: wraps the selection in `m`, or
 /// unwraps it when it is already wrapped. Without a selection, inserts the
 /// pair around the caret (or removes an empty pair the caret sits in).
-pub fn toggle_wrap(ed: &mut Editor, m: &str) {
+/// Spaces at the selection's ends and `chips` at its start or end stay outside
+/// the markers, so a formatted `@agent` is still a mention (`**@Claude**` is
+/// not). Returns whether the text changed.
+pub fn toggle_wrap_around(ed: &mut Editor, m: &str, chips: &[Range<usize>]) -> bool {
     let sel = ed.sel.clone();
-    let t = &ed.text;
     let n = m.len();
     if sel.is_empty() {
         let c = sel.start;
-        if t[..c].ends_with(m) && t[c..].starts_with(m) {
+        if ed.text[..c].ends_with(m) && ed.text[c..].starts_with(m) {
             ed.replace(Some(c - n..c + n), "");
             ed.move_to(c - n);
         } else {
             ed.replace(None, &format!("{m}{m}"));
             ed.move_to(c + n);
         }
-    } else {
-        let inner = t[sel.clone()].to_string();
-        if inner.len() >= 2 * n && inner.starts_with(m) && inner.ends_with(m) {
-            let stripped = inner[n..inner.len() - n].to_string();
-            ed.replace(Some(sel.clone()), &stripped);
-            ed.select_range(sel.start..sel.start + stripped.len());
-        } else if sel.start >= n && t[..sel.start].ends_with(m) && t[sel.end..].starts_with(m) {
-            ed.replace(Some(sel.start - n..sel.end + n), &inner);
-            ed.select_range(sel.start - n..sel.end - n);
-        } else {
-            ed.replace(Some(sel.clone()), &format!("{m}{inner}{m}"));
-            ed.select_range(sel.start + n..sel.end + n);
-        }
+        return true;
     }
+    let raw = ed.text[sel.clone()].to_string();
+    if raw.len() >= 2 * n && raw.starts_with(m) && raw.ends_with(m) {
+        let stripped = raw[n..raw.len() - n].to_string();
+        ed.replace(Some(sel.clone()), &stripped);
+        ed.select_range(sel.start..sel.start + stripped.len());
+        return true;
+    }
+    let r = settle_selection(&ed.text, sel, chips);
+    if r.is_empty() {
+        return false;
+    }
+    let inner = ed.text[r.clone()].to_string();
+    let t = &ed.text;
+    if inner.len() >= 2 * n && inner.starts_with(m) && inner.ends_with(m) {
+        let stripped = inner[n..inner.len() - n].to_string();
+        ed.replace(Some(r.clone()), &stripped);
+        ed.select_range(r.start..r.start + stripped.len());
+    } else if r.start >= n && t[..r.start].ends_with(m) && t[r.end..].starts_with(m) {
+        ed.replace(Some(r.start - n..r.end + n), &inner);
+        ed.select_range(r.start - n..r.end - n);
+    } else {
+        ed.replace(Some(r.clone()), &format!("{m}{inner}{m}"));
+        ed.select_range(r.start + n..r.end + n);
+    }
+    true
+}
+
+/// Ctrl+K in the doc editor (no chips).
+pub fn insert_link(ed: &mut Editor) {
+    insert_link_around(ed, &[]);
 }
 
 /// Ctrl+K: `[selection]()` with the caret in the target, or `[](url)` with
-/// the caret in the label when the selection is a URL.
-pub fn insert_link(ed: &mut Editor) {
-    let sel = ed.sel.clone();
+/// the caret in the label when the selection is a URL. As with wrapping,
+/// spaces and `chips` at the selection's ends stay outside the brackets.
+pub fn insert_link_around(ed: &mut Editor, chips: &[Range<usize>]) -> bool {
+    let raw = ed.sel.clone();
+    let sel = if raw.is_empty() { raw } else { settle_selection(&ed.text, raw, chips) };
+    if sel.is_empty() && !ed.sel.is_empty() {
+        return false; // only spaces or chips were selected: nothing to link
+    }
     let inner = ed.text[sel.clone()].to_string();
     if inner.starts_with("http://") || inner.starts_with("https://") {
-        ed.replace(None, &format!("[]({inner})"));
+        ed.replace(Some(sel.clone()), &format!("[]({inner})"));
         ed.move_to(sel.start + 1);
     } else {
-        ed.replace(None, &format!("[{inner}]()"));
+        ed.replace(Some(sel.clone()), &format!("[{inner}]()"));
         let c = if inner.is_empty() { sel.start + 1 } else { sel.start + inner.len() + 3 };
         ed.move_to(c);
     }
+    true
 }
 
 /// Ctrl+Enter: plain line → task, list item → task, task → ticked/unticked.
@@ -293,6 +374,75 @@ mod tests {
         let mut e = ed("gone", 0..4);
         toggle_wrap(&mut e, "~~");
         assert_eq!(e.text, "~~gone~~");
+    }
+
+    /// `marked` with `[`..`]` around the selection and chips found like the
+    /// composer does (`@Claude`, `@plan.md`), then wrapped; shows the result
+    /// with the new selection in `[`..`]`, or `<none>` when nothing changed.
+    fn wrap(marked: &str, m: &str, with_chips: bool) -> String {
+        let a = marked.find('[').unwrap();
+        let b = marked.find(']').unwrap();
+        let text = format!("{}{}{}", &marked[..a], &marked[a + 1..b], &marked[b + 1..]);
+        let mut e = ed(&text, a..b - 1);
+        let chips: Vec<Range<usize>> = if with_chips {
+            let mut v: Vec<Range<usize>> =
+                crate::input::mention_ranges(&text, &["Claude".to_string()]).into_iter().map(|(r, _)| r).collect();
+            v.extend(crate::input::file_token_ranges(&text, &["plan.md".to_string()]).into_iter().map(|(r, _)| r));
+            v.sort_by_key(|r| r.start);
+            v
+        } else {
+            Vec::new()
+        };
+        if !toggle_wrap_around(&mut e, m, &chips) {
+            return "<none>".into();
+        }
+        let s = e.sel.clone();
+        format!("{}[{}]{}", &e.text[..s.start], &e.text[s.clone()], &e.text[s.end..])
+    }
+
+    #[test]
+    fn wrap_keeps_spaces_at_the_ends_outside() {
+        // Double-click on Windows selects the word and its trailing space.
+        assert_eq!(wrap("a [word ]b", "**", false), "a **[word]** b");
+        assert_eq!(wrap("a [ word]b", "*", false), "a  *[word]*b");
+        assert_eq!(wrap("[   ]", "**", false), "<none>");
+        assert_eq!(wrap("make [this] bold", "**", false), "make **[this]** bold");
+    }
+
+    #[test]
+    fn wrap_leaves_chips_at_the_ends_out() {
+        assert_eq!(wrap("[@Claude fix this]", "**", true), "@Claude **[fix this]**");
+        assert_eq!(wrap("[review @plan.md]", "*", true), "*[review]* @plan.md");
+        // Chips inside the selection stay put.
+        assert_eq!(wrap("[ask @Claude to look]", "**", true), "**[ask @Claude to look]**");
+        // Without chips known (the doc editor) an @name is just text.
+        assert_eq!(wrap("[@Claude fix this]", "**", false), "**[@Claude fix this]**");
+    }
+
+    #[test]
+    fn wrap_grows_over_a_cut_chip_then_leaves_it_out() {
+        assert_eq!(wrap("hi @Cla[ude please]", "**", true), "hi @Claude **[please]**");
+        assert_eq!(wrap("[@Claude]", "**", true), "<none>");
+        assert_eq!(wrap("[@Claude @plan.md]", "**", true), "<none>");
+    }
+
+    #[test]
+    fn wrap_unwraps_around_settled_selection() {
+        assert_eq!(wrap("@Claude **[fix this]**", "**", true), "@Claude [fix this]");
+        // The selection includes the chip, the markers and a trailing space.
+        assert_eq!(wrap("[@Claude **fix this** ]", "**", true), "@Claude [fix this] ");
+    }
+
+    #[test]
+    fn link_keeps_chips_and_spaces_outside() {
+        let mut e = ed("@Claude fix this ", 0..17);
+        let chips = vec![0..7];
+        assert!(insert_link_around(&mut e, &chips));
+        assert_eq!(e.text, "@Claude [fix this]() ");
+        assert_eq!(e.cursor(), 19);
+        let mut e = ed("@Claude", 0..7);
+        assert!(!insert_link_around(&mut e, &[0..7]));
+        assert_eq!(e.text, "@Claude");
     }
 
     #[test]
