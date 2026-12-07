@@ -904,6 +904,7 @@ impl TeaCodeApp {
         let search_input = cx.new(|cx| TextInput::new("Search", false, cx).with_leading_icon(Icon::MagnifyingGlass));
         let chat_input = cx.new(|cx| {
             TextInput::new("Message…", true, cx)
+                .with_markdown(true)
                 .with_media_paste(true)
                 .with_color_swatches(true)
         });
@@ -1566,6 +1567,9 @@ impl TeaCodeApp {
                     self.open_markdown_dialog(cx);
                     true
                 }
+                // Ctrl+K / Ctrl+B are link / bold while the composer or a doc
+                // has focus (they take the key first); with Shift they reach
+                // search / the sidebar from anywhere.
                 "k" => {
                     let handle = self.search_input.read(cx).focus_handle.clone();
                     handle.focus(window, cx);
