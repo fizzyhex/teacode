@@ -51,10 +51,11 @@ import {
   formatUnsupportedMediaHint,
   modelSupportsMedia,
 } from "../models/modalities.ts";
+import { isLicensingModelRef, resolveLicensingTarget } from "../models/licensing.ts";
 import { isResearcherModelRef, resolveResearcherTarget } from "../models/researcher.ts";
 import type { ResearchBackendKind, ToolResultMedia } from "../models/types.ts";
 import { describePreparedImage, prepareImageForModel } from "../models/image-prep.ts";
-import { buildMessagesFromLog, buildToolDefinitions } from "../context/prompt-builder.ts";
+import { buildLicensingToolDefinitions, buildMessagesFromLog, buildToolDefinitions } from "../context/prompt-builder.ts";
 import { MacroRegistry, type MacroDefinition } from "../context/macros.ts";
 import { SKILL_INDEX_MACRO_ID, SkillRegistry } from "../context/skills.ts";
 import { planCompaction, summarizeEntries } from "../context/compaction.ts";
@@ -79,6 +80,7 @@ import { formatSize } from "../tools/file-tools.ts";
 import { ShellManager } from "../tools/shell.ts";
 import { resolveFilePath } from "../tools/file-tools.ts";
 import { executeWebFetch, executeWebSearch } from "../tools/web-tools.ts";
+import { executeReadFile } from "../tools/file-tools.ts";
 import { executeWriteTool } from "../tools/write.ts";
 import {
   Schedules,
@@ -464,6 +466,18 @@ export class SessionEngine {
     if (subagentId) {
       const subMeta = await this.store.loadSubagentMeta(sessionId, subagentId);
       if (subMeta?.role === "researcher") return true;
+    }
+    return false;
+  }
+
+  async isLicensingTurn(sessionId: string, subagentId?: string): Promise<boolean> {
+    const key = subagentId ? `${sessionId}:${subagentId}` : sessionId;
+    if (this.activeModels.get(key)?.role === "licensing") {
+      return true;
+    }
+    if (subagentId) {
+      const subMeta = await this.store.loadSubagentMeta(sessionId, subagentId);
+      if (subMeta?.role === "licensing") return true;
     }
     return false;
   }
@@ -1772,7 +1786,15 @@ export class SessionEngine {
                 requestedModel: subMeta.model,
                 requestedEffort: subMeta.effort,
               })
-            : this.resolveDelegateTarget(sessionId, subMeta.model, subMeta.effort)
+            : subMeta.role === "licensing"
+              ? resolveLicensingTarget({
+                  detected: this.registry.list(),
+                  pref: this.registry.getLicensingPref(),
+                  parentModel: this.activeModels.get(sessionId)?.model,
+                  requestedModel: subMeta.model,
+                  requestedEffort: subMeta.effort,
+                })
+              : this.resolveDelegateTarget(sessionId, subMeta.model, subMeta.effort)
           : null);
       const subUnavailable = resolvedSub ? this.registry.unavailableReason(resolvedSub.model) : null;
       if (subUnavailable && opts.startsTurn) throw new Error(subUnavailable);
@@ -1789,7 +1811,11 @@ export class SessionEngine {
         meta.cwd,
       );
       const subRole: AgentRole =
-        subMeta?.role === "researcher" || resolvedSub?.model.role === "researcher" ? "researcher" : "default";
+        subMeta?.role === "researcher" || resolvedSub?.model.role === "researcher"
+          ? "researcher"
+          : subMeta?.role === "licensing" || resolvedSub?.model.role === "licensing"
+            ? "licensing"
+            : "default";
       return {
         agentText: macroApplied.agentText,
         injectedMacros: macroApplied.injectedMacros,
@@ -2113,6 +2139,20 @@ export class SessionEngine {
           effectiveResearchBackend = resResearcher.backend;
         }
       }
+    } else if (resolved && (resolved.model.role === "licensing" || effectiveRole === "licensing")) {
+      effectiveRole = "licensing";
+      if (resolved.model.role === "licensing") {
+        const resLicensing = resolveLicensingTarget({
+          detected: this.registry.list(),
+          pref: this.registry.getLicensingPref(),
+          parentModel: previousActive,
+          requestedModel: resolved.model.id,
+          requestedEffort: opts.overrideReasoning ?? opts.primaryMention?.reasoning,
+        });
+        if (resLicensing) {
+          resolved = { model: resLicensing.model, reasoning: resLicensing.reasoning };
+        }
+      }
     }
 
     if (!resolved) {
@@ -2215,7 +2255,8 @@ export class SessionEngine {
         const { systemPrompt, messages } = buildMessagesFromLog(logEntries, effectiveRole);
         const freshMeta = (await this.store.loadMeta(sessionId)) ?? meta;
 
-        const tools = buildToolDefinitions();
+        const tools =
+          effectiveRole === "licensing" ? buildLicensingToolDefinitions() : buildToolDefinitions();
 
         let assistantText = "";
         let assistantThinking = "";
@@ -2530,6 +2571,44 @@ export class SessionEngine {
               },
               opts.subagentId,
             );
+          } else if (call.name === "read_file") {
+            const targetPath = String(call.arguments.path ?? "");
+            const offset = typeof call.arguments.offset === "number" ? call.arguments.offset : undefined;
+            const limit = typeof call.arguments.limit === "number" ? call.arguments.limit : undefined;
+            try {
+              const res = await executeReadFile({
+                path: targetPath,
+                cwd: freshMeta.cwd,
+                offset,
+                limit,
+              });
+              await this.store.appendLog(
+                sessionId,
+                {
+                  type: "tool_result",
+                  toolCallId: call.id,
+                  toolName: "read_file",
+                  content: res.outputText,
+                  media:
+                    res.isMedia && res.mediaKind && res.mimeType
+                      ? [{ kind: res.mediaKind, path: res.absolutePath, mimeType: res.mimeType }]
+                      : undefined,
+                },
+                opts.subagentId,
+              );
+            } catch (err: unknown) {
+              await this.store.appendLog(
+                sessionId,
+                {
+                  type: "tool_result",
+                  toolCallId: call.id,
+                  toolName: "read_file",
+                  content: err instanceof Error ? err.message : String(err),
+                  isError: true,
+                },
+                opts.subagentId,
+              );
+            }
           } else if (call.name === "bash" || call.name === "shell") {
             const command = String(call.arguments.command ?? "");
             const yieldSec = Number(call.arguments.yield ?? 10);
@@ -2793,6 +2872,12 @@ export class SessionEngine {
         isError: true,
       };
     }
+    if (opts.subagentId && (await this.isLicensingTurn(opts.sessionId, opts.subagentId))) {
+      return {
+        content: "Delegate error: licensing subagents cannot spawn nested subagents.",
+        isError: true,
+      };
+    }
 
     const validEfforts = new Set<ReasoningLevel>(["none", "low", "medium", "high", "xhigh"]);
     const parsedEffort =
@@ -2804,7 +2889,9 @@ export class SessionEngine {
     const role: AgentRole =
       requestedType === "researcher" || isResearcherModelRef(opts.model)
         ? "researcher"
-        : "default";
+        : requestedType === "licensing" || isLicensingModelRef(opts.model)
+          ? "licensing"
+          : "default";
 
     const parentKey = opts.subagentId ? `${opts.sessionId}:${opts.subagentId}` : opts.sessionId;
     const parent = this.activeModels.get(parentKey);
@@ -2824,6 +2911,17 @@ export class SessionEngine {
       });
       if (r) {
         resolved = { model: r.model, reasoning: r.reasoning, researchBackend: r.backend };
+      }
+    } else if (role === "licensing") {
+      const l = resolveLicensingTarget({
+        detected: this.registry.list(),
+        pref: this.registry.getLicensingPref(),
+        parentModel: parent?.model,
+        requestedModel: opts.model,
+        requestedEffort: parsedEffort,
+      });
+      if (l) {
+        resolved = { model: l.model, reasoning: l.reasoning };
       }
     } else {
       resolved = this.resolveDelegateTarget(
@@ -2846,7 +2944,9 @@ export class SessionEngine {
     this.closedSubagents.delete(subKey);
     await this.store.createSubagentDir(opts.sessionId, subagentId);
 
-    const firstLine = opts.prompt.split(/\r?\n/)[0]?.trim() || (role === "researcher" ? "Researcher" : "Subagent");
+    const firstLine =
+      opts.prompt.split(/\r?\n/)[0]?.trim() ||
+      (role === "researcher" ? "Researcher" : role === "licensing" ? "Licensing" : "Subagent");
     const title = opts.title?.trim() || (firstLine.length > 44 ? `${firstLine.slice(0, 42)}…` : firstLine);
     const modelFull = `${resolved.model.provider}/${resolved.model.id}`;
     const now = new Date().toISOString();
@@ -2856,7 +2956,12 @@ export class SessionEngine {
       sessionId: opts.sessionId,
       title,
       model: modelFull,
-      displayName: role === "researcher" ? `${resolved.model.displayName} (Researcher)` : resolved.model.displayName,
+      displayName:
+        role === "researcher"
+          ? `${resolved.model.displayName} (Researcher)`
+          : role === "licensing"
+            ? `${resolved.model.displayName} (Licensing)`
+            : resolved.model.displayName,
       effort: resolved.reasoning,
       role,
       prompt: opts.prompt,

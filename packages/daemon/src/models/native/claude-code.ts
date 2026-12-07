@@ -4,6 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import type { ModelInfo, PermissionOption, ReasoningLevel, UsageLimit } from "@teacode/protocol";
 import type { ProviderSpec } from "../../providers/catalog.ts";
+import { LICENSING_SYSTEM_PROMPT } from "../../context/system-prompt.ts";
 import { resolveCwd } from "../../storage/paths.ts";
 import { inlineImagesNote, latestUserImages, prepareImageForModel } from "../image-prep.ts";
 import { inferModelModalities } from "../modalities.ts";
@@ -327,6 +328,7 @@ class ClaudeCodeSession {
       effort?: string;
       resume?: string;
       mcpConfig?: string;
+      systemPrompt?: string;
       onSessionId: (id: string) => void;
       onExit: () => void;
     },
@@ -348,7 +350,7 @@ class ClaudeCodeSession {
       "--setting-sources",
       "user,project,local",
       "--append-system-prompt",
-      NATIVE_AGENT_INSTRUCTIONS,
+      opts.systemPrompt ?? NATIVE_AGENT_INSTRUCTIONS,
     ];
     if (opts.model !== "default") argv.push("--model", opts.model);
     if (opts.effort) argv.push("--effort", opts.effort);
@@ -698,7 +700,7 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
         // this one from the new folder: start fresh, seeded with the transcript.
         binding = undefined;
       }
-      const mcp = teacodeMcpServer(this.daemonHttpUrl, req, this.daemonToken);
+      const mcp = req.role === "licensing" ? null : teacodeMcpServer(this.daemonHttpUrl, req, this.daemonToken);
       // The MCP env carries the daemon callback token, so it goes in a private
       // file rather than on Claude's command line (where `ps` would show it).
       const mcpConfig = mcp
@@ -708,6 +710,7 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
       session = new ClaudeCodeSession(this.spec, this.permissions, {
         binaryPath: this.binaries.binaryFor(this.spec.id),
         cwd,
+        systemPrompt: req.role === "licensing" ? LICENSING_SYSTEM_PROMPT : NATIVE_AGENT_INSTRUCTIONS,
         model: req.model.id,
         effort,
         resume: binding?.vendorSessionId,

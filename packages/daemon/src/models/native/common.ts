@@ -16,7 +16,7 @@ export const NATIVE_AGENT_INSTRUCTIONS = `You are running inside TeaCode, a desk
 Keep using your own tools for files, search and shell work. TeaCode adds a \`teacode\` MCP server whose \`bash\` tool has the \`tc\` CLI on PATH for things only TeaCode can do:
 - \`tc browser <subcommand>\`: open and drive a visible browser tab (\`tc browser --help\`)
 - \`tc tab <list|focus|close>\`: manage the user's workspace tabs
-- \`tc delegate [--model <id>] [prompt]\`: run a subagent in its own tab
+- \`tc delegate [--type <default|researcher|licensing>] [--model <id>] [prompt]\`: run a subagent in its own tab
 - \`tc user_send <message>\` / \`tc notify <message>\`: message the user, or wake yourself from a background job
 - \`tc skill <name|list>\`: load one of the user's skills
 Images the user attaches are included in their message as images; look at them there. \`tc read\` reads text and images only: for any other file type (PDF, audio, video and so on), use your own file-reading tool.

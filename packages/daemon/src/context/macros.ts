@@ -1,7 +1,8 @@
 import type { MacroInfo, ModelTransport } from "@teacode/protocol";
-import { tuneablesHelpNote } from "./system-prompt.ts";
+import { licensingMacroNote, tuneablesHelpNote } from "./system-prompt.ts";
 
 export type MacroInjectionScope = "once-per-compaction" | "always";
+export type MacroStripMode = "prefix" | "token";
 
 export interface MacroResolveContext {
   sessionId: string;
@@ -15,6 +16,12 @@ export interface MacroDefinition {
   aliases: string[];
   description: string;
   scope: MacroInjectionScope;
+  /**
+   * How recognized `$name` tokens are cleaned from the prompt text before sending to the model:
+   * - `"prefix"` (default): strips only the leading `$` (`$tuneables` -> `tuneables`).
+   * - `"token"`: strips the entire `$name` tag cleanly (`Create SVG. $licensing` -> `Create SVG.`).
+   */
+  stripMode?: MacroStripMode;
   resolve(ctx: MacroResolveContext): string | null | Promise<string | null>;
 }
 
@@ -83,15 +90,29 @@ export class MacroRegistry {
   }
 
   /**
-   * Strips the leading `$` from recognized macro tokens so the user's prompt
-   * reads naturally to the model (e.g. `with interesting $tuneables.` ->
-   * `with interesting tuneables.`), leaving unknown `$VARS` untouched.
+   * Cleans recognized macro tokens from the user's prompt before sending to the model:
+   * - `stripMode === "token"` removes the entire `$token` (collapsing extra surrounding spaces)
+   * - default (`"prefix"`) strips only the leading `$` so inline prose reads naturally
+   * Unknown `$VARS` are always left untouched.
    */
   stripMacroPrefixes(text: string, extra?: readonly MacroDefinition[]): string {
-    return text.replace(MACRO_TOKEN_RE, (full, prefix: string, token: string) => {
-      if (!this.find(token, extra)) return full;
+    let hadTokenRemoval = false;
+    const replaced = text.replace(MACRO_TOKEN_RE, (full, prefix: string, token: string) => {
+      const def = this.find(token, extra);
+      if (!def) return full;
+      if (def.stripMode === "token") {
+        hadTokenRemoval = true;
+        // Preserve opening punctuation like `(` or `[` if present, otherwise drop leading whitespace too
+        return /^[\s]*$/.test(prefix) ? "" : prefix;
+      }
       return `${prefix}${token}`;
     });
+    if (!hadTokenRemoval) return replaced;
+    return replaced
+      .replace(/[ \t]{2,}/g, " ")
+      .replace(/[ \t]+([,.;:!?)\]])/g, "$1")
+      .replace(/\n[ \t]+/g, "\n")
+      .trim();
   }
 
   /**
@@ -133,5 +154,14 @@ export const DEFAULT_MACROS: MacroDefinition[] = [
     description: "Interactive controls",
     scope: "once-per-compaction",
     resolve: (ctx) => tuneablesHelpNote({ agy: ctx.transport === "agy-acp" }),
+  },
+  {
+    id: "licensing",
+    name: "licensing",
+    aliases: ["license"],
+    description: "Delegate IP & licensing decisions to the Licensing agent",
+    scope: "always",
+    stripMode: "token",
+    resolve: () => licensingMacroNote(),
   },
 ];

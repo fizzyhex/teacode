@@ -1,10 +1,20 @@
-import type { DaemonEvent, Mention, ModelInfo, ModelTransport, ReasoningLevel, UsageLimit } from "@teacode/protocol";
+import type {
+  DaemonEvent,
+  LicensingPreference,
+  Mention,
+  ModelInfo,
+  ModelTransport,
+  ReasoningLevel,
+  UsageLimit,
+} from "@teacode/protocol";
 import { ProviderManager } from "../providers/manager.ts";
 import {
   AgyAcpClient,
   AgyAcpProviderAdapter,
+  ensureTeacodeLicensingAgyAgent,
   ensureTeacodeResearcherAgyAgent,
 } from "./agy-acp.ts";
+import { buildSyntheticLicensingModels } from "./licensing.ts";
 import { PermissionBroker } from "./native/permissions.ts";
 import { PiAiProviderAdapter } from "./pi-provider.ts";
 import { buildSyntheticResearcherModels } from "./researcher.ts";
@@ -41,6 +51,7 @@ export class ModelRegistry {
   private readonly piAdapter: PiAiProviderAdapter;
   private readonly agyClient: AgyAcpClient;
   private readonly agyResearcherClient: AgyAcpClient;
+  private readonly agyLicensingClient: AgyAcpClient;
   private readonly agyAdapter: AgyAcpProviderAdapter;
   private readonly customAdapters: Map<string, ModelProviderAdapter>;
   private readonly enableAgyProbe: boolean;
@@ -49,6 +60,8 @@ export class ModelRegistry {
   private readonly listeners = new Set<(event: DaemonEvent) => void>();
   /** Every model row, including placeholders for providers that need setup. */
   private all: ModelInfo[] = [];
+  /** Saved concrete model & reasoning preference for the Licensing subagent. */
+  private licensingPref: LicensingPreference | null = null;
 
   constructor(opts: ModelRegistryOptions = {}) {
     this.piAdapter = opts.piAdapter ?? new PiAiProviderAdapter();
@@ -58,7 +71,16 @@ export class ModelRegistry {
       "teacode-researcher",
       ensureTeacodeResearcherAgyAgent,
     );
-    this.agyAdapter = new AgyAcpProviderAdapter(this.agyClient, this.agyResearcherClient);
+    this.agyLicensingClient = new AgyAcpClient(
+      "agy",
+      "teacode-licensing",
+      ensureTeacodeLicensingAgyAgent,
+    );
+    this.agyAdapter = new AgyAcpProviderAdapter(
+      this.agyClient,
+      this.agyResearcherClient,
+      this.agyLicensingClient,
+    );
     this.customAdapters = opts.customAdapters ?? new Map();
     this.enableAgyProbe = opts.enableAgyProbe ?? true;
     this.permissions = new PermissionBroker();
@@ -92,17 +114,29 @@ export class ModelRegistry {
   /** Concrete (pi-ai + AGY) models from the last detection. */
   private concrete: ModelInfo[] = [];
 
+  getLicensingPref(): LicensingPreference | null {
+    return this.licensingPref;
+  }
+
+  setLicensingPref(pref: LicensingPreference | null): void {
+    this.licensingPref = pref;
+    this.rebuild();
+    this.emit({ type: "models.updated", models: this.all });
+  }
+
   private rebuild(): void {
     const native = this.providers?.models() ?? [];
     const usableNative = native.filter((m) => !m.placeholder);
-    // Researchers are built from TeaCode-driven models only; vendor agents bring their own search.
-    this.detected = [...this.withSyntheticResearchers(this.concrete), ...usableNative];
+    // Synthetic Researcher and Licensing entries are built from detected models.
+    const baseConcrete = this.concrete.filter((m) => m.role !== "researcher" && m.role !== "licensing");
+    const licensingPool = [...baseConcrete, ...usableNative];
+    this.detected = [
+      ...baseConcrete,
+      ...buildSyntheticResearcherModels(baseConcrete),
+      ...buildSyntheticLicensingModels(licensingPool, this.licensingPref),
+      ...usableNative,
+    ];
     this.all = [...this.detected, ...native.filter((m) => m.placeholder)];
-  }
-
-  private withSyntheticResearchers(concrete: ModelInfo[]): ModelInfo[] {
-    const base = concrete.filter((m) => m.role !== "researcher");
-    return [...base, ...buildSyntheticResearcherModels(base)];
   }
 
   registerModels(models: ModelInfo[]): void {

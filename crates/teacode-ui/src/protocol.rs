@@ -131,6 +131,8 @@ pub struct ModelInfo {
     #[serde(default)]
     pub input_modalities: Vec<MediaModality>,
     pub usage_limits: Option<Vec<UsageLimit>>,
+    #[serde(default)]
+    pub role: Option<String>,
     /// A setup row for a provider that isn't installed or signed in yet.
     #[serde(default)]
     pub placeholder: bool,
@@ -615,6 +617,16 @@ pub struct RemoteStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LicensingPreference {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<ReasoningLevel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AuthHelloResult {
     pub principal: Principal,
     pub protocol_version: u32,
@@ -622,6 +634,9 @@ pub struct AuthHelloResult {
     /// Vendor agents ask before running tools. Off by default; toggled with /approvals.
     #[serde(default)]
     pub approvals: bool,
+    /// Saved concrete model & reasoning preference for the Licensing subagent.
+    #[serde(default)]
+    pub licensing: Option<LicensingPreference>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1085,6 +1100,9 @@ pub enum DaemonEvent {
 
     #[serde(rename = "approvals.updated", rename_all = "camelCase")]
     ApprovalsUpdated { enabled: bool },
+
+    #[serde(rename = "licensing.updated", rename_all = "camelCase")]
+    LicensingUpdated { licensing: Option<LicensingPreference> },
 
     #[serde(rename = "devices.updated", rename_all = "camelCase")]
     DevicesUpdated { devices: Vec<DeviceInfo> },

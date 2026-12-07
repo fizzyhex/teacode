@@ -43,7 +43,8 @@ use crate::prompt_bubble::{
 };
 use crate::prompt_link::{default_text, find_colors, insert_swatches, Rgba8};
 use crate::protocol::{
-    AuthorKind, BrowserTabInfo, CacheStats, ChatSection, DaemonEvent, GitStatus, MacroInfo,
+    AuthorKind, BrowserTabInfo, CacheStats, ChatSection, DaemonEvent, GitStatus,
+    LicensingPreference, MacroInfo,
     MediaAttachment, MediaKind, Mention, ModelInfo, Principal, ReasoningLevel, ScheduleTrigger,
     ScheduledMessage, SessionDetail, SessionSummary, SubagentDetail, ToolRunInfo, ToolRunStatus,
     TurnInfo,
@@ -616,6 +617,8 @@ enum PickerMode {
     Insert { range: Range<usize> },
     /// Changing the model behind an existing `@alias` (token `range` in the composer, if any).
     Edit { range: Option<Range<usize>>, alias: String },
+    /// Configuring the saved concrete model & reasoning preference for the Licensing subagent.
+    LicensingPref,
 }
 
 #[derive(Clone)]
@@ -697,6 +700,7 @@ pub struct TeaCodeApp {
     principal: Option<Principal>,
     daemon_host: Option<String>,
     approvals_enabled: bool,
+    licensing_pref: Option<LicensingPreference>,
     auth_error: Option<String>,
     status_error: Option<String>,
     toasts: Vec<Toast>,
@@ -938,14 +942,23 @@ impl TeaCodeApp {
                 this.on_file_token_clicked(label, *lines, cx);
             }
             TextInputEvent::MentionClicked { range, alias, anchor } => {
-                this.picker = Some(ModelPicker {
-                    opened_at: Instant::now(),
-                    mode: PickerMode::Edit { range: Some(range.clone()), alias: alias.clone() },
-                    query: String::new(),
-                    highlighted: this.current_model_index(alias).unwrap_or(0),
-                    anchor: *anchor,
-                });
-                cx.notify();
+                if Self::base_alias(alias).eq_ignore_ascii_case("licensing") {
+                    this.open_licensing_pref_picker(*anchor, cx);
+                } else {
+                    this.picker = Some(ModelPicker {
+                        opened_at: Instant::now(),
+                        mode: PickerMode::Edit { range: Some(range.clone()), alias: alias.clone() },
+                        query: String::new(),
+                        highlighted: this.current_model_index(alias).unwrap_or(0),
+                        anchor: *anchor,
+                    });
+                    cx.notify();
+                }
+            }
+            TextInputEvent::MacroClicked { name, anchor } => {
+                if name.eq_ignore_ascii_case("licensing") || name.eq_ignore_ascii_case("license") {
+                    this.open_licensing_pref_picker(*anchor, cx);
+                }
             }
             TextInputEvent::FilesPasted(files) => {
                 this.add_incoming_files(files.clone(), cx);
@@ -1025,6 +1038,7 @@ impl TeaCodeApp {
             principal: None,
             daemon_host: None,
             approvals_enabled: false,
+            licensing_pref: None,
             auth_error: None,
             status_error: None,
             toasts: Vec::new(),
@@ -1650,6 +1664,7 @@ impl TeaCodeApp {
                 self.principal = Some(res.principal);
                 self.daemon_host = Some(res.host);
                 self.approvals_enabled = res.approvals;
+                self.licensing_pref = res.licensing;
                 self.auth_error = None;
             }
             RpcInbox::AuthFailed(hint) => {
@@ -1726,6 +1741,11 @@ impl TeaCodeApp {
                     "approvals.set" => {
                         if let Some(enabled) = val.get("enabled").and_then(|v| v.as_bool()) {
                             self.approvals_enabled = enabled;
+                        }
+                    }
+                    "licensing.set" => {
+                        if let Some(v) = val.get("licensing") {
+                            self.licensing_pref = serde_json::from_value(v.clone()).ok().flatten();
                         }
                     }
                     "session.list" => {
@@ -2447,6 +2467,9 @@ impl TeaCodeApp {
             DaemonEvent::ApprovalsUpdated { enabled } => {
                 self.approvals_enabled = enabled;
             }
+            DaemonEvent::LicensingUpdated { licensing } => {
+                self.licensing_pref = licensing;
+            }
             DaemonEvent::InvitesUpdated { invites } => {
                 self.remote_ui.invites = invites;
                 self.remote_ui.invites_loading = false;
@@ -3066,9 +3089,20 @@ impl TeaCodeApp {
     fn picker_items_for(&self, mode: &PickerMode, query: &str) -> Vec<PickerEntry> {
         let expand_variants = matches!(mode, PickerMode::Insert { .. }) && !query.trim().is_empty();
         let mut items = search_picker_entries(&self.models, query, expand_variants);
-        if let PickerMode::Edit { alias, .. } = mode {
-            // Same-alias models first so swapping variants is one keystroke away.
-            items.sort_by_key(|e| !self.models[e.model_ix].agent_alias.eq_ignore_ascii_case(alias));
+        match mode {
+            PickerMode::Edit { alias, .. } => {
+                // Same-alias models first so swapping variants is one keystroke away.
+                items.sort_by_key(|e| !self.models[e.model_ix].agent_alias.eq_ignore_ascii_case(alias));
+            }
+            PickerMode::LicensingPref => {
+                items.retain(|e| {
+                    let m = &self.models[e.model_ix];
+                    !m.placeholder
+                        && m.role.as_deref() != Some("researcher")
+                        && m.role.as_deref() != Some("licensing")
+                });
+            }
+            PickerMode::Insert { .. } => {}
         }
         items
     }
@@ -3157,6 +3191,108 @@ impl TeaCodeApp {
         self.approvals_enabled = enabled;
         self.client.call("approvals.set", "approvals.set", json!({ "enabled": enabled }));
         cx.notify();
+    }
+
+    fn is_synthetic_model(m: &ModelInfo) -> bool {
+        matches!(m.role.as_deref(), Some("researcher") | Some("licensing"))
+    }
+
+    fn resolved_licensing_target(&self) -> (Option<&ModelInfo>, ReasoningLevel) {
+        let concrete: Vec<&ModelInfo> = self
+            .models
+            .iter()
+            .filter(|m| !m.placeholder && !Self::is_synthetic_model(m))
+            .collect();
+        let desired = self
+            .licensing_pref
+            .as_ref()
+            .and_then(|p| p.reasoning)
+            .unwrap_or(ReasoningLevel::Low);
+
+        let chosen = self
+            .licensing_pref
+            .as_ref()
+            .and_then(|pref| {
+                concrete.iter().copied().find(|m| {
+                    m.id.eq_ignore_ascii_case(&pref.model)
+                        && pref
+                            .provider
+                            .as_deref()
+                            .is_none_or(|p| m.provider.eq_ignore_ascii_case(p))
+                })
+            })
+            .or_else(|| {
+                concrete
+                    .iter()
+                    .copied()
+                    .find(|m| m.transport == "agy-acp" && m.id.eq_ignore_ascii_case("gemini-4-hydrogen-low"))
+            })
+            .or_else(|| {
+                concrete
+                    .iter()
+                    .copied()
+                    .find(|m| m.transport == "agy-acp" && m.id.to_ascii_lowercase().starts_with("gemini-4-hydrogen"))
+            })
+            .or_else(|| {
+                concrete
+                    .iter()
+                    .copied()
+                    .find(|m| m.id.to_ascii_lowercase().contains("gemini") || m.agent_alias.eq_ignore_ascii_case("gemini"))
+            })
+            .or_else(|| {
+                concrete
+                    .iter()
+                    .copied()
+                    .find(|m| !m.id.to_ascii_lowercase().contains("claude") && !m.provider.eq_ignore_ascii_case("anthropic"))
+            })
+            .or_else(|| concrete.first().copied());
+
+        let reasoning = chosen.map(|m| m.clamp_reasoning(desired)).unwrap_or(desired);
+        (chosen, reasoning)
+    }
+
+    fn save_licensing_pref(&mut self, pref: Option<LicensingPreference>, cx: &mut Context<Self>) {
+        self.licensing_pref = pref.clone();
+        let payload = match pref {
+            Some(p) => json!({
+                "provider": p.provider,
+                "model": p.model,
+                "reasoning": p.reasoning,
+            }),
+            None => json!({ "model": serde_json::Value::Null }),
+        };
+        self.client.call("licensing.set", "licensing.set", payload);
+        cx.notify();
+    }
+
+    fn open_licensing_pref_picker(&mut self, anchor: Point<Pixels>, cx: &mut Context<Self>) {
+        let (current, _) = self.resolved_licensing_target();
+        let cur_id = current.map(|m| m.id.clone());
+        let cur_provider = current.map(|m| m.provider.clone());
+        let highlighted = self
+            .picker_items_for(&PickerMode::LicensingPref, "")
+            .iter()
+            .position(|e| {
+                let m = &self.models[e.model_ix];
+                cur_id.as_deref() == Some(m.id.as_str())
+                    && cur_provider.as_deref() == Some(m.provider.as_str())
+            })
+            .unwrap_or(0);
+        self.picker = Some(ModelPicker {
+            opened_at: Instant::now(),
+            mode: PickerMode::LicensingPref,
+            query: String::new(),
+            highlighted,
+            anchor,
+        });
+        cx.notify();
+    }
+
+    fn draft_has_licensing_macro(&self, text: &str) -> bool {
+        let names = Self::all_macro_names(&self.macros);
+        macro_ranges(text, &names)
+            .into_iter()
+            .any(|(_, name)| name.eq_ignore_ascii_case("licensing") || name.eq_ignore_ascii_case("license"))
     }
 
     fn all_macro_names(macros: &[MacroInfo]) -> Vec<String> {
@@ -3406,6 +3542,22 @@ impl TeaCodeApp {
                     }
                 }
             }
+            PickerMode::LicensingPref => {
+                let current_reasoning = self
+                    .licensing_pref
+                    .as_ref()
+                    .and_then(|p| p.reasoning)
+                    .unwrap_or(ReasoningLevel::Low);
+                let reasoning = model.clamp_reasoning(entry.reasoning.unwrap_or(current_reasoning));
+                self.save_licensing_pref(
+                    Some(LicensingPreference {
+                        provider: Some(model.provider.clone()),
+                        model: model.id.clone(),
+                        reasoning: Some(reasoning),
+                    }),
+                    cx,
+                );
+            }
         }
         self.picker = None;
         self.focus_composer(window, cx);
@@ -3420,6 +3572,10 @@ impl TeaCodeApp {
     }
 
     fn open_mention_editor(&mut self, alias: String, anchor: Point<Pixels>, cx: &mut Context<Self>) {
+        if Self::base_alias(&alias).eq_ignore_ascii_case("licensing") {
+            self.open_licensing_pref_picker(anchor, cx);
+            return;
+        }
         let text = self.chat_input.read(cx).value().to_string();
         let aliases = unique_aliases(&self.models);
         let range = mention_ranges(&text, &aliases)
@@ -9777,8 +9933,55 @@ impl TeaCodeApp {
                             .collect();
                         d.child(div().flex().flex_wrap().gap(px(6.)).children(chips))
                     })
-                    .when(!mentions.is_empty(), |d| {
-                        d.child(div().flex().flex_wrap().gap(px(6.)).px(px(2.)).children(mentions.iter().map(|m| {
+                    .when(!mentions.is_empty() || self.draft_has_licensing_macro(&draft), |d| {
+                        let show_licensing_chip = self.draft_has_licensing_macro(&draft)
+                            && !mentions.iter().any(|m| Self::base_alias(&m.agent).eq_ignore_ascii_case("licensing"));
+                        let licensing_chip = show_licensing_chip.then(|| {
+                            let (lic_model, lic_reasoning) = self.resolved_licensing_target();
+                            let lic_label = lic_model
+                                .map(|m| m.display_name.clone())
+                                .unwrap_or_else(|| "Auto".to_string());
+                            let lic_rsn = lic_model
+                                .filter(|m| m.supports_reasoning && lic_reasoning != ReasoningLevel::None)
+                                .map(|_| lic_reasoning.label().to_string());
+                            let editing_lic = matches!(
+                                self.picker.as_ref().map(|p| &p.mode),
+                                Some(PickerMode::LicensingPref)
+                            );
+                            div()
+                                .id("mchip-licensing-macro")
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(6.0))
+                                .bg(pill_bg(colors::ACCENT_PURPLE()))
+                                .border_1()
+                                .border_color(tint(colors::ACCENT_PURPLE(), 0.4))
+                                .hover(|s| s.border_color(colors::ACCENT_PURPLE()))
+                                .cursor_pointer()
+                                .text_size(px(11.5))
+                                .when(!editing_lic, |d| d.tooltip(tooltip("Change Licensing model or reasoning", None)))
+                                .on_click(cx.listener(|this, ev: &ClickEvent, _w, cx| {
+                                    let p = ev.position();
+                                    this.open_licensing_pref_picker(point(p.x, p.y - px(10.)), cx);
+                                }))
+                                .child(div().font_weight(FontWeight::SEMIBOLD).text_color(colors::ACCENT_PURPLE()).child("$licensing"))
+                                .child(div().text_color(colors::TEXT_PRIMARY()).child(lic_label))
+                                .when_some(lic_rsn, |d, r| {
+                                    d.child(div().text_color(colors::TEXT_MUTED()).child("·"))
+                                        .child(div().text_color(colors::ACCENT_AMBER()).child(r))
+                                })
+                                .child(icon(Icon::CaretDown, 11.0, colors::TEXT_MUTED()))
+                        });
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .px(px(2.))
+                                .children(mentions.iter().map(|m| {
                             let alias = m.agent.clone();
                             let editing_this = matches!(
                                 self.picker.as_ref().map(|p| &p.mode),
@@ -9810,7 +10013,9 @@ impl TeaCodeApp {
                                         .child(div().text_color(colors::ACCENT_AMBER()).child(r))
                                 })
                                 .child(icon(Icon::CaretDown, 11.0, colors::TEXT_MUTED()))
-                        })))
+                        }))
+                                .children(licensing_chip),
+                        )
                     })
                     .child(
                         div()
@@ -10554,13 +10759,22 @@ impl TeaCodeApp {
         let items = self.picker_items_for(&picker.mode, &picker.query);
         let files = self.picker_files(&picker.mode, &picker.query, cx);
         let id_pfx = if live { "pick" } else { "pick-closing" };
-        let (title, edit_alias) = match &picker.mode {
-            PickerMode::Insert { .. } => ("Mention".to_string(), None),
-            PickerMode::Edit { alias, .. } => (format!("Model for @{alias}"), Some(alias.clone())),
+        let (title, edit_alias, is_licensing_pref) = match &picker.mode {
+            PickerMode::Insert { .. } => ("Mention".to_string(), None, false),
+            PickerMode::Edit { alias, .. } => (format!("Model for @{alias}"), Some(alias.clone()), false),
+            PickerMode::LicensingPref => ("Licensing model".to_string(), None, true),
         };
-        let current_model = edit_alias.as_ref().and_then(|a| self.mention_for(a).0);
+        let (current_model, current_reasoning) = if is_licensing_pref {
+            let (m, r) = self.resolved_licensing_target();
+            (m, Some(r))
+        } else {
+            (
+                edit_alias.as_ref().and_then(|a| self.mention_for(a).0),
+                edit_alias.as_ref().map(|a| self.mention_for(a).1),
+            )
+        };
         let current_id = current_model.map(|m| m.id.clone());
-        let current_reasoning = edit_alias.as_ref().map(|a| self.mention_for(a).1);
+        let current_provider = current_model.map(|m| m.provider.clone());
         let available_reasoning_levels = current_model.map(|m| m.reasoning_levels()).unwrap_or_default();
         let group_by_provider = picker.query.is_empty() && edit_alias.is_none();
 
@@ -10612,7 +10826,10 @@ impl TeaCodeApp {
                 continue;
             }
 
-            let is_current = current_id.as_deref() == Some(m.id.as_str());
+            let is_current = current_id.as_deref() == Some(m.id.as_str())
+                && (!is_licensing_pref || current_provider.as_deref() == Some(m.provider.as_str()));
+            let is_licensing_row = !is_licensing_pref && m.role.as_deref() == Some("licensing");
+            let picker_anchor = picker.anchor;
             let badge_level = entry.reasoning.or_else(|| m.supports_reasoning.then_some(m.default_reasoning));
             let row_id = match entry.reasoning {
                 Some(lvl) => format!("{id_pfx}-{}-{}", m.id, lvl.label()),
@@ -10647,13 +10864,32 @@ impl TeaCodeApp {
                                     .truncate()
                                     .text_size(px(10.5))
                                     .text_color(colors::TEXT_MUTED())
-                                    .child(if m.placeholder {
+                                    .child(if m.placeholder || m.role.as_deref() == Some("licensing") {
                                         format!("@{} · {}", m.agent_alias, m.description.clone().unwrap_or_default())
                                     } else {
                                         format!("@{} · {} ctx · {}", m.agent_alias, format_tokens(m.context_window), m.id)
                                     }),
                             ),
                     )
+                    .when(is_licensing_row && live, |d| {
+                        d.child(
+                            div()
+                                .id(SharedString::from(format!("{id_pfx}-licensing-cfg")))
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(5.))
+                                .bg(pill_bg(colors::ACCENT_PURPLE()))
+                                .text_size(px(10.5))
+                                .text_color(colors::ACCENT_PURPLE())
+                                .cursor_pointer()
+                                .hover(|s| s.bg(tint(colors::ACCENT_PURPLE(), 0.28)))
+                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    this.open_licensing_pref_picker(picker_anchor, cx);
+                                }))
+                                .child("Model"),
+                        )
+                    })
                     .when(m.placeholder, |d| d.opacity(0.85).children(self.setup_pill(&m.provider)))
                     .when_some(badge_level.filter(|_| !m.placeholder), |d, lvl| d.child(pill(lvl.label().to_string(), colors::ACCENT_AMBER())))
                     .when(is_current && entry.reasoning.is_none(), |d| d.child(icon(Icon::Check, 13.0, colors::ACCENT_GREEN())))
@@ -10690,8 +10926,13 @@ impl TeaCodeApp {
             );
         }
 
-        let reasoning_row = match (edit_alias.clone(), current_reasoning) {
-            (Some(alias), Some(cur)) if !available_reasoning_levels.is_empty() => Some(
+        let licensing_model_choice = if is_licensing_pref {
+            current_model.map(|m| (m.provider.clone(), m.id.clone()))
+        } else {
+            None
+        };
+        let reasoning_row = match (edit_alias.clone(), licensing_model_choice, current_reasoning) {
+            (Some(alias), _, Some(cur)) if !available_reasoning_levels.is_empty() => Some(
                 div()
                     .px(px(10.))
                     .py(px(8.))
@@ -10727,12 +10968,55 @@ impl TeaCodeApp {
                             }),
                     ),
             ),
+            (_, Some((lic_provider, lic_model_id)), Some(cur)) if !available_reasoning_levels.is_empty() => Some(
+                div()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .border_t_1()
+                    .border_color(colors::BORDER_SUBTLE())
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().text_size(px(11.)).text_color(colors::TEXT_MUTED()).mr(px(4.)).child("Reasoning"))
+                    .children(
+                        available_reasoning_levels
+                            .into_iter()
+                            .map(|lvl| {
+                                let provider = lic_provider.clone();
+                                let model_id = lic_model_id.clone();
+                                let on = lvl == cur;
+                                div()
+                                    .id(SharedString::from(format!("{id_pfx}-lic-rsn-{}", lvl.label())))
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .rounded(px(5.))
+                                    .text_size(px(11.))
+                                    .when(on, |d| d.bg(pill_bg(colors::ACCENT_AMBER())).text_color(colors::ACCENT_AMBER()))
+                                    .when(!on, |d| d.text_color(colors::TEXT_SECONDARY()))
+                                    .when(live, |d| {
+                                        d.cursor_pointer()
+                                            .when(!on, |d| d.hover(|s| s.bg(colors::BG_HOVER())))
+                                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                                this.save_licensing_pref(
+                                                    Some(LicensingPreference {
+                                                        provider: Some(provider.clone()),
+                                                        model: model_id.clone(),
+                                                        reasoning: Some(lvl),
+                                                    }),
+                                                    cx,
+                                                );
+                                            }))
+                                    })
+                                    .child(lvl.label())
+                            }),
+                    ),
+            ),
             _ => None,
         };
 
         let query_label = match &picker.mode {
             PickerMode::Insert { .. } => Some(format!("@{}", picker.query)),
-            PickerMode::Edit { .. } => None,
+            PickerMode::Edit { .. } | PickerMode::LicensingPref => None,
         };
 
         deferred(

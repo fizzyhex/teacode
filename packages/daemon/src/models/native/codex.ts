@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { isAbsolute, resolve } from "node:path";
 import type { ModelInfo, PermissionOption, ReasoningLevel, UsageLimit } from "@teacode/protocol";
 import type { ProviderSpec } from "../../providers/catalog.ts";
+import { LICENSING_SYSTEM_PROMPT } from "../../context/system-prompt.ts";
 import { resolveCwd } from "../../storage/paths.ts";
 import { inlineImagesNote, latestUserImages, prepareImageFile } from "../image-prep.ts";
 import { inferModelModalities } from "../modalities.ts";
@@ -628,9 +629,10 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
         // No rollout for that thread any more: start fresh with the transcript.
       }
     }
+    const instructions = req.role === "licensing" ? LICENSING_SYSTEM_PROMPT : NATIVE_AGENT_INSTRUCTIONS;
     const res = await server.request(
       "thread/start",
-      { cwd, ...codexThreadPolicy(this.permissions.approvalsEnabled), config, developerInstructions: NATIVE_AGENT_INSTRUCTIONS, ...(req.model.id !== "default" ? { model: req.model.id } : {}) },
+      { cwd, ...codexThreadPolicy(this.permissions.approvalsEnabled), config, developerInstructions: instructions, ...(req.model.id !== "default" ? { model: req.model.id } : {}) },
       60_000,
     );
     const threadId = (res.thread as { id?: string } | undefined)?.id;

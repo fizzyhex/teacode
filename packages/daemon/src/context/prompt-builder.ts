@@ -1,7 +1,38 @@
 import type { AgentRole } from "@teacode/protocol";
 import type { SessionLogEntry } from "../storage/session-store.ts";
 import type { CanonicalMessage, ToolDefinition, ToolResultMedia } from "../models/types.ts";
-import { RESEARCHER_SYSTEM_PROMPT, STATIC_SYSTEM_PROMPT } from "./system-prompt.ts";
+import { LICENSING_SYSTEM_PROMPT, RESEARCHER_SYSTEM_PROMPT, STATIC_SYSTEM_PROMPT } from "./system-prompt.ts";
+
+/**
+ * Read-only tool set for `licensing` agents (pure text + read_file, no shell).
+ */
+export function buildLicensingToolDefinitions(): ToolDefinition[] {
+  return [
+    {
+      name: "read_file",
+      description:
+        "Read a local file (e.g. LICENSE, NOTICE, or project brief) to verify licensing context. Read-only.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: {
+            type: "string",
+            description: "Path to the file to read (absolute or relative to the working directory).",
+          },
+          offset: {
+            type: "number",
+            description: "Optional 1-based starting line number.",
+          },
+          limit: {
+            type: "number",
+            description: "Optional maximum number of lines to read.",
+          },
+        },
+        required: ["path"],
+      },
+    },
+  ];
+}
 
 /**
  * Returns the strictly static minimal tool set (`bash`).
@@ -131,7 +162,12 @@ export function buildMessagesFromLog(
   }
 
   return {
-    systemPrompt: role === "researcher" ? RESEARCHER_SYSTEM_PROMPT : STATIC_SYSTEM_PROMPT,
+    systemPrompt:
+      role === "researcher"
+        ? RESEARCHER_SYSTEM_PROMPT
+        : role === "licensing"
+          ? LICENSING_SYSTEM_PROMPT
+          : STATIC_SYSTEM_PROMPT,
     messages,
   };
 }

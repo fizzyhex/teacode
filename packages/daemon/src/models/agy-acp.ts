@@ -4,7 +4,11 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ModelInfo, ReasoningLevel, UsageLimit } from "@teacode/protocol";
-import { AGY_STATIC_SYSTEM_PROMPT, RESEARCHER_SYSTEM_PROMPT } from "../context/system-prompt.ts";
+import {
+  AGY_STATIC_SYSTEM_PROMPT,
+  LICENSING_SYSTEM_PROMPT,
+  RESEARCHER_SYSTEM_PROMPT,
+} from "../context/system-prompt.ts";
 import { resolveCwd } from "../storage/paths.ts";
 import { inferModelModalities } from "./modalities.ts";
 import { acpPromptBlocks } from "./native/acp.ts";
@@ -14,6 +18,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const MCP_BASH_SERVER_PATH = resolve(__dirname, "../tools/mcp-bash-server.ts");
 const TEACODE_AGY_AGENT_NAME = "teacode";
 const TEACODE_AGY_RESEARCHER_AGENT_NAME = "teacode-researcher";
+const TEACODE_AGY_LICENSING_AGENT_NAME = "teacode-licensing";
 
 /**
  * Ensures the custom `teacode` AGY agent definition exists globally with only
@@ -61,6 +66,28 @@ subagent: false
 ---
 
 ${RESEARCHER_SYSTEM_PROMPT}
+`;
+  writeFileSync(agentFile, content, "utf8");
+  return agentFile;
+}
+
+/**
+ * Ensures the custom `teacode-licensing` AGY agent definition exists globally
+ * with pure-text + read-only `read_file` enabled (no bash / MCP servers).
+ */
+export function ensureTeacodeLicensingAgyAgent(): string {
+  const agentDir = join(homedir(), ".gemini", "config", "agents", TEACODE_AGY_LICENSING_AGENT_NAME);
+  mkdirSync(agentDir, { recursive: true });
+  const agentFile = join(agentDir, "agent.md");
+  const content = `---
+name: ${TEACODE_AGY_LICENSING_AGENT_NAME}
+description: TeaCode rights-holder licensing counsel agent (pure text + read-only).
+tools:
+  - read_file
+mainAgent: true
+---
+
+${LICENSING_SYSTEM_PROMPT}
 `;
   writeFileSync(agentFile, content, "utf8");
   return agentFile;
@@ -596,6 +623,7 @@ export class AgyAcpProviderAdapter implements ModelProviderAdapter {
   constructor(
     private readonly client: AgyAcpClient,
     private readonly researcherClient?: AgyAcpClient,
+    private readonly licensingClient?: AgyAcpClient,
   ) {}
 
   setDaemonHttpUrl(url: string, token?: string): void {
@@ -605,16 +633,24 @@ export class AgyAcpProviderAdapter implements ModelProviderAdapter {
 
   async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
     const isResearcher = req.role === "researcher";
-    const activeClient = isResearcher && this.researcherClient ? this.researcherClient : this.client;
+    const isLicensing = req.role === "licensing";
+    const activeClient =
+      isLicensing && this.licensingClient
+        ? this.licensingClient
+        : isResearcher && this.researcherClient
+          ? this.researcherClient
+          : this.client;
     await activeClient.start();
 
-    const key = `${req.sessionKey ?? "default"}:${isResearcher ? "researcher" : "default"}`;
+    const roleSuffix = isLicensing ? "licensing" : isResearcher ? "researcher" : "default";
+    const key = `${req.sessionKey ?? "default"}:${roleSuffix}`;
     let existing = this.sessionMap.get(key);
     let isFreshAcpSession = false;
 
     if (!existing) {
+      // Licensing agents are pure text + read-only (`read_file`), so they do not get the MCP bash server.
       const mcpServers =
-        this.daemonHttpUrl && req.sessionId
+        !isLicensing && this.daemonHttpUrl && req.sessionId
           ? [
               {
                 name: "teacode",

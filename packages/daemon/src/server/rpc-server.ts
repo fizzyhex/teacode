@@ -15,6 +15,7 @@ import {
   type MediaAttachmentInput,
   type PairingCode,
   type Principal,
+  type ReasoningLevel,
   type RpcMethodName,
   type RpcResponse,
   type ScheduleTrigger,
@@ -129,7 +130,7 @@ const TARGETED_EVENTS = new Set<DaemonEvent["type"]>([
   "access.changed",
 ]);
 /** Global events every principal receives, guests included (hello reports the same state). */
-const EVERYONE_EVENTS = new Set<DaemonEvent["type"]>(["approvals.updated"]);
+const EVERYONE_EVENTS = new Set<DaemonEvent["type"]>(["approvals.updated", "licensing.updated"]);
 /** Session events guests never see: terminals belong to the owner's machine. */
 const OWNER_SESSION_EVENTS = new Set<DaemonEvent["type"]>(["terminal.data", "terminal.exit"]);
 
@@ -168,8 +169,10 @@ export class DaemonRpcServer implements UiCommandRouter {
     const now = opts.now ?? Date.now;
     const home = opts.home ?? teacodeHome();
     this.home = home;
-    // Approval prompts are a daemon-wide setting the owner turns on with /approvals.
-    this.engine.registry.permissions.setApprovalsEnabled(readSettings(home).approvals);
+    // Daemon-wide settings kept in `<TEACODE_HOME>/settings.json`.
+    const initialSettings = readSettings(home);
+    this.engine.registry.permissions.setApprovalsEnabled(initialSettings.approvals);
+    this.engine.registry.setLicensingPref(initialSettings.licensing);
     this.access = new AccessStore(home, now);
     this.pairing = new PairingManager(now);
     this.pwa = new PwaAssets(opts.pwa);
@@ -763,7 +766,13 @@ export class DaemonRpcServer implements UiCommandRouter {
   }
 
   private helloResult(principal: Principal): AuthHelloResult {
-    return { principal, protocolVersion: 1, host: osHostname(), approvals: this.engine.registry.permissions.approvalsEnabled };
+    return {
+      principal,
+      protocolVersion: 1,
+      host: osHostname(),
+      approvals: this.engine.registry.permissions.approvalsEnabled,
+      licensing: this.engine.registry.getLicensingPref(),
+    };
   }
 
   private authHello(ws: ServerWebSocket<ClientState>, params: Record<string, unknown>): AuthHelloResult {
@@ -1139,6 +1148,23 @@ export class DaemonRpcServer implements UiCommandRouter {
         writeSettings(this.home, { approvals: enabled });
         this.engine.registry.permissions.setApprovalsEnabled(enabled);
         return { enabled };
+      }
+      case "licensing.set": {
+        const model = params.model as string | null;
+        const provider = typeof params.provider === "string" && params.provider.trim() ? params.provider.trim() : undefined;
+        const reasoning = params.reasoning as ReasoningLevel | undefined;
+        const licensing =
+          model && model.trim().length > 0
+            ? {
+                ...(provider ? { provider } : {}),
+                model: model.trim(),
+                ...(reasoning ? { reasoning } : {}),
+              }
+            : null;
+        writeSettings(this.home, { licensing });
+        this.engine.registry.setLicensingPref(licensing);
+        this.broadcastEvent({ type: "licensing.updated", licensing });
+        return { licensing };
       }
       case "macros.list":
         // Guests see the macros of their session only, never an arbitrary folder's.

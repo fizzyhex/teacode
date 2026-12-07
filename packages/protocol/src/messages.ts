@@ -7,8 +7,15 @@ import { z } from "zod";
 export const ReasoningLevelSchema = z.enum(["none", "low", "medium", "high", "xhigh"]);
 export type ReasoningLevel = z.infer<typeof ReasoningLevelSchema>;
 
-export const AgentRoleSchema = z.enum(["default", "researcher"]);
+export const AgentRoleSchema = z.enum(["default", "researcher", "licensing"]);
 export type AgentRole = z.infer<typeof AgentRoleSchema>;
+
+export const LicensingPreferenceSchema = z.object({
+  provider: z.string().optional(),
+  model: z.string(),
+  reasoning: ReasoningLevelSchema.optional(),
+});
+export type LicensingPreference = z.infer<typeof LicensingPreferenceSchema>;
 
 export const MediaModalitySchema = z.enum(["text", "image", "audio", "video"]);
 export type MediaModality = z.infer<typeof MediaModalitySchema>;
@@ -827,6 +834,12 @@ export const RpcMethods = {
   "approvals.set": z.object({
     enabled: z.boolean(),
   }),
+  /** Owner only. Sets or resets the preferred concrete model & reasoning level for the Licensing subagent. */
+  "licensing.set": z.object({
+    provider: z.string().optional(),
+    model: z.string().nullable(),
+    reasoning: ReasoningLevelSchema.optional(),
+  }),
   "skills.setEnabled": z.object({
     skillId: z.string(),
     enabled: z.boolean(),
@@ -904,6 +917,8 @@ export const AuthHelloResultSchema = z.object({
    * default: agents act freely, like teacode's own agent. Toggled with /approvals.
    */
   approvals: z.boolean().default(false),
+  /** Saved concrete model & reasoning preference for the Licensing subagent, if customized. */
+  licensing: LicensingPreferenceSchema.nullable().optional(),
 });
 export type AuthHelloResult = z.infer<typeof AuthHelloResultSchema>;
 
@@ -1186,6 +1201,11 @@ export const DaemonEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("approvals.updated"),
     enabled: z.boolean(),
+  }),
+  /** Licensing subagent model/reasoning preference changed (see `licensing.set`). */
+  z.object({
+    type: z.literal("licensing.updated"),
+    licensing: LicensingPreferenceSchema.nullable(),
   }),
   /** Owner only. */
   z.object({

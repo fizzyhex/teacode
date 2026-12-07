@@ -75,7 +75,7 @@ export function buildSyntheticResearcherModels(concreteModels: ModelInfo[]): Mod
 
   // 2. Dedicated Gemini Researcher when AGY/Gemini models are present
   const hasAgyGemini = concreteModels.some(
-    (m) => m.role !== "researcher" && m.transport === "agy-acp" && isGeminiModel(m),
+    (m) => m.role !== "researcher" && m.role !== "licensing" && m.transport === "agy-acp" && isGeminiModel(m),
   );
   if (hasAgyGemini) {
     synthetic.push({
@@ -164,7 +164,7 @@ export function resolveResearcherTarget(opts: {
   requestedModel?: string;
   requestedEffort?: ReasoningLevel;
 }): ResolvedResearcher | null {
-  const concrete = opts.detected.filter((m) => m.role !== "researcher");
+  const concrete = opts.detected.filter((m) => m.role !== "researcher" && m.role !== "licensing");
   if (concrete.length === 0) return null;
 
   const req = opts.requestedModel?.trim();
@@ -208,7 +208,10 @@ export function resolveResearcherTarget(opts: {
 
   // 5. Contextual resolution based on parent model
   if (!chosen) {
-    const parent = opts.parentModel?.role === "researcher" ? undefined : opts.parentModel;
+    const parent =
+      opts.parentModel?.role === "researcher" || opts.parentModel?.role === "licensing"
+        ? undefined
+        : opts.parentModel;
     if (isGeminiModel(parent)) {
       chosen = pickGeminiResearcherModel(concrete, parent);
       defaultEffort = "low";

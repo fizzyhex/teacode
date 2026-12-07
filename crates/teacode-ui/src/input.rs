@@ -24,6 +24,8 @@ pub enum TextInputEvent {
     Changed(String),
     /// A recognised `@mention` token was clicked; `anchor` is its window-space top-left.
     MentionClicked { range: Range<usize>, alias: String, anchor: Point<Pixels> },
+    /// A recognised `$macro` token was clicked; `anchor` is its window-space top-left.
+    MacroClicked { name: String, anchor: Point<Pixels> },
     /// Files (clipboard images, copied files or folders) were pasted into this input.
     FilesPasted(IncomingFiles),
     /// An inline media token (e.g. `[image #1]`) was clicked.
@@ -861,6 +863,12 @@ impl TextInput {
                             } else if let Some((range, alias)) = hit {
                                 let anchor = self.point_for_index(range.start).unwrap_or(ev.position);
                                 cx.emit(TextInputEvent::MentionClicked { range, alias, anchor });
+                            } else if let Some((range, name)) = macro_ranges(&self.ed.text, &self.macro_names)
+                                .into_iter()
+                                .find(|(r, _)| ix >= r.start && ix < r.end)
+                            {
+                                let anchor = self.point_for_index(range.start).unwrap_or(ev.position);
+                                cx.emit(TextInputEvent::MacroClicked { name, anchor });
                             } else {
                                 let media_hit = media_token_ranges(&self.ed.text, &self.media_tokens)
                                     .into_iter()

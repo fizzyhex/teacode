@@ -50,8 +50,8 @@ Tools:
       Send a markdown message to the user (accepts positional text or stdin).
   notify [message]
       Trigger/wake the agent with a message (accepts positional text or stdin).
-  delegate [--type <default|researcher>] [--model <id>] [--effort <level>] [--title <title>] [prompt]
-      Spawn a subagent in its own tab (use --type researcher for web research).
+  delegate [--type <default|researcher|licensing>] [--model <id>] [--effort <level>] [--title <title>] [prompt]
+      Spawn a subagent in its own tab (use --type researcher for web research, --type licensing for IP/licensing clearance).
   browser <new|page|exec|move|input|capture|resize|logs> [args...]
       Open and control interactive Browser tabs.
   tab <list|focus|close> [tab_id]
@@ -468,7 +468,7 @@ async function cmdDelegate(args: string[]): Promise<void> {
     prompt = (stdin ?? "").trim();
   }
   if (!prompt) {
-    throw new Error("Missing prompt. Usage: teacode delegate [--type <default|researcher>] [--model <id>] [--effort <level>] <prompt>");
+    throw new Error("Missing prompt. Usage: teacode delegate [--type <default|researcher|licensing>] [--model <id>] [--effort <level>] <prompt>");
   }
 
   if (!DAEMON_HTTP || !SESSION_ID) {

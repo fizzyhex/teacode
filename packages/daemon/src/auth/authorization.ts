@@ -97,6 +97,7 @@ export const METHOD_RULES = {
   "macros.list": view("optional"),
   "files.search": chat("sessionId"),
   "approvals.set": owner,
+  "licensing.set": owner,
   "skills.setEnabled": owner,
 
   "git.status": owner,
