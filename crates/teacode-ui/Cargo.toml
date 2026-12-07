@@ -11,6 +11,7 @@ gpui = { package = "gpui-kit", version = "0.12.0", default-features = false, fea
 gpui-webview = { version = "0.12.0", features = ["inspector"] }
 wry = "0.57.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
+qrcode = { version = "0.14", default-features = false }
 raw-window-handle = "0.6"
 resvg = "0.45"
 roxmltree = "0.20"

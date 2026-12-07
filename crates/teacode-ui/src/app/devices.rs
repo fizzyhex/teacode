@@ -4,12 +4,17 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::*;
-use crate::protocol::{AuthorKind, ClientKind, DeviceInfo, PairingCode};
+use crate::protocol::{AuthorKind, ClientKind, DeviceInfo, PairingCode, RemoteServeStatus};
+
+/// Verbatim warning shown before generating a pairing code.
+pub(super) const PAIRING_WARNING_TEXT: &str =
+    "Never pair untrusted devices! They can edit session file, and ask your agents to do anything.";
 
 #[derive(Clone, Default)]
 pub(super) enum PairingUiState {
     #[default]
     Idle,
+    ConfirmWarning,
     Requesting,
     Active(PairingCode),
     Completed(DeviceInfo),
@@ -80,6 +85,38 @@ fn normalize_pairing_code(code: &str) -> String {
     }
 }
 
+/// Picks the display address and optional QR payload for an active pairing code.
+///
+/// When serving over Tailscale HTTPS, returns the HTTPS URL and `<url>#pair=<CODE>`.
+/// Otherwise returns only the loopback address and `None` for the QR payload.
+fn pairing_address_and_qr(
+    addresses: &[String],
+    serve: &RemoteServeStatus,
+    code: &str,
+) -> (Option<String>, Option<String>) {
+    let normalized = normalize_pairing_code(code);
+    let https_url = addresses
+        .iter()
+        .find(|a| a.starts_with("https://"))
+        .cloned()
+        .or_else(|| {
+            serve
+                .active
+                .then(|| serve.url.as_ref().filter(|u| u.starts_with("https://")).cloned())
+                .flatten()
+        });
+    if let Some(url) = https_url {
+        let qr = format!("{url}#pair={normalized}");
+        return (Some(url), Some(qr));
+    }
+    let loopback = addresses
+        .iter()
+        .find(|a| a.contains("127.0.0.1") || a.contains("localhost") || a.contains("[::1]"))
+        .or_else(|| addresses.first())
+        .cloned();
+    (loopback, None)
+}
+
 /// Renders the pairing code as `XXXX-XXXX` with airy letter-spacing and a
 /// slightly dimmed dash (no spaces around the dash).
 fn render_pairing_code_glyphs(code: &str, expired: bool) -> AnyElement {
@@ -121,6 +158,7 @@ impl TeaCodeApp {
         self.macro_picker = None;
         self.cwd_picker = None;
         self.git_picker = None;
+        self.remote_ui.open = false;
         self.devices_ui.open = true;
         self.devices_ui.opened_at = Instant::now();
         self.devices_ui.loading = true;
@@ -137,6 +175,14 @@ impl TeaCodeApp {
         self.devices_ui.open = false;
         self.devices_ui.renaming_id = None;
         self.devices_ui.confirm_revoke_id = None;
+        if matches!(self.devices_ui.pairing, PairingUiState::ConfirmWarning) {
+            self.devices_ui.pairing = PairingUiState::Idle;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn prompt_pairing_warning(&mut self, cx: &mut Context<Self>) {
+        self.devices_ui.pairing = PairingUiState::ConfirmWarning;
         cx.notify();
     }
 
@@ -345,10 +391,87 @@ impl TeaCodeApp {
                             d.cursor_pointer()
                                 .hover(|s| s.bg(tint(colors::ACCENT_LEAF(), 0.25)))
                                 .on_click(cx.listener(|this, _ev, _w, cx| {
-                                    this.begin_pairing(cx);
+                                    this.prompt_pairing_warning(cx);
                                 }))
                         })
                         .child("Pair a device"),
+                )
+                .into_any_element(),
+
+            PairingUiState::ConfirmWarning => div()
+                .w_full()
+                .p(px(14.0))
+                .rounded(px(9.0))
+                .bg(tint(colors::ACCENT_AMBER(), 0.08))
+                .border_1()
+                .border_color(tint(colors::ACCENT_AMBER(), 0.38))
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .mt(px(1.5))
+                                .flex_shrink_0()
+                                .child(icon(Icon::Warning, 16.0, colors::ACCENT_AMBER())),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.5))
+                                .line_height(px(18.0))
+                                .text_color(colors::TEXT_PRIMARY())
+                                .child(PAIRING_WARNING_TEXT),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(
+                            toolbar_button(
+                                if live {
+                                    "devices-warn-cancel"
+                                } else {
+                                    "devices-closing-warn-cancel"
+                                },
+                                "Cancel",
+                            )
+                            .when(live, |d| {
+                                d.on_click(cx.listener(|this, _ev, _w, cx| {
+                                    this.devices_ui.pairing = PairingUiState::Idle;
+                                    cx.notify();
+                                }))
+                            }),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("{id_pfx}-warn-confirm")))
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(7.0))
+                                .bg(tint(colors::ACCENT_LEAF(), 0.16))
+                                .border_1()
+                                .border_color(tint(colors::ACCENT_LEAF(), 0.42))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(colors::ACCENT_LEAF())
+                                .when(live, |d| {
+                                    d.cursor_pointer()
+                                        .hover(|s| s.bg(tint(colors::ACCENT_LEAF(), 0.25)))
+                                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                                            this.begin_pairing(cx);
+                                        }))
+                                })
+                                .child("Pair a device"),
+                        ),
                 )
                 .into_any_element(),
 
@@ -375,7 +498,11 @@ impl TeaCodeApp {
                 let remaining = remaining_secs_until(&code.expires_at).unwrap_or(0);
                 let expired = remaining <= 0;
                 let raw_code = normalize_pairing_code(&code.code);
-                let address = code.addresses.first().cloned();
+                let (address, qr_payload) =
+                    pairing_address_and_qr(&code.addresses, &self.remote_ui.status.serve, &code.code);
+                let qr_el = (!expired)
+                    .then(|| qr_payload.as_deref().and_then(|p| qr::render_qr(p, 148.0)))
+                    .flatten();
 
                 div()
                     .w_full()
@@ -518,7 +645,8 @@ impl TeaCodeApp {
                                     ),
                             ),
                     )
-                    // Reserved QR slot (populated once the web client is served).
+                    // QR code when serving over Tailscale HTTPS.
+                    .children(qr_el)
                     .into_any_element()
             }
 
@@ -829,8 +957,8 @@ impl TeaCodeApp {
                         .relative()
                         .top(px((1.0 - presence) * -6.0))
                         .opacity(presence)
-                        .w(px(460.0))
-                        .max_h(px(560.0))
+                        .w(px(480.0))
+                        .max_h(px(580.0))
                         .p(px(18.0))
                         .rounded(px(12.0))
                         .bg(colors::BG_POPOVER())
@@ -922,5 +1050,50 @@ impl TeaCodeApp {
                 ),
         )
         .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairing_warning_matches_spec_verbatim() {
+        assert_eq!(
+            PAIRING_WARNING_TEXT,
+            "Never pair untrusted devices! They can edit session file, and ask your agents to do anything."
+        );
+    }
+
+    #[test]
+    fn pairing_address_prefers_https_and_builds_qr_when_serving() {
+        let inactive = RemoteServeStatus::default();
+        let (addr, qr) = pairing_address_and_qr(
+            &["ws://127.0.0.1:4789".to_string()],
+            &inactive,
+            "ABCDEFGH",
+        );
+        assert_eq!(addr.as_deref(), Some("ws://127.0.0.1:4789"));
+        assert_eq!(qr, None);
+
+        let (addr, qr) = pairing_address_and_qr(
+            &["https://box.tail1234.ts.net".to_string()],
+            &inactive,
+            "ABCDEFGH",
+        );
+        assert_eq!(addr.as_deref(), Some("https://box.tail1234.ts.net"));
+        assert_eq!(qr.as_deref(), Some("https://box.tail1234.ts.net#pair=ABCD-EFGH"));
+
+        let active = RemoteServeStatus {
+            active: true,
+            url: Some("https://box.tail1234.ts.net".to_string()),
+        };
+        let (addr, qr) = pairing_address_and_qr(
+            &["ws://127.0.0.1:4789".to_string()],
+            &active,
+            "ABCD-EFGH",
+        );
+        assert_eq!(addr.as_deref(), Some("https://box.tail1234.ts.net"));
+        assert_eq!(qr.as_deref(), Some("https://box.tail1234.ts.net#pair=ABCD-EFGH"));
     }
 }

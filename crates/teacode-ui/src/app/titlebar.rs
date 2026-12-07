@@ -141,6 +141,74 @@ impl TeaCodeApp {
             )
     }
 
+    /// Remote button (owner only): opens the Remote sheet for Tailscale serve/share.
+    pub(super) fn render_remote_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.is_owner() {
+            return None;
+        }
+        let serving = self.remote_ui.status.serve.active;
+        let sharing = self.remote_ui.status.share.active;
+        let live = serving || sharing;
+        let active = self.remote_ui.open;
+        let tip = match (serving, sharing) {
+            (true, true) => "Remote — serving and sharing",
+            (true, false) => "Remote — serving on tailnet",
+            (false, true) => "Remote — sharing session",
+            (false, false) => "Remote",
+        };
+        Some(
+            div()
+                .id("remote-btn")
+                .relative()
+                .h(px(28.0))
+                .px(px(7.0))
+                .flex_shrink_0()
+                .rounded(px(6.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .when(active, |d| d.bg(colors::BG_ACTIVE()))
+                .hover(|s| s.bg(colors::BG_HOVER()))
+                .tooltip(tooltip(tip, None))
+                .on_click(cx.listener(|this, _ev, _w, cx| {
+                    if this.remote_ui.open {
+                        this.close_remote_sheet(cx);
+                    } else {
+                        let focus = if !this.remote_ui.status.serve.active
+                            && this.remote_ui.status.share.active
+                        {
+                            RemoteFocus::Share
+                        } else {
+                            RemoteFocus::Serve
+                        };
+                        this.open_remote_sheet(focus, cx);
+                    }
+                }))
+                .child(icon(
+                    Icon::Globe,
+                    15.0,
+                    if active || live {
+                        colors::TEXT_PRIMARY()
+                    } else {
+                        colors::TEXT_SECONDARY()
+                    },
+                ))
+                .when(live, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top(px(5.0))
+                            .right(px(5.0))
+                            .size(px(5.5))
+                            .rounded_full()
+                            .bg(colors::ACCENT_GREEN()),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
     /// Devices button (owner only): opens the Devices pairing & management sheet.
     pub(super) fn render_devices_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.is_owner() {
