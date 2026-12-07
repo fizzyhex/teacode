@@ -114,8 +114,8 @@ export function insertToken(
 // Slash commands (mirrors crates/teacode-ui/src/app/commands.rs)
 // ---------------------------------------------------------------------------
 
-export type SlashCommandAction = "schedule";
-export type SlashCommandIcon = "clock";
+export type SlashCommandAction = "devices" | "mcp" | "schedule";
+export type SlashCommandIcon = "laptop" | "stack" | "clock";
 
 export interface SlashCommand {
   name: string;
@@ -128,9 +128,22 @@ export interface SlashCommand {
 
 /**
  * Client-side slash commands available in the PWA composer.
- * Desktop-only remote/device/approvals sheets are omitted until the PWA has equivalents.
  */
 export const SLASH_COMMANDS: readonly SlashCommand[] = [
+  {
+    name: "devices",
+    description: "Manage mesh and paired devices",
+    icon: "laptop",
+    ownerOnly: true,
+    action: "devices",
+  },
+  {
+    name: "mcp",
+    description: "Toggle MCP servers across devices",
+    icon: "stack",
+    ownerOnly: true,
+    action: "mcp",
+  },
   {
     name: "schedule",
     description: "Schedule the current draft for later",
@@ -203,6 +216,30 @@ export function formatContextWindow(n: number): string {
     return `${Math.floor(n / 1_000)}K`;
   }
   return String(n);
+}
+
+/** Groups usable models by device (local first, then each linked peer). */
+export function groupModelsByDevice(
+  models: ModelInfo[],
+  localName: string,
+): Array<{ deviceId: string | null; deviceName: string; isLocal: boolean; items: ModelInfo[] }> {
+  const groups: Array<{ deviceId: string | null; deviceName: string; isLocal: boolean; items: ModelInfo[] }> = [];
+  for (const m of usableModels(models)) {
+    const devId = m.device?.id ?? null;
+    const existing = groups.find((g) => g.deviceId === devId);
+    if (existing) {
+      existing.items.push(m);
+    } else {
+      groups.push({
+        deviceId: devId,
+        deviceName: m.device?.name ?? localName,
+        isLocal: devId === null,
+        items: [m],
+      });
+    }
+  }
+  groups.sort((a, b) => Number(b.isLocal) - Number(a.isLocal));
+  return groups;
 }
 
 /** Groups usable models by provider id, preserving first-seen provider order. */
