@@ -12056,7 +12056,10 @@ impl TeaCodeApp {
                 rows.push(ConvRow::Streaming(sec_id.clone()));
             }
         }
-        if streaming_active && streaming_sections.is_empty() && !active_thinking_nonempty {
+        // Dots say the turn is still going when its "Working for …" line has
+        // scrolled up behind tool rows; right below that line they'd repeat it.
+        let after_turn_line = matches!(rows.last(), Some(ConvRow::TurnActive { .. }));
+        if streaming_active && streaming_sections.is_empty() && !active_thinking_nonempty && !after_turn_line {
             rows.push(ConvRow::Dots);
         }
         rows.push(ConvRow::BottomPad);
