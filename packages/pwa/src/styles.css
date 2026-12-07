@@ -4277,4 +4277,9 @@ button.tc-chip:active {
     animation: none;
     transform: none;
   }
+
+  /* Still "running" frame (3 of 8) so a running terminal stays distinct from an idle one. */
+  .terminal-sprite-running .terminal-sprite-strip {
+    transform: translateX(-25%);
+  }
 }

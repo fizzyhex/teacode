@@ -43,7 +43,8 @@ function AgentTile({ slot, index }: { slot: SessionAgentSlot; index: number }) {
           {(slot.label.charAt(0) || "?").toUpperCase()}
         </span>
       )}
-      {slot.working && (
+      {/* Terminals show "running" through their animated sprite, so only agents get a throbber. */}
+      {slot.working && !isTerminal && (
         <span class="agent-throbber" aria-hidden="true">
           <span class="agent-throbber-ring" />
         </span>
