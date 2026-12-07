@@ -8872,7 +8872,7 @@ impl TeaCodeApp {
                     .items_center()
                     .justify_between()
                     .child(section_label("Sessions"))
-                    .child(section_label(self.sessions.len().to_string())),
+                    .when(!self.sessions.is_empty(), |d| d.child(section_label(self.sessions.len().to_string()))),
             )
             .child(
                 div()
@@ -8887,14 +8887,11 @@ impl TeaCodeApp {
                     .flex_col()
                     .gap(px(2.0))
                     .when(searching.is_none() && self.connected, |d| d.child(self.render_new_session_row(cx)))
-                    .when(self.sessions.is_empty(), |d| {
-                        d.child(div().px(px(8.)).py(px(12.)).text_size(px(12.)).text_color(colors::TEXT_MUTED()).child(if self.connected {
-                            "No sessions".to_string()
-                        } else if let Some(hint) = &self.auth_error {
-                            hint.clone()
-                        } else {
-                            "Connecting…".to_string()
-                        }))
+                    // A sign-in failure is told once, by the banner over the composer.
+                    .when(self.sessions.is_empty() && (self.connected || self.auth_error.is_none()), |d| {
+                        d.child(div().px(px(8.)).py(px(12.)).text_size(px(12.)).text_color(colors::TEXT_MUTED()).child(
+                            if self.connected { "No sessions" } else { "Connecting…" },
+                        ))
                     })
                     .children(self.sessions.iter().map(|s| {
                         let (sid, sid_del, sid_menu, sid_hover) = (s.id.clone(), s.id.clone(), s.id.clone(), s.id.clone());
