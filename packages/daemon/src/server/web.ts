@@ -383,14 +383,21 @@ export interface SessionFileSource {
 export interface SessionFileTranscript {
   cwd?: string;
   sections: Array<{ content: string }>;
-  messages: Array<{ files?: Array<{ path: string }> }>;
+  /** `author` absent: written before authors were recorded, which only the owner could. */
+  messages: Array<{ files?: Array<{ path: string }>; author?: { kind: "owner" | "guest" } }>;
 }
 
-/** Every local file the transcript names: section links/images and `@file` mentions. */
-export function transcriptFilePaths(t: SessionFileTranscript): string[] {
+/**
+ * Every local file the transcript names: section links/images and `@file`
+ * mentions. With `forGuest`, a guest's own mentions don't count: a share-link
+ * guest may only fetch what the agents or the owner linked, so naming a path
+ * in a message can't make it fetchable (or reveal whether it exists).
+ */
+export function transcriptFilePaths(t: SessionFileTranscript, opts: { forGuest?: boolean } = {}): string[] {
   const out = new Set<string>();
   for (const s of t.sections) for (const p of referencedFilePaths(s.content)) out.add(p);
   for (const m of t.messages) {
+    if (opts.forGuest && m.author?.kind === "guest") continue;
     for (const f of m.files ?? []) {
       const p = fileLinkPath(f.path);
       if (p) out.add(p);
@@ -601,7 +608,8 @@ export async function serveSessionFile(
 
   const transcript = await opts.source.transcript(sessionId).catch(() => null);
   if (!transcript) return notFound();
-  const named = transcriptFilePaths(transcript).find((path) => fileRefId(path) === match[2]);
+  // A path no agent or owner linked gets the same answer whether or not it exists.
+  const named = transcriptFilePaths(transcript, { forGuest: guest }).find((path) => fileRefId(path) === match[2]);
   if (!named) return refuse(404, "missing");
 
   let abs: string;

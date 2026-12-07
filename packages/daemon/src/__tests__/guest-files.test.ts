@@ -169,3 +169,33 @@ describe("links and junctions", () => {
     else expect(both).toEqual({ status: 403, body: "denied-link" });
   });
 });
+
+describe("only what agents and the owner linked counts", () => {
+  async function ask(path: string, messages: SessionFileTranscript["messages"], who: typeof guest | typeof owner = guest) {
+    const named = fileLinkPath(path)!;
+    const transcript: SessionFileTranscript = { cwd: ws, sections: [{ content: "nothing linked here" }], messages };
+    const res = await serveSessionFile(new Request(`http://x/files/s1/${fileRefId(named)}`), `/files/s1/${fileRefId(named)}`, {
+      source: { transcript: async () => transcript },
+      principal: who,
+      denyRoots: [daemonHome],
+    });
+    return { status: res.status, reason: res.headers.get("X-Teacode-File-Refusal"), body: res.ok ? await res.text() : null };
+  }
+  const mention = (path: string, kind: "owner" | "guest") => ({ files: [{ path }], author: { kind } });
+
+  test("a guest's own mention doesn't make a path fetchable, and says nothing about it", async () => {
+    // Inside the folder or not, there or not: the same answer.
+    for (const path of [join(ws, "notes.txt"), join(outside, "secret.txt"), join(ws, "no-such-file.txt"), join(outside, "no-such.txt")]) {
+      expect(await ask(path, [mention(path, "guest")])).toEqual({ status: 404, reason: "missing", body: null });
+    }
+  });
+
+  test("the owner's mentions (and ones from before authors were kept) count", async () => {
+    const inside = join(ws, "notes.txt");
+    const served = { status: 200, reason: null, body: "plain notes" };
+    expect(await ask(inside, [mention(inside, "owner")])).toEqual(served);
+    expect(await ask(inside, [{ files: [{ path: inside }] }])).toEqual(served);
+    // The owner may open what a guest mentioned.
+    expect(await ask(inside, [mention(inside, "guest")], owner)).toEqual(served);
+  });
+});

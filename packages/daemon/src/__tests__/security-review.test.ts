@@ -3,11 +3,11 @@
 // arbitrary files through alternate spellings. No test here touches a network
 // path on disk: shares appear only as strings the daemon must refuse.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type ModelInfo } from "@teacode/protocol";
-import { fileLinkPath, isNonLocalPath } from "@teacode/protocol/file-links";
+import { fileLinkPath, fileRefId, isNonLocalPath } from "@teacode/protocol/file-links";
 import { SessionStore } from "../storage/session-store.ts";
 import { ModelRegistry } from "../models/registry.ts";
 import type { ModelProviderAdapter, StreamChunk } from "../models/types.ts";
@@ -38,6 +38,7 @@ let root: string;
 let engine: SessionEngine;
 let server: DaemonRpcServer;
 let url: string;
+let httpBase: string;
 let clients: TestClient[];
 
 beforeEach(async () => {
@@ -56,7 +57,9 @@ beforeEach(async () => {
     sweepIntervalMs: 60_000,
     pwa: null,
   });
-  url = server.start().url;
+  const started = server.start();
+  url = started.url;
+  httpBase = `http://127.0.0.1:${started.port}`;
 });
 
 afterEach(async () => {
@@ -72,12 +75,15 @@ async function owner(): Promise<TestClient> {
   return c;
 }
 
-async function guest(o: TestClient, sessionId: string, level: "view" | "chat" | "drive"): Promise<TestClient> {
+async function guest(o: TestClient, sessionId: string, level: "view" | "chat" | "drive"): Promise<TestClient & { token: string }> {
   const { token } = await o.call<{ token: string }>("invite.create", { sessionId, level });
   const g = await TestClient.connect(url, token, { name: "Sam", kind: "browser" });
   clients.push(g);
-  return g;
+  return Object.assign(g, { token });
 }
+
+const fetchFile = (sessionId: string, path: string, token: string) =>
+  fetch(`${httpBase}/files/${sessionId}/${fileRefId(fileLinkPath(path)!)}`, { headers: { Authorization: `Bearer ${token}` } });
 
 /** Every spelling of a network share or device path the review found. */
 const SHARES = [
@@ -156,5 +162,34 @@ describe("terminals are unnamed for guests", () => {
     expect(terminalOf((await update(g)).session)?.label).toBe("Terminal");
     expect(terminalOf((await update(o)).session)?.label).toBe(COMMAND);
     expect(JSON.stringify(g.events)).not.toContain("s3cret");
+  });
+});
+
+describe("a chat guest can't make a path linked", () => {
+  test("files a guest mentions aren't served to guests; the owner's are", async () => {
+    const o = await owner();
+    const work = join(root, "work");
+    await mkdir(work, { recursive: true });
+    const notes = join(work, "notes.txt");
+    const plan = join(work, "plan.txt");
+    await writeFile(notes, "guest-named notes");
+    await writeFile(plan, "owner-named plan");
+    const s = await o.call<{ id: string }>("session.create", { title: "Shared", cwd: work });
+    const g = await guest(o, s.id, "chat");
+    await g.call("chat.send", { sessionId: s.id, text: "read @notes.txt", files: [{ label: "notes.txt", path: notes }] });
+    await o.call("chat.send", { sessionId: s.id, text: "and @plan.txt", files: [{ label: "plan.txt", path: plan }] });
+    const ownerToken = server.access.getOwnerToken();
+
+    // A guest's own mention: the same refusal as a path nobody named.
+    for (const path of [notes, join(work, "never-there.txt")]) {
+      const res = await fetchFile(s.id, path, g.token);
+      expect(res.status).toBe(404);
+      expect(await res.json()).toEqual({ reason: "missing" });
+    }
+    const ownerNamed = await fetchFile(s.id, plan, g.token);
+    expect(ownerNamed.status).toBe(200);
+    expect(await ownerNamed.text()).toBe("owner-named plan");
+    // The owner still opens what the guest mentioned.
+    expect(await (await fetchFile(s.id, notes, ownerToken)).text()).toBe("guest-named notes");
   });
 });
