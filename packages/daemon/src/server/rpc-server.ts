@@ -57,7 +57,17 @@ import { PushService } from "../push/push-service.ts";
 import { RemoteManager, type ListenerGrant, type ListenerKind } from "../remote/remote-manager.ts";
 import type { McpAddInput } from "../mcp/mcp-config.ts";
 import { handleAgentApi } from "./agent-api.ts";
-import { isWebSocketUpgrade, notFound, PwaAssets, serveMedia, serveSessionFile, withSecurityHeaders, type PwaSource } from "./web.ts";
+import {
+  isWebSocketUpgrade,
+  notFound,
+  PwaAssets,
+  serveMedia,
+  serveSessionFile,
+  withSecurityHeaders,
+  type PwaSource,
+  type SessionFileTranscript,
+} from "./web.ts";
+import { statTranscriptFiles } from "./file-stat.ts";
 
 interface ClientState {
   connId: string;
@@ -413,6 +423,17 @@ export class DaemonRpcServer implements UiCommandRouter {
     listener.server.stop(true);
   }
 
+  /** What a session's transcript names, for /files and `files.stat` (main session and subagents). */
+  private async fileTranscript(sessionId: string): Promise<SessionFileTranscript | null> {
+    const d = await this.engine.store.getSessionDetail(sessionId);
+    if (!d) return null;
+    return {
+      cwd: d.cwd,
+      sections: [...d.sections, ...d.subagents.flatMap((s) => s.sections)],
+      messages: [...d.messages, ...d.subagents.flatMap((s) => s.messages)],
+    };
+  }
+
   /** Who a bearer token belongs to, for /media. On the share gateway only invites to the shared session count. */
   private principalForToken(token: string, gateway: Gateway): Principal | null {
     const match = this.access.match(token);
@@ -488,17 +509,7 @@ export class DaemonRpcServer implements UiCommandRouter {
 
     if (url.pathname.startsWith("/files/")) {
       return serveSessionFile(req, url.pathname, {
-        source: {
-          transcript: async (sessionId) => {
-            const d = await this.engine.store.getSessionDetail(sessionId);
-            if (!d) return null;
-            return {
-              cwd: d.cwd,
-              sections: [...d.sections, ...d.subagents.flatMap((s) => s.sections)],
-              messages: [...d.messages, ...d.subagents.flatMap((s) => s.messages)],
-            };
-          },
-        },
+        source: { transcript: (sessionId) => this.fileTranscript(sessionId) },
         principal: this.principalForToken(bearerToken(req), gateway),
         onlySession,
         denyRoots: [this.home],
@@ -1508,6 +1519,11 @@ export class DaemonRpcServer implements UiCommandRouter {
           (params.limit as number | undefined) ?? 20,
         );
         return { files } satisfies FileSearchResult;
+      }
+      case "files.stat": {
+        const transcript = await this.fileTranscript(params.sessionId as string);
+        if (!transcript) throw new Error("Session not found.");
+        return statTranscriptFiles(transcript, params.paths as string[]);
       }
       case "skills.setEnabled":
         return this.engine.setSkillEnabled({

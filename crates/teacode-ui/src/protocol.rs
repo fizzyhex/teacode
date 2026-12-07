@@ -786,6 +786,32 @@ pub struct ContextUsage {
     pub updated_at: String,
 }
 
+/// One path of a `files.stat` answer (mirrors `FileStatEntrySchema`). The
+/// desktop checks its own disk; this is for completeness of the protocol.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FileStatEntry {
+    pub path: String,
+    #[serde(default)]
+    pub absolute_path: Option<String>,
+    pub exists: bool,
+    pub dir: bool,
+}
+
+/// `files.stat` (owner only): whether paths a transcript names are there,
+/// and the folders path chips read relative to (mirrors `FilesStatResultSchema`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FilesStatResult {
+    pub home: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub repo_root: Option<String>,
+    #[serde(default)]
+    pub entries: Vec<FileStatEntry>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionDetail {
