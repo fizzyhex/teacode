@@ -7,14 +7,16 @@ Shared vector frames for the animated terminal tile used in both the desktop GPU
 Each animation frame is an individual `24×24` SVG (`viewBox="0 0 24 24"`) drawn with `currentColor` and `fill-opacity` depth steps:
 
 - **Desktop (GPUI):** Fits the existing flipbook pattern in `crates/teacode-ui/src/icons.rs` (`flipbook_book_icon`). Embed the frames in `ALL_ICONS` with `include_bytes!("../assets/terminal/...")`, render via `svg().path(...).size(px(size_px)).text_color(colors::ACCENT_GREEN())`, and swap frame paths in `.with_animation(...)`. Vectors stay razor-sharp at 12px, 14px, 16px, 32px, and HiDPI scales without SMIL rasterization (`svg_anim.rs`) or overflow clipping.
-- **PWA:** `packages/pwa/build.ts` stitches `idle-*.svg` and `running-*.svg` into horizontal spritesheets (`/terminal/idle-sheet.svg` and `/terminal/running-sheet.svg`), replacing `currentColor` with `--accent-green` (`#34d399`), and animates them via GPU-composited `transform: translateX(...)` with CSS `steps(N, end)`.
+- **PWA:** `packages/pwa/build.ts` stitches `idle-*.svg` and `running-*.svg` into horizontal spritesheets (`/terminal/idle-sheet.svg` and `/terminal/running-sheet.svg`), replacing `currentColor` with `--accent-green` (`#34d399`), and crossfades stacked frame layers (background-position into the sheet) with an opacity-only CSS keyframe animation. No frame stepping.
 
 ## States & Timing
 
-| State | Files | Frame count | FPS | Frame duration | Loop duration | Reduced-motion frame |
-| --- | --- | ---: | ---: | ---: | ---: | --- |
-| **Idle** | `idle-0.svg` – `idle-1.svg` | 2 | **1.6 fps** | `625 ms` | `1250 ms` | `idle-0.svg` (cursor lit) |
-| **Running** | `running-0.svg` – `running-7.svg` | 8 | **6.0 fps** | `~167 ms` | `1333 ms` | `running-0.svg` (output lines visible) |
+Motion is a gentle crossfade, never a hard cut.
+
+| State | Files | Frames | Timing | Reduced-motion frame |
+| --- | --- | ---: | --- | --- |
+| **Idle** | `idle-0.svg`, `idle-1.svg` | 2 | `idle-0` stays; `idle-1` (dim cursor) crossfades in and back out, 2.4 s ease-in-out cycle | `idle-0.svg`, no animation |
+| **Running** | `running-0.svg` � `running-7.svg` | 8 | each frame holds ~1.2 s, then crossfades into the next over ~500 ms ease-in-out; 9.6 s loop | `running-2.svg`, no animation |
 
 Total asset count: **10 frames**.
 
@@ -63,9 +65,9 @@ pub fn terminal_sprite_icon(
             .into_any_element();
     }
     let loop_dur = if running {
-        Duration::from_millis(1333)
+        Duration::from_millis(9600)
     } else {
-        Duration::from_millis(1250)
+        Duration::from_millis(2400)
     };
     svg()
         .path(frames[0])
