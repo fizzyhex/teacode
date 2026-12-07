@@ -80,7 +80,7 @@ export async function buildPwa(): Promise<string> {
     scope: "/",
     display: "standalone",
     background_color: "#050505",
-    theme_color: "#050505",
+    theme_color: "#0a0a0a",
     icons: ICON_FILES.filter((i) => i.size !== "32x32").map((i) => ({
       src: `/icons/${i.dest}`,
       sizes: i.size,
@@ -100,7 +100,10 @@ export async function buildPwa(): Promise<string> {
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <meta name="theme-color" content="#050505" />
+    <meta name="theme-color" content="#0a0a0a" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="format-detection" content="telephone=no" />
+    <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="teacode" />

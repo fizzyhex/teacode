@@ -2,6 +2,7 @@ import { useState } from "preact/hooks";
 import type { ScheduleTrigger } from "../lib/protocol.ts";
 import { activeSession, models } from "../state/store.ts";
 import { Icon } from "./Icon.tsx";
+import { useEscape } from "./useDismiss.ts";
 
 type TriggerKind = ScheduleTrigger["kind"];
 
@@ -51,6 +52,7 @@ export function ScheduleModal({
   const [text, setText] = useState<string>(initialText ?? "");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  useEscape(true, onClose);
 
   const agentAliases = Array.from(
     new Set([
