@@ -411,6 +411,9 @@ export async function openSession(sessionId: string): Promise<void> {
   try {
     const detail = await rpc.call<SessionDetail>("session.get", { id: sessionId });
     activeSession.value = detail;
+    // Subscribing replays every approval still waiting in this session, so
+    // drop cards that may have been answered while we weren't listening.
+    permissions.value = permissions.value.filter((p) => p.sessionId !== sessionId);
     await rpc.call("session.subscribe", { id: sessionId });
     subscribedSessionId = sessionId;
   } catch (err) {

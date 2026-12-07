@@ -605,4 +605,53 @@ describe("approvals switch", () => {
     await sleep(50);
     expect(o.c.events.slice(before).some((e) => e.type.startsWith("permission."))).toBe(false);
   });
+
+  test("a waiting approval reaches clients that subscribe later, within what they may see", async () => {
+    const o = await hello(server.access.getOwnerToken());
+    await o.c.call("approvals.set", { enabled: true });
+    const a = await o.c.call<{ id: string }>("session.create", { title: "A", cwd: root });
+    const b = await o.c.call<{ id: string }>("session.create", { title: "B", cwd: root });
+    const broker = engine.registry.permissions;
+    const options = [
+      { optionId: "allow", name: "Allow", kind: "allow_once" as const },
+      { optionId: "deny", name: "Deny", kind: "reject_once" as const },
+    ];
+    const waiting = broker.ask({ sessionId: a.id, providerId: "mock", title: "Run ls", options });
+    await o.c.waitForEvent((e) => e.type === "permission.requested");
+
+    // A desktop client launched afterwards: subscribing replays the card.
+    const late = await hello(server.access.getOwnerToken());
+    await late.c.call("session.subscribe", { id: b.id });
+    await late.c.call("session.subscribe", { id: a.id });
+    const replayed = await late.c.waitForEvent((e) => e.type === "permission.requested");
+    expect(replayed.type === "permission.requested" && replayed.request.sessionId).toBe(a.id);
+
+    // The desktop app only calls session.get (it never subscribes): that replays too.
+    const desktop = await hello(server.access.getOwnerToken());
+    await desktop.c.call("session.get", { id: a.id });
+    await desktop.c.waitForEvent((e) => e.type === "permission.requested");
+
+    // A guest of session A (even a viewer) sees it, as with the live broadcast.
+    const { token: viewToken } = await o.c.call<{ token: string }>("invite.create", { sessionId: a.id, level: "view" });
+    const viewer = await hello(viewToken, "browser");
+    await viewer.c.call("session.subscribe", { id: a.id });
+    await viewer.c.waitForEvent((e) => e.type === "permission.requested");
+
+    // A guest of another session never does.
+    const { token: otherToken } = await o.c.call<{ token: string }>("invite.create", { sessionId: b.id, level: "drive" });
+    const other = await hello(otherToken, "browser");
+    await other.c.call("session.subscribe", { id: b.id });
+    await other.c.call("session.subscribe", { id: a.id }).catch(() => {});
+    await sleep(50);
+    expect(other.c.events.some((e) => e.type === "permission.requested")).toBe(false);
+
+    // Answered requests aren't replayed.
+    broker.respond(replayed.type === "permission.requested" ? replayed.request.requestId : "", "allow");
+    expect(await waiting).toBe("allow");
+    const again = await hello(server.access.getOwnerToken());
+    await again.c.call("session.get", { id: a.id });
+    await again.c.call("session.subscribe", { id: a.id });
+    await sleep(50);
+    expect(again.c.events.some((e) => e.type === "permission.requested")).toBe(false);
+  });
 });

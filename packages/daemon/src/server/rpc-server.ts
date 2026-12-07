@@ -471,6 +471,21 @@ export class DaemonRpcServer implements UiCommandRouter {
     if (lapsed && !this.sweeping) this.sweepExpired();
   }
 
+  /**
+   * A client that opens a session (session.get / session.subscribe) after an
+   * approval prompt was raised missed its `permission.requested` broadcast:
+   * send it every request of that session still waiting, to this client only
+   * and under the same visibility rules. Clients dedupe by requestId.
+   */
+  private replayPendingPermissions(ws: ServerWebSocket<ClientState>, sessionId: string): void {
+    const p = ws.data.principal;
+    if (p?.kind === "guest" && !this.inviteStillValid(p.id)) return;
+    for (const request of this.engine.registry.permissions.pending(sessionId)) {
+      const event: DaemonEvent = { type: "permission.requested", sessionId: request.sessionId, request };
+      if (this.eventVisibleTo(event, ws)) this.sendEvent(ws, event);
+    }
+  }
+
   private inviteStillValid(inviteId: string): boolean {
     const invite = this.access.getInvite(inviteId);
     return Boolean(invite && !this.access.isExpired(invite));
@@ -683,6 +698,9 @@ export class DaemonRpcServer implements UiCommandRouter {
       await this.requireAuthorship(ws, method, params, decision.ownItemsOnly);
       const result = await this.dispatchRpc(ws, method, params);
       this.send(ws, { jsonrpc: "2.0", id: req.id, result } satisfies RpcResponse);
+      if (method === "session.subscribe" || method === "session.get") {
+        this.replayPendingPermissions(ws, params.id as string);
+      }
     } catch (err: unknown) {
       if (err instanceof RpcFailure) {
         this.sendError(ws, req.id, err.code, err.message);
