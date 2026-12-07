@@ -305,6 +305,13 @@ export function applyDaemonEvent(state: SessionViewPatch, event: DaemonEvent): S
       return { ...state, session: { ...state.session, schedules } };
     }
 
+    case "compaction.finished": {
+      // The transcript's divider for it (see Transcript's CompactionBreak).
+      if (!state.session || state.session.id !== event.sessionId || !event.compaction) return state;
+      const compactions = upsertById(state.session.compactions ?? [], event.compaction);
+      return { ...state, session: { ...state.session, compactions } };
+    }
+
     case "permission.requested": {
       const exists = state.permissions.some((p) => p.requestId === event.request.requestId);
       const permissions = exists ? state.permissions : [...state.permissions, event.request];

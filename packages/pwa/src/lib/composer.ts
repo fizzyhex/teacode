@@ -114,8 +114,8 @@ export function insertToken(
 // Slash commands (mirrors crates/teacode-ui/src/app/commands.rs)
 // ---------------------------------------------------------------------------
 
-export type SlashCommandAction = "devices" | "mcp" | "schedule";
-export type SlashCommandIcon = "laptop" | "stack" | "clock";
+export type SlashCommandAction = "devices" | "mcp" | "schedule" | "compact";
+export type SlashCommandIcon = "laptop" | "stack" | "clock" | "arrows-in-simple";
 
 export interface SlashCommand {
   name: string;
@@ -123,6 +123,8 @@ export interface SlashCommand {
   icon: SlashCommandIcon;
   ownerOnly: boolean;
   requiresChat?: boolean;
+  /** Needs drive access to the session (owners always have it). */
+  requiresDrive?: boolean;
   action: SlashCommandAction;
 }
 
@@ -152,6 +154,14 @@ export const SLASH_COMMANDS: readonly SlashCommand[] = [
     requiresChat: true,
     action: "schedule",
   },
+  {
+    name: "compact",
+    description: "Summarise the context to free up space",
+    icon: "arrows-in-simple",
+    ownerOnly: false,
+    requiresDrive: true,
+    action: "compact",
+  },
 ];
 
 /**
@@ -160,18 +170,20 @@ export const SLASH_COMMANDS: readonly SlashCommand[] = [
  * Mirrors `filter_slash_commands` in `crates/teacode-ui/src/app/commands.rs`.
  */
 export function filterSlashCommands<
-  T extends Pick<SlashCommand, "name" | "description" | "ownerOnly" | "requiresChat"> = SlashCommand,
+  T extends Pick<SlashCommand, "name" | "description" | "ownerOnly" | "requiresChat" | "requiresDrive"> = SlashCommand,
 >(
   query: string,
   isOwner: boolean,
   canChat: boolean,
   commands: readonly T[] = SLASH_COMMANDS as unknown as readonly T[],
+  canDrive: boolean = isOwner,
 ): T[] {
   const q = query.trim().toLowerCase();
   const scored: Array<[number, number, T]> = [];
   commands.forEach((cmd, ix) => {
     if (cmd.ownerOnly && !isOwner) return;
     if (cmd.requiresChat && !canChat) return;
+    if (cmd.requiresDrive && !canDrive) return;
     if (!q) {
       scored.push([0, ix, cmd]);
       return;

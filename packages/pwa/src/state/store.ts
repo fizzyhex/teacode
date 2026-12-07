@@ -76,6 +76,7 @@ import {
   type StoredAuth,
 } from "../lib/storage.ts";
 import { applyDaemonEvent, turnKey, type StreamingThinking } from "./reducer.ts";
+import { applyContextEvent, compactionInProgress, contextUsage, loadContextUsage } from "./context.ts";
 
 // ---------------------------------------------------------------------------
 // Core signals
@@ -451,6 +452,7 @@ function handleDaemonEvent(event: DaemonEvent): void {
     return;
   }
 
+  applyContextEvent(event);
   const prevSessions = sessions.value;
   const next = applyDaemonEvent(
     {
@@ -1165,7 +1167,12 @@ export async function openSession(sessionId: string): Promise<void> {
   activeSubagentId.value = null;
   try {
     const detail = await rpc.call<SessionDetail>("session.get", { id: sessionId });
-    activeSession.value = detail;
+    batch(() => {
+      activeSession.value = detail;
+      contextUsage.value = null;
+      compactionInProgress.value = null;
+    });
+    void loadContextUsage(sessionId);
     markSessionViewed(sessionId, detail.updatedAt);
     if (canChat.value) void loadMacros(sessionId);
     // Subscribing replays every approval still waiting in this session, so
@@ -1188,6 +1195,8 @@ export function closeActiveSession(): void {
   activeSession.value = null;
   activeSubagentId.value = null;
   macros.value = [];
+  contextUsage.value = null;
+  compactionInProgress.value = null;
 }
 
 export async function loadMacros(sessionId: string): Promise<void> {

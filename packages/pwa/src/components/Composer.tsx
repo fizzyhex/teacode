@@ -78,6 +78,8 @@ import { ModelSheet } from "./ModelSheet.tsx";
 import { ProviderLogo } from "./ProviderLogo.tsx";
 import { ScheduleModal } from "./ScheduleModal.tsx";
 import { SendButton } from "./SendButton.tsx";
+import { ContextRing } from "./ContextRing.tsx";
+import { parseCompactCommand, runCompaction } from "../state/context.ts";
 import { useDismiss } from "./useDismiss.ts";
 
 interface PendingAttachment {
@@ -208,7 +210,7 @@ export function Composer() {
   // Build rows for the active picker.
   let rows: PickerRow[] = [];
   if (active?.kind === "slash") {
-    rows = filterSlashCommands(active.query, isOwner.value, canChat.value).map(
+    rows = filterSlashCommands(active.query, isOwner.value, canChat.value, undefined, canDrive.value).map(
       (command): PickerRow => ({ kind: "slash", command }),
     );
   } else if (active?.kind === "macro") {
@@ -401,7 +403,11 @@ export function Composer() {
       const stripped = stripSlashQuery(draft, active.start, active.end);
       setDismissedAt(null);
       setDraftAndCaret(stripped.text, stripped.cursor);
-      if (row.command.action === "schedule") {
+      if (row.command.action === "compact") {
+        // Whatever else the draft says is the instructions.
+        clearComposer();
+        void runCompaction(stripped.text);
+      } else if (row.command.action === "schedule") {
         setScheduleOpen(true);
       } else if (row.command.action === "devices") {
         openDevicesSheet();
@@ -517,6 +523,12 @@ export function Composer() {
 
   const handleSend = async (opts: { noFollowUp?: boolean } = {}) => {
     if (!canSend) return;
+    const compactInstructions = parseCompactCommand(draft);
+    if (compactInstructions !== null && canDrive.value && attachments.length === 0) {
+      clearComposer();
+      void runCompaction(compactInstructions);
+      return;
+    }
     setSending(true);
     try {
       const text = draft.trim();
@@ -986,6 +998,7 @@ export function Composer() {
           )}
 
           <div class="composer-actions">
+            <ContextRing />
             {busy && canDrive.value && (
               <button
                 type="button"

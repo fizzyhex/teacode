@@ -176,7 +176,8 @@ export class SessionCompactor {
       if (model && isNativeAgentTransport(model.transport)) return await this.compactVendor(opts, model);
       return await this.compactOwn(sessionId, model, "manual", opts.instructions);
     } catch (err) {
-      this.finished(sessionId, undefined, err instanceof Error ? err.message : String(err));
+      // The caller hears why from the RPC error; clients just end the in-progress divider.
+      this.finished(sessionId, undefined);
       throw err;
     } finally {
       this.running.delete(sessionId);
