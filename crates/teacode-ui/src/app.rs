@@ -8825,6 +8825,8 @@ impl TeaCodeApp {
                                             .flex_shrink_0()
                                             .text_size(px(10.5))
                                             .text_color(colors::TEXT_MUTED())
+                                            // The delete button takes its place on hover.
+                                            .group_hover(group_name.clone(), |st| st.opacity(0.0))
                                             .child(relative_time(&s.updated_at)),
                                     ),
                             )

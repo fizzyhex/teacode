@@ -1,6 +1,7 @@
 //! The status cluster at the right of each sidebar session row: a tight,
-//! overlapping stack of agent and terminal tiles (corner throbbers on the
-//! working ones, `+N` past three) and, left of it, the few contextual marks
+//! overlapping stack of agent and terminal tiles (corner throbbers on
+//! working agents, a streaming sprite on running terminals, `+N` past three)
+//! and, left of it, the few contextual marks
 //! that matter (approval, error, unread, scheduled, shared). Hovering it
 //! shows one line of detail beside the sidebar. Ported from the PWA's
 //! `SessionStatusCluster` / `lib/session-status.ts`.
@@ -259,15 +260,83 @@ pub(super) enum TerminalState {
     Running,
 }
 
-/// The glyph inside a terminal tile (12×12). The single place to swap in the
-/// animated terminal spritesheet (`assets/terminal/`, frames and fps per its
-/// README) for each state; for now both states draw the static icon.
-pub(super) fn terminal_glyph(state: TerminalState) -> AnyElement {
+const TERMINAL_IDLE_FRAMES: [&str; 2] = ["terminal/idle-0.svg", "terminal/idle-1.svg"];
+const TERMINAL_RUNNING_FRAMES: [&str; 8] = [
+    "terminal/running-0.svg",
+    "terminal/running-1.svg",
+    "terminal/running-2.svg",
+    "terminal/running-3.svg",
+    "terminal/running-4.svg",
+    "terminal/running-5.svg",
+    "terminal/running-6.svg",
+    "terminal/running-7.svg",
+];
+
+const GLYPH: f32 = 14.0;
+/// Idle: the cursor breathes idle-0 (lit) <-> idle-1 (dim) on this sine cycle.
+const IDLE_CYCLE: Duration = Duration::from_millis(2400);
+/// Running: each frame holds, then crossfades into the next.
+const RUN_HOLD_MS: f32 = 750.0;
+const RUN_FADE_MS: f32 = 500.0;
+/// Still frames under reduced motion (running stays distinct from idle).
+const IDLE_STILL: usize = 0;
+const RUN_STILL: usize = 2;
+
+/// One sprite frame at `alpha`, stacked in the glyph box.
+fn sprite_layer(path: &'static str, alpha: f32) -> HoverDiv {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size(px(GLYPH))
+        .opacity(alpha)
+        .child(svg().path(path).size(px(GLYPH)).text_color(colors::ACCENT_GREEN()))
+}
+
+/// The frames to draw at loop position `t` (0..1) and their opacities, which sum to 1.
+pub(super) fn terminal_frames(state: TerminalState, t: f32) -> [(usize, f32); 2] {
+    let ease = |x: f32| 0.5 - 0.5 * (x.clamp(0.0, 1.0) * std::f32::consts::PI).cos();
     match state {
-        TerminalState::Idle | TerminalState::Running => {
-            icon(Icon::Terminal, 12.0, colors::ACCENT_GREEN()).into_any_element()
+        TerminalState::Idle => {
+            let dim = 0.5 - 0.5 * (t * TAU).cos();
+            [(0, 1.0 - dim), (1, dim)]
+        }
+        TerminalState::Running => {
+            let n = TERMINAL_RUNNING_FRAMES.len();
+            let slot = RUN_HOLD_MS + RUN_FADE_MS;
+            let ms = t.clamp(0.0, 1.0) * slot * n as f32;
+            let i = ((ms / slot) as usize).min(n - 1);
+            let fade = ease((ms - i as f32 * slot - RUN_HOLD_MS) / RUN_FADE_MS);
+            [(i, 1.0 - fade), ((i + 1) % n, fade)]
         }
     }
+}
+
+/// The glyph inside a terminal tile: the terminal sprite (`assets/terminal/`)
+/// at 14px in ACCENT_GREEN, moving gently: idle crossfades its cursor between
+/// lit and dim on a 2.4s sine; running holds each output frame, then
+/// crossfades into the next (8 frames, ~10s loop). Running terminals carry no
+/// corner throbber; the sprite says it. Reduced motion holds a still frame
+/// per state. The one place terminal artwork is chosen.
+pub(super) fn terminal_glyph(id: SharedString, state: TerminalState) -> AnyElement {
+    let (frames, still): (&'static [&'static str], usize) = match state {
+        TerminalState::Idle => (&TERMINAL_IDLE_FRAMES, IDLE_STILL),
+        TerminalState::Running => (&TERMINAL_RUNNING_FRAMES, RUN_STILL),
+    };
+    let glyph = div().relative().flex_shrink_0().size(px(GLYPH));
+    if crate::theme::reduce_motion() {
+        return glyph.child(sprite_layer(frames[still], 1.0)).into_any_element();
+    }
+    let cycle = match state {
+        TerminalState::Idle => IDLE_CYCLE,
+        TerminalState::Running => Duration::from_millis(((RUN_HOLD_MS + RUN_FADE_MS) * frames.len() as f32) as u64),
+    };
+    glyph
+        .with_animation(id, Animation::new(cycle).repeat(), move |el, t| {
+            let [(a, wa), (b, wb)] = terminal_frames(state, t);
+            el.child(sprite_layer(frames[a], wa)).when(wb > 0.0, |d| d.child(sprite_layer(frames[b], wb)))
+        })
+        .into_any_element()
 }
 
 // ---- Rendering -------------------------------------------------------------------
@@ -398,7 +467,7 @@ impl TeaCodeApp {
             let state = if slot.working { TerminalState::Running } else { TerminalState::Idle };
             tile.bg(mix(colors::BG_ELEVATED(), colors::ACCENT_GREEN(), 0.14))
                 .border_color(tint(colors::ACCENT_GREEN(), 0.32))
-                .child(terminal_glyph(state))
+                .child(terminal_glyph(SharedString::from(format!("sstat-term-{key}")), state))
         } else {
             let mark = match slot.provider.as_deref() {
                 Some(p) if self.provider_has_logo(p) => self.provider_logo(p, 13.0),
@@ -411,7 +480,8 @@ impl TeaCodeApp {
             };
             tile.bg(colors::BG_ELEVATED()).border_color(colors::BORDER_SUBTLE()).child(mark)
         };
-        if slot.working {
+        // Terminals say "running" with their streaming sprite instead.
+        if slot.working && !terminal {
             tile = tile.child(throbber(SharedString::from(format!("sstat-spin-{key}")), brand, row));
         }
         cutout(row, TILE_RADIUS, tile)
@@ -587,6 +657,25 @@ mod tests {
         assert_eq!(v.visible[0].provider.as_deref(), Some("openai"));
         assert!(v.visible[0].working);
         assert_eq!(v.tooltip, "GPT-5 & 1 subagent are working");
+    }
+
+    #[test]
+    fn terminal_frames_crossfade_without_hard_cuts() {
+        let weight = |fs: [(usize, f32); 2], i: usize| fs.iter().filter(|x| x.0 == i).map(|x| x.1).sum::<f32>();
+        for state in [TerminalState::Idle, TerminalState::Running] {
+            let mut prev: Option<[(usize, f32); 2]> = None;
+            for k in 0..=2000 {
+                let f = terminal_frames(state, k as f32 / 2000.0);
+                assert!((f[0].1 + f[1].1 - 1.0).abs() < 1e-4, "opacities sum to 1");
+                if let Some(p) = prev {
+                    for i in 0..TERMINAL_RUNNING_FRAMES.len() {
+                        assert!((weight(f, i) - weight(p, i)).abs() < 0.05, "{state:?} jumps at {k}");
+                    }
+                }
+                prev = Some(f);
+            }
+        }
+        assert_eq!(terminal_frames(TerminalState::Running, 0.0), [(0, 1.0), (1, 0.0)]);
     }
 
     #[test]
