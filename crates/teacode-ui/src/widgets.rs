@@ -3,8 +3,9 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
-    canvas, fill, point, px, size, AnyElement, AnyView, App, AppContext, Bounds, Context,
+    canvas, fill, point, px, size, AnyElement, AnyView, App, AppContext, Bounds, ClickEvent, Context,
     CursorStyle, DispatchPhase, Div, ElementId, HitboxBehavior, Hsla, InteractiveElement,
     Interactivity, IntoElement, ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Stateful,
@@ -57,6 +58,52 @@ pub fn tooltip(
         let text = text.clone();
         cx.new(|_| Tooltip { text, hint: hint.map(SharedString::from) }).into()
     }
+}
+
+/// Compact inline toggle switch (28×16 track, 12px knob) used in picker rows.
+/// Stops mouse-down and click propagation when interactive so toggling does not
+/// activate or close the enclosing row.
+pub fn toggle_switch(
+    id: impl Into<ElementId>,
+    on: bool,
+    live: bool,
+    tooltip_text: Option<&'static str>,
+    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> StatefulHoverDiv {
+    let track_bg = if on {
+        colors::ACCENT_PURPLE()
+    } else {
+        colors::BORDER_STRONG()
+    };
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .w(px(28.))
+        .h(px(16.))
+        .p(px(2.))
+        .rounded(px(999.))
+        .bg(track_bg)
+        .flex()
+        .items_center()
+        .when(on, |s| s.justify_end())
+        .when(!on, |s| s.justify_start())
+        .when(live, |d| {
+            d.cursor_pointer()
+                .when_some(tooltip_text, |d, tip| d.tooltip(tooltip(tip, None)))
+                .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |ev, window, cx| {
+                    cx.stop_propagation();
+                    on_toggle(ev, window, cx);
+                })
+        })
+        .child(
+            div()
+                .size(px(12.))
+                .rounded(px(999.))
+                .bg(colors::TEXT_PRIMARY()),
+        )
 }
 
 /// Places a drag preview relative to the pointer, independent of the source.

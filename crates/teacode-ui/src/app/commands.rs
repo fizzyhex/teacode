@@ -1,4 +1,4 @@
-//! Client-side slash commands (`/ts-serve`, `/ts-share`, `/devices`, `/schedule`)
+//! Client-side slash commands (`/ts-serve`, `/ts-share`, `/devices`, `/approvals`, `/schedule`)
 //! and the command picker popover anchored to the composer.
 
 use super::*;
@@ -10,6 +10,7 @@ pub(super) enum SlashCommandAction {
     TsServe,
     TsShare,
     Devices,
+    Approvals,
     Schedule,
 }
 
@@ -43,6 +44,13 @@ pub(super) const SLASH_COMMANDS: &[SlashCommand] = &[
         icon: Icon::DeviceMobile,
         owner_only: true,
         action: SlashCommandAction::Devices,
+    },
+    SlashCommand {
+        name: "approvals",
+        description: "Ask before agents run tools",
+        icon: Icon::ShieldCheck,
+        owner_only: true,
+        action: SlashCommandAction::Approvals,
     },
     SlashCommand {
         name: "schedule",
@@ -169,6 +177,10 @@ impl TeaCodeApp {
             SlashCommandAction::Devices => {
                 self.open_devices_sheet(cx);
             }
+            SlashCommandAction::Approvals => {
+                let next = !self.approvals_enabled;
+                self.set_approvals_enabled(next, cx);
+            }
             SlashCommandAction::Schedule => {
                 self.open_schedule_popover_for_draft(Some(picker.anchor), window, cx);
             }
@@ -259,6 +271,18 @@ impl TeaCodeApp {
                                     .child(cmd.description),
                             ),
                     )
+                    .when(cmd.action == SlashCommandAction::Approvals, |d| {
+                        let enabled = self.approvals_enabled;
+                        d.child(toggle_switch(
+                            SharedString::from(format!("{id_pfx}-approvals-toggle")),
+                            enabled,
+                            live,
+                            None,
+                            cx.listener(move |this, _ev, _w, cx| {
+                                this.set_approvals_enabled(!enabled, cx);
+                            }),
+                        ))
+                    })
                     .into_any_element()
             })
             .collect();
@@ -318,7 +342,7 @@ impl TeaCodeApp {
                         .child(
                             div()
                                 .py(px(4.))
-                                .max_h(px(260.))
+                                .max_h(px(320.))
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.))
@@ -338,7 +362,7 @@ mod tests {
     fn owner_sees_all_commands_and_guest_sees_only_non_owner() {
         let owner_all = filter_slash_commands("", true, true);
         let names: Vec<&str> = owner_all.iter().map(|c| c.name).collect();
-        assert_eq!(names, vec!["ts-serve", "ts-share", "devices", "schedule"]);
+        assert_eq!(names, vec!["ts-serve", "ts-share", "devices", "approvals", "schedule"]);
 
         let guest_chat = filter_slash_commands("", false, true);
         let guest_names: Vec<&str> = guest_chat.iter().map(|c| c.name).collect();
@@ -349,10 +373,25 @@ mod tests {
     }
 
     #[test]
+    fn approvals_command_filters_for_owner_and_stays_hidden_for_guests() {
+        let by_prefix = filter_slash_commands("app", true, true);
+        assert_eq!(by_prefix.len(), 1);
+        assert_eq!(by_prefix[0].action, SlashCommandAction::Approvals);
+        assert!(by_prefix[0].owner_only);
+
+        let by_desc = filter_slash_commands("tools", true, true);
+        assert_eq!(by_desc.len(), 1);
+        assert_eq!(by_desc[0].action, SlashCommandAction::Approvals);
+
+        assert!(filter_slash_commands("approvals", false, true).is_empty());
+        assert!(filter_slash_commands("approvals", false, false).is_empty());
+    }
+
+    #[test]
     fn slash_command_filter_matches_prefix_and_returns_empty_for_unknown() {
         let ts = filter_slash_commands("ts", true, true);
         let names: Vec<&str> = ts.iter().map(|c| c.name).collect();
-        assert_eq!(names, vec!["ts-serve", "ts-share"]);
+        assert_eq!(names, vec!["ts-serve", "ts-share", "approvals"]);
 
         let dev = filter_slash_commands("dev", true, true);
         assert_eq!(dev.len(), 1);

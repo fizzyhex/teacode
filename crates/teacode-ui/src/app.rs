@@ -67,7 +67,7 @@ use crate::util::{
     PickerEntry,
 };
 use crate::visual::{format_chart_value, resolve_visual_spec, InlineVisual};
-use crate::widgets::{div, drag_anchored, scrollbar, smooth_scroll, tooltip, ChatScroll, ScrollbarState, SmoothScroll, StatefulHoverDiv};
+use crate::widgets::{div, drag_anchored, scrollbar, smooth_scroll, toggle_switch, tooltip, ChatScroll, ScrollbarState, SmoothScroll, StatefulHoverDiv};
 
 /// `session_details`, for writing. Every change bumps `details_rev`, which
 /// tells the conversation models (see `conv_model`) to rebuild. A macro, not
@@ -681,6 +681,7 @@ pub struct TeaCodeApp {
     connected: bool,
     principal: Option<Principal>,
     daemon_host: Option<String>,
+    approvals_enabled: bool,
     auth_error: Option<String>,
     status_error: Option<String>,
     toasts: Vec<Toast>,
@@ -997,6 +998,7 @@ impl TeaCodeApp {
             connected: false,
             principal: None,
             daemon_host: None,
+            approvals_enabled: false,
             auth_error: None,
             status_error: None,
             toasts: Vec::new(),
@@ -1613,6 +1615,7 @@ impl TeaCodeApp {
             RpcInbox::Authenticated(res) => {
                 self.principal = Some(res.principal);
                 self.daemon_host = Some(res.host);
+                self.approvals_enabled = res.approvals;
                 self.auth_error = None;
             }
             RpcInbox::AuthFailed(hint) => {
@@ -1684,6 +1687,11 @@ impl TeaCodeApp {
                     "macros.list" | "skills.setEnabled" => {
                         if let Ok(macros) = serde_json::from_value::<Vec<MacroInfo>>(val) {
                             self.apply_macros_update(macros, cx);
+                        }
+                    }
+                    "approvals.set" => {
+                        if let Some(enabled) = val.get("enabled").and_then(|v| v.as_bool()) {
+                            self.approvals_enabled = enabled;
                         }
                     }
                     "session.list" => {
@@ -2385,6 +2393,9 @@ impl TeaCodeApp {
             }
             DaemonEvent::RemoteUpdated { status } => {
                 self.apply_remote_status(status);
+            }
+            DaemonEvent::ApprovalsUpdated { enabled } => {
+                self.approvals_enabled = enabled;
             }
             DaemonEvent::InvitesUpdated { invites } => {
                 self.remote_ui.invites = invites;
@@ -3089,6 +3100,12 @@ impl TeaCodeApp {
             "skills.setEnabled",
             serde_json::Value::Object(params),
         );
+        cx.notify();
+    }
+
+    pub(super) fn set_approvals_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.approvals_enabled = enabled;
+        self.client.call("approvals.set", "approvals.set", json!({ "enabled": enabled }));
         cx.notify();
     }
 
@@ -10406,49 +10423,20 @@ impl TeaCodeApp {
                             ),
                     )
                     .when(is_skill, |d| {
-                        let track_bg = if is_enabled {
-                            colors::ACCENT_PURPLE()
+                        let tip = if is_enabled {
+                            "Auto-discovery ON (click to hide from agent; still callable via $skill)"
                         } else {
-                            colors::BORDER_STRONG()
+                            "Auto-discovery OFF (click to enable for agent discovery)"
                         };
-                        d.child(
-                            div()
-                                .id(SharedString::from(format!("{id_pfx}-skill-toggle-{}", m.id)))
-                                .flex_shrink_0()
-                                .w(px(28.))
-                                .h(px(16.))
-                                .p(px(2.))
-                                .rounded(px(999.))
-                                .bg(track_bg)
-                                .flex()
-                                .items_center()
-                                .when(is_enabled, |s| s.justify_end())
-                                .when(!is_enabled, |s| s.justify_start())
-                                .when(live, |d| {
-                                    d.cursor_pointer()
-                                        .tooltip(tooltip(
-                                            if is_enabled {
-                                                "Auto-discovery ON (click to hide from agent; still callable via $skill)"
-                                            } else {
-                                                "Auto-discovery OFF (click to enable for agent discovery)"
-                                            },
-                                            None,
-                                        ))
-                                        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                            cx.stop_propagation();
-                                            this.toggle_skill_enabled(&toggle_id, !is_enabled, cx);
-                                        }))
-                                })
-                                .child(
-                                    div()
-                                        .size(px(12.))
-                                        .rounded(px(999.))
-                                        .bg(colors::TEXT_PRIMARY()),
-                                ),
-                        )
+                        d.child(toggle_switch(
+                            SharedString::from(format!("{id_pfx}-skill-toggle-{}", m.id)),
+                            is_enabled,
+                            live,
+                            Some(tip),
+                            cx.listener(move |this, _ev, _w, cx| {
+                                this.toggle_skill_enabled(&toggle_id, !is_enabled, cx);
+                            }),
+                        ))
                     })
                     .into_any_element()
             })
