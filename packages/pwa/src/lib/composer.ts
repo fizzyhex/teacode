@@ -106,6 +106,22 @@ export function mentionTokens(
   return out;
 }
 
+export type TextPart = { text: string; kind: "text" | "agent" | "file" };
+
+/** Split a sent message into plain text and `@agent` / `@file` tokens, for highlighting. */
+export function splitMentions(text: string, agentAliases: string[], fileLabels: string[]): TextPart[] {
+  const files = new Set(fileLabels.map((l) => l.toLowerCase()));
+  const parts: TextPart[] = [];
+  let at = 0;
+  for (const t of mentionTokens(text, [...agentAliases, ...fileLabels])) {
+    if (t.start > at) parts.push({ text: text.slice(at, t.start), kind: "text" });
+    parts.push({ text: text.slice(t.start, t.end), kind: files.has(t.alias.toLowerCase()) ? "file" : "agent" });
+    at = t.end;
+  }
+  if (at < text.length) parts.push({ text: text.slice(at), kind: "text" });
+  return parts;
+}
+
 /** Whether `@label` stands as a whole token in `text` (the daemon's rule, see withFilePaths). */
 export function hasFileToken(text: string, label: string): boolean {
   const escaped = `@${label}`.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

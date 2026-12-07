@@ -11,6 +11,7 @@ import {
   modelForMention,
   presentFiles,
   searchModels,
+  splitMentions,
 } from "../src/lib/composer.ts";
 import type { ModelInfo } from "../src/lib/protocol.ts";
 
@@ -111,5 +112,19 @@ describe("file mentions", () => {
     expect(hasFileToken("x@plan.md", "plan.md")).toBe(false);
     expect(hasFileToken("@plan.mdx", "plan.md")).toBe(false);
     expect(presentFiles("Read @plan.md please", files)).toEqual([files[0]!]);
+  });
+});
+
+describe("sent message highlighting", () => {
+  test("splits agent and file tokens out of the text", () => {
+    expect(splitMentions("@Claude read @plan.md now", ["Claude"], ["plan.md"])).toEqual([
+      { text: "@Claude", kind: "agent" },
+      { text: " read ", kind: "text" },
+      { text: "@plan.md", kind: "file" },
+      { text: " now", kind: "text" },
+    ]);
+    expect(splitMentions("mail me@Claude.dev", ["Claude"], [])).toEqual([
+      { text: "mail me@Claude.dev", kind: "text" },
+    ]);
   });
 });
