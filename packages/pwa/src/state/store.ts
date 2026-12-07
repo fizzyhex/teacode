@@ -240,7 +240,13 @@ function handleDaemonEvent(event: DaemonEvent): void {
     principal.value = event.principal;
     const lvl = event.principal.level;
     if (lvl) {
-      showToast(`Access level changed to ${lvl}`);
+      showToast(
+        lvl === "view"
+          ? "You can now view this session."
+          : lvl === "chat"
+            ? "You can now chat in this session."
+            : "You can now drive this session.",
+      );
     }
     return;
   }

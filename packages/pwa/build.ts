@@ -125,5 +125,5 @@ export async function buildPwa(): Promise<string> {
 
 if (import.meta.main) {
   const out = await buildPwa();
-  console.log(`Built TeaCode PWA to ${out}`);
+  console.log(`Built teacode PWA to ${out}`);
 }
