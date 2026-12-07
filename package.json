@@ -8,6 +8,7 @@
     "dev:daemon": "bun run --watch packages/daemon/src/index.ts",
     "daemon": "bun run packages/daemon/src/index.ts",
     "cli": "bun run packages/cli/src/index.ts",
+    "build:pwa": "bun run packages/pwa/build.ts",
     "test": "bun test",
     "typecheck": "tsc --noEmit"
   },

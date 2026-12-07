@@ -1,0 +1,126 @@
+import { cp, mkdir, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
+
+const PWA_DIR = import.meta.dir;
+const REPO_ROOT = path.resolve(PWA_DIR, "..", "..");
+const DIST_DIR = path.resolve(PWA_DIR, "dist");
+const ICON_SRC_DIR = path.resolve(REPO_ROOT, "assets", "icon");
+
+const ICON_FILES: Array<{ src: string; dest: string; size: string }> = [
+  { src: "teacode-icon-32.png", dest: "icon-32.png", size: "32x32" },
+  { src: "teacode-icon-128.png", dest: "icon-128.png", size: "128x128" },
+  { src: "teacode-icon-256.png", dest: "icon-256.png", size: "256x256" },
+  { src: "teacode-icon-512.png", dest: "icon-512.png", size: "512x512" },
+];
+
+export async function buildPwa(): Promise<string> {
+  await rm(DIST_DIR, { recursive: true, force: true });
+  await mkdir(path.join(DIST_DIR, "assets"), { recursive: true });
+  await mkdir(path.join(DIST_DIR, "icons"), { recursive: true });
+
+  const appBuild = await Bun.build({
+    entrypoints: [path.join(PWA_DIR, "src", "main.tsx")],
+    outdir: DIST_DIR,
+    target: "browser",
+    format: "esm",
+    minify: true,
+    splitting: false,
+    naming: {
+      entry: "assets/[name]-[hash].[ext]",
+      chunk: "assets/[name]-[hash].[ext]",
+      asset: "assets/[name]-[hash].[ext]",
+    },
+  });
+
+  if (!appBuild.success) {
+    const details = appBuild.logs.map((l) => l.message).join("\n");
+    throw new Error(`PWA app build failed:\n${details}`);
+  }
+
+  const swBuild = await Bun.build({
+    entrypoints: [path.join(PWA_DIR, "src", "sw.ts")],
+    outdir: DIST_DIR,
+    target: "browser",
+    format: "esm",
+    minify: true,
+    naming: {
+      entry: "sw.js",
+    },
+  });
+
+  if (!swBuild.success) {
+    const details = swBuild.logs.map((l) => l.message).join("\n");
+    throw new Error(`PWA service worker build failed:\n${details}`);
+  }
+
+  let jsAsset: string | null = null;
+  let cssAsset: string | null = null;
+  for (const output of appBuild.outputs) {
+    const rel = path.relative(DIST_DIR, output.path).replaceAll("\\", "/");
+    if (rel.endsWith(".js") && output.kind === "entry-point") {
+      jsAsset = `/${rel}`;
+    } else if (rel.endsWith(".css")) {
+      cssAsset = `/${rel}`;
+    }
+  }
+
+  if (!jsAsset) {
+    throw new Error("PWA build did not emit an entry JS bundle.");
+  }
+
+  for (const icon of ICON_FILES) {
+    await cp(path.join(ICON_SRC_DIR, icon.src), path.join(DIST_DIR, "icons", icon.dest));
+  }
+
+  const manifest = {
+    name: "TeaCode",
+    short_name: "TeaCode",
+    description: "TeaCode remote and guest client",
+    start_url: "/",
+    scope: "/",
+    display: "standalone",
+    background_color: "#050505",
+    theme_color: "#050505",
+    icons: ICON_FILES.filter((i) => i.size !== "32x32").map((i) => ({
+      src: `/icons/${i.dest}`,
+      sizes: i.size,
+      type: "image/png",
+      purpose: "any maskable",
+    })),
+  };
+  await writeFile(
+    path.join(DIST_DIR, "manifest.webmanifest"),
+    `${JSON.stringify(manifest, null, 2)}\n`,
+    "utf8",
+  );
+
+  const cssLink = cssAsset ? `\n    <link rel="stylesheet" href="${cssAsset}" />` : "";
+  const indexHtml = `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#050505" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="TeaCode" />
+    <title>TeaCode</title>
+    <link rel="icon" type="image/png" sizes="32x32" href="/icons/icon-32.png" />
+    <link rel="apple-touch-icon" sizes="256x256" href="/icons/icon-256.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />${cssLink}
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="${jsAsset}"></script>
+  </body>
+</html>
+`;
+  await writeFile(path.join(DIST_DIR, "index.html"), indexHtml, "utf8");
+
+  return DIST_DIR;
+}
+
+if (import.meta.main) {
+  const out = await buildPwa();
+  console.log(`Built TeaCode PWA to ${out}`);
+}

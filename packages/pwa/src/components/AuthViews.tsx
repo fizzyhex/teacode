@@ -1,0 +1,167 @@
+import { useEffect, useState } from "preact/hooks";
+import { defaultDeviceName, formatPairingCodeInput } from "../lib/format.ts";
+import { loadGuestName } from "../lib/storage.ts";
+import {
+  authError,
+  completeGuestInvite,
+  completePairing,
+  connectionStatus,
+  revokedReason,
+} from "../state/store.ts";
+import { Icon } from "./Icon.tsx";
+
+export function PairView({ initialCode = "" }: { initialCode?: string }) {
+  const [code, setCode] = useState(formatPairingCodeInput(initialCode));
+  const [deviceName, setDeviceName] = useState(defaultDeviceName());
+  const [busy, setBusy] = useState(false);
+  const [localError, setLocalError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialCode) {
+      setCode(formatPairingCodeInput(initialCode));
+    }
+  }, [initialCode]);
+
+  const errorText = localError || authError.value;
+
+  const handleSubmit = async (e: Event) => {
+    e.preventDefault();
+    setLocalError(null);
+    setBusy(true);
+    try {
+      await completePairing(code, deviceName);
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : "Could not pair this device.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div class="auth-screen">
+      <div class="auth-card">
+        <div class="auth-brand">
+          <Icon name="teacup-fill" class="auth-mark" />
+          <span class="auth-brand-name">TeaCode</span>
+        </div>
+
+        <h1 class="auth-title">{initialCode ? "Pair this device" : "Connect to TeaCode"}</h1>
+        <p class="auth-subtitle">
+          {initialCode
+            ? "Confirm a name for this device to pair it with your desktop."
+            : "Enter the pairing code shown in TeaCode on your desktop."}
+        </p>
+
+        {revokedReason.value && (
+          <div class="alert alert-amber" role="alert">
+            <Icon name="warning" />
+            <span>{revokedReason.value}</span>
+          </div>
+        )}
+
+        <form class="auth-form" onSubmit={handleSubmit}>
+          <label class="field">
+            <span class="field-label">Pairing code</span>
+            <input
+              type="text"
+              class="input input-mono"
+              value={code}
+              onInput={(e) => setCode(formatPairingCodeInput((e.target as HTMLInputElement).value))}
+              placeholder="XXXX-XXXX"
+              autocomplete="one-time-code"
+              autocapitalize="characters"
+              spellcheck={false}
+              maxLength={9}
+              required
+            />
+          </label>
+
+          <label class="field">
+            <span class="field-label">Device name</span>
+            <input
+              type="text"
+              class="input"
+              value={deviceName}
+              onInput={(e) => setDeviceName((e.target as HTMLInputElement).value)}
+              placeholder="My phone"
+              maxLength={64}
+              required
+            />
+          </label>
+
+          {errorText && (
+            <div class="alert alert-red" role="alert">
+              <Icon name="warning" />
+              <span>{errorText}</span>
+            </div>
+          )}
+
+          <button type="submit" class="btn btn-primary btn-full" disabled={busy}>
+            {busy ? "Pairing…" : "Pair device"}
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+export function InviteView({ token }: { token: string }) {
+  const [name, setName] = useState(loadGuestName());
+  const connecting = connectionStatus.value === "connecting";
+
+  const handleSubmit = (e: Event) => {
+    e.preventDefault();
+    completeGuestInvite(token, name);
+  };
+
+  return (
+    <div class="auth-screen">
+      <div class="auth-card">
+        <div class="auth-brand">
+          <Icon name="teacup-fill" class="auth-mark" />
+          <span class="auth-brand-name">TeaCode</span>
+        </div>
+
+        <h1 class="auth-title">Join shared session</h1>
+        <p class="auth-subtitle">
+          Choose the name shown next to your messages in this session.
+        </p>
+
+        {revokedReason.value && (
+          <div class="alert alert-amber" role="alert">
+            <Icon name="warning" />
+            <span>{revokedReason.value}</span>
+          </div>
+        )}
+
+        <form class="auth-form" onSubmit={handleSubmit}>
+          <label class="field">
+            <span class="field-label">Your name</span>
+            <input
+              type="text"
+              class="input"
+              value={name}
+              onInput={(e) => setName((e.target as HTMLInputElement).value)}
+              placeholder="Alex"
+              maxLength={64}
+              autocomplete="name"
+              required
+              autoFocus
+            />
+          </label>
+
+          {authError.value && (
+            <div class="alert alert-red" role="alert">
+              <Icon name="warning" />
+              <span>{authError.value}</span>
+            </div>
+          )}
+
+          <button type="submit" class="btn btn-primary btn-full" disabled={connecting}>
+            {connecting ? "Joining…" : "Join session"}
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+}

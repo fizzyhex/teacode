@@ -1,0 +1,234 @@
+import type { JSX } from "preact";
+
+export type IconName =
+  | "arrow-left"
+  | "arrow-down"
+  | "arrow-clockwise"
+  | "bell"
+  | "caret-down"
+  | "caret-up"
+  | "chat-circle"
+  | "check"
+  | "copy"
+  | "device-mobile"
+  | "folder"
+  | "magnifying-glass"
+  | "paper-plane-right-fill"
+  | "paperclip"
+  | "pause"
+  | "pencil-simple"
+  | "play-fill"
+  | "plus"
+  | "push-pin-fill"
+  | "shield-check"
+  | "sign-in"
+  | "sparkle"
+  | "stack"
+  | "stop-fill"
+  | "teacup-fill"
+  | "terminal"
+  | "trash"
+  | "warning"
+  | "x";
+
+interface IconProps {
+  name: IconName;
+  class?: string;
+}
+
+/**
+ * Phosphor icons matching `crates/teacode-ui/assets/icons/*.svg`.
+ * Rendered as pure SVG elements so they inherit `currentColor` and require no inline styles.
+ */
+export function Icon({ name, class: className }: IconProps): JSX.Element {
+  const cls = className ? `icon ${className}` : "icon";
+
+  switch (name) {
+    case "arrow-left":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" aria-hidden="true">
+          <line x1="216" y1="128" x2="40" y2="128" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+          <polyline points="112 56 40 128 112 200" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+        </svg>
+      );
+    case "arrow-down":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">
+          <path d="M205.66,149.66l-72,72a8,8,0,0,1-11.32,0l-72-72a8,8,0,0,1,11.32-11.32L120,196.69V40a8,8,0,0,1,16,0V196.69l58.34-58.35a8,8,0,0,1,11.32,11.32Z" />
+        </svg>
+      );
+    case "arrow-clockwise":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" aria-hidden="true">
+          <polyline points="176 96 224 96 224 48" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+          <path d="M190.23,190.23a88,88,0,1,1,0-124.46L224,96" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+        </svg>
+      );
+    case "bell":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">
+          <path d="M221.8,175.94C216.25,166.38,208,139.33,208,104a80,80,0,1,0-160,0c0,35.34-8.26,62.38-13.81,71.94A16,16,0,0,0,48,200H88.81a40,40,0,0,0,78.38,0H208a16,16,0,0,0,13.8-24.06ZM128,216a24,24,0,0,1-22.62-16h45.24A24,24,0,0,1,128,216ZM48,184c7.7-13.24,16-43.92,16-80a64,64,0,1,1,128,0c0,36.05,8.28,66.73,16,80Z" />
+        </svg>
+      );
+    case "caret-down":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">
+          <path d="M213.66,101.66l-80,80a8,8,0,0,1-11.32,0l-80-80A8,8,0,0,1,53.66,90.34L128,164.69l74.34-74.35a8,8,0,0,1,11.32,11.32Z" />
+        </svg>
+      );
+    case "caret-up":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">
+          <path d="M213.66,165.66a8,8,0,0,1-11.32,0L128,91.31,53.66,165.66a8,8,0,0,1-11.32-11.32l80-80a8,8,0,0,1,11.32,0l80,80A8,8,0,0,1,213.66,165.66Z" />
+        </svg>
+      );
+    case "chat-circle":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">
+          <path d="M128,24A104,104,0,0,0,36.18,176.88L24.83,210.93a16,16,0,0,0,20.24,20.24l34.05-11.35A104,104,0,1,0,128,24Zm0,192a87.87,87.87,0,0,1-44.06-11.81,8,8,0,0,0-6.54-.67L40,216,52.47,178.6a8,8,0,0,0-.66-6.54A88,88,0,1,1,128,216Z" />
+        </svg>
+      );
+    case "check":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">
+          <path d="M229.66,77.66l-128,128a8,8,0,0,1-11.32,0l-56-56a8,8,0,0,1,11.32-11.32L96,188.69,218.34,66.34a8,8,0,0,1,11.32,11.32Z" />
+        </svg>
+      );
+    case "copy":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">
+          <path d="M216,32H88a8,8,0,0,0-8,8V80H40a8,8,0,0,0-8,8V216a8,8,0,0,0,8,8H168a8,8,0,0,0,8-8V176h40a8,8,0,0,0,8-8V40A8,8,0,0,0,216,32ZM160,208H48V96H160Zm48-48H176V88a8,8,0,0,0-8-8H96V48H208Z" />
+        </svg>
+      );
+    case "device-mobile":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" aria-hidden="true">
+          <rect x="64" y="24" width="128" height="208" rx="16" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+          <line x1="64" y1="56" x2="192" y2="56" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+          <line x1="64" y1="200" x2="192" y2="200" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+        </svg>
+      );
+    case "folder":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">
+          <path d="M216,72H131.31L104,44.69A15.86,15.86,0,0,0,92.69,40H40A16,16,0,0,0,24,56V200.62A15.4,15.4,0,0,0,39.38,216H216.89A15.13,15.13,0,0,0,232,200.89V88A16,16,0,0,0,216,72ZM40,56H92.69l16,16H40ZM216,200H40V88H216Z" />
+        </svg>
+      );
+    case "magnifying-glass":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">
+          <path d="M229.66,218.34l-50.07-50.06a88.11,88.11,0,1,0-11.31,11.31l50.06,50.07a8,8,0,0,0,11.32-11.32ZM40,112a72,72,0,1,1,72,72A72.08,72.08,0,0,1,40,112Z" />
+        </svg>
+      );
+    case "paper-plane-right-fill":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">
+          <path d="M240,127.89a16,16,0,0,1-8.18,14L63.9,237.9A16.15,16.15,0,0,1,56,240a16,16,0,0,1-15-21.33l27-79.95A4,4,0,0,1,71.72,136H144a8,8,0,0,0,8-8.53,8.19,8.19,0,0,0-8.26-7.47h-72a4,4,0,0,1-3.79-2.72l-27-79.94A16,16,0,0,1,63.84,18.07l168,95.89A16,16,0,0,1,240,127.89Z" />
+        </svg>
+      );
+    case "paperclip":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" aria-hidden="true">
+          <path d="M160,80,76.69,164.69a16,16,0,0,0,22.62,22.62L198.63,86.63a32,32,0,0,0-45.26-45.26L54.06,142.06a48,48,0,0,0,67.88,67.88L204,128" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+        </svg>
+      );
+    case "pause":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" aria-hidden="true">
+          <rect x="152" y="40" width="56" height="176" rx="8" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+          <rect x="48" y="40" width="56" height="176" rx="8" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+        </svg>
+      );
+    case "pencil-simple":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">
+          <path d="M227.31,73.37,182.63,28.68a16,16,0,0,0-22.63,0L36.69,152A15.86,15.86,0,0,0,32,163.31V208a16,16,0,0,0,16,16H92.69A15.86,15.86,0,0,0,104,219.31L227.31,96a16,16,0,0,0,0-22.63ZM92.69,208H48V163.31l88-88L180.69,120ZM192,108.68,147.31,64l24-24L216,84.68Z" />
+        </svg>
+      );
+    case "play-fill":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">
+          <path d="M240,128a15.74,15.74,0,0,1-7.6,13.51L88.32,229.65a16,16,0,0,1-16.2.3A15.86,15.86,0,0,1,64,216.13V39.87a15.86,15.86,0,0,1,8.12-13.82,16,16,0,0,1,16.2.3L232.4,114.49A15.74,15.74,0,0,1,240,128Z" />
+        </svg>
+      );
+    case "plus":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">
+          <path d="M224,128a8,8,0,0,1-8,8H136v80a8,8,0,0,1-16,0V136H40a8,8,0,0,1,0-16h80V40a8,8,0,0,1,16,0v80h80A8,8,0,0,1,224,128Z" />
+        </svg>
+      );
+    case "push-pin-fill":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">
+          <path d="M235.33,104l-53.47,53.65c4.56,12.67,6.45,33.89-13.19,60A15.93,15.93,0,0,1,157,224c-.38,0-.75,0-1.13,0a16,16,0,0,1-11.32-4.69L96.29,171,53.66,213.66a8,8,0,0,1-11.32-11.32L85,159.71l-48.3-48.3A16,16,0,0,1,38,87.63c25.42-20.51,49.75-16.48,60.4-13.14L152,20.7a16,16,0,0,1,22.63,0l60.69,60.68A16,16,0,0,1,235.33,104Z" />
+        </svg>
+      );
+    case "shield-check":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" aria-hidden="true">
+          <path d="M40,114.79V56a8,8,0,0,1,8-8H208a8,8,0,0,1,8,8v58.77c0,84.18-71.31,112.07-85.54,116.8a7.54,7.54,0,0,1-4.92,0C111.31,226.86,40,199,40,114.79Z" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+          <polyline points="88 136 112 160 168 104" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+        </svg>
+      );
+    case "sign-in":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" aria-hidden="true">
+          <polyline points="94 170 136 128 94 86" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+          <line x1="24" y1="128" x2="136" y2="128" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+          <path d="M136,40h56a8,8,0,0,1,8,8V208a8,8,0,0,1-8,8H136" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+        </svg>
+      );
+    case "sparkle":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">
+          <path d="M197.58,129.06,146,110l-19-51.62a15.92,15.92,0,0,0-29.88,0L78,110l-51.62,19a15.92,15.92,0,0,0,0,29.88L78,178l19,51.62a15.92,15.92,0,0,0,29.88,0L146,178l51.62-19a15.92,15.92,0,0,0,0-29.88ZM137,164.22a8,8,0,0,0-4.74,4.74L112,223.85,91.78,169A8,8,0,0,0,87,164.22L32.15,144,87,123.78A8,8,0,0,0,91.78,119L112,64.15,132.22,119a8,8,0,0,0,4.74,4.74L191.85,144ZM144,40a8,8,0,0,1,8-8h16V16a8,8,0,0,1,16,0V32h16a8,8,0,0,1,0,16H184V64a8,8,0,0,1-16,0V48H152A8,8,0,0,1,144,40ZM248,88a8,8,0,0,1-8,8h-8v8a8,8,0,0,1-16,0V96h-8a8,8,0,0,1,0-16h8V72a8,8,0,0,1,16,0v8h8A8,8,0,0,1,248,88Z" />
+        </svg>
+      );
+    case "stack":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" aria-hidden="true">
+          <polyline points="32 176 128 232 224 176" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+          <polyline points="32 128 128 184 224 128" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+          <polygon points="32 80 128 136 224 80 128 24 32 80" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+        </svg>
+      );
+    case "stop-fill":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">
+          <path d="M216,56V200a16,16,0,0,1-16,16H56a16,16,0,0,1-16-16V56A16,16,0,0,1,56,40H200A16,16,0,0,1,216,56Z" />
+        </svg>
+      );
+    case "teacup-fill":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">
+          <path fill-rule="evenodd" d="M46,68C48,114,56,154,64,180c4,34,32,48,64,48s60-14,64-48c8-26,16-66,18-112A82,38,0,0,0,46,68ZM68,70a60,20,0,1,1,120,0,60,20,0,1,1-120,0Z" />
+        </svg>
+      );
+    case "terminal":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">
+          <path d="M117.31,134l-72,64a8,8,0,1,1-10.63-12L100,128,34.69,70A8,8,0,1,1,45.32,58l72,64a8,8,0,0,1,0,12ZM216,184H120a8,8,0,0,0,0,16h96a8,8,0,0,0,0-16Z" />
+        </svg>
+      );
+    case "trash":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">
+          <path d="M216,48H176V40a24,24,0,0,0-24-24H104A24,24,0,0,0,80,40v8H40a8,8,0,0,0,0,16h8V208a16,16,0,0,0,16,16H192a16,16,0,0,0,16-16V64h8a8,8,0,0,0,0-16ZM96,40a8,8,0,0,1,8-8h48a8,8,0,0,1,8,8v8H96Zm96,168H64V64H192ZM112,104v64a8,8,0,0,1-16,0V104a8,8,0,0,1,16,0Zm48,0v64a8,8,0,0,1-16,0V104a8,8,0,0,1,16,0Z" />
+        </svg>
+      );
+    case "warning":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" aria-hidden="true">
+          <path d="M142.41,40.22l87.46,151.87C236,202.79,228.08,216,215.46,216H40.54C27.92,216,20,202.79,26.13,192.09L113.59,40.22C119.89,29.26,136.11,29.26,142.41,40.22Z" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+          <line x1="128" y1="144" x2="128" y2="104" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+          <circle cx="128" cy="180" r="12" fill="currentColor" />
+        </svg>
+      );
+    case "x":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">
+          <path d="M205.66,194.34a8,8,0,0,1-11.32,11.32L128,139.31,61.66,205.66a8,8,0,0,1-11.32-11.32L116.69,128,50.34,61.66A8,8,0,0,1,61.66,50.34L128,116.69l66.34-66.35a8,8,0,0,1,11.32,11.32L139.31,128Z" />
+        </svg>
+      );
+  }
+}
