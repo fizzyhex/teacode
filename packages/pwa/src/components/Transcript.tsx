@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from "preact/hooks";
-import { hasFileToken, splitMentions, uniqueAliases, usableModels } from "../lib/composer.ts";
+import { hasFileToken } from "../lib/composer.ts";
 import { formatClockTime } from "../lib/format.ts";
-import { renderMarkdown } from "../lib/markdown.ts";
 import { fetchAuthenticatedMedia } from "../lib/media.ts";
 import type {
   ChatSection,
@@ -15,13 +14,13 @@ import {
   editUnreadMessage,
   isAuthorOf,
   isCurrentTurnActive,
-  models,
   retractUnreadMessage,
   sendUnreadNow,
   storedAuth,
   toolOutputs,
 } from "../state/store.ts";
 import { Icon, type IconName } from "./Icon.tsx";
+import { FileChip, MarkdownBody, UserText } from "./MessageBody.tsx";
 
 /** SVG can carry script: shown only through <img> (which never runs it), never opened as a page. */
 function isSvgPath(rawPath: string): boolean {
@@ -138,11 +137,6 @@ function UserMessageBubble({
   const showAuthor =
     message.author && !mine && (message.author.kind === "guest" || message.sender !== "parent");
   const files = message.files ?? [];
-  const agentAliases = useMemo(() => uniqueAliases(usableModels(models.value)), [models.value]);
-  const parts = useMemo(
-    () => splitMentions(message.text, agentAliases, files.map((f) => f.label)),
-    [message.text, agentAliases, message.files],
-  );
   // Files are highlighted where the text names them; list only any it doesn't.
   const unnamedFiles = files.filter((f) => !hasFileToken(message.text, f.label));
 
@@ -211,17 +205,7 @@ function UserMessageBubble({
             </div>
           </div>
         ) : (
-          <p class="msg-user-text">
-            {parts.map((p, i) =>
-              p.kind === "text" ? (
-                p.text
-              ) : (
-                <span key={i} class={p.kind === "agent" ? "mention mention-agent" : "mention mention-file"}>
-                  {p.text}
-                </span>
-              ),
-            )}
-          </p>
+          <UserText sessionId={sessionId} message={message} />
         )}
 
         {message.attachments && message.attachments.length > 0 && (
@@ -231,9 +215,7 @@ function UserMessageBubble({
         {unnamedFiles.length > 0 && (
           <div class="file-refs">
             {unnamedFiles.map((f) => (
-              <span key={f.path} class="chip">
-                {f.label}
-              </span>
+              <FileChip key={f.path} sessionId={sessionId} file={f} />
             ))}
           </div>
         )}
@@ -286,9 +268,7 @@ function UserMessageBubble({
   );
 }
 
-function AssistantSectionView({ section }: { section: ChatSection }) {
-  const html = useMemo(() => renderMarkdown(section.content), [section.content]);
-
+function AssistantSectionView({ sessionId, section }: { sessionId: string; section: ChatSection }) {
   return (
     <article class="msg-row msg-row-assistant" aria-label="Assistant response">
       {section.pinned && (
@@ -297,7 +277,7 @@ function AssistantSectionView({ section }: { section: ChatSection }) {
           <span>Pinned</span>
         </div>
       )}
-      <div class="md-body" dangerouslySetInnerHTML={{ __html: html }} />
+      <MarkdownBody sessionId={sessionId} section={section} />
     </article>
   );
 }
@@ -476,7 +456,7 @@ export function Transcript({
           );
         }
         if (item.kind === "section") {
-          return <AssistantSectionView key={`s-${item.data.id}`} section={item.data} />;
+          return <AssistantSectionView key={`s-${item.data.id}`} sessionId={sessionId} section={item.data} />;
         }
         return <ToolRunRow key={`t-${item.data.id}`} sessionId={sessionId} tool={item.data} />;
       })}

@@ -41,7 +41,7 @@ import { teacodeHome } from "../models/native/common.ts";
 import { PushService } from "../push/push-service.ts";
 import { RemoteManager, type ListenerGrant, type ListenerKind } from "../remote/remote-manager.ts";
 import { handleAgentApi } from "./agent-api.ts";
-import { isWebSocketUpgrade, notFound, PwaAssets, serveMedia, withSecurityHeaders, type PwaSource } from "./web.ts";
+import { isWebSocketUpgrade, notFound, PwaAssets, serveMedia, serveSessionFile, withSecurityHeaders, type PwaSource } from "./web.ts";
 
 interface ClientState {
   connId: string;
@@ -375,6 +375,25 @@ export class DaemonRpcServer implements UiCommandRouter {
         paths: this.engine.store.paths,
         principal: this.principalForToken(bearerToken(req), gateway),
         onlySession,
+      });
+    }
+
+    if (url.pathname.startsWith("/files/")) {
+      return serveSessionFile(req, url.pathname, {
+        source: {
+          transcript: async (sessionId) => {
+            const d = await this.engine.store.getSessionDetail(sessionId);
+            if (!d) return null;
+            return {
+              cwd: d.cwd,
+              sections: [...d.sections, ...d.subagents.flatMap((s) => s.sections)],
+              messages: [...d.messages, ...d.subagents.flatMap((s) => s.messages)],
+            };
+          },
+        },
+        principal: this.principalForToken(bearerToken(req), gateway),
+        onlySession,
+        denyRoots: [this.home],
       });
     }
 

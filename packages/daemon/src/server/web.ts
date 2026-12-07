@@ -1,8 +1,10 @@
-import { existsSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Principal } from "@teacode/protocol";
-import { getSessionChatDir, getSessionTmpDir, isSafeId, type StoragePaths } from "../storage/paths.ts";
+import { fileLinkPath, fileRefId, isAbsoluteFilePath, referencedFilePaths } from "@teacode/protocol/file-links";
+import { getSessionChatDir, getSessionTmpDir, isSafeId, resolveCwd, type StoragePaths } from "../storage/paths.ts";
 
 /** The phone app's Content-Security-Policy: same origin only, no inline code. */
 export const CONTENT_SECURITY_POLICY = [
@@ -305,4 +307,156 @@ export function serveMedia(
       "Content-Security-Policy": `${CONTENT_SECURITY_POLICY}; sandbox`,
     },
   });
+}
+
+// ---------------------------------------------------------------------------
+// Files a session's transcript links to
+// ---------------------------------------------------------------------------
+
+/** Biggest linked file the daemon hands out. */
+export const SESSION_FILE_MAX_BYTES = 50 * 1024 * 1024;
+
+/** Shown in place (an <img>, <video>, <audio>); everything else is a download. */
+const INLINE_FILE_TYPES: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".bmp": "image/bmp",
+  ".avif": "image/avif",
+  ".ico": "image/x-icon",
+  // SVG can carry script: plain text, re-typed by the app for an <img> only.
+  ".svg": "text/plain; charset=utf-8",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".mov": "video/quicktime",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".ogg": "audio/ogg",
+  ".m4a": "audio/mp4",
+};
+
+/** Never handed out, even when an agent links to them: keys, credentials, secrets. */
+const SECRET_SEGMENT = /^(?:\.ssh|\.gnupg|\.aws|\.azure|\.kube|\.docker|\.password-store|\.netrc|\.npmrc|\.pypirc|\.git-credentials|\.env(?:\..*)?|id_[a-z0-9]+(?:\.pub)?|known_hosts|authorized_keys|credentials(?:\.json)?|.*\.(?:pem|key|p12|pfx|kdbx|keystore|jks))$/i;
+
+export interface SessionFileSource {
+  /** The session's messages and sections (main and subagents), or null if there is no such session. */
+  transcript(sessionId: string): Promise<SessionFileTranscript | null>;
+}
+
+export interface SessionFileTranscript {
+  cwd?: string;
+  sections: Array<{ content: string }>;
+  messages: Array<{ files?: Array<{ path: string }> }>;
+}
+
+/** Every local file the transcript names: section links/images and `@file` mentions. */
+export function transcriptFilePaths(t: SessionFileTranscript): string[] {
+  const out = new Set<string>();
+  for (const s of t.sections) for (const p of referencedFilePaths(s.content)) out.add(p);
+  for (const m of t.messages) {
+    for (const f of m.files ?? []) {
+      const p = fileLinkPath(f.path);
+      if (p) out.add(p);
+    }
+  }
+  return [...out];
+}
+
+function samePath(a: string, b: string): boolean {
+  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+/**
+ * `GET /files/<sessionId>/<ref>`: a local file the session's transcript links to,
+ * where `ref` is `fileRefId(path)` of one of the paths the transcript names
+ * (looked up afresh on each request, so the client can never name a path).
+ * Same access as /media: a device token, or a guest's token for that session.
+ * Refuses directories, symlinks, secrets, the daemon's own files and anything
+ * over SESSION_FILE_MAX_BYTES; pictures, video and sound are shown in place,
+ * everything else is a download.
+ */
+export async function serveSessionFile(
+  req: Request,
+  pathname: string,
+  opts: {
+    source: SessionFileSource;
+    principal: Principal | null;
+    onlySession?: string;
+    /** Never served from here (the daemon's home: tokens, settings). */
+    denyRoots?: string[];
+  },
+): Promise<Response> {
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, HEAD" } });
+  }
+  const match = /^\/files\/([^/]+)\/([0-9a-f]{32})$/.exec(pathname);
+  const sessionId = match?.[1] ?? "";
+  if (!match || !isSafeId(sessionId)) return notFound();
+  if (opts.onlySession !== undefined && sessionId !== opts.onlySession) return notFound();
+
+  const p = opts.principal;
+  if (!p) {
+    return new Response("Sign in to see this file.", {
+      status: 401,
+      headers: { "WWW-Authenticate": "Bearer", "Content-Type": "text/plain; charset=utf-8" },
+    });
+  }
+  if (p.kind === "guest" && p.sessionId !== sessionId) {
+    return new Response("You only have access to the session you were invited to.", {
+      status: 403,
+      headers: { "Content-Type": "text/plain; charset=utf-8" },
+    });
+  }
+
+  const transcript = await opts.source.transcript(sessionId).catch(() => null);
+  if (!transcript) return notFound();
+  const named = transcriptFilePaths(transcript).find((path) => fileRefId(path) === match[2]);
+  if (!named) return notFound();
+
+  let abs: string;
+  if (named === "~" || named.startsWith("~/")) abs = resolve(homedir(), named.slice(2));
+  else if (isAbsoluteFilePath(named)) abs = resolve(named);
+  else if (transcript.cwd) abs = resolve(resolveCwd(transcript.cwd), named);
+  else return notFound();
+
+  if (abs.split(/[\\/]/).some((seg) => SECRET_SEGMENT.test(seg))) return notFound();
+  if ((opts.denyRoots ?? []).some((root) => isInside(abs, root))) return notFound();
+
+  let real: string;
+  let size: number;
+  try {
+    // The named path itself must be the file: no symlink (or junction) hops anywhere along it.
+    if (lstatSync(abs).isSymbolicLink()) return notFound();
+    real = realpathSync(abs);
+    if (!samePath(real, abs)) return notFound();
+    const st = statSync(real);
+    if (!st.isFile()) return notFound();
+    size = st.size;
+  } catch {
+    return notFound();
+  }
+  if ((opts.denyRoots ?? []).some((root) => isInside(real, root))) return notFound();
+  if (size > SESSION_FILE_MAX_BYTES) {
+    return new Response("This file is too large to open here.", {
+      status: 413,
+      headers: { "Content-Type": "text/plain; charset=utf-8" },
+    });
+  }
+
+  const ext = extname(real).toLowerCase();
+  const inlineType = INLINE_FILE_TYPES[ext];
+  const name = basename(real);
+  const headers: Record<string, string> = {
+    "Content-Type": inlineType ?? "application/octet-stream",
+    "Content-Length": String(size),
+    "Cache-Control": "no-store",
+    "Content-Security-Policy": `${CONTENT_SECURITY_POLICY}; sandbox`,
+  };
+  if (!inlineType) {
+    const ascii = name.replace(/[^\x20-\x7e]|["\\]/g, "_");
+    headers["Content-Disposition"] = `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`;
+  }
+  return new Response(req.method === "HEAD" ? null : Bun.file(real), { headers });
 }

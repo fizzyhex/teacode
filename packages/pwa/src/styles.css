@@ -2850,3 +2850,394 @@ button:disabled {
     font-size: 16px;
   }
 }
+
+/* ---------------------------------------------------------------------------
+   Message chips and markdown flavour (MessageBody.tsx, lib/markdown.ts).
+   Same accents and meanings as the desktop: files amber, agents and replies
+   blue, macros and prompts purple, attachments and terminals green.
+   --------------------------------------------------------------------------- */
+
+.md-chip,
+.tc-chip {
+  --chip: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  min-height: 22px;
+  margin: 1px 0;
+  padding: 0 7px;
+  vertical-align: 1px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--chip) 14%, transparent);
+  color: var(--chip);
+  font: inherit;
+  font-size: 0.88em;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+  text-decoration: none;
+  transition: background var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out);
+}
+
+button.md-chip,
+button.tc-chip {
+  cursor: pointer;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+button.md-chip:active,
+button.tc-chip:active {
+  background: color-mix(in srgb, var(--chip) 26%, transparent);
+}
+
+@media (hover: hover) {
+  button.md-chip:hover,
+  button.tc-chip:hover {
+    background: color-mix(in srgb, var(--chip) 22%, transparent);
+  }
+}
+
+.md-chip:focus-visible,
+.tc-chip:focus-visible,
+.md-task:focus-visible,
+.md-code-copy:focus-visible,
+.md-embed-frame:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: 1px;
+}
+
+.md-chip .icon,
+.tc-chip .icon {
+  flex-shrink: 0;
+  width: 12px;
+  height: 12px;
+}
+
+.md-chip-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.md-chip-caret {
+  font-size: 0.85em;
+  opacity: 0.7;
+}
+
+.md-chip-bold {
+  font-weight: 700;
+}
+
+.md-chip.is-busy,
+.tc-chip.is-busy {
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+.md-chip-file,
+.tc-chip-file,
+.md-chip-script,
+.md-chip-tab {
+  --chip: var(--accent-amber);
+}
+
+.md-chip-reply,
+.md-chip-tab-browser,
+.tc-chip-agent {
+  --chip: var(--accent-blue);
+}
+
+.md-chip-prompt,
+.tc-chip-macro {
+  --chip: var(--accent-purple);
+}
+
+.md-chip-script-form,
+.md-chip-tab-term,
+.tc-chip-media {
+  --chip: var(--accent-green);
+}
+
+/* Chips inside a sent message read as words of it: same size, no extra lift. */
+.msg-user-text .tc-chip {
+  font-size: 0.93em;
+  padding: 0 5px;
+  min-height: 0;
+  vertical-align: 0;
+}
+
+/* A file's `:12-40` line range: lighter, so the name reads first. */
+.tc-chip-suffix {
+  font-weight: 400;
+  opacity: 0.72;
+  margin-left: -4px;
+}
+
+.md-swatch {
+  display: inline-block;
+  width: 0.78em;
+  height: 0.78em;
+  margin: 0 4px 0 1px;
+  vertical-align: -0.04em;
+  border-radius: 3px;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.22);
+}
+
+.tc-color {
+  white-space: nowrap;
+}
+
+/* Code blocks: language, copy, highlighted body (desktop palette). */
+
+.md-code {
+  margin: 10px 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-void);
+  overflow: hidden;
+}
+
+.md-code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 30px;
+  padding: 0 4px 0 12px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.md-code-lang {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  text-transform: lowercase;
+}
+
+.md-code-copy {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.md-code-copy::after {
+  content: "";
+  position: absolute;
+  inset: -9px;
+}
+
+.md-code-copy:active {
+  background: var(--bg-active);
+  color: var(--text-primary);
+}
+
+.md-code-copy .icon {
+  width: 14px;
+  height: 14px;
+}
+
+.md-body .md-code pre {
+  margin: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+}
+
+.md-body .md-code pre code {
+  color: #d4d4d8;
+}
+
+.hl-comment {
+  color: #63636e;
+}
+
+.hl-keyword {
+  color: #c084fc;
+}
+
+.hl-string {
+  color: #34d399;
+}
+
+.hl-number {
+  color: #fbbf24;
+}
+
+.hl-function {
+  color: #60a5fa;
+}
+
+.hl-type {
+  color: #38bdf8;
+}
+
+.hl-property {
+  color: #a78bfa;
+}
+
+.hl-punct {
+  color: #9ca3af;
+}
+
+/* Task lists */
+
+.md-body ul.md-task-list {
+  list-style: none;
+  padding-left: 0;
+}
+
+/* The box hangs in the gutter, so the item's text wraps like any other line. */
+.md-body .md-task-item {
+  position: relative;
+  padding-left: 27px;
+}
+
+.md-body .md-task-item > p {
+  margin: 0;
+}
+
+.md-task {
+  position: absolute;
+  left: 0;
+  top: 0.18em;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 17px;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+  background: var(--bg-surface);
+  color: var(--accent-green);
+  cursor: pointer;
+  transition: border-color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out);
+}
+
+.md-task::after {
+  content: "";
+  position: absolute;
+  inset: -12px;
+}
+
+.md-task .icon {
+  width: 11px;
+  height: 11px;
+  opacity: 0;
+  transform: scale(0.6);
+  transition: opacity var(--dur-fast) var(--ease-out), transform var(--dur) var(--ease-out);
+}
+
+.md-task[data-checked] {
+  border-color: var(--accent-green);
+  background: rgba(52, 211, 153, 0.14);
+}
+
+.md-task[data-checked] .icon {
+  opacity: 1;
+  transform: none;
+}
+
+.md-task-item:has(> .md-task[data-checked]),
+.md-task-item:has(> p > .md-task[data-checked]) {
+  color: var(--text-secondary);
+}
+
+.md-readonly .md-task {
+  cursor: default;
+  pointer-events: none;
+}
+
+/* Pictures: linked or embedded files, inline SVG */
+
+.md-embed {
+  display: block;
+  margin: 10px 0;
+}
+
+.md-previews {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: -2px 0 10px;
+}
+
+.md-previews .md-embed {
+  margin: 0;
+}
+
+.md-embed-frame {
+  display: block;
+  max-width: 100%;
+  padding: 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  overflow: hidden;
+  cursor: zoom-in;
+  animation: fade-in var(--dur-slow) var(--ease-out);
+}
+
+.md-embed-img {
+  display: block;
+  max-width: 100%;
+  max-height: 360px;
+  object-fit: contain;
+}
+
+.md-svg .md-embed-img {
+  max-height: 280px;
+}
+
+.md-embed-loading {
+  display: block;
+  width: 160px;
+  height: 104px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: linear-gradient(100deg, var(--bg-surface) 30%, var(--bg-hover) 50%, var(--bg-surface) 70%) 0 0 / 300% 100%;
+  animation: md-skeleton 1.4s ease-in-out infinite;
+}
+
+@keyframes md-skeleton {
+  to {
+    background-position: -150% 0;
+  }
+}
+
+/* `visual` blocks (charts, metrics) draw on the desktop only. */
+.md-visual {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0;
+  padding: 10px 12px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.md-visual .icon {
+  width: 14px;
+  height: 14px;
+  color: var(--accent-purple);
+}
+
+.md-visual-hint {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-muted);
+}

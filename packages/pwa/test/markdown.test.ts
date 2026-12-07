@@ -1,0 +1,170 @@
+import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { fileLinkPath, fileRefId, referencedFilePaths } from "@teacode/protocol/file-links";
+import { classifyLinkTarget, findColors, templateDefaultText, tokenizeUserText } from "../src/lib/chips.ts";
+import { highlightToHtml, tokenize } from "../src/lib/highlight.ts";
+import { isSafeUrl, renderMarkdown } from "../src/lib/markdown.ts";
+
+const POPCORN =
+  "C:/Users/cayde/.gemini/antigravity-cli/brain/6144b41f-f313-49f9-8a1b-7f33cb296540/popcorn_empire_embroidery.png";
+
+describe("file links", () => {
+  test("a file:// link is a file chip with a picture preview, never a navigating link", () => {
+    const html = renderMarkdown(
+      `All set! Your finished embroidery artwork is saved at [popcorn_empire_embroidery.png](file:///${POPCORN}).`,
+    );
+    expect(html).toContain(`class="md-chip md-chip-file" data-tc-file="${POPCORN}"`);
+    expect(html).toContain('data-ico="image"');
+    expect(html).toContain('<span class="md-chip-label">popcorn_empire_embroidery.png</span></button>.');
+    expect(html).toContain(`<div class="md-previews"><span class="md-embed md-embed-quiet" data-tc-img="${POPCORN}"`);
+    expect(html).not.toContain("href=");
+  });
+
+  test("paths, relative files and percent-escapes; non-pictures get no preview", () => {
+    const html = renderMarkdown("[notes](/home/me/notes%20one.md) and [src](./src/app.rs) and [w](C:\\x\\y.txt)");
+    expect(html).toContain('data-tc-file="/home/me/notes one.md"');
+    expect(html).toContain('data-tc-file="./src/app.rs"');
+    expect(html).toContain('data-ico="file"');
+    expect(html).not.toContain("md-previews");
+  });
+
+  test("an explicit picture embeds once, even when also linked", () => {
+    const html = renderMarkdown("![cube](file:///C:/x/cube.svg)\n\nSee [cube.svg](file:///C:/x/cube.svg).");
+    expect(html.match(/data-tc-img=/g)?.length).toBe(1);
+    expect(html).toContain('data-tc-img="C:/x/cube.svg" data-alt="cube"');
+  });
+
+  test("web pictures are links (the app loads only its own)", () => {
+    const html = renderMarkdown("![logo](https://example.com/logo.png)");
+    expect(html).toContain('<a href="https://example.com/logo.png" target="_blank" rel="noopener noreferrer">logo</a>');
+    expect(html).not.toContain("<img");
+  });
+
+  test("the client's refs match what the daemon computes", () => {
+    expect(fileLinkPath(`file:///${POPCORN}`)).toBe(POPCORN);
+    expect(fileLinkPath("file://localhost/tmp/a%20b.png#frag")).toBe("/tmp/a b.png");
+    expect(fileLinkPath("\\\\server\\share\\x.png")).toBeNull();
+    expect(fileLinkPath("https://example.com")).toBeNull();
+    expect(fileRefId(POPCORN)).toBe(createHash("sha256").update(POPCORN).digest("hex").slice(0, 32));
+    expect(referencedFilePaths(`[p](file:///${POPCORN}) ![x](<./a b.png> "t") [w](https://e.com)`)).toEqual([
+      POPCORN,
+      "./a b.png",
+    ]);
+  });
+});
+
+describe("unsafe URLs stay neutralised", () => {
+  test("javascript:, data: and vbscript: links render as text", () => {
+    const html = renderMarkdown(
+      "[a](javascript:alert(1)) [b](JAVASCRIPT:alert(1)) [c](data:text/html,<b>x</b>) [d](vbscript:msgbox) <javascript:alert(1)>",
+    );
+    expect(html).not.toMatch(/href="(?:javascript|data|vbscript):/i);
+    expect(html).not.toContain("data-tc-file");
+    expect(html).not.toContain("<b>");
+  });
+
+  test("raw HTML is escaped and attributes can't be broken out of", () => {
+    const html = renderMarkdown('<img src=x onerror=alert(1)> [x"><script>](file:///C:/a"b.png) `"><svg onload=alert(1)>`');
+    expect(html).not.toContain("<img");
+    expect(html).not.toContain("<script");
+    expect(html).not.toMatch(/<svg/);
+    expect(html).toContain('data-tc-file="C:/a&quot;b.png"');
+  });
+
+  test("an <svg> block is carried as escaped data, never as markup", () => {
+    const html = renderMarkdown('<svg onload="alert(1)"><script>alert(1)</script></svg>');
+    expect(html).toContain('class="md-embed md-svg" data-tc-svg="&lt;svg onload=&quot;alert(1)&quot;&gt;');
+    expect(html).not.toContain("<script");
+  });
+
+  test("web links open safely in a new tab", () => {
+    const html = renderMarkdown("[ok](https://example.com) and https://teacode.dev");
+    expect(html).toContain('<a href="https://example.com" target="_blank" rel="noopener noreferrer">ok</a>');
+    expect(html).toContain('href="https://teacode.dev"');
+    expect(isSafeUrl("#section")).toBe(true);
+    expect(isSafeUrl("file:///C:/x.png")).toBe(false);
+  });
+});
+
+describe("desktop chips in replies", () => {
+  test("reply, prompt, script and tab targets", () => {
+    const html = renderMarkdown(
+      '[Approve]("Looks great, ship it!") [Retry](Try again with more detail.) [Tune](Set {a|*b} to {@hex}.) [Run tests](scripts/test.sh --fast) [Preview](tab:s-1:browser:b-3) s-1:term:t-2',
+    );
+    expect(html).toContain('class="md-chip md-chip-reply" data-tc-reply="Looks great, ship it!"');
+    expect(html).toContain('data-tc-reply="Try again with more detail."');
+    expect(html).toContain('class="md-chip md-chip-prompt" data-tc-prompt="Set {a|*b} to {@hex}."');
+    expect(html).toContain('class="md-chip md-chip-script" data-tc-script="scripts/test.sh --fast"');
+    expect(html).toContain('class="md-chip md-chip-tab-browser" data-tc-tab="s-1:browser:b-3"');
+    expect(html).toContain('class="md-chip md-chip-tab-term" data-tc-tab="s-1:term:t-2"');
+  });
+
+  test("classification matches the desktop", () => {
+    expect(classifyLinkTarget("https://example.com/app.js")).toBeNull();
+    expect(classifyLinkTarget("file:///C:/x/notes.md")).toBeNull();
+    expect(classifyLinkTarget("./update.py --c {*blue|@hex}")).toEqual({
+      kind: "script",
+      path: "./update.py",
+      args: "--c {*blue|@hex}",
+      template: true,
+    });
+    expect(classifyLinkTarget("s-1:chat")).toEqual({ kind: "tab", tabId: "s-1:chat" });
+    expect(templateDefaultText("Set {a|*b} to {@hex}.")).toBe("Set b to {@hex}.");
+  });
+
+  test("task items, colour swatches and highlighted code", () => {
+    const html = renderMarkdown("- [ ] one\n- [x] two #3b82f6\n\n```rust\nfn main() { let x = 42; }\n```");
+    expect(html).toContain('<ul class="md-task-list">');
+    expect(html).toContain('data-tc-task="0"');
+    expect(html).toContain('aria-checked="true" aria-label="Done" data-tc-task="1" data-checked');
+    expect(html).toContain('<span class="md-swatch" data-tc-color="rgba(59, 130, 246, 1)" aria-hidden="true"></span>#3b82f6');
+    expect(html).toContain('<span class="md-code-lang">rust</span>');
+    expect(html).toContain('<span class="hl-keyword">fn</span> <span class="hl-function">main</span>');
+    expect(html).toContain('<span class="hl-number">42</span>');
+  });
+
+  test("highlighting keeps every character and escapes them", () => {
+    const code = 'const s = "<b>"; // a & b\nif [ "$X" ]; then echo 1; fi';
+    expect(tokenize("ts", code).map((t) => t[1]).join("")).toBe(code);
+    expect(highlightToHtml("ts", code)).not.toContain("<b>");
+    expect(highlightToHtml("brainfuck", "<x>")).toBe("&lt;x&gt;");
+  });
+
+  test("colour literals like the desktop", () => {
+    const found = findColors("Use #3b82f6, #fff or rgba(0, 0, 0, 0.5) - not #123 or a#bad");
+    expect(found.map((f) => f.start)).toEqual([4, 13, 21]);
+  });
+});
+
+describe("sent messages", () => {
+  const opts = {
+    aliases: ["Claude", "Gemini"],
+    files: [
+      { label: "plan.md", path: "/work/plan.md" },
+      { label: "docs/plan.md", path: "/work/docs/plan.md" },
+    ],
+    macroNames: ["licensing", "skill:review"],
+    mediaNames: ["image #1"],
+  };
+
+  test("files, agents, macros, media and colours, by the desktop's rules", () => {
+    const parts = tokenizeUserText("@Claude #2 compare @docs/plan.md:12-40 with @plan.md, $licensing [image #1] #ff0000", opts);
+    expect(parts.filter((p) => p.kind !== "text")).toEqual([
+      { kind: "agent", text: "@Claude #2", alias: "Claude" },
+      { kind: "file", text: "@docs/plan.md", suffix: ":12-40", file: opts.files[1]! },
+      { kind: "file", text: "@plan.md", suffix: "", file: opts.files[0]! },
+      { kind: "macro", text: "$licensing", name: "licensing" },
+      { kind: "media", text: "[image #1]", name: "image #1" },
+      { kind: "color", text: "#ff0000", color: { r: 255, g: 0, b: 0, a: 1 } },
+    ]);
+    // Nothing is lost: the parts give back the message.
+    expect(parts.map((p) => (p.kind === "file" ? p.text + p.suffix : p.text)).join("")).toBe(
+      "@Claude #2 compare @docs/plan.md:12-40 with @plan.md, $licensing [image #1] #ff0000",
+    );
+  });
+
+  test("not chips: unknown names, mid-word triggers, money", () => {
+    const parts = tokenizeUserText("mail me@Claude.com, @Nobody, costs $50 or x$licensing", opts);
+    expect(parts.every((p) => p.kind === "text")).toBe(true);
+  });
+});
