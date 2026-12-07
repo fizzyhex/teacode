@@ -10,6 +10,8 @@ export interface MessageActionItem {
   icon: IconName;
   tone?: ActionTone;
   disabled?: boolean;
+  /** Two-tap confirm is waiting for its second tap: shown in the danger state with the tooltip held open. */
+  armed?: boolean;
   onAction: () => void;
 }
 
@@ -201,7 +203,9 @@ function ActionIconButton({
   };
 
   const toneClass =
-    item.tone === "leaf"
+    item.armed
+      ? " msg-action-btn-danger msg-action-btn-armed"
+      : item.tone === "leaf"
       ? " msg-action-btn-leaf"
       : item.tone === "danger"
         ? " msg-action-btn-danger"
@@ -214,7 +218,7 @@ function ActionIconButton({
       : tipAlign === "right"
         ? "msg-action-tip-right"
         : "msg-action-tip-center",
-    tipVisible ? "msg-action-tip-open" : "",
+    tipVisible || item.armed ? "msg-action-tip-open" : "",
   ]
     .filter(Boolean)
     .join(" ");
@@ -244,7 +248,7 @@ function ActionIconButton({
       onClick={handleClick}
     >
       <Icon name={item.icon} class="icon-xs" />
-      <span class={tipClass} role="tooltip" aria-hidden={!tipVisible}>
+      <span class={tipClass} role="tooltip" aria-hidden={!tipVisible && !item.armed}>
         {item.label}
       </span>
     </button>
