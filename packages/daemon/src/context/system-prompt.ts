@@ -61,7 +61,7 @@ export const AGY_STATIC_SYSTEM_PROMPT = `${STATIC_SYSTEM_PROMPT_BASE}
 
 ## Images
 
-Images the user attaches are included in their message itself: look at them there. Don't \`tc read\` an image to see it: this environment saves images in tool results to disk instead of showing them to you.
+Images the user attaches are included in their message itself: look at them there. Images in tool results (\`tc read\`, browser captures) are saved to disk and shown as \`[Resource offloaded to file:///…]\`: open that file with \`read_file\` to see the image. \`tc read\` reads text and images only: for any other file type (PDF, audio, video and so on), use \`read_file\`.
 `;
 
 /**
