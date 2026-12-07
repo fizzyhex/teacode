@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -369,6 +369,101 @@ function samePath(a: string, b: string): boolean {
 }
 
 /**
+ * Why /files refused a file, sent as `{ reason }` so the app can say so in
+ * words. Never carries the real path or anything the transcript doesn't show.
+ */
+export type SessionFileRefusal =
+  /** A share-link guest asked for a non-media file outside the session's folder. */
+  | "outside-workspace"
+  /** Looks like a key, credential or secret (by name). */
+  | "denied-name"
+  /** Inside the daemon's own home (tokens, settings). */
+  | "denied-path"
+  /** Reached through a symlink or junction. */
+  | "denied-link"
+  /** Gone, never there, or not a plain file. */
+  | "missing"
+  /** Over SESSION_FILE_MAX_BYTES. */
+  | "too-large";
+
+function refuse(status: number, reason: SessionFileRefusal): Response {
+  return Response.json({ reason }, { status, headers: { "Cache-Control": "no-store" } });
+}
+
+/**
+ * Does the file's start match the picture, video or sound its extension
+ * claims? A guest is only trusted with media from outside the session's
+ * folder, so a text file renamed `secret.png` must not pass as one.
+ */
+export function looksLikeMedia(ext: string, head: Uint8Array): boolean {
+  const at = (offset: number, sig: string) => {
+    if (head.length < offset + sig.length) return false;
+    for (let i = 0; i < sig.length; i++) if (head[offset + i] !== sig.charCodeAt(i)) return false;
+    return true;
+  };
+  const isoMedia = at(4, "ftyp");
+  switch (ext) {
+    case ".png":
+      return at(0, "\x89PNG\r\n\x1a\n");
+    case ".jpg":
+    case ".jpeg":
+      return at(0, "\xff\xd8\xff");
+    case ".gif":
+      return at(0, "GIF87a") || at(0, "GIF89a");
+    case ".webp":
+      return at(0, "RIFF") && at(8, "WEBP");
+    case ".bmp":
+      return at(0, "BM");
+    case ".ico":
+      return at(0, "\x00\x00\x01\x00");
+    case ".avif":
+    case ".mp4":
+    case ".m4a":
+      return isoMedia;
+    case ".mov":
+      return isoMedia || at(4, "moov") || at(4, "mdat") || at(4, "wide") || at(4, "free");
+    case ".webm":
+      return at(0, "\x1a\x45\xdf\xa3");
+    case ".mp3":
+      return at(0, "ID3") || (head.length >= 2 && head[0] === 0xff && (head[1]! & 0xe0) === 0xe0);
+    case ".wav":
+      return at(0, "RIFF") && at(8, "WAVE");
+    case ".ogg":
+      return at(0, "OggS");
+    case ".svg": {
+      const text = new TextDecoder().decode(head).replace(/^\ufeff/, "").trimStart();
+      return /^(?:<\?xml[^>]*>\s*)?(?:<!--[\s\S]*?-->\s*|<!DOCTYPE[^>]*>\s*)*<svg[\s>]/i.test(text);
+    }
+    default:
+      return false;
+  }
+}
+
+/** The first bytes of a file (enough to tell its format). */
+function readHead(path: string, bytes = 512): Uint8Array {
+  const fd = openSync(path, "r");
+  try {
+    const buf = new Uint8Array(bytes);
+    const n = readSync(fd, buf, 0, bytes, 0);
+    return buf.subarray(0, n);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** The session's folder as written and canonical (symlinks and junctions resolved), or null. */
+function sessionWorkspace(cwd: string | undefined): { lexical: string; real: string } | null {
+  if (!cwd?.trim()) return null;
+  const lexical = resolve(resolveCwd(cwd));
+  try {
+    const real = realpathSync(lexical);
+    return statSync(real).isDirectory() ? { lexical, real } : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * `GET /files/<sessionId>/<ref>`: a local file the session's transcript links to,
  * where `ref` is `fileRefId(path)` of one of the paths the transcript names
  * (looked up afresh on each request, so the client can never name a path).
@@ -376,6 +471,10 @@ function samePath(a: string, b: string): boolean {
  * Refuses directories, symlinks, secrets, the daemon's own files and anything
  * over SESSION_FILE_MAX_BYTES; pictures, video and sound are shown in place,
  * everything else is a download.
+ *
+ * Share-link guests get less: pictures, video and sound from anywhere (checked
+ * by their first bytes, not just the name), anything else only from inside the
+ * session's own folder. A refusal says why as `{ reason }` (SessionFileRefusal).
  */
 export async function serveSessionFile(
   req: Request,
@@ -409,44 +508,60 @@ export async function serveSessionFile(
       headers: { "Content-Type": "text/plain; charset=utf-8" },
     });
   }
+  const guest = p.kind === "guest";
 
   const transcript = await opts.source.transcript(sessionId).catch(() => null);
   if (!transcript) return notFound();
   const named = transcriptFilePaths(transcript).find((path) => fileRefId(path) === match[2]);
-  if (!named) return notFound();
+  if (!named) return refuse(404, "missing");
 
   let abs: string;
   if (named === "~" || named.startsWith("~/")) abs = resolve(homedir(), named.slice(2));
   else if (isAbsoluteFilePath(named)) abs = resolve(named);
   else if (transcript.cwd) abs = resolve(resolveCwd(transcript.cwd), named);
-  else return notFound();
+  else return refuse(404, "missing");
 
-  if (abs.split(/[\\/]/).some((seg) => SECRET_SEGMENT.test(seg))) return notFound();
-  if ((opts.denyRoots ?? []).some((root) => isInside(abs, root))) return notFound();
+  if (abs.split(/[\\/]/).some((seg) => SECRET_SEGMENT.test(seg))) return refuse(403, "denied-name");
+  if ((opts.denyRoots ?? []).some((root) => isInside(abs, root))) return refuse(403, "denied-path");
+
+  const ext = extname(abs).toLowerCase();
+  const inlineType = INLINE_FILE_TYPES[ext];
+  // A guest's non-media file must sit in the session's folder. Decided on the
+  // path alone before touching the disk, so that refusal says nothing about
+  // whether the file exists; the canonical check follows once it's resolved.
+  const workspace = guest ? sessionWorkspace(transcript.cwd) : null;
+  const inWorkspace = (path: string, root: string | undefined) => root !== undefined && isInside(path, root);
+  if (guest && !inlineType && !inWorkspace(abs, workspace?.lexical)) return refuse(403, "outside-workspace");
 
   let real: string;
   let size: number;
   try {
     // The named path itself must be the file: no symlink (or junction) hops anywhere along it.
-    if (lstatSync(abs).isSymbolicLink()) return notFound();
+    if (lstatSync(abs).isSymbolicLink()) return refuse(403, "denied-link");
     real = realpathSync(abs);
-    if (!samePath(real, abs)) return notFound();
+    if (!samePath(real, abs)) return refuse(403, "denied-link");
     const st = statSync(real);
-    if (!st.isFile()) return notFound();
+    if (!st.isFile()) return refuse(404, "missing");
     size = st.size;
   } catch {
-    return notFound();
+    return refuse(404, "missing");
   }
-  if ((opts.denyRoots ?? []).some((root) => isInside(real, root))) return notFound();
-  if (size > SESSION_FILE_MAX_BYTES) {
-    return new Response("This file is too large to open here.", {
-      status: 413,
-      headers: { "Content-Type": "text/plain; charset=utf-8" },
-    });
+  if ((opts.denyRoots ?? []).some((root) => isInside(real, root))) return refuse(403, "denied-path");
+
+  if (guest && !inWorkspace(real, workspace?.real)) {
+    // Outside the folder: only real pictures, video and sound.
+    if (!inlineType) return refuse(403, "outside-workspace");
+    let head: Uint8Array;
+    try {
+      head = readHead(real);
+    } catch {
+      return refuse(404, "missing");
+    }
+    if (!looksLikeMedia(ext, head)) return refuse(403, "outside-workspace");
   }
 
-  const ext = extname(real).toLowerCase();
-  const inlineType = INLINE_FILE_TYPES[ext];
+  if (size > SESSION_FILE_MAX_BYTES) return refuse(413, "too-large");
+
   const name = basename(real);
   const headers: Record<string, string> = {
     "Content-Type": inlineType ?? "application/octet-stream",
