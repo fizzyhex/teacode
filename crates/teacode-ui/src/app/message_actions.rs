@@ -50,6 +50,8 @@ pub(super) struct MessageActionsState {
     /// Message whose ticks are hovered / were clicked open.
     ticks_hover: Option<String>,
     ticks_pinned: Option<String>,
+    /// The sidebar's "New session" row is under the pointer.
+    new_session_hover: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -585,9 +587,9 @@ impl TeaCodeApp {
     /// The first row of the sessions list: starts a new session. Same box
     /// as a session row (an invisible two-line stack sets the height).
     pub(super) fn render_new_session_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let fg = if self.msg_actions.new_session_hover { colors::TEXT_SECONDARY() } else { colors::TEXT_MUTED() };
         div()
             .id("new-session-row")
-            .group("new-session-row")
             .relative()
             .w_full()
             .min_w_0()
@@ -596,7 +598,8 @@ impl TeaCodeApp {
             .rounded(px(scale::RADIUS))
             .cursor_pointer()
             .hover(|st| st.bg(colors::BG_HOVER()))
-            .tooltip(tooltip("New session", Some("Ctrl+N")))
+            // The row already says what it does; the tip adds only the key.
+            .tooltip(tooltip("Ctrl+N", None))
             .on_click(cx.listener(|this, _ev, _w, cx| {
                 this.create_session(cx);
                 cx.notify();
@@ -610,6 +613,12 @@ impl TeaCodeApp {
                     .child(div().text_size(px(12.5)).child("\u{a0}"))
                     .child(div().text_size(px(10.5)).child("\u{a0}")),
             )
+            // Glyph and label brighten together. Held as state: a hover style
+            // can't recolour text, which is shaped before hover is known.
+            .on_hover(cx.listener(|this, hovered: &bool, _w, cx| {
+                this.msg_actions.new_session_hover = *hovered;
+                cx.notify();
+            }))
             .child(
                 div()
                     .absolute()
@@ -619,9 +628,8 @@ impl TeaCodeApp {
                     .items_center()
                     .gap(px(8.0))
                     .text_size(px(12.5))
-                    .text_color(colors::TEXT_MUTED())
-                    .group_hover("new-session-row", |s| s.text_color(colors::TEXT_SECONDARY()))
-                    .child(icon(Icon::Plus, 13.0, colors::TEXT_MUTED()))
+                    .text_color(fg)
+                    .child(icon(Icon::Plus, 13.0, fg))
                     .child("New session"),
             )
             .into_any_element()
