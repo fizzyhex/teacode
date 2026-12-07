@@ -8561,16 +8561,21 @@ impl TeaCodeApp {
         let is_skill = Self::is_skill_tool(t);
         let kind_icon = if is_skill { Icon::BookOpen } else { Self::tool_icon(&t.tool) };
         let status_badge = tool_status_badge(t);
-        let live_full = self.live_sessions.get(session_id).and_then(|l| l.tool_outputs.get(&t.id)).cloned();
+        // Streamed output while this client watched; otherwise what the daemon kept (reloads).
+        let live_full = self
+            .live_sessions
+            .get(session_id)
+            .and_then(|l| l.tool_outputs.get(&t.id))
+            .cloned()
+            .or_else(|| t.output.clone());
         let live_output = if t.diff.is_some()
             || !children.is_empty()
             || matches!(t.status, ToolRunStatus::Interrupted | ToolRunStatus::Backgrounded)
         {
             None
         } else {
-            self.live_sessions
-                .get(session_id)
-                .and_then(|l| l.tool_outputs.get(&t.id))
+            live_full
+                .as_deref()
                 .map(|s| {
                     let lines: Vec<&str> = s.trim_end().lines().collect();
                     let start = lines.len().saturating_sub(4);
@@ -14796,6 +14801,7 @@ mod tests {
             line_range: None,
             detail: None,
             exit_code: Some(0),
+            output: None,
             started_at: "2026-01-01T00:00:00Z".into(),
             finished_at: None,
         };

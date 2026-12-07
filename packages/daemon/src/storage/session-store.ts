@@ -32,6 +32,7 @@ import {
   type StoragePaths,
 } from "./paths.ts";
 import { transcriptMessages } from "./user-messages.ts";
+import { keptOutput } from "../tools/kept-output.ts";
 import { compactionInfos, isContextBoundary } from "../context/active-context.ts";
 import { responseEditedTipNote, responseWrittenTipNote } from "../context/system-prompt.ts";
 
@@ -634,12 +635,22 @@ export class SessionStore {
 
   reconstructTools(entries: SessionLogEntry[]): ToolRunInfo[] {
     const map = new Map<string, ToolRunInfo>();
+    // Runs logged before tool_state kept their output: what the agent was handed
+    // (tool_result, matched by log path) stands in.
+    const resultByLog = new Map<string, string>();
     for (const entry of entries) {
       if (entry.type === "tool_state") {
         map.set(entry.tool.id, entry.tool);
+      } else if (entry.type === "tool_result" && entry.logPath) {
+        resultByLog.set(entry.logPath, entry.content);
       }
     }
-    return Array.from(map.values());
+    return Array.from(map.values(), (tool) => {
+      if (tool.output !== undefined || !tool.logPath || !tool.finishedAt) return tool;
+      const content = resultByLog.get(tool.logPath);
+      const output = content === undefined ? undefined : keptOutput(content.replace(/^\[exit -?\d+\]\n?/, ""));
+      return output ? { ...tool, output } : tool;
+    });
   }
 
   reconstructTurns(entries: SessionLogEntry[], subagentId?: string): TurnInfo[] {

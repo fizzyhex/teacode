@@ -432,7 +432,8 @@ function toolKindIcon(tool: string): IconName {
 
 function ToolRunRow({ sessionId, tool }: { sessionId: string; tool: ToolRunInfo }) {
   const [expanded, setExpanded] = useState(false);
-  const streamedOutput = toolOutputs.value[tool.id];
+  // Streamed while this client watched; otherwise what the daemon kept (after a reload).
+  const streamedOutput = toolOutputs.value[tool.id] ?? tool.output;
   const mediaPath = tool.mediaPath || tool.imagePath;
   const hasDetails = Boolean(
     tool.command || tool.detail || tool.diff || streamedOutput || mediaPath || tool.path,

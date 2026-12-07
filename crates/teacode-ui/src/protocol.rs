@@ -526,6 +526,9 @@ pub struct ToolRunInfo {
     #[serde(default)]
     pub detail: Option<String>,
     pub exit_code: Option<i32>,
+    /// The end of a finished command's output, kept for reloads (live output comes as tool.output).
+    #[serde(default)]
+    pub output: Option<String>,
     pub started_at: String,
     pub finished_at: Option<String>,
 }

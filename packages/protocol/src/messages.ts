@@ -411,6 +411,12 @@ export const ToolRunInfoSchema = z.object({
   lineRange: z.string().optional(),
   detail: z.string().optional(),
   exitCode: z.number().nullable().optional(),
+  /**
+   * The end of a finished command's output (ANSI codes removed, a few KB at
+   * most), kept so a reloaded or newly opened session still shows it. Live
+   * output arrives as `tool.output` events.
+   */
+  output: z.string().optional(),
   startedAt: z.string(),
   finishedAt: z.string().optional(),
 });

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionStore } from "../storage/session-store.ts";
 import { ShellManager } from "../tools/shell.ts";
+import { KEPT_OUTPUT_CHARS, KEPT_OUTPUT_LINES, keptOutput } from "../tools/kept-output.ts";
 
 describe("ShellManager", () => {
   let root: string;
@@ -40,6 +41,62 @@ describe("ShellManager", () => {
     const rawLog = await readFile(join(root, "tmp", meta.id, `${res.tool.id}.log`), "utf8");
     expect(rawLog.length).toBeGreaterThanOrEqual(3000);
     manager.killAll();
+  });
+
+  test("a finished run keeps the end of its output, so a reload still shows it", async () => {
+    const meta = await store.createSession({ cwd: root });
+    const manager = new ShellManager(store);
+    const res = await manager.runShell({
+      sessionId: meta.id,
+      command: "printf '\\033[32mgreen\\033[0m\\n'; for i in $(seq 1 120); do echo line-$i; done",
+      yieldSeconds: 10,
+      title: "Count",
+      cwd: root,
+    });
+    expect(res.tool.output).toBeDefined();
+    const detail = (await store.getSessionDetail(meta.id))!;
+    const tool = detail.tools.find((t) => t.id === res.tool.id)!;
+    expect(tool.output).toBe(res.tool.output);
+    const lines = tool.output!.split("\n");
+    expect(lines[0]).toBe("…");
+    expect(lines.at(-1)).toBe("line-120");
+    expect(lines.length).toBe(KEPT_OUTPUT_LINES + 1);
+    expect(tool.output).not.toContain("\x1b[");
+    manager.killAll();
+  });
+
+  test("keptOutput strips ANSI and keeps a bounded tail", () => {
+    expect(keptOutput("")).toBeUndefined();
+    expect(keptOutput("  \n")).toBeUndefined();
+    expect(keptOutput("\x1b[1;31mred\x1b[0m\r\nok\n")).toBe("red\nok");
+    const long = keptOutput(`${"x".repeat(KEPT_OUTPUT_CHARS)}\nlast`)!;
+    expect(long).toBe("…\nlast");
+  });
+
+  test("older runs without kept output fall back to their tool result", async () => {
+    const meta = await store.createSession({ cwd: root });
+    const tool = {
+      id: "sh-old",
+      sessionId: meta.id,
+      tool: "bash",
+      title: "Old run",
+      status: "completed" as const,
+      command: "echo hi",
+      logPath: "~/.tmp/x/sh-old.log",
+      exitCode: 0,
+      startedAt: new Date().toISOString(),
+      finishedAt: new Date().toISOString(),
+    };
+    await store.appendLog(meta.id, { type: "tool_state", tool });
+    await store.appendLog(meta.id, {
+      type: "tool_result",
+      toolCallId: "c1",
+      toolName: "bash",
+      content: "[exit 0]\nhi there",
+      logPath: tool.logPath,
+    });
+    const detail = (await store.getSessionDetail(meta.id))!;
+    expect(detail.tools.find((t) => t.id === "sh-old")?.output).toBe("hi there");
   });
 
   test("backgrounds immediately when yield is 0 and notifies on completion", async () => {
