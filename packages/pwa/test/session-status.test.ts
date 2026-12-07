@@ -25,7 +25,7 @@ describe("deriveSessionStatus", () => {
     expect(view.overflowCount).toBe(0);
     expect(view.indicators).toEqual([]);
     expect(view.anyWorking).toBe(false);
-    expect(view.tooltip).toBe("");
+    expect(view.tooltip).toBe("Idle");
   });
 
   test("uses daemon-provided agents with working throbber flags and brand keys", () => {
@@ -47,9 +47,7 @@ describe("deriveSessionStatus", () => {
     ]);
     expect(view.overflowCount).toBe(0);
     expect(view.anyWorking).toBe(true);
-    expect(view.tooltip).toBe(
-      "Opus 4.5 · working · Gemini 2.5 Pro subagent · working · Interactive terminal · running",
-    );
+    expect(view.tooltip).toBe("Opus 4.5 & 1 subagent are working • 1 terminal running");
   });
 
   test("caps visible stack at MAX_VISIBLE_AGENTS and reports +N overflow", () => {
@@ -70,8 +68,8 @@ describe("deriveSessionStatus", () => {
     expect(view.overflowCount).toBe(2);
     // Main agent first, then working subagents before terminals/idle
     expect(view.visibleAgents.map((a) => a.kind)).toEqual(["main", "subagent", "subagent"]);
-    expect(view.tooltip).toContain("Sonnet 4.5");
-    expect(view.tooltip).toContain("3 subagents (2 working)");
+    // Main is idle: only the two working subagents and the working terminal are named.
+    expect(view.tooltip).toBe("2 subagents are working • 1 terminal running");
   });
 
   test("falls back gracefully when summary.agents is omitted", () => {
@@ -91,7 +89,7 @@ describe("deriveSessionStatus", () => {
       working: true,
     });
     expect(view.visibleAgents[1]).toMatchObject({ kind: "subagent", working: true });
-    expect(view.tooltip).toBe("Claude · working · 2 subagents · working");
+    expect(view.tooltip).toBe("Claude & 2 subagents are working");
   });
 
   test("orders contextual indicators by priority and suppresses unread on selected row", () => {
@@ -122,11 +120,9 @@ describe("deriveSessionStatus", () => {
       "scheduled",
       "shared",
     ]);
-    expect(unselected.tooltip).toContain("Waiting for approval");
-    expect(unselected.tooltip).toContain("Last turn failed");
-    expect(unselected.tooltip).toContain("Unread reply");
-    expect(unselected.tooltip).toContain("2 scheduled");
-    expect(unselected.tooltip).toContain("Shared session");
+    expect(unselected.tooltip).toBe(
+      "Needs your approval • Last turn failed • New replies • 2 messages scheduled • Shared with guests",
+    );
 
     const selected = deriveSessionStatus(summary, {
       permissions: [perm],
@@ -139,5 +135,35 @@ describe("deriveSessionStatus", () => {
       "scheduled",
       "shared",
     ]);
+  });
+
+  test("words working agents, terminals and singular counts as sentences", () => {
+    const tooltip = (agents: SessionSummary["agents"], extra: Partial<SessionSummary> = {}) =>
+      deriveSessionStatus(baseSummary({ agents, ...extra })).tooltip;
+
+    expect(tooltip([{ kind: "main", provider: "claude-code", label: "Claude", working: true }])).toBe(
+      "Claude is working",
+    );
+    expect(
+      tooltip([
+        { kind: "main", provider: "claude-code", label: "Claude", working: false },
+        { id: "s1", kind: "subagent", label: "Sub", working: true },
+      ]),
+    ).toBe("1 subagent is working");
+    expect(
+      tooltip(
+        [
+          { kind: "main", provider: "claude-code", label: "Claude", working: true },
+          { id: "s1", kind: "subagent", label: "Sub", working: true },
+          { id: "s2", kind: "subagent", label: "Sub", working: true },
+          { id: "t1", kind: "terminal", label: "Shell", working: true },
+          { id: "t2", kind: "terminal", label: "Shell", working: true },
+        ],
+        { pendingApprovals: 1, scheduledCount: 1 },
+      ),
+    ).toBe(
+      "Claude & 2 subagents are working • 2 terminals running • Needs your approval • 1 message scheduled",
+    );
+    expect(tooltip([{ kind: "main", provider: "claude-code", label: "Claude", working: false }])).toBe("Idle");
   });
 });
