@@ -57,9 +57,14 @@ pub(super) enum IndicatorKind {
 
 impl IndicatorKind {
     /// Indicators that need the user stay coloured on a quiet row; the
-    /// informational ones (scheduled, shared) go greyscale there.
-    pub(super) fn keeps_colour(self) -> bool {
-        matches!(self, IndicatorKind::Approval | IndicatorKind::Error | IndicatorKind::Unread)
+    /// informational ones (scheduled, shared) go greyscale there, and so does
+    /// an error once the user has opened the session since it happened.
+    pub(super) fn keeps_colour(self, acknowledged: bool) -> bool {
+        match self {
+            IndicatorKind::Approval | IndicatorKind::Unread => true,
+            IndicatorKind::Error => !acknowledged,
+            IndicatorKind::Scheduled | IndicatorKind::Shared => false,
+        }
     }
 }
 
@@ -67,6 +72,8 @@ impl IndicatorKind {
 pub(super) struct Indicator {
     pub kind: IndicatorKind,
     pub label: String,
+    /// The user has seen the session since this appeared (it rests like a quiet agent).
+    pub acknowledged: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -92,6 +99,8 @@ pub(super) struct StatusInputs {
     pub client_approvals: usize,
     /// A reply landed since the session was last viewed.
     pub unread: bool,
+    /// The session was on screen after its last update (so after any error in it).
+    pub seen: bool,
 }
 
 fn rank(a: &SessionAgentSummary) -> u8 {
@@ -165,23 +174,24 @@ pub(super) fn derive_status(s: &SessionSummary, inputs: &StatusInputs) -> Status
     let mut indicators = Vec::new();
     let approvals = (s.pending_approvals as usize).max(inputs.client_approvals);
     if approvals > 0 {
-        indicators.push(Indicator { kind: IndicatorKind::Approval, label: "Needs your approval".into() });
+        indicators.push(Indicator { kind: IndicatorKind::Approval, label: "Needs your approval".into(), acknowledged: false });
     }
     if s.has_error {
-        indicators.push(Indicator { kind: IndicatorKind::Error, label: "Last turn failed".into() });
+        indicators.push(Indicator { kind: IndicatorKind::Error, label: "Last turn failed".into(), acknowledged: inputs.seen });
     }
     if inputs.unread {
-        indicators.push(Indicator { kind: IndicatorKind::Unread, label: "New replies".into() });
+        indicators.push(Indicator { kind: IndicatorKind::Unread, label: "New replies".into(), acknowledged: false });
     }
     if s.scheduled_count > 0 {
         indicators.push(Indicator { kind: IndicatorKind::Scheduled, label: match s.scheduled_count {
                 1 => "1 message scheduled".into(),
                 n => format!("{n} messages scheduled"),
             },
+            acknowledged: false,
         });
     }
     if s.shared {
-        indicators.push(Indicator { kind: IndicatorKind::Shared, label: "Shared with guests".into() });
+        indicators.push(Indicator { kind: IndicatorKind::Shared, label: "Shared with guests".into(), acknowledged: false });
     }
     let tooltip = tooltip_text(&all, &indicators);
     let quiet = !all.iter().any(|a| a.working);
@@ -275,6 +285,14 @@ impl SessionStatusState {
     /// that comes back starts at rest).
     pub(super) fn forget_unlisted(&self, listed: &[SessionSummary]) {
         self.fades.borrow_mut().retain(|id, _| listed.iter().any(|s| &s.id == id));
+    }
+
+    /// The session was last on screen at or after its last update.
+    pub(super) fn seen_since_update(&self, s: &SessionSummary) -> bool {
+        if self.unread.contains(&s.id) {
+            return false;
+        }
+        matches!((self.viewed.get(&s.id), parse_rfc3339(&s.updated_at)), (Some(v), Some(u)) if u <= *v)
     }
 
     pub(super) fn is_unread(&self, s: &SessionSummary, is_active: bool) -> bool {
@@ -478,7 +496,7 @@ fn throbber(id: SharedString, brand: Rgba, row: &RowBg, level: f32) -> AnyElemen
 
 fn indicator(ind: &Indicator, sid: &str, level: f32) -> AnyElement {
     // Only the informational marks follow the row's colour level.
-    let level = if ind.kind.keeps_colour() { 1.0 } else { level };
+    let level = if ind.kind.keeps_colour(ind.acknowledged) { 1.0 } else { level };
     let glyph = |which: Icon, color: Rgba| icon(which, 13.0, color).into_any_element();
     match ind.kind {
         IndicatorKind::Approval => {
@@ -493,7 +511,8 @@ fn indicator(ind: &Indicator, sid: &str, level: f32) -> AnyElement {
             )
             .into_any_element()
         }
-        IndicatorKind::Error => glyph(Icon::Warning, colors::ACCENT_RED()),
+        // Acknowledged: rests muted on a quiet row, red again under the pointer.
+        IndicatorKind::Error => glyph(Icon::Warning, mix(colors::TEXT_MUTED(), colors::ACCENT_RED(), level)),
         IndicatorKind::Unread => div()
             .flex_shrink_0()
             .size(px(7.))
@@ -522,6 +541,7 @@ impl TeaCodeApp {
             main_fallback,
             client_approvals: self.provider_ui.permissions.iter().filter(|p| p.session_id == s.id).count(),
             unread: self.session_status.is_unread(s, is_active),
+            seen: is_active || self.session_status.seen_since_update(s),
         };
         derive_status(s, &inputs)
     }
@@ -823,11 +843,31 @@ mod tests {
 
     #[test]
     fn only_indicators_that_need_the_user_keep_colour() {
-        assert!(IndicatorKind::Approval.keeps_colour());
-        assert!(IndicatorKind::Error.keeps_colour());
-        assert!(IndicatorKind::Unread.keeps_colour());
-        assert!(!IndicatorKind::Scheduled.keeps_colour());
-        assert!(!IndicatorKind::Shared.keeps_colour());
+        assert!(IndicatorKind::Approval.keeps_colour(true), "approval needs an answer, seen or not");
+        assert!(IndicatorKind::Error.keeps_colour(false));
+        assert!(!IndicatorKind::Error.keeps_colour(true), "an error the user has seen rests");
+        assert!(IndicatorKind::Unread.keeps_colour(false));
+        assert!(!IndicatorKind::Scheduled.keeps_colour(false));
+        assert!(!IndicatorKind::Shared.keeps_colour(false));
+    }
+
+    #[test]
+    fn an_error_is_acknowledged_once_the_session_is_seen() {
+        let mut s = summary();
+        s.has_error = true;
+        let error = |inputs: &StatusInputs| derive_status(&s, inputs).indicators.into_iter().find(|i| i.kind == IndicatorKind::Error).unwrap();
+        assert!(!error(&StatusInputs::default()).acknowledged);
+        assert!(error(&StatusInputs { seen: true, ..Default::default() }).acknowledged);
+
+        let mut state = SessionStatusState::default();
+        s.updated_at = "2026-01-01T00:00:10Z".into();
+        assert!(!state.seen_since_update(&s), "never viewed");
+        state.viewed.insert(s.id.clone(), parse_rfc3339("2026-01-01T00:00:05Z").unwrap());
+        assert!(!state.seen_since_update(&s), "viewed before the failure");
+        state.viewed.insert(s.id.clone(), parse_rfc3339("2026-01-01T00:00:10Z").unwrap());
+        assert!(state.seen_since_update(&s));
+        state.unread.insert(s.id.clone());
+        assert!(!state.seen_since_update(&s), "a reply landed since");
     }
 
     #[test]
