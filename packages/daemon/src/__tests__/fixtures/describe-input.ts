@@ -23,16 +23,16 @@ export async function describeInput(blocks: Array<Record<string, any>>): Promise
       out.push({ type: "text", text: String(b.text) });
     } else if (b.type === "image" && typeof b.data === "string") {
       // ACP image block
-      const bytes = Buffer.from(b.data, "base64");
+      const bytes = new Uint8Array(Buffer.from(b.data, "base64"));
       const md = await imageInfo(bytes);
       out.push({ type: "image", mimeType: b.mimeType, bytes: bytes.length, width: md.width, height: md.height });
     } else if (b.type === "image" && b.source?.type === "base64") {
       // Anthropic image block
-      const bytes = Buffer.from(b.source.data, "base64");
+      const bytes = new Uint8Array(Buffer.from(b.source.data, "base64"));
       const md = await imageInfo(bytes);
       out.push({ type: "image", mimeType: b.source.media_type, bytes: bytes.length, width: md.width, height: md.height });
     } else if (b.type === "localImage") {
-      const bytes = readFileSync(b.path);
+      const bytes = new Uint8Array(readFileSync(b.path));
       const md = await imageInfo(bytes);
       out.push({ type: "localImage", path: b.path, mimeType: `image/${md.format}`, bytes: bytes.length, width: md.width, height: md.height });
     } else {

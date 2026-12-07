@@ -767,7 +767,7 @@ describe("a tool cut short by an interrupt is interrupted, not failed", () => {
 
 describe("attached images reach vendor agents as images", () => {
   // 1×1 PNG, scaled up to a phone-photo-sized JPEG and a small screenshot-like PNG.
-  const PIXEL = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64");
+  const PIXEL = new Uint8Array(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64"));
   const bigJpeg = join(tmp, "photo.jpeg");
   const smallPng = join(tmp, "shot.png");
   const prevTmp = process.env.TEACODE_TMP_DIR;

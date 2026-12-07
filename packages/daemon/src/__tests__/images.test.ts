@@ -7,7 +7,7 @@ import { describePreparedImage, latestUserImages, prepareImageForModel } from ".
 import { acpPromptBlocks } from "../models/native/acp.ts";
 import type { SessionLogEntry } from "../storage/session-store.ts";
 
-const PIXEL = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64");
+const PIXEL = new Uint8Array(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64"));
 const tmp = mkdtempSync(join(tmpdir(), "teacode-images-"));
 const photo = join(tmp, "photo.jpg");
 const screenshot = join(tmp, "wide.png");
@@ -42,7 +42,7 @@ describe("image preparation for models", () => {
   test("small images pass through untouched; non-images are refused", async () => {
     const p = (await prepareImageForModel(small, "image/png"))!;
     expect(p.original).toBe(true);
-    expect(Buffer.from(p.bytes).equals(Buffer.from(await Bun.file(small).arrayBuffer()))).toBe(true);
+    expect(new Uint8Array(p.bytes)).toEqual(new Uint8Array(await Bun.file(small).arrayBuffer()));
     expect(await prepareImageForModel(notImage, "text/plain")).toBeNull();
     expect(await prepareImageForModel(join(tmp, "missing.png"), "image/png")).toBeNull();
   });
