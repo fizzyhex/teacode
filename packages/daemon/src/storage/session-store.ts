@@ -55,6 +55,8 @@ export type SessionLogEntry =
       delivery?: "unread";
       /** For unread messages: what the agent-facing text is built from when it is read. */
       pending?: UnreadPayload;
+      /** Sent without follow-up: never starts or steers a turn (see no-follow-up.ts). */
+      noFollowUp?: boolean;
     }
   | MessageStateEntry
   | {
@@ -141,6 +143,11 @@ export type MessageStateEntry =
       /** Everything the agent sees for it, notes in front included. */
       agentText: string;
       injectedMacros?: string[];
+      /**
+       * Already put into the vendor agent's own history (Codex `thread/inject_items`
+       * at the end of a turn), so its next turn's prompt leaves it out.
+       */
+      nativeDelivered?: boolean;
     }
   | {
       id: string;

@@ -39,7 +39,9 @@ import {
   toUserMessage,
   unreadMessages,
   type ResolvedUserMessage,
+  type UnreadScope,
 } from "../storage/user-messages.ts";
+import { endOfTurnDelivery, frameNoFollowUp } from "./no-follow-up.ts";
 import {
   getSessionTmpDir,
   resolveCwd,
@@ -116,6 +118,8 @@ export interface ChatSendOptions extends ChatSendPayload {
   schedule?: ScheduleTrigger;
   /** Defaults to the owner. */
   author?: Author;
+  /** Send without follow-up: never starts or steers a turn (see no-follow-up.ts). */
+  noFollowUp?: boolean;
 }
 
 export interface ChatSendResult {
@@ -152,6 +156,7 @@ interface AgentLoopOptions {
 const SCHEDULE_ITEM_GONE = "That scheduled message has already been sent or removed.";
 const MESSAGE_GONE = "That message no longer exists.";
 const MESSAGE_READ = "The agent has already read that message.";
+const NO_FOLLOW_UP_SEND_NOW = "That message was sent without follow-up; send a new message to get a reply.";
 /** How often to look for a usage reset time that isn't known yet. */
 const USAGE_POLL_MS = 60_000;
 /** setTimeout's ceiling (about 24.8 days); later times are re-armed on the way. */
@@ -1129,8 +1134,15 @@ export class SessionEngine {
     const payload = sendPayload(opts);
 
     if (opts.schedule) {
+      if (opts.noFollowUp) throw new Error("A message sent without follow-up can't be scheduled.");
       const scheduled = await this.scheduleMessage(sessionId, subagentId, author, payload, opts.schedule);
       return { result: { accepted: true, scheduled }, done: Promise.resolve() };
+    }
+
+    if (opts.noFollowUp) {
+      // Busy or idle, it only waits: no turn, no steer, and it doesn't lift a stop.
+      const { entry } = await this.prepareUserMessage(sessionId, subagentId, payload, author, "unread", { noFollowUp: true });
+      return { result: { accepted: true, messageId: entry.id }, done: Promise.resolve() };
     }
 
     const key = scheduleKey(sessionId, subagentId);
@@ -1248,7 +1260,8 @@ export class SessionEngine {
   async sendMessageNow(opts: { sessionId: string; subagentId?: string; messageId: string }): Promise<{ ok: true }> {
     const { sessionId, subagentId, messageId } = opts;
     const key = scheduleKey(sessionId, subagentId);
-    await this.requireUnread(sessionId, subagentId, messageId);
+    const msg = await this.requireUnread(sessionId, subagentId, messageId);
+    if (msg.noFollowUp) throw new Error(NO_FOLLOW_UP_SEND_NOW);
     this.stoppedKeys.delete(key);
     const active = this.activeModels.get(key);
     const ctrl = this.activeTurns.get(key);
@@ -1301,20 +1314,31 @@ export class SessionEngine {
    * Deliver every unread message of the key into the agent's context, oldest
    * first: a short note in front when the agent did things since it was
    * written (and any send-now notes), a `read` entry, `message.updated`.
-   * With `deliver`, each is handed to a running vendor turn first and stays
-   * unread if that fails. Returns how to run a turn for the last one read.
+   * With `deliver`, each is handed to the agent first and stays unread if
+   * that fails. Returns how to run a turn for the last plain one read (null
+   * when none was: ones sent without follow-up never start a turn).
+   *
+   * `scope` picks which unread messages (see UnreadScope); `needsFollowUp`
+   * reads nothing unless a plain one is waiting (a turn is about to start for
+   * it); `nativeDelivered` marks the reads as already in the vendor's history.
    */
   private async readUnread(
     sessionId: string,
     subagentId: string | undefined,
-    deliver?: (agentText: string) => Promise<boolean>,
+    opts: {
+      deliver?: (agentText: string) => Promise<boolean>;
+      scope?: UnreadScope;
+      needsFollowUp?: boolean;
+      nativeDelivered?: boolean;
+    } = {},
   ): Promise<AgentLoopOptions | null> {
+    const { deliver, scope = "all" } = opts;
     const key = scheduleKey(sessionId, subagentId);
     return this.withMessageLock(key, async () => {
       const entries = await this.store.readLog(sessionId, subagentId);
-      const unread = unreadMessages(entries);
-      if (unread.length === 0) {
-        this.pendingReadNotes.delete(key);
+      const unread = unreadMessages(entries, scope);
+      if (unread.length === 0 || (opts.needsFollowUp && unread.every((m) => m.noFollowUp))) {
+        if (scope !== "noFollowUp") this.pendingReadNotes.delete(key);
         return null;
       }
       let runOpts: AgentLoopOptions | null = null;
@@ -1333,14 +1357,16 @@ export class SessionEngine {
           },
           { startsTurn: false },
         );
-        const lines = [...(this.pendingReadNotes.get(key) ?? [])];
+        // Send-now notes belong with a plain message, not with a note.
+        const lines = msg.noFollowUp ? [] : [...(this.pendingReadNotes.get(key) ?? [])];
         const since = sinceThenNote(activitySince(entries, msg.index));
         if (since) lines.push(since);
-        const agentText = [lines.length > 0 ? formatNote(lines.join("\n")) : "", ...composed.notes, composed.agentText]
+        const body = msg.noFollowUp ? frameNoFollowUp(composed.agentText) : composed.agentText;
+        const agentText = [lines.length > 0 ? formatNote(lines.join("\n")) : "", ...composed.notes, body]
           .filter(Boolean)
           .join("\n\n");
         if (deliver && !(await deliver(agentText))) break;
-        this.pendingReadNotes.delete(key);
+        if (!msg.noFollowUp) this.pendingReadNotes.delete(key);
         const read = await this.store.appendLog(
           sessionId,
           {
@@ -1349,6 +1375,7 @@ export class SessionEngine {
             change: "read",
             agentText,
             injectedMacros: composed.injectedMacros,
+            ...(opts.nativeDelivered ? { nativeDelivered: true } : {}),
           },
           subagentId,
         );
@@ -1359,7 +1386,7 @@ export class SessionEngine {
           messageId: msg.entry.id,
           message: toUserMessage({ ...msg, delivery: "read", readAt: read.timestamp }),
         });
-        runOpts = composed.runOpts;
+        if (!msg.noFollowUp) runOpts = composed.runOpts;
       }
       return runOpts;
     });
@@ -1376,14 +1403,42 @@ export class SessionEngine {
     if (!active || !this.activeTurns.has(key) || active.model.transport === "pi-ai") return false;
     if (this.stoppedKeys.has(key) || !this.registry.canSteer(active.model)) return false;
     let delivered = true;
-    await this.readUnread(sessionId, subagentId, async (text) => {
-      if (!this.activeTurns.has(key)) return (delivered = false);
-      delivered = await this.registry
-        .steer(active.model, { sessionKey: key, role: active.role, text })
-        .catch(() => false);
-      return delivered;
+    await this.readUnread(sessionId, subagentId, {
+      // Messages sent without follow-up never steer.
+      scope: "followUp",
+      deliver: async (text) => {
+        if (!this.activeTurns.has(key)) return (delivered = false);
+        delivered = await this.registry
+          .steer(active.model, { sessionKey: key, role: active.role, text })
+          .catch(() => false);
+        return delivered;
+      },
     });
     return delivered;
+  }
+
+  /**
+   * A turn ended cleanly: hand over messages sent without follow-up where the
+   * agent can take them without replying (see endOfTurnDelivery). Elsewhere
+   * they wait for the start of the next turn.
+   */
+  private async readNoFollowUpAtTurnEnd(
+    sessionId: string,
+    subagentId: string | undefined,
+    model: ModelInfo,
+    role: AgentRole,
+  ): Promise<void> {
+    const key = scheduleKey(sessionId, subagentId);
+    const how = endOfTurnDelivery(model, this.registry.canInject(model));
+    if (how === "history") {
+      await this.readUnread(sessionId, subagentId, { scope: "noFollowUp" });
+    } else if (how === "inject") {
+      await this.readUnread(sessionId, subagentId, {
+        scope: "noFollowUp",
+        nativeDelivered: true,
+        deliver: (text) => this.registry.inject(model, { sessionKey: key, role, text }).catch(() => false),
+      });
+    }
   }
 
   // --- Turns -----------------------------------------------------------------
@@ -1456,7 +1511,8 @@ export class SessionEngine {
   /**
    * Start a turn (the key must be held): unread messages first, in send order
    * (unless a stop holds them back), then `first` if given. False when there
-   * was nothing to run.
+   * was nothing to run. Messages sent without follow-up are read with the rest
+   * but never start a turn on their own.
    */
   private async startTurn(
     sessionId: string,
@@ -1465,7 +1521,7 @@ export class SessionEngine {
     onMessageId?: (id: string) => void,
   ): Promise<boolean> {
     const key = scheduleKey(sessionId, subagentId);
-    let runOpts = this.stoppedKeys.has(key) ? null : await this.readUnread(sessionId, subagentId);
+    let runOpts = this.stoppedKeys.has(key) ? null : await this.readUnread(sessionId, subagentId, { needsFollowUp: !first });
     if (first) {
       const prepared = await this.prepareUserMessage(sessionId, subagentId, first.payload, first.author, "start");
       onMessageId?.(prepared.entry.id);
@@ -1725,6 +1781,7 @@ export class SessionEngine {
     opts: ChatSendPayload,
     author: Author,
     mode: "start" | "unread",
+    flags: { noFollowUp?: boolean } = {},
   ): Promise<{ entry: SessionLogEntry; runOpts: AgentLoopOptions | null }> {
     const meta = await this.store.loadMeta(sessionId);
     if (!meta) throw new Error(`Session ${sessionId} not found`);
@@ -1755,7 +1812,8 @@ export class SessionEngine {
           files,
           sender: "user",
           author,
-          steered: true,
+          // Sent without follow-up it never steers, busy or not.
+          ...(flags.noFollowUp ? { noFollowUp: true } : { steered: true }),
           delivery: "unread",
           pending: Object.keys(pending).length > 0 ? pending : undefined,
         },
@@ -1776,7 +1834,7 @@ export class SessionEngine {
           sender: "user",
           author,
           delivery: "unread",
-          steered: true,
+          ...(flags.noFollowUp ? { noFollowUp: true } : { steered: true }),
         },
       });
       return { entry, runOpts: null };
@@ -2319,9 +2377,10 @@ export class SessionEngine {
       for (let iter = 0; iter < MAX_TOOL_ITERATIONS; iter++) {
         if (abortController.signal.aborted) break;
 
-        // Unread messages join the turn here, before the log is read for this step.
+        // Unread messages join the turn here, before the log is read for this
+        // step. Ones sent without follow-up only at its start, never mid-turn.
         const unreadRunOpts = !this.stoppedKeys.has(turnKey)
-          ? await this.readUnread(sessionId, opts.subagentId)
+          ? await this.readUnread(sessionId, opts.subagentId, { scope: iter === 0 ? "all" : "followUp" })
           : null;
         if (effectiveRole !== "licensing" && unreadRunOpts?.licensingPrompt) {
           pendingLicensingPrompt = unreadRunOpts.licensingPrompt;
@@ -2813,6 +2872,9 @@ export class SessionEngine {
       // Interrupted to deliver a message: not a stop, and not an error either.
       const interrupted = this.interrupting.delete(turnKey);
       if (interrupted) turnError = undefined;
+      if (!abortController.signal.aborted && !turnError && !this.stoppedKeys.has(turnKey)) {
+        await this.readNoFollowUpAtTurnEnd(sessionId, opts.subagentId, resolved.model, effectiveRole).catch(() => {});
+      }
       if (lastUsageLimits) this.refreshUsageResets();
       const finishedAtMs = Date.now();
       const finishedAt = new Date(finishedAtMs).toISOString();

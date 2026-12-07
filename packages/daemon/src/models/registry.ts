@@ -364,6 +364,18 @@ export class ModelRegistry {
     return adapter.steer(req);
   }
 
+  /** Whether `model`'s transport can take input into its history between turns without running one. */
+  canInject(model: ModelInfo): boolean {
+    return typeof this.steerAdapter(model)?.inject === "function";
+  }
+
+  /** Add input to the agent's own history between turns (see ModelProviderAdapter.inject). */
+  async inject(model: ModelInfo, req: SteerRequest): Promise<boolean> {
+    const adapter = this.steerAdapter(model);
+    if (!adapter?.inject) return false;
+    return adapter.inject(req);
+  }
+
   setDaemonHttpUrl(url: string, token?: string): void {
     this.agyAdapter.setDaemonHttpUrl(url, token);
     this.providers?.setDaemonHttpUrl(url, token);

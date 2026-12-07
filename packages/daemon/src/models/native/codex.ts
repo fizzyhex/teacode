@@ -19,6 +19,7 @@ import {
   reasoningFromVendor,
   sameCwd,
   teacodeMcpServer,
+  withoutNativeDelivered,
 } from "./common.ts";
 import { JsonRpcPeer, RpcError, lastLines } from "./jsonl-process.ts";
 import type { PermissionBroker } from "./permissions.ts";
@@ -646,7 +647,9 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
     const server = this.srv;
     const key = `${req.sessionKey ?? "default"}:${req.role ?? "default"}`;
     const { threadId, fresh } = await this.openThread(server, req, key);
-    const input = await codexTurnInput(promptForTurn(req.messages, { fresh: fresh && req.messages.length > 1 }), req.messages);
+    // A thread that carries on already has what was injected between turns.
+    const messages = fresh ? req.messages : withoutNativeDelivered(req.messages);
+    const input = await codexTurnInput(promptForTurn(messages, { fresh: fresh && req.messages.length > 1 }), req.messages);
     if (server.turns.has(threadId)) throw new Error("Codex is still finishing the previous turn.");
 
     const turn: CodexTurn = {
@@ -715,6 +718,31 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
           clientUserMessageId: randomUUID(),
           input: [{ type: "text", text: req.text }],
           expectedTurnId: turn.turnId,
+        },
+        15_000,
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Between turns, Codex app-server adds raw Responses API items to a thread's
+   * model-visible history via `thread/inject_items` without running a turn.
+   * Only into a thread this server has open and that isn't mid-turn.
+   */
+  async inject(req: SteerRequest): Promise<boolean> {
+    const server = this.server;
+    if (!server) return false;
+    const known = this.threads.get(`${req.sessionKey}:${req.role ?? "default"}`);
+    if (!known || known.generation !== server.generation || server.turns.has(known.threadId)) return false;
+    try {
+      await server.request(
+        "thread/inject_items",
+        {
+          threadId: known.threadId,
+          items: [{ type: "message", role: "user", content: [{ type: "input_text", text: req.text }] }],
         },
         15_000,
       );

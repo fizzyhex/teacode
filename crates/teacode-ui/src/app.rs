@@ -596,6 +596,8 @@ enum MenuAction {
         subagent_id: Option<String>,
         message_id: String,
     },
+    /// The send button's menu: send the draft without asking for a reply.
+    SendWithoutFollowUp,
 }
 
 #[derive(Clone)]
@@ -623,6 +625,8 @@ fn icon_item(icon: Icon, label: impl Into<SharedString>, hint: Option<&'static s
 enum MenuOwner {
     NewTab,
     ComposerPlus,
+    /// The send button's menu (right-click): grows upward from its right edge.
+    ComposerSend,
     Layout,
 }
 
@@ -2895,13 +2899,46 @@ impl TeaCodeApp {
     /// Sends `text` to the active conversation. Returns false (and keeps the
     /// draft) when it couldn't be sent yet.
     pub(crate) fn send_chat_message(&mut self, text: String, cx: &mut Context<Self>) -> bool {
-        self.send_chat_message_with_schedule(text, None, cx)
+        self.send_chat_message_with(text, None, false, cx)
+    }
+
+    /// The composer's send button: send the draft (if any) and clear it.
+    /// `no_follow_up`: the agent reads it at its next turn; no turn starts for it.
+    fn send_draft(&mut self, no_follow_up: bool, cx: &mut Context<Self>) {
+        let text = self.chat_input.read(cx).value().trim().to_string();
+        if text.is_empty() && self.pending_attachments.is_empty() {
+            return;
+        }
+        if self.send_chat_message_with(text, None, no_follow_up, cx) {
+            self.chat_input.update(cx, |i, cx| i.clear(cx));
+        }
+    }
+
+    /// Right-click on the send button: "Send without follow-up", growing
+    /// upward from the composer's right edge.
+    fn open_send_menu(&mut self, fallback: Point<Pixels>, cx: &mut Context<Self>) {
+        let pos = match self.composer_bounds.get() {
+            Some(b) => point(b.right() - px(1.), b.top()),
+            None => fallback,
+        };
+        let entries = vec![icon_item(Icon::BellSlash, "Send without follow-up", None, MenuAction::SendWithoutFollowUp)];
+        self.open_menu_for(MenuOwner::ComposerSend, pos, entries, cx);
     }
 
     pub(crate) fn send_chat_message_with_schedule(
         &mut self,
         text: String,
         schedule: Option<ScheduleTrigger>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.send_chat_message_with(text, schedule, false, cx)
+    }
+
+    fn send_chat_message_with(
+        &mut self,
+        text: String,
+        schedule: Option<ScheduleTrigger>,
+        no_follow_up: bool,
         cx: &mut Context<Self>,
     ) -> bool {
         if let Some(reason) = self.blocked_by_setup(&text) {
@@ -2943,6 +2980,8 @@ impl TeaCodeApp {
         let mut params = json!({ "sessionId": session_id, "text": text, "mentions": mentions });
         if let Some(trigger) = schedule {
             params["schedule"] = json!(trigger);
+        } else if no_follow_up {
+            params["noFollowUp"] = json!(true);
         }
         if !attachments_json.is_empty() {
             params["attachments"] = json!(attachments_json);
@@ -2964,7 +3003,8 @@ impl TeaCodeApp {
             params["cwd"] = json!(null);
         }
         let live_key = Self::live_key(&session_id, self.active_subagent_id());
-        if !is_scheduled && !self.is_active_streaming() {
+        // Sent without follow-up, no reply is coming.
+        if !is_scheduled && !no_follow_up && !self.is_active_streaming() {
             self.live_sessions.entry(live_key.clone()).or_default().awaiting_reply = true;
         }
         self.client.call(format!("chat.send:{live_key}"), "chat.send", params);
@@ -4083,6 +4123,7 @@ impl TeaCodeApp {
             MenuAction::MessageRetract { session_id, subagent_id, message_id } => {
                 self.message_retract(session_id, subagent_id, message_id);
             }
+            MenuAction::SendWithoutFollowUp => self.send_draft(true, cx),
         }
         cx.notify();
     }
@@ -7406,7 +7447,7 @@ impl TeaCodeApp {
         // Read in the last moment: the amber "unread" edge fades out once.
         let just_read = !is_unread
             && msg.read_at.as_deref().and_then(elapsed_secs_since_rfc3339).is_some_and(|s| s <= 1);
-        let can_send_now = self.can_manage_unread_message(msg);
+        let can_send_now = self.can_manage_unread_message(msg) && msg.can_send_now();
         let is_own_unread = self.is_own_unread_message(msg);
         let active_sid = self.active_session_id.clone();
         let active_sub = self.active_subagent_id().map(str::to_string);
@@ -7540,6 +7581,18 @@ impl TeaCodeApp {
                                     .flex()
                                     .items_center()
                                     .gap(px(2.0))
+                                    .when(msg.no_follow_up, |d| {
+                                        // Sent without follow-up: a quiet bell-slash, no banner.
+                                        d.child(
+                                            div()
+                                                .id(SharedString::from(format!("msg-nfu-{}", msg.id)))
+                                                .mr(px(2.0))
+                                                .flex()
+                                                .items_center()
+                                                .tooltip(tooltip(message_actions::NO_FOLLOW_UP_LABEL, None))
+                                                .child(icon(Icon::BellSlash, 11.0, colors::TEXT_MUTED())),
+                                        )
+                                    })
                                     .child(clock_utc(&msg.timestamp))
                                     .when(msg.shows_delivery_ticks(), |d| d.child(self.delivery_ticks(msg, cx))),
                             ),
@@ -10269,6 +10322,10 @@ impl TeaCodeApp {
                             .child(div().flex_1())
                             .child({
                                 let streaming = self.is_active_streaming();
+                                let send_menu_open = self
+                                    .context_menu
+                                    .as_ref()
+                                    .is_some_and(|m| m.owner == Some(MenuOwner::ComposerSend));
                                 div()
                                     .flex_shrink_0()
                                     .flex()
@@ -10288,15 +10345,17 @@ impl TeaCodeApp {
                                                 .justify_center()
                                                 .cursor_pointer()
                                                 .hover(|s| s.bg(colors::ACCENT_LEAF()).shadow(vec![leaf_glow(0.35, 16.0, 0.0)]))
-                                                .tooltip(tooltip("Send — read at the agent's next step", Some("Enter")))
-                                                .on_click(cx.listener(|this, _ev, _w, cx| {
-                                                    let text = this.chat_input.read(cx).value().trim().to_string();
-                                                    if !text.is_empty() || !this.pending_attachments.is_empty() {
-                                                        if this.send_chat_message(text, cx) {
-                                                            this.chat_input.update(cx, |i, cx| i.clear(cx));
-                                                        }
-                                                    }
-                                                }))
+                                                .when(!send_menu_open, |d| {
+                                                    d.tooltip(tooltip("Send — read at the agent's next step", Some("Enter")))
+                                                })
+                                                .on_click(cx.listener(|this, _ev, _w, cx| this.send_draft(false, cx)))
+                                                .on_mouse_down(
+                                                    MouseButton::Right,
+                                                    cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
+                                                        this.open_send_menu(ev.position, cx);
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
                                                 .child(icon(Icon::PaperPlaneRightFill, scale::ICON, colors::BG_VOID())),
                                         )
                                     })
@@ -10329,15 +10388,17 @@ impl TeaCodeApp {
                                                         .hover(|s| s.bg(colors::ACCENT_LEAF()).shadow(vec![leaf_glow(0.35, 16.0, 0.0)]))
                                                 })
                                                 .when(!can_send, |d| d.bg(colors::BG_ACTIVE()))
-                                                .tooltip(tooltip("Send", Some("Enter")))
-                                                .on_click(cx.listener(|this, _ev, _w, cx| {
-                                                    let text = this.chat_input.read(cx).value().trim().to_string();
-                                                    if !text.is_empty() || !this.pending_attachments.is_empty() {
-                                                        if this.send_chat_message(text, cx) {
-                                                            this.chat_input.update(cx, |i, cx| i.clear(cx));
-                                                        }
-                                                    }
-                                                }))
+                                                .when(!send_menu_open, |d| d.tooltip(tooltip("Send", Some("Enter"))))
+                                                .on_click(cx.listener(|this, _ev, _w, cx| this.send_draft(false, cx)))
+                                                .when(can_send, |d| {
+                                                    d.on_mouse_down(
+                                                        MouseButton::Right,
+                                                        cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
+                                                            this.open_send_menu(ev.position, cx);
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    )
+                                                })
                                                 .child(icon(
                                                     Icon::PaperPlaneRightFill,
                                                     14.0,
@@ -11260,6 +11321,8 @@ impl TeaCodeApp {
         let upward = menu.owner == Some(MenuOwner::ComposerPlus);
         let (position, corner, drift) = if upward {
             (point(menu.position.x, self.above_composer(menu.position.y)), Corner::BottomLeft, 6.0)
+        } else if menu.owner == Some(MenuOwner::ComposerSend) {
+            (point(menu.position.x, self.above_composer(menu.position.y)), Corner::BottomRight, 6.0)
         } else {
             (menu.position, Corner::TopLeft, -6.0)
         };

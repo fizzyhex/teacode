@@ -2336,6 +2336,27 @@ button:disabled {
   background: #ffffff;
 }
 
+/* Send button: long-press / right-click opens its menu, so no OS callout or text selection. */
+.send-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.btn-circle-send {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+  touch-action: manipulation;
+}
+
+.send-menu {
+  bottom: calc(100% + 8px);
+  right: 0;
+  min-width: 220px;
+  padding: 4px;
+  transform-origin: bottom right;
+}
+
 /* Nothing to send: a quiet outline rather than a greyed-out white disc. */
 .btn-circle-send:disabled {
   opacity: 1;
@@ -4034,6 +4055,14 @@ button.tc-chip:active {
 /* ---------------------------------------------------------------------------
    Message delivery ticks & read-receipt popover
    --------------------------------------------------------------------------- */
+
+/* Sent without follow-up: a quiet bell-slash beside the time. */
+.msg-no-follow-up {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-muted);
+  opacity: 0.8;
+}
 
 .delivery-wrap {
   position: relative;

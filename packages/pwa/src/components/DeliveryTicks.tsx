@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+import { deliveryPopoverText } from "../lib/delivery.ts";
 import { formatClockTime } from "../lib/format.ts";
 import type { DeliveryState } from "../lib/protocol.ts";
 import { Icon } from "./Icon.tsx";
@@ -12,14 +13,14 @@ export function DeliveryTicks({
   delivery,
   sentAt,
   readAt,
+  noFollowUp,
 }: {
   delivery?: DeliveryState;
   sentAt: string;
   readAt?: string;
+  noFollowUp?: boolean;
 }) {
   const isUnread = delivery === "unread";
-  const sentTime = formatClockTime(sentAt);
-  const readTime = readAt ? formatClockTime(readAt) : sentTime;
 
   const [pinnedOpen, setPinnedOpen] = useState(false);
   const [hoverOpen, setHoverOpen] = useState(false);
@@ -45,14 +46,10 @@ export function DeliveryTicks({
     };
   }, []);
 
-  const primaryText = isUnread ? "Unread" : readTime ? `Read ${readTime}` : "Read";
-  const secondaryText = isUnread
-    ? sentTime
-      ? `Delivered ${sentTime}`
-      : null
-    : readAt && sentTime
-      ? `Sent ${sentTime}`
-      : null;
+  const { primary: primaryText, secondary: secondaryText } = deliveryPopoverText(
+    { delivery, readAt, timestamp: sentAt, noFollowUp },
+    formatClockTime,
+  );
 
   const ariaLabel = secondaryText ? `${primaryText} · ${secondaryText}` : primaryText;
 

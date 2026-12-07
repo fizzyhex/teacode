@@ -352,6 +352,9 @@ pub struct UserMessage {
     pub read_at: Option<String>,
     #[serde(default)]
     pub steered: bool,
+    /// Sent without follow-up: a note for the agent's next turn that never starts one.
+    #[serde(default)]
+    pub no_follow_up: bool,
 }
 
 impl UserMessage {
@@ -363,6 +366,12 @@ impl UserMessage {
     /// or read later (`read_at`). A message that started a turn shows its time only.
     pub fn shows_delivery_ticks(&self) -> bool {
         self.is_unread() || self.read_at.is_some()
+    }
+
+    /// Whether "Send now" applies: unread, and not sent without follow-up
+    /// (sending that now would defeat the point).
+    pub fn can_send_now(&self) -> bool {
+        self.is_unread() && !self.no_follow_up
     }
 }
 
@@ -1293,6 +1302,29 @@ mod tests {
         .expect("UserMessage");
         assert!(msg.steered);
         assert_eq!(msg.author.as_ref().map(|a| a.name.as_str()), Some("Alex"));
+        assert!(!msg.no_follow_up);
+    }
+
+    #[test]
+    fn messages_sent_without_follow_up_show_ticks_but_no_send_now() {
+        let mut msg: UserMessage = serde_json::from_value(json!({
+            "id": "m-2",
+            "text": "fyi",
+            "mentions": [],
+            "timestamp": "2026-12-06T18:10:00Z",
+            "delivery": "unread",
+            "noFollowUp": true
+        }))
+        .expect("UserMessage");
+        assert!(msg.no_follow_up);
+        assert!(msg.shows_delivery_ticks());
+        assert!(!msg.can_send_now());
+        msg.no_follow_up = false;
+        assert!(msg.can_send_now());
+        msg.no_follow_up = true;
+        msg.delivery = Some(DeliveryState::Read);
+        msg.read_at = Some("2026-12-06T18:12:00Z".into());
+        assert!(msg.shows_delivery_ticks());
     }
 
     #[test]

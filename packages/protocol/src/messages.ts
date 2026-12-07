@@ -428,7 +428,10 @@ export type InviteInfo = z.infer<typeof InviteInfoSchema>;
 // A plain send while the agent is busy is a *steer*: it lands in the transcript
 // at once, unread, and the agent reads it at its next step (or at once with
 // message.sendNow). A *scheduled* message waits outside the transcript until
-// its trigger fires, then is sent like a plain send.
+// its trigger fires, then is sent like a plain send. A message sent *without
+// follow-up* (`noFollowUp`) never starts a turn or steers one: it waits unread
+// and the agent gets it at the start of its next turn (or, where the agent can
+// take it without replying, at the end of the current one).
 
 /**
  * unread: in the transcript, not yet seen by the agent.
@@ -496,6 +499,8 @@ export const UserMessageSchema = z.object({
   readAt: z.string().optional(),
   /** It arrived as a steer into a running turn rather than starting one. */
   steered: z.boolean().optional(),
+  /** Sent without follow-up: a note for the agent's next turn that never starts one. */
+  noFollowUp: z.boolean().optional(),
 });
 export type UserMessage = z.infer<typeof UserMessageSchema>;
 
@@ -759,6 +764,12 @@ export const RpcMethods = {
      * Result: { accepted: true, messageId } when sent, { accepted: true, scheduled: ScheduledMessage } when scheduled.
      */
     schedule: ScheduleTriggerSchema.optional(),
+    /**
+     * Send without follow-up: lands unread and never starts or steers a turn.
+     * The agent gets it at the start of its next turn, or at the end of the
+     * current one where it can take it there without replying. Not with `schedule`.
+     */
+    noFollowUp: z.boolean().optional(),
   }),
   "chat.stop": z.object({
     sessionId: SafeIdSchema,

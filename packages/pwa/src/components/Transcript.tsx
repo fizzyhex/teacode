@@ -21,7 +21,7 @@ import {
 } from "../state/store.ts";
 import { useConfirmTap } from "./useConfirmTap.ts";
 import { DeliveryTicks } from "./DeliveryTicks.tsx";
-import { shouldShowDeliveryTicks } from "../lib/delivery.ts";
+import { NO_FOLLOW_UP_LABEL, shouldShowDeliveryTicks } from "../lib/delivery.ts";
 import { Icon, type IconName } from "./Icon.tsx";
 import { FileChip, MarkdownBody, UserText } from "./MessageBody.tsx";
 import {
@@ -148,7 +148,8 @@ function UserMessageBubble({
 
   const isUnread = message.delivery === "unread";
   const mine = isAuthorOf(message.author?.id);
-  const canSendNow = isUnread && (mine || canDrive.value);
+  // Sent without follow-up: sending it now would defeat the point.
+  const canSendNow = isUnread && !message.noFollowUp && (mine || canDrive.value);
   // Name other people's messages; your own need no label.
   const showAuthor =
     message.author && !mine && (message.author.kind === "guest" || message.sender !== "parent");
@@ -274,12 +275,18 @@ function UserMessageBubble({
         )}
 
         <div class="msg-user-footer">
+          {message.noFollowUp && (
+            <span class="msg-no-follow-up" title={NO_FOLLOW_UP_LABEL} aria-label={NO_FOLLOW_UP_LABEL} role="img">
+              <Icon name="bell-slash" class="icon-xs" />
+            </span>
+          )}
           <span class="msg-time">{formatClockTime(message.timestamp)}</span>
           {shouldShowDeliveryTicks(message) && (
             <DeliveryTicks
               delivery={message.delivery}
               sentAt={message.timestamp}
               readAt={message.readAt}
+              noFollowUp={message.noFollowUp}
             />
           )}
         </div>
