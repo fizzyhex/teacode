@@ -1,0 +1,66 @@
+import type { CompactionInfo } from "@teacode/protocol";
+import type { SessionLogEntry } from "../storage/session-store.ts";
+
+type CompactionEntry = Extract<SessionLogEntry, { type: "compaction" }>;
+
+/**
+ * Whether a compaction entry cuts teacode's own context. A vendor agent's
+ * compaction without a summary only marks the transcript: teacode has
+ * nothing to put in place of what it dropped, so its history stays.
+ */
+export function isContextBoundary(entry: SessionLogEntry): entry is CompactionEntry {
+  return entry.type === "compaction" && !(entry.source === "vendor" && !entry.summary.trim());
+}
+
+/** Index of the latest compaction that cuts the context, or -1. */
+export function latestBoundaryIndex(entries: readonly SessionLogEntry[]): number {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (isContextBoundary(entries[i]!)) return i;
+  }
+  return -1;
+}
+
+/**
+ * What the model sees now: the latest compaction's summary, then every entry
+ * after the last one it folded in (`compactedUpToId`). Entries the planner
+ * kept verbatim sit before the compaction entry in the log, so they're
+ * taken from there, not dropped.
+ */
+export function activeContext(entries: readonly SessionLogEntry[]): {
+  summary: CompactionEntry | null;
+  entries: SessionLogEntry[];
+} {
+  const at = latestBoundaryIndex(entries);
+  if (at < 0) return { summary: null, entries: entries.filter((e) => !isContextBoundary(e)) };
+  const summary = entries[at] as CompactionEntry;
+  let from = at + 1;
+  const upTo = entries.findIndex((e) => e.id === summary.compactedUpToId);
+  if (upTo >= 0 && upTo < at) from = upTo + 1;
+  const rest = entries.slice(from).filter((e) => e.type !== "compaction");
+  return { summary, entries: rest };
+}
+
+/** Every compaction in the log, for the transcript's dividers. */
+export function compactionInfos(entries: readonly SessionLogEntry[]): CompactionInfo[] {
+  const out: CompactionInfo[] = [];
+  for (const e of entries) {
+    if (e.type !== "compaction") continue;
+    out.push({
+      id: e.id,
+      timestamp: e.timestamp,
+      trigger: e.trigger ?? "auto",
+      source: e.source ?? "teacode",
+      agent: e.agent,
+      compactedCount: e.compactedCount,
+      tokensBefore: e.tokensBefore,
+      tokensAfter: e.tokensAfter,
+      summary: e.summary,
+      instructions: e.instructions,
+    });
+  }
+  return out;
+}
+
+export function compactionInfoOf(entry: SessionLogEntry): CompactionInfo | undefined {
+  return entry.type === "compaction" ? compactionInfos([entry])[0] : undefined;
+}

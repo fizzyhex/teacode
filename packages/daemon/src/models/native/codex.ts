@@ -142,6 +142,13 @@ interface CodexTurn {
   cards: Map<string, CodexCard>;
   limits: UsageLimit[];
   usage?: { input: number; cached: number; output: number };
+  /** `last.totalTokens`: the context's size (Orca: "measures context, including after compaction"). */
+  contextTokens?: number;
+  contextWindow?: number;
+  /** A `thread/compact/start` we asked for, so its compaction is "manual". */
+  compacting?: boolean;
+  /** A compaction already reported (item/completed and the legacy thread/compacted both arrive). */
+  compacted?: boolean;
   planId?: string;
   errored: boolean;
   /** Set once the turn is interrupted (stop, or a message sent now). */
@@ -381,6 +388,10 @@ class CodexServer {
       case "item/started":
       case "item/completed": {
         const item = (params.item ?? {}) as Record<string, unknown>;
+        if (item.type === "contextCompaction") {
+          if (method === "item/completed") this.compacted(turn);
+          break;
+        }
         const id = String(item.id ?? "");
         if (!id) break;
         if (item.type === "plan" && typeof item.text === "string") {
@@ -434,8 +445,14 @@ class CodexServer {
         });
         break;
       }
+      case "thread/compacted":
+        this.compacted(turn);
+        break;
       case "thread/tokenUsage/updated": {
-        const usage = (params.tokenUsage as { last?: Record<string, number> } | undefined)?.last;
+        const tu = params.tokenUsage as { last?: Record<string, number>; modelContextWindow?: number } | undefined;
+        const usage = tu?.last;
+        if (typeof usage?.totalTokens === "number" && usage.totalTokens > 0) turn.contextTokens = usage.totalTokens;
+        if (typeof tu?.modelContextWindow === "number" && tu.modelContextWindow > 0) turn.contextWindow = tu.modelContextWindow;
         if (usage) {
           turn.usage = {
             input: (usage.inputTokens ?? 0) - (usage.cachedInputTokens ?? 0),
@@ -469,6 +486,13 @@ class CodexServer {
     }
   }
 
+  private compacted(turn: CodexTurn): void {
+    if (turn.compacted) return;
+    turn.compacted = true;
+    turn.queue.push({ type: "compaction", trigger: turn.compacting ? "manual" : "auto", preTokens: turn.contextTokens });
+    turn.contextTokens = undefined;
+  }
+
   private finishTurn(turn: CodexTurn, status: string, error?: string): void {
     for (const [id, card] of turn.cards) {
       if (card.status === "running") {
@@ -488,6 +512,8 @@ class CodexServer {
         cacheHitRate: totalIn > 0 ? u.cached / totalIn : 0,
       },
       usageLimits: turn.limits.length > 0 ? turn.limits : this.lastLimits.length > 0 ? this.lastLimits : undefined,
+      contextTokens: turn.contextTokens,
+      contextWindow: turn.contextWindow,
     });
     if (status === "failed" && !turn.errored) turn.queue.push({ type: "error", message: error ?? "Codex could not finish the turn." });
     turn.queue.push({ type: "done", stopReason: status });
@@ -759,6 +785,47 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
     } catch {
       return false;
     }
+  }
+
+  /**
+   * Codex's own compaction (`thread/compact/start`). It runs as a turn on the
+   * thread, and takes no instructions.
+   */
+  async *compact(req: StreamRequest): AsyncIterable<StreamChunk> {
+    const key = `${req.sessionKey ?? "default"}:${req.role ?? "default"}`;
+    if (!this.threads.has(key) && !this.bindings.get(key, this.spec.id)) {
+      yield { type: "error", message: "Codex has no conversation to compact yet." };
+      return;
+    }
+    const queue = new ChunkQueue();
+    const run = (async () => {
+      const server = this.srv;
+      const { threadId, fresh } = await this.openThread(server, req, key);
+      if (fresh) throw new Error("Codex has no conversation to compact yet.");
+      if (server.turns.has(threadId)) throw new Error("Codex is still finishing the previous turn.");
+      const turn: CodexTurn = {
+        threadId,
+        queue,
+        req,
+        cwd: resolveCwd(req.cwd),
+        cards: new Map(),
+        limits: [],
+        errored: false,
+        compacting: true,
+      };
+      server.turns.set(threadId, turn);
+      try {
+        await server.request("thread/compact/start", { threadId }, 60_000);
+      } catch (err) {
+        server.turns.delete(threadId);
+        throw err;
+      }
+    })().catch((err: unknown) => {
+      queue.push({ type: "error", message: err instanceof Error ? err.message : String(err) });
+      queue.close();
+    });
+    yield* queue.drain();
+    await run;
   }
 
   shutdown(): void {

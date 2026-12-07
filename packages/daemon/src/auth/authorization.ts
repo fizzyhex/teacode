@@ -127,6 +127,7 @@ export const METHOD_RULES = {
   "git.removeWorktree": owner,
 
   "compaction.run": drive("sessionId"),
+  "context.usage": view("sessionId"),
 
   "browser.opened": owner,
   "browser.stateChanged": owner,

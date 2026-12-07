@@ -83,6 +83,7 @@ macro_rules! details_mut {
 
 mod asks;
 mod commands;
+mod context_ring;
 mod devices;
 mod docs;
 mod file_chips;
@@ -282,6 +283,8 @@ enum TimelineItem {
     TurnFinished(TurnInfo),
     /// An agent's questions (`tc ask`).
     Ask(crate::protocol::AskInfo),
+    /// Where the context was compacted (context_ring.rs).
+    Compaction(crate::protocol::CompactionInfo),
 }
 
 impl TimelineItem {
@@ -293,6 +296,7 @@ impl TimelineItem {
             Self::Tool(t) => &t.started_at,
             Self::TurnFinished(t) => t.finished_at.as_deref().unwrap_or(&t.started_at),
             Self::Ask(a) => &a.created_at,
+            Self::Compaction(c) => &c.timestamp,
         }
     }
 
@@ -302,6 +306,7 @@ impl TimelineItem {
             Self::TurnActive { .. } => 1,
             Self::Tool(_) | Self::Section(_) | Self::Ask(_) => 2,
             Self::TurnFinished(_) => 3,
+            Self::Compaction(_) => 4,
         }
     }
 }
@@ -393,6 +398,10 @@ enum ConvRow {
     /// A section still streaming in, by id.
     Streaming(String),
     Dots,
+    /// A compaction divider, and whether its summary is open (context_ring.rs).
+    Compaction(crate::protocol::CompactionInfo, bool),
+    /// A compaction running now.
+    Compacting,
     BottomPad,
 }
 
@@ -416,6 +425,8 @@ impl ConvRow {
             // not replay its entrance when it lands.
             Self::Streaming(id) => format!("s:{id}").into(),
             Self::Dots => "dots".into(),
+            Self::Compaction(c, _) => format!("compaction:{}", c.id).into(),
+            Self::Compacting => "compacting".into(),
         }
     }
 
@@ -443,6 +454,7 @@ impl ConvRow {
             Self::Tool { tool, children } => of(3, &(tool, children)),
             Self::TurnFinished(t) => of(4, t),
             Self::Ask { ask, ui } => of(5, &(ask, ui)),
+            Self::Compaction(c, expanded) => of(5, &(c, expanded)),
             _ => 0,
         }
     }
@@ -817,6 +829,7 @@ pub struct TeaCodeApp {
     devices_ui: DevicesUiState,
     remote_ui: RemoteUiState,
     mcp_ui: McpUiState,
+    context_ui: context_ring::ContextUiState,
     run_on_ui: RunOnUiState,
     /// `None` = all devices, `Some("__local__")` = this device, `Some(device_id)` = peer.
     session_device_filter: Option<String>,
@@ -1206,6 +1219,7 @@ impl TeaCodeApp {
             devices_ui,
             remote_ui: RemoteUiState::new(invite_label_input),
             mcp_ui,
+            context_ui: Default::default(),
             run_on_ui: RunOnUiState::new(run_on_cwd_input),
             session_device_filter: None,
             models: initial_models,
@@ -1928,6 +1942,9 @@ impl TeaCodeApp {
             RpcInbox::Response { tag, result } if tag.starts_with("ask.") => {
                 self.handle_ask_response(&tag, result, cx);
             }
+            RpcInbox::Response { tag, result } if tag.starts_with("context.usage:") || tag.starts_with("compaction.run:") => {
+                self.handle_context_response(&tag, result, cx);
+            }
             RpcInbox::Response { tag, result } if tag.starts_with("mcp.") => {
                 self.handle_mcp_response(&tag, result, cx);
             }
@@ -2477,11 +2494,14 @@ impl TeaCodeApp {
                     }
                 });
             }
-            DaemonEvent::CompactionStarted { session_id } if self.is_active(&session_id) => {
-                self.toast("Compacting context…", false, cx);
+            DaemonEvent::CompactionStarted { session_id, started_at } => {
+                self.on_compaction_started(session_id, started_at, cx);
             }
-            DaemonEvent::CompactionFinished { session_id, compacted_entries, .. } if self.is_active(&session_id) => {
-                self.toast(format!("Compacted {compacted_entries} entries"), false, cx);
+            DaemonEvent::CompactionFinished { session_id, compaction, note, .. } => {
+                self.on_compaction_finished(session_id, compaction, note, cx);
+            }
+            DaemonEvent::ContextUpdated { session_id, usage } => {
+                self.on_context_updated(session_id, usage, cx);
             }
             DaemonEvent::SubagentSpawned {
                 session_id,
@@ -2851,6 +2871,7 @@ impl TeaCodeApp {
             self.sync_cwd_from_session(summary_cwd.as_deref(), cx);
         }
         self.client.call("session.get", "session.get", json!({ "id": id }));
+        self.request_context_usage(&id);
         self.refresh_macros();
     }
 
@@ -3126,6 +3147,11 @@ impl TeaCodeApp {
     fn send_draft(&mut self, no_follow_up: bool, cx: &mut Context<Self>) {
         let text = self.chat_input.read(cx).value().trim().to_string();
         if text.is_empty() && self.pending_attachments.is_empty() {
+            return;
+        }
+        if let Some(instructions) = context_ring::parse_compact_command(&text).filter(|_| self.pending_attachments.is_empty()) {
+            self.chat_input.update(cx, |i, cx| i.clear(cx));
+            self.run_compaction(instructions, cx);
             return;
         }
         if self.send_chat_message_with(text, None, no_follow_up, cx) {
@@ -10774,6 +10800,7 @@ impl TeaCodeApp {
                                 }))
                             })
                             .child(div().flex_1())
+                            .children(self.render_context_ring(cx))
                             .child({
                                 let streaming = self.is_active_streaming();
                                 let send_menu_open = self
@@ -12600,6 +12627,9 @@ impl TeaCodeApp {
             }
         }
         timeline.extend(self.active_asks().into_iter().cloned().map(TimelineItem::Ask));
+        if let (None, Some(d)) = (active_sub, detail) {
+            timeline.extend(d.compactions.iter().cloned().map(TimelineItem::Compaction));
+        }
         if streaming_active {
             let live_key = Self::live_key(&session_id, self.active_subagent_id());
             let live = self.live_sessions.get(&live_key);
@@ -12650,7 +12680,14 @@ impl TeaCodeApp {
                     let ui = self.ask_ui_signature(&ask);
                     rows.push(ConvRow::Ask { ask, ui });
                 }
+                TimelineItem::Compaction(c) => {
+                    let expanded = self.context_ui.expanded.contains(&c.id);
+                    rows.push(ConvRow::Compaction(c, expanded));
+                }
             }
+        }
+        if active_sub.is_none() && self.context_ui.compacting.contains_key(&session_id) {
+            rows.push(ConvRow::Compacting);
         }
         if streaming_active && active_thinking_nonempty {
             rows.push(ConvRow::Thinking(session_id.clone()));
@@ -12822,6 +12859,8 @@ impl TeaCodeApp {
                 let el = self.render_ask_card(&session_id, ask, cx);
                 self.enter_item(key, el)
             }
+            ConvRow::Compaction(c, expanded) => self.render_compaction_break(c, *expanded, cx),
+            ConvRow::Compacting => self.render_compacting_break(),
         };
         // A centred column, CHAT_MAX_W at most. A row (not column) flex
         // resolves the column's width before its text is measured.
@@ -13170,6 +13209,7 @@ impl Render for TeaCodeApp {
         let macro_picker = self.render_macro_picker(cx);
         let closing_command_picker = self.render_closing_command_picker(cx);
         let command_picker = self.render_command_picker(cx);
+        let context_card = self.render_context_card(cx);
         let closing_schedule_popover = self.render_closing_schedule_popover(cx);
         let schedule_popover = self.render_schedule_popover(cx);
         let closing_cwd_picker = self.render_closing_cwd_picker(cx);
@@ -13301,6 +13341,7 @@ impl Render for TeaCodeApp {
             .children(macro_picker)
             .children(closing_command_picker)
             .children(command_picker)
+            .children(context_card)
             .children(closing_schedule_popover)
             .children(schedule_popover)
             .children(closing_cwd_picker)

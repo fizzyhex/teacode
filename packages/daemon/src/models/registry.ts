@@ -487,6 +487,15 @@ export class ModelRegistry {
     return adapter.inject(req);
   }
 
+  /**
+   * The agent's own compaction for `req.model`, or null when its transport has
+   * none (see ModelProviderAdapter.compact).
+   */
+  compactNative(req: StreamRequest, instructions?: string): AsyncIterable<StreamChunk> | null {
+    const adapter = this.steerAdapter(req.model);
+    return adapter?.compact ? adapter.compact(req, instructions) : null;
+  }
+
   setDaemonHttpUrl(url: string, token?: string): void {
     this.agyAdapter.setDaemonHttpUrl(url, token);
     this.providers?.setDaemonHttpUrl(url, token);

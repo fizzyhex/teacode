@@ -32,6 +32,7 @@ import {
   type StoragePaths,
 } from "./paths.ts";
 import { transcriptMessages } from "./user-messages.ts";
+import { compactionInfos, isContextBoundary } from "../context/active-context.ts";
 import { responseEditedTipNote, responseWrittenTipNote } from "../context/system-prompt.ts";
 
 /** Section id to author, from a log's `section_author` entries (the last one wins). */
@@ -81,6 +82,8 @@ export type SessionLogEntry =
       thinking?: string;
       toolCalls?: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
       usage?: CacheStats;
+      /** The context's size after this reply, as the transport measured it (vendor agents). */
+      context?: { tokens: number; window?: number };
     }
   | {
       id: string;
@@ -109,6 +112,13 @@ export type SessionLogEntry =
       summary: string;
       compactedUpToId: string;
       compactedCount: number;
+      trigger?: "manual" | "auto";
+      /** "vendor": the vendor agent compacted its own context (no teacode boundary unless it has a summary). */
+      source?: "teacode" | "vendor";
+      agent?: string;
+      tokensBefore?: number;
+      tokensAfter?: number;
+      instructions?: string;
     }
   | {
       id: string;
@@ -263,7 +273,7 @@ export class SessionStore {
     const entries = await this.readLog(sessionId, subagentId);
     let startIdx = 0;
     for (let i = entries.length - 1; i >= 0; i--) {
-      if (entries[i]!.type === "compaction") {
+      if (isContextBoundary(entries[i]!)) {
         startIdx = i + 1;
         break;
       }
@@ -281,7 +291,7 @@ export class SessionStore {
   private async getLatestCompactionId(sessionId: string, subagentId?: string): Promise<string> {
     const entries = await this.readLog(sessionId, subagentId);
     for (let i = entries.length - 1; i >= 0; i--) {
-      if (entries[i]!.type === "compaction") {
+      if (isContextBoundary(entries[i]!)) {
         return entries[i]!.id;
       }
     }
@@ -538,6 +548,7 @@ export class SessionStore {
 
     return {
       ...this.toSummary(meta, runningTools, runningSubagents, activeTurn),
+      compactions: compactionInfos(entries),
       messages,
       sections,
       tools,

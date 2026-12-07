@@ -1,4 +1,4 @@
-//! Client-side slash commands (`/ts-serve`, `/ts-share`, `/devices`, `/mcp`, `/approvals`, `/schedule`)
+//! Client-side slash commands (`/ts-serve`, `/ts-share`, `/devices`, `/mcp`, `/approvals`, `/schedule`, `/compact`)
 //! and the command picker popover anchored to the composer.
 
 use super::*;
@@ -13,6 +13,7 @@ pub(super) enum SlashCommandAction {
     Mcp,
     Approvals,
     Schedule,
+    Compact,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +68,13 @@ pub(super) const SLASH_COMMANDS: &[SlashCommand] = &[
         owner_only: false,
         action: SlashCommandAction::Schedule,
     },
+    SlashCommand {
+        name: "compact",
+        description: "Summarise the context to free up space",
+        icon: Icon::ArrowsInSimple,
+        owner_only: false,
+        action: SlashCommandAction::Compact,
+    },
 ];
 
 /// Filters `SLASH_COMMANDS` by `query` and the principal's permissions.
@@ -75,6 +83,7 @@ pub(super) fn filter_slash_commands(
     query: &str,
     is_owner: bool,
     can_chat: bool,
+    can_drive: bool,
 ) -> Vec<&'static SlashCommand> {
     let q = query.trim().to_ascii_lowercase();
     let mut scored: Vec<(u8, usize, &'static SlashCommand)> = SLASH_COMMANDS
@@ -85,6 +94,9 @@ pub(super) fn filter_slash_commands(
                 return false;
             }
             if cmd.action == SlashCommandAction::Schedule && !can_chat {
+                return false;
+            }
+            if cmd.action == SlashCommandAction::Compact && !can_drive {
                 return false;
             }
             true
@@ -138,7 +150,7 @@ impl TeaCodeApp {
     }
 
     pub(super) fn command_picker_items_for(&self, query: &str) -> Vec<&'static SlashCommand> {
-        filter_slash_commands(query, self.is_owner_principal(), self.can_chat_principal())
+        filter_slash_commands(query, self.is_owner_principal(), self.can_chat_principal(), self.can_drive_principal())
     }
 
     pub(super) fn command_picker_items(&self) -> Vec<&'static SlashCommand> {
@@ -194,6 +206,12 @@ impl TeaCodeApp {
             }
             SlashCommandAction::Schedule => {
                 self.open_schedule_popover_for_draft(Some(picker.anchor), window, cx);
+            }
+            SlashCommandAction::Compact => {
+                // Whatever else is in the composer is the instructions.
+                let instructions = self.chat_input.read(cx).value().trim().to_string();
+                self.chat_input.update(cx, |i, cx| i.clear(cx));
+                self.run_compaction(instructions, cx);
             }
         }
         cx.notify();
@@ -350,49 +368,56 @@ mod tests {
 
     #[test]
     fn owner_sees_all_commands_and_guest_sees_only_non_owner() {
-        let owner_all = filter_slash_commands("", true, true);
+        let owner_all = filter_slash_commands("", true, true, true);
         let names: Vec<&str> = owner_all.iter().map(|c| c.name).collect();
-        assert_eq!(names, vec!["ts-serve", "ts-share", "devices", "mcp", "approvals", "schedule"]);
+        assert_eq!(names, vec!["ts-serve", "ts-share", "devices", "mcp", "approvals", "schedule", "compact"]);
 
-        let guest_chat = filter_slash_commands("", false, true);
+        let guest_chat = filter_slash_commands("", false, true, false);
         let guest_names: Vec<&str> = guest_chat.iter().map(|c| c.name).collect();
         assert_eq!(guest_names, vec!["schedule"]);
 
-        let guest_view = filter_slash_commands("", false, false);
+        let guest_view = filter_slash_commands("", false, false, false);
         assert!(guest_view.is_empty());
+
+        // A guest who can drive the session may compact it.
+        let guest_drive: Vec<&str> = filter_slash_commands("", false, true, true).iter().map(|c| c.name).collect();
+        assert_eq!(guest_drive, vec!["schedule", "compact"]);
+        let comp = filter_slash_commands("comp", true, true, true);
+        assert_eq!(comp.len(), 1);
+        assert_eq!(comp[0].action, SlashCommandAction::Compact);
     }
 
     #[test]
     fn approvals_command_filters_for_owner_and_stays_hidden_for_guests() {
-        let by_prefix = filter_slash_commands("app", true, true);
+        let by_prefix = filter_slash_commands("app", true, true, true);
         assert_eq!(by_prefix.len(), 1);
         assert_eq!(by_prefix[0].action, SlashCommandAction::Approvals);
         assert!(by_prefix[0].owner_only);
 
-        let by_desc = filter_slash_commands("tools", true, true);
+        let by_desc = filter_slash_commands("tools", true, true, true);
         assert_eq!(by_desc.len(), 1);
         assert_eq!(by_desc[0].action, SlashCommandAction::Approvals);
 
-        assert!(filter_slash_commands("approvals", false, true).is_empty());
-        assert!(filter_slash_commands("approvals", false, false).is_empty());
+        assert!(filter_slash_commands("approvals", false, true, false).is_empty());
+        assert!(filter_slash_commands("approvals", false, false, false).is_empty());
     }
 
     #[test]
     fn slash_command_filter_matches_prefix_and_returns_empty_for_unknown() {
-        let ts = filter_slash_commands("ts", true, true);
+        let ts = filter_slash_commands("ts", true, true, true);
         let names: Vec<&str> = ts.iter().map(|c| c.name).collect();
         assert_eq!(names, vec!["ts-serve", "ts-share", "approvals"]);
 
-        let dev = filter_slash_commands("dev", true, true);
+        let dev = filter_slash_commands("dev", true, true, true);
         assert_eq!(dev.len(), 2);
         assert_eq!(dev[0].action, SlashCommandAction::Devices);
         assert_eq!(dev[1].action, SlashCommandAction::Mcp);
 
-        let mcp = filter_slash_commands("mcp", true, true);
+        let mcp = filter_slash_commands("mcp", true, true, true);
         assert_eq!(mcp.len(), 1);
         assert_eq!(mcp[0].action, SlashCommandAction::Mcp);
         assert!(mcp[0].owner_only);
 
-        assert!(filter_slash_commands("foo", true, true).is_empty());
+        assert!(filter_slash_commands("foo", true, true, true).is_empty());
     }
 }

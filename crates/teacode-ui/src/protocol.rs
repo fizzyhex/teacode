@@ -706,9 +706,89 @@ pub struct BrowserTabInfo {
     pub created_at: String,
 }
 
+/// Where a session's context was compacted (mirrors `CompactionInfoSchema`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactionInfo {
+    pub id: String,
+    pub timestamp: String,
+    #[serde(default = "default_compaction_trigger")]
+    pub trigger: String,
+    /// "teacode" or "vendor" (the agent's own compaction).
+    #[serde(default = "default_compaction_source")]
+    pub source: String,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub compacted_count: u32,
+    #[serde(default)]
+    pub tokens_before: Option<u64>,
+    #[serde(default)]
+    pub tokens_after: Option<u64>,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub instructions: Option<String>,
+}
+
+fn default_compaction_trigger() -> String {
+    "auto".into()
+}
+
+fn default_compaction_source() -> String {
+    "teacode".into()
+}
+
+/// One kind of thing in the context (mirrors `ContextUsageSchema.categories`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextCategory {
+    /// system, tools, skills, user, assistant, thinking, toolResults, attachments, summary, other
+    pub key: String,
+    pub label: String,
+    pub tokens: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextToolUse {
+    pub name: String,
+    pub tokens: u64,
+}
+
+/// How full a session's context is, and with what (`context.usage`, `context.updated`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextUsage {
+    pub session_id: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    pub context_window: u64,
+    pub used_tokens: u64,
+    #[serde(default)]
+    pub auto_compact_at: Option<u64>,
+    /// "provider" or "estimate".
+    pub source: String,
+    #[serde(default)]
+    pub approximate: bool,
+    #[serde(default)]
+    pub vendor: bool,
+    #[serde(default)]
+    pub categories: Vec<ContextCategory>,
+    #[serde(default)]
+    pub top_tools: Vec<ContextToolUse>,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionDetail {
+    /// Where the main conversation's context was compacted.
+    #[serde(default)]
+    pub compactions: Vec<CompactionInfo>,
     pub id: String,
     pub title: String,
     pub cwd: Option<String>,
@@ -1406,14 +1486,26 @@ pub enum DaemonEvent {
     },
 
     #[serde(rename = "compaction.started", rename_all = "camelCase")]
-    CompactionStarted { session_id: String },
+    CompactionStarted {
+        session_id: String,
+        #[serde(default)]
+        started_at: Option<String>,
+    },
 
     #[serde(rename = "compaction.finished", rename_all = "camelCase")]
     CompactionFinished {
         session_id: String,
         compacted_entries: u32,
         summary_preview: String,
+        /// The divider to draw (absent when nothing was compacted).
+        #[serde(default)]
+        compaction: Option<CompactionInfo>,
+        #[serde(default)]
+        note: Option<String>,
     },
+
+    #[serde(rename = "context.updated", rename_all = "camelCase")]
+    ContextUpdated { session_id: String, usage: ContextUsage },
 
     #[serde(rename = "note.injected", rename_all = "camelCase")]
     NoteInjected { session_id: String, note: String },

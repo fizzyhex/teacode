@@ -1,10 +1,15 @@
 import type { ModelInfo } from "@teacode/protocol";
 import type { SessionLogEntry } from "../storage/session-store.ts";
 import type { ModelRegistry } from "../models/registry.ts";
+import { activeContext } from "./active-context.ts";
 
 export interface CompactionOptions {
-  /** Tokens reserved for the upcoming completion + safety buffer (default 16,384) */
+  /** Tokens reserved for the upcoming completion + safety buffer (default 16,384); ignored when `threshold` is set. */
   reserveTokens?: number;
+  /** Compact once the context reaches this many tokens (see auto-compact.ts). */
+  threshold?: number;
+  /** The context's size as the provider last measured it, preferred over the estimate. */
+  currentTokens?: number;
   /** Recent tokens kept verbatim after the cut point (default 20,000) */
   keepRecentTokens?: number;
   /** Optional custom instructions for the summary */
@@ -13,7 +18,9 @@ export interface CompactionOptions {
 
 export interface CompactionPlan {
   shouldCompact: boolean;
+  /** The context's size: the provider's figure when given, else the estimate. */
   estimatedTokens: number;
+  threshold: number;
   cutIndex: number;
   entriesToCompact: SessionLogEntry[];
   entriesToKeep: SessionLogEntry[];
@@ -21,7 +28,7 @@ export interface CompactionPlan {
 
 export function estimateEntryTokens(entry: SessionLogEntry): number {
   let chars = 0;
-  if (entry.type === "user") chars = entry.delivery === "unread" ? 0 : entry.text.length;
+  if (entry.type === "user") chars = entry.delivery === "unread" ? 0 : (entry.agentText ?? entry.text).length;
   else if (entry.type === "message_state" && entry.change === "read") chars = entry.agentText.length;
   else if (entry.type === "note") chars = entry.note.length;
   else if (entry.type === "assistant") {
@@ -31,12 +38,20 @@ export function estimateEntryTokens(entry: SessionLogEntry): number {
       (entry.toolCalls ? JSON.stringify(entry.toolCalls).length : 0);
   } else if (entry.type === "tool_result") chars = entry.content.length;
   else if (entry.type === "compaction") chars = entry.summary.length;
+  else return 0;
   return Math.ceil(chars / 4) + 12;
+}
+
+/** The entries in the model's context now: the latest summary, then what it didn't fold in. */
+export function activeEntries(entries: readonly SessionLogEntry[]): SessionLogEntry[] {
+  const { summary, entries: rest } = activeContext(entries);
+  const active = rest.filter((e) => estimateEntryTokens(e) > 0);
+  return summary ? [summary, ...active] : active;
 }
 
 /**
  * pi-core style compaction planner:
- * - Only inspects entries since the last compaction.
+ * - Only inspects what is in context (since the last compaction).
  * - Walks backward to keep `keepRecentTokens` verbatim.
  * - Never splits an `assistant` tool-call turn from its subsequent `tool_result`s.
  */
@@ -48,34 +63,28 @@ export function planCompaction(
   const reserveTokens = opts.reserveTokens ?? 16_384;
   const keepRecentTokens = opts.keepRecentTokens ?? 20_000;
 
-  // Slice from latest compaction onward
-  let activeStart = 0;
-  for (let i = entries.length - 1; i >= 0; i--) {
-    if (entries[i]!.type === "compaction") {
-      activeStart = i;
-      break;
-    }
-  }
+  const active = activeEntries(entries);
+  const estimate = active.reduce((sum, e) => sum + estimateEntryTokens(e), 0);
+  const estimatedTokens = opts.currentTokens ?? estimate;
+  const threshold = opts.threshold ?? Math.max(4_000, contextWindow - reserveTokens);
+  const noPlan = (): CompactionPlan => ({
+    shouldCompact: false,
+    estimatedTokens,
+    threshold,
+    cutIndex: 0,
+    entriesToCompact: [],
+    entriesToKeep: active,
+  });
 
-  const active = entries.slice(activeStart).filter((e) => e.type !== "tool_state" && e.type !== "turn");
-  const estimatedTokens = active.reduce((sum, e) => sum + estimateEntryTokens(e), 0);
-  const threshold = Math.max(4_000, contextWindow - reserveTokens);
-
-  if (estimatedTokens < threshold || active.length < 4) {
-    return {
-      shouldCompact: false,
-      estimatedTokens,
-      cutIndex: 0,
-      entriesToCompact: [],
-      entriesToKeep: active,
-    };
-  }
+  if (estimatedTokens < threshold || active.length < 4) return noPlan();
 
   // Walk backward accumulating tokens until keepRecentTokens is reached
+  // (in the provider's units when it gave a figure).
+  const scale = estimate > 0 ? estimatedTokens / estimate : 1;
   let keptTokens = 0;
   let cutIndex = active.length;
   for (let i = active.length - 1; i >= 0; i--) {
-    const t = estimateEntryTokens(active[i]!);
+    const t = estimateEntryTokens(active[i]!) * scale;
     if (keptTokens + t > keepRecentTokens && cutIndex < active.length) {
       break;
     }
@@ -87,21 +96,13 @@ export function planCompaction(
   while (cutIndex > 0 && active[cutIndex]?.type === "tool_result") {
     cutIndex--;
   }
-  // If we landed right on an assistant message that has toolCalls, keep it with its tool_results
-  // (or if cutIndex === 0, we can't compact cleanly without dropping everything)
-  if (cutIndex <= 1) {
-    return {
-      shouldCompact: false,
-      estimatedTokens,
-      cutIndex: 0,
-      entriesToCompact: [],
-      entriesToKeep: active,
-    };
-  }
+  // Nothing worth folding in front of the cut.
+  if (cutIndex <= 1) return noPlan();
 
   return {
     shouldCompact: true,
     estimatedTokens,
+    threshold,
     cutIndex,
     entriesToCompact: active.slice(0, cutIndex),
     entriesToKeep: active.slice(cutIndex),
@@ -113,6 +114,7 @@ function serializeForSummary(entries: SessionLogEntry[]): string {
     .map((e) => {
       if (e.type === "compaction") return `[PREVIOUS SUMMARY]\n${e.summary}`;
       if (e.type === "user") return `[USER]\n${e.text}`;
+      if (e.type === "message_state" && e.change === "read") return `[USER]\n${e.agentText}`;
       if (e.type === "note") return `[NOTE]\n${e.note}`;
       if (e.type === "assistant") {
         const calls = e.toolCalls?.map((c) => `${c.name}(${JSON.stringify(c.arguments)})`).join("; ") ?? "";
@@ -143,6 +145,7 @@ export async function summarizeEntries(
     const prompt = [
       "Summarize the conversation history below into a concise, high-signal technical checkpoint.",
       "Preserve: goals, key decisions, file paths edited/created (including ~/.chat/ sections and TODOs), open tasks, and important tool outputs.",
+      "Write it as Markdown with short headings and bullet lists.",
       instructions ? `Additional instructions: ${instructions}` : "",
       "---",
       transcript,
@@ -174,5 +177,5 @@ export async function summarizeEntries(
     .filter((e): e is Extract<SessionLogEntry, { type: "user" }> => e.type === "user")
     .map((e) => `- ${e.text.slice(0, 140)}`)
     .slice(-8);
-  return `Compacted ${entries.length} earlier log entries.\nKey user requests:\n${userMsgs.join("\n")}`;
+  return `Compacted ${entries.length} earlier log entries.\n\nKey user requests:\n${userMsgs.join("\n")}`;
 }

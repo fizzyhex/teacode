@@ -5,11 +5,14 @@ import { fetchAuthenticatedMedia } from "../lib/media.ts";
 import type {
   AskInfo,
   ChatSection,
+  CompactionInfo,
   MediaAttachment,
   ToolRunInfo,
   UserMessage,
 } from "../lib/protocol.ts";
 import {
+  activeSession,
+  activeSubagentId,
   canDrive,
   currentThinking,
   editUnreadMessage,
@@ -22,6 +25,8 @@ import {
   toolOutputs,
 } from "../state/store.ts";
 import { useConfirmTap } from "./useConfirmTap.ts";
+import { CompactionBreak, CompactingBreak } from "./CompactionBreak.tsx";
+import { compactionInProgress } from "../state/context.ts";
 import { DeliveryTicks } from "./DeliveryTicks.tsx";
 import { NO_FOLLOW_UP_LABEL, shouldShowDeliveryTicks } from "../lib/delivery.ts";
 import { hiddenSwitchRowIds } from "../lib/handover.ts";
@@ -486,16 +491,21 @@ type TimelineItem =
   | { kind: "message"; sortKey: string; order: number; data: UserMessage }
   | { kind: "section"; sortKey: string; order: number; data: ChatSection }
   | { kind: "tool"; sortKey: string; order: number; data: ToolRunInfo }
-  | { kind: "ask"; sortKey: string; order: number; data: AskInfo };
+  | { kind: "ask"; sortKey: string; order: number; data: AskInfo }
+  | { kind: "compaction"; sortKey: string; order: number; data: CompactionInfo };
 
 export function buildTimeline(
   messages: UserMessage[],
   sections: ChatSection[],
   tools: ToolRunInfo[],
   asks: AskInfo[] = [],
+  compactions: CompactionInfo[] = [],
 ): TimelineItem[] {
   const items: TimelineItem[] = [];
   asks.forEach((a, idx) => items.push({ kind: "ask", sortKey: a.createdAt, order: 30_000 + idx, data: a }));
+  compactions.forEach((c, idx) =>
+    items.push({ kind: "compaction", sortKey: c.timestamp, order: 40_000 + idx, data: c }),
+  );
   messages.forEach((m, idx) =>
     items.push({ kind: "message", sortKey: m.timestamp, order: idx, data: m }),
   );
@@ -525,10 +535,13 @@ export function Transcript({
   tools: ToolRunInfo[];
   asks?: AskInfo[];
 }) {
+  // Compactions are the main conversation's; a subagent's view has none.
+  const compactions = activeSubagentId.value ? undefined : activeSession.value?.compactions;
   const items = useMemo(
-    () => buildTimeline(messages, sections, tools, asks),
-    [messages, sections, tools, asks],
+    () => buildTimeline(messages, sections, tools, asks, compactions),
+    [messages, sections, tools, asks, compactions],
   );
+  const compacting = compactionInProgress.value?.sessionId === sessionId && !activeSubagentId.value;
   const hiddenSwitchRows = useMemo(() => hiddenSwitchRowIds(items), [items]);
   const thinking = currentThinking.value;
   const active = isCurrentTurnActive.value;
@@ -553,7 +566,10 @@ export function Transcript({
   // or ending never shift the chat. A bar higher up (a tapped message, an
   // unread one) sits in the flow below its message.
   const last = items[items.length - 1];
-  const lastKey = !last || last.kind === "tool" || last.kind === "ask" ? null : `${last.kind === "message" ? "m" : "s"}-${last.data.id}`;
+  const lastKey =
+    !last || last.kind === "tool" || last.kind === "ask" || last.kind === "compaction"
+      ? null
+      : `${last.kind === "message" ? "m" : "s"}-${last.data.id}`;
   const dockedKey = active ? null : lastKey;
   const barVisible = (key: string) =>
     focusedKey !== null ? focusedKey === key : !active && key === latestMsgKey;
@@ -593,6 +609,9 @@ export function Transcript({
             />
           );
         }
+        if (item.kind === "compaction") {
+          return <CompactionBreak key={`c-${item.data.id}`} sessionId={sessionId} compaction={item.data} />;
+        }
         if (item.kind === "section") {
           const key = `s-${item.data.id}`;
           return (
@@ -621,6 +640,8 @@ export function Transcript({
         }
         return <ToolRunRow key={`t-${item.data.id}`} sessionId={sessionId} tool={item.data} />;
       })}
+
+      {compacting && <CompactingBreak />}
 
       {active && (
         <div class="thinking-row" role="status" aria-live="polite">
