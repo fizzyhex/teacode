@@ -106,24 +106,21 @@ export function McpSheet() {
 
   return (
     <div class="modal-backdrop" onClick={close}>
-      <div class="modal-sheet mesh-sheet" role="dialog" aria-label="MCP Servers" onClick={(e) => e.stopPropagation()}>
+      <div class="modal-sheet mesh-sheet" role="dialog" aria-label="MCP servers" onClick={(e) => e.stopPropagation()}>
         <div class="modal-header">
-          <div class="mesh-header-title">
-            <Icon name="stack" class="icon-sm mesh-header-icon" />
-            <h2 class="modal-title">MCP Servers</h2>
-          </div>
+          <h2 class="modal-title">MCP servers</h2>
           <div class="mesh-inline-actions">
             {!mcpNotImplemented.value && (
               <>
                 <button
                   type="button"
-                  class="mesh-btn mesh-btn-secondary"
+                  class="mesh-btn mesh-btn-quiet"
                   onClick={() => {
                     setAddOpen(!addOpen);
                     setFormError(null);
                   }}
                 >
-                  {addOpen ? "Cancel" : "Add server"}
+                  {addOpen ? "Cancel" : "Add"}
                 </button>
                 <button
                   type="button"
@@ -236,25 +233,26 @@ export function McpSheet() {
                       const detail = srv.command
                         ? [srv.command, ...(srv.args ?? [])].join(" ")
                         : srv.url || srv.transport;
-                      const dotCls =
-                        srv.status === "ready"
-                          ? "health-dot-green"
+                      // A ready server needs no mark; only a state worth noticing gets one.
+                      const state =
+                        !srv.enabled || srv.status === "ready"
+                          ? null
                           : srv.status === "connecting"
-                            ? "health-dot-amber health-dot-pulse"
+                            ? { label: "Starting", cls: "mesh-state-amber" }
                             : srv.status === "error"
-                              ? "health-dot-red"
-                              : "health-dot-muted";
+                              ? { label: "Failed", cls: "mesh-state-red" }
+                              : { label: "Stopped", cls: "" };
 
                       return (
-                        <div key={key} class={`mesh-card ${srv.status === "error" ? "mesh-card-error" : ""}`}>
+                        <div key={key} class="mesh-card">
                           <div class="mesh-row">
-                            <span class={`health-dot ${dotCls}`} />
                             <div class="mesh-row-copy">
                               <div class="mesh-row-title-line">
                                 <span class={srv.enabled ? "mesh-row-title" : "mesh-row-title mesh-row-muted"}>
                                   {srv.name}
                                 </span>
                                 <span class={`mesh-pill ${sourcePillClass(srv.source)}`}>{srv.source}</span>
+                                {state && <span class={`mesh-state ${state.cls}`}>{state.label}</span>}
                               </div>
                               <div class="mesh-row-sub mesh-mono">{detail}</div>
                             </div>

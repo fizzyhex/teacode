@@ -57,6 +57,25 @@ export type IconName =
   | "linux-logo"
   | "android-logo";
 
+/** The OS mark for a device (`os` as the daemon reports it: win32, darwin, linux, android). */
+export function osIconName(os?: string | null): IconName {
+  switch (os?.toLowerCase()) {
+    case "win32":
+    case "windows":
+      return "windows-logo";
+    case "darwin":
+    case "macos":
+    case "ios":
+      return "apple-logo";
+    case "linux":
+      return "linux-logo";
+    case "android":
+      return "android-logo";
+    default:
+      return "desktop";
+  }
+}
+
 interface IconProps {
   name: IconName;
   class?: string;

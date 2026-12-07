@@ -7,7 +7,7 @@ import {
   runOnPreselectDevice,
   runOnSheetOpen,
 } from "../state/store.ts";
-import { Icon } from "./Icon.tsx";
+import { Icon, osIconName } from "./Icon.tsx";
 import { useEscape } from "./useDismiss.ts";
 
 export function RunOnSheet() {
@@ -47,10 +47,7 @@ export function RunOnSheet() {
     <div class="modal-backdrop" onClick={close}>
       <div class="modal-sheet mesh-sheet" role="dialog" aria-label="New session" onClick={(e) => e.stopPropagation()}>
         <div class="modal-header">
-          <div class="mesh-header-title">
-            <Icon name="plus" class="icon-sm mesh-header-icon" />
-            <h2 class="modal-title">New session</h2>
-          </div>
+          <h2 class="modal-title">New session</h2>
           <button type="button" class="icon-btn" onClick={close} aria-label="Close">
             <Icon name="x" />
           </button>
@@ -65,12 +62,12 @@ export function RunOnSheet() {
                 class={`mesh-card mesh-choice ${selectedDevice === null ? "mesh-choice-active" : ""}`}
                 onClick={() => setSelectedDevice(null)}
               >
-                <Icon name="laptop" class="icon-sm" />
+                <Icon name={osIconName(daemonIdentity.value?.os)} class="icon-sm mesh-choice-icon" />
                 <div class="mesh-row-copy">
                   <div class="mesh-row-title">{localName}</div>
                   <div class="mesh-row-sub">This device</div>
                 </div>
-                {selectedDevice === null && <Icon name="check" class="icon-sm mesh-header-icon" />}
+                {selectedDevice === null && <Icon name="check" class="icon-sm mesh-choice-check" />}
               </button>
 
               {peerList.map((peer) => {
@@ -82,14 +79,14 @@ export function RunOnSheet() {
                     class={`mesh-card mesh-choice ${active ? "mesh-choice-active" : ""}`}
                     onClick={() => setSelectedDevice(peer.deviceId)}
                   >
-                    <Icon name="link" class="icon-sm" />
+                    <Icon name={osIconName(peer.os)} class="icon-sm mesh-choice-icon" />
                     <div class="mesh-row-copy">
                       <div class="mesh-row-title">{peer.name}</div>
                       <div class="mesh-row-sub">
                         {peer.rttMs != null ? `${Math.round(peer.rttMs)} ms` : "Linked"}
                       </div>
                     </div>
-                    {active && <Icon name="check" class="icon-sm mesh-header-icon" />}
+                    {active && <Icon name="check" class="icon-sm mesh-choice-check" />}
                   </button>
                 );
               })}
@@ -101,7 +98,7 @@ export function RunOnSheet() {
             <input
               type="text"
               class="mesh-input"
-              placeholder="Optional path (e.g. ~/projects/app)"
+              placeholder="Optional, e.g. ~/projects/app"
               value={cwd}
               onInput={(e) => setCwd((e.target as HTMLInputElement).value)}
               onKeyDown={(e) => {
