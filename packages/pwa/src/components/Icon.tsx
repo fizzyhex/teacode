@@ -40,7 +40,8 @@ export type IconName =
   | "timer"
   | "trash"
   | "warning"
-  | "x";
+  | "x"
+  | "checks";
 
 interface IconProps {
   name: IconName;
@@ -324,6 +325,12 @@ export function Icon({ name, class: className }: IconProps): JSX.Element {
       return (
         <svg class={cls} viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">
           <path d="M205.66,194.34a8,8,0,0,1-11.32,11.32L128,139.31,61.66,205.66a8,8,0,0,1-11.32-11.32L116.69,128,50.34,61.66A8,8,0,0,1,61.66,50.34L128,116.69l66.34-66.35a8,8,0,0,1,11.32,11.32L139.31,128Z" />
+        </svg>
+      );
+    case "checks":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">
+          <path d="M157.66,85.66l-88,88a8,8,0,0,1-11.32,0l-40-40a8,8,0,0,1,11.32-11.32L64,156.69,146.34,74.34a8,8,0,0,1,11.32,11.32Zm88-11.32a8,8,0,0,0-11.32,0L152,156.69,138.34,143a8,8,0,0,0-11.32,11.32l19.32,19.32a8,8,0,0,0,11.32,0l88-88A8,8,0,0,0,245.66,74.34Z" />
         </svg>
       );
   }

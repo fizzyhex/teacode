@@ -21,6 +21,7 @@ import {
   storedAuth,
   toolOutputs,
 } from "../state/store.ts";
+import { DeliveryTicks } from "./DeliveryTicks.tsx";
 import { Icon, type IconName } from "./Icon.tsx";
 import {
   MessageActionBar,
@@ -142,7 +143,6 @@ function UserMessageBubble({
   const [copied, triggerCopy] = useCopyFeedback();
 
   const isUnread = message.delivery === "unread";
-  const wasSteerRead = message.delivery === "read" && Boolean(message.readAt);
   const mine = isAuthorOf(message.author?.id);
   const canSendNow = isUnread && (mine || canDrive.value);
   // Name other people's messages; your own need no label.
@@ -219,20 +219,12 @@ function UserMessageBubble({
       }}
     >
       <div class="msg-user-card">
-        {(showAuthor || isUnread) && (
+        {showAuthor && message.author && (
           <div class="msg-user-meta">
-            {showAuthor && message.author && (
-              <span class="author-tag">
-                {message.author.name}
-                {message.author.kind === "guest" ? " · Guest" : ""}
-              </span>
-            )}
-            {isUnread && (
-              <span class="unread-badge">
-                <Icon name="envelope-simple" class="icon-xs" />
-                <span>Unread</span>
-              </span>
-            )}
+            <span class="author-tag">
+              {message.author.name}
+              {message.author.kind === "guest" ? " · Guest" : ""}
+            </span>
           </div>
         )}
 
@@ -294,12 +286,12 @@ function UserMessageBubble({
         )}
 
         <div class="msg-user-footer">
-          <span class="msg-time">
-            {formatClockTime(message.timestamp)}
-            {wasSteerRead && message.readAt && (
-              <span class="msg-read-stamp"> · Read {formatClockTime(message.readAt)}</span>
-            )}
-          </span>
+          <span class="msg-time">{formatClockTime(message.timestamp)}</span>
+          <DeliveryTicks
+            delivery={message.delivery}
+            sentAt={message.timestamp}
+            readAt={message.readAt}
+          />
         </div>
       </div>
 
