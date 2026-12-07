@@ -1,0 +1,242 @@
+import { existsSync, realpathSync, statSync } from "node:fs";
+import { basename, join, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { Principal } from "@teacode/protocol";
+import { getSessionChatDir, getSessionTmpDir, isSafeId, type StoragePaths } from "../storage/paths.ts";
+
+/** The phone app's Content-Security-Policy: same origin only, no inline code. */
+export const CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self'",
+  "img-src 'self' blob: data:",
+  "media-src 'self' blob:",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "frame-ancestors 'none'",
+  "form-action 'none'",
+].join("; ");
+
+export const SECURITY_HEADERS: Record<string, string> = {
+  "Content-Security-Policy": CONTENT_SECURITY_POLICY,
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+  "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+};
+
+/** Add the security headers to any response (every HTTP response the daemon sends). */
+export function withSecurityHeaders(res: Response): Response {
+  try {
+    for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
+      if (!res.headers.has(k)) res.headers.set(k, v);
+    }
+    return res;
+  } catch {
+    // Immutable headers (e.g. a fetched response): copy.
+    const headers = new Headers(res.headers);
+    for (const [k, v] of Object.entries(SECURITY_HEADERS)) if (!headers.has(k)) headers.set(k, v);
+    return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+  }
+}
+
+export function notFound(): Response {
+  return new Response("Not found", { status: 404, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+}
+
+export function isWebSocketUpgrade(req: Request): boolean {
+  return (req.headers.get("upgrade") ?? "").toLowerCase() === "websocket";
+}
+
+function isInside(child: string, parent: string): boolean {
+  const c = process.platform === "win32" ? resolve(child).toLowerCase() : resolve(child);
+  const p = process.platform === "win32" ? resolve(parent).toLowerCase() : resolve(parent);
+  return c === p || c.startsWith(p.endsWith(sep) ? p : p + sep);
+}
+
+/**
+ * Split a URL path tail into plain file-name segments. Null if any segment
+ * could step outside (`..`), name a drive or stream (`:`), or smuggle a
+ * separator or NUL.
+ */
+export function safeSegments(tail: string): string[] | null {
+  if (!tail) return null;
+  const out: string[] = [];
+  for (const raw of tail.split("/")) {
+    let seg: string;
+    try {
+      seg = decodeURIComponent(raw);
+    } catch {
+      return null;
+    }
+    if (!seg || seg === "." || seg === ".." || /[\\/:\0]/.test(seg)) return null;
+    out.push(seg);
+  }
+  return out;
+}
+
+/** A regular file at `segments` under `root` that really is inside it (symlinks resolved), or null. */
+function containedFile(root: string, segments: string[]): string | null {
+  const candidate = join(root, ...segments);
+  if (!isInside(candidate, root) || !existsSync(candidate)) return null;
+  try {
+    const realRoot = realpathSync(root);
+    const real = realpathSync(candidate);
+    if (!isInside(real, realRoot)) return null;
+    return statSync(real).isFile() ? real : null;
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The phone app (PWA)
+// ---------------------------------------------------------------------------
+
+/** Where the built PWA is: a directory, or something that finds (or builds) it. */
+export type PwaSource = string | (() => Promise<string | null>);
+
+const NOT_BUILT_PAGE = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>teacode</title></head>
+<body>
+<p>The phone app isn't built yet.</p>
+<p>On the computer running teacode, run <code>bun run build:pwa</code>, then reload this page.</p>
+</body>
+</html>
+`;
+
+/**
+ * Default: TEACODE_PWA_DIR, else `buildPwa()` from packages/pwa/build.ts when
+ * that package is present.
+ */
+async function defaultPwaDir(): Promise<string | null> {
+  const fromEnv = process.env.TEACODE_PWA_DIR?.trim();
+  if (fromEnv) return resolve(fromEnv);
+  const buildModule = fileURLToPath(new URL("../../../pwa/build.ts", import.meta.url));
+  if (!existsSync(buildModule)) return null;
+  const mod = (await import(buildModule)) as { buildPwa?: () => Promise<string> };
+  return typeof mod.buildPwa === "function" ? await mod.buildPwa() : null;
+}
+
+/** File names with a content hash never change; everything else revalidates. */
+const HASHED_NAME = /[-.][A-Za-z0-9_]{8,}\.(?:js|css|woff2?|png|svg|webp|jpg|ico|map)$/;
+
+export class PwaAssets {
+  private found: string | null = null;
+  private pending: Promise<string | null> | null = null;
+  private lastMiss = 0;
+
+  constructor(private readonly source: PwaSource | null | undefined) {}
+
+  /** Found once, kept; a missing build is looked for again after a few seconds. */
+  private async resolveDir(): Promise<string | null> {
+    if (this.found) return this.found;
+    if (this.pending) return this.pending;
+    if (this.lastMiss && Date.now() - this.lastMiss < 5_000) return null;
+    this.pending = this.lookup().then((dir) => {
+      this.pending = null;
+      if (dir) this.found = dir;
+      else this.lastMiss = Date.now();
+      return dir;
+    });
+    return this.pending;
+  }
+
+  private async lookup(): Promise<string | null> {
+    try {
+      const src = this.source;
+      const dir = src === null ? null : typeof src === "string" ? src : src ? await src() : await defaultPwaDir();
+      return dir && existsSync(join(dir, "index.html")) ? resolve(dir) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Serve `pathname` from the PWA. Not found → 404; no build → 503 for the app's entry. */
+  async serve(req: Request, pathname: string): Promise<Response> {
+    // Static files only: anything else is simply not here.
+    if (req.method !== "GET" && req.method !== "HEAD") return notFound();
+    const isEntry = pathname === "/" || pathname === "/index.html";
+    const dir = await this.resolveDir();
+    if (!dir) {
+      if (!isEntry) return notFound();
+      return new Response(NOT_BUILT_PAGE, {
+        status: 503,
+        headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+      });
+    }
+    const segments = isEntry ? ["index.html"] : safeSegments(pathname.slice(1));
+    if (!segments) return notFound();
+    const file = containedFile(dir, segments);
+    if (!file) return notFound();
+    const body = Bun.file(file);
+    return new Response(req.method === "HEAD" ? null : body, {
+      headers: {
+        "Content-Type": body.type || "application/octet-stream",
+        "Cache-Control": HASHED_NAME.test(basename(file)) ? "public, max-age=31536000, immutable" : "no-cache",
+      },
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Authenticated media
+// ---------------------------------------------------------------------------
+
+/** Types a browser could run as a page are sent as plain text instead. */
+const ACTIVE_TYPES = /^(?:text\/html|application\/xhtml\+xml|application\/xml|text\/xml|application\/javascript|text\/javascript)/i;
+
+/**
+ * `GET /media/<sessionId>/<path in that session's chat or tmp dir>` with
+ * `Authorization: Bearer <token>`. `principal` is who the token belongs to
+ * (null if none or invalid); `onlySession` limits a gateway to one session.
+ */
+export function serveMedia(
+  req: Request,
+  pathname: string,
+  opts: { paths: StoragePaths; principal: Principal | null; onlySession?: string },
+): Response {
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, HEAD" } });
+  }
+  const rest = pathname.slice("/media/".length);
+  const slash = rest.indexOf("/");
+  const sessionId = slash > 0 ? rest.slice(0, slash) : "";
+  if (!isSafeId(sessionId)) return notFound();
+  if (opts.onlySession !== undefined && sessionId !== opts.onlySession) return notFound();
+
+  const p = opts.principal;
+  if (!p) {
+    return new Response("Sign in to see this file.", {
+      status: 401,
+      headers: { "WWW-Authenticate": "Bearer", "Content-Type": "text/plain; charset=utf-8" },
+    });
+  }
+  if (p.kind === "guest" && p.sessionId !== sessionId) {
+    return new Response("You only have access to the session you were invited to.", {
+      status: 403,
+      headers: { "Content-Type": "text/plain; charset=utf-8" },
+    });
+  }
+
+  const segments = safeSegments(rest.slice(slash + 1));
+  if (!segments) return notFound();
+  let file: string | null = null;
+  for (const root of [getSessionChatDir(opts.paths, sessionId), getSessionTmpDir(opts.paths, sessionId)]) {
+    file = containedFile(root, segments);
+    if (file) break;
+  }
+  if (!file) return notFound();
+
+  const body = Bun.file(file);
+  const type = body.type || "application/octet-stream";
+  return new Response(req.method === "HEAD" ? null : body, {
+    headers: {
+      "Content-Type": ACTIVE_TYPES.test(type) ? "text/plain; charset=utf-8" : type,
+      "Cache-Control": "private",
+      // Opened directly, a file is never a page that can run anything.
+      "Content-Security-Policy": `${CONTENT_SECURITY_POLICY}; sandbox`,
+    },
+  });
+}

@@ -1,4 +1,5 @@
 import { randomInt } from "node:crypto";
+import { HostPolicy } from "./host-policy.ts";
 import { tokensEqual } from "./tokens.ts";
 
 /** Crockford base32 without I, L, O, U. */
@@ -85,4 +86,15 @@ export class PairingManager {
     if (this.globalFailures.length >= PAIRING_GLOBAL_MAX_FAILURES) this.active = null;
     return "invalid";
   }
+}
+
+/**
+ * Where another device can pair, best first (PairingCode.addresses). LAN
+ * addresses are never offered: while teacode is served on the tailnet that is
+ * the HTTPS URL; otherwise the address this machine itself uses (loopback when
+ * bound to every interface).
+ */
+export function pairingAddresses(opts: { servedUrl?: string; bindHostname: string; port: number }): string[] {
+  if (opts.servedUrl) return [opts.servedUrl];
+  return [`ws://${HostPolicy.callbackHost(opts.bindHostname)}:${opts.port}`];
 }

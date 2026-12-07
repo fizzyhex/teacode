@@ -1,0 +1,228 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { symlinkSync } from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ModelInfo } from "@teacode/protocol";
+import { SessionStore } from "../storage/session-store.ts";
+import { getSessionChatDir, getSessionTmpDir } from "../storage/paths.ts";
+import { ModelRegistry } from "../models/registry.ts";
+import type { ModelProviderAdapter, StreamChunk } from "../models/types.ts";
+import { SessionEngine } from "../engine/session-engine.ts";
+import { DaemonRpcServer } from "../server/rpc-server.ts";
+import { CONTENT_SECURITY_POLICY, safeSegments } from "../server/web.ts";
+import { TestClient } from "./support/rpc-client.ts";
+
+const MODEL: ModelInfo = {
+  id: "claude-test",
+  provider: "mock",
+  transport: "pi-ai",
+  displayName: "Claude Test",
+  agentAlias: "Claude",
+  contextWindow: 200_000,
+  supportsReasoning: false,
+  defaultReasoning: "none",
+  supportsPromptCache: false,
+};
+
+const instantAdapter: ModelProviderAdapter = {
+  async *stream(): AsyncIterable<StreamChunk> {
+    yield { type: "text_delta", delta: "ok" };
+    yield { type: "done", stopReason: "stop" };
+  },
+};
+
+let root: string;
+let pwaDir: string;
+let store: SessionStore;
+let engine: SessionEngine;
+let server: DaemonRpcServer;
+let base: string;
+let url: string;
+
+function startServer(pwa: string | null) {
+  server = new DaemonRpcServer(engine, {
+    home: join(root, "home"),
+    port: 0,
+    hostname: "127.0.0.1",
+    sweepIntervalMs: 60_000,
+    tailscale: null,
+    pwa,
+  });
+  const started = server.start();
+  base = `http://127.0.0.1:${started.port}`;
+  url = started.url;
+}
+
+beforeEach(async () => {
+  root = await mkdtemp(join(tmpdir(), "teacode-web-"));
+  pwaDir = join(root, "pwa-dist");
+  await mkdir(join(pwaDir, "assets"), { recursive: true });
+  await writeFile(join(pwaDir, "index.html"), "<!doctype html><title>teacode</title>");
+  await writeFile(join(pwaDir, "sw.js"), "self.addEventListener('push', () => {});");
+  await writeFile(join(pwaDir, "assets", "index-a1b2c3d4e5.js"), "console.log(1)");
+  await writeFile(join(root, "secret.txt"), "top secret");
+  const registry = new ModelRegistry({ enableAgyProbe: false, customAdapters: new Map([["mock", instantAdapter]]) });
+  registry.registerModels([MODEL]);
+  store = new SessionStore({ chatRoot: join(root, "chat"), tmpRoot: join(root, "tmp") });
+  engine = new SessionEngine({ store, registry });
+  startServer(pwaDir);
+});
+
+afterEach(async () => {
+  await server.stop();
+  await engine.shutdown();
+  await rm(root, { recursive: true, force: true }).catch(() => {});
+});
+
+function expectSecurityHeaders(res: Response) {
+  expect(res.headers.get("content-security-policy")).toStartWith(CONTENT_SECURITY_POLICY);
+  expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+  expect(res.headers.get("referrer-policy")).toBe("no-referrer");
+  expect(res.headers.get("permissions-policy")).toBe("camera=(), microphone=(), geolocation=()");
+}
+
+describe("security headers", () => {
+  test("on every response: app, health, forbidden, api, media, not found", async () => {
+    const responses = [
+      await fetch(`${base}/`),
+      await fetch(`${base}/health`),
+      await fetch(`${base}/`, { headers: { Origin: "https://evil.example" } }),
+      await fetch(`${base}/api/notify`, { method: "POST", body: "{}" }),
+      await fetch(`${base}/media/s1/x.png`),
+      await fetch(`${base}/nope`),
+    ];
+    expect(responses.map((r) => r.status)).toEqual([200, 200, 403, 401, 401, 404]);
+    for (const r of responses) expectSecurityHeaders(r);
+    const csp = responses[0]!.headers.get("content-security-policy")!;
+    expect(csp).toBe(
+      "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+    );
+  });
+});
+
+describe("phone app", () => {
+  test("serves the built PWA at / with sensible caching", async () => {
+    const index = await fetch(`${base}/`);
+    expect(index.headers.get("content-type")).toContain("text/html");
+    expect(await index.text()).toContain("<title>teacode</title>");
+    expect(index.headers.get("cache-control")).toBe("no-cache");
+    const sw = await fetch(`${base}/sw.js`);
+    expect(sw.status).toBe(200);
+    expect(sw.headers.get("content-type")).toContain("javascript");
+    const hashed = await fetch(`${base}/assets/index-a1b2c3d4e5.js`);
+    expect(hashed.headers.get("cache-control")).toContain("immutable");
+  });
+
+  test("nothing outside the dist dir", async () => {
+    for (const path of ["/..%2Fsecret.txt", "/%2e%2e/secret.txt", "/assets/..%5C..%5Csecret.txt", "/C:%5Cwindows"]) {
+      const res = await fetch(`${base}${path}`);
+      expect(res.status).toBe(404);
+    }
+    expect((await fetch(`${base}/`, { method: "POST", body: "x" })).status).toBe(404);
+  });
+
+  test("when nothing is built, / says how to build it", async () => {
+    await server.stop();
+    startServer(null);
+    const res = await fetch(`${base}/`);
+    expect(res.status).toBe(503);
+    expect(await res.text()).toContain("bun run build:pwa");
+    expectSecurityHeaders(res);
+    expect((await fetch(`${base}/sw.js`)).status).toBe(404);
+  });
+
+  test("WebSocket on /ws and on /", async () => {
+    for (const path of ["/ws", "/"]) {
+      const c = await TestClient.connect(`${url}${path}`, server.access.getOwnerToken());
+      expect(Array.isArray(await c.call("session.list"))).toBe(true);
+      c.close();
+    }
+  });
+});
+
+describe("authenticated media", () => {
+  async function setup() {
+    const a = await engine.createSession({ title: "A" });
+    const b = await engine.createSession({ title: "B" });
+    const chatDir = getSessionChatDir(store.paths, a.id);
+    await mkdir(join(chatDir, "media"), { recursive: true });
+    await writeFile(join(chatDir, "media", "pic one.png"), new Uint8Array([0x89, 0x50, 0x4e, 0x47]));
+    await writeFile(join(chatDir, "page.html"), "<script>alert(1)</script>");
+    const tmpDir = getSessionTmpDir(store.paths, a.id);
+    await mkdir(tmpDir, { recursive: true });
+    await writeFile(join(tmpDir, "shot.jpg"), "jpg");
+    await mkdir(getSessionChatDir(store.paths, b.id), { recursive: true });
+    await writeFile(join(getSessionChatDir(store.paths, b.id), "b.png"), "b");
+    const { token: guestA } = server.access.addInvite({ sessionId: a.id, level: "view" });
+    return { a, b, chatDir, guestA };
+  }
+
+  const get = (path: string, token?: string) =>
+    fetch(`${base}${path}`, token ? { headers: { Authorization: `Bearer ${token}` } } : {});
+
+  test("owner reads files from the session's chat and tmp dirs, privately, with the right type", async () => {
+    const { a } = await setup();
+    const owner = server.access.getOwnerToken();
+    const res = await get(`/media/${a.id}/media/pic%20one.png`, owner);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("image/png");
+    expect(res.headers.get("cache-control")).toBe("private");
+    expectSecurityHeaders(res);
+    expect(res.headers.get("content-security-policy")).toEndWith("; sandbox");
+    expect((await get(`/media/${a.id}/shot.jpg`, owner)).headers.get("content-type")).toBe("image/jpeg");
+    // Pages are never served as pages.
+    expect((await get(`/media/${a.id}/page.html`, owner)).headers.get("content-type")).toStartWith("text/plain");
+  });
+
+  test("requires a valid token; agents' callback token is not one", async () => {
+    const { a } = await setup();
+    expect((await get(`/media/${a.id}/media/pic%20one.png`)).status).toBe(401);
+    expect((await get(`/media/${a.id}/media/pic%20one.png`, "nope")).status).toBe(401);
+    expect((await get(`/media/${a.id}/media/pic%20one.png`, server.agentToken)).status).toBe(401);
+  });
+
+  test("guests only see their own session", async () => {
+    const { a, b, guestA } = await setup();
+    expect((await get(`/media/${a.id}/media/pic%20one.png`, guestA)).status).toBe(200);
+    expect((await get(`/media/${b.id}/b.png`, guestA)).status).toBe(403);
+    server.access.removeInvite(server.access.listInvites()[0]!.id);
+    expect((await get(`/media/${a.id}/media/pic%20one.png`, guestA)).status).toBe(401);
+  });
+
+  test("path containment", async () => {
+    const { a, b } = await setup();
+    const owner = server.access.getOwnerToken();
+    for (const path of [
+      `/media/${a.id}/..%2F..%2F..%2Fsecret.txt`,
+      `/media/${a.id}/%2e%2e/%2e%2e/%2e%2e/secret.txt`,
+      `/media/${a.id}/..%5C..%5C..%5Csecret.txt`,
+      `/media/${a.id}/..%2F${b.id}%2Fb.png`,
+      `/media/${a.id}/media`,
+      `/media/${a.id}/`,
+      `/media/..%2F/secret.txt`,
+      `/media/${a.id}/C:%5Cwindows%5Cwin.ini`,
+      `/media/${a.id}/media/pic%00.png`,
+    ]) {
+      const res = await get(path, owner);
+      expect(res.status).toBe(404);
+    }
+  });
+
+  test("a symlink out of the session is refused", async () => {
+    const { a, chatDir } = await setup();
+    try {
+      symlinkSync(join(root, "secret.txt"), join(chatDir, "link.txt"));
+    } catch {
+      return; // No symlink rights on this machine.
+    }
+    expect((await get(`/media/${a.id}/link.txt`, server.access.getOwnerToken())).status).toBe(404);
+  });
+
+  test("segment parser", () => {
+    expect(safeSegments("a/b%20c.png")).toEqual(["a", "b c.png"]);
+    expect(safeSegments("a//b")).toBeNull();
+    expect(safeSegments("a/%2e%2e/b")).toBeNull();
+    expect(safeSegments("%E0%A4%A")).toBeNull();
+  });
+});
