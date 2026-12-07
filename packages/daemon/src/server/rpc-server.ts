@@ -50,6 +50,7 @@ import {
   loadDeviceIdentity,
   type StoredDeviceIdentity,
 } from "../mesh/device-identity.ts";
+import { MeshRpcError, MeshService, type MeshOptions } from "../mesh/mesh-service.ts";
 import { PushService } from "../push/push-service.ts";
 import { RemoteManager, type ListenerGrant, type ListenerKind } from "../remote/remote-manager.ts";
 import { handleAgentApi } from "./agent-api.ts";
@@ -73,6 +74,8 @@ interface ClientState {
    * "share" is the guest-only listener only Funnel proxies to (the internet).
    */
   gateway: Gateway;
+  /** "serve" only: the Tailscale-User-Login header tailscaled set (teacode Mesh linking). */
+  tailscaleUser?: string;
 }
 
 type Gateway = "main" | ListenerKind;
@@ -129,6 +132,8 @@ export interface RpcServerOptions {
   pwa?: PwaSource | null;
   /** Which Web Push endpoints may be used. Default: the browsers' push services over HTTPS. */
   pushEndpointAllowed?: (url: URL) => boolean;
+  /** teacode Mesh overrides (tests: peer connector, discovery probes). */
+  mesh?: MeshOptions;
 }
 
 /** WebSocket close codes the access layer uses. */
@@ -206,6 +211,8 @@ export class DaemonRpcServer implements UiCommandRouter {
   private readonly fileSearch = new FileSearchIndex();
   /** This daemon's stable device id and name (`<home>/device.json`). */
   readonly device: StoredDeviceIdentity;
+  /** teacode Mesh: linked peers, federated sessions, remote models. */
+  readonly mesh: MeshService;
 
   constructor(
     private readonly engine: SessionEngine,
@@ -235,6 +242,23 @@ export class DaemonRpcServer implements UiCommandRouter {
         emitStatus: (status) => this.broadcastEvent({ type: "remote.updated", status }),
       },
       { tailscale: opts.tailscale, retryMs: opts.remoteRetryMs, daemonPort: () => this.bound?.port },
+    );
+    this.mesh = new MeshService(
+      {
+        home,
+        device: this.device,
+        access: this.access,
+        registry: this.engine.registry,
+        tmpRoot: this.engine.store.paths.tmpRoot,
+        tailscale: opts.tailscale,
+        serveUrl: () => this.remote.serveUrl,
+        redeemPairingCode: (code, remote) => this.pairing.redeem(code, remote),
+        broadcast: (event) => this.broadcastEvent(event),
+        deviceOnline: (id) => [...this.clients].some((ws) => ws.data.principal?.deviceId === id),
+        revokeDevice: (id) => this.revokeDevice(id),
+        devicesChanged: () => this.emitDevicesUpdated(),
+      },
+      opts.mesh,
     );
   }
 
@@ -278,6 +302,9 @@ export class DaemonRpcServer implements UiCommandRouter {
     this.detachPush = this.push.attach(this.engine);
     // Undo Tailscale settings a previous daemon left behind (only ever our own).
     void this.remote.cleanupStale().catch(() => {});
+    // "Available to my devices": served on the tailnet from the start.
+    if (readSettings(this.home).availableToDevices) void this.remote.serveStart().catch(() => {});
+    this.mesh.start();
     return { port: boundPort, url: `ws://${HostPolicy.urlHost(hostname)}:${boundPort}` };
   }
 
@@ -490,6 +517,8 @@ export class DaemonRpcServer implements UiCommandRouter {
       helloTimer: null,
       remoteAddress,
       gateway,
+      // Set by tailscaled on the serve listener (it drops any value the client sent).
+      tailscaleUser: gateway === "serve" ? req.headers.get("tailscale-user-login")?.trim() || undefined : undefined,
     };
     if (server.upgrade(req, { data })) {
       return undefined;
@@ -500,6 +529,7 @@ export class DaemonRpcServer implements UiCommandRouter {
   private onClose(ws: ServerWebSocket<ClientState>): void {
     this.clients.delete(ws);
     if (ws.data.helloTimer) clearTimeout(ws.data.helloTimer);
+    this.mesh.connectionClosed(ws.data.connId);
     this.engine.failUiCommandsFor(
       ws.data.connId,
       "The teacode desktop app disconnected before the command finished. Reopen it and try again.",
@@ -833,7 +863,7 @@ export class DaemonRpcServer implements UiCommandRouter {
         this.replayPendingPermissions(ws, params.id as string);
       }
     } catch (err: unknown) {
-      if (err instanceof RpcFailure) {
+      if (err instanceof RpcFailure || err instanceof MeshRpcError) {
         this.sendError(ws, req.id, err.code, err.message);
         if (err.code === RpcErrorCodes.unauthenticated) ws.close(CloseCodes.unauthenticated, "Not signed in");
         return;
@@ -860,17 +890,37 @@ export class DaemonRpcServer implements UiCommandRouter {
   }
 
   /**
-   * TEACODE MESH STUB (phase 2): proxy a session call to the linked peer that
-   * owns it, with `params[target.param]` set to `target.sessionId`, and map the
-   * peer's result (and later its events) back to namespaced ids.
+   * Proxy a session call to the linked peer that owns it (see MeshService),
+   * except subscriptions: those stay here, keyed by the namespaced id, since
+   * the peer already sends this daemon every event of its sessions.
    */
   private async callPeerSession(
-    _ws: ServerWebSocket<ClientState>,
+    ws: ServerWebSocket<ClientState>,
     method: RpcMethodName,
-    _params: Record<string, unknown>,
-    _target: PeerSessionTarget,
+    params: Record<string, unknown>,
+    target: PeerSessionTarget,
   ): Promise<unknown> {
-    throw notImplemented(`${method} on a linked device's session`);
+    const ref = `@${target.deviceId}/${target.sessionId}`;
+    if (method === "session.subscribe") {
+      ws.data.subscribedSessions.add(ref);
+      return { ok: true };
+    }
+    if (method === "session.unsubscribe") {
+      ws.data.subscribedSessions.delete(ref);
+      return { ok: true };
+    }
+    return this.mesh.callPeerSession(method, params, target);
+  }
+
+  /** Remove a device record and drop its connections (devices.revoke without the Mesh side). */
+  private revokeDevice(id: string): void {
+    if (!this.access.removeDevice(id)) return;
+    this.handoff.revokeForDevice(id);
+    this.push.prune();
+    for (const other of [...this.clients]) {
+      if (other.data.principal?.deviceId === id) this.revokeConnection(other, "device_revoked");
+    }
+    this.emitDevicesUpdated();
   }
 
   /** A guest may only address subagents that exist in their own session. */
@@ -1094,6 +1144,8 @@ export class DaemonRpcServer implements UiCommandRouter {
           if (other.data.principal?.deviceId === id) this.revokeConnection(other, "device_revoked");
         }
         this.emitDevicesUpdated();
+        // A linked peer's record: unlink it too.
+        this.mesh.onDeviceRevoked(id);
         return { ok: true };
       }
       case "invite.create": {
@@ -1172,8 +1224,8 @@ export class DaemonRpcServer implements UiCommandRouter {
       case "session.create": {
         const device = params.device as string | undefined;
         if (device && device !== this.device.id) {
-          // TEACODE MESH STUB (phase 2): create it on the linked peer and return its summary with a namespaced id.
-          throw notImplemented("creating a session on a linked device");
+          if (isGuest) throw new RpcFailure(RpcErrorCodes.forbidden, "You only have access to the session you were invited to.");
+          return this.mesh.createPeerSession(device, { cwd: params.cwd as string | undefined, title: params.title as string | undefined });
         }
         return this.engine.createSession({ cwd: params.cwd as string | undefined, title: params.title as string | undefined });
       }
@@ -1181,9 +1233,9 @@ export class DaemonRpcServer implements UiCommandRouter {
         const list = (await this.engine.listSessions(params.query as string | undefined)).map((s) =>
           this.isSessionShared(s.id) ? { ...s, shared: true } : s,
         );
-        // TEACODE MESH (phase 2): with `includePeers` (owner only), append linked devices'
-        // sessions with namespaced ids and `device` set. Until then it lists local ones only.
-        return isGuest ? list.filter((s) => s.id === principal!.sessionId).map(guestSessionView) : list;
+        if (isGuest) return list.filter((s) => s.id === principal!.sessionId).map(guestSessionView);
+        // Linked devices' sessions (owner only), with namespaced ids and `device` set.
+        return params.includePeers ? [...list, ...(await this.mesh.listPeerSessions(params.query as string | undefined))] : list;
       }
       case "session.get": {
         const detail = await this.engine.getSession(params.id as string);
@@ -1508,24 +1560,40 @@ export class DaemonRpcServer implements UiCommandRouter {
         // Save first: a setting that can't be kept shouldn't take effect.
         const saved = writeSettings(this.home, patch);
         if (patch.endpoints) void this.engine.registry.setOpenAICompatEndpoints(saved.endpoints).catch(() => {});
-        // TEACODE MESH (phase 2): act on availableToDevices (keep `tailscale serve` on, start it at boot).
+        // "Available to my devices": serve on the tailnet now (and at every start, see start()).
+        if (patch.availableToDevices) void this.remote.serveStart().catch(() => {});
         const info: DaemonSettingsInfo = settingsInfo(saved);
         this.broadcastEvent({ type: "settings.updated", settings: info });
         return info;
       }
 
-      // --- teacode Mesh (stubs until each phase lands) ------------------------
-      // TEACODE MESH STUB (phase 2): peers, linking and the peer-side handshake.
+      // --- teacode Mesh: peers, linking, remote model streaming ----------------
       case "peers.list":
+        return this.mesh.list();
       case "peers.discover":
+        return this.mesh.discover();
       case "peer.link":
+        return this.mesh.link(params as { deviceId?: string; dnsName?: string; code?: string });
       case "peer.unlink":
+        return this.mesh.unlink(params.deviceId as string, principal?.deviceId);
       case "auth.peerLink":
+        return this.mesh.acceptLink(params as Parameters<MeshService["acceptLink"]>[0], {
+          gateway: ws.data.gateway,
+          tailscaleUser: ws.data.tailscaleUser,
+          remoteAddress: ws.data.remoteAddress,
+        });
+      case "model.stream":
+        return this.mesh.serveModelStream(
+          { connId: ws.data.connId, send: (event) => this.sendEvent(ws, event) },
+          params.requestId as string,
+          params.request as Parameters<MeshService["serveModelStream"]>[2],
+        );
+      case "model.stream.cancel":
+        return { ok: this.mesh.cancelModelStream(ws.data.connId, params.requestId as string) };
+
+      // --- teacode Mesh (stubs until each phase lands) ------------------------
       // TEACODE MESH STUB (phase 4): SSH install / upgrade.
       case "peer.install":
-      // TEACODE MESH STUB (phase 2): remote model streaming.
-      case "model.stream":
-      case "model.stream.cancel":
       // TEACODE MESH STUB (phase 3): MCP servers.
       case "mcp.list":
       case "mcp.setEnabled":
@@ -1554,6 +1622,7 @@ export class DaemonRpcServer implements UiCommandRouter {
 
   async stop(): Promise<void> {
     // Remove what we configured in Tailscale before the listeners go away.
+    this.mesh.stop();
     await this.remote.shutdown().catch(() => {});
     for (const kind of ["serve", "share"] as const) this.releaseListener(kind);
     this.detachPush?.();

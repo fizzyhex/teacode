@@ -17,7 +17,7 @@ import { newId, writePrivateFileAtomic } from "../auth/tokens.ts";
  * methods stop being stubs: "mesh" (peers.*, peer.*, auth.peerLink,
  * federated sessions), "mcp" (mcp.*), "model-stream" (model.stream).
  */
-export const DAEMON_CAPABILITIES: readonly DaemonCapability[] = [];
+export const DAEMON_CAPABILITIES: readonly DaemonCapability[] = ["mesh", "model-stream"];
 
 export const DAEMON_VERSION: string = pkg.version;
 

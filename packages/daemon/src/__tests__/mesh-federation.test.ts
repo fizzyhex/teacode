@@ -1,0 +1,655 @@
+/**
+ * teacode Mesh phase 2: discovery, linking, federated sessions and remote
+ * models, with two (or three) in-process daemons. Each has scratch home, chat
+ * and tmp dirs, port 0, and a fake `tailscale` CLI. The tailnet `serve`
+ * listener is real (opened through /ts-serve on the fake CLI); the peer
+ * connector stands in for tailscaled: it points a daemon's tailnet URL at
+ * that loopback listener and adds the Host and Tailscale-User-Login headers
+ * tailscaled would set.
+ */
+import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { existsSync, statSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  RpcErrorCodes,
+  type DaemonEvent,
+  type DaemonIdentity,
+  type ModelInfo,
+  type PeerInfo,
+  type SessionDetail,
+  type SessionSummary,
+} from "@teacode/protocol";
+import { SessionStore } from "../storage/session-store.ts";
+import { ModelRegistry } from "../models/registry.ts";
+import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "../models/types.ts";
+import { SessionEngine } from "../engine/session-engine.ts";
+import { DaemonRpcServer } from "../server/rpc-server.ts";
+import type { PeerConnector } from "../mesh/peer-link.ts";
+import { matchSshAlias, parseSshConfig, parseTailnet } from "../mesh/peer-discovery.ts";
+import { parseRemoteProvider, toRemoteRows } from "../mesh/remote-models.ts";
+import { fakeTailnetState, type FakeNode } from "./fixtures/tailnet.ts";
+import { rpcErrorCode, sleep, TestClient } from "./support/rpc-client.ts";
+
+setDefaultTimeout(30_000);
+
+const FAKE_CLI = join(import.meta.dir, "fixtures", "fake-tailscale.ts");
+const USERS = { "1": "me@github", "2": "someone-else@github" };
+
+const MODEL: ModelInfo = {
+  id: "claude-test",
+  provider: "mock",
+  transport: "pi-ai",
+  displayName: "Claude Test",
+  agentAlias: "Claude",
+  contextWindow: 200_000,
+  supportsReasoning: false,
+  defaultReasoning: "none",
+  supportsPromptCache: false,
+};
+
+/** Answers with a fixed text; "slow" streams until aborted. Records what it was asked. */
+function makeAdapter(reply: string) {
+  const requests: StreamRequest[] = [];
+  const mediaSeen: string[] = [];
+  const adapter: ModelProviderAdapter = {
+    async *stream(req): AsyncIterable<StreamChunk> {
+      requests.push(req);
+      const last = req.messages.at(-1);
+      if (last?.role === "user") for (const m of last.media ?? []) mediaSeen.push(m.path);
+      if (last?.role === "user" && last.content.includes("slow")) {
+        for (let i = 0; i < 500; i++) {
+          if (req.signal?.aborted) return;
+          yield { type: "text_delta", delta: `tick${i} ` };
+          await sleep(10);
+        }
+      }
+      yield { type: "text_delta", delta: reply };
+      yield { type: "done", stopReason: "stop" };
+    },
+  };
+  return { adapter, requests, mediaSeen };
+}
+
+interface Daemon {
+  name: string;
+  id: string;
+  dns: string;
+  root: string;
+  home: string;
+  statePath: string;
+  registry: ModelRegistry;
+  engine: SessionEngine;
+  server: DaemonRpcServer;
+  url: string;
+  owner: TestClient;
+  requests: StreamRequest[];
+  mediaSeen: string[];
+  stopped: boolean;
+}
+
+/** Served tailnet name -> the loopback port `tailscale serve` points at. */
+const servePorts = new Map<string, number>();
+const daemons: Daemon[] = [];
+const extraClients: TestClient[] = [];
+
+/** What tailscaled does for a node owned by `login`: reach a served name, with its user header. */
+function connectorFor(login: string): PeerConnector {
+  return (url) => {
+    const host = new URL(url).hostname;
+    const port = servePorts.get(host);
+    if (!port) throw new Error(`Nothing is served at ${host}`);
+    return { wsUrl: `ws://127.0.0.1:${port}/ws`, headers: { Host: host, "Tailscale-User-Login": login } };
+  };
+}
+
+async function makeDaemon(
+  name: string,
+  opts: {
+    userId?: number;
+    serve?: "command" | "setting" | false;
+    peers?: FakeNode[];
+    mesh?: ConstructorParameters<typeof DaemonRpcServer>[1] extends infer O
+      ? O extends { mesh?: infer M }
+        ? M
+        : never
+      : never;
+  } = {},
+): Promise<Daemon> {
+  const userId = opts.userId ?? 1;
+  const login = USERS[String(userId) as keyof typeof USERS];
+  const root = await mkdtemp(join(tmpdir(), `teacode-fed-${name}-`));
+  const home = join(root, "home");
+  await mkdir(home, { recursive: true });
+  // Both daemons run on this one host: give each its own device id and name.
+  await writeFile(
+    join(home, "device.json"),
+    JSON.stringify({ id: `dev-${name}`, name, createdAt: new Date().toISOString() }),
+  );
+  const dns = `${name}.tail1234.ts.net`;
+  const statePath = join(root, "tailscale-state.json");
+  await writeFile(
+    statePath,
+    JSON.stringify(fakeTailnetState({ dnsName: dns, hostName: name, userId, users: USERS, peers: opts.peers })),
+  );
+  const { adapter, requests, mediaSeen } = makeAdapter(`hello from ${name}`);
+  const registry = new ModelRegistry({ enableAgyProbe: false, customAdapters: new Map([["mock", adapter]]) });
+  registry.registerModels([MODEL]);
+  const engine = new SessionEngine({
+    store: new SessionStore({ chatRoot: join(root, "chat"), tmpRoot: join(root, "tmp") }),
+    registry,
+  });
+  const server = new DaemonRpcServer(engine, {
+    home,
+    port: 0,
+    hostname: "127.0.0.1",
+    pwa: null,
+    sweepIntervalMs: 60_000,
+    tailscale: [process.execPath, FAKE_CLI, statePath],
+    mesh: { connector: connectorFor(login), discoveryIntervalMs: 0, minBackoffMs: 50, ...opts.mesh },
+  });
+  const { url } = server.start();
+  const owner = await TestClient.connect(url, server.access.getOwnerToken(), { name: "Desk" });
+  const d: Daemon = {
+    name,
+    id: `dev-${name}`,
+    dns,
+    root,
+    home,
+    statePath,
+    registry,
+    engine,
+    server,
+    url,
+    owner,
+    requests,
+    mediaSeen,
+    stopped: false,
+  };
+  daemons.push(d);
+  if (opts.serve === "command") {
+    await owner.call("remote.serve.start");
+  } else if (opts.serve === "setting") {
+    // "Available to my devices" turns /ts-serve on.
+    await owner.call("settings.set", { availableToDevices: true });
+    await owner.waitForEvent((e) => e.type === "remote.updated" && e.status.serve.active);
+  }
+  if (opts.serve) {
+    const state = JSON.parse(await readFile(statePath, "utf8")) as { calls: string[][] };
+    const call = state.calls.findLast((c) => c[0] === "serve" && c[1] === "--bg")!;
+    servePorts.set(dns, Number(new URL(call[3]!).port));
+  }
+  return d;
+}
+
+async function stopDaemon(d: Daemon): Promise<void> {
+  if (d.stopped) return;
+  d.stopped = true;
+  servePorts.delete(d.dns);
+  d.owner.close();
+  await d.server.stop();
+  await d.engine.shutdown();
+}
+
+async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 8_000): Promise<void> {
+  const until = Date.now() + timeoutMs;
+  while (Date.now() < until) {
+    if (await check()) return;
+    await sleep(25);
+  }
+  throw new Error("Timed out waiting for a condition");
+}
+
+function daemonDevices(d: Daemon) {
+  return d.server.access.listDevices().filter((x) => x.kind === "daemon");
+}
+
+async function linkedPair(): Promise<[Daemon, Daemon]> {
+  const a = await makeDaemon("alpha", { serve: "command" });
+  const b = await makeDaemon("beta", { serve: "setting" });
+  const info = await a.owner.call<PeerInfo>("peer.link", { dnsName: b.dns });
+  expect(info.state).toBe("linked");
+  // Beta links back once it has recorded alpha.
+  await waitFor(async () =>
+    (await b.owner.call<PeerInfo[]>("peers.list")).some((p) => p.deviceId === a.id && p.state === "linked"),
+  );
+  await waitFor(() => b.server.mesh.linkFor(a.id)?.isOpen === true);
+  return [a, b];
+}
+
+// Scratch env for anything that falls back to it (never the real ~/.teacode or ~/.chat).
+const savedEnv: Record<string, string | undefined> = {};
+let envRoot: string;
+beforeAll(async () => {
+  envRoot = await mkdtemp(join(tmpdir(), "teacode-fed-env-"));
+  for (const [k, sub] of [
+    ["TEACODE_HOME", "home"],
+    ["TEACODE_CHAT_DIR", "chat"],
+    ["TEACODE_TMP_DIR", "tmp"],
+  ] as const) {
+    savedEnv[k] = process.env[k];
+    process.env[k] = join(envRoot, sub);
+  }
+});
+
+afterAll(async () => {
+  for (const [k, v] of Object.entries(savedEnv)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  await rm(envRoot, { recursive: true, force: true }).catch(() => {});
+});
+
+afterEach(async () => {
+  for (const c of extraClients.splice(0)) c.close();
+  for (const d of daemons.splice(0)) {
+    await stopDaemon(d);
+    await rm(d.root, { recursive: true, force: true }).catch(() => {});
+  }
+  servePorts.clear();
+});
+
+// ---------------------------------------------------------------------------
+// Discovery
+// ---------------------------------------------------------------------------
+
+describe("discovery", () => {
+  test("tailnet parsing reads Self, the User map and the Peer map", () => {
+    const state = fakeTailnetState({
+      dnsName: "me.tail1234.ts.net",
+      hostName: "me",
+      userId: 1,
+      users: USERS,
+      peers: [
+        { ID: "n1", HostName: "box", DNSName: "box.tail1234.ts.net", OS: "linux", Online: true, UserID: 2, TailscaleIPs: ["100.64.0.9"] },
+      ],
+    });
+    const status = {
+      ...state.status,
+      User: { "1": { LoginName: "me@github" }, "2": { LoginName: "someone-else@github" } },
+      Peer: { "nodekey:x": state.peers[0] },
+    };
+    const tailnet = parseTailnet(JSON.stringify(status));
+    expect(tailnet.running).toBe(true);
+    expect(tailnet.self).toMatchObject({ dnsName: "me.tail1234.ts.net", userId: "1", user: "me@github", online: true });
+    expect(tailnet.peers).toEqual([
+      {
+        nodeId: "n1",
+        hostName: "box",
+        dnsName: "box.tail1234.ts.net",
+        os: "linux",
+        online: true,
+        userId: "2",
+        user: "someone-else@github",
+        ips: ["100.64.0.9"],
+      },
+    ]);
+    expect(parseTailnet("not json")).toEqual({ running: false, self: null, peers: [] });
+  });
+
+  test("ssh config aliases match by HostName or IP; wildcards are ignored", () => {
+    const aliases = parseSshConfig(
+      "# mine\nHost coi-sim\n  HostName 100.117.100.83\n  User me\n\nHost box other\nHost *\n  ForwardAgent no\nHost=lab\n  HostName=lab.tail1234.ts.net\n",
+    );
+    expect(aliases).toEqual([
+      { alias: "coi-sim", hostName: "100.117.100.83" },
+      { alias: "box" },
+      { alias: "other" },
+      { alias: "lab", hostName: "lab.tail1234.ts.net" },
+    ]);
+    const node = (dns: string, ips: string[]) => ({ nodeId: "n", hostName: dns.split(".")[0]!, dnsName: dns, online: true, ips });
+    expect(matchSshAlias(node("coi-sim-x.tail1234.ts.net", ["100.117.100.83"]), aliases)?.alias).toBe("coi-sim");
+    expect(matchSshAlias(node("lab.tail1234.ts.net", []), aliases)?.alias).toBe("lab");
+    expect(matchSshAlias(node("box.tail1234.ts.net", []), aliases)?.alias).toBe("box");
+    expect(matchSshAlias(node("nope.tail1234.ts.net", ["100.64.0.5"]), aliases)).toBeUndefined();
+  });
+
+  test("peers.discover: teacode peers are linkable, SSH-only ones installable", async () => {
+    const betaIdentity: DaemonIdentity = {
+      teacode: true,
+      version: "0.1.0",
+      protocol: 2,
+      deviceId: "dev-beta",
+      deviceName: "beta",
+      os: "linux",
+      capabilities: ["mesh", "model-stream"],
+    };
+    const probed: string[] = [];
+    const g = await makeDaemon("gamma", {
+      peers: [
+        { ID: "n1", HostName: "beta", DNSName: "beta.tail1234.ts.net", OS: "linux", Online: true, UserID: 1, TailscaleIPs: ["100.64.0.2"] },
+        { ID: "n2", HostName: "COI-SIM", DNSName: "coi-sim.tail1234.ts.net", OS: "windows", Online: true, UserID: 1, TailscaleIPs: ["100.117.100.83", "fd7a:115c:a1e0::1"] },
+        { ID: "n3", HostName: "printer", DNSName: "printer.tail1234.ts.net", Online: true, UserID: 2, TailscaleIPs: ["100.64.0.3"] },
+        { ID: "n4", HostName: "old", DNSName: "old.tail1234.ts.net", Online: false, UserID: 1, TailscaleIPs: ["100.64.0.4"] },
+        { ID: "n5", HostName: "ancient", DNSName: "ancient.tail1234.ts.net", Online: true, UserID: 2, TailscaleIPs: ["100.64.0.5"] },
+      ],
+      mesh: {
+        probes: {
+          async health(url) {
+            probed.push(url);
+            if (url === "https://beta.tail1234.ts.net:4443") return betaIdentity;
+            if (url === "https://ancient.tail1234.ts.net") {
+              return { teacode: true, version: "0.0.9", protocol: 1, deviceId: "", deviceName: "", os: "", capabilities: [] };
+            }
+            return null;
+          },
+          async tcp(host, port) {
+            return host === "100.117.100.83" && port === 22;
+          },
+          sshConfig: () => "Host coi-sim\n  HostName 100.117.100.83\nHost *\n  User me\n",
+        },
+      },
+    });
+    const peers = await g.owner.call<PeerInfo[]>("peers.discover");
+    expect(peers.map((p) => p.deviceId).sort()).toEqual(["dev-beta", "ts-n2", "ts-n5"]);
+
+    const beta = peers.find((p) => p.deviceId === "dev-beta")!;
+    expect(beta).toMatchObject({
+      name: "beta",
+      state: "linkable",
+      sameUser: true,
+      teacode: { version: "0.1.0", protocol: 2, url: "https://beta.tail1234.ts.net:4443" },
+      tailscale: { dnsName: "beta.tail1234.ts.net", online: true, user: "me@github" },
+    });
+    const coi = peers.find((p) => p.deviceId === "ts-n2")!;
+    expect(coi).toMatchObject({
+      name: "COI-SIM",
+      state: "installable",
+      teacode: null,
+      ssh: { alias: "coi-sim", host: "coi-sim", installable: true },
+      sameUser: true,
+    });
+    expect(peers.find((p) => p.deviceId === "ts-n5")).toMatchObject({ state: "incompatible", sameUser: false });
+    // Offline peers aren't probed.
+    expect(probed.some((u) => u.includes("old."))).toBe(false);
+    await g.owner.waitForEvent((e) => e.type === "peers.updated");
+    expect((await g.owner.call<PeerInfo[]>("peers.list")).length).toBe(3);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Linking
+// ---------------------------------------------------------------------------
+
+describe("linking", () => {
+  test("same Tailscale user: one call links both ways, with device records on each side", async () => {
+    const [a, b] = await linkedPair();
+    const fromA = (await a.owner.call<PeerInfo[]>("peers.list")).find((p) => p.deviceId === b.id)!;
+    expect(fromA).toMatchObject({ name: "beta", state: "linked", teacode: { url: `https://${b.dns}` } });
+    expect(fromA.teacode?.capabilities).toEqual(expect.arrayContaining(["mesh", "model-stream"]));
+    expect(typeof fromA.rttMs).toBe("number");
+    await a.owner.waitForEvent((e) => e.type === "peers.updated");
+
+    // Each side made a revocable "daemon" device for the other.
+    expect(daemonDevices(a).map((d) => d.name)).toEqual(["beta"]);
+    expect(daemonDevices(b).map((d) => d.name)).toEqual(["alpha"]);
+    const devices = await a.owner.call<{ name: string; kind: string; online: boolean }[]>("devices.list");
+    expect(devices.find((d) => d.name === "beta")).toMatchObject({ kind: "daemon", online: true });
+
+    // peers.json keeps the token, privately.
+    const stored = JSON.parse(await readFile(join(a.home, "peers.json"), "utf8"));
+    expect(stored.peers[0]).toMatchObject({ deviceId: b.id, url: `https://${b.dns}` });
+    expect(typeof stored.peers[0].token).toBe("string");
+    if (process.platform !== "win32") expect(statSync(join(a.home, "peers.json")).mode & 0o777).toBe(0o600);
+  });
+
+  test("another Tailscale user needs a pairing code shown on the device", async () => {
+    const a = await makeDaemon("alpha", { serve: "command", userId: 1 });
+    const b = await makeDaemon("beta", { serve: "command", userId: 2 });
+    expect(await rpcErrorCode(a.owner.call("peer.link", { dnsName: b.dns }))).toBe(RpcErrorCodes.forbidden);
+    // Nothing is left behind by the failed attempt.
+    expect(daemonDevices(a)).toHaveLength(0);
+    expect(daemonDevices(b)).toHaveLength(0);
+    expect(await rpcErrorCode(a.owner.call("peer.link", { dnsName: b.dns, code: "AAAA-BBBB" }))).toBe(
+      RpcErrorCodes.forbidden,
+    );
+
+    const { code } = await b.owner.call<{ code: string }>("pair.begin");
+    const info = await a.owner.call<PeerInfo>("peer.link", { dnsName: b.dns, code });
+    expect(info).toMatchObject({ deviceId: b.id, state: "linked" });
+    await waitFor(() => b.server.mesh.linkFor(a.id)?.isOpen === true);
+    // The code is single use.
+    expect(await rpcErrorCode(a.owner.call("peer.link", { dnsName: b.dns, code }))).toBe(RpcErrorCodes.forbidden);
+  });
+
+  test("auth.peerLink is refused on the daemon's own listener, whatever headers it carries", async () => {
+    const b = await makeDaemon("beta");
+    const raw = await TestClient.open(b.url, { "Tailscale-User-Login": "me@github" });
+    extraClients.push(raw);
+    const identity: DaemonIdentity = {
+      teacode: true,
+      version: "0.1.0",
+      protocol: 2,
+      deviceId: "dev-evil",
+      deviceName: "evil",
+      os: "linux",
+      capabilities: ["mesh"],
+    };
+    expect(await rpcErrorCode(raw.call("auth.peerLink", { identity }))).toBe(RpcErrorCodes.forbidden);
+    expect(daemonDevices(b)).toHaveLength(0);
+  });
+
+  test("peer.unlink forgets the peer on both sides and revokes both device records", async () => {
+    const [a, b] = await linkedPair();
+    await waitFor(() => a.registry.list().some((m) => m.provider === `remote:${b.id}:mock`));
+    expect(await a.owner.call("peer.unlink", { deviceId: b.id })).toEqual({ ok: true });
+    expect(await a.owner.call<PeerInfo[]>("peers.list")).toEqual([]);
+    expect(daemonDevices(a)).toHaveLength(0);
+    expect(a.registry.list().some((m) => m.transport === "remote")).toBe(false);
+    await waitFor(async () => (await b.owner.call<PeerInfo[]>("peers.list")).length === 0 && daemonDevices(b).length === 0);
+    expect(await rpcErrorCode(a.owner.call("session.get", { id: `@${b.id}/abc` }))).toBe(-32000);
+    expect(await rpcErrorCode(a.owner.call("peer.unlink", { deviceId: b.id }))).toBe(-32000);
+  });
+
+  test("revoking a linked daemon in /devices unlinks it", async () => {
+    const [a, b] = await linkedPair();
+    const record = daemonDevices(a)[0]!;
+    await a.owner.call("devices.revoke", { id: record.id });
+    await waitFor(async () => (await a.owner.call<PeerInfo[]>("peers.list")).length === 0);
+    await waitFor(async () => (await b.owner.call<PeerInfo[]>("peers.list")).length === 0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Federated sessions
+// ---------------------------------------------------------------------------
+
+describe("federated sessions", () => {
+  test("list, chat, events, create and delete on a linked device; offline from the cache", async () => {
+    const [a, b] = await linkedPair();
+    const onBeta = await b.owner.call<SessionSummary>("session.create", { title: "On beta", cwd: b.root });
+    const ref = `@${b.id}/${onBeta.id}`;
+
+    const local = await a.owner.call<SessionSummary[]>("session.list", {});
+    expect(local.some((s) => s.id === ref)).toBe(false);
+    const all = await a.owner.call<SessionSummary[]>("session.list", { includePeers: true });
+    const row = all.find((s) => s.id === ref)!;
+    expect(row).toMatchObject({ title: "On beta", device: { id: b.id, name: "beta" } });
+    expect(row.offline).toBeUndefined();
+    // Beta lists alpha's sessions the same way, never its own back.
+    const fromB = await b.owner.call<SessionSummary[]>("session.list", { includePeers: true });
+    expect(fromB.some((s) => s.id.startsWith(`@${b.id}/`))).toBe(false);
+
+    await a.owner.call("session.subscribe", { id: ref });
+    await a.owner.call("chat.send", { sessionId: ref, text: "hi beta", mentions: [{ agent: "Claude" }] });
+    const finished = await a.owner.waitForEvent<Extract<DaemonEvent, { type: "turn.finished" }>>(
+      (e) => e.type === "turn.finished" && e.sessionId === ref,
+      10_000,
+    );
+    expect(finished.error).toBeUndefined();
+    await a.owner.waitForEvent((e) => e.type === "session.updated" && e.session.id === ref && e.session.device?.id === b.id);
+    // Nothing un-namespaced from beta leaks into alpha's stream.
+    expect(a.owner.events.some((e) => "sessionId" in e && e.sessionId === onBeta.id)).toBe(false);
+
+    const detail = await a.owner.call<SessionDetail>("session.get", { id: ref });
+    expect(detail.id).toBe(ref);
+    expect(detail.device).toEqual({ id: b.id, name: "beta" });
+    expect(detail.sections.map((s) => s.content).join("\n")).toContain("hello from beta");
+    // It ran on beta, with beta's model.
+    expect(b.requests.length).toBe(1);
+    expect(a.requests.length).toBe(0);
+
+    const created = await a.owner.call<SessionSummary>("session.create", { device: b.id, title: "Made from alpha" });
+    expect(created.id).toMatch(new RegExp(`^@${b.id}/[A-Za-z0-9_-]+$`));
+    expect(created.device?.id).toBe(b.id);
+    expect((await b.owner.call<SessionSummary[]>("session.list")).some((s) => s.title === "Made from alpha")).toBe(true);
+    await a.owner.call("session.delete", { id: created.id });
+    expect((await b.owner.call<SessionSummary[]>("session.list")).some((s) => s.title === "Made from alpha")).toBe(false);
+
+    // Beta goes away: its sessions stay listed from the last answer, marked offline.
+    await a.owner.call("session.list", { includePeers: true });
+    await stopDaemon(b);
+    await waitFor(async () =>
+      (await a.owner.call<PeerInfo[]>("peers.list")).some((p) => p.deviceId === b.id && p.state === "offline"),
+    );
+    const offline = await a.owner.call<SessionSummary[]>("session.list", { includePeers: true });
+    expect(offline.find((s) => s.id === ref)).toMatchObject({ offline: true, device: { id: b.id } });
+    expect(await rpcErrorCode(a.owner.call("session.get", { id: ref }))).toBe(-32000);
+  });
+
+  test("guests never reach a linked device's sessions", async () => {
+    const [a, b] = await linkedPair();
+    const onBeta = await b.owner.call<SessionSummary>("session.create", {});
+    const mine = await a.owner.call<SessionSummary>("session.create", {});
+    const { token } = await a.owner.call<{ token: string }>("invite.create", { sessionId: mine.id, level: "drive" });
+    const g = await TestClient.connect(a.url, token, { name: "Sam", kind: "browser" });
+    extraClients.push(g);
+    expect(await rpcErrorCode(g.call("session.get", { id: `@${b.id}/${onBeta.id}` }))).toBe(RpcErrorCodes.forbidden);
+    const list = await g.call<SessionSummary[]>("session.list", { includePeers: true });
+    expect(list.map((s) => s.id)).toEqual([mine.id]);
+    expect(await rpcErrorCode(g.call("peers.list"))).toBe(RpcErrorCodes.forbidden);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Remote models
+// ---------------------------------------------------------------------------
+
+describe("remote models", () => {
+  test("rows: API models stream, vendor agents open sessions there, nothing transitive", () => {
+    const rows = toRemoteRows(
+      [
+        MODEL,
+        { ...MODEL, id: "sonnet", provider: "claude-code", transport: "claude-code" },
+        { ...MODEL, id: "gpt", provider: "codex", transport: "codex-app-server", placeholder: true },
+        { ...MODEL, id: "far", provider: "remote:dev-x:mock", transport: "remote", device: { id: "dev-x", name: "x" } },
+      ],
+      { id: "dev-beta", name: "beta" },
+    );
+    expect(rows.map((r) => [r.provider, r.id, r.runsOn])).toEqual([
+      ["remote:dev-beta:mock", "claude-test", "remote-stream"],
+      ["remote:dev-beta:claude-code", "sonnet", "remote-session"],
+    ]);
+    expect(rows.every((r) => r.transport === "remote" && r.device?.name === "beta")).toBe(true);
+    expect(parseRemoteProvider("remote:dev-beta:openai:compat")).toEqual({ deviceId: "dev-beta", provider: "openai:compat" });
+    expect(parseRemoteProvider("mock")).toBeNull();
+  });
+
+  test("a linked device's API model runs a local turn, streamed through the peer", async () => {
+    const [a, b] = await linkedPair();
+    await waitFor(() => a.registry.list().some((m) => m.provider === `remote:${b.id}:mock`));
+    const row = a.registry.list().find((m) => m.provider === `remote:${b.id}:mock`)!;
+    expect(row).toMatchObject({ transport: "remote", runsOn: "remote-stream", device: { id: b.id, name: "beta" } });
+    const listed = await a.owner.call<ModelInfo[]>("models.list");
+    expect(listed.some((m) => m.provider === row.provider)).toBe(true);
+
+    // `@model@device` picks the peer's; a plain mention prefers this device's own.
+    expect(a.registry.resolveMention({ agent: "claude-test@beta" })?.model.provider).toBe(row.provider);
+    expect(a.registry.resolveMention({ agent: "Claude", model: `claude-test@${b.id}` })?.model.provider).toBe(row.provider);
+    expect(a.registry.resolveMention({ agent: "Claude" })?.model.provider).toBe("mock");
+    expect(a.registry.resolveMention({ agent: "claude-test@nowhere" })).toBeNull();
+    // Beta lists alpha's models, but never its own back through alpha.
+    await waitFor(() => b.registry.list().some((m) => m.provider === `remote:${a.id}:mock`));
+    expect(b.registry.list().some((m) => m.provider.startsWith(`remote:${a.id}:remote:`))).toBe(false);
+
+    const s = await a.owner.call<SessionSummary>("session.create", { cwd: a.root });
+    await a.owner.call("session.subscribe", { id: s.id });
+    await a.owner.call("chat.send", {
+      sessionId: s.id,
+      text: "use beta",
+      mentions: [{ agent: "Claude", provider: row.provider, model: "claude-test" }],
+    });
+    const finished = await a.owner.waitForEvent<Extract<DaemonEvent, { type: "turn.finished" }>>(
+      (e) => e.type === "turn.finished" && e.sessionId === s.id,
+      10_000,
+    );
+    expect(finished.error).toBeUndefined();
+    const detail = await a.owner.call<SessionDetail>("session.get", { id: s.id });
+    expect(detail.sections.map((x) => x.content).join("\n")).toContain("hello from beta");
+    // The session (and its tools) stayed here: beta only ran the model call, with alpha's tools offered.
+    expect(a.requests.length).toBe(0);
+    expect(b.requests.length).toBe(1);
+    expect(b.requests[0]!.tools.length).toBeGreaterThan(0);
+    expect((await b.owner.call<SessionSummary[]>("session.list")).length).toBe(0);
+  });
+
+  test("model.stream: chunks go to the caller only, media arrive as files, cancel stops it", async () => {
+    const b = await makeDaemon("beta");
+    const c = await TestClient.connect(b.url, b.server.access.getOwnerToken(), { name: "alpha", kind: "daemon" });
+    extraClients.push(c);
+    const png = Buffer.from("89504e470d0a1a0a", "hex").toString("base64");
+    expect(
+      await c.call("model.stream", {
+        requestId: "r1",
+        request: {
+          model: { provider: "mock", id: "claude-test" },
+          systemPrompt: "",
+          messages: [{ role: "user", content: "slow please", media: [{ kind: "image", mimeType: "image/png", base64: png, name: "x.png" }] }],
+          reasoning: "none",
+        },
+      }),
+    ).toEqual({ accepted: true });
+    await c.waitForEvent((e) => e.type === "model.chunk" && e.requestId === "r1" && e.chunk.type === "text_delta");
+    expect(b.mediaSeen).toHaveLength(1);
+    expect(await readFile(b.mediaSeen[0]!)).toEqual(Buffer.from("89504e470d0a1a0a", "hex"));
+
+    expect(await c.call("model.stream.cancel", { requestId: "r1" })).toEqual({ ok: true });
+    const end = await c.waitForEvent<Extract<DaemonEvent, { type: "model.chunk" }>>(
+      (e) => e.type === "model.chunk" && e.requestId === "r1" && (e.chunk.type === "done" || e.chunk.type === "error"),
+    );
+    expect(end.chunk).toEqual({ type: "done", stopReason: "aborted" });
+    await waitFor(() => !existsSync(b.mediaSeen[0]!));
+    expect(b.owner.events.some((e) => e.type === "model.chunk")).toBe(false);
+    expect(await c.call("model.stream.cancel", { requestId: "r1" })).toEqual({ ok: false });
+
+    // A whole call, and a model that isn't here.
+    await c.call("model.stream", {
+      requestId: "r2",
+      request: { model: { provider: "mock", id: "claude-test" }, systemPrompt: "", messages: [{ role: "user", content: "hi" }], reasoning: "none" },
+    });
+    const done = await c.waitForEvent<Extract<DaemonEvent, { type: "model.chunk" }>>(
+      (e) => e.type === "model.chunk" && e.requestId === "r2" && e.chunk.type === "done",
+    );
+    expect(done.chunk.type).toBe("done");
+    const text = c.events
+      .filter((e): e is Extract<DaemonEvent, { type: "model.chunk" }> => e.type === "model.chunk" && e.requestId === "r2")
+      .map((e) => (e.chunk.type === "text_delta" ? e.chunk.delta : ""))
+      .join("");
+    expect(text).toBe("hello from beta");
+    expect(
+      await rpcErrorCode(
+        c.call("model.stream", {
+          requestId: "r3",
+          request: { model: { provider: "mock", id: "nope" }, systemPrompt: "", messages: [], reasoning: "none" },
+        }),
+      ),
+    ).toBe(-32000);
+  });
+
+  test("stopping a turn on a remote model cancels the stream on the peer", async () => {
+    const [a, b] = await linkedPair();
+    await waitFor(() => a.registry.list().some((m) => m.provider === `remote:${b.id}:mock`));
+    const s = await a.owner.call<SessionSummary>("session.create", { cwd: a.root });
+    await a.owner.call("chat.send", {
+      sessionId: s.id,
+      text: "slow one",
+      mentions: [{ agent: "Claude", provider: `remote:${b.id}:mock`, model: "claude-test" }],
+    });
+    await waitFor(() => b.requests.length === 1);
+    await sleep(50);
+    await a.owner.call("chat.stop", { sessionId: s.id });
+    await a.owner.waitForEvent((e) => e.type === "turn.finished" && e.sessionId === s.id, 10_000);
+    await waitFor(() => b.requests[0]!.signal?.aborted === true);
+  });
+});

@@ -43,6 +43,26 @@ export function isNativeAgentTransport(transport: ModelTransport): boolean {
   return transport === "acp" || transport === "claude-code" || transport === "codex-app-server";
 }
 
+/**
+ * `@qwen@coi-sim`: a mention addressed to a model on a linked device. The
+ * device part follows the last '@' of the model (or agent) name.
+ */
+function splitDeviceMention(mention: Mention): { mention: Mention; device: string } | null {
+  const split = (v: string | undefined) => {
+    if (!v) return null;
+    const i = v.lastIndexOf("@");
+    if (i <= 0 || i === v.length - 1) return null;
+    return { name: v.slice(0, i), device: v.slice(i + 1) };
+  };
+  const byModel = split(mention.model);
+  if (byModel) return { mention: { ...mention, model: byModel.name }, device: byModel.device };
+  const byAgent = split(mention.agent.replace(/^@/, ""));
+  if (byAgent) {
+    return { mention: { ...mention, agent: byAgent.name }, device: byAgent.device };
+  }
+  return null;
+}
+
 async function* singleError(message: string): AsyncIterable<StreamChunk> {
   yield { type: "error", message };
 }
@@ -72,6 +92,8 @@ export class ModelRegistry {
   private all: ModelInfo[] = [];
   /** Saved concrete model & reasoning preference for the Licensing subagent. */
   private licensingPref: LicensingPreference | null = null;
+  /** Rows for models on linked devices (teacode Mesh), see setRemoteModels. */
+  private remote: ModelInfo[] = [];
 
   constructor(opts: ModelRegistryOptions = {}) {
     this.piAdapter = opts.piAdapter ?? new PiAiProviderAdapter();
@@ -153,8 +175,24 @@ export class ModelRegistry {
       ...buildSyntheticResearcherModels(baseConcrete),
       ...buildSyntheticLicensingModels(licensingPool, this.licensingPref),
       ...usableNative,
+      ...this.remote,
     ];
     this.all = [...this.detected, ...native.filter((m) => m.placeholder)];
+  }
+
+  /**
+   * Models on linked devices (`provider = "remote:<deviceId>:<provider>"`),
+   * all streamed by `adapter`. Replaces the previous set; emits models.updated
+   * when anything changed.
+   */
+  setRemoteModels(rows: ModelInfo[], adapter: ModelProviderAdapter): void {
+    const before = JSON.stringify(this.remote);
+    for (const m of this.remote) this.customAdapters.delete(m.provider);
+    this.remote = rows.map((m) => ({ ...m }));
+    for (const m of this.remote) this.customAdapters.set(m.provider, adapter);
+    if (JSON.stringify(this.remote) === before) return;
+    this.rebuild();
+    this.emit({ type: "models.updated", models: this.all });
   }
 
   registerModels(models: ModelInfo[]): void {
@@ -172,7 +210,8 @@ export class ModelRegistry {
    * need to be installed or signed in to.
    */
   async detect(refresh = false): Promise<ModelInfo[]> {
-    if (this.all.length > 0 && !refresh) {
+    // Rows from linked devices alone don't count as having detected this machine's models.
+    if (this.all.some((m) => m.transport !== "remote") && !refresh) {
       return this.all;
     }
     const nativeReady = this.providers
@@ -312,14 +351,34 @@ export class ModelRegistry {
     if (this.all.length === 0 && this.detected.length === 0) return null;
 
     if (!mention) {
-      if (this.detected.length === 0) return null;
-      const first = this.detected.find((m) => m.role !== "researcher") ?? this.detected[0]!;
+      const pool = this.detected.filter((m) => m.runsOn !== "remote-session");
+      if (pool.length === 0) return null;
+      const first = pool.find((m) => m.role !== "researcher" && m.transport !== "remote") ?? pool[0]!;
       return { model: first, reasoning: this.clampReasoning(first) };
     }
 
+    // `@model@device`: only that linked device's models (device name or id).
+    const onDevice = splitDeviceMention(mention);
+    if (onDevice) {
+      const device = onDevice.device.toLowerCase();
+      const pool = this.searchable().filter(
+        (m) => m.device && (m.device.id.toLowerCase() === device || m.device.name.toLowerCase() === device),
+      );
+      return pool.length > 0 ? this.resolveIn(onDevice.mention, pool) : null;
+    }
+    // Vendor agents on other devices only answer when explicitly asked for there.
+    return this.resolveIn(
+      mention,
+      this.searchable().filter((m) => m.runsOn !== "remote-session" || m.provider === mention.provider),
+    );
+  }
+
+  private resolveIn(mention: Mention, pool: ModelInfo[]): { model: ModelInfo; reasoning: ReasoningLevel } | null {
+    const searchable = () => pool;
+
     // Exact provider + model match
     if (mention.provider && mention.model) {
-      const exact = this.searchable().find(
+      const exact = searchable().find(
         (m) => m.provider === mention.provider && m.id === mention.model,
       );
       if (exact) {
@@ -329,7 +388,7 @@ export class ModelRegistry {
 
     // Exact model ID match
     if (mention.model) {
-      const byId = this.searchable().find(
+      const byId = searchable().find(
         (m) => m.id.toLowerCase() === mention.model!.toLowerCase(),
       );
       if (byId) {
@@ -339,7 +398,7 @@ export class ModelRegistry {
       // Legacy collapsed AGY variant ID fallback (e.g. "claude-sonnet-5-5-low")
       const legacy = this.agyClient.resolveBaseModel(mention.model);
       if (legacy) {
-        const base = this.searchable().find(
+        const base = searchable().find(
           (m) => m.id.toLowerCase() === legacy.baseId.toLowerCase(),
         );
         if (base) {
@@ -355,13 +414,13 @@ export class ModelRegistry {
     const alias = mention.agent.toLowerCase();
     const aliasNorm = alias.replace(/[\s_-]+/g, " ");
     const byAlias =
-      this.searchable().find(
+      searchable().find(
         (m) =>
           m.agentAlias.toLowerCase() === alias ||
           m.agentAlias.toLowerCase().replace(/[\s_-]+/g, " ") === aliasNorm ||
           m.displayName.toLowerCase() === alias,
       ) ??
-      this.searchable().find(
+      searchable().find(
         (m) =>
           m.role !== "researcher" &&
           (m.provider.toLowerCase() === alias || m.id.toLowerCase().includes(alias)),

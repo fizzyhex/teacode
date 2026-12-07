@@ -274,11 +274,13 @@ describe("/ts-serve", () => {
     const body = (await health.json()) as Record<string, unknown>;
     expect(body).toMatchObject({ ok: true, teacode: true, protocol: 2, deviceId: server.device.id });
 
-    // Before auth.hello, on the serve listener: past the gateway check (the handshake itself is phase 2).
+    // Before auth.hello, on the serve listener: past the gateway check, but with no
+    // Tailscale user to match (and no pairing code) the link itself is refused.
     const peer = await TestClient.open(`ws://127.0.0.1:${servePort}/ws`, { Host: DNS });
     clients.push(peer);
     const identity = { teacode: true, version: "0.1.0", protocol: 2, deviceId: "dev-peer", deviceName: "peer", os: "linux" };
-    expect(await rpcErrorCode(peer.call("auth.peerLink", { identity }))).toBe(RpcErrorCodes.notImplemented);
+    expect(await rpcErrorCode(peer.call("auth.peerLink", { identity }))).toBe(RpcErrorCodes.forbidden);
+    expect(server.access.listDevices()).toHaveLength(0);
 
     // The daemon's own port never takes it.
     const local = await TestClient.open(url);

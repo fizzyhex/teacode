@@ -1,6 +1,9 @@
 /**
  * A stand-in for the `tailscale` CLI. Usage: bun fake-tailscale.ts <state.json> <tailscale args...>
- * State: { status, config, calls, failServe?, failFunnel?, failOff? }. Implements just
+ * State: { status, config, calls, failServe?, failFunnel?, failOff?, peers?, users? }. `peers`
+ * (raw Peer nodes: ID, HostName, DNSName, OS, Online, UserID, TailscaleIPs) and `users`
+ * (id -> LoginName) become the Peer and User maps of `status --json` (teacode Mesh discovery;
+ * see tailnet.ts for builders). Implements just
  * `status --json`, `serve status --json`, `serve|funnel --bg --https=N <target>`
  * and `serve|funnel --https=N off`, keeping the serve config in the state file.
  */
@@ -18,6 +21,10 @@ interface State {
   failServe?: boolean;
   failFunnel?: boolean;
   failOff?: boolean;
+  /** Tailnet peers, keyed into the status `Peer` map by a fake node key. */
+  peers?: Array<Record<string, unknown>>;
+  /** UserID -> LoginName, merged into the status `User` map. */
+  users?: Record<string, string>;
 }
 
 const [statePath, ...args] = process.argv.slice(2);
@@ -35,7 +42,19 @@ function fail(msg: string): never {
 const [cmd, ...rest] = args;
 if (cmd === "status" && rest[0] === "--json") {
   save();
-  process.stdout.write(JSON.stringify(state.status));
+  const status = { ...(state.status as Record<string, unknown>) };
+  if (state.peers) {
+    status.Peer = Object.fromEntries(state.peers.map((p, i) => [`nodekey:fake${i}`, p]));
+  }
+  if (state.users) {
+    status.User = {
+      ...(status.User as Record<string, unknown> | undefined),
+      ...Object.fromEntries(
+        Object.entries(state.users).map(([id, login]) => [id, { ID: Number(id), LoginName: login, DisplayName: login }]),
+      ),
+    };
+  }
+  process.stdout.write(JSON.stringify(status));
   process.exit(0);
 }
 if ((cmd === "serve" || cmd === "funnel") && rest[0] === "status") {

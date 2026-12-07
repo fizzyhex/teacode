@@ -215,6 +215,11 @@ export class TailscaleCli {
     return parseTailscaleStatus(res.stdout);
   }
 
+  /** Raw `tailscale status --json` (teacode Mesh reads its Self, User and Peer maps). */
+  async statusJson(): Promise<string> {
+    return (await this.run(["status", "--json"])).stdout;
+  }
+
   async serveConfig(): Promise<ServeConfig> {
     const res = await this.run(["serve", "status", "--json"]);
     if (res.code !== 0) throw new Error(cliError(res, "Couldn't read the Tailscale Serve settings."));
