@@ -445,6 +445,14 @@ pub fn parse_inlines(input: &str, is_streaming_tail: bool) -> Vec<InlineSpan> {
             }
         }
 
+        // Bare local file in prose: `<file:///…>`, `file:///…`, `C:\…\name.ext`.
+        if let Some((end, url)) = match_bare_file_at(input, i) {
+            flush_buf(&mut buf, &mut spans);
+            spans.push(InlineSpan::WebLink { label: url.clone(), url });
+            i = end;
+            continue;
+        }
+
         // Bare Tab ID in prose (e.g. `s-abc123:browser:b-1234`)
         if is_tab_id_char(bytes[i]) {
             if let Some(end) = match_tab_id_at(input, i) {
@@ -481,6 +489,62 @@ pub fn parse_inlines(input: &str, is_streaming_tail: bool) -> Vec<InlineSpan> {
 
     flush_buf(&mut buf, &mut spans);
     spans
+}
+
+/// A local file named bare in prose at `start`: a `<file:…>` autolink, a
+/// `file://` URL, or a Windows drive path ending in a file name with an
+/// extension. Returns where it ends and its target. Trailing sentence
+/// punctuation stays prose.
+fn match_bare_file_at(input: &str, start: usize) -> Option<(usize, String)> {
+    let rest = &input[start..];
+    let prev = input[..start].chars().next_back();
+    if prev.is_some_and(|c| !(c.is_whitespace() || matches!(c, '(' | '"' | '\'' | '\u{201C}' | '['))) {
+        return None;
+    }
+    let lower_head = rest.get(..7).map(str::to_ascii_lowercase).unwrap_or_default();
+    if lower_head.starts_with("<file:") {
+        let close = rest.find('>')?;
+        let inner = &rest[1..close];
+        if inner.is_empty() || inner.contains(char::is_whitespace) {
+            return None;
+        }
+        return Some((start + close + 1, inner.to_string()));
+    }
+    let bytes = rest.as_bytes();
+    let is_url = lower_head == "file://";
+    let is_drive = bytes.len() > 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+        && !bytes.get(3).is_some_and(|b| b.is_ascii_whitespace());
+    if !is_url && !is_drive {
+        return None;
+    }
+    let mut end = rest
+        .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`' | '|' | '*'))
+        .unwrap_or(rest.len());
+    // Sentence punctuation and an unbalanced `)` after the path are prose.
+    loop {
+        let t = &rest[..end];
+        let Some(last) = t.chars().next_back() else { break };
+        let unbalanced = last == ')' && t.matches('(').count() < t.matches(')').count();
+        if matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | '\'' | ']' | '\u{201D}') || unbalanced {
+            end -= last.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let target = &rest[..end];
+    if is_drive {
+        let name = target.rsplit(['\\', '/']).next().unwrap_or("");
+        let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+        if ext.is_empty() || ext.len() > 8 || !ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return None;
+        }
+    } else if target.len() <= "file://".len() {
+        return None;
+    }
+    Some((start + end, target.to_string()))
 }
 
 /// Finds the `)` closing a link target, balancing nested `()` and `{}` so
@@ -748,6 +812,23 @@ mod tests {
                 InlineSpan::Text(".".into()),
             ]
         );
+    }
+
+    #[test]
+    fn bare_local_files_in_prose_become_links() {
+        let spans = parse_inlines(
+            "Saved to C:\\Users\\me\\out.png. See <file:///tmp/a.txt> and (file:///C:/x/b.md). Not C:\\Program or a:b.",
+            false,
+        );
+        let links: Vec<&str> = spans
+            .iter()
+            .filter_map(|s| match s {
+                InlineSpan::WebLink { url, .. } => Some(url.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(links, vec!["C:\\Users\\me\\out.png", "file:///tmp/a.txt", "file:///C:/x/b.md"]);
+        assert_eq!(spans.last(), Some(&InlineSpan::Text("). Not C:\\Program or a:b.".into())));
     }
 
     #[test]

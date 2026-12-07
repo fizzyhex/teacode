@@ -12,11 +12,11 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    canvas, fill, point, px, App, AvailableSpace, Bounds, CursorStyle, DispatchPhase,
+    canvas, fill, point, px, size, AnyTooltip, App, AvailableSpace, BorderStyle, Bounds, CursorStyle, DispatchPhase,
     Element, ElementId, EntityId, FocusHandle, FontStyle, FontWeight, GlobalElementId, Hitbox,
     HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, Style, Styled,
-    TextAlign, TextRun, TextStyle, UnderlineStyle, WhiteSpace, Window, WrappedLine,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, StrikethroughStyle, Style, Styled,
+    TextAlign, TextRun, TextStyle, TransformationMatrix, UnderlineStyle, WhiteSpace, Window, WrappedLine,
 };
 
 use crate::theme::{colors, MONO_FONT};
@@ -137,10 +137,25 @@ impl TextLines {
     /// A chip's rows. A token starting right at a soft wrap is drawn on the
     /// next row, but its start index also names the end of the row before:
     /// drop that empty sliver. Chip tokens start with an ASCII sigil (`@`, `$`, `[`).
+    /// The index of the character after the one at `index`.
+    fn next_char(&self, index: usize) -> usize {
+        let mut start = 0;
+        for line in &self.lines {
+            let end = start + line.len();
+            if index < end {
+                let local = index - start;
+                let step = line.text.get(local..).and_then(|s| s.chars().next()).map_or(1, char::len_utf8);
+                return index + step;
+            }
+            start = end + 1;
+        }
+        index + 1
+    }
+
     fn chip_rects(&self, range: Range<usize>) -> Vec<Bounds<Pixels>> {
         let mut rects = self.selection_rects(range.clone());
         if rects.len() > 1 && range.len() > 1 {
-            let second_glyph = self.position_for_index(range.start + 1);
+            let second_glyph = self.position_for_index(self.next_char(range.start));
             if second_glyph.y >= rects[0].bottom() - px(0.5) {
                 rects.remove(0);
             }
@@ -149,9 +164,21 @@ impl TextLines {
     }
 
     pub fn paint_chips(&self, window: &mut Window, chips: &[(Range<usize>, Hsla)]) {
-        let mut rects: Vec<(Bounds<Pixels>, Hsla)> = chips
+        self.paint_chips_with(window, chips, &[], None);
+    }
+
+    /// [`Self::paint_chips`], where `dashed[i]` draws chip `i` with a dashed
+    /// edge (a file chip whose file isn't there any more) and chip `hot`, the
+    /// one under the pointer, a shade stronger.
+    pub fn paint_chips_with(&self, window: &mut Window, chips: &[(Range<usize>, Hsla)], dashed: &[bool], hot: Option<usize>) {
+        let mut rects: Vec<(Bounds<Pixels>, Hsla, bool, bool)> = chips
             .iter()
-            .flat_map(|(range, accent)| self.chip_rects(range.clone()).into_iter().map(move |r| (r, *accent)))
+            .enumerate()
+            .flat_map(|(i, (range, accent))| {
+                let d = dashed.get(i).copied().unwrap_or(false);
+                let h = hot == Some(i);
+                self.chip_rects(range.clone()).into_iter().map(move |r| (r, *accent, d, h))
+            })
             .collect();
         rects.sort_by(|a, b| (a.0.top(), a.0.left()).partial_cmp(&(b.0.top(), b.0.left())).unwrap_or(std::cmp::Ordering::Equal));
         // Chips a single space apart would touch at full padding: share the gap.
@@ -161,16 +188,46 @@ impl TextLines {
             }
             ((r.left() - l.right() - CHIP_GAP) / 2.).clamp(px(0.), CHIP_PAD_X)
         };
-        for (i, (r, accent)) in rects.iter().enumerate() {
+        for (i, (r, accent, dashed, hot)) in rects.iter().enumerate() {
             let left = if i > 0 { pad_between(&rects[i - 1].0, r) } else { CHIP_PAD_X };
             let right = rects.get(i + 1).map(|n| pad_between(r, &n.0)).unwrap_or(CHIP_PAD_X);
             let b = Bounds::from_corners(
                 point(r.left() - left, r.top() + px(1.)),
                 point(r.right() + right, r.bottom() - px(1.)),
             );
-            let bg = Hsla { a: 0.13, ..*accent };
-            let edge = Hsla { a: 0.28, ..*accent };
-            window.paint_quad(fill(b, bg).corner_radii(px(4.)).border_widths(px(1.)).border_color(edge));
+            let (bg, edge) = match (*dashed, *hot) {
+                (true, false) => (Hsla { a: 0.08, ..*accent }, Hsla { a: 0.55, ..*accent }),
+                (true, true) => (Hsla { a: 0.14, ..*accent }, Hsla { a: 0.7, ..*accent }),
+                (false, false) => (Hsla { a: 0.13, ..*accent }, Hsla { a: 0.28, ..*accent }),
+                (false, true) => (Hsla { a: 0.22, ..*accent }, Hsla { a: 0.4, ..*accent }),
+            };
+            let mut quad = fill(b, bg).corner_radii(px(4.)).border_widths(px(1.)).border_color(edge);
+            if *dashed {
+                quad.border_style = BorderStyle::Dashed;
+            }
+            window.paint_quad(quad);
+        }
+    }
+
+    /// Icons drawn in the space their placeholder text leaves (see [`InlineIcon`]),
+    /// at the placeholder's left edge and centred on its row.
+    pub fn paint_icons(&self, window: &mut Window, cx: &mut App, icons: &[InlineIcon]) {
+        for ic in icons {
+            // The glyph after the placeholder's first one sits on the row it is drawn on.
+            let a = self.position_for_index(ic.at.start);
+            let next = self.position_for_index(self.next_char(ic.at.start).min(ic.at.end));
+            let top = if next.y > a.y { next.y } else { a.y };
+            let x = if next.y > a.y { self.bounds.left() } else { a.x };
+            let s = ic.size;
+            let origin = point((x + ic.inset).round(), (top + (self.line_height - s) / 2.).round());
+            let _ = window.paint_svg(
+                Bounds::new(origin, size(s, s)),
+                ic.path.clone(),
+                None,
+                TransformationMatrix::unit(),
+                ic.color,
+                cx,
+            );
         }
     }
 
@@ -232,6 +289,7 @@ pub struct SpanStyle {
     pub mono: bool,
     pub italic: bool,
     pub underline: bool,
+    pub strikethrough: bool,
 }
 
 /// Builds contiguous runs covering all of `text` from sorted, non-overlapping spans.
@@ -265,6 +323,9 @@ pub fn build_runs(text: &str, base: &TextStyle, spans: &[(Range<usize>, SpanStyl
                 thickness: px(1.),
                 wavy: false,
             });
+        }
+        if st.strikethrough {
+            run.strikethrough = Some(StrikethroughStyle { color: Some(run.color.alpha(0.7)), thickness: px(1.) });
         }
         runs.push(run);
         ix = range.end;
@@ -337,7 +398,13 @@ pub struct SelectionModel {
     panes_ranked: u32,
     pending_link: Option<(SharedString, usize)>,
     hovered_link: Option<(SharedString, usize)>,
+    /// When the pointer came to rest on `hovered_link`, and where: its tooltip
+    /// (if it has one) shows after [`LINK_TIP_DELAY`] at that spot.
+    hovered_at: Option<(std::time::Instant, Point<Pixels>)>,
 }
+
+/// How long the pointer rests on a link before its tooltip shows (as `.tooltip`).
+const LINK_TIP_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 
 pub type SharedSelection = Rc<RefCell<SelectionModel>>;
 
@@ -525,6 +592,13 @@ impl SelectionModel {
             }
         }
         let clean = crate::prompt_link::strip_swatches(&out);
+        // Chips pad their text and leave room for icons with blank,
+        // non-breaking characters (figure and narrow no-break spaces): copy the words.
+        let clean: String = clean
+            .chars()
+            .filter(|c| !matches!(c, '\u{2007}' | '\u{202F}'))
+            .map(|c| if c == '\u{a0}' { ' ' } else { c })
+            .collect();
         (!clean.is_empty()).then_some(clean)
     }
 
@@ -624,13 +698,29 @@ pub fn chip_suffix_text(accent: gpui::Rgba) -> SpanStyle {
 
 type LinkHandler = Rc<dyn Fn(usize, Point<Pixels>, &mut Window, &mut App)>;
 
+/// An icon inside a run of text: drawn over `at`, a run of blank,
+/// non-breaking characters left in the text to make room for it.
+#[derive(Clone, Debug)]
+pub struct InlineIcon {
+    pub at: Range<usize>,
+    pub path: SharedString,
+    pub color: Hsla,
+    pub size: Pixels,
+    /// How far right of the placeholder's start the icon sits.
+    pub inset: Pixels,
+}
+
 pub struct SelectableText {
     model: SharedSelection,
     key: SharedString,
     text: SharedString,
     spans: Vec<(Range<usize>, SpanStyle)>,
     links: Vec<Range<usize>>,
+    /// Hover text per link (same order as `links`).
+    link_tips: Vec<Option<(SharedString, Option<&'static str>)>>,
     chips: Vec<(Range<usize>, Hsla)>,
+    dashed_chips: Vec<bool>,
+    icons: Vec<InlineIcon>,
     on_link: Option<LinkHandler>,
     measured: Rc<RefCell<Option<Shaped>>>,
 }
@@ -687,7 +777,10 @@ impl SelectableText {
             text,
             spans: Vec::new(),
             links: Vec::new(),
+            link_tips: Vec::new(),
             chips: Vec::new(),
+            dashed_chips: Vec::new(),
+            icons: Vec::new(),
             on_link: None,
             measured: Rc::new(RefCell::new(None)),
         }
@@ -704,6 +797,24 @@ impl SelectableText {
         self
     }
 
+    /// Which chips (same order as [`Self::chips`]) get a dashed edge.
+    pub fn dashed_chips(mut self, dashed: Vec<bool>) -> Self {
+        self.dashed_chips = dashed;
+        self
+    }
+
+    /// Icons drawn inside the text (see [`InlineIcon`]).
+    pub fn icons(mut self, icons: Vec<InlineIcon>) -> Self {
+        self.icons = icons;
+        self
+    }
+
+    /// Hover text (and an optional hint) per link, in the order given to [`Self::links`].
+    pub fn link_tips(mut self, tips: Vec<Option<(SharedString, Option<&'static str>)>>) -> Self {
+        self.link_tips = tips;
+        self
+    }
+
     pub fn links(mut self, links: Vec<Range<usize>>, on_link: impl Fn(usize, Point<Pixels>, &mut Window, &mut App) + 'static) -> Self {
         self.links = links;
         self.on_link = Some(Rc::new(on_link));
@@ -712,6 +823,43 @@ impl SelectableText {
 
     fn link_at(links: &[Range<usize>], ix: usize) -> Option<usize> {
         links.iter().position(|r| ix >= r.start && ix < r.end)
+    }
+
+    /// Shows the hovered link's tooltip once the pointer has rested on it.
+    fn request_link_tip(&self, bounds: Bounds<Pixels>, lines: &Rc<TextLines>, window: &mut Window, cx: &mut App) {
+        if self.link_tips.is_empty() {
+            return;
+        }
+        let (ix, at, pos) = {
+            let m = self.model.borrow();
+            let Some((k, ix)) = m.hovered_link.as_ref() else { return };
+            let Some((at, pos)) = m.hovered_at else { return };
+            if *k != self.key || m.dragging || m.has_selection() {
+                return;
+            }
+            (*ix, at, pos)
+        };
+        let Some(Some((text, hint))) = self.link_tips.get(ix) else { return };
+        if at.elapsed() < LINK_TIP_DELAY {
+            return;
+        }
+        let mouse = window.mouse_position();
+        if !bounds.contains(&mouse) || Self::link_at(&self.links, lines.index_for_point(mouse)) != Some(ix) {
+            return;
+        }
+        let view = (crate::widgets::tooltip(text.clone(), *hint))(window, cx);
+        // Under the row the pointer is on, so the tip never covers the chip.
+        let row_top = lines.position_for_index(lines.index_for_point(pos)).y;
+        let anchor = point(pos.x, row_top + lines.line_height - px(4.));
+        let (links, lines) = (self.links.clone(), lines.clone());
+        window.set_tooltip(AnyTooltip {
+            view,
+            mouse_position: anchor,
+            check_visible_and_update: Rc::new(move |_, window, _| {
+                let p = window.mouse_position();
+                bounds.contains(&p) && Self::link_at(&links, lines.index_for_point(p)) == Some(ix)
+            }),
+        });
     }
 }
 
@@ -767,7 +915,7 @@ impl Element for SelectableText {
         bounds: Bounds<Pixels>,
         _: &mut (),
         window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> Self::PrepaintState {
         let mut shaped = self.measured.borrow_mut().take()?;
         let line_height = shaped.line_height;
@@ -777,6 +925,7 @@ impl Element for SelectableText {
             b.lines = Some(lines.clone());
         }
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        self.request_link_tip(bounds, &lines, window, cx);
         Some((hitbox, lines))
     }
 
@@ -794,7 +943,16 @@ impl Element for SelectableText {
 
         // Inline backgrounds (code spans, pills, chips), then selection, then glyphs.
         lines.paint(window, cx, true);
-        lines.paint_chips(window, &self.chips);
+        // The chip under the pointer, when it is a link (as the PWA's hover).
+        let hot = {
+            let m = self.model.borrow();
+            m.hovered_link
+                .as_ref()
+                .filter(|(k, _)| *k == self.key)
+                .and_then(|(_, ix)| self.links.get(*ix))
+                .and_then(|lr| self.chips.iter().position(|(cr, _)| cr == lr))
+        };
+        lines.paint_chips_with(window, &self.chips, &self.dashed_chips, hot);
         if let Some(range) = self.model.borrow().range_for(&self.key) {
             let sel: Hsla = colors::SELECTION().into();
             for r in lines.selection_rects(range) {
@@ -802,6 +960,7 @@ impl Element for SelectableText {
             }
         }
         lines.paint(window, cx, false);
+        lines.paint_icons(window, cx, &self.icons);
 
         // Cursor: pointer over links, I-beam elsewhere.
         let over_link = hitbox.is_hovered(window)
@@ -902,6 +1061,7 @@ impl Element for SelectableText {
         });
 
         let view = window.current_view();
+        let has_tips = self.link_tips.iter().any(Option::is_some);
         window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble {
                 return;
@@ -913,7 +1073,18 @@ impl Element for SelectableText {
             let next = link.map(|l| (key.clone(), l));
             if (mine && next.as_ref() != m.hovered_link.as_ref()) || (!mine && next.is_some()) {
                 m.hovered_link = next;
+                m.hovered_at = link.map(|_| (std::time::Instant::now(), ev.position));
+                drop(m);
                 cx.notify(view);
+                // Wake once the tooltip is due (the pointer may not move again).
+                if has_tips && link.is_some() {
+                    window
+                        .spawn(cx, async move |cx| {
+                            cx.background_executor().timer(LINK_TIP_DELAY + std::time::Duration::from_millis(10)).await;
+                            let _ = cx.update(|_, cx| cx.notify(view));
+                        })
+                        .detach();
+                }
             }
         });
     }
