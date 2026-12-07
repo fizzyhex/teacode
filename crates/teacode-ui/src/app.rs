@@ -820,6 +820,9 @@ pub struct TeaCodeApp {
     focus_handle: FocusHandle,
     selection: SharedSelection,
     chat_scroll: ChatScroll,
+    /// Set when a message is sent without a follow-up turn (nothing streams
+    /// to keep the view pinned): the next row to land scrolls into view.
+    follow_sent_until: std::cell::Cell<Option<Instant>>,
     chat_scrollbar: ScrollbarState,
     pending_scroll_section: Rc<RefCell<Option<String>>>,
     highlighted_section: Option<String>,
@@ -1139,6 +1142,7 @@ impl TeaCodeApp {
             focus_handle,
             selection,
             chat_scroll: ChatScroll::default(),
+            follow_sent_until: std::cell::Cell::new(None),
             chat_scrollbar: ScrollbarState::default(),
             pending_scroll_section: Rc::new(RefCell::new(None)),
             highlighted_section: None,
@@ -3009,6 +3013,9 @@ impl TeaCodeApp {
         }
         self.client.call(format!("chat.send:{live_key}"), "chat.send", params);
         self.chat_scroll.scroll_to_bottom();
+        if no_follow_up && !is_scheduled {
+            self.follow_sent_until.set(Some(Instant::now() + Duration::from_secs(10)));
+        }
         self.picker = None;
         self.macro_picker = None;
         self.command_picker = None;
@@ -11854,8 +11861,20 @@ impl TeaCodeApp {
         let at_bottom = max <= px(1.) || -effective_y >= max - px(32.);
         let streaming_active = self.is_active_streaming();
         let streaming = streaming_active || !self.active_streaming_sections().is_empty();
-        if at_bottom && self.pending_scroll_section.borrow().is_none() && (streaming || grew) {
+        let no_pending_jump = self.pending_scroll_section.borrow().is_none();
+        if at_bottom && no_pending_jump && (streaming || grew) {
             self.chat_scroll.scroll_to_bottom();
+        }
+        // A message sent without follow-up starts no turn, so nothing keeps
+        // the view pinned while its row arrives: follow it as a normal send
+        // does, wherever the reader was scrolled.
+        if let Some(until) = self.follow_sent_until.get() {
+            if until <= Instant::now() {
+                self.follow_sent_until.set(None);
+            } else if grew && no_pending_jump {
+                self.chat_scroll.scroll_to_bottom();
+                self.follow_sent_until.set(None);
+            }
         }
 
         // A jump to a section waits until the section's row exists.
