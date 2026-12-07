@@ -52,6 +52,7 @@ pub enum Icon {
     PaperPlaneRightFill,
     Paperclip,
     Pause,
+    Stop,
     PencilSimple,
     PlayFill,
     Plus,
@@ -118,6 +119,7 @@ impl Icon {
             Self::PaperPlaneRightFill => "icons/paper-plane-right-fill.svg",
             Self::Paperclip => "icons/paperclip.svg",
             Self::Pause => "icons/pause.svg",
+            Self::Stop => "icons/stop.svg",
             Self::PencilSimple => "icons/pencil-simple.svg",
             Self::PlayFill => "icons/play-fill.svg",
             Self::Plus => "icons/plus.svg",
@@ -195,6 +197,7 @@ const ALL_ICONS: &[(&str, &[u8])] = &[
     ("icons/sidebar-simple.svg", include_bytes!("../assets/icons/sidebar-simple.svg")),
     ("icons/sparkle.svg", include_bytes!("../assets/icons/sparkle.svg")),
     ("icons/stack.svg", include_bytes!("../assets/icons/stack.svg")),
+    ("icons/stop.svg", include_bytes!("../assets/icons/stop.svg")),
     ("icons/stop-fill.svg", include_bytes!("../assets/icons/stop-fill.svg")),
     ("icons/teacup-fill.svg", include_bytes!("../assets/icons/teacup-fill.svg")),
     ("icons/terminal.svg", include_bytes!("../assets/icons/terminal.svg")),
@@ -287,6 +290,9 @@ pub fn flipbook_book_icon(id: impl Into<ElementId>, size_px: f32, color: Rgba) -
 
 /// Broadcast icon whose outer waves gently breathe while serving or sharing.
 pub fn broadcast_live_icon(id: impl Into<ElementId>, size_px: f32, color: Rgba) -> AnyElement {
+    if crate::theme::reduce_motion() {
+        return svg().path(Icon::Broadcast.path()).size(px(size_px)).flex_shrink_0().text_color(color).into_any_element();
+    }
     div()
         .relative()
         .size(px(size_px))

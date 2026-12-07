@@ -37,7 +37,7 @@ fn notes_dir(session_id: &str) -> Option<PathBuf> {
 }
 
 fn open_docs_file() -> Option<PathBuf> {
-    Some(chat_root()?.join("open-docs.json"))
+    crate::util::ui_state_file("open-docs.json")
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {

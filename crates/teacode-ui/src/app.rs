@@ -146,6 +146,9 @@ impl<T> PopoverTrack<T> {
     /// Returns the outgoing surface and its current `presence` (1→0), if one
     /// is still fading out, and marks `motion_live` for another frame.
     pub(crate) fn closing(&self, motion_live: &std::cell::Cell<bool>) -> Option<(&T, f32)> {
+        if crate::theme::reduce_motion() {
+            return None;
+        }
         let (item, at) = self.closing.as_ref()?;
         let t = (at.elapsed().as_secs_f32() / MENU_OUT.as_secs_f32()).min(1.0);
         motion_live.set(true);
@@ -154,6 +157,9 @@ impl<T> PopoverTrack<T> {
 }
 
 pub(crate) fn popover_open_presence(opened_at: Instant, motion_live: &std::cell::Cell<bool>) -> f32 {
+    if crate::theme::reduce_motion() {
+        return 1.0;
+    }
     let t = opened_at.elapsed().as_secs_f32() / MENU_IN.as_secs_f32();
     if t < 1.0 {
         motion_live.set(true);
@@ -807,6 +813,11 @@ pub struct TeaCodeApp {
     schedule_at_input: Entity<TextInput>,
     schedule_edit_input: Entity<TextInput>,
     editing_schedule_item: Option<EditingScheduleItem>,
+    /// Scheduled messages that just left the tray (sent or removed), kept for
+    /// the moment it takes them to lift away.
+    schedule_leaving: Vec<schedules::LeavingScheduleItem>,
+    /// Scheduled items the user asked to remove, so their exit isn't drawn as a send.
+    schedule_removing: Vec<String>,
     message_edit_input: Entity<TextInput>,
     editing_message: Option<EditingMessage>,
     pending_macros: Option<Vec<MacroInfo>>,
@@ -828,6 +839,9 @@ pub struct TeaCodeApp {
     entrance_seen: RefCell<HashMap<String, Instant>>,
     /// Set during render when anything is mid-transition and needs another frame.
     pub(crate) motion_live: std::cell::Cell<bool>,
+    /// The window's height on the last frame, so sheets can keep their top
+    /// edge still while their content changes.
+    viewport_h: std::cell::Cell<f32>,
     /// Where the composer sat on the last frame, so the menus and pickers it
     /// opens can float just above it instead of over its edge.
     composer_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
@@ -864,12 +878,12 @@ impl TeaCodeApp {
         let terminal_input = cx.new(|cx| TextInput::new("Run command…", false, cx));
         let cwd_input = cx.new(|cx| TextInput::new("Type path (e.g. ~/projects) or browse…", false, cx));
         let git_input = cx.new(|cx| TextInput::new("Filter branches, or name a new one…", false, cx));
-        let rename_device_input = cx.new(|cx| TextInput::new("Device name", false, cx));
+        let rename_device_input = cx.new(|cx| TextInput::new("Device name", false, cx).with_field_height());
         let schedule_delay_input = cx.new(|cx| TextInput::new("15", false, cx));
         let schedule_at_input = cx.new(|cx| TextInput::new("YYYY-MM-DD HH:MM", false, cx));
-        let schedule_edit_input = cx.new(|cx| TextInput::new("Scheduled message…", false, cx));
+        let schedule_edit_input = cx.new(|cx| TextInput::new("Scheduled message…", false, cx).with_field_height());
         let message_edit_input = cx.new(|cx| TextInput::new("Edit message…", true, cx));
-        let invite_label_input = cx.new(|cx| TextInput::new("Label (optional)", false, cx));
+        let invite_label_input = cx.new(|cx| TextInput::new("Label (optional)", false, cx).with_field_height());
 
         cx.subscribe(&rename_device_input, |this, _input, ev, cx| match ev {
             TextInputEvent::Submit(_) => this.commit_rename_device(cx),
@@ -1105,6 +1119,8 @@ impl TeaCodeApp {
             schedule_at_input,
             schedule_edit_input,
             editing_schedule_item: None,
+            schedule_leaving: Vec::new(),
+            schedule_removing: Vec::new(),
             message_edit_input,
             editing_message: None,
             pending_macros: None,
@@ -1117,6 +1133,7 @@ impl TeaCodeApp {
             chat_smooth: SmoothScroll::default(),
             entrance_seen: RefCell::new(HashMap::new()),
             motion_live: std::cell::Cell::new(false),
+            viewport_h: std::cell::Cell::new(860.0),
             composer_bounds: Rc::default(),
             tab_order: RefCell::new(Vec::new()),
             ghost_tabs: Vec::new(),
@@ -5663,6 +5680,9 @@ impl TeaCodeApp {
             // Stage 2: brief settle so rapid slider drags only render frame 0,
             // then bake the full SMIL loop in parallel across CPU cores.
             let Some(svg_text) = svg_text_opt else { return };
+            if crate::theme::reduce_motion() {
+                return;
+            }
             cx.background_executor().timer(Duration::from_millis(80)).await;
             if cancel.load(Ordering::Relaxed) {
                 return;
@@ -6659,7 +6679,9 @@ impl TeaCodeApp {
                 let entry = cx
                     .background_executor()
                     .spawn(async move {
-                        let res = if has_smil_animation(&svg_code) {
+                        let res = if has_smil_animation(&svg_code) && crate::theme::reduce_motion() {
+                            rasterize_smil_first_frame(&svg_code)
+                        } else if has_smil_animation(&svg_code) {
                             rasterize_smil_svg(&svg_code)
                         } else {
                             rasterize_static_svg(svg_code.as_bytes())
@@ -8028,7 +8050,7 @@ impl TeaCodeApp {
                             icon(Icon::Stack, scale::ICON, colors::ACCENT_BLUE()).into_any_element()
                         }
                         ToolRunStatus::Interrupted => {
-                            icon(Icon::Pause, scale::ICON, colors::TEXT_MUTED()).into_any_element()
+                            icon(Icon::Stop, scale::ICON, colors::TEXT_MUTED()).into_any_element()
                         }
                         ToolRunStatus::Failed => icon(Icon::X, scale::ICON, accent).into_any_element(),
                         ToolRunStatus::Completed => icon(kind_icon, scale::ICON, accent).into_any_element(),
@@ -8093,18 +8115,18 @@ impl TeaCodeApp {
                     let c_icon_el: AnyElement = match child.status {
                         ToolRunStatus::Running if c_is_skill => flipbook_book_icon(
                             SharedString::from(format!("tc-sub-book-{}", child.id)),
-                            13.0,
+                            scale::ICON_SM,
                             c_accent,
                         ),
                         ToolRunStatus::Backgrounded => {
-                            icon(Icon::Stack, 12.0, colors::ACCENT_BLUE()).into_any_element()
+                            icon(Icon::Stack, scale::ICON_SM, colors::ACCENT_BLUE()).into_any_element()
                         }
                         ToolRunStatus::Interrupted => {
-                            icon(Icon::Pause, 11.5, colors::TEXT_MUTED()).into_any_element()
+                            icon(Icon::Stop, scale::ICON_SM, colors::TEXT_MUTED()).into_any_element()
                         }
-                        ToolRunStatus::Failed => icon(Icon::X, 11.5, c_accent).into_any_element(),
+                        ToolRunStatus::Failed => icon(Icon::X, scale::ICON_SM, c_accent).into_any_element(),
                         ToolRunStatus::Running | ToolRunStatus::Completed => {
-                            icon(c_icon, 12.0, c_accent).into_any_element()
+                            icon(c_icon, scale::ICON_SM, c_accent).into_any_element()
                         }
                     };
                     let c_label = child.path.as_deref().unwrap_or(&child.title).to_string();
@@ -8454,7 +8476,7 @@ impl TeaCodeApp {
         let now = Instant::now();
         let start = *self.entrance_seen.borrow_mut().entry(key.to_string()).or_insert(now);
         let t = (now - start).as_secs_f32() / duration.as_secs_f32();
-        if t >= 1.0 {
+        if t >= 1.0 || crate::theme::reduce_motion() {
             return None;
         }
         self.motion_live.set(true);
@@ -8606,15 +8628,15 @@ impl TeaCodeApp {
                     ),
             )
             .child(
+                // Inset to the session titles (list 8 + accent 2 + row 8).
                 div()
-                    .px(px(14.))
+                    .px(px(18.))
                     .pb(px(4.))
                     .flex()
+                    .items_center()
                     .justify_between()
-                    .text_size(px(10.5))
-                    .text_color(colors::TEXT_MUTED())
-                    .child("SESSIONS")
-                    .child(self.sessions.len().to_string()),
+                    .child(section_label("Sessions"))
+                    .child(section_label(self.sessions.len().to_string())),
             )
             .child(
                 div()
@@ -10046,28 +10068,14 @@ impl TeaCodeApp {
         for (pos, entry) in entries.iter().enumerate() {
             if entry.is_recent && !shown_recent_header {
                 shown_recent_header = true;
-                rows.push(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(10.))
-                        .pt(px(2.))
-                        .pb(px(3.))
-                        .text_size(px(10.))
-                        .text_color(colors::TEXT_MUTED())
-                        .child("RECENT")
-                        .into_any_element(),
-                );
+                rows.push(section_label("Recent").px(px(10.)).pt(px(2.)).pb(px(4.)).into_any_element());
             } else if !entry.is_recent && !shown_folders_header {
                 shown_folders_header = true;
                 rows.push(
-                    div()
-                        .flex_shrink_0()
+                    section_label("Folders")
                         .px(px(10.))
                         .pt(px(if shown_recent_header { 8. } else { 2. }))
-                        .pb(px(3.))
-                        .text_size(px(10.))
-                        .text_color(colors::TEXT_MUTED())
-                        .child("FOLDERS")
+                        .pb(px(4.))
                         .into_any_element(),
                 );
             }
@@ -10563,13 +10571,10 @@ impl TeaCodeApp {
             if group_by_provider && last_provider.as_deref() != Some(m.provider.as_str()) {
                 last_provider = Some(m.provider.clone());
                 rows.push(
-                    div()
+                    section_label(self.provider_label(&m.provider))
                         .px(px(10.))
                         .pt(px(if pos == 0 { 2. } else { 8. }))
-                        .pb(px(3.))
-                        .text_size(px(10.))
-                        .text_color(colors::TEXT_MUTED())
-                        .child(self.provider_label(&m.provider).to_uppercase())
+                        .pb(px(4.))
                         .into_any_element(),
                 );
             }
@@ -10655,18 +10660,14 @@ impl TeaCodeApp {
                     .into_any_element(),
             );
         }
-        let section_label = |text: &str, first: bool| {
-            div()
-                .px(px(10.))
-                .pt(px(if first { 2. } else { 8. }))
-                .pb(px(3.))
-                .text_size(px(10.))
-                .text_color(colors::TEXT_MUTED())
-                .child(text.to_string())
-                .into_any_element()
-        };
         if !files.is_empty() {
-            rows.push(section_label("FILES", items.is_empty()));
+            rows.push(
+                section_label("Files")
+                    .px(px(10.))
+                    .pt(px(if items.is_empty() { 2. } else { 8. }))
+                    .pb(px(4.))
+                    .into_any_element(),
+            );
             for (k, hit) in files.iter().enumerate() {
                 let pos = items.len() + k;
                 let id = SharedString::from(format!("{id_pfx}-file-{k}"));
@@ -11967,13 +11968,14 @@ impl TeaCodeApp {
 
 impl Render for TeaCodeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.viewport_h.set(f32::from(window.viewport_size().height));
         let frame_stats = crate::frame_stats::enabled();
         if frame_stats {
             crate::frame_stats::begin_frame();
         }
         self.selection.borrow_mut().begin_frame();
         self.motion_live.set(false);
-        self.ghost_tabs.retain(|g| g.at.elapsed() < TAB_FALL);
+        self.ghost_tabs.retain(|g| g.at.elapsed() < TAB_FALL && !crate::theme::reduce_motion());
         if !self.ghost_tabs.is_empty() {
             self.motion_live.set(true);
         }
@@ -12816,45 +12818,281 @@ fn display_path(path: &str, cwd: Option<&str>) -> String {
 enum ActionTone {
     /// The one action the row is about (Send now, Save): leaf-tinted.
     Primary,
+    /// A plain bordered button beside a primary one or on its own (Copy, Stop serving).
+    Secondary,
     /// Everything else: text until hovered.
     Quiet,
     /// Removes something (Retract): quiet, turns red on hover.
     Danger,
+    /// Confirms a removal (Revoke): red-tinted, the counterpart of `Primary`.
+    Destructive,
 }
 
-/// A small text button for actions inside cards and bubbles. Every inline
-/// action row (unread messages, the edit box, scheduled items) uses this, so
-/// they share one height, padding and press feel.
-fn inline_action(id: impl Into<gpui::ElementId>, label: &'static str, tone: ActionTone) -> StatefulHoverDiv {
+/// The one text-button style. `height` picks the size from the control
+/// scale: `CONTROL_SM` inline in cards, bubbles and rows, `CONTROL` in cards
+/// that sit on the composer, `CONTROL_LG` in sheets beside 32px fields.
+/// A disabled button keeps its tone, faded, and takes no hover or clicks.
+fn action_button(
+    id: impl Into<gpui::ElementId>,
+    glyph: Option<Icon>,
+    label: impl Into<SharedString>,
+    tone: ActionTone,
+    height: f32,
+    enabled: bool,
+) -> StatefulHoverDiv {
+    let small = height <= scale::CONTROL_SM;
+    let glyph_size = if height >= scale::CONTROL_LG { scale::ICON } else { scale::ICON_SM };
+    let (fg, bg, border, hover_bg, hover_border, hover_fg) = match tone {
+        ActionTone::Primary => (
+            colors::ACCENT_LEAF(),
+            tint(colors::ACCENT_LEAF(), 0.14),
+            tint(colors::ACCENT_LEAF(), 0.36),
+            tint(colors::ACCENT_LEAF(), 0.24),
+            tint(colors::ACCENT_LEAF(), 0.55),
+            colors::ACCENT_LEAF(),
+        ),
+        ActionTone::Secondary => (
+            colors::TEXT_PRIMARY(),
+            colors::BG_ELEVATED(),
+            colors::BORDER_STRONG(),
+            colors::BG_HOVER(),
+            colors::BORDER_STRONG(),
+            colors::TEXT_PRIMARY(),
+        ),
+        ActionTone::Quiet => (
+            colors::TEXT_SECONDARY(),
+            gpui::rgba(0x00000000),
+            gpui::rgba(0x00000000),
+            colors::BG_HOVER(),
+            gpui::rgba(0x00000000),
+            colors::TEXT_PRIMARY(),
+        ),
+        ActionTone::Danger => (
+            colors::TEXT_MUTED(),
+            gpui::rgba(0x00000000),
+            gpui::rgba(0x00000000),
+            pill_bg(colors::ACCENT_RED()),
+            gpui::rgba(0x00000000),
+            colors::ACCENT_RED(),
+        ),
+        ActionTone::Destructive => (
+            colors::ACCENT_RED(),
+            tint(colors::ACCENT_RED(), 0.14),
+            tint(colors::ACCENT_RED(), 0.4),
+            tint(colors::ACCENT_RED(), 0.24),
+            tint(colors::ACCENT_RED(), 0.6),
+            colors::ACCENT_RED(),
+        ),
+    };
     div()
         .id(id)
         .flex_shrink_0()
-        .h(px(scale::CONTROL_SM))
-        .px(px(8.))
+        .h(px(height))
+        .px(px(if small { 8. } else if height < scale::CONTROL_LG { 10. } else { 12. }))
         .flex()
         .items_center()
+        .justify_center()
+        .gap(px(if small { 4. } else { 6. }))
         .rounded(px(scale::RADIUS))
         .border_1()
-        .text_size(px(11.5))
+        .bg(bg)
+        .border_color(border)
+        .text_size(px(if small { 11.5 } else { 12. }))
+        .text_color(fg)
+        .when(matches!(tone, ActionTone::Primary | ActionTone::Destructive), |d| d.font_weight(FontWeight::MEDIUM))
+        .when(enabled, |d| {
+            d.cursor_pointer()
+                .active(|s| s.opacity(0.75))
+                .hover(move |s| s.bg(hover_bg).border_color(hover_border).text_color(hover_fg))
+        })
+        .when(!enabled, |d| d.opacity(0.5))
+        .when_some(glyph, move |d, g| d.child(icon(g, glyph_size, fg)))
+        .child(label.into())
+}
+
+/// A small text button for actions inside cards and bubbles. Every inline
+/// action row (unread messages, the edit box, scheduled items, device and
+/// invite rows) uses this, so they share one height, padding and press feel.
+fn inline_action(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, tone: ActionTone) -> StatefulHoverDiv {
+    action_button(id, None, label, tone, scale::CONTROL_SM, true)
+}
+
+/// A sheet's text button: the same style at field height (32px).
+fn sheet_button(
+    id: impl Into<gpui::ElementId>,
+    glyph: Option<Icon>,
+    label: impl Into<SharedString>,
+    tone: ActionTone,
+    enabled: bool,
+) -> StatefulHoverDiv {
+    action_button(id, glyph, label, tone, scale::CONTROL_LG, enabled)
+}
+
+/// A glyph-only button inside cards and rows (24px, quiet until hovered).
+/// `danger` turns the hover red for removals.
+fn row_icon_button(id: impl Into<gpui::ElementId>, glyph: Icon, color: Rgba, danger: bool) -> StatefulHoverDiv {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .size(px(scale::CONTROL_SM))
+        .rounded(px(scale::RADIUS))
+        .flex()
+        .items_center()
+        .justify_center()
         .cursor_pointer()
         .active(|s| s.opacity(0.75))
-        .map(|d| match tone {
-            ActionTone::Primary => d
-                .bg(tint(colors::ACCENT_LEAF(), 0.14))
-                .border_color(tint(colors::ACCENT_LEAF(), 0.36))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(colors::ACCENT_LEAF())
-                .hover(|s| s.bg(tint(colors::ACCENT_LEAF(), 0.24)).border_color(tint(colors::ACCENT_LEAF(), 0.55))),
-            ActionTone::Quiet => d
-                .border_color(gpui::transparent_black())
-                .text_color(colors::TEXT_SECONDARY())
-                .hover(|s| s.bg(colors::BG_HOVER()).text_color(colors::TEXT_PRIMARY())),
-            ActionTone::Danger => d
-                .border_color(gpui::transparent_black())
-                .text_color(colors::TEXT_MUTED())
-                .hover(|s| s.bg(pill_bg(colors::ACCENT_RED())).text_color(colors::ACCENT_RED())),
-        })
-        .child(label)
+        .hover(move |s| if danger { s.bg(pill_bg(colors::ACCENT_RED())) } else { s.bg(colors::BG_HOVER()) })
+        .child(icon(glyph, scale::ICON_SM, color))
+}
+
+/// The track of a segmented control: 32px tall, so it lines up with fields
+/// and sheet buttons. Fill it with `segment`s.
+fn segmented_track() -> crate::widgets::HoverDiv {
+    div()
+        .flex_shrink_0()
+        .h(px(scale::CONTROL_LG))
+        .p(px(3.))
+        .rounded(px(scale::RADIUS_CARD))
+        .bg(colors::BG_ELEVATED())
+        .border_1()
+        .border_color(colors::BORDER_SUBTLE())
+        .flex()
+        .items_center()
+        .gap(px(2.))
+}
+
+/// One option in a segmented control (24px). The selected one is lifted;
+/// the others are text until hovered.
+fn segment(id: impl Into<gpui::ElementId>, selected: bool, live: bool) -> StatefulHoverDiv {
+    div()
+        .id(id)
+        .h(px(scale::CONTROL_SM))
+        .px(px(10.))
+        .rounded(px(scale::RADIUS_SM + 1.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .text_size(px(12.))
+        .when(selected, |d| d.bg(colors::BG_ACTIVE()).font_weight(FontWeight::MEDIUM).text_color(colors::TEXT_PRIMARY()))
+        .when(!selected, |d| d.text_color(colors::TEXT_SECONDARY()))
+        .when(live && !selected, |d| d.cursor_pointer().hover(|s| s.text_color(colors::TEXT_PRIMARY())))
+}
+
+/// The one treatment for the small uppercase labels that head a group in a
+/// list or sheet (SESSIONS, RECENT, FILES, BRANCHES, ACTIVE INVITES...):
+/// 10px, medium, muted, uppercased here so callers pass plain words.
+/// Callers add the padding that lines the label up with their rows.
+fn section_label(text: impl AsRef<str>) -> crate::widgets::HoverDiv {
+    div()
+        .flex_shrink_0()
+        .text_size(px(10.))
+        .line_height(px(14.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(colors::TEXT_MUTED())
+        .child(text.as_ref().to_uppercase())
+}
+
+/// Where a modal sheet's top edge sits for a window height: where a full
+/// sheet would sit centred, so it stays put and grows downwards as its
+/// content changes (switching tabs, a confirm row) instead of re-centring.
+fn sheet_top(viewport_h: f32) -> f32 {
+    ((viewport_h - scale::SHEET_MAX_H) / 2.0).max(24.0)
+}
+
+/// A modal sheet's header: glyph and title, and the close button.
+fn sheet_header(
+    id_pfx: &str,
+    glyph: AnyElement,
+    title: &'static str,
+    live: bool,
+    on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(glyph)
+                .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(colors::TEXT_PRIMARY()).child(title)),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("{id_pfx}-close")))
+                .size(px(scale::CONTROL))
+                .rounded(px(scale::RADIUS))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(live, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.bg(colors::BG_HOVER()))
+                        .tooltip(tooltip("Close", Some("Esc")))
+                        .on_click(on_close)
+                })
+                .child(icon(Icon::X, scale::ICON, colors::TEXT_MUTED())),
+        )
+        .into_any_element()
+}
+
+impl TeaCodeApp {
+    /// The scrim and card shared by the modal sheets (Remote, Devices): 500px
+    /// wide, top edge anchored by `sheet_top`, at most 640px tall.
+    fn sheet_frame(
+        &self,
+        id_pfx: &str,
+        live: bool,
+        presence: f32,
+        on_dismiss: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        children: Vec<AnyElement>,
+    ) -> AnyElement {
+        let scrim_alpha = (0xa0 as f32 * presence).round().clamp(0.0, 255.0) as u32;
+        let vh = self.viewport_h.get();
+        let top = sheet_top(vh);
+        let max_h = (vh - top - 24.0).clamp(200.0, scale::SHEET_MAX_H);
+        deferred(
+            div()
+                .id(SharedString::from(format!("{id_pfx}-overlay")))
+                .when(live, |d| d.occlude())
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .bg(gpui::rgba(scrim_alpha))
+                .flex()
+                .flex_col()
+                .items_center()
+                .pt(px(top))
+                .when(live, |d| d.on_click(on_dismiss))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id_pfx}-card")))
+                        .relative()
+                        .top(px((1.0 - presence) * -6.0))
+                        .opacity(presence)
+                        .w(px(scale::SHEET_W))
+                        .max_h(px(max_h))
+                        .p(px(18.))
+                        .rounded(px(scale::RADIUS_LG))
+                        .bg(colors::BG_POPOVER())
+                        .border_1()
+                        .border_color(colors::BORDER_STRONG())
+                        .shadow(popover_shadow(presence))
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .child(rim_light(0.09))
+                        .when(live, |d| d.on_click(|_, _, cx| cx.stop_propagation()))
+                        .children(children),
+                ),
+        )
+        .into_any_element()
+    }
 }
 
 /// The header every composer picker and popover shares: a title on the left
@@ -12894,13 +13132,14 @@ fn pill(text: String, color: Rgba) -> impl IntoElement {
         .child(text)
 }
 
-fn pulse_dot(id: SharedString, color: Rgba) -> impl IntoElement {
-    div()
-        .flex_shrink_0()
-        .size(px(7.))
-        .rounded_full()
-        .bg(color)
-        .with_animation(id, Animation::new(Duration::from_millis(1100)).repeat().with_easing(pulsating_between(0.25, 1.0)), |d, t| d.opacity(t))
+fn pulse_dot(id: SharedString, color: Rgba) -> AnyElement {
+    let dot = div().flex_shrink_0().size(px(7.)).rounded_full().bg(color);
+    // Held still, the dot stays fully lit: it still says "working".
+    if crate::theme::reduce_motion() {
+        return dot.into_any_element();
+    }
+    dot.with_animation(id, Animation::new(Duration::from_millis(1100)).repeat().with_easing(pulsating_between(0.25, 1.0)), |d, t| d.opacity(t))
+        .into_any_element()
 }
 
 fn typing_dots(id: SharedString) -> impl IntoElement {
@@ -12909,15 +13148,17 @@ fn typing_dots(id: SharedString) -> impl IntoElement {
         .gap(px(4.))
         .py(px(6.))
         .children((0..3).map(move |i| {
-            div()
-                .size(px(5.))
-                .rounded_full()
-                .bg(colors::TEXT_MUTED())
+            let dot = div().size(px(5.)).rounded_full().bg(colors::TEXT_MUTED());
+            if crate::theme::reduce_motion() {
+                return dot.opacity(0.6).into_any_element();
+            }
+            dot
                 .with_animation(
                     SharedString::from(format!("{id}-{i}")),
                     Animation::new(Duration::from_millis(900 + i * 150)).repeat().with_easing(pulsating_between(0.2, 1.0)),
                     |d, t| d.opacity(t),
                 )
+                .into_any_element()
         }))
 }
 

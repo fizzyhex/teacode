@@ -427,15 +427,7 @@ impl TeaCodeApp {
     // -----------------------------------------------------------------------
 
     fn git_section_header(label: &'static str, first: bool) -> AnyElement {
-        div()
-            .flex_shrink_0()
-            .px(px(12.))
-            .pt(px(if first { 4. } else { 10. }))
-            .pb(px(3.))
-            .text_size(px(10.))
-            .text_color(colors::TEXT_MUTED())
-            .child(label)
-            .into_any_element()
+        section_label(label).px(px(12.)).pt(px(if first { 2. } else { 8. })).pb(px(4.)).into_any_element()
     }
 
     pub(super) fn render_git_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -465,9 +457,9 @@ impl TeaCodeApp {
             if kind != last_kind {
                 let first = last_kind.is_empty();
                 match kind {
-                    "create" => rows.push(Self::git_section_header("CREATE", first)),
-                    "worktrees" => rows.push(Self::git_section_header("WORKTREES", first)),
-                    _ => rows.push(Self::git_section_header("BRANCHES", first)),
+                    "create" => rows.push(Self::git_section_header("Create", first)),
+                    "worktrees" => rows.push(Self::git_section_header("Worktrees", first)),
+                    _ => rows.push(Self::git_section_header("Branches", first)),
                 }
                 last_kind = kind;
             }

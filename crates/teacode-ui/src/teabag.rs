@@ -56,7 +56,7 @@ impl TeabagPhase {
     }
 
     pub fn finished(&self) -> bool {
-        matches!(self, Self::Dropped { at, .. } if at.elapsed() >= DROP_DUR)
+        matches!(self, Self::Dropped { at, .. } if at.elapsed() >= DROP_DUR || crate::theme::reduce_motion())
     }
 }
 
@@ -117,9 +117,10 @@ pub fn teabag_overlay(phase: TeabagPhase) -> AnyElement {
 
     let (pivot_y, angle, bag_alpha, overlay_alpha, p) = match phase {
         TeabagPhase::Hover { since } => {
-            let t = since.elapsed();
+            let still = crate::theme::reduce_motion();
+            let t = if still { Duration::ZERO } else { since.elapsed() };
             let (y, a) = hover_pose(t);
-            (y, a, 1., (t.as_secs_f32() / FADE_IN.as_secs_f32()).min(1.), None)
+            (y, a, 1., if still { 1. } else { (t.as_secs_f32() / FADE_IN.as_secs_f32()).min(1.) }, None)
         }
         TeabagPhase::Dropped { at, from_y, from_angle } => {
             let p = (at.elapsed().as_secs_f32() / DROP_DUR.as_secs_f32()).min(1.);

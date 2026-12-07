@@ -74,7 +74,7 @@ const CHIP_H: f32 = 34.0;
 impl Render for DraggedTabView {
     fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         // Lifts off the strip: a quick settle from a slightly taller, brighter chip.
-        let t = (self.born.elapsed().as_secs_f32() / 0.18).min(1.0);
+        let t = if crate::theme::reduce_motion() { 1.0 } else { (self.born.elapsed().as_secs_f32() / 0.18).min(1.0) };
         let e = ease_out(t);
         if t < 1.0 {
             window.request_animation_frame();
@@ -770,7 +770,7 @@ impl TeaCodeApp {
             }
             let live_keys: Vec<String> = targets.iter().map(|(t, _)| tab_key(t)).collect();
             m.rects.retain(|k, _| live_keys.contains(k));
-            m.closing.retain(|(_, at)| at.elapsed() < PANE_OUT);
+            m.closing.retain(|(_, at)| at.elapsed() < PANE_OUT && !crate::theme::reduce_motion());
             moving |= !m.closing.is_empty();
             if moving {
                 self.motion_live.set(true);
@@ -1010,7 +1010,7 @@ impl TeaCodeApp {
 
         let mut m = self.tile_motion.borrow_mut();
         let since = m.preview_since.get_or_insert_with(Instant::now).elapsed().as_secs_f32();
-        let appear = ease_out((since / 0.16).min(1.0));
+        let appear = if crate::theme::reduce_motion() { 1.0 } else { ease_out((since / 0.16).min(1.0)) };
         let dt = 1.0 / 60.0;
         let mut moving = appear < 1.0;
         let rects = predicted.rects();

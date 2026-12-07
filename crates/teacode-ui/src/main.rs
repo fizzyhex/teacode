@@ -51,6 +51,12 @@ fn main() {
             },
         )
         .expect("failed to open teacode window");
+        theme::sync_reduce_motion(cx);
+        cx.spawn(async move |cx| loop {
+            cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
+            cx.update(theme::sync_reduce_motion);
+        })
+        .detach();
         automation::spawn_if_requested(window.into(), cx);
     });
 }

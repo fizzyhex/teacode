@@ -124,20 +124,27 @@ fn monogram(name: &str, color: Rgba, size: f32) -> AnyElement {
         .into_any_element()
 }
 
-fn button(id: impl Into<SharedString>, label: impl Into<SharedString>, primary: bool, brand: Rgba) -> StatefulHoverDiv {
+/// A setup or approval card's button: the shared action-button shape at
+/// `CONTROL` height (these cards sit on the composer), tinted with the
+/// provider's brand colour when primary. The glyph leads the label.
+fn button(id: impl Into<SharedString>, glyph: Option<Icon>, label: impl Into<SharedString>, primary: bool, brand: Rgba) -> StatefulHoverDiv {
     let (id, label): (SharedString, SharedString) = (id.into(), label.into());
+    let glyph_color = if primary { colors::TEXT_PRIMARY() } else { colors::TEXT_SECONDARY() };
     div()
         .id(id)
         .flex_shrink_0()
+        .h(px(scale::CONTROL))
         .px(px(10.))
-        .py(px(4.))
-        .rounded(px(6.))
+        .rounded(px(scale::RADIUS))
         .cursor_pointer()
-        .text_size(px(11.5))
+        .active(|s| s.opacity(0.75))
+        .text_size(px(12.))
         .font_weight(FontWeight::MEDIUM)
         .flex()
         .items_center()
-        .gap(px(5.))
+        .justify_center()
+        .gap(px(6.))
+        .when_some(glyph, move |d, g| d.child(icon(g, scale::ICON_SM, glyph_color)))
         .when(primary, |d| {
             d.bg(tint(brand, 0.22))
                 .border_1()
@@ -455,8 +462,7 @@ impl TeaCodeApp {
                 };
                 let pid = id.clone();
                 actions.push(
-                    button(format!("prov-install-{id}"), label, true, brand)
-                        .child(icon(Icon::DownloadSimple, 12.0, colors::TEXT_PRIMARY()))
+                    button(format!("prov-install-{id}"), Some(Icon::DownloadSimple), label, true, brand)
                         .on_click(cx.listener(move |this, _e, _w, cx| this.provider_install(&pid, cx)))
                         .into_any_element(),
                 );
@@ -464,15 +470,14 @@ impl TeaCodeApp {
             ProviderStatus::NotInstalled | ProviderStatus::Outdated if blocked.is_some() => {
                 if blocked.as_deref().is_some_and(|b| b.starts_with("Node.js")) {
                     actions.push(
-                        button(format!("prov-node-{id}"), "Get Node.js", true, brand)
+                        button(format!("prov-node-{id}"), None, "Get Node.js", true, brand)
                             .on_click(cx.listener(|_this, _e, _w, cx| cx.open_url("https://nodejs.org/en/download")))
                             .into_any_element(),
                     );
                 }
                 let pid = id.clone();
                 actions.push(
-                    button(format!("prov-recheck-{id}"), "Check again", false, brand)
-                        .child(icon(Icon::ArrowClockwise, 12.0, colors::TEXT_SECONDARY()))
+                    button(format!("prov-recheck-{id}"), Some(Icon::ArrowClockwise), "Check again", false, brand)
                         .on_click(cx.listener(move |this, _e, _w, cx| {
                             this.provider_refresh(&pid);
                             cx.notify();
@@ -483,7 +488,7 @@ impl TeaCodeApp {
             ProviderStatus::Installing => {
                 let pid = id.clone();
                 actions.push(
-                    button(format!("prov-cancel-{id}"), "Cancel", false, brand)
+                    button(format!("prov-cancel-{id}"), None, "Cancel", false, brand)
                         .on_click(cx.listener(move |this, _e, _w, cx| {
                             this.provider_cancel_install(&pid);
                             cx.notify();
@@ -495,7 +500,7 @@ impl TeaCodeApp {
                 for m in &p.auth_methods {
                     let (pid, mid) = (id.clone(), m.id.clone());
                     actions.push(
-                        button(format!("prov-auth-{id}-{}", m.id), m.name.clone(), true, brand)
+                        button(format!("prov-auth-{id}-{}", m.id), None, m.name.clone(), true, brand)
                             .on_click(cx.listener(move |this, _e, _w, cx| this.provider_authenticate(&pid, &mid, cx)))
                             .into_any_element(),
                     );
@@ -503,15 +508,14 @@ impl TeaCodeApp {
                 if p.login.is_some() {
                     let pid = id.clone();
                     actions.push(
-                        button(format!("prov-login-{id}"), "Sign in", p.auth_methods.is_empty(), brand)
-                            .child(icon(Icon::SignIn, 12.0, colors::TEXT_PRIMARY()))
+                        button(format!("prov-login-{id}"), Some(Icon::SignIn), "Sign in", p.auth_methods.is_empty(), brand)
                             .on_click(cx.listener(move |this, _e, _w, cx| this.provider_sign_in(&pid, cx)))
                             .into_any_element(),
                     );
                 }
                 let pid = id.clone();
                 actions.push(
-                    button(format!("prov-recheck-{id}"), "I've signed in", false, brand)
+                    button(format!("prov-recheck-{id}"), None, "I've signed in", false, brand)
                         .on_click(cx.listener(move |this, _e, _w, cx| {
                             this.provider_refresh(&pid);
                             cx.notify();
@@ -522,8 +526,7 @@ impl TeaCodeApp {
             ProviderStatus::Error => {
                 let pid = id.clone();
                 actions.push(
-                    button(format!("prov-retry-{id}"), "Check again", true, brand)
-                        .child(icon(Icon::ArrowClockwise, 12.0, colors::TEXT_PRIMARY()))
+                    button(format!("prov-retry-{id}"), Some(Icon::ArrowClockwise), "Check again", true, brand)
                         .on_click(cx.listener(move |this, _e, _w, cx| {
                             this.provider_refresh(&pid);
                             cx.notify();
@@ -582,6 +585,15 @@ impl TeaCodeApp {
                     .rounded_full()
                     .bg(brand)
                     .w(relative(f.max(0.02)))
+                    .into_any_element(),
+                None if crate::theme::reduce_motion() => div()
+                    .absolute()
+                    .top_0()
+                    .left(relative(0.35))
+                    .h_full()
+                    .w(relative(0.3))
+                    .rounded_full()
+                    .bg(brand)
                     .into_any_element(),
                 None => div()
                     .absolute()
@@ -678,25 +690,25 @@ impl TeaCodeApp {
                 .shadow(float_shadow())
                 .flex()
                 .flex_col()
-                .gap(px(9.))
+                .gap(px(8.))
                 .child(rim_light(0.06))
                 .child(
                     div()
                         .flex()
                         .items_start()
-                        .gap(px(11.))
+                        .gap(px(10.))
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .size(px(34.))
-                                .rounded(px(9.))
+                                .size(px(scale::CONTROL_LG))
+                                .rounded(px(scale::RADIUS_CARD))
                                 .bg(colors::BG_SURFACE())
                                 .border_1()
                                 .border_color(colors::BORDER_SUBTLE())
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(self.provider_logo(&id, 20.0)),
+                                .child(self.provider_logo(&id, 18.0)),
                         )
                         .child(
                             div()
@@ -724,7 +736,7 @@ impl TeaCodeApp {
                                                 .tooltip(tooltip("Open website", None))
                                                 .on_click(cx.listener(move |_this, _e, _w, cx| cx.open_url(&url)))
                                                 .child(headline)
-                                                .child(icon(Icon::ArrowSquareOut, 12.0, colors::TEXT_MUTED()))
+                                                .child(icon(Icon::ArrowSquareOut, scale::ICON_SM, colors::TEXT_MUTED()))
                                                 .into_any_element(),
                                             None => div()
                                                 .text_size(px(13.))
@@ -733,8 +745,8 @@ impl TeaCodeApp {
                                                 .child(headline)
                                                 .into_any_element(),
                                         })
-                                        .when(ready, |d| d.child(icon(Icon::Check, 13.0, colors::ACCENT_GREEN())))
-                                        .when(checking, |d| d.child(icon(Icon::ArrowClockwise, 12.0, brand))),
+                                        .when(ready, |d| d.child(icon(Icon::Check, scale::ICON, colors::ACCENT_GREEN())))
+                                        .when(checking, |d| d.child(icon(Icon::ArrowClockwise, scale::ICON_SM, brand))),
                                 )
                                 .when_some(detail, |d, text| {
                                     d.child(
@@ -746,14 +758,10 @@ impl TeaCodeApp {
                                 }),
                         )
                         .child(
-                            div()
-                                .id(SharedString::from(format!("prov-close-{id}")))
-                                .flex_shrink_0()
-                                .p(px(3.))
-                                .rounded(px(5.))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(colors::BG_HOVER()))
-                                .child(icon(Icon::X, 12.0, colors::TEXT_MUTED()))
+                            row_icon_button(SharedString::from(format!("prov-close-{id}")), Icon::X, colors::TEXT_MUTED(), false)
+                                .mt(px(-2.))
+                                .mr(px(-2.))
+                                .tooltip(tooltip("Dismiss", None))
                                 .on_click(cx.listener(move |this, _e, _w, cx| {
                                     this.provider_ui.dismissed.insert((close_id.clone(), close_status));
                                     if this.provider_ui.focus.as_deref() == Some(close_id.as_str()) {
@@ -770,7 +778,7 @@ impl TeaCodeApp {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.))
+                            .gap(px(8.))
                             .children(actions)
                             .child(div().flex_1())
                             .children(log_toggle),
@@ -806,7 +814,7 @@ impl TeaCodeApp {
             let accent = if allow { colors::ACCENT_GREEN() } else { colors::ACCENT_RED() };
             let (rid, oid) = (r.request_id.clone(), o.option_id.clone());
             buttons.push(
-                button(format!("perm-{}-{}", r.request_id, o.option_id), o.name.clone(), primary, accent)
+                button(format!("perm-{}-{}", r.request_id, o.option_id), None, o.name.clone(), primary, accent)
                     .on_click(cx.listener(move |this, _e, _w, cx| this.respond_permission(&rid, Some(&oid), cx)))
                     .into_any_element(),
             );

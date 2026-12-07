@@ -193,6 +193,47 @@ pub fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
 }
 
 /// Cubic ease-out: fast in, settles softly.
+/// Whether to hold still: the OS "Animation effects" setting is off, or
+/// `TEACODE_REDUCE_MOTION=1` asks for it. Every hand-timed transition reads
+/// this; `with_animation` and springs read GPUI's copy, kept in step by
+/// [`sync_reduce_motion`]. Repeating effects (pulse, waves, shimmer) render
+/// one calm frame; one-shot transitions jump to their end.
+pub fn reduce_motion() -> bool {
+    REDUCE_MOTION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static REDUCE_MOTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Reads the OS setting and pushes it to GPUI. Called at start and every few
+/// seconds after, so flipping the setting applies without a restart.
+pub fn sync_reduce_motion(cx: &mut gpui::App) {
+    let reduce = match std::env::var("TEACODE_REDUCE_MOTION").ok().as_deref() {
+        Some("1") | Some("true") => true,
+        Some("0") | Some("false") => false,
+        _ => os_reduce_motion(),
+    };
+    REDUCE_MOTION.store(reduce, std::sync::atomic::Ordering::Relaxed);
+    cx.set_reduce_motion(reduce);
+}
+
+#[cfg(target_os = "windows")]
+fn os_reduce_motion() -> bool {
+    const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
+    #[link(name = "user32")]
+    extern "system" {
+        fn SystemParametersInfoW(action: u32, param: u32, pv: *mut std::ffi::c_void, winini: u32) -> i32;
+    }
+    let mut enabled: i32 = 1;
+    // SAFETY: SPI_GETCLIENTAREAANIMATION writes one BOOL through the pointer.
+    let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut enabled as *mut i32).cast(), 0) };
+    ok != 0 && enabled == 0
+}
+
+#[cfg(not(target_os = "windows"))]
+fn os_reduce_motion() -> bool {
+    false
+}
+
 pub fn ease_out(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     1.0 - (1.0 - t).powi(3)
@@ -577,6 +618,9 @@ impl Fade {
 
     /// The eased 0→1 level now, and whether it is still moving.
     pub fn sample(&self) -> (f32, bool) {
+        if reduce_motion() {
+            return (if self.on { 1.0 } else { 0.0 }, false);
+        }
         let dur = if self.on { self.fade_in } else { self.fade_out };
         let t = (self.at.elapsed().as_secs_f32() / dur.as_secs_f32()).min(1.0);
         let to = if self.on { 1.0 } else { 0.0 };
