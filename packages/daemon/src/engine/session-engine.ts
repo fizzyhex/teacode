@@ -87,6 +87,7 @@ import {
   withFilePaths,
 } from "../context/system-prompt.ts";
 import { formatSize } from "../tools/file-tools.ts";
+import { bunScriptCommand } from "../runtime.ts";
 import { ShellManager } from "../tools/shell.ts";
 import { resolveFilePath } from "../tools/file-tools.ts";
 import { executeWebFetch, executeWebSearch } from "../tools/web-tools.ts";
@@ -1203,8 +1204,11 @@ export class SessionEngine {
       case ".js":
       case ".mjs":
       case ".cjs":
-      case ".ts":
-        return { cmd: "bun", argv: [scriptPath, ...args] };
+      case ".ts": {
+        // A compiled daemon on a machine without bun runs scripts itself.
+        const bun = bunScriptCommand();
+        return { cmd: bun.cmd, argv: [...bun.prefix, scriptPath, ...args] };
+      }
       case ".ps1":
         return {
           cmd: "powershell",

@@ -6,6 +6,7 @@ import type { Principal } from "@teacode/protocol";
 import { fileLinkPath, fileRefId, isAbsoluteFilePath, referencedFilePaths } from "@teacode/protocol/file-links";
 import { hardLinkNames } from "./hard-links.ts";
 import { getSessionChatDir, getSessionTmpDir, isSafeId, resolveCwd, type StoragePaths } from "../storage/paths.ts";
+import { isCompiled, shippedPwaDir } from "../runtime.ts";
 
 /** The phone app's Content-Security-Policy: same origin only, no inline code. */
 export const CONTENT_SECURITY_POLICY = [
@@ -110,12 +111,14 @@ const NOT_BUILT_PAGE = `<!doctype html>
 `;
 
 /**
- * Default: TEACODE_PWA_DIR, else `buildPwa()` from packages/pwa/build.ts when
+ * Default: TEACODE_PWA_DIR, else `<exeDir>/pwa` for a compiled daemon, else `buildPwa()` from packages/pwa/build.ts when
  * that package is present.
  */
 async function defaultPwaDir(): Promise<string | null> {
   const fromEnv = process.env.TEACODE_PWA_DIR?.trim();
   if (fromEnv) return resolve(fromEnv);
+  // A compiled daemon ships the built PWA next to itself.
+  if (isCompiled()) return shippedPwaDir();
   const buildModule = fileURLToPath(new URL("../../../pwa/build.ts", import.meta.url));
   if (!existsSync(buildModule)) return null;
   const mod = (await import(buildModule)) as { buildPwa?: () => Promise<string> };

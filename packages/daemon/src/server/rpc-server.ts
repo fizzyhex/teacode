@@ -50,6 +50,7 @@ import {
   loadDeviceIdentity,
   type StoredDeviceIdentity,
 } from "../mesh/device-identity.ts";
+import { PeerInstaller } from "../mesh/ssh-installer.ts";
 import { PushService } from "../push/push-service.ts";
 import { RemoteManager, type ListenerGrant, type ListenerKind } from "../remote/remote-manager.ts";
 import { handleAgentApi } from "./agent-api.ts";
@@ -206,6 +207,8 @@ export class DaemonRpcServer implements UiCommandRouter {
   private readonly fileSearch = new FileSearchIndex();
   /** This daemon's stable device id and name (`<home>/device.json`). */
   readonly device: StoredDeviceIdentity;
+  /** `peer.install` (created on first use). */
+  private peerInstaller: PeerInstaller | null = null;
 
   constructor(
     private readonly engine: SessionEngine,
@@ -1521,8 +1524,14 @@ export class DaemonRpcServer implements UiCommandRouter {
       case "peer.link":
       case "peer.unlink":
       case "auth.peerLink":
-      // TEACODE MESH STUB (phase 4): SSH install / upgrade.
+        throw notImplemented(method);
+      // teacode Mesh (phase 4): SSH install / upgrade. Returns at once; progress streams as events.
       case "peer.install":
+        return (this.peerInstaller ??= new PeerInstaller({
+          home: this.home,
+          localName: this.device.name,
+          emit: (p) => this.broadcastEvent({ type: "peer.install.progress", ...p }),
+        })).start(params as { target: string; upgrade?: boolean });
       // TEACODE MESH STUB (phase 2): remote model streaming.
       case "model.stream":
       case "model.stream.cancel":

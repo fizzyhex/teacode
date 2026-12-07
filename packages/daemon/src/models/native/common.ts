@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { selfCommand } from "../../runtime.ts";
 import { computeCompactDiff } from "../../tools/file-tools.ts";
 import type { CanonicalMessage, StreamChunk, StreamRequest } from "../types.ts";
 
@@ -43,12 +44,7 @@ export function teacodeMcpServer(
   if (daemonToken) env.TEACODE_DAEMON_TOKEN = daemonToken;
   if (req.subagentId) env.TEACODE_SUBAGENT_ID = req.subagentId;
   if (req.role === "researcher") env.TEACODE_AGENT_ROLE = "researcher";
-  return {
-    name: "teacode",
-    command: process.execPath || "bun",
-    args: ["run", MCP_BASH_SERVER_PATH],
-    env,
-  };
+  return { name: "teacode", ...selfCommand("mcp-bash", MCP_BASH_SERVER_PATH), env };
 }
 
 /** True for TeaCode's own MCP bash tool, whose cards ShellManager already emits. */

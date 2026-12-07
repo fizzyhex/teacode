@@ -9,6 +9,7 @@ import {
   LICENSING_SYSTEM_PROMPT,
   RESEARCHER_SYSTEM_PROMPT,
 } from "../context/system-prompt.ts";
+import { selfCommand } from "../runtime.ts";
 import { resolveCwd } from "../storage/paths.ts";
 import { inferModelModalities } from "./modalities.ts";
 import { acpPromptBlocks } from "./native/acp.ts";
@@ -655,8 +656,7 @@ export class AgyAcpProviderAdapter implements ModelProviderAdapter {
           ? [
               {
                 name: "teacode",
-                command: process.execPath || "bun",
-                args: ["run", MCP_BASH_SERVER_PATH],
+                ...selfCommand("mcp-bash", MCP_BASH_SERVER_PATH),
                 env: [
                   { name: "TEACODE_DAEMON_HTTP", value: this.daemonHttpUrl },
                   ...(this.daemonToken ? [{ name: "TEACODE_DAEMON_TOKEN", value: this.daemonToken }] : []),

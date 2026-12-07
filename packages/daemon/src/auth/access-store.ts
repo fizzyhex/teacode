@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { AccessLevel, ClientKind } from "@teacode/protocol";
 import {
@@ -51,7 +51,9 @@ export class AccessStore {
   readonly authPath: string;
   readonly agentToken = newToken();
   private ownerToken: string;
-  private data: AuthFile;
+  private loaded: AuthFile;
+  /** auth.json's mtime when last read or written, to pick up devices minted by another process. */
+  private loadedMtime = 0;
 
   constructor(
     readonly home: string,
@@ -60,7 +62,24 @@ export class AccessStore {
     this.ownerTokenPath = join(home, "daemon-token");
     this.authPath = join(home, "auth.json");
     this.ownerToken = this.loadOrCreateOwnerToken();
-    this.data = this.loadAuthFile();
+    this.loaded = this.loadAuthFile();
+  }
+
+  /**
+   * The devices and invites, re-read if auth.json changed underneath us, e.g.
+   * a device token minted by `teacode-daemon mint-device` while the daemon runs.
+   */
+  private get data(): AuthFile {
+    if (this.authMtime() !== this.loadedMtime) this.loaded = this.loadAuthFile();
+    return this.loaded;
+  }
+
+  private authMtime(): number {
+    try {
+      return statSync(this.authPath).mtimeMs;
+    } catch {
+      return 0;
+    }
   }
 
   private loadOrCreateOwnerToken(): string {
@@ -81,6 +100,7 @@ export class AccessStore {
   }
 
   private loadAuthFile(): AuthFile {
+    this.loadedMtime = this.authMtime();
     try {
       const raw = JSON.parse(readFileSync(this.authPath, "utf8")) as Partial<AuthFile>;
       return {
@@ -93,7 +113,8 @@ export class AccessStore {
   }
 
   private save(): void {
-    writePrivateFileAtomic(this.authPath, `${JSON.stringify(this.data, null, 2)}\n`);
+    writePrivateFileAtomic(this.authPath, `${JSON.stringify(this.loaded, null, 2)}\n`);
+    this.loadedMtime = this.authMtime();
   }
 
   private nowIso(): string {
@@ -182,7 +203,7 @@ export class AccessStore {
 
   removeDevice(id: string): boolean {
     const before = this.data.devices.length;
-    this.data.devices = this.data.devices.filter((d) => d.id !== id);
+    this.data.devices = this.loaded.devices.filter((d) => d.id !== id);
     if (this.data.devices.length === before) return false;
     this.save();
     return true;
@@ -235,7 +256,7 @@ export class AccessStore {
 
   removeInvite(id: string): boolean {
     const before = this.data.invites.length;
-    this.data.invites = this.data.invites.filter((i) => i.id !== id);
+    this.data.invites = this.loaded.invites.filter((i) => i.id !== id);
     if (this.data.invites.length === before) return false;
     this.save();
     return true;
@@ -245,7 +266,7 @@ export class AccessStore {
   removeExpiredInvites(): StoredInvite[] {
     const expired = this.data.invites.filter((i) => this.isExpired(i));
     if (expired.length === 0) return [];
-    this.data.invites = this.data.invites.filter((i) => !expired.includes(i));
+    this.data.invites = this.loaded.invites.filter((i) => !expired.includes(i));
     this.save();
     return expired;
   }
