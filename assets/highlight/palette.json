@@ -44,6 +44,7 @@
     "function": "function",
     "include": "keyword",
     "keyword": "keyword",
+    "keyword.function": "keyword",
     "label": "property",
     "markup.heading": "heading",
     "markup.link.url": "string",

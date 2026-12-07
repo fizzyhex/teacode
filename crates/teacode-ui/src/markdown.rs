@@ -677,6 +677,21 @@ mod tests {
     }
 
     #[test]
+    fn mermaid_fences_become_diagrams() {
+        let blocks = parse_markdown("```mermaid\nflowchart LR\n  A --> B\n```\n\n```Mermaid title=x\ngraph TD\n```\n\n```mmd\nA\n```", false);
+        assert_eq!(
+            blocks,
+            vec![
+                MdBlock::Mermaid { code: "flowchart LR\n  A --> B".into() },
+                MdBlock::Mermaid { code: "graph TD".into() },
+                MdBlock::CodeBlock { lang: "mmd".into(), code: "A".into() },
+            ]
+        );
+        // Still streaming: not drawn until the fence closes.
+        assert_eq!(parse_markdown("```mermaid\nflowchart LR\n  A -->", true), vec![MdBlock::StreamingPending]);
+    }
+
+    #[test]
     fn unclosed_code_fence_and_html_block_render_pending_while_streaming() {
         let md = "# Status\n```rust\nfn main() {";
         let blocks = parse_markdown(md, true);
