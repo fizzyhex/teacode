@@ -1,0 +1,605 @@
+//! The status cluster at the right of each sidebar session row: a tight,
+//! overlapping stack of agent and terminal tiles (corner throbbers on the
+//! working ones, `+N` past three) and, left of it, the few contextual marks
+//! that matter (approval, error, unread, scheduled, shared). Hovering it
+//! shows one line of detail beside the sidebar. Ported from the PWA's
+//! `SessionStatusCluster` / `lib/session-status.ts`.
+
+use std::collections::HashSet;
+use std::f32::consts::TAU;
+
+use gpui::{radians, svg, FontFeatures, Transformation};
+
+use super::*;
+use crate::protocol::{SessionAgentKind, SessionAgentSummary};
+use crate::widgets::HoverDiv;
+
+/// Tiles shown before the rest fold into `+N`.
+pub(super) const MAX_VISIBLE: usize = 3;
+const TILE: f32 = 20.0;
+const TILE_RADIUS: f32 = 6.0;
+/// The ring of row background cut around each tile, pill and throbber.
+const CUT: f32 = 1.5;
+const OVERLAP: f32 = 4.0;
+const PILL_OVERLAP: f32 = 3.0;
+const VIEWED_FILE: &str = "session-viewed.json";
+const VIEWED_KEEP: usize = 200;
+
+// ---- Model -----------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Slot {
+    pub kind: SessionAgentKind,
+    pub provider: Option<String>,
+    pub label: String,
+    pub working: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum IndicatorKind {
+    Approval,
+    Error,
+    Unread,
+    Scheduled,
+    Shared,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Indicator {
+    pub kind: IndicatorKind,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct StatusView {
+    /// Up to `MAX_VISIBLE` tiles: main, working subagents, working terminals, then idle ones.
+    pub visible: Vec<Slot>,
+    /// Tiles behind `+N`.
+    pub overflow: usize,
+    pub indicators: Vec<Indicator>,
+    /// Plain sentences joined with " • ", or "Idle".
+    pub tooltip: String,
+}
+
+/// What the row knows beyond the summary itself.
+#[derive(Debug, Clone, Default)]
+pub(super) struct StatusInputs {
+    /// Main agent `(provider, label)` resolved from `active_agents`, used
+    /// only when the daemon sent no `agents` list (older daemons).
+    pub main_fallback: Option<(Option<String>, String)>,
+    /// Approval prompts this client holds for the session.
+    pub client_approvals: usize,
+    /// A reply landed since the session was last viewed.
+    pub unread: bool,
+}
+
+fn rank(a: &SessionAgentSummary) -> u8 {
+    match (a.kind, a.working) {
+        (SessionAgentKind::Main, true) => 0,
+        (SessionAgentKind::Main, false) => 1,
+        (SessionAgentKind::Subagent, true) => 2,
+        (SessionAgentKind::Terminal, true) => 3,
+        (SessionAgentKind::Subagent, false) => 4,
+        (SessionAgentKind::Terminal, false) => 5,
+    }
+}
+
+fn slots(s: &SessionSummary, main_fallback: Option<&(Option<String>, String)>) -> Vec<Slot> {
+    let mut raw: Vec<SessionAgentSummary> = if !s.agents.is_empty() {
+        s.agents.clone()
+    } else {
+        let mut v = Vec::new();
+        if let Some((provider, label)) = main_fallback {
+            v.push(SessionAgentSummary { id: None, kind: SessionAgentKind::Main, provider: provider.clone(), label: label.clone(), working: s.active_turn });
+        } else if s.active_turn {
+            v.push(SessionAgentSummary { id: None, kind: SessionAgentKind::Main, provider: None, label: "Agent".into(), working: true });
+        }
+        for _ in 0..s.running_subagents {
+            v.push(SessionAgentSummary { id: None, kind: SessionAgentKind::Subagent, provider: None, label: "Subagent".into(), working: true });
+        }
+        v
+    };
+    raw.sort_by_key(rank);
+    raw.into_iter()
+        .map(|a| {
+            let label = if !a.label.trim().is_empty() {
+                a.label
+            } else if a.kind == SessionAgentKind::Terminal {
+                "Terminal".into()
+            } else {
+                "Agent".into()
+            };
+            Slot { kind: a.kind, provider: a.provider, label, working: a.working }
+        })
+        .collect()
+}
+
+fn tooltip_text(all: &[Slot], indicators: &[Indicator]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let main = all.iter().find(|a| a.kind == SessionAgentKind::Main && a.working);
+    let subs = all.iter().filter(|a| a.kind == SessionAgentKind::Subagent && a.working).count();
+    let subs_text = |n: usize| if n == 1 { "1 subagent".to_string() } else { format!("{n} subagents") };
+    match (main, subs) {
+        (None, 0) => {}
+        (Some(m), 0) => parts.push(format!("{} is working", m.label)),
+        (Some(m), n) => parts.push(format!("{} & {} are working", m.label, subs_text(n))),
+        (None, 1) => parts.push("1 subagent is working".into()),
+        (None, n) => parts.push(format!("{} are working", subs_text(n))),
+    }
+    match all.iter().filter(|a| a.kind == SessionAgentKind::Terminal && a.working).count() {
+        0 => {}
+        1 => parts.push("1 terminal running".into()),
+        n => parts.push(format!("{n} terminals running")),
+    }
+    parts.extend(indicators.iter().map(|i| i.label.clone()));
+    if parts.is_empty() {
+        return "Idle".into();
+    }
+    parts.join(" \u{2022} ")
+}
+
+/// Derives the cluster for one row: tiles, `+N`, indicators and tooltip.
+pub(super) fn derive_status(s: &SessionSummary, inputs: &StatusInputs) -> StatusView {
+    let all = slots(s, inputs.main_fallback.as_ref());
+    let mut indicators = Vec::new();
+    let approvals = (s.pending_approvals as usize).max(inputs.client_approvals);
+    if approvals > 0 {
+        indicators.push(Indicator { kind: IndicatorKind::Approval, label: "Needs your approval".into() });
+    }
+    if s.has_error {
+        indicators.push(Indicator { kind: IndicatorKind::Error, label: "Last turn failed".into() });
+    }
+    if inputs.unread {
+        indicators.push(Indicator { kind: IndicatorKind::Unread, label: "New replies".into() });
+    }
+    if s.scheduled_count > 0 {
+        indicators.push(Indicator { kind: IndicatorKind::Scheduled, label: match s.scheduled_count {
+                1 => "1 message scheduled".into(),
+                n => format!("{n} messages scheduled"),
+            },
+        });
+    }
+    if s.shared {
+        indicators.push(Indicator { kind: IndicatorKind::Shared, label: "Shared with guests".into() });
+    }
+    let tooltip = tooltip_text(&all, &indicators);
+    let overflow = all.len().saturating_sub(MAX_VISIBLE);
+    let visible = all.into_iter().take(MAX_VISIBLE).collect();
+    StatusView { visible, overflow, indicators, tooltip }
+}
+
+// ---- Unread tracking ---------------------------------------------------------
+
+/// Per-session "last viewed" stamps (kept on disk) plus replies that
+/// finished while a session was in the background, and the hovered cluster.
+#[derive(Default)]
+pub(super) struct SessionStatusState {
+    /// Session id -> unix seconds it was last on screen.
+    viewed: HashMap<String, i64>,
+    unread: HashSet<String>,
+    /// The session whose cluster the pointer is over (shows the tooltip).
+    pub hover: Option<String>,
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+impl SessionStatusState {
+    pub(super) fn load() -> Self {
+        let viewed = crate::util::ui_state_file(VIEWED_FILE)
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|raw| serde_json::from_str::<HashMap<String, i64>>(&raw).ok())
+            .unwrap_or_default();
+        Self { viewed, ..Default::default() }
+    }
+
+    fn save(&self) {
+        let Some(path) = crate::util::ui_state_file(VIEWED_FILE) else { return };
+        let mut entries: Vec<(&String, &i64)> = self.viewed.iter().collect();
+        entries.sort_by(|a, b| b.1.cmp(a.1));
+        entries.truncate(VIEWED_KEEP);
+        let map: HashMap<&String, &i64> = entries.into_iter().collect();
+        if let Ok(json) = serde_json::to_string(&map) {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(path, json);
+        }
+    }
+
+    /// The session is (or just was) on screen: everything up to now is read.
+    pub(super) fn mark_viewed(&mut self, id: &str, updated_at: Option<&str>) {
+        let stamp = now_secs().max(updated_at.and_then(parse_rfc3339).unwrap_or(0));
+        self.unread.remove(id);
+        if self.viewed.get(id).copied() != Some(stamp) {
+            self.viewed.insert(id.to_string(), stamp);
+            self.save();
+        }
+    }
+
+    /// A main turn finished.
+    pub(super) fn on_turn_finished(&mut self, id: &str, is_active: bool) {
+        if is_active {
+            self.mark_viewed(id, None);
+        } else {
+            self.unread.insert(id.to_string());
+        }
+    }
+
+    /// A `session.updated` arrived; `was_working` is the previous summary's `active_turn`.
+    pub(super) fn on_session_updated(&mut self, s: &SessionSummary, was_working: bool, is_active: bool) {
+        if is_active {
+            self.mark_viewed(&s.id, Some(&s.updated_at));
+        } else if was_working && !s.active_turn {
+            self.unread.insert(s.id.clone());
+        }
+    }
+
+    pub(super) fn is_unread(&self, s: &SessionSummary, is_active: bool) -> bool {
+        if is_active {
+            return false;
+        }
+        if self.unread.contains(&s.id) {
+            return true;
+        }
+        let updated = parse_rfc3339(&s.updated_at);
+        matches!((self.viewed.get(&s.id), updated), (Some(v), Some(u)) if u > *v)
+    }
+}
+
+// ---- Terminal artwork ----------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TerminalState {
+    Idle,
+    Running,
+}
+
+/// The glyph inside a terminal tile (12×12). The single place to swap in the
+/// animated terminal spritesheet (`assets/terminal/`, frames and fps per its
+/// README) for each state; for now both states draw the static icon.
+pub(super) fn terminal_glyph(state: TerminalState) -> AnyElement {
+    match state {
+        TerminalState::Idle | TerminalState::Running => {
+            icon(Icon::Terminal, 12.0, colors::ACCENT_GREEN()).into_any_element()
+        }
+    }
+}
+
+// ---- Rendering -------------------------------------------------------------------
+
+/// The row background a cutout must match, at rest and under the pointer.
+#[derive(Clone)]
+pub(super) struct RowBg {
+    pub base: Rgba,
+    pub group: SharedString,
+}
+
+impl RowBg {
+    pub(super) fn new(is_active: bool, group: SharedString) -> Self {
+        // Active rows draw BG_ACTIVE at 85% over the sidebar surface.
+        let base = if is_active { mix(colors::BG_SURFACE(), colors::BG_ACTIVE(), 0.85) } else { colors::BG_SURFACE() };
+        Self { base, group }
+    }
+
+    /// A div filled with the row's background, following its hover.
+    fn fill(&self) -> HoverDiv {
+        div().bg(self.base).group_hover(self.group.clone(), |s| s.bg(colors::BG_HOVER()))
+    }
+}
+
+/// Wraps `inner` in a ring of row background `CUT` px wide that takes no layout room vertically.
+fn cutout(row: &RowBg, radius: f32, inner: impl IntoElement) -> HoverDiv {
+    row.fill().flex_shrink_0().my(px(-CUT)).p(px(CUT)).rounded(px(radius + CUT)).child(inner)
+}
+
+/// The corner throbber: a 7px ring spinning in a 10px disc of row background.
+fn throbber(id: SharedString, brand: Rgba, row: &RowBg) -> AnyElement {
+    let disc = row
+        .fill()
+        .absolute()
+        .right(px(-3.))
+        .bottom(px(-3.))
+        .size(px(10.))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center();
+    if crate::theme::reduce_motion() {
+        return disc.child(div().size(px(7.)).rounded_full().bg(brand)).into_any_element();
+    }
+    let arc = svg()
+        .path("status/ring-arc.svg")
+        .absolute()
+        .top_0()
+        .left_0()
+        .size(px(7.))
+        .text_color(brand)
+        .with_animation(id, Animation::new(Duration::from_millis(850)).repeat(), |el, t| {
+            el.with_transformation(Transformation::rotate(radians(t * TAU)))
+        });
+    disc.child(
+        div()
+            .relative()
+            .size(px(7.))
+            .child(svg().path("status/ring-track.svg").absolute().top_0().left_0().size(px(7.)).text_color(tint(brand, 0.24)))
+            .child(arc),
+    )
+    .into_any_element()
+}
+
+fn indicator(ind: &Indicator, sid: &str) -> AnyElement {
+    let glyph = |which: Icon, color: Rgba| icon(which, 13.0, color).into_any_element();
+    match ind.kind {
+        IndicatorKind::Approval => {
+            let el = div().flex_shrink_0().flex().child(glyph(Icon::ShieldCheck, colors::ACCENT_AMBER()));
+            if crate::theme::reduce_motion() {
+                return el.into_any_element();
+            }
+            el.with_animation(
+                SharedString::from(format!("sstat-appr-{sid}")),
+                Animation::new(Duration::from_millis(1800)).repeat().with_easing(pulsating_between(0.45, 1.0)),
+                |d, t| d.opacity(t),
+            )
+            .into_any_element()
+        }
+        IndicatorKind::Error => glyph(Icon::Warning, colors::ACCENT_RED()),
+        IndicatorKind::Unread => div()
+            .flex_shrink_0()
+            .size(px(7.))
+            .rounded_full()
+            .bg(colors::ACCENT_LEAF())
+            .shadow(vec![leaf_glow(0.5, 8.0, 0.0)])
+            .into_any_element(),
+        IndicatorKind::Scheduled => glyph(Icon::Clock, colors::ACCENT_BLUE()),
+        IndicatorKind::Shared => glyph(Icon::Broadcast, colors::ACCENT_PURPLE()),
+    }
+}
+
+impl TeaCodeApp {
+    /// The cluster's model for a sidebar row.
+    pub(super) fn session_status_view(&self, s: &SessionSummary, is_active: bool) -> StatusView {
+        let main_fallback = if s.agents.is_empty() {
+            s.active_agents.first().map(|m| match self.mention_for(&m.agent).0 {
+                Some(model) => (Some(model.provider.clone()), model.display_name.clone()),
+                None => (m.provider.clone(), m.agent.clone()),
+            })
+        } else {
+            None
+        };
+        let inputs = StatusInputs {
+            main_fallback,
+            client_approvals: self.provider_ui.permissions.iter().filter(|p| p.session_id == s.id).count(),
+            unread: self.session_status.is_unread(s, is_active),
+        };
+        derive_status(s, &inputs)
+    }
+
+    fn status_tile(&self, slot: &Slot, key: &str, row: &RowBg) -> HoverDiv {
+        let terminal = slot.kind == SessionAgentKind::Terminal;
+        let brand = if terminal {
+            colors::ACCENT_GREEN()
+        } else {
+            slot.provider.as_deref().map(|p| self.provider_brand(p)).unwrap_or(colors::TEXT_SECONDARY())
+        };
+        let mut tile = div()
+            .relative()
+            .size(px(TILE))
+            .rounded(px(TILE_RADIUS))
+            .border_1()
+            .flex()
+            .items_center()
+            .justify_center();
+        tile = if terminal {
+            let state = if slot.working { TerminalState::Running } else { TerminalState::Idle };
+            tile.bg(mix(colors::BG_ELEVATED(), colors::ACCENT_GREEN(), 0.14))
+                .border_color(tint(colors::ACCENT_GREEN(), 0.32))
+                .child(terminal_glyph(state))
+        } else {
+            let mark = match slot.provider.as_deref() {
+                Some(p) if self.provider_has_logo(p) => self.provider_logo(p, 13.0),
+                _ => div()
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(brand)
+                    .child(slot.label.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "?".into()))
+                    .into_any_element(),
+            };
+            tile.bg(colors::BG_ELEVATED()).border_color(colors::BORDER_SUBTLE()).child(mark)
+        };
+        if slot.working {
+            tile = tile.child(throbber(SharedString::from(format!("sstat-spin-{key}")), brand, row));
+        }
+        cutout(row, TILE_RADIUS, tile)
+    }
+
+    /// The status cluster for a sidebar row, or `None` when there is nothing to show.
+    pub(super) fn render_session_status(&self, s: &SessionSummary, view: StatusView, row: RowBg, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if view.visible.is_empty() && view.indicators.is_empty() {
+            return None;
+        }
+        // Row-reverse so the first tile paints last and sits on top.
+        let mut stack: Vec<HoverDiv> = Vec::new();
+        if view.overflow > 0 {
+            let mut pill = div()
+                .h(px(TILE))
+                .min_w(px(TILE))
+                .pl(px(6.))
+                .pr(px(5.))
+                .rounded(px(TILE_RADIUS))
+                .bg(colors::BG_ACTIVE())
+                .border_1()
+                .border_color(colors::BORDER_SUBTLE())
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(10.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(colors::TEXT_SECONDARY())
+                .child(format!("+{}", view.overflow));
+            pill.text_style().font_features = Some(FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
+            stack.push(cutout(&row, TILE_RADIUS, pill));
+        }
+        for (i, slot) in view.visible.iter().enumerate().rev() {
+            let tile = self.status_tile(slot, &format!("{}-{i}", s.id), &row);
+            // Overlap the right-hand neighbour; the cutouts overhang by CUT each.
+            let tile = match (stack.is_empty(), i + 1 == view.visible.len() && view.overflow > 0) {
+                (true, _) => tile,
+                (false, true) => tile.mr(px(-(PILL_OVERLAP + 2.0 * CUT))),
+                (false, false) => tile.mr(px(-(OVERLAP + 2.0 * CUT))),
+            };
+            stack.push(tile);
+        }
+        let hovered = self.session_status.hover.as_deref() == Some(s.id.as_str());
+        let sid = s.id.clone();
+        let tip = view.tooltip.clone();
+        Some(
+            div()
+                .id(SharedString::from(format!("sstat-{}", s.id)))
+                .relative()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .when(!view.indicators.is_empty(), |d| {
+                    d.child(div().flex().items_center().gap(px(5.)).children(view.indicators.iter().map(|i| indicator(i, &s.id))))
+                })
+                .when(!stack.is_empty(), |d| d.child(div().flex().flex_row_reverse().items_center().mr(px(-CUT)).children(stack)))
+                .on_hover(cx.listener(move |this, over: &bool, _w, cx| {
+                    let next = if *over { Some(sid.clone()) } else if this.session_status.hover.as_deref() == Some(sid.as_str()) { None } else { return };
+                    if this.session_status.hover != next {
+                        this.session_status.hover = next;
+                        cx.notify();
+                    }
+                }))
+                .when(hovered && !tip.is_empty(), |d| {
+                    // Beside the sidebar's edge, level with the cluster: it never covers another row.
+                    d.child(
+                        deferred(
+                            div()
+                                .absolute()
+                                .left(relative(1.))
+                                .ml(px(18. + 8.))
+                                .top(px(-4.))
+                                .px(px(9.))
+                                .py(px(5.))
+                                .rounded(px(scale::RADIUS))
+                                .bg(colors::BG_POPOVER())
+                                .border_1()
+                                .border_color(colors::BORDER_STRONG())
+                                .shadow(float_shadow())
+                                .whitespace_nowrap()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(colors::TEXT_PRIMARY())
+                                .child(tip),
+                        )
+                        .with_priority(2),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn summary() -> SessionSummary {
+        serde_json::from_value(serde_json::json!({
+            "id": "s1", "title": "t", "createdAt": "2026-12-07T10:00:00Z", "updatedAt": "2026-12-07T10:00:00Z",
+            "pinnedSections": [], "activeAgents": [], "delegateUnlocked": false,
+            "runningTools": 0, "runningSubagents": 0
+        }))
+        .unwrap()
+    }
+
+    fn agent(kind: SessionAgentKind, label: &str, working: bool) -> SessionAgentSummary {
+        SessionAgentSummary { id: None, kind, provider: Some("anthropic".into()), label: label.into(), working }
+    }
+
+    #[test]
+    fn orders_main_working_subagents_terminals_then_idle_and_caps() {
+        let mut s = summary();
+        s.agents = vec![
+            agent(SessionAgentKind::Terminal, "Shell", false),
+            agent(SessionAgentKind::Subagent, "Idle sub", false),
+            agent(SessionAgentKind::Terminal, "Build", true),
+            agent(SessionAgentKind::Subagent, "Sub", true),
+            agent(SessionAgentKind::Main, "Opus 5.5", true),
+        ];
+        let v = derive_status(&s, &StatusInputs::default());
+        let labels: Vec<&str> = v.visible.iter().map(|a| a.label.as_str()).collect();
+        assert_eq!(labels, ["Opus 5.5", "Sub", "Build"]);
+        assert_eq!(v.overflow, 2);
+        assert_eq!(v.tooltip, "Opus 5.5 & 1 subagent are working \u{2022} 1 terminal running");
+    }
+
+    #[test]
+    fn tooltip_copy_for_quiet_and_subagent_only_sessions() {
+        let mut s = summary();
+        assert_eq!(derive_status(&s, &StatusInputs::default()).tooltip, "Idle");
+        s.agents = vec![agent(SessionAgentKind::Main, "Opus 5.5", false), agent(SessionAgentKind::Subagent, "Sub", true)];
+        assert_eq!(derive_status(&s, &StatusInputs::default()).tooltip, "1 subagent is working");
+        s.agents.push(agent(SessionAgentKind::Subagent, "Sub", true));
+        s.scheduled_count = 1;
+        assert_eq!(derive_status(&s, &StatusInputs::default()).tooltip, "2 subagents are working \u{2022} 1 message scheduled");
+    }
+
+    #[test]
+    fn indicators_follow_priority_and_join_the_tooltip() {
+        let mut s = summary();
+        s.agents = vec![
+            agent(SessionAgentKind::Main, "Opus 5.5", true),
+            agent(SessionAgentKind::Subagent, "Subagent", true),
+            agent(SessionAgentKind::Subagent, "Subagent", true),
+        ];
+        s.shared = true;
+        s.scheduled_count = 2;
+        s.has_error = true;
+        let v = derive_status(&s, &StatusInputs { client_approvals: 1, unread: true, ..Default::default() });
+        let kinds: Vec<IndicatorKind> = v.indicators.iter().map(|i| i.kind).collect();
+        assert_eq!(
+            kinds,
+            [IndicatorKind::Approval, IndicatorKind::Error, IndicatorKind::Unread, IndicatorKind::Scheduled, IndicatorKind::Shared]
+        );
+        assert_eq!(
+            v.tooltip,
+            "Opus 5.5 & 2 subagents are working \u{2022} Needs your approval \u{2022} Last turn failed \u{2022} New replies \u{2022} 2 messages scheduled \u{2022} Shared with guests"
+        );
+    }
+
+    #[test]
+    fn falls_back_to_active_agents_without_an_agents_list() {
+        let mut s = summary();
+        s.active_turn = true;
+        s.running_subagents = 1;
+        let v = derive_status(
+            &s,
+            &StatusInputs { main_fallback: Some((Some("openai".into()), "GPT-5".into())), ..Default::default() },
+        );
+        assert_eq!(v.visible.len(), 2);
+        assert_eq!(v.visible[0].provider.as_deref(), Some("openai"));
+        assert!(v.visible[0].working);
+        assert_eq!(v.tooltip, "GPT-5 & 1 subagent are working");
+    }
+
+    #[test]
+    fn unread_needs_a_newer_update_than_the_last_view() {
+        let mut st = SessionStatusState::default();
+        let mut s = summary();
+        assert!(!st.is_unread(&s, false), "never viewed: not unread");
+        st.viewed.insert(s.id.clone(), parse_rfc3339("2026-12-07T09:00:00Z").unwrap());
+        assert!(st.is_unread(&s, false));
+        assert!(!st.is_unread(&s, true), "the open session is never unread");
+        s.updated_at = "2026-12-07T08:00:00Z".into();
+        assert!(!st.is_unread(&s, false));
+        st.unread.insert(s.id.clone());
+        assert!(st.is_unread(&s, false));
+    }
+}

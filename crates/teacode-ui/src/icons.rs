@@ -210,6 +210,8 @@ const ALL_ICONS: &[(&str, &[u8])] = &[
     ("icons/sign-in.svg", include_bytes!("../assets/icons/sign-in.svg")),
     ("icons/warning.svg", include_bytes!("../assets/icons/warning.svg")),
     ("icons/x.svg", include_bytes!("../assets/icons/x.svg")),
+    ("status/ring-arc.svg", include_bytes!("../assets/status/ring-arc.svg")),
+    ("status/ring-track.svg", include_bytes!("../assets/status/ring-track.svg")),
     ("teabag/bag-light.svg", include_bytes!("../assets/teabag/bag-light.svg")),
     ("teabag/bag-shade.svg", include_bytes!("../assets/teabag/bag-shade.svg")),
     ("teabag/bag.svg", include_bytes!("../assets/teabag/bag.svg")),

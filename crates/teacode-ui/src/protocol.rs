@@ -291,6 +291,43 @@ pub struct SessionSummary {
     #[serde(default)]
     pub active_turn: bool,
     pub cache_stats: Option<CacheStats>,
+    /// Main agent, subagents and terminals, for the sidebar's status icons.
+    #[serde(default)]
+    pub agents: Vec<SessionAgentSummary>,
+    /// Approval prompts waiting on the user in this session.
+    #[serde(default)]
+    pub pending_approvals: u32,
+    /// Scheduled messages queued to send in this session.
+    #[serde(default)]
+    pub scheduled_count: u32,
+    /// The latest turn or subagent ended in an error.
+    #[serde(default)]
+    pub has_error: bool,
+    /// The session has a live guest invite or shared link.
+    #[serde(default)]
+    pub shared: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionAgentKind {
+    Main,
+    Subagent,
+    Terminal,
+}
+
+/// One agent or terminal in a session summary.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionAgentSummary {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub kind: SessionAgentKind,
+    /// Provider id; absent for terminals.
+    #[serde(default)]
+    pub provider: Option<String>,
+    pub label: String,
+    pub working: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -91,6 +91,7 @@ mod providers;
 mod qr;
 mod remote;
 mod schedules;
+mod session_status;
 mod titlebar;
 mod workspace;
 
@@ -99,6 +100,7 @@ use devices::{DevicesSheetSnapshot, DevicesUiState, PairingUiState};
 use git_switcher::GitPicker;
 use providers::ProviderUiState;
 use remote::{RemoteFocus, RemoteSheetSnapshot, RemoteUiState};
+use session_status::{RowBg, SessionStatusState};
 use schedules::{EditingMessage, EditingScheduleItem, SchedulePopover};
 
 use titlebar::{drag_region, TITLE_BAR_H};
@@ -715,6 +717,8 @@ pub struct TeaCodeApp {
     models: Vec<ModelInfo>,
     /// Native agent providers, approvals and the setup card.
     provider_ui: ProviderUiState,
+    /// Sidebar status clusters: unread tracking and the hovered tooltip.
+    session_status: SessionStatusState,
     macros: Vec<MacroInfo>,
     usage_limits: Vec<UsageLimit>,
 
@@ -1052,6 +1056,7 @@ impl TeaCodeApp {
             remote_ui: RemoteUiState::new(invite_label_input),
             models: Vec::new(),
             provider_ui: ProviderUiState::default(),
+            session_status: SessionStatusState::load(),
             macros: Vec::new(),
             usage_limits: Vec::new(),
             sessions: Vec::new(),
@@ -2060,12 +2065,14 @@ impl TeaCodeApp {
     fn handle_daemon_event(&mut self, ev: DaemonEvent, cx: &mut Context<Self>) {
         match ev {
             DaemonEvent::SessionUpdated { session } => {
+                let was_working = self.sessions.iter().find(|s| s.id == session.id).is_some_and(|s| s.active_turn);
                 if let Some(existing) = self.sessions.iter_mut().find(|s| s.id == session.id) {
                     *existing = session.clone();
                 } else {
                     self.sessions.insert(0, session.clone());
                 }
                 let is_active = self.is_active(&session.id);
+                self.session_status.on_session_updated(&session, was_working, is_active);
                 let updated_cwd = session.cwd.clone();
                 if let Some(detail) = details_mut!(self).get_mut(&session.id) {
                     detail.title = session.title;
@@ -2336,6 +2343,10 @@ impl TeaCodeApp {
                 if subagent_id.is_none() && self.is_active(&session_id) {
                     self.refresh_git_status(true);
                 }
+                if subagent_id.is_none() {
+                    let active = self.is_active(&session_id);
+                    self.session_status.on_turn_finished(&session_id, active);
+                }
                 let key = Self::live_key(&session_id, subagent_id.as_deref());
                 let (live_started_at, live_elapsed_ms, live_tokens, live_usage_pct, live_usage_lbl) =
                     if let Some(live) = self.live_sessions.get_mut(&key) {
@@ -2581,6 +2592,12 @@ impl TeaCodeApp {
             });
         }
 
+        // Leaving a session and opening one both count as having seen it.
+        if let Some(prev) = self.active_session_id.clone().filter(|p| *p != id) {
+            self.session_status.mark_viewed(&prev, None);
+        }
+        let updated_at = self.sessions.iter().find(|s| s.id == id).map(|s| s.updated_at.clone());
+        self.session_status.mark_viewed(&id, updated_at.as_deref());
         // Keep background sessions running and subscribed — never unsubscribe or clear their live state.
         self.active_session_id = Some(id.clone());
         // Come back to whichever pane had focus in that session.
@@ -8733,10 +8750,9 @@ impl TeaCodeApp {
                         let cwd_menu = s.cwd.clone();
                         let is_active = active_id.as_deref() == Some(s.id.as_str());
                         let group_name = SharedString::from(format!("sess-g-{}", s.id));
-                        let busy = s.running_tools > 0
-                            || s.running_subagents > 0
-                            || s.active_turn
-                            || self.is_session_streaming(&s.id);
+                        let status = self.session_status_view(s, is_active);
+                        let cluster = self.render_session_status(s, status, RowBg::new(is_active, group_name.clone()), cx);
+                        let folder = s.cwd.as_deref().filter(|c| !c.trim().is_empty()).map(cwd_folder_label);
                         let enter = self.entrance(&format!("sess:{}", s.id), Duration::from_millis(420));
                         div()
                             .id(SharedString::from(format!("sess-{}", s.id)))
@@ -8786,18 +8802,19 @@ impl TeaCodeApp {
                                 }),
                             )
                             .flex()
-                            .items_center()
-                            .gap(px(6.0))
+                            .flex_col()
+                            .gap(px(2.0))
                             .child(
                                 div()
-                                    .flex_1()
+                                    .w_full()
                                     .min_w_0()
                                     .flex()
-                                    .flex_col()
-                                    .gap(px(1.0))
+                                    .items_center()
+                                    .gap(px(8.))
                                     .child(
                                         div()
-                                            .w_full()
+                                            .flex_1()
+                                            .min_w_0()
                                             .truncate()
                                             .text_size(px(12.5))
                                             .text_color(if is_active { colors::TEXT_PRIMARY() } else { colors::TEXT_SECONDARY() })
@@ -8805,29 +8822,52 @@ impl TeaCodeApp {
                                     )
                                     .child(
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.))
+                                            .flex_shrink_0()
                                             .text_size(px(10.5))
                                             .text_color(colors::TEXT_MUTED())
-                                            .when(busy, |d| d.child(pulse_dot(SharedString::from(format!("sp-{}", s.id)), colors::ACCENT_AMBER())))
-                                            .child(relative_time(&s.updated_at))
-                                            .when(s.running_tools > 0, |d| d.child(format!("· {} running", s.running_tools))),
+                                            .child(relative_time(&s.updated_at)),
                                     ),
                             )
                             .child(
+                                // Folder on the left, status cluster on the right.
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .min_h(px(22.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .text_size(px(10.5))
+                                            .text_color(colors::TEXT_MUTED())
+                                            .when(folder.is_some(), |d| d.child(icon(Icon::Folder, 11.0, colors::TEXT_MUTED())))
+                                            .child(div().min_w_0().truncate().child(folder.unwrap_or_else(|| "No folder".into()))),
+                                    )
+                                    .children(cluster),
+                            )
+                            .child(
+                                // Over the time, on hover.
                                 div()
                                     .id(SharedString::from(format!("del-{}", s.id)))
-                                    .flex_shrink_0()
-                                    .size(px(scale::CONTROL_SM))
+                                    .absolute()
+                                    .top(px(4.))
+                                    .right(px(6.))
+                                    .size(px(20.))
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .rounded(px(scale::RADIUS))
+                                    .bg(colors::BG_HOVER())
                                     .text_color(colors::TEXT_MUTED())
                                     .opacity(0.0)
                                     .group_hover(group_name, |st| st.opacity(1.0))
-                                    .hover(|st| st.text_color(colors::ACCENT_RED()).bg(pill_bg(colors::ACCENT_RED())))
+                                    .hover(|st| st.text_color(colors::ACCENT_RED()).bg(mix(colors::BG_HOVER(), colors::ACCENT_RED(), 0.16)))
                                     .tooltip(tooltip("Delete", None))
                                     .on_click(cx.listener(move |this, _ev, _w, cx| {
                                         this.open_confirm_delete(sid_del.clone());
