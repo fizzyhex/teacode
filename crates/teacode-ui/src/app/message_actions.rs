@@ -338,7 +338,8 @@ impl TeaCodeApp {
                 )
                 .tooltip(tooltip(if copied { "Copied" } else { "Copy" }, None))
                 .on_click(cx.listener(move |this, _ev, _w, cx| {
-                    this.copy_with_toast(text_copy.clone(), "message", cx);
+                    // The check on the button says it was copied; no toast as well.
+                    cx.write_to_clipboard(ClipboardItem::new_string(text_copy.clone()));
                     this.mark_copied(key_copy.clone(), cx);
                     cx.stop_propagation();
                 }))
@@ -442,7 +443,7 @@ impl TeaCodeApp {
                 )
                 .tooltip(tooltip(if copied { "Copied" } else { "Copy" }, None))
                 .on_click(cx.listener(move |this, _ev, _w, cx| {
-                    this.copy_with_toast(content.clone(), "section", cx);
+                    cx.write_to_clipboard(ClipboardItem::new_string(content.clone()));
                     this.mark_copied(key_copy.clone(), cx);
                     cx.stop_propagation();
                 }))
