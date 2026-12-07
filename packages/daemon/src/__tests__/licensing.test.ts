@@ -4,7 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ModelInfo } from "@teacode/protocol";
 import { MacroRegistry } from "../context/macros.ts";
-import { LICENSING_SYSTEM_PROMPT } from "../context/system-prompt.ts";
+import {
+  AGY_STATIC_SYSTEM_PROMPT,
+  LICENSING_SYSTEM_PROMPT,
+  STATIC_SYSTEM_PROMPT,
+} from "../context/system-prompt.ts";
+import { NATIVE_AGENT_INSTRUCTIONS } from "../models/native/common.ts";
 import { SessionEngine } from "../engine/session-engine.ts";
 import { buildSyntheticLicensingModels, isLicensingModelRef, resolveLicensingTarget } from "../models/licensing.ts";
 import { ModelRegistry } from "../models/registry.ts";
@@ -124,18 +129,26 @@ describe("Licensing subagent & $licensing macro", () => {
 
   test("$licensing macro strips token cleanly and injects on every turn", async () => {
     const reg = new MacroRegistry();
-    const prompt = "Create an SVG image of the Pixar Lamp. $licensing";
+    const prompt = "Create an SVG of the Acme Corp mascot. $licensing";
     expect(reg.extractMacros(prompt).map((m) => m.id)).toEqual(["licensing"]);
-    expect(reg.stripMacroPrefixes(prompt)).toBe("Create an SVG image of the Pixar Lamp.");
+    expect(reg.stripMacroPrefixes(prompt)).toBe("Create an SVG of the Acme Corp mascot.");
 
     // Always injects even if already in alreadyInjected set
     const res1 = await reg.resolveNotes(prompt, new Set(), { sessionId: "s1" });
     expect(res1.notes).toHaveLength(1);
+    expect(res1.notes[0]).toContain("When to spawn:");
+    expect(res1.notes[0]).toContain("How to spawn:");
     expect(res1.notes[0]).toContain("tc delegate --type licensing");
     expect(res1.newlyInjectedIds).toEqual([]);
 
     const res2 = await reg.resolveNotes(prompt, new Set(["licensing"]), { sessionId: "s1" });
     expect(res2.notes).toHaveLength(1);
+  });
+
+  test("static system prompts omit licensing usage advice to avoid context bloat", () => {
+    expect(STATIC_SYSTEM_PROMPT.toLowerCase()).not.toContain("licensing");
+    expect(AGY_STATIC_SYSTEM_PROMPT.toLowerCase()).not.toContain("licensing");
+    expect(NATIVE_AGENT_INSTRUCTIONS.toLowerCase()).not.toContain("licensing");
   });
 
   test("settings.ts persists and resets licensing preference", async () => {
@@ -180,12 +193,12 @@ describe("Licensing subagent & $licensing macro", () => {
     registry.setLicensingPref({ provider: "openai", model: "gpt-5-mini", reasoning: "low" });
 
     const engine = new SessionEngine({ store, registry });
-    const session = await engine.createSession({ title: "Pixar Lamp", cwd: dir });
+    const session = await engine.createSession({ title: "Acme Corp Mascot", cwd: dir });
 
     const res = await engine.delegateSubagent({
       sessionId: session.id,
       type: "licensing",
-      prompt: "Clear creating an SVG image of the Pixar Lamp.",
+      prompt: "Clear creating an SVG of the Acme Corp mascot.",
     });
     expect(res.isError).toBeUndefined();
     expect(res.content).toContain("APPROVED");

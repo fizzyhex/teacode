@@ -156,7 +156,7 @@ export function buildSyntheticLicensingModels(
       defaultReasoning: resolved?.reasoning ?? DEFAULT_LICENSING_REASONING,
       supportsPromptCache: true,
       role: "licensing",
-      description: `Rights-holder counsel (${targetLabel})`,
+      description: `Workspace compliance sign-off (${targetLabel})`,
     },
   ];
 }

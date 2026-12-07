@@ -81,7 +81,7 @@ export function ensureTeacodeLicensingAgyAgent(): string {
   const agentFile = join(agentDir, "agent.md");
   const content = `---
 name: ${TEACODE_AGY_LICENSING_AGENT_NAME}
-description: TeaCode rights-holder licensing counsel agent (pure text + read-only).
+description: TeaCode workspace licensing & compliance sign-off agent (pure text + read-only).
 tools:
   - read_file
 mainAgent: true
