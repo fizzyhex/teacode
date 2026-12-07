@@ -26,6 +26,12 @@ function result(): void {
 
 function onUser(text: string): void {
   send({ type: "system", subtype: "init", cwd: process.cwd() });
+  if (text.startsWith("/review")) {
+    // One of the commands listed in `initialize`: echo what arrived.
+    send({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: `SLASH:${text}` } } });
+    result();
+    return;
+  }
   if (text.startsWith("/compact")) {
     // Claude Code's own /compact: a boundary, the summary it continues from, a result.
     send({ type: "system", subtype: "compact_boundary", compact_metadata: { trigger: "manual", pre_tokens: 48_000 } });
@@ -59,6 +65,30 @@ function onUser(text: string): void {
     usage: { input_tokens: 99, output_tokens: 99 },
     modelUsage: { "claude-mock": { contextWindow: 200_000 } },
   });
+  // `--prompt-suggestions` (asked for in `initialize`): a guess after the turn, unless paused.
+  if (text.includes("SUGGEST") && suggestionsOn && !suggestionsPaused) {
+    send({ type: "prompt_suggestion", suggestion: "run the tests", uuid: randomUUID() });
+  }
+}
+
+let suggestionsOn = false;
+let suggestionsPaused = false;
+
+/** What the mock answers a control request with. */
+function controlResponse(request: Record<string, unknown> | undefined): Record<string, unknown> {
+  if (request?.subtype === "initialize") {
+    suggestionsOn = request.promptSuggestions === true;
+    return {
+      commands: [
+        { name: "review", description: "Review a pull request", argumentHint: "[pr]" },
+        { name: "terminal-only", description: "Only in a terminal", isTerminalOnly: true },
+        { name: "craft:explain (MCP)", description: "Not typeable" },
+        { name: "simplify", description: "Simplify the code" },
+      ],
+    };
+  }
+  if (request?.subtype === "set_prompt_suggestions_paused") suggestionsPaused = request.paused === true;
+  return {};
 }
 
 rl();
@@ -80,7 +110,7 @@ function rl(): void {
       }
       onUser(text);
     } else if (msg.type === "control_request") {
-      send({ type: "control_response", response: { subtype: "success", request_id: msg.request_id, response: {} } });
+      send({ type: "control_response", response: { subtype: "success", request_id: msg.request_id, response: controlResponse(msg.request) } });
       if (msg.request?.subtype === "interrupt" && waitingTool) {
         const id = waitingTool;
         waitingTool = null;

@@ -1,3 +1,6 @@
+import { isAbsolute, relative, resolve, sep } from "node:path";
+import { resolveCwd } from "../storage/paths.ts";
+
 const STATIC_SYSTEM_PROMPT_BASE = `You are the user's agent.
 
 ## Tools
@@ -133,11 +136,26 @@ export function sectionEditedNote(displayPath: string): string {
 }
 
 /**
- * The user's text as the agent reads it: each `@label` file mention becomes
- * the file's absolute path, so it can't be taken for an `@Agent` and any tool
- * can open it.
+ * How the agent is told where a mentioned file is: relative to the session's
+ * folder (where the agent works) when it is inside it, `./`-free with forward
+ * slashes (a folder keeps a trailing `/`); otherwise its absolute path.
  */
-export function withFilePaths(text: string, files: { label: string; path: string }[]): string {
+export function mentionPath(path: string, cwd?: string): string {
+  if (!cwd) return path;
+  const base = resolve(resolveCwd(cwd));
+  const abs = resolve(path);
+  const rel = relative(base, abs);
+  if (!rel || rel.startsWith("..") || isAbsolute(rel)) return path;
+  const slashed = rel.split(sep).join("/");
+  return /[\\/]$/.test(path) ? `${slashed}/` : slashed;
+}
+
+/**
+ * The user's text as the agent reads it: each `@label` file mention becomes
+ * the file's path (relative to `cwd`, the session's folder, when inside it;
+ * see mentionPath), so it can't be taken for an `@Agent` and any tool can open it.
+ */
+export function withFilePaths(text: string, files: { label: string; path: string }[], cwd?: string): string {
   let out = text;
   // Longest labels first, so `@docs/plan.md` wins over `@plan.md`.
   for (const f of [...files].sort((a, b) => b.label.length - a.label.length)) {
@@ -147,7 +165,7 @@ export function withFilePaths(text: string, files: { label: string; path: string
     const re = new RegExp(`(^|\\s)${escaped}(?::(\\d+)(?:-(\\d*))?)?(?=$|[\\s,;:!?).])`, "g");
     out = out.replace(
       re,
-      (_m, lead: string, from?: string, to?: string) => `${lead}\`${f.path}\`${lineRangeNote(from, to)}`,
+      (_m, lead: string, from?: string, to?: string) => `${lead}\`${mentionPath(f.path, cwd)}\`${lineRangeNote(from, to)}`,
     );
   }
   return out;

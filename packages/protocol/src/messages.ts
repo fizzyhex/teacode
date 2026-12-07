@@ -176,8 +176,29 @@ export const ModelInfoSchema = z.object({
   device: DeviceRefSchema.optional(),
   /** Absent means "local". */
   runsOn: ModelRunsOnSchema.optional(),
+  /**
+   * The owner's name for this model (`models.setNickname`), shown instead of
+   * `displayName` in mention pills and message headers; `@<nickname>` resolves
+   * to it. Kept by the daemon serving this list (for a linked device's model too).
+   */
+  nickname: z.string().optional(),
 });
 export type ModelInfo = z.infer<typeof ModelInfoSchema>;
+
+/** Longest nickname a model can be given. */
+export const MODEL_NICKNAME_MAX = 40;
+
+/**
+ * A slash command or skill a vendor agent offers (Claude Code's `commands`,
+ * ACP's `available_commands_update`). Typed as `/name args` in its sessions.
+ */
+export const AgentCommandSchema = z.object({
+  name: z.string(),
+  description: z.string().default(""),
+  /** e.g. "[file]". */
+  argumentHint: z.string().optional(),
+});
+export type AgentCommand = z.infer<typeof AgentCommandSchema>;
 
 // ---------------------------------------------------------------------------
 // Native agent providers (vendor CLIs TeaCode can install and drive)
@@ -1357,6 +1378,27 @@ export const RpcMethods = {
   "models.list": z.object({
     refresh: z.boolean().optional(),
   }),
+  /**
+   * Owner only. Names a model (provider + model id; a linked device's model by
+   * its `remote:<device>:<provider>` id) on every client; null or "" clears it.
+   * Result: { nickname: string | null }; models.updated follows.
+   */
+  "models.setNickname": z.object({
+    provider: z.string().min(1),
+    model: z.string().min(1),
+    nickname: z.string().max(400).nullable(),
+  }),
+  /** Vendor agents' slash commands and skills, by provider id. Result: Record<string, AgentCommand[]>. */
+  "agentCommands.list": z.object({}),
+  /**
+   * A client shows (or stops showing) the session's composer, where the
+   * agent's predicted next prompt appears as ghost text. Agents only predict
+   * while someone watches. Result: { suggestion: string | null } (the current one).
+   */
+  "promptSuggestions.watch": z.object({
+    sessionId: SafeIdSchema,
+    watching: z.boolean(),
+  }),
   "providers.list": z.object({
     refresh: z.boolean().optional(),
   }),
@@ -1906,6 +1948,18 @@ export const DaemonEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("models.updated"),
     models: z.array(ModelInfoSchema),
+  }),
+  /** A vendor agent's slash commands changed (see agentCommands.list). */
+  z.object({
+    type: z.literal("agentCommands.updated"),
+    provider: z.string(),
+    commands: z.array(AgentCommandSchema),
+  }),
+  /** The agent's guess at the user's next prompt, for an empty composer; null takes it back. */
+  z.object({
+    type: z.literal("prompt.suggestion"),
+    sessionId: z.string(),
+    suggestion: z.string().nullable(),
   }),
   z.object({
     type: z.literal("permission.requested"),

@@ -2,7 +2,8 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readdirSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
-import type { ModelInfo, PermissionOption, ReasoningLevel, UsageLimit } from "@teacode/protocol";
+import type { AgentCommand, ModelInfo, PermissionOption, ReasoningLevel, UsageLimit } from "@teacode/protocol";
+import { AgentCommandCatalog, claudeCommands, leadingSlashCommand } from "./command-catalog.ts";
 import type { ProviderSpec } from "../../providers/catalog.ts";
 import { LICENSING_SYSTEM_PROMPT } from "../../context/system-prompt.ts";
 import { resolveCwd } from "../../storage/paths.ts";
@@ -52,6 +53,8 @@ export interface ClaudeProbeResult {
   signedIn: boolean;
   account?: { email?: string; plan?: string };
   version?: string;
+  /** Slash commands and skills from the handshake (bounded). */
+  commands: AgentCommand[];
 }
 
 interface ModelRow {
@@ -166,7 +169,14 @@ export async function probeClaudeCode(spec: ProviderSpec, binaryPath: string): P
       ? { email: typeof account.email === "string" ? account.email : undefined, plan: typeof account.subscriptionType === "string" ? account.subscriptionType : undefined }
       : undefined,
     version: typeof init.claude_code_version === "string" ? init.claude_code_version : undefined,
+    commands: claudeCommands(init.commands),
   };
+}
+
+/** Claude Code's guess at the user's next prompt, for the session's empty composer. */
+export interface ClaudePromptSuggestion {
+  sessionId: string;
+  suggestion: string;
 }
 
 /** Turns `rate_limit_event` windows into TeaCode usage bars. */
@@ -356,7 +366,11 @@ class ClaudeCodeSession {
   model: string;
   effort?: string;
   private turn: TurnSink | null = null;
-  private readonly controlWaiters = new Map<string, (ok: boolean) => void>();
+  private readonly controlWaiters = new Map<string, (ok: boolean, response?: Record<string, unknown>) => void>();
+  /** Whether prompt suggestions are paused now (no client shows them). */
+  suggestionsPaused = false;
+  /** The teacode session whose main chat this serves, when it predicts prompts. */
+  readonly suggestFor?: string;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   exitedEarly: string | null = null;
 
@@ -373,11 +387,18 @@ class ClaudeCodeSession {
       systemPrompt?: string;
       onSessionId: (id: string) => void;
       onExit: () => void;
+      /** The teacode session whose main chat this process serves; only those predict prompts. */
+      suggestFor?: string;
+      /** Start with prompt suggestions paused (nobody is watching the composer). */
+      suggestionsPaused?: boolean;
+      onCommands?: (commands: AgentCommand[]) => void;
+      onSuggestion?: (suggestion: string) => void;
     },
   ) {
     this.model = opts.model;
     this.effort = opts.effort;
     this.cwd = opts.cwd;
+    this.suggestFor = opts.suggestFor;
     const argv = [
       opts.binaryPath,
       "-p",
@@ -404,7 +425,7 @@ class ClaudeCodeSession {
     this.proc = new JsonlProcess({
       argv,
       cwd: opts.cwd,
-      onMessage: (msg) => this.onMessage(msg, opts.onSessionId),
+      onMessage: (msg) => this.onMessage(msg, opts),
       onExit: (code, stderr) => {
         for (const [, w] of this.controlWaiters) w(false);
         this.controlWaiters.clear();
@@ -418,27 +439,46 @@ class ClaudeCodeSession {
         opts.onExit();
       },
     });
+    // The handshake the SDK sends: the commands for this folder (project
+    // skills included) and, for a main chat, prompt suggestions after each turn.
+    const suggest = Boolean(opts.suggestFor);
+    void this.controlResponse({ subtype: "initialize", ...(suggest ? { promptSuggestions: true } : {}) }).then((res) => {
+      if (res && Array.isArray(res.commands)) opts.onCommands?.(claudeCommands(res.commands));
+    });
+    if (suggest && opts.suggestionsPaused) this.setSuggestionsPaused(true);
   }
 
   get busy(): boolean {
     return this.turn !== null;
   }
 
+  /** Pause or resume prompt suggestions (Claude only predicts while someone watches). */
+  setSuggestionsPaused(paused: boolean): void {
+    if (this.suggestionsPaused === paused) return;
+    this.suggestionsPaused = paused;
+    void this.control({ subtype: "set_prompt_suggestions_paused", paused }, 5_000);
+  }
+
   control(request: Record<string, unknown>, timeoutMs = 15_000): Promise<boolean> {
+    return this.controlResponse(request, timeoutMs).then((r) => r !== null);
+  }
+
+  /** A control request's response body, or null when it failed or timed out. */
+  controlResponse(request: Record<string, unknown>, timeoutMs = 15_000): Promise<Record<string, unknown> | null> {
     const id = randomBytes(8).toString("hex");
-    return new Promise((resolveOk) => {
+    return new Promise((done) => {
       const timer = setTimeout(() => {
         this.controlWaiters.delete(id);
-        resolveOk(false);
+        done(null);
       }, timeoutMs);
-      this.controlWaiters.set(id, (ok) => {
+      this.controlWaiters.set(id, (ok, response) => {
         clearTimeout(timer);
-        resolveOk(ok);
+        done(ok ? (response ?? {}) : null);
       });
       if (!this.proc.send({ type: "control_request", request_id: id, request })) {
         clearTimeout(timer);
         this.controlWaiters.delete(id);
-        resolveOk(false);
+        done(null);
       }
     });
   }
@@ -471,23 +511,40 @@ class ClaudeCodeSession {
     this.idleTimer = setTimeout(() => this.proc.endInput(), IDLE_PROCESS_MS);
   }
 
-  private onMessage(msg: Record<string, unknown>, onSessionId: (id: string) => void): void {
+  private onMessage(
+    msg: Record<string, unknown>,
+    opts: {
+      onSessionId: (id: string) => void;
+      onCommands?: (commands: AgentCommand[]) => void;
+      onSuggestion?: (suggestion: string) => void;
+    },
+  ): void {
     const type = msg.type;
     if (typeof msg.session_id === "string" && msg.session_id && msg.session_id !== this.vendorSessionId) {
       this.vendorSessionId = msg.session_id;
-      onSessionId(msg.session_id);
+      opts.onSessionId(msg.session_id);
     }
     if (type === "control_response") {
-      const r = msg.response as { request_id?: string; subtype?: string } | undefined;
+      const r = msg.response as { request_id?: string; subtype?: string; response?: Record<string, unknown> } | undefined;
       const w = r?.request_id ? this.controlWaiters.get(r.request_id) : undefined;
       if (w && r?.request_id) {
         this.controlWaiters.delete(r.request_id);
-        w(r.subtype !== "error");
+        w(r.subtype !== "error", r.response);
       }
       return;
     }
     if (type === "control_request") {
       void this.onControlRequest(String(msg.request_id ?? ""), (msg.request ?? {}) as Record<string, unknown>);
+      return;
+    }
+    // These two come between turns as well.
+    if (type === "system" && msg.subtype === "commands_changed") {
+      if (Array.isArray(msg.commands)) opts.onCommands?.(claudeCommands(msg.commands));
+      return;
+    }
+    if (type === "prompt_suggestion") {
+      const text = typeof msg.suggestion === "string" ? msg.suggestion.trim() : "";
+      if (text && !this.suggestionsPaused) opts.onSuggestion?.(text);
       return;
     }
     const turn = this.turn;
@@ -720,13 +777,36 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
   private daemonHttpUrl?: string;
   private daemonToken?: string;
   private lastLimits: UsageLimit[] = [];
+  private readonly suggestionListeners = new Set<(s: ClaudePromptSuggestion) => void>();
+  /** teacode sessions someone is watching (their composer is on screen). */
+  private readonly watched = new Set<string>();
 
   constructor(
     private readonly spec: ProviderSpec,
     private readonly binaries: ClaudeBinarySource,
     private readonly permissions: PermissionBroker,
     private readonly bindings: NativeSessionBindings,
+    /** Where the commands Claude lists go (shared with the provider manager). */
+    readonly commands: AgentCommandCatalog = new AgentCommandCatalog(),
   ) {}
+
+  /** Prompt suggestions for teacode main chats. */
+  onSuggestion(listener: (s: ClaudePromptSuggestion) => void): () => void {
+    this.suggestionListeners.add(listener);
+    return () => this.suggestionListeners.delete(listener);
+  }
+
+  /**
+   * Whether a client shows `sessionId`'s composer. Claude only predicts the
+   * next prompt while one does (Orca pauses the same way).
+   */
+  setSuggestionsWanted(sessionId: string, wanted: boolean): void {
+    if (wanted) this.watched.add(sessionId);
+    else this.watched.delete(sessionId);
+    for (const s of this.sessions.values()) {
+      if (s.suggestFor === sessionId) s.setSuggestionsPaused(!wanted);
+    }
+  }
 
   setDaemonHttpUrl(url: string, token?: string): void {
     this.daemonHttpUrl = url;
@@ -819,7 +899,16 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
         ? writeMcpConfigFile({ mcpServers: { [mcp.name]: { type: "stdio", command: mcp.command, args: mcp.args, env: mcp.env } } })
         : undefined;
       fresh = !binding;
+      const mainChat = !req.subagentId && (!req.role || req.role === "default");
+      const suggestFor = mainChat && req.sessionId ? req.sessionId : undefined;
       session = new ClaudeCodeSession(this.spec, this.permissions, {
+        suggestFor,
+        suggestionsPaused: suggestFor ? !this.watched.has(suggestFor) : undefined,
+        onCommands: (commands) => this.commands.set(this.spec.id, commands),
+        onSuggestion: (suggestion) => {
+          if (!suggestFor) return;
+          for (const l of this.suggestionListeners) l({ sessionId: suggestFor, suggestion });
+        },
         binaryPath: this.binaries.binaryFor(this.spec.id),
         cwd,
         systemPrompt: req.role === "licensing" ? LICENSING_SYSTEM_PROMPT : NATIVE_AGENT_INSTRUCTIONS,
@@ -843,7 +932,18 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
       req.signal?.removeEventListener("abort", onAbort);
       this.permissions.cancelSession(req.sessionId ?? "", req.subagentId);
     });
-    active.runTurn(req, queue, text ?? promptForTurn(req.messages, { fresh }), images);
+    active.runTurn(req, queue, text ?? this.promptText(req, fresh), images);
+  }
+
+  /**
+   * The prompt for a turn. A message that starts with one of Claude's own
+   * slash commands (`/review src`) goes as typed, so Claude runs the command.
+   */
+  private promptText(req: StreamRequest, fresh: boolean): string {
+    const last = [...req.messages].reverse().find((m) => m.role === "user");
+    const latest = last?.role === "user" ? last.content : "";
+    if (leadingSlashCommand(latest, (name) => this.commands.has(this.spec.id, name))) return latest.trimStart();
+    return promptForTurn(req.messages, { fresh });
   }
 
   shutdown(): void {

@@ -1,6 +1,7 @@
 import { isAbsolute, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import type { ModelInfo, PermissionOption, ProviderAuthMethod, ReasoningLevel } from "@teacode/protocol";
+import type { AgentCommand, ModelInfo, PermissionOption, ProviderAuthMethod, ReasoningLevel } from "@teacode/protocol";
+import { acpCommands } from "./command-catalog.ts";
 import type { ProviderSpec } from "../../providers/catalog.ts";
 import { LICENSING_SYSTEM_PROMPT } from "../../context/system-prompt.ts";
 import { resolveCwd } from "../../storage/paths.ts";
@@ -187,6 +188,8 @@ export class AcpAgent {
   generation = 0;
   private readonly updateListeners = new Map<string, UpdateListener>();
   private readonly permissionListeners = new Map<string, PermissionListener>();
+  /** Hears the agent's slash commands (`available_commands_update`, any session). */
+  onCommands: ((commands: AgentCommand[]) => void) | null = null;
 
   constructor(
     readonly spec: ProviderSpec,
@@ -338,6 +341,10 @@ export class AcpAgent {
     if (method !== "session/update") return;
     const sid = typeof params.sessionId === "string" ? params.sessionId : "";
     const update = (params.update as Record<string, unknown>) ?? params;
+    if (update.sessionUpdate === "available_commands_update") {
+      // Often sent right after session/new, before any turn listens.
+      this.onCommands?.(acpCommands(update.availableCommands));
+    }
     this.updateListeners.get(sid)?.(update);
   }
 
