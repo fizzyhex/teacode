@@ -489,11 +489,19 @@ export class DaemonRpcServer implements UiCommandRouter {
     );
   }
 
+  private isSessionShared(sessionId: string): boolean {
+    return this.access.listInvites(sessionId).some((i) => !this.access.isExpired(i));
+  }
+
   private broadcastEvent(event: DaemonEvent): void {
-    const payload = JSON.stringify({ jsonrpc: "2.0", method: "event", params: event });
+    const outEvent: DaemonEvent =
+      event.type === "session.updated" && this.isSessionShared(event.session.id)
+        ? { ...event, session: { ...event.session, shared: true } }
+        : event;
+    const payload = JSON.stringify({ jsonrpc: "2.0", method: "event", params: outEvent });
     let lapsed = false;
     for (const ws of this.clients) {
-      if (!this.eventVisibleTo(event, ws)) continue;
+      if (!this.eventVisibleTo(outEvent, ws)) continue;
       // Don't wait for the sweep: a guest whose invite ended gets nothing more.
       if (ws.data.principal?.kind === "guest" && !this.inviteStillValid(ws.data.principal.id)) {
         lapsed = true;
@@ -974,6 +982,7 @@ export class DaemonRpcServer implements UiCommandRouter {
           expiresInMinutes: params.expiresInMinutes as number | undefined,
         });
         this.emitInvitesUpdated();
+        void this.engine.emitSessionUpdated(invite.sessionId);
         return { invite: this.inviteInfo(invite), token };
       }
       case "invite.list":
@@ -1003,7 +1012,10 @@ export class DaemonRpcServer implements UiCommandRouter {
           const p = other.data.principal;
           if (p?.kind === "guest" && p.id === id) this.revokeConnection(other, "invite_revoked");
         }
-        if (revokedInvite) this.dropGuestSchedules(revokedInvite.sessionId, id);
+        if (revokedInvite) {
+          this.dropGuestSchedules(revokedInvite.sessionId, id);
+          void this.engine.emitSessionUpdated(revokedInvite.sessionId);
+        }
         this.emitInvitesUpdated();
         return { ok: true };
       }
@@ -1036,7 +1048,9 @@ export class DaemonRpcServer implements UiCommandRouter {
       case "session.create":
         return this.engine.createSession(params as { cwd?: string; title?: string });
       case "session.list": {
-        const list = await this.engine.listSessions(params.query as string | undefined);
+        const list = (await this.engine.listSessions(params.query as string | undefined)).map((s) =>
+          this.isSessionShared(s.id) ? { ...s, shared: true } : s,
+        );
         return isGuest ? list.filter((s) => s.id === principal!.sessionId) : list;
       }
       case "session.get":
@@ -1137,8 +1151,10 @@ export class DaemonRpcServer implements UiCommandRouter {
               terminalId: opened.terminalId,
               exitCode,
             });
+            void this.engine.emitSessionUpdated(sessionId);
           },
         });
+        void this.engine.emitSessionUpdated(sessionId);
         return opened;
       }
       case "terminal.input":

@@ -273,6 +273,16 @@ export class ShellManager {
     return count;
   }
 
+  getInteractiveTerminals(sessionId: string): Array<{ id: string; title: string }> {
+    const out: Array<{ id: string; title: string }> = [];
+    for (const p of this.active.values()) {
+      if (p.sessionId === sessionId && p.isInteractive) {
+        out.push({ id: p.id, title: p.info.title || "Terminal" });
+      }
+    }
+    return out;
+  }
+
   isRunning(shellId: string): boolean {
     return this.active.has(shellId);
   }
