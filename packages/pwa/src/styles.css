@@ -2852,6 +2852,15 @@ button:disabled {
   touch-action: manipulation;
 }
 
+/* A file chip's menu (right-click or long-press), where it was opened. */
+.path-menu {
+  position: fixed;
+  min-width: 200px;
+  padding: 4px;
+  transform-origin: top left;
+  z-index: 40;
+}
+
 .send-menu {
   bottom: calc(100% + 8px);
   right: 0;

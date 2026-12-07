@@ -2,6 +2,8 @@
 // (crates/teacode-ui/src/markdown.rs + app.rs render_markdown_blocks):
 // - web links open in a new tab; local files (`file://`, absolute or relative
 //   paths) become file chips, and linked pictures are previewed under their block;
+// - paths named in `inline code`, a one-path fence or bare prose (`C:\x\a.txt`,
+//   `~/x`) become path chips (MessageBody relabels them once it knows the folders);
 // - `[Label]("reply")` / `[Label](Prose reply.)`, prompt templates, local
 //   scripts and tab ids become chips in the desktop's colours;
 // - fenced code gets a language label, a copy button and highlighting;
@@ -12,7 +14,15 @@
 // attributes; MessageBody.tsx hydrates them (icons, images, swatch colours)
 // and handles their taps. Nothing here ever emits an inline style or script.
 
-import { fileBaseName, fileLinkPath } from "@teacode/protocol/file-links";
+import {
+  codeSpanPath,
+  displayPath,
+  fencedPath,
+  fileBaseName,
+  fileLinkPath,
+  textPaths,
+  type NamedPath,
+} from "@teacode/protocol/file-links";
 import MarkdownIt, { type StateBlock, type StateCore, type StateInline, type Token } from "markdown-it";
 import {
   classifyLinkTarget,
@@ -147,6 +157,12 @@ function splitText(state: StateCore, content: string, level: number): Token[] | 
     t.meta = { special: { kind: "tab", tabId } satisfies SpecialLink, label: tabId, bold: false };
     hits.push({ start: r.start, end: r.end, token: t });
   }
+  for (const p of textPaths(content)) {
+    if (hits.some((h) => h.start < p.end && h.end > p.start)) continue;
+    const t = new state.Token("tc_path", "", 0);
+    t.meta = { named: { path: p.path, lines: p.lines } satisfies NamedPath };
+    hits.push({ start: p.start, end: p.end, token: t });
+  }
   if (hits.length === 0) return null;
   hits.sort((a, b) => a.start - b.start);
   const out: Token[] = [];
@@ -262,6 +278,13 @@ function teacodeCore(state: StateCore): void {
           children.push(chip);
           continue;
         }
+        const named = codeSpanPath(t.content);
+        if (named) {
+          const chip = new state.Token("tc_path", "", 0);
+          chip.meta = { named };
+          children.push(chip);
+          continue;
+        }
         const c = parseColor(t.content);
         if (c) {
           const sw = new state.Token("tc_swatch", "", 0);
@@ -292,6 +315,23 @@ function teacodeCore(state: StateCore): void {
 // ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
+
+/**
+ * A path named in code or prose: a file chip (`data-tc-file`, opened like a
+ * linked file) marked `data-tc-path`, so MessageBody can relabel it relative
+ * to the session's folders, show the full path on hover, and give a folder
+ * its icon. A trailing `/` already says folder.
+ */
+function renderPathChip(named: NamedPath): string {
+  const folder = named.path.endsWith("/");
+  const ico = folder ? "folder" : isImagePath(named.path) ? "image" : "file";
+  const [a, b] = named.lines ?? [0, 0];
+  const suffix = named.lines ? `<span class="tc-chip-suffix">${a === b ? `:${a}` : `:${a}-${b}`}</span>` : "";
+  return (
+    `<button type="button" class="md-chip md-chip-file md-chip-path" data-tc-file="${attr(named.path)}" data-tc-path` +
+    ` title="${attr(named.path)}">${icon(ico)}<span class="md-chip-label">${escapeHtml(displayPath(named.path))}</span>${suffix}</button>`
+  );
+}
 
 function renderChip(special: SpecialLink, label: string, bold: boolean): string {
   const text = `<span class="md-chip-label">${escapeHtml(label)}</span>`;
@@ -376,6 +416,8 @@ function createMarkdownRenderer(): MarkdownIt {
     return bold ? `<strong>${html}</strong>` : html;
   };
 
+  rules.tc_path = (tokens, idx) => renderPathChip(tokens[idx]!.meta.named as NamedPath);
+
   rules.tc_swatch = (tokens, idx) =>
     `<span class="md-swatch" data-tc-color="${attr(tokens[idx]!.meta.color as string)}" aria-hidden="true"></span>`;
 
@@ -410,6 +452,9 @@ function createMarkdownRenderer(): MarkdownIt {
     }
     // Drawn by MessageBody (lib/mermaid.ts), which falls back to the source.
     if (isMermaidFence(lang)) return `<div class="md-code md-mermaid" data-tc-mermaid="${attr(code)}"></div>\n`;
+    // A fence holding just a path reads as its chip.
+    const named = fencedPath(lang, code);
+    if (named) return `<p>${renderPathChip(named)}</p>\n`;
     const hl = isHighlighted(lang);
     const body = hl ? highlightToHtml(lang, code) : escapeHtml(code);
     return (

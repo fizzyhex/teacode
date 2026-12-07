@@ -1,15 +1,16 @@
 // Message bodies with the desktop's chips: agent replies (markdown, see
 // lib/markdown.ts) and sent messages (lib/chips.ts tokenizeUserText).
 
-import { fileBaseName } from "@teacode/protocol/file-links";
+import { displayPath, fileBaseName } from "@teacode/protocol/file-links";
 import { render, type ComponentChild } from "preact";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { parseColor, templateDefaultText, tokenizeUserText, cssColor } from "../lib/chips.ts";
 import { modelForMention, reasoningLabel, uniqueAliases, usableModels } from "../lib/composer.ts";
 import { fetchSessionFile, fileUnavailableCopy, probeSessionFile, type FileUnavailable } from "../lib/files.ts";
 import { isImagePath, renderMarkdown } from "../lib/markdown.ts";
-import type { ChatSection, FileRef, UserMessage } from "../lib/protocol.ts";
-import { canChat, canDrive, macros, models, rpc, sendChatMessage, showToast, storedAuth } from "../state/store.ts";
+import type { ChatSection, FileRef, FilesStatResult, UserMessage } from "../lib/protocol.ts";
+import { canChat, canDrive, isOwner, macros, models, rpc, sendChatMessage, showToast, storedAuth } from "../state/store.ts";
+import { useDismiss } from "./useDismiss.ts";
 import { Icon, type IconName } from "./Icon.tsx";
 import { MermaidBlock, upgradeCodeBlocks } from "./RichCode.tsx";
 
@@ -208,7 +209,77 @@ function InlineSvg({ code }: { code: string }) {
 // Agent replies
 // ---------------------------------------------------------------------------
 
-const ACTION_SELECTOR = "[data-tc-file],[data-tc-copy],[data-tc-reply],[data-tc-prompt],[data-tc-script],[data-tc-tab],[data-tc-task]";
+/** What the daemon says about the paths a reply names, remembered briefly (owner devices). */
+const STAT_TTL_MS = 30_000;
+const stats = new Map<string, { at: number; result: Promise<FilesStatResult | null> }>();
+
+function statPaths(sessionId: string, paths: string[]): Promise<FilesStatResult | null> {
+  const key = `${sessionId}\n${paths.join("\n")}`;
+  const hit = stats.get(key);
+  if (hit && Date.now() - hit.at < STAT_TTL_MS) return hit.result;
+  if (stats.size > 256) stats.clear();
+  const result = rpc.call<FilesStatResult>("files.stat", { sessionId, paths }).catch(() => null);
+  stats.set(key, { at: Date.now(), result });
+  return result;
+}
+
+/**
+ * Path chips (paths named in code or prose) read relative to the session's
+ * folder, its repository or home, with the full path on hover; folders get
+ * a folder icon, and paths that aren't there are muted. One `files.stat` per
+ * reply. Guests can't ask (owner-only): their chips keep the /files probe.
+ */
+function hydratePathChips(root: HTMLElement, sessionId: string, live: () => boolean): void {
+  const chips = [...root.querySelectorAll<HTMLElement>("[data-tc-path]")];
+  const paths = [...new Set(chips.map((c) => c.dataset.tcFile!))].slice(0, 64);
+  if (paths.length === 0) return;
+  void statPaths(sessionId, paths).then((r) => {
+    if (!r || !live()) return;
+    const bases = { cwd: r.cwd, repoRoot: r.repoRoot, home: r.home };
+    for (const chip of chips) {
+      const entry = r.entries.find((e) => e.path === chip.dataset.tcFile);
+      if (!entry) continue;
+      const full = entry.absolutePath ?? entry.path;
+      const label = chip.querySelector(".md-chip-label");
+      if (label) label.textContent = displayPath(full, bases);
+      chip.dataset.full = full;
+      if (entry.dir) {
+        chip.dataset.dir = "";
+        const ico = chip.querySelector<HTMLElement>(".md-ico");
+        if (ico) render(<Icon name="folder" class="icon-xs" />, ico);
+      }
+      if (!entry.exists) markChipUnavailable(chip, "missing");
+      chip.title = entry.exists ? full : `${full}\n${fileUnavailableCopy("missing").label}`;
+    }
+  });
+}
+
+/** A file chip's menu: open in a new tab, copy its full path. (No "reveal": the folder is on another computer.) */
+interface ChipMenu {
+  x: number;
+  y: number;
+  path: string;
+  full: string;
+  openable: boolean;
+}
+
+/** Open a linked file's bytes in a new browser tab, or say why it can't be. */
+async function openFileInNewTab(sessionId: string, path: string): Promise<void> {
+  const { file, unavailable } = await fetchSessionFile(sessionId, path, storedAuth.value?.token ?? "");
+  if (!file) {
+    explainUnavailable(unavailable);
+    return;
+  }
+  const a = document.createElement("a");
+  a.href = file.url;
+  a.target = "_blank";
+  a.rel = "noopener noreferrer";
+  document.body.append(a);
+  a.click();
+  a.remove();
+}
+
+const ACTION_SELECTOR ="[data-tc-file],[data-tc-copy],[data-tc-reply],[data-tc-prompt],[data-tc-script],[data-tc-tab],[data-tc-task]";
 
 export function MarkdownBody({ sessionId, section }: { sessionId: string; section: ChatSection }) {
   const html = useMemo(() => renderMarkdown(section.content), [section.content]);
@@ -252,7 +323,11 @@ export function MarkdownBody({ sessionId, section }: { sessionId: string; sectio
     // File chips that can't be opened say so up front, not only once tapped.
     let live = true;
     const token = storedAuth.value?.token ?? "";
+    const owner = isOwner.value;
+    if (owner) hydratePathChips(root, sessionId, () => live);
     for (const chip of root.querySelectorAll<HTMLElement>("[data-tc-file]")) {
+      // The owner's path chips are checked by files.stat instead (folders included).
+      if (owner && chip.dataset.tcPath !== undefined) continue;
       void probeSessionFile(sessionId, chip.dataset.tcFile!, token).then((reason) => {
         if (live && reason) markChipUnavailable(chip, reason);
       });
@@ -281,7 +356,9 @@ export function MarkdownBody({ sessionId, section }: { sessionId: string; sectio
     e.preventDefault();
     const d = el.dataset;
     if (d.tcFile !== undefined) {
-      void openSessionFile(sessionId, d.tcFile, el);
+      if (d.dir !== undefined) showToast("Folders open on the computer running the session.");
+      else if (d.tcPath !== undefined && d.unavailable) explainUnavailable(d.unavailable as FileUnavailable);
+      else void openSessionFile(sessionId, d.tcFile, el);
     } else if (d.tcCopy !== undefined) {
       const code = el.closest(".md-code")?.querySelector("pre")?.textContent ?? "";
       void copyText(code, "Code copied.", "Couldn't copy on this device.");
@@ -316,13 +393,59 @@ export function MarkdownBody({ sessionId, section }: { sessionId: string; sectio
     }
   };
 
+  const [menu, setMenu] = useState<ChipMenu | null>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  useDismiss(menuRef, menu !== null, () => setMenu(null));
+  const onContextMenu = (e: MouseEvent) => {
+    const chip = (e.target as Element | null)?.closest<HTMLElement>("[data-tc-file]");
+    if (!chip || !ref.current?.contains(chip)) return;
+    e.preventDefault();
+    const d = chip.dataset;
+    const x = Math.min(e.clientX, window.innerWidth - 216);
+    const y = Math.min(e.clientY, window.innerHeight - 100);
+    setMenu({ x: Math.max(8, x), y: Math.max(8, y), path: d.tcFile!, full: d.full ?? d.tcFile!, openable: d.dir === undefined && !d.unavailable });
+  };
+
   return (
-    <div
-      ref={ref}
-      class={canDrive.value ? "md-body" : "md-body md-readonly"}
-      onClick={onClick}
-      dangerouslySetInnerHTML={{ __html: html }}
-    />
+    <>
+      <div
+        ref={ref}
+        class={canDrive.value ? "md-body" : "md-body md-readonly"}
+        onClick={onClick}
+        onContextMenu={onContextMenu}
+        dangerouslySetInnerHTML={{ __html: html }}
+      />
+      {menu && (
+        <div ref={menuRef} class="popover path-menu" role="menu" aria-label="File" style={{ left: `${menu.x}px`, top: `${menu.y}px` }}>
+          {menu.openable && (
+            <button
+              type="button"
+              class="menu-item"
+              role="menuitem"
+              onClick={() => {
+                setMenu(null);
+                void openFileInNewTab(sessionId, menu.path);
+              }}
+            >
+              <Icon name="file" class="icon-sm" />
+              <span>Open in new tab</span>
+            </button>
+          )}
+          <button
+            type="button"
+            class="menu-item"
+            role="menuitem"
+            onClick={() => {
+              setMenu(null);
+              void copyText(menu.full, "Path copied.");
+            }}
+          >
+            <Icon name="copy" class="icon-sm" />
+            <span>Copy path</span>
+          </button>
+        </div>
+      )}
+    </>
   );
 }
 
