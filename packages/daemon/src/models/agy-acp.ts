@@ -16,9 +16,11 @@ const TEACODE_AGY_AGENT_NAME = "teacode";
 const TEACODE_AGY_RESEARCHER_AGENT_NAME = "teacode-researcher";
 
 /**
- * Ensures the custom `teacode` AGY agent definition exists globally with all
- * built-in AGY tools disabled (`tools: []`), so AGY only uses our MCP `bash`
- * tool and never invokes default tools like `update_steps`.
+ * Ensures the custom `teacode` AGY agent definition exists globally with only
+ * AGY's built-in `read_file` enabled (plus our MCP `bash` tool), so AGY never
+ * invokes default tools like `update_steps`. `read_file` is how AGY sees
+ * images: it saves every image in a tool result to disk and only shows it to
+ * the model when that file is read.
  */
 export function ensureTeacodeAgyAgent(): string {
   const agentDir = join(homedir(), ".gemini", "config", "agents", TEACODE_AGY_AGENT_NAME);
@@ -26,8 +28,9 @@ export function ensureTeacodeAgyAgent(): string {
   const agentFile = join(agentDir, "agent.md");
   const content = `---
 name: ${TEACODE_AGY_AGENT_NAME}
-description: TeaCode minimal bash-only agent with default tools disabled.
-tools: []
+description: TeaCode minimal agent with default tools disabled except read_file.
+tools:
+  - read_file
 mainAgent: true
 subagent: false
 ---
@@ -40,7 +43,7 @@ ${AGY_STATIC_SYSTEM_PROMPT}
 
 /**
  * Ensures the custom `teacode-researcher` AGY agent definition exists globally
- * with only AGY's built-in `search_web` tool enabled (plus our MCP `bash` tool,
+ * with only AGY's built-in `search_web` and `read_file` tools enabled (plus our MCP `bash` tool,
  * which provides `tc web_fetch` via donsetch / native fetch).
  */
 export function ensureTeacodeResearcherAgyAgent(): string {
@@ -52,6 +55,7 @@ name: ${TEACODE_AGY_RESEARCHER_AGENT_NAME}
 description: TeaCode web researcher agent with built-in web search enabled.
 tools:
   - search_web
+  - read_file
 mainAgent: true
 subagent: false
 ---

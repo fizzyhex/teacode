@@ -61,7 +61,7 @@ export const AGY_STATIC_SYSTEM_PROMPT = `${STATIC_SYSTEM_PROMPT_BASE}
 
 ## Images
 
-Images the user attaches are included in their message itself: look at them there. Don't \`tc read\` an image to see it: this environment saves images in tool results to disk instead of showing them to you.
+Images the user attaches are included in their message itself: look at them there. Images in tool results (\`tc read\`, browser captures) are saved to disk and shown as \`[Resource offloaded to file:///…]\`: open that file with \`read_file\` to see the image. \`tc read\` reads text and images only: for any other file type (PDF, audio, video and so on), use \`read_file\`.
 `;
 
 /**
@@ -115,10 +115,23 @@ export function withFilePaths(text: string, files: { label: string; path: string
   for (const f of [...files].sort((a, b) => b.label.length - a.label.length)) {
     const token = `@${f.label}`;
     const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const re = new RegExp(`(^|\\s)${escaped}(?=$|[\\s,;:!?).])`, "g");
-    out = out.replace(re, (_m, lead: string) => `${lead}\`${f.path}\``);
+    // An optional `:12` / `:12-40` names lines (`:12-`, still being typed, is line 12).
+    const re = new RegExp(`(^|\\s)${escaped}(?::(\\d+)(?:-(\\d*))?)?(?=$|[\\s,;:!?).])`, "g");
+    out = out.replace(
+      re,
+      (_m, lead: string, from?: string, to?: string) => `${lead}\`${f.path}\`${lineRangeNote(from, to)}`,
+    );
   }
   return out;
+}
+
+/** ` (line 12)` or ` (lines 12-40)` for a mention's line suffix; empty without one. */
+function lineRangeNote(from?: string, to?: string): string {
+  const a = Number(from);
+  if (!from || !(a > 0)) return "";
+  const b = to ? Number(to) : a;
+  const [lo, hi] = b > 0 ? [Math.min(a, b), Math.max(a, b)] : [a, a];
+  return lo === hi ? ` (line ${lo})` : ` (lines ${lo}-${hi})`;
 }
 
 export const DELEGATE_HELP = `Usage: teacode delegate [--type <default|researcher>] [--model <id>] [--effort <none|low|medium|high|xhigh>] [--title <title>] [prompt]
