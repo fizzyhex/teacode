@@ -9,6 +9,7 @@ import {
   fetchSessionFile,
   fileUnavailableCopy,
   fileUnavailableFrom,
+  probeSessionFile,
   type FileUnavailable,
 } from "../src/lib/files.ts";
 
@@ -58,6 +59,18 @@ describe("files the daemon won't hand out", () => {
       }) as unknown as typeof fetch;
       expect(await fetchSessionFile("s1", "C:/x/notes.txt", "tok")).toEqual({ unavailable: "unreachable" });
       expect(await fetchSessionFile("s1", "C:/x/notes.txt", "")).toEqual({ unavailable: "missing" });
+
+      // A chip checks ahead with a HEAD, which carries the reason as a header.
+      const methods: string[] = [];
+      globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+        methods.push(init?.method ?? "GET");
+        return new Response(null, { status: 403, headers: { "X-Teacode-File-Refusal": "denied-name" } });
+      }) as unknown as typeof fetch;
+      expect(await probeSessionFile("s1", "C:/x/.env", "tok")).toBe("sensitive");
+      expect(await probeSessionFile("s1", "C:/x/.env", "tok")).toBe("sensitive");
+      expect(methods).toEqual(["HEAD"]); // Remembered for a while.
+      globalThis.fetch = (async () => new Response(null, { status: 200 })) as unknown as typeof fetch;
+      expect(await probeSessionFile("s1", "C:/x/fine.txt", "tok")).toBeNull();
     } finally {
       globalThis.fetch = realFetch;
       clearSessionFileCache();

@@ -478,6 +478,13 @@ describe("files a transcript links to", () => {
         expect(JSON.parse(body)).toEqual({ reason: "outside-workspace" });
         expect(body).not.toContain("elsewhere");
       }
+      // A HEAD (how the app checks a chip before it's tapped) gets the reason as a header.
+      const head = await fetch(`${base}/files/${a.id}/${ref(outNotes)}`, {
+        method: "HEAD",
+        headers: { Authorization: `Bearer ${guestA}` },
+      });
+      expect(head.status).toBe(403);
+      expect(head.headers.get("x-teacode-file-refusal")).toBe("outside-workspace");
       // A relative link that climbs out of the folder.
       const rel = await get(`/files/${a.id}/${fileRefId("../elsewhere/notes.txt")}`, guestA);
       expect(await reason(rel)).toBe("outside-workspace");

@@ -386,8 +386,11 @@ export type SessionFileRefusal =
   /** Over SESSION_FILE_MAX_BYTES. */
   | "too-large";
 
+/** Also sent as a header, so a HEAD request (which has no body) learns the reason too. */
+export const FILE_REFUSAL_HEADER = "X-Teacode-File-Refusal";
+
 function refuse(status: number, reason: SessionFileRefusal): Response {
-  return Response.json({ reason }, { status, headers: { "Cache-Control": "no-store" } });
+  return Response.json({ reason }, { status, headers: { "Cache-Control": "no-store", [FILE_REFUSAL_HEADER]: reason } });
 }
 
 /**

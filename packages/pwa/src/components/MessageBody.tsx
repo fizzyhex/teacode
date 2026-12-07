@@ -6,7 +6,7 @@ import { render, type ComponentChild } from "preact";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { parseColor, templateDefaultText, tokenizeUserText, cssColor } from "../lib/chips.ts";
 import { modelForMention, reasoningLabel, uniqueAliases, usableModels } from "../lib/composer.ts";
-import { fetchSessionFile, fileUnavailableCopy, type FileUnavailable } from "../lib/files.ts";
+import { fetchSessionFile, fileUnavailableCopy, probeSessionFile, type FileUnavailable } from "../lib/files.ts";
 import { isImagePath, renderMarkdown } from "../lib/markdown.ts";
 import type { ChatSection, FileRef, UserMessage } from "../lib/protocol.ts";
 import { canChat, canDrive, macros, models, rpc, sendChatMessage, showToast, storedAuth } from "../state/store.ts";
@@ -68,16 +68,19 @@ function explainUnavailable(reason: FileUnavailable): void {
 /**
  * Open a file the transcript links to: pictures, video and sound in a new
  * tab, anything else as a download. If the daemon won't hand it out (moved,
- * deleted, too big, a secret, outside a guest's reach), mark the chip and say why.
+ * deleted, too big, a secret, outside a guest's reach), mark the chip and say
+ * why. Resolves to the lasting reason it can't be opened, if any.
  */
-async function openSessionFile(sessionId: string, path: string, chip?: HTMLElement): Promise<void> {
+async function openSessionFile(sessionId: string, path: string, chip?: HTMLElement): Promise<FileUnavailable | null> {
   chip?.classList.add("is-busy");
   const { file, unavailable } = await fetchSessionFile(sessionId, path, storedAuth.value?.token ?? "");
   chip?.classList.remove("is-busy");
   if (!file) {
-    if (chip) markChipUnavailable(chip, unavailable);
     explainUnavailable(unavailable);
-    return;
+    // A dropped connection isn't the file's fault: leave the chip as it was.
+    if (unavailable === "unreachable") return null;
+    if (chip) markChipUnavailable(chip, unavailable);
+    return unavailable;
   }
   const a = document.createElement("a");
   a.href = file.url;
@@ -87,6 +90,7 @@ async function openSessionFile(sessionId: string, path: string, chip?: HTMLEleme
   document.body.append(a);
   a.click();
   a.remove();
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -101,19 +105,22 @@ export function FileUnavailableCard({ path, reason, alt }: { path: string; reaso
   const { label, detail } = fileUnavailableCopy(reason);
   const name = alt || fileBaseName(path);
   const blocked = reason === "outside-workspace" || reason === "sensitive" || reason === "link";
+  const [open, setOpen] = useState(false);
   return (
     <button
       type="button"
-      class="file-unavailable"
+      class={open ? "file-unavailable is-open" : "file-unavailable"}
       data-reason={reason}
-      title={detail}
-      aria-label={`${name}: ${label}. ${detail}`}
-      onClick={() => explainUnavailable(reason)}
+      title={open ? undefined : detail}
+      aria-expanded={open}
+      aria-label={`${name}: ${label}`}
+      onClick={() => setOpen(!open)}
     >
       <Icon name={blocked ? "shield-check" : "warning"} class="icon-xs" />
       <span class="file-unavailable-text">
         <span class="file-unavailable-name">{name}</span>
-        <span class="file-unavailable-reason">{label}</span>
+        <span class="file-unavailable-reason">{open ? label : `${label} · Tap for why`}</span>
+        {open && <span class="file-unavailable-detail">{detail}</span>}
       </span>
     </button>
   );
@@ -234,6 +241,14 @@ export function MarkdownBody({ sessionId, section }: { sessionId: string; sectio
         />,
       );
     }
+    // File chips that can't be opened say so up front, not only once tapped.
+    let live = true;
+    const token = storedAuth.value?.token ?? "";
+    for (const chip of root.querySelectorAll<HTMLElement>("[data-tc-file]")) {
+      void probeSessionFile(sessionId, chip.dataset.tcFile!, token).then((reason) => {
+        if (live && reason) markChipUnavailable(chip, reason);
+      });
+    }
     for (const el of root.querySelectorAll<HTMLElement>("[data-tc-svg]")) {
       mount(el, <InlineSvg code={el.dataset.tcSvg!} />);
     }
@@ -243,6 +258,7 @@ export function MarkdownBody({ sessionId, section }: { sessionId: string; sectio
       if (c) el.style.backgroundColor = cssColor(c);
     }
     return () => {
+      live = false;
       for (const el of mounted) render(null, el);
     };
   }, [html, sessionId]);
@@ -304,15 +320,30 @@ export function MarkdownBody({ sessionId, section }: { sessionId: string; sectio
 
 /** A file named in a sent message: tap opens it (or copies its path if it isn't available). */
 export function FileChip({ sessionId, file, suffix }: { sessionId: string; file: FileRef; suffix?: string }) {
+  const [unavailable, setUnavailable] = useState<FileUnavailable | null>(null);
+  const token = storedAuth.value?.token ?? "";
+  useEffect(() => {
+    let live = true;
+    setUnavailable(null);
+    void probeSessionFile(sessionId, file.path, token).then((reason) => live && setUnavailable(reason));
+    return () => {
+      live = false;
+    };
+  }, [sessionId, file.path, token]);
+  const label = file.label || fileBaseName(file.path);
   return (
     <button
       type="button"
-      class="tc-chip tc-chip-file"
-      title={file.path}
-      onClick={(e) => void openSessionFile(sessionId, file.path, e.currentTarget as HTMLElement)}
+      class={unavailable ? "tc-chip tc-chip-file is-unavailable" : "tc-chip tc-chip-file"}
+      data-unavailable={unavailable ?? undefined}
+      title={unavailable ? `${fileUnavailableCopy(unavailable).label}. Tap for why.` : file.path}
+      aria-label={unavailable ? `${label}: ${fileUnavailableCopy(unavailable).label}` : undefined}
+      onClick={(e) =>
+        void openSessionFile(sessionId, file.path, e.currentTarget as HTMLElement).then((reason) => setUnavailable(reason))
+      }
     >
       <Icon name={isImagePath(file.path) ? "image" : "file"} class="icon-xs" />
-      <span>{file.label || fileBaseName(file.path)}</span>
+      <span>{label}</span>
       {suffix && <span class="tc-chip-suffix">{suffix}</span>}
     </button>
   );

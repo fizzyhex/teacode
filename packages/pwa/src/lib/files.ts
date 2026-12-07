@@ -130,8 +130,33 @@ export function fetchSessionFile(sessionId: string, rawPath: string, token: stri
   return p;
 }
 
+/** The daemon's refusal header (see serveSessionFile): the reason, for a HEAD that has no body. */
+const REFUSAL_HEADER = "X-Teacode-File-Refusal";
+
+/** Probes are remembered briefly, so a re-render doesn't ask again. */
+const PROBE_TTL_MS = 30_000;
+const probes = new Map<string, { at: number; result: Promise<FileUnavailable | null> }>();
+
+/**
+ * Whether a linked file can be opened, without fetching it (a HEAD): null if
+ * it can (or the answer is unknown), otherwise why not. Lets a file chip show
+ * it's unavailable before anyone taps it.
+ */
+export function probeSessionFile(sessionId: string, rawPath: string, token: string): Promise<FileUnavailable | null> {
+  const url = sessionFileUrl(sessionId, rawPath);
+  if (!url || !token || cache.has(url)) return Promise.resolve(null);
+  const hit = probes.get(url);
+  if (hit && Date.now() - hit.at < PROBE_TTL_MS) return hit.result;
+  const result = fetch(url, { method: "HEAD", headers: { Authorization: `Bearer ${token}` } })
+    .then((res) => (res.ok ? null : fileUnavailableFrom(res.status, { reason: res.headers.get(REFUSAL_HEADER) })))
+    .catch(() => null);
+  probes.set(url, { at: Date.now(), result });
+  return result;
+}
+
 export function clearSessionFileCache(): void {
   for (const f of cache.values()) URL.revokeObjectURL(f.url);
   cache.clear();
   inflight.clear();
+  probes.clear();
 }
