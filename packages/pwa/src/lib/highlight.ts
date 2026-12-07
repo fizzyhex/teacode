@@ -72,9 +72,60 @@ interface LangSpec {
   macros?: boolean;
   /** `"key":` object keys (JSON). */
   jsonKeys?: boolean;
+  /** Keywords match in any case (SQL); the sets hold lowercase words. */
+  caseInsensitive?: boolean;
+  /** From languages.json `fallback`: no type/property guessing, as on the desktop. */
+  fromJson?: boolean;
 }
 
 const words = (s: string) => new Set(s.split(/\s+/).filter(Boolean));
+
+interface FallbackJson {
+  keywords?: string;
+  constants?: string;
+  types?: string;
+  lineComment?: string;
+  blockComment?: boolean;
+  quotes?: string;
+  caseInsensitive?: boolean;
+  backslashEscapes?: boolean;
+}
+
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * languages.json `fallback` as a LangSpec: the keyword tokeniser for a
+ * language without a desktop grammar (crates/teacode-ui/src/highlight.rs
+ * `fallback_lines` reads the same entry).
+ */
+function specFromJson(f: FallbackJson): LangSpec {
+  const ci = !!f.caseInsensitive;
+  const set = (s?: string) => words(ci ? (s ?? "").toLowerCase() : (s ?? ""));
+  const quotes = [...(f.quotes ?? "")].map((q) => {
+    const e = escapeRe(q);
+    // Unterminated: to the end, as the desktop does.
+    return f.backslashEscapes === false ? `${e}[^${e}]*(?:${e}|$)` : `${e}(?:\\\\[\\s\\S]|[^${e}\\\\])*(?:${e}|$)`;
+  });
+  return {
+    keywords: set(f.keywords),
+    constants: set(f.constants),
+    types: set(f.types),
+    lineComment: f.lineComment ? new RegExp(`${escapeRe(f.lineComment)}[^\\n]*`, "y") : undefined,
+    blockComment: !!f.blockComment,
+    strings: new RegExp(quotes.join("|") || "(?!)", "y"),
+    caseInsensitive: ci,
+    fromJson: true,
+  };
+}
+
+const JSON_SPECS = new Map<string, LangSpec>();
+function jsonSpec(lang: string): LangSpec | null {
+  const entry = (LANGUAGES.languages as Record<string, { fallback?: FallbackJson }>)[lang];
+  if (!entry?.fallback) return null;
+  let spec = JSON_SPECS.get(lang);
+  if (!spec) JSON_SPECS.set(lang, (spec = specFromJson(entry.fallback)));
+  return spec;
+}
 
 const RUST: LangSpec = {
   keywords: words(
@@ -120,7 +171,8 @@ const JSON_SPEC: LangSpec = {
 };
 
 function specFor(lang: string): LangSpec | null {
-  switch (canonicalLang(lang)) {
+  const name = canonicalLang(lang);
+  switch (name) {
     case "rust":
       return RUST;
     case "typescript":
@@ -132,7 +184,7 @@ function specFor(lang: string): LangSpec | null {
     case "json":
       return JSON_SPEC;
     default:
-      return null;
+      return name ? jsonSpec(name) : null;
   }
 }
 
@@ -206,11 +258,13 @@ export function tokenize(lang: string, code: string): Array<[HlKind | null, stri
     if ((m = at(ident, i)) && (i === 0 || !/[\w$]/.test(code[i - 1]!))) {
       const next = code.slice(i + m.length).match(/^\s*(\(|!\()/);
       let kind: HlKind | null = null;
-      if (spec.keywords.has(m)) kind = "keyword";
-      else if (spec.constants.has(m)) kind = "number";
-      else if (spec.types?.has(m)) kind = "type";
+      const key = spec.caseInsensitive ? m.toLowerCase() : m;
+      if (spec.keywords.has(key)) kind = "keyword";
+      else if (spec.constants.has(key)) kind = "number";
+      else if (spec.types?.has(key)) kind = "type";
       else if (spec.macros && code[i + m.length] === "!") kind = "function";
       else if (next && (next[1] === "(" || spec.macros)) kind = "function";
+      else if (spec.fromJson) kind = null;
       else if (spec !== BASH && /^[A-Z][A-Za-z0-9]*[a-z][A-Za-z0-9]*$/.test(m)) kind = "type";
       else if (spec !== BASH && i > 0 && code[i - 1] === "." ) kind = "property";
       push(kind, m);
