@@ -45,7 +45,8 @@ use crate::prompt_link::{default_text, find_colors, insert_swatches, Rgba8};
 use crate::protocol::{
     AuthorKind, BrowserTabInfo, CacheStats, ChatSection, DaemonEvent, GitStatus, MacroInfo,
     MediaAttachment, MediaKind, Mention, ModelInfo, Principal, ReasoningLevel, ScheduleTrigger,
-    ScheduledMessage, SessionDetail, SessionSummary, SubagentDetail, ToolRunInfo, TurnInfo,
+    ScheduledMessage, SessionDetail, SessionSummary, SubagentDetail, ToolRunInfo, ToolRunStatus,
+    TurnInfo,
     UsageLimit, UserMessage,
 };
 use crate::rpc::{DaemonClient, RpcInbox};
@@ -585,6 +586,13 @@ fn icon_item(icon: Icon, label: impl Into<SharedString>, hint: Option<&'static s
     MenuEntry::Item { icon: Some(icon), label: label.into(), hint, action, disabled: false, danger: false }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuOwner {
+    NewTab,
+    ComposerPlus,
+    Layout,
+}
+
 #[derive(Clone)]
 pub(crate) struct ContextMenu {
     opened_at: Instant,
@@ -592,7 +600,7 @@ pub(crate) struct ContextMenu {
     entries: Vec<MenuEntry>,
     highlighted: Option<usize>,
     input: Option<Entity<TextInput>>,
-    is_new_tab: bool,
+    owner: Option<MenuOwner>,
 }
 
 #[derive(Clone)]
@@ -2095,10 +2103,11 @@ impl TeaCodeApp {
             DaemonEvent::ToolStarted { session_id, tool, subagent_id }
             | DaemonEvent::ToolFinished { session_id, tool, subagent_id } => {
                 let tid = tool.id.clone();
-                let exited = if matches!(tool.status.as_str(), "completed" | "failed" | "interrupted") {
-                    Some(tool.exit_code.unwrap_or(if tool.status == "failed" { 1 } else { 0 }))
-                } else {
-                    None
+                let exited = match tool.status {
+                    ToolRunStatus::Completed => Some(tool.exit_code.unwrap_or(0)),
+                    ToolRunStatus::Failed => Some(tool.exit_code.unwrap_or(1)),
+                    ToolRunStatus::Interrupted => Some(tool.exit_code.unwrap_or(0)),
+                    ToolRunStatus::Running | ToolRunStatus::Backgrounded => None,
                 };
                 if let Some(term) = self.terminals.iter_mut().find(|t| t.id == tid) {
                     term.title = tool.title.clone();
@@ -2120,6 +2129,21 @@ impl TeaCodeApp {
                         *existing = tool;
                     } else {
                         detail.tools.push(tool);
+                    }
+                }
+            }
+            DaemonEvent::ToolBackgrounded { session_id, tool_id, log_path, subagent_id } => {
+                if let Some(detail) = details_mut!(self).get_mut(&session_id) {
+                    let tools = if let Some(sub_id) = subagent_id.as_deref() {
+                        detail.subagents.iter_mut().find(|s| s.id == sub_id).map(|s| &mut s.tools)
+                    } else {
+                        Some(&mut detail.tools)
+                    };
+                    if let Some(tools) = tools {
+                        if let Some(existing) = tools.iter_mut().find(|t| t.id == tool_id) {
+                            existing.status = ToolRunStatus::Backgrounded;
+                            existing.log_path = Some(log_path);
+                        }
                     }
                 }
             }
@@ -3522,7 +3546,13 @@ impl TeaCodeApp {
 
     fn open_menu(&mut self, position: Point<Pixels>, entries: Vec<MenuEntry>, input: Option<Entity<TextInput>>, cx: &mut Context<Self>) {
         self.picker = None;
-        self.context_menu = Some(ContextMenu { opened_at: Instant::now(), position, entries, highlighted: None, input, is_new_tab: false });
+        self.context_menu = Some(ContextMenu { opened_at: Instant::now(), position, entries, highlighted: None, input, owner: None });
+        cx.notify();
+    }
+
+    fn open_menu_for(&mut self, owner: MenuOwner, position: Point<Pixels>, entries: Vec<MenuEntry>, cx: &mut Context<Self>) {
+        self.picker = None;
+        self.context_menu = Some(ContextMenu { opened_at: Instant::now(), position, entries, highlighted: None, input: None, owner: Some(owner) });
         cx.notify();
     }
 
@@ -3541,7 +3571,7 @@ impl TeaCodeApp {
             entries,
             highlighted: None,
             input: None,
-            is_new_tab: true,
+            owner: Some(MenuOwner::NewTab),
         });
         cx.notify();
     }
@@ -7877,29 +7907,27 @@ impl TeaCodeApp {
     ) -> AnyElement {
         let tid = t.id.clone();
         let s_id = session_id.to_string();
-        let running = matches!(t.status.as_str(), "running" | "backgrounded");
-        let failed = matches!(t.status.as_str(), "failed" | "interrupted");
-        let accent = if running {
-            colors::ACCENT_AMBER()
-        } else if failed {
-            colors::ACCENT_RED()
-        } else {
-            colors::ACCENT_GREEN()
+        let accent = match t.status {
+            ToolRunStatus::Running => colors::ACCENT_AMBER(),
+            ToolRunStatus::Backgrounded => colors::ACCENT_BLUE(),
+            ToolRunStatus::Interrupted => colors::TEXT_SECONDARY(),
+            ToolRunStatus::Failed => colors::ACCENT_RED(),
+            ToolRunStatus::Completed => colors::ACCENT_GREEN(),
+        };
+        let border_color = match t.status {
+            ToolRunStatus::Running => tint(colors::ACCENT_AMBER(), 0.35),
+            ToolRunStatus::Backgrounded => tint(colors::ACCENT_BLUE(), 0.25),
+            ToolRunStatus::Interrupted | ToolRunStatus::Failed | ToolRunStatus::Completed => {
+                colors::BORDER_SUBTLE()
+            }
         };
         let is_skill = Self::is_skill_tool(t);
         let kind_icon = if is_skill { Icon::BookOpen } else { Self::tool_icon(&t.tool) };
-        let status_label = match t.exit_code {
-            Some(c) if !running && c != 0 => format!("exit {c}"),
-            Some(0) if !running && matches!(t.tool.as_str(), "read" | "edit" | "write" | "notify" | "user_send" | "skill") => {
-                t.line_range
-                    .clone()
-                    .or_else(|| t.detail.clone())
-                    .unwrap_or_else(|| "done".to_string())
-            }
-            Some(c) if !running => format!("exit {c}"),
-            _ => t.status.clone(),
-        };
-        let live_output = if t.diff.is_some() || !children.is_empty() {
+        let status_label = tool_status_label(t);
+        let live_output = if t.diff.is_some()
+            || !children.is_empty()
+            || matches!(t.status, ToolRunStatus::Interrupted | ToolRunStatus::Backgrounded)
+        {
             None
         } else {
             self.live_sessions
@@ -7948,7 +7976,7 @@ impl TeaCodeApp {
             .rounded(px(9.0))
             .bg(colors::BG_SURFACE())
             .border_1()
-            .border_color(if running { tint(colors::ACCENT_AMBER(), 0.35) } else { colors::BORDER_SUBTLE() })
+            .border_color(border_color)
             .hover(|s| s.bg(colors::BG_ELEVATED()).border_color(colors::BORDER_STRONG()))
             .cursor_pointer()
             .flex()
@@ -8007,18 +8035,23 @@ impl TeaCodeApp {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(if running && is_skill {
-                        flipbook_book_icon(
+                    .child(match t.status {
+                        ToolRunStatus::Running if is_skill => flipbook_book_icon(
                             SharedString::from(format!("tc-book-{}", t.id)),
                             14.0,
                             accent,
-                        )
-                    } else if running {
-                        pulse_dot(SharedString::from(format!("tc-p-{}", t.id)), accent).into_any_element()
-                    } else if failed {
-                        icon(Icon::X, 12.0, accent).into_any_element()
-                    } else {
-                        icon(kind_icon, 13.0, accent).into_any_element()
+                        ),
+                        ToolRunStatus::Running => {
+                            pulse_dot(SharedString::from(format!("tc-p-{}", t.id)), accent).into_any_element()
+                        }
+                        ToolRunStatus::Backgrounded => {
+                            icon(Icon::Stack, 12.5, colors::ACCENT_BLUE()).into_any_element()
+                        }
+                        ToolRunStatus::Interrupted => {
+                            icon(Icon::Pause, 12.0, colors::TEXT_MUTED()).into_any_element()
+                        }
+                        ToolRunStatus::Failed => icon(Icon::X, 12.0, accent).into_any_element(),
+                        ToolRunStatus::Completed => icon(kind_icon, 13.0, accent).into_any_element(),
                     })
                     .child(pill(t.tool.clone(), colors::ACCENT_BLUE()))
                     .child(
@@ -8069,25 +8102,31 @@ impl TeaCodeApp {
                     .flex_col()
                     .gap(px(4.0));
                 for child in children {
-                    let c_running = matches!(child.status.as_str(), "running" | "backgrounded");
-                    let c_failed = matches!(child.status.as_str(), "failed" | "interrupted");
-                    let c_accent = if c_running {
-                        colors::ACCENT_AMBER()
-                    } else if c_failed {
-                        colors::ACCENT_RED()
-                    } else {
-                        colors::ACCENT_GREEN()
+                    let c_accent = match child.status {
+                        ToolRunStatus::Running => colors::ACCENT_AMBER(),
+                        ToolRunStatus::Backgrounded => colors::ACCENT_BLUE(),
+                        ToolRunStatus::Interrupted => colors::TEXT_SECONDARY(),
+                        ToolRunStatus::Failed => colors::ACCENT_RED(),
+                        ToolRunStatus::Completed => colors::ACCENT_GREEN(),
                     };
                     let c_is_skill = Self::is_skill_tool(child);
                     let c_icon = if c_is_skill { Icon::BookOpen } else { Self::tool_icon(&child.tool) };
-                    let c_icon_el: AnyElement = if c_running && c_is_skill {
-                        flipbook_book_icon(
+                    let c_icon_el: AnyElement = match child.status {
+                        ToolRunStatus::Running if c_is_skill => flipbook_book_icon(
                             SharedString::from(format!("tc-sub-book-{}", child.id)),
                             13.0,
                             c_accent,
-                        )
-                    } else {
-                        icon(c_icon, 12.0, c_accent).into_any_element()
+                        ),
+                        ToolRunStatus::Backgrounded => {
+                            icon(Icon::Stack, 12.0, colors::ACCENT_BLUE()).into_any_element()
+                        }
+                        ToolRunStatus::Interrupted => {
+                            icon(Icon::Pause, 11.5, colors::TEXT_MUTED()).into_any_element()
+                        }
+                        ToolRunStatus::Failed => icon(Icon::X, 11.5, c_accent).into_any_element(),
+                        ToolRunStatus::Running | ToolRunStatus::Completed => {
+                            icon(c_icon, 12.0, c_accent).into_any_element()
+                        }
                     };
                     let c_label = child.path.as_deref().unwrap_or(&child.title).to_string();
                     let c_diff_counts = match (child.added_lines, child.removed_lines) {
@@ -8136,11 +8175,15 @@ impl TeaCodeApp {
                                     )
                                 })
                                 .when(c_diff_counts.is_none(), |r| {
-                                    let meta = child
-                                        .line_range
-                                        .clone()
-                                        .or_else(|| child.detail.clone())
-                                        .unwrap_or_else(|| child.status.clone());
+                                    let meta = match child.status {
+                                        ToolRunStatus::Interrupted => "Stopped".to_string(),
+                                        ToolRunStatus::Backgrounded => "Background".to_string(),
+                                        _ => child
+                                            .line_range
+                                            .clone()
+                                            .or_else(|| child.detail.clone())
+                                            .unwrap_or_else(|| tool_status_label(child)),
+                                    };
                                     r.child(pill(meta, c_accent))
                                 }),
                         );
@@ -8188,7 +8231,7 @@ impl TeaCodeApp {
                     .map(|n| n.to_string_lossy().to_string())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| tool.title.clone());
-                let running = matches!(tool.status.as_str(), "running" | "backgrounded");
+                let running = tool.status == ToolRunStatus::Running;
                 let path_for_click = path.clone();
                 let title_for_click = file_name.clone();
                 let tid_for_click = tool.id.clone();
@@ -8743,7 +8786,7 @@ impl TeaCodeApp {
                             .text_color(colors::TEXT_SECONDARY())
                             .cursor_pointer()
                             .hover(|s| s.text_color(colors::TEXT_PRIMARY()))
-                            .tooltip(tooltip("Models", Some("@")))
+                            .when(self.picker.is_none(), |d| d.tooltip(tooltip("Models", Some("@"))))
                             .on_click(cx.listener(|this, _ev, window, cx| this.begin_mention(window, cx)))
                             .child(
                                 div()
@@ -8819,7 +8862,7 @@ impl TeaCodeApp {
 
     fn render_top_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let streaming = self.is_active_streaming();
-        let new_tab_open = self.context_menu.as_ref().map(|m| m.is_new_tab).unwrap_or(false);
+        let new_tab_open = self.context_menu.as_ref().is_some_and(|m| m.owner == Some(MenuOwner::NewTab));
         let has_status_pills = streaming || self.last_cache_stats.is_some() || self.status_error.is_some();
         let active_sid = self.active_session_id.clone().unwrap_or_default();
         let session_busy = !active_sid.is_empty() && self.session_is_busy(&active_sid);
@@ -9254,12 +9297,12 @@ impl TeaCodeApp {
                                     cx,
                                 );
                             }))
-                            .tooltip(tooltip("New tab", None))
+                            .when(!new_tab_open, |d| d.tooltip(tooltip("New tab", None)))
                             .on_click(cx.listener(|this, ev: &ClickEvent, _w, cx| {
                                 if std::mem::take(&mut this.suppress_new_tab_click) {
                                     return;
                                 }
-                                if this.context_menu.as_ref().map(|m| m.is_new_tab).unwrap_or(false) {
+                                if this.context_menu.as_ref().is_some_and(|m| m.owner == Some(MenuOwner::NewTab)) {
                                     this.context_menu = None;
                                     cx.notify();
                                     return;
@@ -9740,6 +9783,10 @@ impl TeaCodeApp {
                     .when(!mentions.is_empty(), |d| {
                         d.child(div().flex().flex_wrap().gap(px(6.)).px(px(2.)).children(mentions.iter().map(|m| {
                             let alias = m.agent.clone();
+                            let editing_this = matches!(
+                                self.picker.as_ref().map(|p| &p.mode),
+                                Some(PickerMode::Edit { alias: a, .. }) if a.eq_ignore_ascii_case(&m.agent)
+                            );
                             div()
                                 .id(SharedString::from(format!("mchip-{}", m.agent)))
                                 .flex()
@@ -9754,7 +9801,7 @@ impl TeaCodeApp {
                                 .hover(|s| s.border_color(colors::ACCENT_BLUE()))
                                 .cursor_pointer()
                                 .text_size(px(11.5))
-                                .tooltip(tooltip("Change model or reasoning", None))
+                                .when(!editing_this, |d| d.tooltip(tooltip("Change model or reasoning", None)))
                                 .on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
                                     let p = ev.position();
                                     this.open_mention_editor(alias.clone(), point(p.x, p.y - px(10.)), cx);
@@ -9781,9 +9828,14 @@ impl TeaCodeApp {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .child(
+                            .child({
+                                let plus_open = self
+                                    .context_menu
+                                    .as_ref()
+                                    .is_some_and(|m| m.owner == Some(MenuOwner::ComposerPlus))
+                                    || self.schedule_popover.is_some();
                                 toolbar_icon_button("composer-plus-btn", Icon::Plus, None)
-                                    .tooltip(tooltip("Attach or schedule", None))
+                                    .when(!plus_open, |d| d.tooltip(tooltip("Attach or schedule", None)))
                                     .on_click(cx.listener(|this, ev: &ClickEvent, _w, cx| {
                                         let pos = ev.position();
                                         let entries = vec![
@@ -9800,13 +9852,13 @@ impl TeaCodeApp {
                                                 MenuAction::OpenSchedulePopover(pos),
                                             ),
                                         ];
-                                        this.open_menu(pos, entries, None, cx);
+                                        this.open_menu_for(MenuOwner::ComposerPlus, pos, entries, cx);
                                         cx.stop_propagation();
-                                    })),
-                            )
+                                    }))
+                            })
                             .child(
                                 toolbar_icon_button("at-btn", Icon::At, None)
-                                    .tooltip(tooltip("Mention model", Some("@")))
+                                    .when(self.picker.is_none(), |d| d.tooltip(tooltip("Mention model", Some("@"))))
                                     .on_click(cx.listener(|this, _ev, window, cx| this.begin_mention(window, cx))),
                             )
                             .child({
@@ -9845,7 +9897,7 @@ impl TeaCodeApp {
                                             .hover(|s| s.text_color(colors::TEXT_PRIMARY()))
                                             .text_size(px(12.0))
                                             .text_color(if has_cwd { colors::TEXT_PRIMARY() } else { colors::TEXT_SECONDARY() })
-                                            .tooltip(tooltip(cwd_tooltip, None))
+                                            .when(!picker_open, |d| d.tooltip(tooltip(cwd_tooltip, None)))
                                             .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
                                                 if this.cwd_picker.is_some() {
                                                     this.cwd_picker = None;
@@ -10876,7 +10928,7 @@ impl TeaCodeApp {
                             .child(rim_light(0.09))
                             .when(live, |d| d.on_mouse_down_out(cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
                                 if let Some(m) = this.context_menu.take() {
-                                    if m.is_new_tab
+                                    if m.owner == Some(MenuOwner::NewTab)
                                         && ev.position.y <= px(42.)
                                         && (ev.position.x - (m.position.x + px(16.))).abs() <= px(28.)
                                     {
@@ -12750,6 +12802,34 @@ fn agent_avatar(agent: &str) -> impl IntoElement {
         .child(agent.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default())
 }
 
+fn tool_status_label(t: &ToolRunInfo) -> String {
+    match t.status {
+        ToolRunStatus::Running => "running".to_string(),
+        ToolRunStatus::Backgrounded => "Background".to_string(),
+        ToolRunStatus::Interrupted => "Stopped".to_string(),
+        ToolRunStatus::Failed => match t.exit_code {
+            Some(c) if c != 0 => format!("exit {c}"),
+            _ => "failed".to_string(),
+        },
+        ToolRunStatus::Completed => match t.exit_code {
+            Some(c) if c != 0 => format!("exit {c}"),
+            Some(0)
+                if matches!(
+                    t.tool.as_str(),
+                    "read" | "edit" | "write" | "notify" | "user_send" | "skill"
+                ) =>
+            {
+                t.line_range
+                    .clone()
+                    .or_else(|| t.detail.clone())
+                    .unwrap_or_else(|| "done".to_string())
+            }
+            Some(c) => format!("exit {c}"),
+            None => "completed".to_string(),
+        },
+    }
+}
+
 fn pill(text: String, color: Rgba) -> impl IntoElement {
     div()
         .flex_shrink_0()
@@ -12950,7 +13030,7 @@ mod tests {
             session_id: "s1".into(),
             tool: "read_file".into(),
             title: "Read diagram".into(),
-            status: "completed".into(),
+            status: ToolRunStatus::Completed,
             command: None,
             log_path: None,
             image_path: Some("assets/diagram.png".into()),
@@ -13020,5 +13100,44 @@ mod tests {
             let rel_sub = resolve_markdown_media_path("./spinning-cube.svg", Some("~/work")).unwrap();
             assert_eq!(rel_sub, home.join("work").join("spinning-cube.svg"));
         }
+    }
+
+    #[test]
+    fn tool_status_labels_and_deserialization() {
+        let interrupted: ToolRunInfo = serde_json::from_value(serde_json::json!({
+            "id": "t-int",
+            "sessionId": "s1",
+            "tool": "bash",
+            "title": "Run tests",
+            "status": "interrupted",
+            "startedAt": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        assert_eq!(interrupted.status, ToolRunStatus::Interrupted);
+        assert_eq!(tool_status_label(&interrupted), "Stopped");
+
+        let interrupted_with_code = ToolRunInfo { exit_code: Some(1), ..interrupted.clone() };
+        assert_eq!(tool_status_label(&interrupted_with_code), "Stopped");
+
+        let backgrounded = ToolRunInfo {
+            status: ToolRunStatus::Backgrounded,
+            exit_code: None,
+            ..interrupted.clone()
+        };
+        assert_eq!(tool_status_label(&backgrounded), "Background");
+
+        let failed = ToolRunInfo {
+            status: ToolRunStatus::Failed,
+            exit_code: Some(1),
+            ..interrupted.clone()
+        };
+        assert_eq!(tool_status_label(&failed), "exit 1");
+
+        let running = ToolRunInfo {
+            status: ToolRunStatus::Running,
+            exit_code: None,
+            ..interrupted
+        };
+        assert_eq!(tool_status_label(&running), "running");
     }
 }

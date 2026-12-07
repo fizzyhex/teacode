@@ -228,6 +228,16 @@ pub struct ChatSection {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ToolRunStatus {
+    Running,
+    Backgrounded,
+    Completed,
+    Failed,
+    Interrupted,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolRunInfo {
@@ -235,7 +245,7 @@ pub struct ToolRunInfo {
     pub session_id: String,
     pub tool: String,
     pub title: String,
-    pub status: String,
+    pub status: ToolRunStatus,
     pub command: Option<String>,
     pub log_path: Option<String>,
     #[serde(default)]

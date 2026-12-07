@@ -170,7 +170,7 @@ impl TeaCodeApp {
                 .cursor_pointer()
                 .when(active, |d| d.bg(colors::BG_ACTIVE()))
                 .hover(|s| s.bg(colors::BG_HOVER()))
-                .tooltip(tooltip(tip, None))
+                .when(!active, |d| d.tooltip(tooltip(tip, None)))
                 .on_click(cx.listener(|this, _ev, _w, cx| {
                     if this.remote_ui.open {
                         this.close_remote_sheet(cx);
@@ -235,7 +235,7 @@ impl TeaCodeApp {
                 .cursor_pointer()
                 .when(active, |d| d.bg(colors::BG_ACTIVE()))
                 .hover(|s| s.bg(colors::BG_HOVER()))
-                .tooltip(tooltip(tip, None))
+                .when(!active, |d| d.tooltip(tooltip(tip, None)))
                 .on_click(cx.listener(|this, _ev, _w, cx| {
                     if this.devices_ui.open {
                         this.close_devices_sheet(cx);
@@ -262,6 +262,10 @@ impl TeaCodeApp {
     /// is always visible at a glance. Click for layout actions.
     pub(super) fn render_layout_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let split = self.current_tiling().is_some_and(|t| t.layout.is_split());
+        let layout_open = self
+            .context_menu
+            .as_ref()
+            .is_some_and(|m| m.owner == Some(MenuOwner::Layout));
         div()
             .id("layout-btn")
             .h(px(28.0))
@@ -274,10 +278,12 @@ impl TeaCodeApp {
             .cursor_pointer()
             .when(split, |d| d.bg(tint(colors::ACCENT_LEAF(), 0.06)))
             .hover(|s| s.bg(colors::BG_HOVER()))
-            .tooltip(tooltip(
-                if split { "Layout — drag tabs to rearrange" } else { "Layout — drag a tab into the window to split" },
-                Some("Ctrl+\\"),
-            ))
+            .when(!layout_open, |d| {
+                d.tooltip(tooltip(
+                    if split { "Layout — drag tabs to rearrange" } else { "Layout — drag a tab into the window to split" },
+                    Some("Ctrl+\\"),
+                ))
+            })
             .on_click(cx.listener(|this, ev: &ClickEvent, _w, cx| {
                 let split = this.current_tiling().is_some_and(|t| t.layout.is_split());
                 let entries = vec![
@@ -300,7 +306,7 @@ impl TeaCodeApp {
                     ),
                 ];
                 let p = ev.position();
-                this.open_menu(point(p.x - px(150.0), px(TITLE_BAR_H + 2.0)), entries, None, cx);
+                this.open_menu_for(MenuOwner::Layout, point(p.x - px(150.0), px(TITLE_BAR_H + 2.0)), entries, cx);
             }))
             .child(self.layout_minimap(18.0, 13.0))
     }
