@@ -7,6 +7,7 @@ import {
   createSession,
   hostName,
   isOwner,
+  isSessionAcknowledged,
   isSessionUnread,
   linkedPeers,
   models,
@@ -25,6 +26,7 @@ import { InstallButton } from "./InstallButton.tsx";
 import { NotificationButton } from "./NotificationButton.tsx";
 import { SessionStatusCluster } from "./SessionStatusCluster.tsx";
 import { useConfirmTap } from "./useConfirmTap.ts";
+import { useDismiss } from "./useDismiss.ts";
 
 const LONG_PRESS_MS = 450;
 const POPOVER_TTL_MS = 3000;
@@ -32,6 +34,9 @@ const POPOVER_TTL_MS = 3000;
 export function SessionsList({ compact = false }: { compact?: boolean }) {
   const [query, setQuery] = useState("");
   const [deviceFilter, setDeviceFilter] = useState<string | null>(null);
+  const [filterOpen, setFilterOpen] = useState(false);
+  const filterRef = useRef<HTMLDivElement | null>(null);
+  useDismiss(filterRef, filterOpen, () => setFilterOpen(false));
   const [forgetArmed, forgetTap] = useConfirmTap(signOut);
   const [detailPopover, setDetailPopover] = useState<{ id: string; text: string } | null>(null);
   const pressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -100,10 +105,22 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
     }
   }
   const hasPeers = filterDevices.length > 0;
+  // A device that went away (unlinked, its sessions gone) drops the filter back to All.
+  const activeFilter =
+    deviceFilter === null || deviceFilter === "__local__" || filterDevices.some((d) => d.id === deviceFilter)
+      ? deviceFilter
+      : null;
+  const filterChoices: Array<{ id: string | null; name: string; link: boolean }> = [
+    { id: null, name: "All", link: false },
+    { id: "__local__", name: "Local", link: false },
+    ...filterDevices.map((d) => ({ id: d.id, name: d.name, link: true })),
+  ];
+  const filterLabel =
+    activeFilter === null ? "Sessions" : (filterChoices.find((c) => c.id === activeFilter)?.name ?? "Sessions");
   const byDevice = sessions.value.filter((s) => {
-    if (deviceFilter === null) return true;
-    if (deviceFilter === "__local__") return !s.device;
-    return s.device?.id === deviceFilter;
+    if (activeFilter === null) return true;
+    if (activeFilter === "__local__") return !s.device;
+    return s.device?.id === activeFilter;
   });
   const filtered = q
     ? byDevice.filter(
@@ -165,38 +182,44 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
       )}
 
       {hasPeers && (
-        <div class="device-filter-bar" role="tablist" aria-label="Filter sessions by device">
+        // Sessions come from more than one device: the header picks which.
+        <div class="sessions-header" ref={filterRef}>
           <button
             type="button"
-            role="tab"
-            aria-selected={deviceFilter === null}
-            class={deviceFilter === null ? "device-filter-chip device-filter-chip-active" : "device-filter-chip"}
-            onClick={() => setDeviceFilter(null)}
+            class={activeFilter === null ? "sessions-header-btn" : "sessions-header-btn sessions-header-btn-filtered"}
+            aria-haspopup="menu"
+            aria-expanded={filterOpen}
+            onClick={() => setFilterOpen((o) => !o)}
           >
-            All
+            <span>{filterLabel}</span>
+            <Icon name="caret-down" class="icon-2xs" />
           </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={deviceFilter === "__local__"}
-            class={deviceFilter === "__local__" ? "device-filter-chip device-filter-chip-active" : "device-filter-chip"}
-            onClick={() => setDeviceFilter("__local__")}
-          >
-            Local
-          </button>
-          {filterDevices.map((d) => (
-            <button
-              key={d.id}
-              type="button"
-              role="tab"
-              aria-selected={deviceFilter === d.id}
-              class={deviceFilter === d.id ? "device-filter-chip device-filter-chip-active" : "device-filter-chip"}
-              onClick={() => setDeviceFilter(d.id)}
-            >
-              <Icon name="link" class="icon-2xs" />
-              <span>{d.name}</span>
-            </button>
-          ))}
+          {filtered.length > 0 && <span class="sessions-header-count">{filtered.length}</span>}
+          {filterOpen && (
+            <div class="popover sessions-filter-menu" role="menu" aria-label="Show sessions from">
+              {filterChoices.map((c) => (
+                <button
+                  key={c.id ?? "__all__"}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={activeFilter === c.id}
+                  class="sessions-filter-item"
+                  onClick={() => {
+                    setDeviceFilter(c.id);
+                    setFilterOpen(false);
+                  }}
+                >
+                  {c.link ? (
+                    <Icon name="link" class="sessions-filter-glyph" />
+                  ) : (
+                    <span class="sessions-filter-glyph" aria-hidden="true" />
+                  )}
+                  <span class="sessions-filter-name">{c.name}</span>
+                  {activeFilter === c.id && <Icon name="check" class="icon-xs sessions-filter-check" />}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -226,7 +249,7 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
                     <button
                       type="button"
                       class="session-run-on-btn"
-                      onClick={() => openRunOnSheet(deviceFilter && deviceFilter !== "__local__" ? deviceFilter : null)}
+                      onClick={() => openRunOnSheet(activeFilter && activeFilter !== "__local__" ? activeFilter : null)}
                     >
                       <Icon name="link" class="icon-2xs" />
                       <span>Run on…</span>
@@ -243,6 +266,7 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
                   permissions: permList,
                   unread: isSessionUnread(s),
                   isSelected,
+                  acknowledged: isSessionAcknowledged(s),
                 });
                 const popoverOpen = detailPopover?.id === s.id;
                 const rowCls = [
@@ -290,14 +314,13 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
                       </div>
 
                       <div class="session-row-meta">
-                        <span class="session-cwd">
-                          {s.device && (
-                            <span class={isOffline ? "session-device-chip session-device-chip-offline" : "session-device-chip"}>
-                              <Icon name="link" class="icon-2xs" />
-                              <span>{s.device.name}</span>
-                            </span>
+                        <span class="session-cwd" title={s.device ? `On ${s.device.name}` : undefined}>
+                          {/* A session on a linked device shows the link glyph where the folder glyph goes. */}
+                          {s.device ? (
+                            <Icon name="link" class="icon-xs" />
+                          ) : (
+                            cwdShort && <Icon name="folder" class="icon-xs" />
                           )}
-                          {cwdShort && <Icon name="folder" class="icon-xs" />}
                           <span>{cwdShort || "No folder"}</span>
                         </span>
                         {!isOffline && <SessionStatusCluster status={status} />}

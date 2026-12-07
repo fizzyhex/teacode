@@ -25,14 +25,19 @@ export interface StatusIndicator {
   kind: StatusIndicatorKind;
   label: string;
   count?: number;
+  /** The user has looked at the session since this appeared (an error they've seen). */
+  acknowledged?: boolean;
 }
 
 /**
  * Indicators that need the user keep their colour on a quiet row; the purely
- * informational ones (scheduled, shared) go greyscale there.
+ * informational ones (scheduled, shared) go greyscale there, and so does an
+ * error once the user has opened the session since it happened. An approval
+ * keeps its colour until it's answered.
  */
-export function indicatorKeepsColour(kind: StatusIndicatorKind): boolean {
-  return kind === "approval" || kind === "error" || kind === "unread";
+export function indicatorKeepsColour(kind: StatusIndicatorKind, acknowledged = false): boolean {
+  if (kind === "error") return !acknowledged;
+  return kind === "approval" || kind === "unread";
 }
 
 export interface SessionStatusView {
@@ -62,6 +67,8 @@ export interface DeriveSessionStatusOptions {
   permissions?: readonly PermissionRequest[];
   unread?: boolean;
   isSelected?: boolean;
+  /** The session was opened at or after its last update, so its error has been seen. */
+  acknowledged?: boolean;
 }
 
 /** Infer a provider key from a Mention when the daemon did not supply `summary.agents`. */
@@ -216,6 +223,7 @@ export function deriveSessionStatus(
     indicators.push({
       kind: "error",
       label: "Last turn failed",
+      acknowledged: Boolean(opts.acknowledged),
     });
   }
 

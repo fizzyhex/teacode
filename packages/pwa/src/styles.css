@@ -4478,8 +4478,14 @@ button.tc-chip:active {
   color: var(--text-muted);
 }
 
+.status-ind-error {
+  transition: color var(--status-fade, 200ms) ease;
+}
+
+/* An error the user has seen (they opened the session since) goes quiet like the tiles. */
 .session-status-quiet .status-ind-scheduled,
-.session-status-quiet .status-ind-shared {
+.session-status-quiet .status-ind-shared,
+.session-status-quiet .status-ind-ack {
   color: var(--text-muted);
   filter: grayscale(1);
 }
@@ -4527,6 +4533,11 @@ button.tc-chip:active {
 
   .session-row:hover .session-status-quiet .status-ind-shared {
     color: var(--accent-purple);
+    filter: none;
+  }
+
+  .session-row:hover .session-status-quiet .status-ind-ack {
+    color: var(--accent-red);
     filter: none;
   }
 
@@ -5316,7 +5327,7 @@ button.tc-chip:active {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 2px 20px 6px;
+  padding: 2px 18px 6px 20px;
 }
 
 .sessions-header-label,

@@ -165,6 +165,14 @@ export function isSessionUnread(summary: SessionSummary): boolean {
   return Boolean(viewed && summary.updatedAt > viewed);
 }
 
+/** The user has had the session open since its last update (so has seen its error). */
+export function isSessionAcknowledged(summary: SessionSummary): boolean {
+  if (activeSession.value?.id === summary.id) return true;
+  if (unreadSessionIds.value[summary.id]) return false;
+  const viewed = sessionViewedAt.value[summary.id];
+  return Boolean(viewed && viewed >= summary.updatedAt);
+}
+
 export const models = signal<ModelInfo[]>([]);
 /** Macros and skills for the open session (`$` in the composer). */
 export const macros = signal<MacroInfo[]>([]);
