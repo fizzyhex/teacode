@@ -15,6 +15,7 @@ use gpui::{
 };
 
 use crate::icons::{icon, Icon};
+use crate::scroll::ScrollAreaExt;
 use crate::media::{read_files_from_clipboard, IncomingFiles};
 use crate::selection::{build_runs, chip_suffix_text, chip_text, CHIP_PAD_X, word_range, Shaped, SpanStyle, TextLines};
 use crate::theme::colors;
@@ -518,6 +519,7 @@ pub struct TextInput {
     accepts_media: bool,
     highlight_colors: bool,
     scroll: ScrollHandle,
+    scroll_ctl: crate::scroll::ScrollCtl,
     reveal_cursor: bool,
     preferred_x: Option<Pixels>,
     max_height: Pixels,
@@ -547,6 +549,7 @@ impl TextInput {
             accepts_media: false,
             highlight_colors: false,
             scroll: ScrollHandle::new(),
+            scroll_ctl: Default::default(),
             reveal_cursor: false,
             preferred_x: None,
             max_height: if multiline { px(220.) } else { px(22.) },
@@ -704,10 +707,16 @@ impl TextInput {
     }
 
     fn vertical_move(&mut self, down: bool, extend: bool, cx: &mut Context<Self>) -> bool {
+        self.vertical_move_by(down, extend, None, cx)
+    }
+
+    /// Moves the caret a line (or `page` px) up or down, keeping its x.
+    fn vertical_move_by(&mut self, down: bool, extend: bool, page: Option<Pixels>, cx: &mut Context<Self>) -> bool {
         let Some(l) = self.layout.clone() else { return false };
         let cur = l.position_for_index(self.ed.cursor());
         let x = *self.preferred_x.get_or_insert(cur.x);
-        let y = if down { cur.y + l.line_height * 1.5 } else { cur.y - l.line_height * 0.5 };
+        let step = page.unwrap_or(l.line_height);
+        let y = if down { cur.y + step + l.line_height * 0.5 } else { cur.y - step + l.line_height * 0.5 };
         let target = if y < l.bounds.top() {
             0
         } else if y > l.bounds.bottom() {
@@ -729,7 +738,7 @@ impl TextInput {
         let ctrl = m.control || m.platform;
         let key = ks.key.as_str();
         let mut handled = true;
-        let keep_x = matches!(key, "up" | "down");
+        let keep_x = matches!(key, "up" | "down" | "pageup" | "pagedown");
 
         if ctrl && !m.alt {
             match key {
@@ -763,6 +772,9 @@ impl TextInput {
                     self.reveal_cursor = true;
                     cx.notify();
                 }
+                // An empty input has nowhere to go: Ctrl+Home/End scroll the
+                // conversation instead (see `crate::scroll`).
+                "home" | "end" if self.ed.text.is_empty() => handled = false,
                 "home" | "end" => {
                     let t = if key == "home" { 0 } else { self.ed.text.len() };
                     if m.shift { self.ed.select_to(t) } else { self.ed.move_to(t) }
@@ -807,6 +819,12 @@ impl TextInput {
                 }
                 "up" | "down" if self.multiline => {
                     handled = self.vertical_move(key == "down", m.shift, cx);
+                }
+                // Only a multi-line input whose text overflows it pages its
+                // caret; otherwise PgUp/PgDn scroll the conversation.
+                "pageup" | "pagedown" if self.multiline && self.scroll.max_offset().y > px(0.5) => {
+                    let page = crate::scroll::page_px(f32::from(self.scroll.bounds().size.height));
+                    handled = self.vertical_move_by(key == "pagedown", m.shift, Some(px(page)), cx);
                 }
                 "home" | "end" => {
                     let lb = self.ed.line_bounds(self.ed.cursor());
@@ -1066,7 +1084,7 @@ impl Render for TextInput {
                     .min_w_0()
                     .max_h(self.max_height)
                     .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
+                    .scroll_with(&self.scroll, &self.scroll_ctl)
                     // Room for a chip's padding at the edges, inside the scroll's clip.
                     .child(div().px(CHIP_PAD_X).child(InputElement { input: cx.entity(), chips: Vec::new() })),
             )
@@ -1379,6 +1397,7 @@ mod tests {
         assert_eq!(active_mention_query("@x y", 4), None);
 
         let models = vec![crate::protocol::ModelInfo {
+            role: None,
             id: "claude-sonnet-5-5".into(),
             provider: "agy".into(),
             transport: "agy-acp".into(),

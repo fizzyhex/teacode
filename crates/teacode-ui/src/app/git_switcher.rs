@@ -857,6 +857,7 @@ impl TeaCodeApp {
                                     .id("git-picker-list")
                                     .max_h(px(320.))
                                     .overflow_y_scroll()
+                                    .scroll_area("git-picker-list")
                                     .py(px(4.))
                                     .flex()
                                     .flex_col()

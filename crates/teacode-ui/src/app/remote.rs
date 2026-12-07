@@ -510,7 +510,7 @@ impl TeaCodeApp {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .when(live, |d| d.track_scroll(&self.remote_ui.scroll))
+            .when(live, |d| d.scroll_with(&self.remote_ui.scroll, &crate::scroll::area("remote-sheet").ctl))
             .child(body);
         self.sheet_frame(
             id_pfx,
@@ -890,6 +890,7 @@ impl TeaCodeApp {
                         .w_full()
                         .max_h(px(140.0))
                         .overflow_y_scroll()
+                        .scroll_area(format!("{id_pfx}-session-list"))
                         .p(px(4.0))
                         .rounded(px(scale::RADIUS_CARD))
                         .bg(colors::BG_ELEVATED())

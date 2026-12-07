@@ -39,7 +39,7 @@ pub(super) struct Tiling {
 pub(super) struct ConvScroll {
     scroll: ChatScroll,
     bar: ScrollbarState,
-    smooth: SmoothScroll,
+    smooth: ScrollCtl,
 }
 
 #[derive(Clone, Debug, PartialEq)]

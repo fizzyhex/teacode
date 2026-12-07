@@ -932,13 +932,12 @@ impl TeaCodeApp {
                     cx.stop_propagation();
                 }),
             )
-            .child(smooth_scroll(scroll.clone(), smooth))
             .child(
                 div()
                     .id(SharedString::from(format!("doc-scroll-{id}")))
                     .size_full()
                     .overflow_y_scroll()
-                    .track_scroll(&scroll)
+                    .scroll_with(&scroll, &smooth)
                     .cursor_text()
                     .child(
                         div()

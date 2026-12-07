@@ -10,10 +10,10 @@
 //!   tick <ms>                 (like wait, but nudges the pointer in place every frame so
 //!                              animations redraw even when the window is not presentable)
 //!   move <x> <y>
-//!   click <x> <y> [left|right] [count]
-//!   drag <x1> <y1> <x2> <y2>
-//!   press <x> <y>             (left button down and held: later `move`s drag)
-//!   release <x> <y>           (left button up)
+//!   click <x> <y> [left|right|middle] [count]
+//!   drag <x1> <y1> <x2> <y2> [left|middle]
+//!   press <x> <y> [left|middle]    (button down and held: later `move`s drag)
+//!   release <x> <y> [left|middle]  (button up)
 //!   scroll <x> <y> <notches>  (mouse wheel; positive = up, one notch = 120)
 //!   type <text...>            (each char dispatched as a keystroke)
 //!   key <keystroke>           (gpui syntax, e.g. `enter`, `ctrl-a`, `shift-enter`)
@@ -57,7 +57,7 @@ async fn run(window: AnyWindowHandle, script: String, cx: &mut AsyncApp) {
         match cmd {
             "wait" => sleep(cx, num(0) as u64).await,
             "tick" => {
-                let wparam = if held.is_some() { 0x1 } else { 0 };
+                let wparam = button_flag(held);
                 for _ in 0..(num(0) as u64 / 16).max(1) {
                     let _ = window.update(cx, |_, w, _| {
                         w.refresh();
@@ -72,22 +72,21 @@ async fn run(window: AnyWindowHandle, script: String, cx: &mut AsyncApp) {
             }
             "press" => {
                 let to = point(px(num(0)), px(num(1)));
+                let button = button_arg(args.get(2));
                 move_to(window, cx, &mut mouse, to, None, 4).await;
-                press(window, cx, to, MouseButton::Left, 1, true);
-                held = Some(MouseButton::Left);
+                press(window, cx, to, button, 1, true);
+                held = Some(button);
             }
             "release" => {
                 let to = point(px(num(0)), px(num(1)));
+                let button = held.unwrap_or_else(|| button_arg(args.get(2)));
                 move_to(window, cx, &mut mouse, to, held, 4).await;
-                press(window, cx, to, MouseButton::Left, 1, false);
+                press(window, cx, to, button, 1, false);
                 held = None;
             }
             "click" => {
                 let to = point(px(num(0)), px(num(1)));
-                let button = match args.get(2) {
-                    Some(&"right") => MouseButton::Right,
-                    _ => MouseButton::Left,
-                };
+                let button = button_arg(args.get(2));
                 let count = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1usize);
                 move_to(window, cx, &mut mouse, to, None, 4).await;
                 for n in 1..=count {
@@ -100,10 +99,11 @@ async fn run(window: AnyWindowHandle, script: String, cx: &mut AsyncApp) {
             "drag" => {
                 let from = point(px(num(0)), px(num(1)));
                 let to = point(px(num(2)), px(num(3)));
+                let button = button_arg(args.get(4));
                 move_to(window, cx, &mut mouse, from, None, 4).await;
-                press(window, cx, from, MouseButton::Left, 1, true);
-                move_to(window, cx, &mut mouse, to, Some(MouseButton::Left), 14).await;
-                press(window, cx, to, MouseButton::Left, 1, false);
+                press(window, cx, from, button, 1, true);
+                move_to(window, cx, &mut mouse, to, Some(button), 14).await;
+                press(window, cx, to, button, 1, false);
             }
             "scroll" => {
                 let to = point(px(num(0)), px(num(1)));
@@ -173,6 +173,24 @@ async fn run(window: AnyWindowHandle, script: String, cx: &mut AsyncApp) {
     }
 }
 
+fn button_arg(arg: Option<&&str>) -> MouseButton {
+    match arg {
+        Some(&"right") => MouseButton::Right,
+        Some(&"middle") => MouseButton::Middle,
+        _ => MouseButton::Left,
+    }
+}
+
+/// `MK_*` flags for a held button, as WM_MOUSEMOVE carries them.
+fn button_flag(held: Option<MouseButton>) -> usize {
+    match held {
+        Some(MouseButton::Left) => 0x1,
+        Some(MouseButton::Right) => 0x2,
+        Some(MouseButton::Middle) => 0x10,
+        _ => 0,
+    }
+}
+
 async fn sleep(cx: &mut AsyncApp, ms: u64) {
     cx.background_executor().timer(Duration::from_millis(ms)).await;
 }
@@ -189,11 +207,7 @@ async fn move_to(
     for i in 1..=steps {
         let t = i as f32 / steps as f32;
         let p = point(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
-        let wparam = match pressed {
-            Some(MouseButton::Left) => 0x1,
-            Some(MouseButton::Right) => 0x2,
-            _ => 0,
-        };
+        let wparam = button_flag(pressed);
         let _ = window.update(cx, |_, w, _| capture::post_mouse(w, 0x0200, wparam, p));
         sleep(cx, 16).await;
     }
@@ -211,6 +225,8 @@ fn press(
     let (msg, wparam) = match (button, down) {
         (MouseButton::Right, true) => (0x0204, 0x2),
         (MouseButton::Right, false) => (0x0205, 0x0),
+        (MouseButton::Middle, true) => (0x0207, 0x10),
+        (MouseButton::Middle, false) => (0x0208, 0x0),
         (_, true) => (0x0201, 0x1),
         (_, false) => (0x0202, 0x0),
     };

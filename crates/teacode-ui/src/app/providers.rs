@@ -656,6 +656,7 @@ impl TeaCodeApp {
                 .id(SharedString::from(format!("prov-log-{id}")))
                 .max_h(px(140.))
                 .overflow_y_scroll()
+                .scroll_area(format!("prov-log-{id}"))
                 .p(px(8.))
                 .rounded(px(6.))
                 .bg(colors::BG_SURFACE())

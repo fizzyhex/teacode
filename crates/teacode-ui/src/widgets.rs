@@ -1,4 +1,5 @@
-//! Small reusable widgets: tooltips, an overlay scrollbar and eased scrolling.
+//! Small reusable widgets: tooltips and an overlay scrollbar. Scrolling
+//! behaviour itself lives in [`crate::scroll`].
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -8,7 +9,7 @@ use gpui::{
     canvas, fill, point, px, size, Animation, AnimationExt, AnyElement, AnyView, App, AppContext, Bounds, ClickEvent, Context,
     CursorStyle, DispatchPhase, Div, ElementId, HitboxBehavior, Hsla, InteractiveElement,
     Interactivity, IntoElement, ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Stateful,
+    ParentElement, Pixels, Point, Render, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement, StyleRefinement, Styled, Window,
 };
 
@@ -150,7 +151,7 @@ pub fn drag_anchored(grab: Point<Pixels>, anchor: Point<Pixels>, preview: impl I
 #[derive(Clone, Default)]
 pub struct ScrollbarState(Rc<Cell<Option<Pixels>>>);
 
-/// Something a scrollbar and eased wheel scrolling can drive: a plain
+/// Something a scrollbar and [`crate::scroll`] can drive: a plain
 /// scroll container's [`ScrollHandle`] or a virtualized list's [`ChatScroll`].
 /// Offsets are negative-down, like `ScrollHandle::offset().y`.
 pub trait Scrollable: Clone + 'static {
@@ -344,117 +345,6 @@ pub fn scrollbar<S: Scrollable>(handle: S, state: ScrollbarState) -> impl IntoEl
     .right_0()
     .w(px(12.))
     .h_full()
-}
-
-/// Shared state for [`smooth_scroll`]: where an eased scroll is heading.
-#[derive(Clone, Default)]
-pub struct SmoothScroll {
-    target: Rc<Cell<Option<Pixels>>>,
-    before: Rc<Cell<Option<Pixels>>>,
-    last_tick: Rc<Cell<Option<std::time::Instant>>>,
-}
-
-impl SmoothScroll {
-    /// The offset (negative-down, like `ScrollHandle::offset().y`) an eased
-    /// scroll is travelling toward, if one is in flight.
-    pub fn target(&self) -> Option<Pixels> {
-        self.target.get()
-    }
-
-    /// Glide to `y` (a `ScrollHandle` offset) instead of jumping.
-    pub fn glide_to(&self, y: Pixels) {
-        self.target.set(Some(y));
-        self.last_tick.set(None);
-    }
-
-    pub fn cancel(&self) {
-        self.target.set(None);
-    }
-}
-
-/// Eases mouse-wheel scrolling of `handle`. Notched wheels report whole lines
-/// and would otherwise jump ~60px at a time; this lets the scroll container
-/// apply the wheel as usual, then winds the offset back and glides it to the
-/// same place over a few frames. Precise (touchpad) deltas pass straight
-/// through. Must come *before* the scroll container among its siblings: the
-/// glide then advances in prepaint ahead of the container's layout (so each
-/// frame shows the step it took), and its bubble listener runs after the
-/// container's.
-pub fn smooth_scroll<S: Scrollable>(handle: S, state: SmoothScroll) -> impl IntoElement {
-    let glide = {
-        let handle = handle.clone();
-        let state = state.clone();
-        move |_bounds: Bounds<Pixels>, window: &mut Window, _cx: &mut App| {
-            // Advance an in-flight glide.
-            let Some(target) = state.target.get() else { return };
-            let now = std::time::Instant::now();
-            let dt = state
-                .last_tick
-                .get()
-                .map(|t| (now - t).as_secs_f32().min(0.05))
-                .unwrap_or(1.0 / 120.0);
-            state.last_tick.set(Some(now));
-            let max = handle.max_offset().y;
-            let target = target.clamp(-max, px(0.));
-            let mut off = handle.offset();
-            let k = 1.0 - (-dt * 16.0).exp();
-            let next = off.y + (target - off.y) * k;
-            if (target - next).abs() < px(0.5) {
-                off.y = target;
-                state.target.set(None);
-                state.last_tick.set(None);
-            } else {
-                off.y = next;
-                window.request_animation_frame();
-            }
-            handle.set_offset(off);
-        }
-    };
-    canvas(glide, move |bounds, _, window, _cx| {
-        let view = window.current_view();
-        window.on_mouse_event({
-            let handle = handle.clone();
-            let state = state.clone();
-            move |ev: &ScrollEvent, phase, _window, _cx| {
-                if phase == DispatchPhase::Capture && bounds.contains(&ev.position) {
-                    state.before.set(Some(handle.offset().y));
-                }
-            }
-        });
-        window.on_mouse_event({
-            let handle = handle.clone();
-            let state = state.clone();
-            move |ev: &ScrollEvent, phase, _window, cx| {
-                if phase != DispatchPhase::Bubble {
-                    return;
-                }
-                let Some(before) = state.before.take() else { return };
-                let after = handle.offset().y;
-                if after == before {
-                    return;
-                }
-                if !matches!(ev.delta, ScrollDelta::Lines(_)) {
-                    // Touchpads are already smooth; drop any glide so
-                    // the two don't fight.
-                    state.target.set(None);
-                    return;
-                }
-                let from = state.target.get().unwrap_or(before);
-                let max = handle.max_offset().y;
-                let target = (from + (after - before)).clamp(-max, px(0.));
-                let mut off = handle.offset();
-                off.y = before;
-                handle.set_offset(off);
-                if state.target.get().is_none() {
-                    state.last_tick.set(None);
-                }
-                state.target.set(Some(target));
-                cx.notify(view);
-            }
-        });
-    })
-    .absolute()
-    .size_full()
 }
 
 /// Wrapper around GPUI's `Div` / `Stateful<Div>` whose `.hover(...)` composes

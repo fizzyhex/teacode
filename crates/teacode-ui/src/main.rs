@@ -13,6 +13,7 @@ mod prompt_bubble;
 mod prompt_link;
 mod protocol;
 mod rpc;
+mod scroll;
 mod selection;
 mod svg_anim;
 mod teabag;
