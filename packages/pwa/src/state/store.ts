@@ -1191,7 +1191,6 @@ export function closeActiveSession(): void {
 }
 
 export async function loadMacros(sessionId: string): Promise<void> {
-  if (sessionId.startsWith("@")) return;
   try {
     const list = await rpc.call<MacroInfo[]>("macros.list", { sessionId });
     if (activeSession.value?.id === sessionId && Array.isArray(list)) macros.value = list;

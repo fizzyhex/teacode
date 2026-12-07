@@ -3470,10 +3470,9 @@ impl TeaCodeApp {
 
     fn refresh_macros(&self) {
         let mut params = serde_json::Map::new();
+        // A peer session's id (`@<device>/<id>`) lists what that device offers it.
         if let Some(sid) = &self.active_session_id {
-            if crate::protocol::parse_session_ref(sid).is_some_and(|r| r.device_id.is_none()) {
-                params.insert("sessionId".into(), json!(sid));
-            }
+            params.insert("sessionId".into(), json!(sid));
         }
         if let Some(cwd) = &self.active_cwd {
             params.insert("cwd".into(), json!(cwd));
@@ -3800,6 +3799,16 @@ impl TeaCodeApp {
     fn choose_model(&mut self, entry: PickerEntry, window: &mut Window, cx: &mut Context<Self>) {
         let Some(model) = self.models.get(entry.model_ix).cloned() else { return };
         let Some(picker) = self.picker.take() else { return };
+
+        // A vendor agent on a linked device runs there, in a session on that
+        // device: never a mention here. Offer "Run on" with the device picked.
+        if let Some(device) = model.device.as_ref().filter(|_| model.runs_on.as_deref() == Some("remote-session")) {
+            if let PickerMode::Insert { range } = picker.mode {
+                self.chat_input.update(cx, |i, cx| i.replace_range(range, "", cx));
+            }
+            self.open_run_on_picker(Some(device.id.clone()), window, cx);
+            return;
+        }
 
         match picker.mode {
             PickerMode::Insert { range } => {

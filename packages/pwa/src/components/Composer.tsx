@@ -64,6 +64,7 @@ import {
   models,
   openDevicesSheet,
   openMcpSheet,
+  openRunOnSheet,
   searchSessionFiles,
   sendChatMessage,
   sessionAgent,
@@ -416,6 +417,14 @@ export function Composer() {
     }
     if (row.kind === "model") {
       const { model: m, reasoning: pickedReasoning } = row.entry;
+      if (runsOnPeer(m)) {
+        // A vendor agent on a linked device runs there: offer "Run on" with it picked.
+        const stripped = stripSlashQuery(draft, active.start, active.end);
+        activeAtStartRef.current = null;
+        setDraftAndCaret(stripped.text, stripped.cursor);
+        openRunOnSheet(m.device.id);
+        return;
+      }
       const label = nextMentionLabel(draft, active.start, active.end, allModels, m.agentAlias);
       const key = label.toLowerCase();
       const existing = overrides[key];
@@ -444,6 +453,11 @@ export function Composer() {
   };
 
   const pickModel = (model: ModelInfo, reasoning: ReasoningLevel | undefined, close: boolean) => {
+    if (runsOnPeer(model)) {
+      setModelSheetOpen(false);
+      openRunOnSheet(model.device.id);
+      return;
+    }
     const mention = mentionFor(model, reasoning);
     const first = leadingMentionTokens(draft, uniqueAliases(usableModels(allModels)))[0];
     if (first) {
@@ -1023,4 +1037,9 @@ export function Composer() {
       )}
     </div>
   );
+}
+
+/** A vendor agent on a linked device: it runs in a session there, never as a mention here. */
+function runsOnPeer(m: ModelInfo): m is ModelInfo & { device: NonNullable<ModelInfo["device"]> } {
+  return m.runsOn === "remote-session" && Boolean(m.device);
 }
