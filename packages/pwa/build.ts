@@ -1,11 +1,14 @@
 import { createHash } from "node:crypto";
-import { cp, mkdir, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 const PWA_DIR = import.meta.dir;
 const REPO_ROOT = path.resolve(PWA_DIR, "..", "..");
 const DIST_DIR = path.resolve(PWA_DIR, "dist");
 const ICON_SRC_DIR = path.resolve(REPO_ROOT, "assets", "icon");
+const PROVIDER_LOGO_SRC_DIR = path.resolve(REPO_ROOT, "crates", "teacode-ui", "assets", "providers");
+/** Matches `--text-primary` in styles.css so monochrome vendor SVGs render crisply on dark surfaces. */
+const MONOCHROME_LOGO_FG = "#f4f4f5";
 
 const ICON_FILES: Array<{ src: string; dest: string; size: string }> = [
   { src: "teacode-icon-32.png", dest: "icon-32.png", size: "32x32" },
@@ -18,6 +21,7 @@ export async function buildPwa(): Promise<string> {
   await rm(DIST_DIR, { recursive: true, force: true });
   await mkdir(path.join(DIST_DIR, "assets"), { recursive: true });
   await mkdir(path.join(DIST_DIR, "icons"), { recursive: true });
+  await mkdir(path.join(DIST_DIR, "providers"), { recursive: true });
 
   const appBuild = await Bun.build({
     entrypoints: [path.join(PWA_DIR, "src", "main.tsx")],
@@ -57,12 +61,22 @@ export async function buildPwa(): Promise<string> {
     await cp(path.join(ICON_SRC_DIR, icon.src), path.join(DIST_DIR, "icons", icon.dest));
   }
 
+  const providerLogoFiles = (await readdir(PROVIDER_LOGO_SRC_DIR))
+    .filter((f) => f.endsWith(".svg"))
+    .sort();
+  for (const file of providerLogoFiles) {
+    const raw = await readFile(path.join(PROVIDER_LOGO_SRC_DIR, file), "utf8");
+    const themed = raw.replaceAll("currentColor", MONOCHROME_LOGO_FG);
+    await writeFile(path.join(DIST_DIR, "providers", file), themed, "utf8");
+  }
+
   const precacheAssets = [
     "/",
     "/index.html",
     jsAsset,
     ...(cssAsset ? [cssAsset] : []),
     ...ICON_FILES.map((i) => `/icons/${i.dest}`),
+    ...providerLogoFiles.map((f) => `/providers/${f}`),
     "/manifest.webmanifest",
   ];
   const buildHash = createHash("sha256")

@@ -2,17 +2,27 @@ import { describe, expect, test } from "bun:test";
 import {
   activeMacroQuery,
   activeMentionQuery,
+  activeMentionQueryForModels,
+  activeSlashQuery,
   clampReasoning,
   fileLabel,
+  filterSlashCommands,
+  formatContextWindow,
+  groupModelsByProvider,
   hasFileToken,
   insertToken,
+  matchReasoningToken,
   mentionFor,
   mentionsFromText,
   modelForMention,
+  nextMentionLabel,
   presentFiles,
   searchModels,
+  searchPickerEntries,
   splitMentions,
+  stripSlashQuery,
 } from "../src/lib/composer.ts";
+import { providerBrandKey, providerLabel, providerLogoUrl } from "../src/lib/providers.ts";
 import type { ModelInfo } from "../src/lib/protocol.ts";
 
 function model(over: Partial<ModelInfo>): ModelInfo {
@@ -30,10 +40,37 @@ function model(over: Partial<ModelInfo>): ModelInfo {
   };
 }
 
-const sonnet = model({ id: "sonnet", provider: "anthropic", displayName: "Sonnet", agentAlias: "Claude", supportsReasoning: true, defaultReasoning: "medium", supportedReasoningLevels: ["low", "medium", "high"] });
-const opus = model({ id: "opus", provider: "anthropic", displayName: "Opus", agentAlias: "Claude" });
-const gpt = model({ id: "gpt-5", provider: "openai", displayName: "GPT-5", agentAlias: "GPT" });
-const ghost = model({ id: "gem", provider: "google", displayName: "Gemini", agentAlias: "Gemini", placeholder: true });
+const sonnet = model({
+  id: "sonnet",
+  provider: "claude-code",
+  displayName: "Sonnet 5.5",
+  agentAlias: "ClaudeCode",
+  contextWindow: 200_000,
+  supportsReasoning: true,
+  defaultReasoning: "medium",
+  supportedReasoningLevels: ["low", "medium", "high", "xhigh"],
+});
+const opus = model({
+  id: "opus",
+  provider: "anthropic",
+  displayName: "Opus",
+  agentAlias: "Claude",
+  contextWindow: 1_000_000,
+});
+const gpt = model({
+  id: "gpt-5",
+  provider: "openai",
+  displayName: "GPT-5",
+  agentAlias: "GPT",
+  contextWindow: 128_000,
+});
+const ghost = model({
+  id: "gem",
+  provider: "google",
+  displayName: "Gemini",
+  agentAlias: "Gemini",
+  placeholder: true,
+});
 const MODELS = [sonnet, opus, gpt, ghost];
 
 describe("composer queries", () => {
@@ -45,6 +82,23 @@ describe("composer queries", () => {
     expect(activeMentionQuery("see @src/app", 12)?.query).toBe("src/app");
   });
 
+  test("@ model query supports multi-word model + reasoning without reopening after accepted mention", () => {
+    expect(activeMentionQueryForModels("@sonnet low", 11, MODELS, null)).toEqual({
+      start: 0,
+      end: 11,
+      query: "sonnet low",
+    });
+    // Accepted `@GPT ` followed by normal prose does not reopen the picker
+    expect(activeMentionQueryForModels("@GPT help me", 12, MODELS, null)).toBeNull();
+    // Accepted `@ClaudeCode ` followed by tier word does not reopen unless activeAtStart matches
+    expect(activeMentionQueryForModels("@ClaudeCode high", 16, MODELS, null)).toBeNull();
+    expect(activeMentionQueryForModels("@ClaudeCode high", 16, MODELS, 0)).toEqual({
+      start: 0,
+      end: 16,
+      query: "ClaudeCode high",
+    });
+  });
+
   test("$ opens after a space or an opening bracket", () => {
     expect(activeMacroQuery("$", 1)).toEqual({ start: 0, end: 1, query: "" });
     expect(activeMacroQuery("with $tun", 9)?.query).toBe("tun");
@@ -53,9 +107,119 @@ describe("composer queries", () => {
     expect(activeMacroQuery("a$b", 3)).toBeNull();
   });
 
+  test("/ opens only at the very start of the composer", () => {
+    expect(activeSlashQuery("/", 1)).toEqual({ start: 0, end: 1, query: "" });
+    expect(activeSlashQuery("/sch", 4)).toEqual({ start: 0, end: 4, query: "sch" });
+    expect(activeSlashQuery("/ts-share", 9)).toEqual({ start: 0, end: 9, query: "ts-share" });
+    expect(activeSlashQuery("hello /sch", 10)).toBeNull();
+    expect(activeSlashQuery("/schedule now", 13)).toBeNull();
+    expect(activeSlashQuery("", 0)).toBeNull();
+  });
+
+  test("stripSlashQuery removes /query and a single following space", () => {
+    expect(stripSlashQuery("/sch remind me", 0, 4)).toEqual({ text: "remind me", cursor: 0 });
+    expect(stripSlashQuery("/schedule", 0, 9)).toEqual({ text: "", cursor: 0 });
+  });
+
   test("a chosen token replaces the query and leaves one space", () => {
     expect(insertToken("ask @cl", 4, 7, "@Claude")).toEqual({ text: "ask @Claude ", cursor: 12 });
     expect(insertToken("@cl fix it", 0, 3, "@Claude")).toEqual({ text: "@Claude fix it", cursor: 8 });
+  });
+});
+
+describe("slash commands", () => {
+  const sample = [
+    { name: "ts-serve", description: "Serve teacode on your tailnet", ownerOnly: true },
+    { name: "ts-share", description: "Share this session with an invite link", ownerOnly: true },
+    { name: "devices", description: "Manage paired devices", ownerOnly: true },
+    { name: "approvals", description: "Ask before agents run tools", ownerOnly: true },
+    { name: "schedule", description: "Schedule the current draft for later", ownerOnly: false, requiresChat: true },
+  ];
+
+  test("owner sees all, guest sees non-owner chat commands only, viewer sees none", () => {
+    expect(filterSlashCommands("", true, true, sample).map((c) => c.name)).toEqual([
+      "ts-serve",
+      "ts-share",
+      "devices",
+      "approvals",
+      "schedule",
+    ]);
+    expect(filterSlashCommands("", false, true, sample).map((c) => c.name)).toEqual(["schedule"]);
+    expect(filterSlashCommands("", false, false, sample)).toEqual([]);
+  });
+
+  test("prefix matches sort ahead of substring and description matches", () => {
+    // "ts" prefix-matches ts-serve and ts-share, and description-matches approvals ("agents")
+    expect(filterSlashCommands("ts", true, true, sample).map((c) => c.name)).toEqual([
+      "ts-serve",
+      "ts-share",
+      "approvals",
+    ]);
+    expect(filterSlashCommands("tools", true, true, sample).map((c) => c.name)).toEqual(["approvals"]);
+    expect(filterSlashCommands("unknown", true, true, sample)).toEqual([]);
+  });
+});
+
+describe("reasoning picker entries", () => {
+  test("matches reasoning tier tokens", () => {
+    expect(matchReasoningToken("med", false)).toEqual(["medium"]);
+    expect(matchReasoningToken("max", false)).toEqual(["xhigh"]);
+    expect(matchReasoningToken("h", true)).toEqual(["high"]);
+    expect(matchReasoningToken("h", false)).toEqual([]);
+  });
+
+  test("expands matching models into effort sub-rows on model query", () => {
+    const entries = searchPickerEntries(MODELS, "sonnet", true);
+    expect(entries.map((e) => [e.model.id, e.reasoning])).toEqual([
+      ["sonnet", null],
+      ["sonnet", "low"],
+      ["sonnet", "medium"],
+      ["sonnet", "high"],
+      ["sonnet", "xhigh"],
+    ]);
+  });
+
+  test("filters directly to matching effort tier on model + tier query", () => {
+    const entries = searchPickerEntries(MODELS, "sonnet high", true);
+    expect(entries.map((e) => [e.model.id, e.reasoning])).toEqual([["sonnet", "high"]]);
+  });
+
+  test("empty query returns one base row per usable model", () => {
+    const entries = searchPickerEntries(MODELS, "", true);
+    expect(entries.map((e) => [e.model.id, e.reasoning])).toEqual([
+      ["sonnet", null],
+      ["opus", null],
+      ["gpt-5", null],
+    ]);
+  });
+});
+
+describe("providers & formatting", () => {
+  test("groups usable models by provider preserving order", () => {
+    const sonnet2 = model({ id: "haiku", provider: "claude-code", displayName: "Haiku", agentAlias: "ClaudeCode" });
+    const groups = groupModelsByProvider([sonnet, gpt, sonnet2, ghost]);
+    expect(groups.map((g) => [g.provider, g.items.map((m) => m.id)])).toEqual([
+      ["claude-code", ["sonnet", "haiku"]],
+      ["openai", ["gpt-5"]],
+    ]);
+  });
+
+  test("formats context windows like desktop format_tokens", () => {
+    expect(formatContextWindow(200_000)).toBe("200K");
+    expect(formatContextWindow(1_000_000)).toBe("1M");
+    expect(formatContextWindow(1_500_000)).toBe("1.5M");
+    expect(formatContextWindow(512)).toBe("512");
+  });
+
+  test("resolves provider labels, logos, and brand keys", () => {
+    expect(providerLabel("claude-code")).toBe("Claude Code");
+    expect(providerLabel("openai")).toBe("OpenAI");
+    expect(providerLabel("custom")).toBe("Custom");
+    expect(providerLogoUrl("claude-code")).toBe("/providers/claude.svg");
+    expect(providerLogoUrl("agy")).toBe("/providers/antigravity.svg");
+    expect(providerLogoUrl("unknown-vendor")).toBeNull();
+    expect(providerBrandKey("claude-code")).toBe("claude");
+    expect(providerBrandKey("unknown-vendor")).toBe("default");
   });
 });
 
@@ -66,12 +230,17 @@ describe("mentions", () => {
     expect(searchModels(MODELS, "gem")).toEqual([]);
   });
 
-  test("each @alias becomes one mention with its picked model", () => {
-    const overrides = { claude: mentionFor(opus) };
-    expect(mentionsFromText("@Claude and @GPT, then @claude again", MODELS, overrides)).toEqual([
-      { agent: "Claude", provider: "anthropic", model: "opus" },
+  test("each @alias becomes one mention with its picked model and effort", () => {
+    const overrides = {
+      claudecode: mentionFor(sonnet, "high"),
+      "claudecode #2": mentionFor(sonnet, "low"),
+    };
+    expect(mentionsFromText("@ClaudeCode and @ClaudeCode #2 then @GPT", MODELS, overrides)).toEqual([
+      { agent: "ClaudeCode", provider: "claude-code", model: "sonnet", reasoning: "high" },
+      { agent: "ClaudeCode", provider: "claude-code", model: "sonnet", reasoning: "low" },
       { agent: "GPT", provider: "openai", model: "gpt-5" },
     ]);
+    expect(nextMentionLabel("@ClaudeCode hi @so", 15, 18, MODELS, "ClaudeCode")).toBe("ClaudeCode #2");
     expect(mentionsFromText("mail me@Claude", MODELS, {})).toEqual([]);
     expect(mentionsFromText("@Claudette hi", MODELS, {})).toEqual([]);
   });
@@ -85,8 +254,17 @@ describe("mentions", () => {
   });
 
   test("reasoning is sent only for models that reason, and clamped", () => {
-    expect(mentionFor(sonnet)).toEqual({ agent: "Claude", provider: "anthropic", model: "sonnet", reasoning: "medium" });
-    expect(clampReasoning(sonnet, "xhigh")).toBe("medium");
+    const limited = model({
+      ...sonnet,
+      supportedReasoningLevels: ["low", "medium", "high"],
+    });
+    expect(mentionFor(limited)).toEqual({
+      agent: "ClaudeCode",
+      provider: "claude-code",
+      model: "sonnet",
+      reasoning: "medium",
+    });
+    expect(clampReasoning(limited, "xhigh")).toBe("medium");
     expect(mentionFor(gpt, "high").reasoning).toBeUndefined();
   });
 
