@@ -126,12 +126,14 @@ interface CodexTurn {
   usage?: { input: number; cached: number; output: number };
   planId?: string;
   errored: boolean;
+  /** Set once the turn is interrupted (stop, or a message sent now). */
+  interrupted?: boolean;
 }
 
 interface CodexCard {
   name: string;
   title: string;
-  status: "running" | "completed" | "failed";
+  status: "running" | "completed" | "failed" | "interrupted";
   command?: string;
   path?: string;
   output?: string;
@@ -323,7 +325,8 @@ class CodexServer {
       command: card.command,
       path: card.path,
       output: card.output,
-      exitCode: card.status === "running" ? undefined : (card.exitCode ?? (card.status === "failed" ? 1 : 0)),
+      exitCode:
+        card.status === "running" || card.status === "interrupted" ? undefined : (card.exitCode ?? (card.status === "failed" ? 1 : 0)),
       diff: card.diff?.diff,
       addedLines: card.diff?.addedLines,
       removedLines: card.diff?.removedLines,
@@ -377,6 +380,11 @@ class CodexServer {
         }
         const card = codexItemCard(item, turn.cwd, turn.cards.get(id));
         if (!card) break;
+        if (turn.interrupted && card.status === "failed") {
+          // Killed by the interrupt: keep what it printed, but no exit code.
+          card.status = "interrupted";
+          card.exitCode = undefined;
+        }
         turn.cards.set(id, card);
         this.emitCard(turn, id, card);
         break;
@@ -446,7 +454,7 @@ class CodexServer {
   private finishTurn(turn: CodexTurn, status: string, error?: string): void {
     for (const [id, card] of turn.cards) {
       if (card.status === "running") {
-        card.status = status === "completed" ? "completed" : "failed";
+        card.status = status === "completed" ? "completed" : status === "interrupted" || turn.interrupted ? "interrupted" : "failed";
         this.emitCard(turn, id, card);
       }
     }
@@ -634,6 +642,7 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
     };
     server.turns.set(threadId, turn);
     const onAbort = () => {
+      turn.interrupted = true;
       if (turn.turnId) void server.request("turn/interrupt", { threadId, turnId: turn.turnId }, 10_000).catch(() => {});
     };
     req.signal?.addEventListener("abort", onAbort, { once: true });

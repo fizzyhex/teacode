@@ -413,6 +413,37 @@ describe("send now", () => {
     await turnsFinished(2);
   });
 
+  test("a vendor tool still running when its turn is interrupted ends as interrupted", async () => {
+    // Starts a tool, then (like a vendor that never reports the tool again) stops at the interrupt.
+    let calls = 0;
+    const vendor: ModelProviderAdapter = {
+      async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+        if (calls++ > 0) {
+          yield { type: "done", stopReason: "stop" };
+          return;
+        }
+        yield { type: "external_tool_update", id: "t-long", name: "bash", title: "sleep 100", status: "running", command: "sleep 100" };
+        if (req.signal?.aborted) return;
+        await new Promise<void>((resolve) => req.signal?.addEventListener("abort", () => resolve(), { once: true }));
+      },
+    };
+    engine = makeEngine(vendor, [CLAUDE_CODE_MODEL]);
+    const own: DaemonEvent[] = [];
+    events = own;
+    engine.onEvent((e) => own.push(e));
+    sessionId = (await engine.createSession({ cwd: root })).id;
+
+    await engine.submitChat({ sessionId, text: "@Cc start" });
+    await until(() => own.some((e) => e.type === "tool.started"), "tool start");
+    const s = await engine.submitChat({ sessionId, text: "Do this instead" });
+    await engine.sendMessageNow({ sessionId, messageId: s.result.messageId! });
+    await until(() => own.some((e) => e.type === "tool.finished"), "tool end");
+    const finished = own.find((e): e is Extract<DaemonEvent, { type: "tool.finished" }> => e.type === "tool.finished")!;
+    expect(finished.tool.status).toBe("interrupted");
+    expect(finished.tool.exitCode).toBeUndefined();
+    await turnsFinished(2);
+  });
+
   test("when idle (after a stop), sending now starts a turn with it", async () => {
     await setup();
     await engine.submitChat({ sessionId, text: "A" });

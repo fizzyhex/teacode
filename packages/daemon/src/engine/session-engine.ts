@@ -2382,12 +2382,15 @@ export class SessionEngine {
               });
             }
 
-            if ((chunk.status === "completed" || chunk.status === "failed") && !ext.finished) {
+            if (chunk.status !== "running" && !ext.finished) {
               ext.finished = true;
               ext.info = {
                 ...ext.info,
                 status: chunk.status,
-                exitCode: chunk.exitCode ?? (chunk.status === "failed" ? 1 : 0),
+                exitCode:
+                  chunk.status === "interrupted"
+                    ? undefined
+                    : (chunk.exitCode ?? (chunk.status === "failed" ? 1 : 0)),
                 finishedAt: new Date().toISOString(),
               };
               if (chunk.output) {
@@ -2579,6 +2582,17 @@ export class SessionEngine {
     } finally {
       if (this.activeTurns.get(turnKey) === abortController) this.activeTurns.delete(turnKey);
       this.activeTurnInfo.delete(turnKey);
+      // A vendor tool still open when its turn was stopped or interrupted never
+      // got an ending from the agent: it was interrupted, not left running.
+      if (abortController.signal.aborted) {
+        for (const ext of this.turnTools.get(turnKey)?.values() ?? []) {
+          if (ext.finished) continue;
+          ext.finished = true;
+          ext.info = { ...ext.info, status: "interrupted", exitCode: undefined, finishedAt: new Date().toISOString() };
+          await this.store.appendLog(sessionId, { type: "tool_state", tool: ext.info }, opts.subagentId).catch(() => {});
+          this.emit({ type: "tool.finished", sessionId, tool: ext.info, subagentId: opts.subagentId });
+        }
+      }
       this.turnTools.delete(turnKey);
       // Interrupted to deliver a message: not a stop, and not an error either.
       const interrupted = this.interrupting.delete(turnKey);

@@ -13,6 +13,7 @@ import {
   oneLine,
   promptForTurn,
   reasoningFromVendor,
+  isInterruptRejection,
   sameCwd,
   teacodeMcpServer,
 } from "./common.ts";
@@ -366,7 +367,7 @@ interface ToolState {
   name: string;
   title: string;
   kind: string;
-  status: "running" | "completed" | "failed";
+  status: "running" | "completed" | "failed" | "interrupted";
   command?: string;
   path?: string;
   output?: string;
@@ -410,7 +411,8 @@ export function applyToolUpdate(prev: ToolState | undefined, update: Record<stri
 
   const rawStatus = str(update.status)?.toLowerCase();
   if (rawStatus === "completed") state.status = "completed";
-  else if (rawStatus === "failed" || rawStatus === "cancelled") state.status = "failed";
+  else if (rawStatus === "failed") state.status = "failed";
+  else if (rawStatus === "cancelled") state.status = "interrupted";
 
   const cmd = rawInput.command ?? rawInput.cmd;
   if (typeof cmd === "string") state.command = cmd;
@@ -661,7 +663,15 @@ export class AcpProviderAdapter implements ModelProviderAdapter {
         const title = String(update.title ?? "");
         const rawName = String((update as { name?: unknown }).name ?? "");
         if (isTeacodeBashTool(rawName) || isTeacodeBashTool(title)) return;
-        const state = applyToolUpdate(tools.get(id), update, cwd);
+        const prev = tools.get(id);
+        const state = applyToolUpdate(prev, update, cwd);
+        if (cancelled && state.status === "failed") state.status = "interrupted";
+        if (state.status === "interrupted") {
+          // Cut short by the interrupt: no exit code, and the agent's rejection
+          // text isn't what the tool printed.
+          state.exitCode = undefined;
+          if (isInterruptRejection(state.output)) state.output = prev?.output;
+        }
         tools.set(id, state);
         emitTool(id, state);
       } else if (kind === "plan") {
@@ -721,7 +731,11 @@ export class AcpProviderAdapter implements ModelProviderAdapter {
     };
 
     const unwatch = agent.watchSession(session.acpSessionId, onUpdate, onPermission);
-    const onAbort = () => agent.notify("session/cancel", { sessionId: session.acpSessionId });
+    let cancelled = false;
+    const onAbort = () => {
+      cancelled = true;
+      agent.notify("session/cancel", { sessionId: session.acpSessionId });
+    };
     req.signal?.addEventListener("abort", onAbort, { once: true });
 
     try {
@@ -736,7 +750,7 @@ export class AcpProviderAdapter implements ModelProviderAdapter {
       );
       for (const [id, state] of tools) {
         if (state.status === "running") {
-          state.status = result.stopReason === "cancelled" ? "failed" : "completed";
+          state.status = result.stopReason === "cancelled" || cancelled ? "interrupted" : "completed";
           emitTool(id, state);
         }
       }

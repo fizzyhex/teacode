@@ -46,7 +46,8 @@ export type StreamChunk =
       id: string;
       name: string;
       title: string;
-      status: "running" | "completed" | "failed";
+      /** "interrupted": the turn was stopped or interrupted while the tool ran (no exit code). */
+      status: "running" | "completed" | "failed" | "interrupted";
       command?: string;
       imagePath?: string;
       imageData?: { base64: string; mimeType: string };

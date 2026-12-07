@@ -5,6 +5,7 @@ import { createInterface } from "node:readline";
 const rl = createInterface({ input: process.stdin });
 let nextId = 1000;
 const pending = new Map<number, (result: unknown) => void>();
+let cancelPrompt: (() => void) | null = null;
 const sessions = new Map<string, { model: string; effort: string; cwd?: string }>();
 
 function send(msg: Record<string, unknown>): void {
@@ -84,9 +85,26 @@ async function handle(msg: any): Promise<void> {
       send({ id, result: { configOptions: configOptions(s) } });
       return;
     }
+    case "session/cancel":
+      cancelPrompt?.();
+      cancelPrompt = null;
+      return;
     case "session/prompt": {
       const sid = params.sessionId as string;
       const s = sessions.get(sid)!;
+      if (JSON.stringify(params.prompt).includes("RUN_TOOL")) {
+        // A long tool the user interrupts: the agent fails it with a rejection.
+        update(sid, { sessionUpdate: "tool_call", toolCallId: "t9", title: "Run sleep", kind: "execute", status: "in_progress", rawInput: { command: "sleep 100" } });
+        await new Promise<void>((resolve) => (cancelPrompt = resolve));
+        update(sid, {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "t9",
+          status: "failed",
+          content: [{ type: "content", content: { type: "text", text: "The user doesn't want to proceed with this tool use. The tool use was rejected." } }],
+        });
+        send({ id, result: { stopReason: "cancelled" } });
+        return;
+      }
       update(sid, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: `session=${sid} cwd=${s.cwd}` } });
       update(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `model=${s.model} effort=${s.effort}` } });
       update(sid, {

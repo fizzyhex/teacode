@@ -125,6 +125,16 @@ export function promptForTurn(
   return parts.join("\n\n");
 }
 
+/**
+ * The text a vendor agent puts in a tool's result when the turn is interrupted
+ * mid-tool (Claude Code's rejection boilerplate, or TeaCode's own denial of a
+ * prompt the interrupt cancelled). Not the tool's output, so cards drop it.
+ */
+export function isInterruptRejection(text: string | undefined): boolean {
+  if (!text) return false;
+  return /The user doesn't want to (proceed with|take) this|\[Request interrupted by user|^The user denied this action\.?$/.test(text.trim());
+}
+
 /** Whether two working folders are the same (case-insensitive on Windows). */
 export function sameCwd(a: string, b: string): boolean {
   const norm = (p: string) => normalize(resolve(p)).replace(/[\\/]+$/, "");

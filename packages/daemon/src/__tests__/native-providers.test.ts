@@ -6,7 +6,7 @@ import type { DaemonEvent } from "@teacode/protocol";
 import { AcpAgent, AcpProviderAdapter, applyToolUpdate, modelsFromControls, parseSessionControls, planMarkdown } from "../models/native/acp.ts";
 import { ClaudeCodeAdapter, claudeModelsFromRows, claudeSignedIn, claudeToolCard, claudeUsageLimits } from "../models/native/claude-code.ts";
 import { CodexAppServerAdapter, codexItemCard, codexModelsFromRows, codexUsageLimits } from "../models/native/codex.ts";
-import { ChunkQueue, NativeSessionBindings, promptForTurn, reasoningFromVendor, sameCwd } from "../models/native/common.ts";
+import { ChunkQueue, NativeSessionBindings, isInterruptRejection, promptForTurn, reasoningFromVendor, sameCwd } from "../models/native/common.ts";
 import { autoAllowOption, PermissionBroker, standardPermissionOptions } from "../models/native/permissions.ts";
 import type { StreamChunk, StreamRequest } from "../models/types.ts";
 import { currentPlatformKey, getProviderSpec, PROVIDER_CATALOG, type ProviderSpec } from "../providers/catalog.ts";
@@ -15,9 +15,45 @@ import { pickNewest } from "../providers/manager.ts";
 import { compareVersions, parseVersion } from "../providers/platform.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "teacode-native-"));
-afterAll(() => rmSync(tmp, { recursive: true, force: true }));
+// Killed mock CLIs (an .exe on Windows) can hold their files for a moment.
+afterAll(async () => {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      rmSync(tmp, { recursive: true, force: true });
+      return;
+    } catch (err) {
+      if (attempt >= 30) throw err;
+      await Bun.sleep(100);
+    }
+  }
+});
 
 const spec = (id: string): ProviderSpec => getProviderSpec(id)!;
+
+/** Runs a fixture as `<binary> ...args`: a .cmd launcher on Windows, a shell one elsewhere. */
+function scriptLauncher(name: string, fixture: string): string {
+  if (process.platform === "win32") {
+    const path = join(tmp, `${name}.cmd`);
+    writeFileSync(path, `@"${process.execPath}" "${fixture}" %*\r\n`);
+    return path;
+  }
+  const path = join(tmp, name);
+  writeFileSync(path, `#!/bin/sh\nexec "${process.execPath}" "${fixture}" "$@"\n`);
+  chmodSync(path, 0o755);
+  return path;
+}
+
+let mockClaude: string | undefined;
+/** The mock Claude Code CLI. Its argv carries newlines, which a .cmd can't pass: an .exe on Windows. */
+function mockClaudeBinary(): string {
+  if (mockClaude) return mockClaude;
+  const fixture = resolve(import.meta.dir, "fixtures/mock-claude-code.ts");
+  if (process.platform !== "win32") return (mockClaude = scriptLauncher("mock-claude", fixture));
+  const exe = join(tmp, "mock-claude.exe");
+  const built = Bun.spawnSync([process.execPath, "build", "--compile", fixture, "--outfile", exe]);
+  if (built.exitCode !== 0) throw new Error(built.stderr.toString());
+  return (mockClaude = exe);
+}
 
 describe("provider catalog", () => {
   test("ids, aliases and logos are unique and well-formed", () => {
@@ -535,19 +571,6 @@ describe("a session's folder change reaches the vendor agent", () => {
   mkdirSync(folderA, { recursive: true });
   mkdirSync(folderB, { recursive: true });
 
-  /** Spawned as `<binary> ...args`: wrap a fixture in a launcher. */
-  function launcher(name: string, fixture: string): string {
-    if (process.platform === "win32") {
-      const path = join(tmp, `${name}.cmd`);
-      writeFileSync(path, `@"${process.execPath}" "${fixture}" %*\r\n`);
-      return path;
-    }
-    const path = join(tmp, name);
-    writeFileSync(path, `#!/bin/sh\nexec "${process.execPath}" "${fixture}" "$@"\n`);
-    chmodSync(path, 0o755);
-    return path;
-  }
-
   function request(providerId: string, cwd: string, messages: StreamRequest["messages"] = [{ role: "user", content: "do it" }]): StreamRequest {
     return {
       sessionKey: "k",
@@ -578,16 +601,7 @@ describe("a session's folder change reaches the vendor agent", () => {
   ];
 
   test("Claude Code: a live process is replaced by one in the new folder, seeded with the transcript", async () => {
-    const fixture = resolve(import.meta.dir, "fixtures/mock-claude-code.ts");
-    let bin: string;
-    if (process.platform === "win32") {
-      // Claude's argv carries newlines, which can't go through a .cmd launcher: build an .exe.
-      bin = join(tmp, "mock-claude.exe");
-      const built = Bun.spawnSync([process.execPath, "build", "--compile", fixture, "--outfile", bin]);
-      if (built.exitCode !== 0) throw new Error(built.stderr.toString());
-    } else {
-      bin = launcher("mock-claude", fixture);
-    }
+    const bin = mockClaudeBinary();
     const configDir = join(tmp, "claude-config");
     const prevConfig = process.env.CLAUDE_CONFIG_DIR;
     process.env.CLAUDE_CONFIG_DIR = configDir;
@@ -639,7 +653,7 @@ describe("a session's folder change reaches the vendor agent", () => {
   }, 30_000);
 
   test("Codex: turn/start carries the new folder on the same thread", async () => {
-    const bin = launcher("mock-codex-cwd", resolve(import.meta.dir, "fixtures/mock-codex-app-server.ts"));
+    const bin = scriptLauncher("mock-codex-cwd", resolve(import.meta.dir, "fixtures/mock-codex-app-server.ts"));
     const bindings = new NativeSessionBindings(join(tmp, `codex-cwd-bindings-${Math.random().toString(36).slice(2)}.json`));
     const adapter = new CodexAppServerAdapter(spec("codex"), { binaryFor: () => bin }, new PermissionBroker(), bindings);
     type Report = { threadId: string; threadCwd: string; turnCwd: string };
@@ -665,6 +679,85 @@ describe("a session's folder change reaches the vendor agent", () => {
       expect(a).toBe(`session=s1 cwd=${folderA}`);
       expect(thinking(await run(adapter, request("mock", folderA)))).toBe(`session=s1 cwd=${folderA}`);
       expect(thinking(await run(adapter, request("mock", folderB)))).toBe(`session=s2 cwd=${folderB}`);
+    } finally {
+      agent.stop();
+    }
+  }, 30_000);
+});
+
+describe("a tool cut short by an interrupt is interrupted, not failed", () => {
+  function request(providerId: string, signal: AbortSignal): StreamRequest {
+    return {
+      sessionKey: `interrupt-${providerId}`,
+      sessionId: "sess",
+      model: { ...codexModelsFromRows(spec("codex"), [{ id: "default", displayName: "Default" }])[0]!, id: "default", provider: providerId, supportsReasoning: false },
+      systemPrompt: "",
+      messages: [{ role: "user", content: "RUN_TOOL" }],
+      tools: [],
+      reasoning: "medium",
+      cwd: tmp,
+      signal,
+    };
+  }
+
+  /** Runs a turn, interrupting it once tool `toolId` is running; returns that tool's updates. */
+  async function interruptAt(adapter: { stream(req: StreamRequest): AsyncIterable<StreamChunk> }, providerId: string, toolId: string) {
+    const ctrl = new AbortController();
+    const updates: Array<Extract<StreamChunk, { type: "external_tool_update" }>> = [];
+    for await (const c of adapter.stream(request(providerId, ctrl.signal))) {
+      if (c.type !== "external_tool_update" || c.id !== toolId) continue;
+      updates.push(c);
+      if (c.status === "running" && !ctrl.signal.aborted) ctrl.abort();
+    }
+    return updates;
+  }
+
+  test("recognises vendor rejection text", () => {
+    expect(isInterruptRejection("The user doesn't want to proceed with this tool use. The tool use was rejected (eg. ...). STOP what you are doing")).toBe(true);
+    expect(isInterruptRejection("[Request interrupted by user for tool use]")).toBe(true);
+    expect(isInterruptRejection("The user denied this action.")).toBe(true);
+    expect(isInterruptRejection("total 0\nfile.txt")).toBe(false);
+    expect(isInterruptRejection(undefined)).toBe(false);
+  });
+
+  test("Claude Code: no exit code and no rejection boilerplate", async () => {
+    const bin = mockClaudeBinary();
+    const bindings = new NativeSessionBindings(join(tmp, `claude-int-${Math.random().toString(36).slice(2)}.json`));
+    const adapter = new ClaudeCodeAdapter(spec("claude-code"), { binaryFor: () => bin }, new PermissionBroker(), bindings);
+    try {
+      const last = (await interruptAt(adapter, "claude-code", "tu1")).at(-1)!;
+      expect(last.status).toBe("interrupted");
+      expect(last.exitCode).toBeUndefined();
+      expect(last.output).toBeUndefined();
+    } finally {
+      adapter.shutdown();
+    }
+  }, 30_000);
+
+  test("Codex: keeps what the command printed, without an exit code", async () => {
+    const bin = scriptLauncher("mock-codex-interrupt", resolve(import.meta.dir, "fixtures/mock-codex-app-server.ts"));
+    const bindings = new NativeSessionBindings(join(tmp, `codex-int-${Math.random().toString(36).slice(2)}.json`));
+    const adapter = new CodexAppServerAdapter(spec("codex"), { binaryFor: () => bin }, new PermissionBroker(), bindings);
+    try {
+      const last = (await interruptAt(adapter, "codex", "cmd-long")).at(-1)!;
+      expect(last.status).toBe("interrupted");
+      expect(last.exitCode).toBeUndefined();
+      expect(last.output).toBe("partial");
+    } finally {
+      adapter.shutdown();
+    }
+  }, 30_000);
+
+  test("ACP: a tool the agent fails after session/cancel is interrupted", async () => {
+    const mockSpec: ProviderSpec = { ...spec("gemini"), id: "mock", displayName: "Mock", agentAlias: "Mock" };
+    const agent = new AcpAgent(mockSpec, { binaryPath: process.execPath, args: [resolve(import.meta.dir, "fixtures/mock-acp-agent.ts")] });
+    const bindings = new NativeSessionBindings(join(tmp, `acp-int-${Math.random().toString(36).slice(2)}.json`));
+    const adapter = new AcpProviderAdapter({ agentFor: () => agent }, new PermissionBroker(), bindings);
+    try {
+      const last = (await interruptAt(adapter, "mock", "t9")).at(-1)!;
+      expect(last.status).toBe("interrupted");
+      expect(last.exitCode).toBeUndefined();
+      expect(last.output).toBeUndefined();
     } finally {
       agent.stop();
     }

@@ -19,9 +19,22 @@ function request(method: string, params: unknown): Promise<any> {
   return new Promise((resolve) => pending.set(id, resolve));
 }
 
+let interruptTurn: (() => void) | null = null;
+
+/** A long command that prints a little, then is killed by turn/interrupt. */
+async function runInterruptedTurn(threadId: string, turnId: string): Promise<void> {
+  const item = { type: "commandExecution", id: "cmd-long", command: "sleep 100", status: "inProgress" };
+  send({ method: "item/started", params: { threadId, item } });
+  send({ method: "item/commandExecution/outputDelta", params: { threadId, itemId: "cmd-long", delta: "partial" } });
+  await new Promise<void>((resolve) => (interruptTurn = resolve));
+  send({ method: "item/completed", params: { threadId, item: { ...item, status: "failed", exitCode: -1, aggregatedOutput: "partial" } } });
+  send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "interrupted" } } });
+}
+
 async function runTurn(threadId: string, params: any): Promise<void> {
   const turnId = `turn-${nextId++}`;
   send({ method: "turn/started", params: { threadId, turn: { id: turnId } } });
+  if (JSON.stringify(params.input).includes("RUN_TOOL")) return runInterruptedTurn(threadId, turnId);
   // Codex only asks when its approval policy lets it.
   let decision = "none";
   if (params.approvalPolicy !== "never") {
@@ -64,6 +77,11 @@ async function handle(msg: any): Promise<void> {
       threadPolicy = { approvalPolicy: params.approvalPolicy, sandbox: params.sandbox };
       threadCwds.set(params.threadId ?? "thread-1", params.cwd);
       send({ id, result: { thread: { id: params.threadId ?? "thread-1" } } });
+      return;
+    case "turn/interrupt":
+      send({ id, result: {} });
+      interruptTurn?.();
+      interruptTurn = null;
       return;
     case "turn/start":
       send({ id, result: { turn: { id: "pending" } } });

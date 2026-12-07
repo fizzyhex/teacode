@@ -16,6 +16,7 @@ import {
   oneLine,
   promptForTurn,
   reasoningFromVendor,
+  isInterruptRejection,
   sameCwd,
   teacodeMcpServer,
 } from "./common.ts";
@@ -184,7 +185,7 @@ interface ToolCard {
   path?: string;
   diff?: { diff: string; addedLines: number; removedLines: number };
   output?: string;
-  status: "running" | "completed" | "failed";
+  status: "running" | "completed" | "failed" | "interrupted";
 }
 
 function s(v: unknown): string | undefined {
@@ -274,6 +275,8 @@ interface TurnSink {
   cwd: string;
   tools: Map<string, ToolCard>;
   limits: UsageLimit[];
+  /** Set once the turn is interrupted (stop, or a message sent now). */
+  interrupted: boolean;
 }
 
 /**
@@ -377,7 +380,7 @@ class ClaudeCodeSession {
 
   runTurn(req: StreamRequest, queue: ChunkQueue, text: string): void {
     if (this.idleTimer) clearTimeout(this.idleTimer);
-    this.turn = { queue, req, cwd: resolveCwd(req.cwd), tools: new Map(), limits: [] };
+    this.turn = { queue, req, cwd: resolveCwd(req.cwd), tools: new Map(), limits: [], interrupted: false };
     this.proc.send({
       type: "user",
       session_id: this.vendorSessionId ?? "",
@@ -387,6 +390,7 @@ class ClaudeCodeSession {
   }
 
   interrupt(): void {
+    if (this.turn) this.turn.interrupted = true;
     void this.control({ subtype: "interrupt" }, 5_000);
   }
 
@@ -449,8 +453,16 @@ class ClaudeCodeSession {
         const id = String(block.tool_use_id ?? "");
         const card = turn.tools.get(id);
         if (!card) continue;
-        card.status = block.is_error ? "failed" : "completed";
-        if (card.name !== "plan") card.output = toolResultText(block.content);
+        const output = toolResultText(block.content);
+        if (block.is_error && turn.interrupted) {
+          // Cut short by the interrupt: not a failure, and Claude's rejection
+          // boilerplate isn't what the tool printed.
+          card.status = "interrupted";
+          if (card.name !== "plan" && !isInterruptRejection(output)) card.output = output;
+        } else {
+          card.status = block.is_error ? "failed" : "completed";
+          if (card.name !== "plan") card.output = output;
+        }
         this.emitCard(turn, id, card);
       }
     } else if (type === "rate_limit_event") {
@@ -471,7 +483,7 @@ class ClaudeCodeSession {
       command: card.command,
       path: card.path,
       output: card.output,
-      exitCode: card.status === "running" ? undefined : card.status === "failed" ? 1 : 0,
+      exitCode: card.status === "running" || card.status === "interrupted" ? undefined : card.status === "failed" ? 1 : 0,
       diff: card.diff?.diff,
       addedLines: card.diff?.addedLines,
       removedLines: card.diff?.removedLines,
@@ -481,7 +493,7 @@ class ClaudeCodeSession {
   private finishTurn(turn: TurnSink, result: Record<string, unknown>): void {
     for (const [id, card] of turn.tools) {
       if (card.status === "running") {
-        card.status = "completed";
+        card.status = turn.interrupted ? "interrupted" : "completed";
         this.emitCard(turn, id, card);
       }
     }
