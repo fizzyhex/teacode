@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use anyhow::Result;
 use gpui::{
-    px, svg, Animation, AnimationExt, AnyElement, AssetSource, ElementId, IntoElement, Rgba,
-    SharedString, Styled, Svg,
+    div, px, svg, Animation, AnimationExt, AnyElement, AssetSource, ElementId, IntoElement,
+    ParentElement, Rgba, SharedString, Styled, Svg,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +18,7 @@ pub enum Icon {
     ArrowRight,
     ArrowSquareOut,
     At,
+    BatteryCharging,
     Bell,
     BookFlip0,
     BookFlip1,
@@ -26,6 +27,10 @@ pub enum Icon {
     BookFlip4,
     BookFlip5,
     BookOpen,
+    Broadcast,
+    BroadcastCore,
+    BroadcastWaves,
+    CalendarBlank,
     CaretDown,
     CaretUp,
     ChatCircle,
@@ -34,6 +39,7 @@ pub enum Icon {
     Crosshair,
     Desktop,
     DeviceMobile,
+    EnvelopeSimple,
     Eraser,
     FilePlus,
     FileText,
@@ -57,6 +63,7 @@ pub enum Icon {
     StopFill,
     TeacupFill,
     Terminal,
+    Timer,
     Trash,
     DownloadSimple,
     ListChecks,
@@ -76,6 +83,7 @@ impl Icon {
             Self::ArrowRight => "icons/arrow-right.svg",
             Self::ArrowSquareOut => "icons/arrow-square-out.svg",
             Self::At => "icons/at.svg",
+            Self::BatteryCharging => "icons/battery-charging.svg",
             Self::Bell => "icons/bell.svg",
             Self::BookFlip0 => "icons/book-flip-0.svg",
             Self::BookFlip1 => "icons/book-flip-1.svg",
@@ -84,6 +92,10 @@ impl Icon {
             Self::BookFlip4 => "icons/book-flip-4.svg",
             Self::BookFlip5 => "icons/book-flip-5.svg",
             Self::BookOpen => "icons/book-open.svg",
+            Self::Broadcast => "icons/broadcast.svg",
+            Self::BroadcastCore => "icons/broadcast-core.svg",
+            Self::BroadcastWaves => "icons/broadcast-waves.svg",
+            Self::CalendarBlank => "icons/calendar-blank.svg",
             Self::CaretDown => "icons/caret-down.svg",
             Self::CaretUp => "icons/caret-up.svg",
             Self::ChatCircle => "icons/chat-circle.svg",
@@ -92,6 +104,7 @@ impl Icon {
             Self::Crosshair => "icons/crosshair.svg",
             Self::Desktop => "icons/desktop.svg",
             Self::DeviceMobile => "icons/device-mobile.svg",
+            Self::EnvelopeSimple => "icons/envelope-simple.svg",
             Self::Eraser => "icons/eraser.svg",
             Self::FilePlus => "icons/file-plus.svg",
             Self::FileText => "icons/file-text.svg",
@@ -115,6 +128,7 @@ impl Icon {
             Self::StopFill => "icons/stop-fill.svg",
             Self::TeacupFill => "icons/teacup-fill.svg",
             Self::Terminal => "icons/terminal.svg",
+            Self::Timer => "icons/timer.svg",
             Self::Trash => "icons/trash.svg",
             Self::DownloadSimple => "icons/download-simple.svg",
             Self::ListChecks => "icons/list-checks.svg",
@@ -134,6 +148,7 @@ const ALL_ICONS: &[(&str, &[u8])] = &[
     ("icons/arrow-right.svg", include_bytes!("../assets/icons/arrow-right.svg")),
     ("icons/arrow-square-out.svg", include_bytes!("../assets/icons/arrow-square-out.svg")),
     ("icons/at.svg", include_bytes!("../assets/icons/at.svg")),
+    ("icons/battery-charging.svg", include_bytes!("../assets/icons/battery-charging.svg")),
     ("icons/bell.svg", include_bytes!("../assets/icons/bell.svg")),
     ("icons/book-flip-0.svg", include_bytes!("../assets/icons/book-flip-0.svg")),
     ("icons/book-flip-1.svg", include_bytes!("../assets/icons/book-flip-1.svg")),
@@ -142,6 +157,10 @@ const ALL_ICONS: &[(&str, &[u8])] = &[
     ("icons/book-flip-4.svg", include_bytes!("../assets/icons/book-flip-4.svg")),
     ("icons/book-flip-5.svg", include_bytes!("../assets/icons/book-flip-5.svg")),
     ("icons/book-open.svg", include_bytes!("../assets/icons/book-open.svg")),
+    ("icons/broadcast.svg", include_bytes!("../assets/icons/broadcast.svg")),
+    ("icons/broadcast-core.svg", include_bytes!("../assets/icons/broadcast-core.svg")),
+    ("icons/broadcast-waves.svg", include_bytes!("../assets/icons/broadcast-waves.svg")),
+    ("icons/calendar-blank.svg", include_bytes!("../assets/icons/calendar-blank.svg")),
     ("icons/caret-down.svg", include_bytes!("../assets/icons/caret-down.svg")),
     ("icons/caret-up.svg", include_bytes!("../assets/icons/caret-up.svg")),
     ("icons/chat-circle.svg", include_bytes!("../assets/icons/chat-circle.svg")),
@@ -150,6 +169,7 @@ const ALL_ICONS: &[(&str, &[u8])] = &[
     ("icons/crosshair.svg", include_bytes!("../assets/icons/crosshair.svg")),
     ("icons/desktop.svg", include_bytes!("../assets/icons/desktop.svg")),
     ("icons/device-mobile.svg", include_bytes!("../assets/icons/device-mobile.svg")),
+    ("icons/envelope-simple.svg", include_bytes!("../assets/icons/envelope-simple.svg")),
     ("icons/eraser.svg", include_bytes!("../assets/icons/eraser.svg")),
     ("icons/file-plus.svg", include_bytes!("../assets/icons/file-plus.svg")),
     ("icons/file-text.svg", include_bytes!("../assets/icons/file-text.svg")),
@@ -176,6 +196,7 @@ const ALL_ICONS: &[(&str, &[u8])] = &[
     ("icons/stop-fill.svg", include_bytes!("../assets/icons/stop-fill.svg")),
     ("icons/teacup-fill.svg", include_bytes!("../assets/icons/teacup-fill.svg")),
     ("icons/terminal.svg", include_bytes!("../assets/icons/terminal.svg")),
+    ("icons/timer.svg", include_bytes!("../assets/icons/timer.svg")),
     ("icons/trash.svg", include_bytes!("../assets/icons/trash.svg")),
     ("icons/download-simple.svg", include_bytes!("../assets/icons/download-simple.svg")),
     ("icons/list-checks.svg", include_bytes!("../assets/icons/list-checks.svg")),
@@ -257,6 +278,40 @@ pub fn flipbook_book_icon(id: impl Into<ElementId>, size_px: f32, color: Rgba) -
                     .min(BOOK_FLIP_FRAMES.len() - 1);
                 el.path(BOOK_FLIP_FRAMES[idx].path())
             },
+        )
+        .into_any_element()
+}
+
+/// Broadcast icon whose outer waves gently breathe while serving or sharing.
+pub fn broadcast_live_icon(id: impl Into<ElementId>, size_px: f32, color: Rgba) -> AnyElement {
+    div()
+        .relative()
+        .size(px(size_px))
+        .flex_shrink_0()
+        .child(
+            svg()
+                .path(Icon::BroadcastCore.path())
+                .size(px(size_px))
+                .text_color(color),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .child(
+                    svg()
+                        .path(Icon::BroadcastWaves.path())
+                        .size(px(size_px))
+                        .text_color(color),
+                )
+                .with_animation(
+                    id,
+                    Animation::new(Duration::from_millis(2400)).repeat(),
+                    |el, delta| {
+                        let wave = 0.5 - 0.5 * (delta * std::f32::consts::TAU).cos();
+                        el.opacity(0.24 + 0.72 * wave)
+                    },
+                ),
         )
         .into_any_element()
 }

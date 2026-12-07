@@ -485,7 +485,7 @@ impl TeaCodeApp {
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .child(pulse_dot(SharedString::from(format!("{id_pfx}-pair-req")), colors::ACCENT_LEAF()))
+                .child(icon(Icon::ArrowClockwise, 13.0, colors::TEXT_SECONDARY()))
                 .child(
                     div()
                         .text_size(px(12.5))
@@ -707,17 +707,8 @@ impl TeaCodeApp {
 
                 let status_line: AnyElement = if dev.online {
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
                         .text_size(px(11.5))
-                        .text_color(colors::ACCENT_GREEN())
-                        .child(
-                            div()
-                                .size(px(6.0))
-                                .rounded_full()
-                                .bg(colors::ACCENT_GREEN()),
-                        )
+                        .text_color(colors::ACCENT_LEAF())
                         .child("Online")
                         .into_any_element()
                 } else {
@@ -757,16 +748,28 @@ impl TeaCodeApp {
                             .size(px(28.0))
                             .flex_shrink_0()
                             .rounded(px(6.0))
-                            .bg(colors::BG_ELEVATED())
+                            .bg(if dev.online {
+                                tint(colors::ACCENT_LEAF(), 0.10)
+                            } else {
+                                colors::BG_ELEVATED()
+                            })
                             .border_1()
-                            .border_color(colors::BORDER_SUBTLE())
+                            .border_color(if dev.online {
+                                tint(colors::ACCENT_LEAF(), 0.28)
+                            } else {
+                                colors::BORDER_SUBTLE()
+                            })
                             .flex()
                             .items_center()
                             .justify_center()
                             .child(icon(
                                 device_icon(dev.kind),
                                 14.0,
-                                if dev.online { colors::TEXT_PRIMARY() } else { colors::TEXT_SECONDARY() },
+                                if dev.online {
+                                    colors::ACCENT_LEAF()
+                                } else {
+                                    colors::TEXT_MUTED()
+                                },
                             )),
                     )
                     .child(

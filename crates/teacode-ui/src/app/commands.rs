@@ -26,7 +26,7 @@ pub(super) const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "ts-serve",
         description: "Serve teacode on your tailnet",
-        icon: Icon::Globe,
+        icon: Icon::Broadcast,
         owner_only: true,
         action: SlashCommandAction::TsServe,
     },

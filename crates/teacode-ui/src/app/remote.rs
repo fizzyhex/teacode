@@ -554,7 +554,15 @@ impl TeaCodeApp {
                                         .flex()
                                         .items_center()
                                         .gap(px(8.0))
-                                        .child(icon(Icon::Globe, 16.0, colors::TEXT_SECONDARY()))
+                                        .child(icon(
+                                            Icon::Broadcast,
+                                            16.0,
+                                            if snap.status.serve.active || snap.status.share.active {
+                                                colors::ACCENT_LEAF()
+                                            } else {
+                                                colors::TEXT_SECONDARY()
+                                            },
+                                        ))
                                         .child(
                                             div()
                                                 .text_size(px(15.0))
@@ -605,7 +613,7 @@ impl TeaCodeApp {
         &self,
         snap: &RemoteSheetSnapshot,
         blocked: Option<&str>,
-        id_pfx: &str,
+        _id_pfx: &str,
     ) -> AnyElement {
         if snap.loading && !snap.has_status {
             return div()
@@ -619,10 +627,7 @@ impl TeaCodeApp {
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .child(pulse_dot(
-                    SharedString::from(format!("{id_pfx}-ts-check")),
-                    colors::TEXT_MUTED(),
-                ))
+                .child(icon(Icon::ArrowClockwise, 13.0, colors::TEXT_MUTED()))
                 .child(
                     div()
                         .text_size(px(12.0))
@@ -677,34 +682,19 @@ impl TeaCodeApp {
             .gap(px(10.0))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(7.0))
-                    .child(
-                        div()
-                            .size(px(6.5))
-                            .rounded_full()
-                            .bg(colors::ACCENT_GREEN()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(colors::TEXT_PRIMARY())
-                            .child("Tailscale connected"),
-                    ),
+                    .text_size(px(12.0))
+                    .text_color(colors::TEXT_SECONDARY())
+                    .child("Tailscale"),
             )
-            .when_some(dns, |d, host| {
-                d.child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(MONO_FONT)
-                        .text_size(px(11.5))
-                        .text_color(colors::TEXT_MUTED())
-                        .child(host),
-                )
-            })
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(MONO_FONT)
+                    .text_size(px(11.5))
+                    .text_color(colors::TEXT_PRIMARY())
+                    .child(dns.unwrap_or_else(|| "Ready".to_string())),
+            )
             .into_any_element()
     }
 
@@ -715,7 +705,7 @@ impl TeaCodeApp {
         id_pfx: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let tab = |which: RemoteFocus, label: &'static str, active_dot: bool, id: &'static str| {
+        let tab = |which: RemoteFocus, idle_label: &'static str, live_label: &'static str, is_live: bool, id: &'static str| {
             let selected = snap.focus == which;
             div()
                 .id(SharedString::from(format!("{id_pfx}-{id}")))
@@ -739,13 +729,15 @@ impl TeaCodeApp {
                 .justify_center()
                 .gap(px(6.0))
                 .text_size(px(12.5))
-                .font_weight(if selected {
+                .font_weight(if selected || is_live {
                     FontWeight::MEDIUM
                 } else {
                     FontWeight::NORMAL
                 })
                 .text_color(if selected {
                     colors::TEXT_PRIMARY()
+                } else if is_live {
+                    colors::ACCENT_LEAF()
                 } else {
                     colors::TEXT_SECONDARY()
                 })
@@ -758,15 +750,10 @@ impl TeaCodeApp {
                             cx.notify();
                         }))
                 })
-                .child(label)
-                .when(active_dot, |d| {
-                    d.child(
-                        div()
-                            .size(px(5.5))
-                            .rounded_full()
-                            .bg(colors::ACCENT_GREEN()),
-                    )
+                .when(is_live, |d| {
+                    d.child(icon(Icon::Broadcast, 12.5, colors::ACCENT_LEAF()))
                 })
+                .child(if is_live { live_label } else { idle_label })
         };
 
         div()
@@ -779,8 +766,8 @@ impl TeaCodeApp {
             .flex()
             .items_center()
             .gap(px(3.0))
-            .child(tab(RemoteFocus::Serve, "Serve", snap.status.serve.active, "tab-serve"))
-            .child(tab(RemoteFocus::Share, "Share", snap.status.share.active, "tab-share"))
+            .child(tab(RemoteFocus::Serve, "Serve", "Serving", snap.status.serve.active, "tab-serve"))
+            .child(tab(RemoteFocus::Share, "Share", "Sharing", snap.status.share.active, "tab-share"))
             .into_any_element()
     }
 
@@ -1714,32 +1701,63 @@ impl TeaCodeApp {
                         .child(format!("No guests connected · {expiry_text}"))
                         .into_any_element()
                 } else {
+                    let chips: Vec<AnyElement> = inv
+                        .online
+                        .iter()
+                        .map(|name| {
+                            let initial = name
+                                .trim()
+                                .chars()
+                                .next()
+                                .map(|c| c.to_uppercase().to_string())
+                                .unwrap_or_else(|| "?".to_string());
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.5))
+                                .pl(px(2.0))
+                                .pr(px(6.5))
+                                .py(px(1.5))
+                                .rounded(px(5.0))
+                                .bg(colors::BG_ELEVATED())
+                                .border_1()
+                                .border_color(colors::BORDER_SUBTLE())
+                                .child(
+                                    div()
+                                        .size(px(15.0))
+                                        .rounded(px(3.5))
+                                        .bg(tint(colors::ACCENT_LEAF(), 0.16))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors::ACCENT_LEAF())
+                                        .child(initial),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(colors::TEXT_PRIMARY())
+                                        .child(name.clone()),
+                                )
+                                .into_any_element()
+                        })
+                        .collect();
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(5.0))
                         .min_w_0()
-                        .child(
-                            div()
-                                .size(px(6.0))
-                                .flex_shrink_0()
-                                .rounded_full()
-                                .bg(colors::ACCENT_GREEN()),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(11.5))
-                                .text_color(colors::ACCENT_GREEN())
-                                .child(inv.online.join(", ")),
-                        )
+                        .children(chips)
                         .child(
                             div()
                                 .flex_shrink_0()
                                 .text_size(px(11.5))
                                 .text_color(colors::TEXT_MUTED())
-                                .child(format!("· {expiry_text}")),
+                                .child(format!("Connected · {expiry_text}")),
                         )
                         .into_any_element()
                 };

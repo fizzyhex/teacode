@@ -1277,21 +1277,21 @@ impl TeaCodeApp {
                                 ))
                                 .child(option_row(
                                     ScheduleTriggerKind::Delay,
-                                    Icon::ArrowClockwise,
+                                    Icon::Timer,
                                     "After…",
                                     "Send after a delay in minutes or hours",
                                     cx,
                                 ))
                                 .child(option_row(
                                     ScheduleTriggerKind::At,
-                                    Icon::Bell,
+                                    Icon::CalendarBlank,
                                     "At…",
                                     "Send at a specific date and time",
                                     cx,
                                 ))
                                 .child(option_row(
                                     ScheduleTriggerKind::UsageReset,
-                                    Icon::Sparkle,
+                                    Icon::BatteryCharging,
                                     "When usage resets",
                                     "Send once the agent's usage limit resets",
                                     cx,
@@ -1600,7 +1600,7 @@ impl TeaCodeApp {
                                         },
                                     ),
                                     icon_item(
-                                        Icon::Bell,
+                                        Icon::CalendarBlank,
                                         if is_missed { "Reschedule" } else { "Edit trigger" },
                                         None,
                                         MenuAction::ScheduleEditTrigger {
@@ -1849,7 +1849,7 @@ impl TeaCodeApp {
                                             );
                                             cx.stop_propagation();
                                         }))
-                                        .child(icon(Icon::Bell, 11.5, colors::TEXT_SECONDARY())),
+                                        .child(icon(Icon::CalendarBlank, 11.5, colors::TEXT_SECONDARY())),
                                 )
                                 .when(can_edit_text, |d| {
                                     d.child(
@@ -1906,6 +1906,58 @@ impl TeaCodeApp {
 
         let sid_resume = session_id.clone();
         let sub_resume = subagent_id.clone();
+        let total_count = schedule.items.len();
+        let show_turn_end_paused = paused && turn_end_count > 0;
+        let has_other_items = total_count > turn_end_count;
+
+        let paused_controls = || -> AnyElement {
+            let sid_r = sid_resume.clone();
+            let sub_r = sub_resume.clone();
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors::ACCENT_AMBER())
+                        .child(icon(Icon::Pause, 11.0, colors::ACCENT_AMBER()))
+                        .child("Paused"),
+                )
+                .when(can_resume, |d| {
+                    d.child(
+                        div()
+                            .id("schedule-resume-btn")
+                            .px(px(7.5))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(tint(colors::ACCENT_LEAF(), 0.14))
+                            .border_1()
+                            .border_color(tint(colors::ACCENT_LEAF(), 0.35))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(colors::ACCENT_LEAF())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(tint(colors::ACCENT_LEAF(), 0.24)))
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                this.schedule_resume(sid_r.clone(), sub_r.clone());
+                                cx.stop_propagation();
+                            }))
+                            .child("Resume"),
+                    )
+                })
+                .into_any_element()
+        };
+
+        let (turn_end_rows, other_rows): (Vec<AnyElement>, Vec<AnyElement>) = {
+            let mut all = rows;
+            let rest = all.split_off(turn_end_count.min(all.len()));
+            (all, rest)
+        };
 
         Some(
             div()
@@ -1917,64 +1969,74 @@ impl TeaCodeApp {
                 .rounded(px(10.0))
                 .bg(colors::BG_SURFACE())
                 .border_1()
-                .border_color(if paused {
-                    tint(colors::ACCENT_AMBER(), 0.32)
-                } else {
-                    colors::BORDER_SUBTLE()
-                })
+                .border_color(colors::BORDER_SUBTLE())
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
-                .when(paused, |d| {
-                    d.child(
-                        div()
-                            .w_full()
-                            .px(px(6.0))
-                            .py(px(3.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(7.0))
-                            .child(icon(Icon::Pause, 12.0, colors::ACCENT_AMBER()))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(colors::TEXT_SECONDARY())
-                                    .child(if turn_end_count == 0 {
-                                        "Scheduled turns paused".to_string()
-                                    } else {
-                                        format!("Scheduled turns paused · {turn_end_count}")
-                                    }),
-                            )
-                            .when(can_resume, |d| {
-                                d.child(
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(6.0))
+                        .py(px(2.5))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(colors::TEXT_MUTED())
+                                .child(if total_count == 0 {
+                                    "Scheduled".to_string()
+                                } else {
+                                    format!("Scheduled · {total_count}")
+                                }),
+                        )
+                        .when(paused && !has_other_items, |d| d.child(paused_controls())),
+                )
+                .when(!turn_end_rows.is_empty(), |d| {
+                    if show_turn_end_paused && has_other_items {
+                        d.child(
+                            div()
+                                .w_full()
+                                .px(px(4.0))
+                                .py(px(3.0))
+                                .rounded(px(7.0))
+                                .bg(tint(colors::ACCENT_AMBER(), 0.05))
+                                .border_1()
+                                .border_color(tint(colors::ACCENT_AMBER(), 0.22))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
                                     div()
-                                        .id("schedule-resume-btn")
-                                        .px(px(8.0))
-                                        .py(px(2.5))
-                                        .rounded(px(5.0))
-                                        .bg(tint(colors::ACCENT_LEAF(), 0.14))
-                                        .border_1()
-                                        .border_color(tint(colors::ACCENT_LEAF(), 0.35))
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(colors::ACCENT_LEAF())
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(tint(colors::ACCENT_LEAF(), 0.24)))
-                                        .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                            this.schedule_resume(
-                                                sid_resume.clone(),
-                                                sub_resume.clone(),
-                                            );
-                                            cx.stop_propagation();
-                                        }))
-                                        .child("Resume"),
+                                        .w_full()
+                                        .px(px(4.0))
+                                        .py(px(1.5))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(colors::TEXT_MUTED())
+                                                .child(if turn_end_count == 1 {
+                                                    "After this turn".to_string()
+                                                } else {
+                                                    format!("After this turn · {turn_end_count}")
+                                                }),
+                                        )
+                                        .child(paused_controls()),
                                 )
-                            }),
-                    )
+                                .children(turn_end_rows),
+                        )
+                    } else {
+                        d.children(turn_end_rows)
+                    }
                 })
-                .children(rows)
+                .children(other_rows)
                 .into_any_element(),
         )
     }
