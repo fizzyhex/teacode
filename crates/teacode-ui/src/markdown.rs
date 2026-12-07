@@ -159,6 +159,9 @@ fn collect_blocks(node: Node, src: &str, is_streaming: bool, out: &mut Vec<MdBlo
                     out.push(MdBlock::Visual { spec: code });
                 } else if crate::mermaid::is_mermaid_fence(&lang) {
                     out.push(MdBlock::Mermaid { code });
+                } else if let Some(url) = fenced_path(&lang, &code) {
+                    // A fence holding just a path reads as its chip.
+                    out.push(MdBlock::Paragraph { spans: vec![InlineSpan::WebLink { label: code.trim().to_string(), url }] });
                 } else {
                     out.push(MdBlock::CodeBlock { lang, code });
                 }
@@ -537,6 +540,8 @@ pub fn parse_inlines(input: &str, is_streaming_tail: bool) -> Vec<InlineSpan> {
                         label: code.to_string(),
                         tab_id: code.to_string(),
                     });
+                } else if let Some(url) = code_span_path(code) {
+                    spans.push(InlineSpan::WebLink { label: code.trim().to_string(), url });
                 } else {
                     spans.push(InlineSpan::Code(code.to_string()));
                 }
@@ -595,10 +600,147 @@ pub fn parse_inlines(input: &str, is_streaming_tail: bool) -> Vec<InlineSpan> {
     spans
 }
 
+// ---------------------------------------------------------------------------
+// Paths named without a link (mirrors packages/protocol/src/file-links.ts
+// `codeSpanPath`, `fencedPath`, `textPaths`; keep the two in step)
+// ---------------------------------------------------------------------------
+
+/// First segments that make a POSIX path without an extension unambiguous (`/etc/hosts`).
+const POSIX_ROOTS: &[&str] = &[
+    "Applications", "Library", "Users", "Volumes", "bin", "dev", "etc", "home", "lib", "mnt", "nix",
+    "opt", "private", "proc", "root", "sbin", "srv", "sys", "tmp", "usr", "var", "workspace", "workspaces",
+];
+
+/// A file name with an extension (`app.rs`, `.eslintrc.json`) or a dotfile (`.env`).
+fn has_extension(name: &str) -> bool {
+    let word = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if let Some((stem, ext)) = name.rsplit_once('.') {
+        let ext_ok = (1..=12).contains(&ext.len()) && ext.as_bytes()[0].is_ascii_alphabetic() && word(ext);
+        if ext_ok && !stem.is_empty() {
+            return stem.bytes().any(|b| b != b'.');
+        }
+    }
+    name.len() > 1 && name.starts_with('.') && name.as_bytes()[1].is_ascii_alphabetic() && word(&name[1..])
+}
+
+fn base_name(p: &str) -> &str {
+    p.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(p)
+}
+
+/// `app.rs:12`, `app.rs:12-40`, `app.rs:12:4`, `app.rs#L12-L40` → the path and its lines.
+fn split_line_suffix(t: &str) -> (&str, Option<(u32, u32)>) {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let parsed = (|| {
+        if let Some((head, frag)) = t.rsplit_once('#') {
+            let frag = frag.strip_prefix(['L', 'l'])?;
+            let (a, b) = frag.split_once('-').map(|(a, b)| (a, b.trim_start_matches(['L', 'l']))).unwrap_or((frag, frag));
+            return (digits(a) && digits(b)).then_some((head, a, b));
+        }
+        let drive = t.len() > 2 && t.as_bytes()[0].is_ascii_alphabetic() && t.as_bytes()[1] == b':';
+        let skip = if drive { 2 } else { 0 };
+        let colon = skip + t[skip..].find(':')?;
+        let (head, tail) = (&t[..colon], &t[colon + 1..]);
+        let range = match tail.split_once(':') {
+            Some((range, col)) if digits(col) => range,
+            Some(_) => return None,
+            None => tail,
+        };
+        let (a, b) = range.split_once('-').unwrap_or((range, range));
+        (digits(a) && digits(b)).then_some((head, a, b))
+    })();
+    if let Some((head, a, b)) = parsed {
+        if has_extension(base_name(head)) {
+            if let (Ok(a), Ok(b)) = (a.parse::<u32>(), b.parse::<u32>()) {
+                if a > 0 {
+                    return (head, Some((a, b.max(a))));
+                }
+            }
+        }
+    }
+    (t, None)
+}
+
+/// Whether a forward-slash string reads as a path and nothing else.
+fn path_shape(p: &str) -> bool {
+    let b = p.as_bytes();
+    let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/';
+    let home = p == "~" || p.starts_with("~/");
+    if (if drive { &p[2..] } else { p }).contains(':') || p.contains("//") {
+        return false;
+    }
+    // Drive and home paths are unambiguous, spaces and all.
+    if drive || home {
+        return true;
+    }
+    if p.starts_with('~') {
+        return false;
+    }
+    let segs: Vec<&str> = p.split('/').filter(|s| !s.is_empty()).collect();
+    let last = segs.last().copied().unwrap_or("");
+    if p.starts_with('/') {
+        let known = segs.first().is_some_and(|s| POSIX_ROOTS.contains(s));
+        if p.contains(char::is_whitespace) && !known {
+            return false;
+        }
+        return segs.len() >= 2 && (known || has_extension(last));
+    }
+    let segment_ok = |s: &&str| s.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '@' | '+' | '~' | '-'));
+    if !segs.iter().all(segment_ok) {
+        return false;
+    }
+    if p.starts_with("./") || p.starts_with("../") {
+        return segs.len() >= 2;
+    }
+    if segs.iter().all(|s| s.bytes().all(|b| b.is_ascii_digit() || b == b'.')) {
+        return false;
+    }
+    if p.ends_with('/') {
+        return segs.iter().all(|s| s.chars().any(char::is_alphabetic));
+    }
+    segs.len() >= 2 && has_extension(last)
+}
+
+/// The path an inline code span names, as a `file:` link target (forward
+/// slashes, then `:12-40` when it names lines), or `None` when it is
+/// anything else: code, a URL, a version number, a glob, prose like `a/b`.
+/// The `file:` says "a file" outright, so `packages/pwa/` is never taken
+/// for a web address.
+pub fn code_span_path(code: &str) -> Option<String> {
+    let raw = code.trim();
+    if raw.is_empty()
+        || raw.len() > 400
+        || raw.contains("://")
+        || raw.chars().any(|c| matches!(c, '<' | '>' | '|' | '"' | '*' | '?' | '$' | '`' | '{' | '}' | '\0' | '\r' | '\n' | '\t' | ';'))
+        || crate::util::is_non_local_path(raw)
+    {
+        return None;
+    }
+    let (head, lines) = split_line_suffix(raw);
+    let path = head.replace('\\', "/");
+    if !path_shape(&path) {
+        return None;
+    }
+    Some(match lines {
+        Some((a, b)) if a == b => format!("file:{path}:{a}"),
+        Some((a, b)) => format!("file:{path}:{a}-{b}"),
+        None => format!("file:{path}"),
+    })
+}
+
+/// The path a fenced code block holds, when it holds exactly one and nothing else.
+pub fn fenced_path(lang: &str, code: &str) -> Option<String> {
+    let lang = lang.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    let body = code.trim();
+    if !matches!(lang.as_str(), "" | "text" | "txt" | "plain" | "plaintext" | "path") || body.is_empty() || body.contains('\n') {
+        return None;
+    }
+    code_span_path(body)
+}
+
 /// A local file named bare in prose at `start`: a `<file:…>` autolink, a
-/// `file://` URL, or a Windows drive path ending in a file name with an
-/// extension. Returns where it ends and its target. Trailing sentence
-/// punctuation stays prose.
+/// `file://` URL, a Windows drive path ending in a file name with an
+/// extension, or a home path (`~/notes/todo.md`). Returns where it ends and
+/// its target. Trailing sentence punctuation stays prose.
 fn match_bare_file_at(input: &str, start: usize) -> Option<(usize, String)> {
     let rest = &input[start..];
     let prev = input[..start].chars().next_back();
@@ -621,7 +763,8 @@ fn match_bare_file_at(input: &str, start: usize) -> Option<(usize, String)> {
         && bytes[1] == b':'
         && matches!(bytes[2], b'\\' | b'/')
         && !bytes.get(3).is_some_and(|b| b.is_ascii_whitespace());
-    if !is_url && !is_drive {
+    let is_home = rest.len() > 2 && (rest.starts_with("~/") || rest.starts_with("~\\"));
+    if !is_url && !is_drive && !is_home {
         return None;
     }
     let mut end = rest
@@ -645,6 +788,10 @@ fn match_bare_file_at(input: &str, start: usize) -> Option<(usize, String)> {
         if ext.is_empty() || ext.len() > 8 || !ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return None;
         }
+    }
+    if is_drive || is_home {
+        // Same rules as a path in code (no `$`, `;`, globs …), so the PWA agrees.
+        code_span_path(target)?;
     } else if target.len() <= "file://".len() {
         return None;
     }
@@ -950,6 +1097,60 @@ mod tests {
             .collect();
         assert_eq!(links, vec!["C:\\Users\\me\\out.png", "file:///tmp/a.txt", "file:///C:/x/b.md"]);
         assert_eq!(spans.last(), Some(&InlineSpan::Text("). Not C:\\Program or a:b.".into())));
+    }
+
+    /// Mirrors packages/daemon/src/__tests__/path-chips.test.ts.
+    #[test]
+    fn paths_in_inline_code_are_detected_like_the_pwa() {
+        let p = |s: &str| code_span_path(s);
+        // Windows
+        assert_eq!(p("C:\\Users\\me\\notes.txt").as_deref(), Some("file:C:/Users/me/notes.txt"));
+        assert_eq!(p("C:/Program Files (x86)/Tool/tool.exe").as_deref(), Some("file:C:/Program Files (x86)/Tool/tool.exe"));
+        assert_eq!(p("E:\\Dev\\teacode\\").as_deref(), Some("file:E:/Dev/teacode/"));
+        assert_eq!(p("d:/src/app.rs:12-40").as_deref(), Some("file:d:/src/app.rs:12-40"));
+        // POSIX
+        assert_eq!(p("/etc/hosts").as_deref(), Some("file:/etc/hosts"));
+        assert_eq!(p("/Users/me/My Notes/todo.md").as_deref(), Some("file:/Users/me/My Notes/todo.md"));
+        assert_eq!(p("/srv/app/run.sh").as_deref(), Some("file:/srv/app/run.sh"));
+        // Home
+        assert_eq!(p("~").as_deref(), Some("file:~"));
+        assert_eq!(p("~\\Documents\\plan.md").as_deref(), Some("file:~/Documents/plan.md"));
+        // Relative
+        assert_eq!(p("src/app.rs").as_deref(), Some("file:src/app.rs"));
+        assert_eq!(p("src\\app.rs:12").as_deref(), Some("file:src/app.rs:12"));
+        assert_eq!(p("src/app.rs#L3-L9").as_deref(), Some("file:src/app.rs:3-9"));
+        assert_eq!(p("src/app.rs:12:4").as_deref(), Some("file:src/app.rs:12"));
+        assert_eq!(p("./run.sh").as_deref(), Some("file:./run.sh"));
+        assert_eq!(p("../README").as_deref(), Some("file:../README"));
+        assert_eq!(p(".github/workflows/ci.yml").as_deref(), Some("file:.github/workflows/ci.yml"));
+        assert_eq!(p("packages/pwa/").as_deref(), Some("file:packages/pwa/"));
+        assert_eq!(p("config/.env").as_deref(), Some("file:config/.env"));
+        // False positives
+        for code in [
+            "https://example.com/a/b.png", "file://host/share/x.txt", "//cdn.example.com/x.js", "\\\\server\\share\\x.txt",
+            "1.2.3", "v1.2/3.4", "1/2", "a/b", "and/or", "km/h", "TCP/IP", "@types/node", "react-dom/client",
+            "/api/users", "/tmp", "/", "./", "package.json", "std::fs::read", "src/*.ts", "$HOME/x.txt",
+            "a | b/c.txt", "cd src/app.rs", "x = a/b.c", "{a,b}/c.txt", "~user/x.txt", "",
+        ] {
+            assert_eq!(p(code), None, "{code}");
+        }
+    }
+
+    #[test]
+    fn path_code_spans_and_fences_become_file_links() {
+        let spans = parse_inlines("Edited `src/app.rs:12`, ran `cargo build`.", false);
+        assert_eq!(spans[1], InlineSpan::WebLink { label: "src/app.rs:12".into(), url: "file:src/app.rs:12".into() });
+        assert_eq!(spans[3], InlineSpan::Code("cargo build".into()));
+        let blocks = parse_markdown("```\n~/notes/todo.md\n```\n", false);
+        assert_eq!(
+            blocks,
+            vec![MdBlock::Paragraph { spans: vec![InlineSpan::WebLink { label: "~/notes/todo.md".into(), url: "file:~/notes/todo.md".into() }] }]
+        );
+        assert!(matches!(parse_markdown("```sh\n~/notes/todo.md\n```\n", false)[0], MdBlock::CodeBlock { .. }));
+        // Bare home paths in prose too, without the sentence's full stop.
+        let spans = parse_inlines("Also ~/plans/q3.md. Not a/b.", false);
+        assert_eq!(spans[1], InlineSpan::WebLink { label: "~/plans/q3.md".into(), url: "~/plans/q3.md".into() });
+        assert_eq!(spans[2], InlineSpan::Text(". Not a/b.".into()));
     }
 
     #[test]

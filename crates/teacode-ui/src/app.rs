@@ -608,6 +608,8 @@ enum MenuAction {
     CopyImage(PathBuf),
     OpenPathExternal(PathBuf),
     RevealInFolder(PathBuf),
+    /// Open a markdown file in a tab of its own (not tiled beside).
+    OpenDocTab(PathBuf),
     ScrollToBottom,
     NewNote,
     OpenMarkdown,
@@ -4302,9 +4304,7 @@ impl TeaCodeApp {
                         entries.push(item("Copy path", None, MenuAction::CopyText(p.to_string_lossy().into_owned(), "path")));
                     }
                     LinkAction::LinkedFile(url) => {
-                        let path = file_chips::file_link_target(url).map(|t| t.path).unwrap_or_else(|| url.clone());
-                        entries.push(item("Open file", None, MenuAction::Link(link.clone())));
-                        entries.push(item("Copy path", None, MenuAction::CopyText(path, "path")));
+                        entries.extend(self.linked_file_menu(&link, url, section.map(|s| s.id.as_str())));
                     }
                 }
             }
@@ -4423,6 +4423,9 @@ impl TeaCodeApp {
                 if let Err(err) = reveal_in_folder(&path) {
                     self.toast(format!("Could not reveal file: {err}"), true, cx);
                 }
+            }
+            MenuAction::OpenDocTab(path) => {
+                self.open_doc_path(path, false, cx);
             }
             MenuAction::ScrollToBottom => self.chat_scroll.scroll_to_bottom(),
             MenuAction::NewNote => self.new_note(cx),
@@ -13638,15 +13641,15 @@ fn flatten_inlines(
                 if let Some(target) = file_chips::file_link_target(url) {
                     let look = files(&target);
                     let muted = look.as_ref().is_some_and(|l| !l.exists);
-                    let (name, suffix) = file_chips::chip_label(label, &target);
-                    let icon = if look.as_ref().is_some_and(|l| l.dir) {
+                    let (name, suffix) = file_chips::chip_label(label, &target, look.as_ref().map(|l| l.display.as_str()));
+                    let icon = if look.as_ref().is_some_and(|l| l.dir) || (look.is_none() && target.path.ends_with(['/', '\\'])) {
                         Icon::Folder
                     } else if file_chips::is_image_name(&target.path) {
                         Icon::Image
                     } else {
                         Icon::File
                     };
-                    let full = look.map(|l| l.path.to_string_lossy().into_owned()).unwrap_or_else(|| target.path.clone());
+                    let full = look.map(|l| l.full).unwrap_or_else(|| target.path.clone());
                     let mut c = chip(icon, colors::ACCENT_AMBER(), &name, false, bold, LinkAction::LinkedFile(url.clone()));
                     c.suffix = suffix.as_deref();
                     c.muted = muted;
@@ -13739,6 +13742,8 @@ fn runnable_codeblock_shell(lang: &str) -> Option<&'static str> {
 fn collect_linked_image_urls(spans: &[InlineSpan], out: &mut Vec<(String, String)>) {
     for span in spans {
         match span {
+            // A path merely named in code is a chip, not a picture to show (as on the PWA).
+            InlineSpan::WebLink { label, url } if crate::markdown::code_span_path(label).as_deref() == Some(url.as_str()) => {}
             InlineSpan::WebLink { label, url } => {
                 out.push((label.clone(), url.clone()));
             }
