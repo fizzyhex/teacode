@@ -33,12 +33,21 @@ describe("buildPwa", () => {
     expect(runningSheet).toContain("#34d399");
 
     const assets = await readdir(path.join(distDir, "assets"));
-    const jsFiles = assets.filter((f) => f.endsWith(".js"));
-    const cssFiles = assets.filter((f) => f.endsWith(".css"));
-    expect(jsFiles.length).toBeGreaterThanOrEqual(1);
-    expect(cssFiles.length).toBeGreaterThanOrEqual(1);
-
     const html = await readFile(path.join(distDir, "index.html"), "utf8");
+    // The entry script and the stylesheets index.html loads (mermaid and
+    // Tree-sitter are chunks of their own, loaded on first use).
+    const jsFiles = [/src="\/assets\/([^"]+\.js)"/.exec(html)![1]!];
+    const cssFiles = [...html.matchAll(/href="\/assets\/([^"]+\.css)"/g)].map((m) => m[1]!);
+    expect(assets).toContain(jsFiles[0]);
+    expect(cssFiles.length).toBe(2);
+    for (const css of cssFiles) expect(assets).toContain(css);
+    expect(assets.some((f) => /^treesitter-.*\.js$/.test(f))).toBe(true);
+    expect(assets.some((f) => /^mermaid\.core-.*\.js$/.test(f))).toBe(true);
+    expect(assets.some((f) => /^tree-sitter-[0-9a-f]+\.wasm$/.test(f))).toBe(true);
+    expect(assets.some((f) => /^hl-python-[0-9a-f]+\.scm$/.test(f))).toBe(true);
+    const highlightCss = await readFile(path.join(distDir, "assets", cssFiles[1]!), "utf8");
+    expect(highlightCss).toContain(".hl-keyword{color:#c084fc}");
+
     // No inline scripts or styles (strict CSP)
     expect(html).not.toMatch(/<style[\s>]/i);
     expect(html).not.toMatch(/\sstyle=/i);
@@ -54,6 +63,9 @@ describe("buildPwa", () => {
     const jsContent = await readFile(path.join(distDir, "assets", jsFiles[0]), "utf8");
     expect(jsContent).not.toContain("ZodError");
     expect(jsContent).not.toContain("invalid_type");
+    // Nor mermaid or web-tree-sitter: they load on first use.
+    expect(jsContent).not.toContain("flowchart-v2");
+    expect(jsContent).not.toContain("ts_parser_new");
 
     // Verify manifest
     const manifest = JSON.parse(await readFile(path.join(distDir, "manifest.webmanifest"), "utf8"));

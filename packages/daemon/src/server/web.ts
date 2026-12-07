@@ -8,10 +8,14 @@ import { hardLinkNames } from "./hard-links.ts";
 import { getSessionChatDir, getSessionTmpDir, isSafeId, resolveCwd, type StoragePaths } from "../storage/paths.ts";
 import { isCompiled, shippedPwaDir } from "../runtime.ts";
 
-/** The phone app's Content-Security-Policy: same origin only, no inline code. */
+/**
+ * The phone app's Content-Security-Policy: same origin only, no inline code.
+ * WebAssembly may compile (code highlighting's Tree-sitter grammars); scripts
+ * still can't eval.
+ */
 export const CONTENT_SECURITY_POLICY = [
   "default-src 'self'",
-  "script-src 'self'",
+  "script-src 'self' 'wasm-unsafe-eval'",
   "style-src 'self'",
   "img-src 'self' blob: data:",
   "media-src 'self' blob:",
@@ -126,7 +130,7 @@ async function defaultPwaDir(): Promise<string | null> {
 }
 
 /** File names with a content hash never change; everything else revalidates. */
-const HASHED_NAME = /[-.][A-Za-z0-9_]{8,}\.(?:js|css|woff2?|png|svg|webp|jpg|ico|map)$/;
+const HASHED_NAME = /[-.][A-Za-z0-9_]{8,}\.(?:js|css|woff2?|png|svg|webp|jpg|ico|map|wasm|scm)$/;
 
 export class PwaAssets {
   private found: string | null = null;

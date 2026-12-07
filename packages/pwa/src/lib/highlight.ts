@@ -1,9 +1,62 @@
-// Small syntax highlighter for fenced code: the same languages and colours as
-// the desktop's Tree-sitter highlighter (crates/teacode-ui/src/highlight.rs),
-// done with one tokenising regex per language so it costs no dependency.
-// Unknown languages come back escaped and plain, like the desktop's fallback.
+// Syntax highlighting for code blocks and tool output: Tree-sitter, with the
+// desktop's grammars, queries and colours (assets/highlight/, shared with
+// crates/teacode-ui/src/highlight.rs).
+//
+// Tree-sitter runs in WebAssembly (web-tree-sitter, lazy-loaded with each
+// grammar on first use: see treesitter.ts). Until a block's grammar has loaded,
+// and for the composer (which colours as you type), a small tokenising regex
+// stands in for the few languages it knows; anything else shows plain.
 
-export type HlKind = "comment" | "keyword" | "string" | "number" | "function" | "type" | "property" | "punct";
+import LANGUAGES from "../../../../assets/highlight/languages.json";
+import PALETTE from "../../../../assets/highlight/palette.json";
+import type { TreeHighlighter } from "./treesitter.ts";
+
+/** A colour class (palette.json `kinds`): `.hl-<kind>`, written by build.ts. */
+export type HlKind = keyof typeof PALETTE.kinds;
+export type HlToken = [HlKind | null, string];
+
+/** Code longer than this stays plain (as on the desktop). */
+export const MAX_HIGHLIGHT_CHARS = 256 * 1024;
+
+const ALIASES = new Map<string, string>();
+for (const [name, entry] of Object.entries(LANGUAGES.languages)) {
+  ALIASES.set(name, name);
+  for (const a of entry.aliases) ALIASES.set(a, name);
+}
+
+/** The language a fence's info string asks for (`py`, `ZSH title=x`, `rust,ignore`), if highlighted. */
+export function canonicalLang(info: string): string | null {
+  const first = info.trim().split(/[\s,{]/)[0]!.replace(/^\./, "").toLowerCase();
+  return (first && ALIASES.get(first)) || null;
+}
+
+// Sorted, as the desktop hands them to tree-sitter-highlight: on a tie, the first wins.
+const CAPTURE_NAMES = (Object.keys(PALETTE.captures) as Array<keyof typeof PALETTE.captures>).sort();
+
+/**
+ * The kind of a query capture (`keyword.function` → keyword): of the palette's
+ * names whose parts all appear in the capture's, the one with the most parts
+ * (tree-sitter-highlight's rule, as on the desktop).
+ */
+export function kindForCapture(capture: string): HlKind | null {
+  const parts = capture.split(".");
+  let best: string | null = null;
+  let bestLen = 0;
+  for (const name of CAPTURE_NAMES) {
+    const np = name.split(".");
+    if (np.length > bestLen && np.every((p) => parts.includes(p))) {
+      best = name;
+      bestLen = np.length;
+    }
+  }
+  return best ? (PALETTE.captures[best as keyof typeof PALETTE.captures] as HlKind) : null;
+}
+
+/** palette.json's colours: `.hl-<kind>` rules and the default text colour (for build.ts). */
+export function paletteCss(): string {
+  const rules = Object.entries(PALETTE.kinds).map(([k, c]) => `.hl-${k}{color:${c}}`);
+  return `.md-body .md-code pre code,.tc-code{color:${PALETTE.default}}\n${rules.join("\n")}\n`;
+}
 
 interface LangSpec {
   keywords: Set<string>;
@@ -67,26 +120,16 @@ const JSON_SPEC: LangSpec = {
 };
 
 function specFor(lang: string): LangSpec | null {
-  switch (lang.trim().split(/\s+/)[0]!.toLowerCase()) {
-    case "rs":
+  switch (canonicalLang(lang)) {
     case "rust":
       return RUST;
-    case "ts":
     case "typescript":
-    case "js":
     case "javascript":
     case "tsx":
-    case "jsx":
-    case "mjs":
-    case "cjs":
       return TS;
-    case "sh":
     case "bash":
-    case "zsh":
-    case "shell":
       return BASH;
     case "json":
-    case "jsonc":
       return JSON_SPEC;
     default:
       return null;
@@ -101,7 +144,7 @@ export function escapeHtml(s: string): string {
 
 /** Whether `lang` gets colours (otherwise the code is shown plain). */
 export function isHighlighted(lang: string): boolean {
-  return Boolean(lang.trim()) && specFor(lang) !== null;
+  return canonicalLang(lang) !== null;
 }
 
 /** Tokens of `code` as `[kind | null, text]`, in order; concatenated they give back `code`. */
@@ -185,20 +228,114 @@ export function tokenize(lang: string, code: string): Array<[HlKind | null, stri
   return out;
 }
 
-const CLASS: Record<HlKind, string> = {
-  comment: "hl-comment",
-  keyword: "hl-keyword",
-  string: "hl-string",
-  number: "hl-number",
-  function: "hl-function",
-  type: "hl-type",
-  property: "hl-property",
-  punct: "hl-punct",
-};
+// ---------------------------------------------------------------------------
+// Tree-sitter (lazy)
+// ---------------------------------------------------------------------------
+
+/** True in a build that ships the grammars (build.ts; undefined outside one, as in tests). */
+declare const __TEACODE_HL__: boolean | undefined;
+
+/** Whether Tree-sitter can be asked at all. */
+let available = (() => {
+  try {
+    return __TEACODE_HL__ === true;
+  } catch {
+    return false;
+  }
+})();
+let treeHighlighter: Promise<TreeHighlighter | null> | null = null;
+
+function getTreeHighlighter(): Promise<TreeHighlighter | null> {
+  treeHighlighter ??= import("./treesitter.ts")
+    .then((m) => m.browserHighlighter())
+    .catch((err) => {
+      console.warn("[highlight] Tree-sitter unavailable:", err);
+      available = false;
+      return null;
+    });
+  return treeHighlighter;
+}
+
+/** For tests: highlight with this instead of the lazy-loaded one. */
+export function setTreeHighlighter(h: TreeHighlighter | null): void {
+  treeHighlighter = Promise.resolve(h);
+  available = h !== null;
+  treeCache.clear();
+}
+
+const treeCache = new Map<string, HlToken[]>();
+const cacheKey = (lang: string, code: string) => `${lang}\u0000${code}`;
+
+/** The Tree-sitter grammar file for `lang`, if it has one. */
+function wasmFor(lang: string): string | null {
+  const entry = (LANGUAGES.languages as Record<string, { wasm: string | null }>)[lang];
+  return entry?.wasm ?? null;
+}
+
+/** Whether Tree-sitter could still improve on what `highlightToHtml` gives now. */
+export function canUpgrade(info: string, code: string): boolean {
+  const lang = canonicalLang(info);
+  return available && !!lang && !!wasmFor(lang) && code.length <= MAX_HIGHLIGHT_CHARS && !treeCache.has(cacheKey(lang, code));
+}
+
+/** Highlights `code` with Tree-sitter (loading its grammar); true when it has colours now. */
+export async function upgradeHighlight(info: string, code: string): Promise<boolean> {
+  const lang = canonicalLang(info);
+  const wasm = lang ? wasmFor(lang) : null;
+  if (!available || !lang || !wasm || code.length > MAX_HIGHLIGHT_CHARS) return false;
+  const key = cacheKey(lang, code);
+  if (treeCache.has(key)) return true;
+  const h = await getTreeHighlighter();
+  const tokens = h ? await h.highlight(lang, wasm, code) : null;
+  if (!tokens) return false;
+  if (treeCache.size > 400) treeCache.clear();
+  treeCache.set(key, tokens);
+  return true;
+}
+
+/** The best tokens available now: Tree-sitter's when cached, else the regex's. */
+export function tokensNow(info: string, code: string): HlToken[] {
+  const lang = canonicalLang(info);
+  if (!lang || code.length > MAX_HIGHLIGHT_CHARS) return [[null, code]];
+  return treeCache.get(cacheKey(lang, code)) ?? tokenize(info, code);
+}
 
 /** Escaped HTML for `code`, with `<span class="hl-…">` around highlighted tokens. */
 export function highlightToHtml(lang: string, code: string): string {
-  return tokenize(lang, code)
-    .map(([kind, text]) => (kind ? `<span class="${CLASS[kind]}">${escapeHtml(text)}</span>` : escapeHtml(text)))
+  return tokensNow(lang, code)
+    .map(([kind, text]) => (kind ? `<span class="hl-${kind}">${escapeHtml(text)}</span>` : escapeHtml(text)))
     .join("");
+}
+
+/**
+ * What a command's output most likely is, from a cheap look: `json` for a
+ * whole JSON document (or JSON lines), `diff` for a unified diff.
+ */
+export function sniffOutputLang(command: string | undefined, output: string): string | null {
+  const t = output.trim();
+  if (!t) return null;
+  const cmd = (command ?? "").trimStart();
+  const lines = t.split("\n");
+  const first = lines[0] ?? "";
+  if (
+    first.startsWith("diff --git ") ||
+    (first.startsWith("--- ") && (lines[1] ?? "").startsWith("+++ ")) ||
+    (/^(?:git (?:diff|show)|diff )/.test(cmd) && t.includes("\n@@ "))
+  ) {
+    return "diff";
+  }
+  const isJson = (s: string) => {
+    try {
+      JSON.parse(s);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  if (((t.startsWith("{") && t.endsWith("}")) || (t.startsWith("[") && t.endsWith("]"))) && t.length <= MAX_HIGHLIGHT_CHARS && isJson(t)) {
+    return "json";
+  }
+  const head = lines.slice(0, 8);
+  if (head[0]!.startsWith("{") && head.every((l) => isJson(l.trim()))) return "json";
+  return null;
 }

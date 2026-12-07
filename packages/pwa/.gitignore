@@ -1,0 +1,4 @@
+node_modules/
+dist/
+# Downloaded grammars (bun run packages/pwa/grammars.ts; build.ts fetches them too).
+grammars/

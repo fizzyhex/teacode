@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 import { cp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import LANGUAGES from "../../assets/highlight/languages.json";
+import { fetchGrammars, GRAMMAR_DIR } from "./grammars.ts";
+import { paletteCss } from "./src/lib/highlight.ts";
 
 const PWA_DIR = import.meta.dir;
 const REPO_ROOT = path.resolve(PWA_DIR, "..", "..");
@@ -13,6 +16,37 @@ const MONOCHROME_LOGO_FG = "#f4f4f5";
 /** Matches `--accent-green` in styles.css and `ACCENT_GREEN` in crates/teacode-ui/src/theme.rs. */
 const TERMINAL_ACCENT_GREEN = "#34d399";
 const TERMINAL_FRAME_SIZE = 24;
+const HIGHLIGHT_QUERY_DIR = path.resolve(REPO_ROOT, "assets", "highlight", "queries");
+
+const contentHash = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex").slice(0, 10);
+
+/** Writes `bytes` as dist/assets/<stem>-<hash>.<ext>; returns its URL. */
+async function writeHashed(stem: string, ext: string, bytes: Uint8Array | string): Promise<string> {
+  const rel = `assets/${stem}-${contentHash(bytes)}.${ext}`;
+  await writeFile(path.join(DIST_DIR, rel), bytes);
+  return `/${rel}`;
+}
+
+/**
+ * Code highlighting's files, as hashed assets the app fetches on first use:
+ * the web-tree-sitter runtime, each language's grammar and its query (the
+ * desktop's, assets/highlight/queries/). Returns file name → URL.
+ */
+async function writeHighlightAssets(): Promise<Record<string, string>> {
+  await fetchGrammars(true);
+  const urls: Record<string, string> = {};
+  const runtime = path.join(path.dirname(Bun.resolveSync("web-tree-sitter/package.json", PWA_DIR)), "tree-sitter.wasm");
+  urls["tree-sitter.wasm"] = await writeHashed("tree-sitter", "wasm", await readFile(runtime));
+  for (const [lang, entry] of Object.entries(LANGUAGES.languages)) {
+    const wasm = (entry as { wasm: string | null }).wasm;
+    if (!wasm) continue;
+    const bin = Bun.file(path.join(GRAMMAR_DIR, wasm));
+    if (!(await bin.exists())) continue;
+    urls[wasm] = await writeHashed(wasm.replace(/\.wasm$/, ""), "wasm", new Uint8Array(await bin.arrayBuffer()));
+    urls[`${lang}.scm`] = await writeHashed(`hl-${lang}`, "scm", await readFile(path.join(HIGHLIGHT_QUERY_DIR, `${lang}.scm`), "utf8"));
+  }
+  return urls;
+}
 
 function extractSvgInner(svg: string): string {
   const openEnd = svg.indexOf(">");
@@ -60,13 +94,34 @@ export async function buildPwa(): Promise<string> {
   await mkdir(path.join(DIST_DIR, "providers"), { recursive: true });
   await mkdir(path.join(DIST_DIR, "terminal"), { recursive: true });
 
+  const highlightFiles = await writeHighlightAssets();
+  const highlightCss = await writeHashed("highlight", "css", paletteCss());
+
   const appBuild = await Bun.build({
     entrypoints: [path.join(PWA_DIR, "src", "main.tsx")],
     outdir: DIST_DIR,
     target: "browser",
     format: "esm",
     minify: true,
-    splitting: false,
+    // Heavy, rarely needed parts (mermaid, Tree-sitter) load as their own chunks.
+    splitting: true,
+    define: {
+      __TEACODE_HL__: "true",
+      __TEACODE_HL_FILES__: JSON.stringify(highlightFiles),
+    },
+    plugins: [
+      {
+        // web-tree-sitter imports these only when it runs under Node.
+        name: "no-node-builtins",
+        setup(build) {
+          build.onResolve({ filter: /^(?:module|fs\/promises)$/ }, (args) => ({ path: args.path, namespace: "node-stub" }));
+          build.onLoad({ filter: /.*/, namespace: "node-stub" }, () => ({
+            contents: "export default {}; export const createRequire = () => { throw new Error('not in a browser'); };",
+            loader: "js",
+          }));
+        },
+      },
+    ],
     naming: {
       entry: "assets/[name]-[hash].[ext]",
       chunk: "assets/[name]-[hash].[ext]",
@@ -124,6 +179,7 @@ export async function buildPwa(): Promise<string> {
     "/index.html",
     jsAsset,
     ...(cssAsset ? [cssAsset] : []),
+    highlightCss,
     ...ICON_FILES.map((i) => `/icons/${i.dest}`),
     ...providerLogoFiles.map((f) => `/providers/${f}`),
     ...terminalSheetFiles.map((f) => `/terminal/${f}`),
@@ -176,7 +232,9 @@ export async function buildPwa(): Promise<string> {
     "utf8",
   );
 
-  const cssLink = cssAsset ? `\n    <link rel="stylesheet" href="${cssAsset}" />` : "";
+  const cssLink =
+    (cssAsset ? `\n    <link rel="stylesheet" href="${cssAsset}" />` : "") +
+    `\n    <link rel="stylesheet" href="${highlightCss}" />`;
   const indexHtml = `<!doctype html>
 <html lang="en">
   <head>
