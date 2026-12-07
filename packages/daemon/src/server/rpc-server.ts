@@ -10,6 +10,7 @@ import {
   type ClientCapability,
   type DaemonEvent,
   type DeviceInfo,
+  type FileSearchResult,
   type InviteInfo,
   type MediaAttachmentInput,
   type PairingCode,
@@ -26,6 +27,7 @@ import {
   gitStatus,
   gitSwitch,
 } from "../git/git.ts";
+import { FileSearchIndex } from "../storage/file-search.ts";
 import { resolveCwd } from "../storage/paths.ts";
 import { readSettings, writeSettings } from "../storage/settings.ts";
 import { AccessStore, type StoredDevice, type StoredInvite } from "../auth/access-store.ts";
@@ -157,6 +159,7 @@ export class DaemonRpcServer implements UiCommandRouter {
   private readonly listeners: Partial<Record<ListenerKind, Listener>> = {};
   private detachPush: (() => void) | null = null;
   private readonly home: string;
+  private readonly fileSearch = new FileSearchIndex();
 
   constructor(
     private readonly engine: SessionEngine,
@@ -1144,6 +1147,19 @@ export class DaemonRpcServer implements UiCommandRouter {
             ? { sessionId: principal!.sessionId }
             : { sessionId: params.sessionId as string | undefined, cwd: params.cwd as string | undefined },
         );
+      case "files.search": {
+        // Only the session's own working folder; a session without one has nothing to offer.
+        const meta = await this.engine.store.loadMeta(params.sessionId as string);
+        if (!meta) throw new Error("Session not found.");
+        const cwd = meta.cwd?.trim();
+        if (!cwd) return { files: [] } satisfies FileSearchResult;
+        const files = await this.fileSearch.search(
+          resolveCwd(cwd),
+          params.query as string,
+          (params.limit as number | undefined) ?? 20,
+        );
+        return { files } satisfies FileSearchResult;
+      }
       case "skills.setEnabled":
         return this.engine.setSkillEnabled({
           skillId: params.skillId as string,

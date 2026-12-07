@@ -1,9 +1,12 @@
-import { useState } from "preact/hooks";
+import { useRef, useState } from "preact/hooks";
 import { pushBusy, pushState, toggleNotifications } from "../state/store.ts";
 import { Icon } from "./Icon.tsx";
+import { useDismiss } from "./useDismiss.ts";
 
 export function NotificationButton() {
   const [iosTipOpen, setIosTipOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  useDismiss(wrapRef, iosTipOpen, () => setIosTipOpen(false));
   const state = pushState.value;
 
   if (state === "unsupported") return null;
@@ -24,7 +27,7 @@ export function NotificationButton() {
         : "Enable notifications";
 
   return (
-    <div class="notif-wrap">
+    <div class="notif-wrap" ref={wrapRef}>
       <button
         type="button"
         class={state === "enabled" ? "icon-btn icon-btn-lit" : "icon-btn"}

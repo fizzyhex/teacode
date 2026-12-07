@@ -95,6 +95,7 @@ export const METHOD_RULES = {
   "providers.authenticate": owner,
   "permission.respond": drive("permission"),
   "macros.list": view("optional"),
+  "files.search": chat("sessionId"),
   "approvals.set": owner,
   "skills.setEnabled": owner,
 
