@@ -16,6 +16,7 @@ import {
 describe("files the daemon won't hand out", () => {
   test("each refusal reason maps to a placeholder reason", () => {
     expect(fileUnavailableFrom(403, { reason: "outside-workspace" })).toBe("outside-workspace");
+    expect(fileUnavailableFrom(403, { reason: "not-media" })).toBe("not-media");
     expect(fileUnavailableFrom(403, { reason: "denied-name" })).toBe("sensitive");
     expect(fileUnavailableFrom(403, { reason: "denied-path" })).toBe("sensitive");
     expect(fileUnavailableFrom(403, { reason: "denied-link" })).toBe("link");
@@ -28,13 +29,14 @@ describe("files the daemon won't hand out", () => {
   });
 
   test("every reason has its own plain explanation", () => {
-    const reasons: FileUnavailable[] = ["outside-workspace", "sensitive", "link", "missing", "too-large", "unreachable"];
+    const reasons: FileUnavailable[] = ["outside-workspace", "not-media", "sensitive", "link", "missing", "too-large", "unreachable"];
     const copy = reasons.map(fileUnavailableCopy);
     expect(new Set(copy.map((c) => c.label)).size).toBe(reasons.length);
     expect(new Set(copy.map((c) => c.detail)).size).toBe(reasons.length);
     expect(fileUnavailableCopy("outside-workspace").detail).toContain(
       "Shared guests can only open images, video and audio from outside this session's folder.",
     );
+    expect(fileUnavailableCopy("not-media").label).toBe("Not a real image");
     expect(fileUnavailableCopy("sensitive").label).toBe("Blocked as sensitive");
     expect(fileUnavailableCopy("missing").label).toBe("File not available");
     expect(fileUnavailableCopy("too-large").label).toBe("Too large to open here");

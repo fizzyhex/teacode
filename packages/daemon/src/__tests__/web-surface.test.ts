@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { realpathSync, symlinkSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, parse } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { ModelInfo } from "@teacode/protocol";
 import { fileLinkPath, fileRefId } from "@teacode/protocol/file-links";
@@ -456,7 +456,7 @@ describe("files a transcript links to", () => {
       // Named like a picture, but text: not media.
       const fake = await get(`/files/${a.id}/${ref(outFake)}`, guestA);
       expect(fake.status).toBe(403);
-      expect(await reason(fake)).toBe("outside-workspace");
+      expect(await reason(fake)).toBe("not-media");
       const gone = await get(`/files/${a.id}/${ref(outGonePic)}`, guestA);
       expect(gone.status).toBe(404);
       expect(await reason(gone)).toBe("missing");
@@ -509,6 +509,29 @@ describe("files a transcript links to", () => {
         const res = await get(`/files/${a.id}/${ref(fileLink)}`, guestA);
         expect(res.status).toBe(403);
         expect(await reason(res)).toBe("denied-link");
+      }
+    });
+
+    test("a folder as broad as a drive root or the home folder counts as none: media only", async () => {
+      const owner = server.access.getOwnerToken();
+      const home = homedir();
+      // Never written: a guest's refusal for a non-media file outside a real
+      // folder comes before the disk is touched, so these must be 403, not 404.
+      for (const cwd of [parse(home).root, home, dirname(home)]) {
+        const s = await engine.createSession({ title: `broad ${cwd}`, cwd });
+        const plain = join(cwd, `teacode-test-${Date.now()}-absent.txt`);
+        const pic = join(realpathSync(root), "pic.png");
+        await writeFile(pic, PNG);
+        await store.writeSection(s.id, `[t](${pathToFileURL(plain).href}) [p](${pathToFileURL(pic).href})`);
+        const { token: guest } = server.access.addInvite({ sessionId: s.id, level: "view" });
+        const ref = (p: string) => fileRefId(fileLinkPath(p)!);
+        const res = await get(`/files/${s.id}/${ref(plain)}`, guest);
+        expect(res.status).toBe(403);
+        expect(await reason(res)).toBe("outside-workspace");
+        // The owner is looked up as before: the file simply isn't there.
+        expect((await get(`/files/${s.id}/${ref(plain)}`, owner)).status).toBe(404);
+        // Media still works for the guest.
+        expect((await get(`/files/${s.id}/${ref(pic)}`, guest)).status).toBe(200);
       }
     });
 

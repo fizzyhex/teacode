@@ -104,7 +104,7 @@ async function openSessionFile(sessionId: string, path: string, chip?: HTMLEleme
 export function FileUnavailableCard({ path, reason, alt }: { path: string; reason: FileUnavailable; alt?: string }) {
   const { label, detail } = fileUnavailableCopy(reason);
   const name = alt || fileBaseName(path);
-  const blocked = reason === "outside-workspace" || reason === "sensitive" || reason === "link";
+  const blocked = reason === "outside-workspace" || reason === "not-media" || reason === "sensitive" || reason === "link";
   const [open, setOpen] = useState(false);
   return (
     <button
@@ -180,7 +180,14 @@ export function SessionFileImage({
       // An SVG opened as a page would run on the app's origin: shown inline only.
       onClick={() => !svg && void openSessionFile(sessionId, path)}
     >
-      <img src={src} alt={alt} class="md-embed-img" loading="lazy" />
+      <img
+        src={src}
+        alt={alt}
+        class="md-embed-img"
+        loading="lazy"
+        // Handed out (an owner gets any linked file) but not a picture after all: no broken image.
+        onError={() => setFailed("not-media")}
+      />
     </button>
   );
 }

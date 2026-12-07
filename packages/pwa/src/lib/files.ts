@@ -25,6 +25,8 @@ export interface FetchedFile {
 export type FileUnavailable =
   /** A share-link guest, and the file is neither media nor inside the session's folder. */
   | "outside-workspace"
+  /** Named like a picture, video or sound file, but its contents aren't one (guests, outside the folder). */
+  | "not-media"
   /** A key, credential or secret, or teacode's own settings. */
   | "sensitive"
   /** Reached through a symlink or junction. */
@@ -46,6 +48,8 @@ export function fileUnavailableFrom(status: number, body: unknown): FileUnavaila
   switch (reason) {
     case "outside-workspace":
       return "outside-workspace";
+    case "not-media":
+      return "not-media";
     case "denied-name":
     case "denied-path":
       return "sensitive";
@@ -67,6 +71,12 @@ export function fileUnavailableCopy(reason: FileUnavailable): { label: string; d
         label: "Outside this session's folder",
         detail:
           "Shared guests can only open images, video and audio from outside this session's folder. Other files open only if they are inside it.",
+      };
+    case "not-media":
+      return {
+        label: "Not a real image",
+        detail:
+          "This file is named like an image, video or audio file, but its contents aren't one, so it can't be shown here. Shared guests can't open it from outside this session's folder.",
       };
     case "sensitive":
       return {

@@ -1,6 +1,6 @@
 import { closeSync, existsSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, extname, join, resolve, sep } from "node:path";
+import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Principal } from "@teacode/protocol";
 import { fileLinkPath, fileRefId, isAbsoluteFilePath, referencedFilePaths } from "@teacode/protocol/file-links";
@@ -375,6 +375,8 @@ function samePath(a: string, b: string): boolean {
 export type SessionFileRefusal =
   /** A share-link guest asked for a non-media file outside the session's folder. */
   | "outside-workspace"
+  /** A share-link guest asked for a file named like media from outside the folder whose bytes aren't that media. */
+  | "not-media"
   /** Looks like a key, credential or secret (by name). */
   | "denied-name"
   /** Inside the daemon's own home (tokens, settings). */
@@ -454,13 +456,28 @@ function readHead(path: string, bytes = 512): Uint8Array {
   }
 }
 
-/** The session's folder as written and canonical (symlinks and junctions resolved), or null. */
+/**
+ * The session's folder as written and canonical (symlinks and junctions
+ * resolved), or null. A folder too broad to stand for "this project" (a drive
+ * or filesystem root, the home folder or anything above it) counts as none,
+ * so a guest of such a session gets media only.
+ */
 function sessionWorkspace(cwd: string | undefined): { lexical: string; real: string } | null {
   if (!cwd?.trim()) return null;
   const lexical = resolve(resolveCwd(cwd));
   try {
     const real = realpathSync(lexical);
-    return statSync(real).isDirectory() ? { lexical, real } : null;
+    if (!statSync(real).isDirectory()) return null;
+    if (dirname(real) === real || dirname(lexical) === lexical) return null;
+    const home = resolve(homedir());
+    let realHome = home;
+    try {
+      realHome = realpathSync(home);
+    } catch {
+      // No home folder: compare as written.
+    }
+    if (isInside(home, lexical) || isInside(realHome, real)) return null;
+    return { lexical, real };
   } catch {
     return null;
   }
@@ -560,7 +577,7 @@ export async function serveSessionFile(
     } catch {
       return refuse(404, "missing");
     }
-    if (!looksLikeMedia(ext, head)) return refuse(403, "outside-workspace");
+    if (!looksLikeMedia(ext, head)) return refuse(403, "not-media");
   }
 
   if (size > SESSION_FILE_MAX_BYTES) return refuse(413, "too-large");

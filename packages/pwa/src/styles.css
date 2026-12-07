@@ -2975,6 +2975,7 @@ button.tc-chip:active {
 }
 
 .file-unavailable[data-reason="outside-workspace"] .icon,
+.file-unavailable[data-reason="not-media"] .icon,
 .file-unavailable[data-reason="sensitive"] .icon,
 .file-unavailable[data-reason="link"] .icon {
   color: var(--accent-amber);
