@@ -13360,12 +13360,12 @@ fn open_path_external(path: &Path) -> std::io::Result<()> {
     if crate::util::is_non_local(path) {
         return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "network and device paths are not opened"));
     }
+    // Never through a shell's command line (`cmd /C start "" <path>` ran
+    // whatever followed a `&` in a file's name): the path goes to the OS as a
+    // single argument.
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &path.to_string_lossy()])
-            .spawn()?;
-        Ok(())
+        shell_execute(path, None)
     }
     #[cfg(target_os = "macos")]
     {
@@ -13377,6 +13377,34 @@ fn open_path_external(path: &Path) -> std::io::Result<()> {
         std::process::Command::new("xdg-open").arg(path).spawn()?;
         Ok(())
     }
+}
+
+/// Opens `path` with ShellExecuteExW, the path as the file argument and
+/// nothing parsed out of it: the default action (`verb` None), as a double
+/// click in Explorer would. A `verb` also asks for no UI on failure.
+#[cfg(target_os = "windows")]
+fn shell_execute(path: &Path, verb: Option<&str>) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
+
+    let file: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if file.is_empty() || file.contains(&0) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a file path"));
+    }
+    let file: Vec<u16> = file.into_iter().chain(Some(0)).collect();
+    let verb: Option<Vec<u16>> = verb.map(|v| v.encode_utf16().chain(Some(0)).collect());
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | if verb.is_some() { SEE_MASK_FLAG_NO_UI } else { 0 },
+        lpVerb: verb.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
+        lpFile: PCWSTR(file.as_ptr()),
+        // SW_SHOWNORMAL
+        nShow: 1,
+        ..Default::default()
+    };
+    // SAFETY: `info` and the strings it points at outlive the call.
+    unsafe { ShellExecuteExW(&mut info) }.map_err(|e| std::io::Error::other(e.message()))
 }
 
 fn reveal_in_folder(path: &Path) -> std::io::Result<()> {
@@ -14145,6 +14173,25 @@ mod tests {
         assert_eq!(image_format_for_path(Path::new("a.jpeg")), Some(ImageFormat::Jpeg));
         assert_eq!(image_format_for_path(Path::new("a.webp")), Some(ImageFormat::Webp));
         assert_eq!(image_format_for_path(Path::new("a.txt")), None);
+    }
+
+    /// A file's name is never read as a command: `&` in it once split
+    /// `cmd /C start "" <path>` and ran the rest. The path now goes to
+    /// ShellExecuteExW as one argument. A verb nothing handles makes the call
+    /// fail without opening anything; the name's `mkdir` must not have run.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn opening_a_file_never_runs_its_name() {
+        let dir = std::env::temp_dir().join(format!("tc-open-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notes&mkdir,PWNED&.txt");
+        std::fs::write(&path, "x").unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        assert!(shell_execute(&path, Some("teacode-no-such-verb")).is_err());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!dir.join("PWNED").exists());
+        assert!(!cwd.join("PWNED").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Network shares never resolve to a path the app would look up or open
