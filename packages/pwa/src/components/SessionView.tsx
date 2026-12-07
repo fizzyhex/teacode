@@ -172,7 +172,7 @@ export function SessionView() {
         )}
         <ApprovalStack />
         <ScheduledTray />
-        <Composer />
+        <Composer key={session.id} />
       </div>
     </main>
   );

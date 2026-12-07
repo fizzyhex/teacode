@@ -1,11 +1,12 @@
 import { useEffect } from "preact/hooks";
-import { InviteView, PairView } from "./components/AuthViews.tsx";
+import { GuestEndedView, InviteView, PairView } from "./components/AuthViews.tsx";
 import { Icon } from "./components/Icon.tsx";
 import { SessionView } from "./components/SessionView.tsx";
 import { SessionsList } from "./components/SessionsList.tsx";
 import {
   activeSession,
   connectionStatus,
+  guestEnded,
   initStore,
   isOwner,
   principal,
@@ -44,6 +45,9 @@ export function App() {
     }
 
     if (!p) {
+      if (guestEnded.value && !auth) {
+        return <GuestEndedView />;
+      }
       if (auth && (status === "connecting" || status === "reconnecting")) {
         return (
           <div class="auth-screen">

@@ -326,7 +326,19 @@ button:disabled {
 .auth-form {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 16px;
+}
+
+.auth-card > .alert {
+  margin-bottom: 16px;
+}
+
+.auth-card > :last-child {
+  margin-bottom: 0;
+}
+
+.auth-card {
+  animation: sheet-pop var(--dur-slow) var(--ease-out);
 }
 
 /* ---------------------------------------------------------------------------
@@ -748,6 +760,17 @@ button:disabled {
 
 .cup-disconnected {
   color: var(--accent-red);
+}
+
+.cup-idle {
+  color: var(--text-muted);
+}
+
+/* Only a healthy teacup glows. */
+.auth-mark.cup-idle,
+.auth-mark.cup-disconnected,
+.auth-mark.cup-connecting {
+  filter: none;
 }
 
 @keyframes cup-breathe {
