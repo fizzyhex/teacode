@@ -3,27 +3,26 @@ import { formatRelativeTime, shortenCwd } from "../lib/format.ts";
 import { formatSessionHash, navigateToHash } from "../lib/routing.ts";
 import {
   activeSession,
-  connectionStatus,
   createSession,
   hostName,
-  loadSessions,
   sessions,
   sessionsLoading,
   signOut,
 } from "../state/store.ts";
+import { ConnectionCup } from "./ConnectionCup.tsx";
 import { Icon } from "./Icon.tsx";
 import { NotificationButton } from "./NotificationButton.tsx";
+import { useConfirmTap } from "./useConfirmTap.ts";
 
 export function SessionsList({ compact = false }: { compact?: boolean }) {
   const [query, setQuery] = useState("");
+  const [forgetArmed, forgetTap] = useConfirmTap(signOut);
   const currentId = activeSession.value?.id;
-  const status = connectionStatus.value;
 
-  const filtered = query.trim()
+  const q = query.trim().toLowerCase();
+  const filtered = q
     ? sessions.value.filter(
-        (s) =>
-          s.title.toLowerCase().includes(query.trim().toLowerCase()) ||
-          (s.cwd ?? "").toLowerCase().includes(query.trim().toLowerCase()),
+        (s) => s.title.toLowerCase().includes(q) || (s.cwd ?? "").toLowerCase().includes(q),
       )
     : sessions.value;
 
@@ -31,29 +30,7 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
     <aside class={compact ? "sessions-pane sessions-pane-sidebar" : "sessions-pane"}>
       <header class="pane-header">
         <div class="brand-cluster">
-          <span
-            class="cup-wrap"
-            title={
-              status === "connected"
-                ? "Connected"
-                : status === "reconnecting"
-                  ? "Reconnecting…"
-                  : status === "connecting"
-                    ? "Connecting…"
-                    : "Disconnected"
-            }
-            aria-label={
-              status === "connected"
-                ? "Connected"
-                : status === "reconnecting"
-                  ? "Reconnecting"
-                  : status === "connecting"
-                    ? "Connecting"
-                    : "Disconnected"
-            }
-          >
-            <Icon name="teacup-fill" class={`brand-mark cup-status cup-${status}`} />
-          </span>
+          <ConnectionCup />
           <div class="brand-meta">
             <span class="brand-title">teacode</span>
             {hostName.value && <span class="brand-host">{hostName.value}</span>}
@@ -62,15 +39,6 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
 
         <div class="header-actions">
           <NotificationButton />
-          <button
-            type="button"
-            class="icon-btn"
-            onClick={() => void loadSessions()}
-            title="Refresh sessions"
-            aria-label="Refresh sessions"
-          >
-            <Icon name="arrow-clockwise" />
-          </button>
           <button
             type="button"
             class="icon-btn"
@@ -83,17 +51,19 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
         </div>
       </header>
 
-      <div class="search-bar">
-        <Icon name="magnifying-glass" class="search-icon" />
-        <input
-          type="search"
-          class="search-input"
-          value={query}
-          onInput={(e) => setQuery((e.target as HTMLInputElement).value)}
-          placeholder="Search sessions"
-          aria-label="Search sessions"
-        />
-      </div>
+      {sessions.value.length > 0 && (
+        <div class="search-bar">
+          <Icon name="magnifying-glass" class="search-icon" />
+          <input
+            type="search"
+            class="search-input"
+            value={query}
+            onInput={(e) => setQuery((e.target as HTMLInputElement).value)}
+            placeholder="Search sessions"
+            aria-label="Search sessions"
+          />
+        </div>
+      )}
 
       <div class="sessions-scroll">
         {sessionsLoading.value && filtered.length === 0 ? (
@@ -102,10 +72,12 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
           </div>
         ) : filtered.length === 0 ? (
           <div class="empty-state">
-            <p class="empty-title">{query.trim() ? "No matching sessions" : "No sessions yet"}</p>
-            {!query.trim() && (
+            {!q && <Icon name="teacup-fill" class="empty-mark" />}
+            <p class="empty-title">{q ? "No matching sessions" : "No sessions yet"}</p>
+            {!q && (
               <button type="button" class="btn btn-secondary btn-sm" onClick={() => void createSession()}>
-                Start a session
+                <Icon name="plus" class="icon-sm" />
+                <span>New session</span>
               </button>
             )}
           </div>
@@ -119,6 +91,7 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
                   <button
                     type="button"
                     class={isSelected ? "session-row session-row-active" : "session-row"}
+                    aria-current={isSelected ? "page" : undefined}
                     onClick={() => navigateToHash(formatSessionHash(s.id))}
                   >
                     <div class="session-row-top">
@@ -132,20 +105,16 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
                           <span class="pulse-dot" aria-hidden="true" />
                           <span class="shimmer-text">Working…</span>
                         </span>
-                      ) : cwdShort ? (
-                        <span class="session-cwd">
-                          <Icon name="folder" class="icon-xs" />
-                          <span>{cwdShort}</span>
-                        </span>
                       ) : (
-                        <span class="session-cwd">No folder</span>
-                      )}
-
-                      {s.runningTools > 0 && (
-                        <span class="chip chip-leaf">{s.runningTools} running</span>
+                        <span class="session-cwd">
+                          {cwdShort && <Icon name="folder" class="icon-xs" />}
+                          <span>{cwdShort || "No folder"}</span>
+                        </span>
                       )}
                       {s.runningSubagents > 0 && (
-                        <span class="chip chip-purple">{s.runningSubagents} sub</span>
+                        <span class="chip chip-purple">
+                          {s.runningSubagents === 1 ? "1 subagent" : `${s.runningSubagents} subagents`}
+                        </span>
                       )}
                     </div>
                   </button>
@@ -157,8 +126,12 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
       </div>
 
       <footer class="pane-footer">
-        <button type="button" class="text-btn" onClick={signOut}>
-          Forget this device
+        <button
+          type="button"
+          class={forgetArmed ? "text-btn text-btn-danger" : "text-btn"}
+          onClick={forgetTap}
+        >
+          {forgetArmed ? "Tap again to forget this device" : "Forget this device"}
         </button>
       </footer>
     </aside>

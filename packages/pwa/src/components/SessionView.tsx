@@ -1,33 +1,27 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { navigateToHash } from "../lib/routing.ts";
 import {
-  accessLevel,
   activeSession,
   activeSubagentId,
-  connectionStatus,
   isOwner,
   sessionLoading,
   signOut,
 } from "../state/store.ts";
 import { ApprovalStack } from "./ApprovalCard.tsx";
 import { Composer } from "./Composer.tsx";
+import { ConnectionCup, connectionProblem } from "./ConnectionCup.tsx";
 import { Icon } from "./Icon.tsx";
 import { NotificationButton } from "./NotificationButton.tsx";
 import { ScheduledTray } from "./ScheduledTray.tsx";
 import { Transcript } from "./Transcript.tsx";
-
-function accessLabel(lvl: string | null): string {
-  if (lvl === "drive") return "Drive";
-  if (lvl === "chat") return "Chat";
-  if (lvl === "view") return "View only";
-  return "";
-}
+import { useConfirmTap } from "./useConfirmTap.ts";
 
 export function SessionView() {
   const session = activeSession.value;
   const subId = activeSubagentId.value;
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [atBottom, setAtBottom] = useState(true);
+  const [leaveArmed, leaveTap] = useConfirmTap(signOut);
 
   const activeSubagent = subId
     ? session?.subagents.find((s) => s.id === subId) ?? null
@@ -87,68 +81,39 @@ export function SessionView() {
     );
   }
 
-  const status = connectionStatus.value;
-  const lvl = accessLevel.value;
+  const problem = connectionProblem();
+  const owner = isOwner.value;
 
   return (
     <main class="session-pane">
-      <header class="session-header">
+      <header class={owner ? "session-header" : "session-header session-header-guest"}>
         <div class="session-header-left">
-          {isOwner.value && (
+          {owner && (
             <button
               type="button"
-              class="icon-btn mobile-only"
+              class="icon-btn header-back mobile-only"
               onClick={() => navigateToHash("#")}
               aria-label="Back to sessions"
             >
               <Icon name="arrow-left" />
             </button>
           )}
-          <span
-            class={isOwner.value ? "cup-wrap mobile-only" : "cup-wrap"}
-            title={
-              status === "connected"
-                ? "Connected"
-                : status === "reconnecting"
-                  ? "Reconnecting…"
-                  : status === "connecting"
-                    ? "Connecting…"
-                    : "Offline"
-            }
-            aria-label={
-              status === "connected"
-                ? "Connected"
-                : status === "reconnecting"
-                  ? "Reconnecting"
-                  : status === "connecting"
-                    ? "Connecting"
-                    : "Offline"
-            }
-          >
-            <Icon name="teacup-fill" class={`brand-mark cup-status cup-${status}`} />
-          </span>
+          <ConnectionCup class={owner ? "mobile-only" : undefined} />
           <div class="session-title-wrap">
             <h1 class="session-title">{session.title || "Untitled session"}</h1>
-            {!isOwner.value && lvl && (
-              <span class="chip">{accessLabel(lvl)}</span>
-            )}
+            {problem && <span class="conn-label">{problem}</span>}
           </div>
         </div>
 
         <div class="header-actions">
-          {status !== "connected" && (
-            <span class="conn-label">
-              {status === "reconnecting"
-                ? "Reconnecting…"
-                : status === "connecting"
-                  ? "Connecting…"
-                  : "Offline"}
-            </span>
-          )}
           <NotificationButton />
-          {!isOwner.value && (
-            <button type="button" class="text-btn text-btn-xs" onClick={signOut}>
-              Leave
+          {!owner && (
+            <button
+              type="button"
+              class={leaveArmed ? "text-btn text-btn-danger" : "text-btn"}
+              onClick={leaveTap}
+            >
+              {leaveArmed ? "Leave?" : "Leave"}
             </button>
           )}
         </div>
@@ -194,18 +159,17 @@ export function SessionView() {
         </div>
       </div>
 
-      {!atBottom && (
-        <button
-          type="button"
-          class="jump-bottom-btn"
-          onClick={scrollToBottom}
-          aria-label="Jump to latest"
-        >
-          <Icon name="arrow-down" class="icon-xs" />
-        </button>
-      )}
-
       <div class="session-dock">
+        {!atBottom && (
+          <button
+            type="button"
+            class="jump-bottom-btn"
+            onClick={scrollToBottom}
+            aria-label="Jump to latest"
+          >
+            <Icon name="arrow-down" class="icon-sm" />
+          </button>
+        )}
         <ApprovalStack />
         <ScheduledTray />
         <Composer />
