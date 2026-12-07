@@ -87,10 +87,13 @@ mod docs;
 mod file_chips;
 mod files;
 mod git_switcher;
+mod mcp;
+mod mesh_demo;
 mod message_actions;
 mod providers;
 mod qr;
 mod remote;
+mod run_on;
 mod schedules;
 mod session_status;
 mod titlebar;
@@ -99,8 +102,10 @@ mod workspace;
 use commands::CommandPicker;
 use devices::{DevicesSheetSnapshot, DevicesUiState, PairingUiState};
 use git_switcher::GitPicker;
+use mcp::{McpSheetSnapshot, McpUiState};
 use providers::ProviderUiState;
 use remote::{RemoteFocus, RemoteSheetSnapshot, RemoteUiState};
+use run_on::{RunOnSnapshot, RunOnUiState};
 use session_status::{RowBg, SessionStatusState};
 use schedules::{EditingMessage, EditingScheduleItem, SchedulePopover};
 
@@ -784,9 +789,7 @@ impl TeaCodeApp {
     pub fn run_command(&mut self, command: AppCommand, cx: &mut Context<Self>) {
         match command {
             AppCommand::OpenSheet(Sheet::Devices) => self.open_devices_sheet(cx),
-            // TODO(mesh-ui): open the MCP sheet once it lands (`SlashCommandAction::Mcp`).
-            // Until then the tray's "MCP servers…" just brings the window up.
-            AppCommand::OpenSheet(Sheet::Mcp) => {}
+            AppCommand::OpenSheet(Sheet::Mcp) => self.open_mcp_sheet(cx),
         }
     }
 }
@@ -796,6 +799,7 @@ pub struct TeaCodeApp {
     connected: bool,
     principal: Option<Principal>,
     daemon_host: Option<String>,
+    daemon_identity: Option<crate::protocol::DaemonIdentity>,
     approvals_enabled: bool,
     licensing_pref: Option<LicensingPreference>,
     auth_error: Option<String>,
@@ -804,6 +808,10 @@ pub struct TeaCodeApp {
     next_toast: u64,
     devices_ui: DevicesUiState,
     remote_ui: RemoteUiState,
+    mcp_ui: McpUiState,
+    run_on_ui: RunOnUiState,
+    /// `None` = all devices, `Some("__local__")` = this device, `Some(device_id)` = peer.
+    session_device_filter: Option<String>,
 
     models: Vec<ModelInfo>,
     /// Native agent providers, approvals and the setup card.
@@ -967,6 +975,8 @@ pub struct TeaCodeApp {
     confirm_track: PopoverTrack<ConfirmDelete>,
     devices_track: PopoverTrack<DevicesSheetSnapshot>,
     remote_track: PopoverTrack<RemoteSheetSnapshot>,
+    mcp_track: PopoverTrack<McpSheetSnapshot>,
+    run_on_track: PopoverTrack<RunOnSnapshot>,
     lightbox_track: PopoverTrack<ImageLightbox>,
     /// The composer's leaf glow: lit while there's a draft or a reply is pending.
     composer_glow: std::cell::Cell<Fade>,
@@ -987,6 +997,15 @@ impl TeaCodeApp {
         let cwd_input = cx.new(|cx| TextInput::new("Type path (e.g. ~/projects) or browse…", false, cx));
         let git_input = cx.new(|cx| TextInput::new("Filter branches, or name a new one…", false, cx));
         let rename_device_input = cx.new(|cx| TextInput::new("Device name", false, cx).with_field_height());
+        let link_code_input = cx.new(|cx| TextInput::new("Pairing code (XXXX-XXXX)", false, cx).with_field_height());
+        let endpoint_name_input = cx.new(|cx| TextInput::new("Name (e.g. vllm-local)", false, cx).with_field_height());
+        let endpoint_url_input = cx.new(|cx| TextInput::new("Base URL (http://127.0.0.1:8000/v1)", false, cx).with_field_height());
+        let endpoint_key_input = cx.new(|cx| TextInput::new("API key (optional)", false, cx).with_field_height());
+        let mcp_name_input = cx.new(|cx| TextInput::new("Server name (e.g. blender)", false, cx).with_field_height());
+        let mcp_cmd_input = cx.new(|cx| TextInput::new("Command (e.g. uvx)", false, cx).with_field_height());
+        let mcp_args_input = cx.new(|cx| TextInput::new("Arguments (space-separated, optional)", false, cx).with_field_height());
+        let mcp_url_input = cx.new(|cx| TextInput::new("Server URL (https://…)", false, cx).with_field_height());
+        let run_on_cwd_input = cx.new(|cx| TextInput::new("Working folder (optional)", false, cx).with_field_height());
         let schedule_delay_input = cx.new(|cx| TextInput::new("15", false, cx));
         let schedule_at_input = cx.new(|cx| TextInput::new("YYYY-MM-DD HH:MM", false, cx));
         let schedule_edit_input = cx.new(|cx| TextInput::new("Scheduled message…", false, cx).with_field_height());
@@ -995,6 +1014,12 @@ impl TeaCodeApp {
 
         cx.subscribe(&rename_device_input, |this, _input, ev, cx| match ev {
             TextInputEvent::Submit(_) => this.commit_rename_device(cx),
+            _ => {}
+        })
+        .detach();
+
+        cx.subscribe(&run_on_cwd_input, |this, _input, ev, cx| match ev {
+            TextInputEvent::Submit(_) => this.confirm_run_on_create(cx),
             _ => {}
         })
         .detach();
@@ -1019,7 +1044,7 @@ impl TeaCodeApp {
 
         cx.subscribe(&search_input, |this, input, ev, cx| match ev {
             TextInputEvent::Changed(q) | TextInputEvent::Submit(q) => {
-                this.client.call("session.list", "session.list", json!({ "query": q }));
+                this.client.call("session.list", "session.list", json!({ "query": q, "includePeers": true }));
                 cx.notify();
             }
             TextInputEvent::ContextMenu(pos) => this.open_input_menu(input, *pos, cx),
@@ -1136,25 +1161,50 @@ impl TeaCodeApp {
         let selection = SelectionModel::new_shared();
         selection.borrow_mut().focus = Some(focus_handle.clone());
 
+        let mut devices_ui = DevicesUiState::new(
+            rename_device_input,
+            link_code_input,
+            endpoint_name_input,
+            endpoint_url_input,
+            endpoint_key_input,
+        );
+        let mut mcp_ui = McpUiState::new(mcp_name_input, mcp_cmd_input, mcp_args_input, mcp_url_input);
+        let mut daemon_identity = None;
+        let mut initial_models = Vec::new();
+        let mut initial_sessions = Vec::new();
+        if mesh_demo::is_demo_mesh() {
+            let ident = mesh_demo::demo_identity();
+            devices_ui.peers = mesh_demo::demo_peers();
+            devices_ui.settings = mesh_demo::demo_settings();
+            mcp_ui.servers = mesh_demo::demo_mcp_servers(&ident.device_name);
+            initial_models = mesh_demo::demo_remote_models();
+            initial_sessions = mesh_demo::demo_peer_sessions();
+            daemon_identity = Some(ident);
+        }
+
         Self {
             client,
             connected: false,
             principal: None,
             daemon_host: None,
+            daemon_identity,
             approvals_enabled: false,
             licensing_pref: None,
             auth_error: None,
             status_error: None,
             toasts: Vec::new(),
             next_toast: 0,
-            devices_ui: DevicesUiState::new(rename_device_input),
+            devices_ui,
             remote_ui: RemoteUiState::new(invite_label_input),
-            models: Vec::new(),
+            mcp_ui,
+            run_on_ui: RunOnUiState::new(run_on_cwd_input),
+            session_device_filter: None,
+            models: initial_models,
             provider_ui: ProviderUiState::default(),
             session_status: SessionStatusState::load(),
             macros: Vec::new(),
             usage_limits: Vec::new(),
-            sessions: Vec::new(),
+            sessions: initial_sessions,
             active_session_id: None,
             session_details: HashMap::new(),
             details_rev: 0,
@@ -1270,6 +1320,8 @@ impl TeaCodeApp {
             confirm_track: PopoverTrack::default(),
             devices_track: PopoverTrack::default(),
             remote_track: PopoverTrack::default(),
+            mcp_track: PopoverTrack::default(),
+            run_on_track: PopoverTrack::default(),
             lightbox_track: PopoverTrack::default(),
             composer_glow: std::cell::Cell::new(Fade::new(Duration::from_millis(320), Duration::from_millis(900))),
             window_title: String::new(),
@@ -1345,6 +1397,24 @@ impl TeaCodeApp {
             } else {
                 self.close_remote_sheet(cx);
             }
+            cx.stop_propagation();
+            return;
+        }
+
+        if self.mcp_ui.open && key == "escape" {
+            if self.mcp_ui.add_open {
+                self.mcp_ui.add_open = false;
+                self.mcp_ui.add_error = None;
+                cx.notify();
+            } else {
+                self.close_mcp_sheet(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        if self.run_on_ui.open && key == "escape" {
+            self.close_run_on_picker(cx);
             cx.stop_propagation();
             return;
         }
@@ -1786,6 +1856,9 @@ impl TeaCodeApp {
             RpcInbox::Authenticated(res) => {
                 self.principal = Some(res.principal);
                 self.daemon_host = Some(res.host);
+                if res.identity.is_some() {
+                    self.daemon_identity = res.identity;
+                }
                 self.approvals_enabled = res.approvals;
                 self.licensing_pref = res.licensing;
                 self.auth_error = None;
@@ -1807,10 +1880,14 @@ impl TeaCodeApp {
                 self.git_status_key = None;
                 self.git_busy = None;
                 self.refresh_git_status(true);
-                self.client.call("session.list", "session.list", json!({}));
+                self.client.call("session.list", "session.list", json!({ "includePeers": true }));
                 if self.is_owner() {
                     self.client.call("devices.list", "devices.list", json!({}));
                     self.client.call("remote.status", "remote.status", json!({}));
+                    if !mesh_demo::is_demo_mesh() {
+                        self.client.call("peers.list", "peers.list", json!({}));
+                        self.client.call("settings.get", "settings.get", json!({}));
+                    }
                 }
             }
             RpcInbox::Disconnected(reason) => {
@@ -1829,8 +1906,17 @@ impl TeaCodeApp {
             RpcInbox::Response { tag, result } if tag.starts_with("git.") => {
                 self.handle_git_response(&tag, result, cx);
             }
-            RpcInbox::Response { tag, result } if tag.starts_with("devices.") || tag.starts_with("pair.") => {
+            RpcInbox::Response { tag, result }
+                if tag.starts_with("devices.")
+                    || tag.starts_with("pair.")
+                    || tag.starts_with("peers.")
+                    || tag.starts_with("peer.")
+                    || tag.starts_with("settings.") =>
+            {
                 self.handle_devices_response(&tag, result, cx);
+            }
+            RpcInbox::Response { tag, result } if tag.starts_with("mcp.") => {
+                self.handle_mcp_response(&tag, result, cx);
             }
             RpcInbox::Response { tag, result } if tag.starts_with("remote.") || tag.starts_with("invite.") => {
                 self.handle_remote_response(&tag, result, cx);
@@ -1872,11 +1958,18 @@ impl TeaCodeApp {
                         }
                     }
                     "session.list" => {
-                        if let Ok(list) = serde_json::from_value::<Vec<SessionSummary>>(val) {
+                        if let Ok(mut list) = serde_json::from_value::<Vec<SessionSummary>>(val) {
+                            if mesh_demo::is_demo_mesh() {
+                                for ps in mesh_demo::demo_peer_sessions() {
+                                    if !list.iter().any(|s| s.id == ps.id) {
+                                        list.push(ps);
+                                    }
+                                }
+                            }
                             self.sessions = list;
                             self.session_status.forget_unlisted(&self.sessions);
                             if self.active_session_id.is_none() {
-                                if let Some(first) = self.sessions.first().map(|s| s.id.clone()) {
+                                if let Some(first) = self.sessions.iter().find(|s| !s.offline).or_else(|| self.sessions.first()).map(|s| s.id.clone()) {
                                     self.select_session(first, cx);
                                 }
                             }
@@ -2075,8 +2168,13 @@ impl TeaCodeApp {
                     if let Some(live) = tag.strip_prefix("chat.send:").and_then(|k| self.live_sessions.get_mut(k)) {
                         live.awaiting_reply = false;
                     }
-                    self.toast(err.clone(), true, cx);
-                    self.status_error = Some(err);
+                    let lower = err.to_ascii_lowercase();
+                    if lower.contains("not implemented") || lower.contains("-32010") {
+                        self.toast("This Mesh feature isn't enabled on the daemon yet", false, cx);
+                    } else {
+                        self.toast(err.clone(), true, cx);
+                        self.status_error = Some(err);
+                    }
                 }
             },
             RpcInbox::Event(ev) => self.handle_daemon_event(ev, cx),
@@ -2619,6 +2717,25 @@ impl TeaCodeApp {
             }
             DaemonEvent::AccessChanged { principal } => {
                 self.principal = Some(principal);
+            }
+            DaemonEvent::SettingsUpdated { settings } => {
+                self.devices_ui.settings = settings;
+            }
+            DaemonEvent::PeersUpdated { peers } => {
+                self.devices_ui.peers = peers;
+                self.devices_ui.peers_loading = false;
+            }
+            DaemonEvent::PeerInstallProgress { target, step, status, message } => {
+                self.apply_peer_install_progress(crate::protocol::PeerInstallProgress {
+                    target,
+                    step,
+                    status,
+                    message,
+                });
+            }
+            DaemonEvent::McpUpdated { servers } => {
+                self.mcp_ui.servers = servers;
+                self.mcp_ui.loading = false;
             }
             _ => {}
         }
@@ -3354,7 +3471,9 @@ impl TeaCodeApp {
     fn refresh_macros(&self) {
         let mut params = serde_json::Map::new();
         if let Some(sid) = &self.active_session_id {
-            params.insert("sessionId".into(), json!(sid));
+            if crate::protocol::parse_session_ref(sid).is_some_and(|r| r.device_id.is_none()) {
+                params.insert("sessionId".into(), json!(sid));
+            }
         }
         if let Some(cwd) = &self.active_cwd {
             params.insert("cwd".into(), json!(cwd));
@@ -9015,6 +9134,35 @@ impl TeaCodeApp {
         let active_id = self.active_session_id.clone();
         // A search lists matches only; the New session row returns with the list.
         let searching = Some(self.search_input.read(cx).value().trim().to_string()).filter(|q| !q.is_empty());
+        // Collect unique peer devices from sessions + linked peers for the sidebar device filter.
+        let mut filter_devices: Vec<(String, String)> = Vec::new();
+        for p in &self.devices_ui.peers {
+            if p.state == crate::protocol::PeerLinkState::Linked
+                && !filter_devices.iter().any(|(id, _)| id == &p.device_id)
+            {
+                filter_devices.push((p.device_id.clone(), p.name.clone()));
+            }
+        }
+        for s in &self.sessions {
+            if let Some(dev) = &s.device {
+                if !filter_devices.iter().any(|(id, _)| id == &dev.id) {
+                    filter_devices.push((dev.id.clone(), dev.name.clone()));
+                }
+            }
+        }
+        let show_device_filter = !filter_devices.is_empty();
+        let active_filter = self.session_device_filter.as_deref();
+        let visible_sessions: Vec<SessionSummary> = self
+            .sessions
+            .iter()
+            .filter(|s| match active_filter {
+                None => true,
+                Some("__local__") => s.device.is_none(),
+                Some(dev_id) => s.device.as_ref().is_some_and(|d| d.id == dev_id),
+            })
+            .cloned()
+            .collect();
+
         div()
             .relative()
             .w(px(SIDEBAR_W))
@@ -9036,6 +9184,102 @@ impl TeaCodeApp {
                     .gap(px(6.0))
                     .child(div().flex_1().min_w_0().child(self.search_input.clone())),
             )
+            .when(show_device_filter, |d| {
+                let is_all = active_filter.is_none();
+                let is_local = active_filter == Some("__local__");
+                d.child(
+                    div()
+                        .px(px(10.0))
+                        .pb(px(6.0))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .id("sess-filter-all")
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(999.0))
+                                .text_size(px(10.5))
+                                .cursor_pointer()
+                                .when(is_all, |el| {
+                                    el.bg(tint(colors::ACCENT_LEAF(), 0.14))
+                                        .text_color(colors::ACCENT_LEAF())
+                                })
+                                .when(!is_all, |el| {
+                                    el.bg(colors::BG_ELEVATED())
+                                        .text_color(colors::TEXT_MUTED())
+                                        .hover(|s| s.text_color(colors::TEXT_SECONDARY()))
+                                })
+                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                    this.session_device_filter = None;
+                                    cx.notify();
+                                }))
+                                .child("All"),
+                        )
+                        .child(
+                            div()
+                                .id("sess-filter-local")
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(999.0))
+                                .text_size(px(10.5))
+                                .cursor_pointer()
+                                .when(is_local, |el| {
+                                    el.bg(tint(colors::ACCENT_LEAF(), 0.14))
+                                        .text_color(colors::ACCENT_LEAF())
+                                })
+                                .when(!is_local, |el| {
+                                    el.bg(colors::BG_ELEVATED())
+                                        .text_color(colors::TEXT_MUTED())
+                                        .hover(|s| s.text_color(colors::TEXT_SECONDARY()))
+                                })
+                                .on_click(cx.listener(|this, _ev, _w, cx| {
+                                    this.session_device_filter = Some("__local__".into());
+                                    cx.notify();
+                                }))
+                                .child("Local"),
+                        )
+                        .children(filter_devices.iter().map(|(dev_id, dev_name)| {
+                            let selected = active_filter == Some(dev_id.as_str());
+                            let id_click = dev_id.clone();
+                            div()
+                                .id(SharedString::from(format!("sess-filter-{dev_id}")))
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(999.0))
+                                .text_size(px(10.5))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(3.0))
+                                .when(selected, |el| {
+                                    el.bg(tint(colors::ACCENT_LEAF(), 0.14))
+                                        .text_color(colors::ACCENT_LEAF())
+                                })
+                                .when(!selected, |el| {
+                                    el.bg(colors::BG_ELEVATED())
+                                        .text_color(colors::TEXT_MUTED())
+                                        .hover(|s| s.text_color(colors::TEXT_SECONDARY()))
+                                })
+                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                    this.session_device_filter = Some(id_click.clone());
+                                    cx.notify();
+                                }))
+                                .child(icon(
+                                    Icon::Link,
+                                    9.5,
+                                    if selected {
+                                        colors::ACCENT_LEAF()
+                                    } else {
+                                        colors::TEXT_MUTED()
+                                    },
+                                ))
+                                .child(dev_name.clone())
+                        })),
+                )
+            })
             .child(
                 // Inset to the session titles (list 8 + accent 2 + row 8).
                 div()
@@ -9045,7 +9289,7 @@ impl TeaCodeApp {
                     .items_center()
                     .justify_between()
                     .child(section_label("Sessions"))
-                    .when(!self.sessions.is_empty(), |d| d.child(section_label(self.sessions.len().to_string()))),
+                    .when(!visible_sessions.is_empty(), |d| d.child(section_label(visible_sessions.len().to_string()))),
             )
             .child(
                 div()
@@ -9061,18 +9305,26 @@ impl TeaCodeApp {
                     .gap(px(2.0))
                     .when(searching.is_none() && self.connected, |d| d.child(self.render_new_session_row(cx)))
                     // A sign-in failure is told once, by the banner over the composer.
-                    .when(self.sessions.is_empty() && (self.connected || self.auth_error.is_none()), |d| {
+                    .when(visible_sessions.is_empty() && (self.connected || self.auth_error.is_none()), |d| {
                         d.child(div().px(px(8.)).py(px(12.)).text_size(px(12.)).text_color(colors::TEXT_MUTED()).child(
                             if self.connected { "No sessions" } else { "Connecting…" },
                         ))
                     })
-                    .children(self.sessions.iter().map(|s| {
+                    .children(visible_sessions.iter().map(|s| {
                         let (sid, sid_del, sid_menu, sid_hover) = (s.id.clone(), s.id.clone(), s.id.clone(), s.id.clone());
                         let cwd_menu = s.cwd.clone();
                         let is_active = active_id.as_deref() == Some(s.id.as_str());
+                        let is_offline = s.offline;
+                        let peer_dev_name = s.device.as_ref().map(|d| d.name.clone()).or_else(|| {
+                            crate::protocol::parse_session_ref(&s.id).and_then(|r| r.device_id)
+                        });
                         let group_name = SharedString::from(format!("sess-g-{}", s.id));
                         let status = self.session_status_view(s, is_active);
-                        let cluster = self.render_session_status(s, status, RowBg::new(is_active, group_name.clone()), cx);
+                        let cluster = if is_offline {
+                            None
+                        } else {
+                            self.render_session_status(s, status, RowBg::new(is_active, group_name.clone()), cx)
+                        };
                         let folder = s.cwd.as_deref().filter(|c| !c.trim().is_empty()).map(cwd_folder_label);
                         let enter = self.entrance(&format!("sess:{}", s.id), Duration::from_millis(420));
                         div()
@@ -9086,6 +9338,7 @@ impl TeaCodeApp {
                             .rounded(px(scale::RADIUS))
                             .cursor_pointer()
                             .when_some(enter, |d, e| d.left(px((1.0 - e) * -10.0)).opacity(e))
+                            .when(is_offline, |d| d.opacity(0.52))
                             .when(is_active, |d| {
                                 d.bg(tint(colors::BG_ACTIVE(), 0.85)).child(
                                     div()
@@ -9109,6 +9362,10 @@ impl TeaCodeApp {
                                 }
                             }))
                             .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                if is_offline {
+                                    this.toast("This device is offline", false, cx);
+                                    return;
+                                }
                                 this.select_session(sid.clone(), cx);
                                 cx.notify();
                             }))
@@ -9146,7 +9403,13 @@ impl TeaCodeApp {
                                             .min_w_0()
                                             .truncate()
                                             .text_size(px(12.5))
-                                            .text_color(if is_active { colors::TEXT_PRIMARY() } else { colors::TEXT_SECONDARY() })
+                                            .text_color(if is_offline {
+                                                colors::TEXT_MUTED()
+                                            } else if is_active {
+                                                colors::TEXT_PRIMARY()
+                                            } else {
+                                                colors::TEXT_SECONDARY()
+                                            })
                                             .child(s.title.clone()),
                                     )
                                     .child(
@@ -9156,18 +9419,55 @@ impl TeaCodeApp {
                                             .text_color(colors::TEXT_MUTED())
                                             // The delete button takes its place on hover.
                                             .group_hover(group_name.clone(), |st| st.opacity(0.0))
-                                            .child(relative_time(&s.updated_at)),
+                                            .child(if is_offline {
+                                                format!("offline · {}", relative_time(&s.updated_at))
+                                            } else {
+                                                relative_time(&s.updated_at)
+                                            }),
                                     ),
                             )
                             .child(
-                                // Folder on the left, status cluster on the right.
+                                // Folder + device chip on the left, status cluster on the right.
                                 div()
                                     .w_full()
                                     .min_w_0()
                                     .min_h(px(22.))
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.))
+                                    .gap(px(6.))
+                                    .when_some(peer_dev_name, |d, dev_name| {
+                                        d.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(px(scale::RADIUS_SM))
+                                                .bg(if is_offline {
+                                                    colors::BG_ELEVATED()
+                                                } else {
+                                                    tint(colors::ACCENT_LEAF(), 0.12)
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(3.0))
+                                                .text_size(px(9.5))
+                                                .text_color(if is_offline {
+                                                    colors::TEXT_MUTED()
+                                                } else {
+                                                    colors::ACCENT_LEAF()
+                                                })
+                                                .child(icon(
+                                                    Icon::Link,
+                                                    9.0,
+                                                    if is_offline {
+                                                        colors::TEXT_MUTED()
+                                                    } else {
+                                                        colors::ACCENT_LEAF()
+                                                    },
+                                                ))
+                                                .child(dev_name),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .flex_1()
@@ -11073,12 +11373,59 @@ impl TeaCodeApp {
         let current_provider = current_model.map(|m| m.provider.clone());
         let available_reasoning_levels = current_model.map(|m| m.reasoning_levels()).unwrap_or_default();
         let group_by_provider = picker.query.is_empty() && edit_alias.is_none();
+        let has_remote_models = self.models.iter().any(|m| m.device.is_some());
+        let local_dev_name = self.local_device_name();
 
         let mut rows: Vec<AnyElement> = Vec::new();
         let mut last_provider: Option<String> = None;
+        let mut last_device_key: Option<String> = None;
         for (pos, &entry) in items.iter().enumerate() {
             let m = &self.models[entry.model_ix];
-            if group_by_provider && last_provider.as_deref() != Some(m.provider.as_str()) {
+            if group_by_provider && has_remote_models {
+                let dev_key = m
+                    .device
+                    .as_ref()
+                    .map(|d| d.id.clone())
+                    .unwrap_or_else(|| "__local__".into());
+                if last_device_key.as_deref() != Some(dev_key.as_str()) {
+                    last_device_key = Some(dev_key.clone());
+                    let is_remote = m.device.is_some();
+                    let label = match &m.device {
+                        Some(dev) => {
+                            let rtt = self
+                                .devices_ui
+                                .peers
+                                .iter()
+                                .find(|p| p.device_id == dev.id)
+                                .and_then(|p| p.rtt_ms)
+                                .map(|r| format!(" · {} ms", r.round() as u32))
+                                .unwrap_or_default();
+                            format!("{}{}", dev.name, rtt)
+                        }
+                        None => format!("{local_dev_name} · This device"),
+                    };
+                    rows.push(
+                        div()
+                            .px(px(10.))
+                            .pt(px(if pos == 0 { 2. } else { 10. }))
+                            .pb(px(4.))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(icon(
+                                if is_remote { Icon::Link } else { Icon::Laptop },
+                                11.0,
+                                if is_remote {
+                                    colors::ACCENT_LEAF()
+                                } else {
+                                    colors::TEXT_MUTED()
+                                },
+                            ))
+                            .child(section_label(label))
+                            .into_any_element(),
+                    );
+                }
+            } else if group_by_provider && last_provider.as_deref() != Some(m.provider.as_str()) {
                 last_provider = Some(m.provider.clone());
                 rows.push(
                     section_label(self.provider_label(&m.provider))
@@ -11187,6 +11534,31 @@ impl TeaCodeApp {
                         )
                     })
                     .when(m.placeholder, |d| d.opacity(0.85).children(self.setup_pill(&m.provider)))
+                    .when_some(m.device.as_ref().filter(|_| !m.placeholder), |d, dev| {
+                        let is_remote_session = m.runs_on.as_deref() == Some("remote-session");
+                        if is_remote_session {
+                            d.child(pill(format!("runs on {}", dev.name), colors::ACCENT_PURPLE()))
+                        } else {
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(scale::RADIUS_SM))
+                                    .bg(tint(colors::ACCENT_LEAF(), 0.12))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .text_size(px(10.0))
+                                    .text_color(colors::ACCENT_LEAF())
+                                    .child(icon(Icon::Link, 9.5, colors::ACCENT_LEAF()))
+                                    .child(dev.name.clone()),
+                            )
+                        }
+                    })
+                    .when(has_remote_models && m.device.is_none() && !m.placeholder, |d| {
+                        d.child(pill(local_dev_name.clone(), colors::TEXT_MUTED()))
+                    })
                     .when_some(badge_level.filter(|_| !m.placeholder), |d, lvl| d.child(pill(lvl.label().to_string(), colors::ACCENT_AMBER())))
                     .when(is_current && entry.reasoning.is_none(), |d| d.child(icon(Icon::Check, 13.0, colors::ACCENT_GREEN())))
                     .into_any_element(),
@@ -12662,6 +13034,39 @@ impl Render for TeaCodeApp {
                 DevicesSheetSnapshot {
                     devices: self.devices_ui.devices.clone(),
                     pairing: self.devices_ui.pairing.clone(),
+                    peers: self.devices_ui.peers.clone(),
+                    peers_loading: self.devices_ui.peers_loading,
+                    mesh_not_implemented: self.devices_ui.mesh_not_implemented,
+                    settings: self.devices_ui.settings.clone(),
+                    linking_peer_id: self.devices_ui.linking_peer_id.clone(),
+                    confirm_unlink_id: self.devices_ui.confirm_unlink_id.clone(),
+                    install_progress: self.devices_ui.install_progress.clone(),
+                    adding_endpoint: self.devices_ui.adding_endpoint,
+                    endpoint_error: self.devices_ui.endpoint_error.clone(),
+                },
+            )
+        }));
+        self.mcp_track.sync(self.mcp_ui.open.then(|| {
+            (
+                self.mcp_ui.opened_at,
+                McpSheetSnapshot {
+                    servers: self.mcp_ui.servers.clone(),
+                    loading: self.mcp_ui.loading,
+                    not_implemented: self.mcp_ui.not_implemented,
+                    expanded_keys: self.mcp_ui.expanded_keys.clone(),
+                    add_open: self.mcp_ui.add_open,
+                    add_transport: self.mcp_ui.add_transport,
+                    add_error: self.mcp_ui.add_error.clone(),
+                },
+            )
+        }));
+        self.run_on_track.sync(self.run_on_ui.open.then(|| {
+            (
+                self.run_on_ui.opened_at,
+                RunOnSnapshot {
+                    selected_device: self.run_on_ui.selected_device.clone(),
+                    peers: self.linked_peers(),
+                    recent_cwds: self.cwd_history.recent.iter().take(5).cloned().collect(),
                 },
             )
         }));
@@ -12722,6 +13127,10 @@ impl Render for TeaCodeApp {
         let devices_sheet = self.render_devices_sheet(cx);
         let closing_remote = self.render_closing_remote_sheet(cx);
         let remote_sheet = self.render_remote_sheet(cx);
+        let closing_mcp = self.render_closing_mcp_sheet(cx);
+        let mcp_sheet = self.render_mcp_sheet(cx);
+        let closing_run_on = self.render_closing_run_on_picker(cx);
+        let run_on_picker = self.render_run_on_picker(cx);
         let sidebar_w = if self.sidebar_collapsed { 0.0 } else { SIDEBAR_W };
         self.lit_from.set(point(px(sidebar_w), px(TITLE_BAR_H)));
         let views = self.views(cx);
@@ -12849,6 +13258,10 @@ impl Render for TeaCodeApp {
             .children(devices_sheet)
             .children(closing_remote)
             .children(remote_sheet)
+            .children(closing_mcp)
+            .children(mcp_sheet)
+            .children(closing_run_on)
+            .children(run_on_picker)
             .children(self.file_drop.map(teabag_overlay))
             .child(dither_overlay())
             .when(frame_stats, |d| d.child(crate::frame_stats::end_of_frame()))

@@ -92,21 +92,28 @@ function capitalize(id: string): string {
   return id.charAt(0).toUpperCase() + id.slice(1);
 }
 
+function unwrapProviderKey(providerId: string): string {
+  const raw = providerId.trim().toLowerCase();
+  const inner = raw.startsWith("remote:") ? (raw.split(":").slice(2).join(":") || raw) : raw;
+  if (inner === "codex-app-server") return "codex";
+  return inner;
+}
+
 /** Display label for a provider id, matching desktop `provider_label`. */
 export function providerLabel(providerId: string): string {
-  const key = providerId.trim().toLowerCase();
-  return CATALOG[key]?.label ?? capitalize(providerId.trim());
+  const key = unwrapProviderKey(providerId);
+  return CATALOG[key]?.label ?? capitalize(key);
 }
 
 /** Bundled SVG logo path `/providers/<key>.svg`, or `null` when a monogram should be shown. */
 export function providerLogoUrl(providerId: string): string | null {
-  const key = providerId.trim().toLowerCase();
+  const key = unwrapProviderKey(providerId);
   const logo = CATALOG[key]?.logo ?? (KNOWN_LOGOS.has(key) ? key : undefined);
   return logo && KNOWN_LOGOS.has(logo) ? `/providers/${logo}.svg` : null;
 }
 
 /** CSS brand key for `data-provider-brand` styling (CSP-safe, no inline styles). */
 export function providerBrandKey(providerId: string): string {
-  const key = providerId.trim().toLowerCase();
+  const key = unwrapProviderKey(providerId);
   return CATALOG[key]?.brand ?? "default";
 }

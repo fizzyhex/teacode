@@ -8,17 +8,38 @@ import {
 } from "../lib/install.ts";
 import { clearSessionFileCache } from "../lib/files.ts";
 import { clearMediaCache } from "../lib/media.ts";
+import {
+  DEMO_ACTIVE_SESSION,
+  DEMO_IDENTITY,
+  DEMO_LOCAL_MODELS,
+  DEMO_MCP_SERVERS,
+  DEMO_PAIRED_DEVICES,
+  DEMO_PEERS,
+  DEMO_REMOTE_MODELS,
+  DEMO_SESSIONS,
+  DEMO_SETTINGS,
+  demoInstallSequence,
+  isDemoMesh,
+} from "../lib/mesh-demo.ts";
+import { RPC_ERROR_CODES } from "../lib/protocol.ts";
 import type {
   AccessLevel,
   AuthHelloResult,
   DaemonEvent,
+  DaemonIdentity,
+  DaemonSettingsInfo,
+  DeviceInfo,
   FileRef,
   FileSearchHit,
   FileSearchResult,
   MacroInfo,
+  McpServerInfo,
+  McpTransport,
   MediaAttachmentInput,
   Mention,
   ModelInfo,
+  PeerInfo,
+  PeerInstallProgress,
   PermissionRequest,
   Principal,
   ScheduleState,
@@ -67,6 +88,39 @@ export const connectionStatus = signal<ConnectionStatus>("disconnected");
 export const storedAuth = signal<StoredAuth | null>(null);
 export const principal = signal<Principal | null>(null);
 export const hostName = signal<string>("");
+export const daemonIdentity = signal<DaemonIdentity | null>(null);
+
+// teacode Mesh signals
+export const peers = signal<PeerInfo[]>([]);
+export const peersLoading = signal<boolean>(false);
+export const meshNotImplemented = signal<boolean>(false);
+export const pairedDevices = signal<DeviceInfo[]>([]);
+export const daemonSettings = signal<DaemonSettingsInfo>({
+  approvals: false,
+  licensing: null,
+  availableToDevices: false,
+  endpoints: [],
+});
+export const installProgressByTarget = signal<Record<string, PeerInstallProgress[]>>({});
+export const mcpServers = signal<McpServerInfo[]>([]);
+export const mcpLoading = signal<boolean>(false);
+export const mcpNotImplemented = signal<boolean>(false);
+
+// Modal sheets triggered from header or composer slash commands
+export const devicesSheetOpen = signal<boolean>(false);
+export const mcpSheetOpen = signal<boolean>(false);
+export const runOnSheetOpen = signal<boolean>(false);
+export const runOnPreselectDevice = signal<string | null>(null);
+
+export const linkedPeers = computed<PeerInfo[]>(() =>
+  peers.value.filter((p) => p.state === "linked"),
+);
+
+function isNotImplementedError(err: unknown): boolean {
+  if (err instanceof RpcError && err.code === RPC_ERROR_CODES.notImplemented) return true;
+  if (err instanceof Error && /not implemented|-32010/i.test(err.message)) return true;
+  return false;
+}
 export const authError = signal<string | null>(null);
 export const revokedReason = signal<string | null>(null);
 export const hostUnreachable = signal<boolean>(false);
@@ -248,6 +302,7 @@ export const rpc = new DaemonRpcClient({
     batch(() => {
       principal.value = hello.principal;
       hostName.value = hello.host;
+      if (hello.identity) daemonIdentity.value = hello.identity;
       authError.value = null;
       revokedReason.value = null;
       hostUnreachable.value = false;
@@ -307,6 +362,8 @@ async function onAfterAuthenticated(hello: AuthHelloResult): Promise<void> {
 
   // Owner: load sessions list and open routed session if any
   void prepareInstallHandoff(rpc);
+  void loadPeers();
+  void loadSettings();
   await loadSessions();
   const r = route.value;
   if (r.kind === "session") {
@@ -356,7 +413,41 @@ function handleDaemonEvent(event: DaemonEvent): void {
   }
 
   if (event.type === "models.updated") {
-    models.value = event.models;
+    models.value = isDemoMesh()
+      ? [...event.models, ...DEMO_REMOTE_MODELS.filter((rm) => !event.models.some((m) => m.provider === rm.provider && m.id === rm.id))]
+      : event.models;
+    return;
+  }
+
+  if (event.type === "settings.updated") {
+    daemonSettings.value = event.settings;
+    return;
+  }
+
+  if (event.type === "peers.updated") {
+    peers.value = event.peers;
+    peersLoading.value = false;
+    return;
+  }
+
+  if (event.type === "peer.install.progress") {
+    applyPeerInstallProgress({
+      target: event.target,
+      step: event.step,
+      status: event.status,
+      message: event.message,
+    });
+    return;
+  }
+
+  if (event.type === "mcp.updated") {
+    mcpServers.value = event.servers;
+    mcpLoading.value = false;
+    return;
+  }
+
+  if (event.type === "devices.updated") {
+    pairedDevices.value = event.devices;
     return;
   }
 
@@ -418,6 +509,26 @@ export function initStore(): void {
 
   const initialRoute = parseHashRoute(window.location.hash);
   route.value = initialRoute;
+
+  if (isDemoMesh()) {
+    batch(() => {
+      connectionStatus.value = "connected";
+      principal.value = { id: "owner", kind: "owner", name: "cayde" };
+      hostName.value = DEMO_IDENTITY.deviceName;
+      daemonIdentity.value = DEMO_IDENTITY;
+      peers.value = DEMO_PEERS.map((p) => ({ ...p }));
+      pairedDevices.value = DEMO_PAIRED_DEVICES.map((d) => ({ ...d }));
+      daemonSettings.value = {
+        ...DEMO_SETTINGS,
+        endpoints: DEMO_SETTINGS.endpoints.map((e) => ({ ...e })),
+      };
+      models.value = [...DEMO_LOCAL_MODELS, ...DEMO_REMOTE_MODELS];
+      sessions.value = DEMO_SESSIONS.map((s) => ({ ...s }));
+      activeSession.value = DEMO_ACTIVE_SESSION;
+      mcpServers.value = DEMO_MCP_SERVERS.map((s) => ({ ...s, tools: [...s.tools] }));
+    });
+    return;
+  }
 
   const saved = loadStoredAuth();
   storedAuth.value = saved;
@@ -617,11 +728,15 @@ export function signOut(): void {
 }
 
 export async function loadSessions(query?: string): Promise<void> {
+  if (isDemoMesh()) {
+    sessions.value = DEMO_SESSIONS.map((s) => ({ ...s }));
+    return;
+  }
   sessionsLoading.value = true;
   try {
     const list = await rpc.call<SessionSummary[]>(
       "session.list",
-      query ? { query } : {},
+      query ? { query, includePeers: true } : { includePeers: true },
     );
     sessions.value = Array.isArray(list) ? list : [];
   } catch (err) {
@@ -631,14 +746,412 @@ export async function loadSessions(query?: string): Promise<void> {
   }
 }
 
-export async function createSession(title?: string): Promise<void> {
+export async function createSession(opts?: string | { title?: string; cwd?: string; device?: string }): Promise<void> {
+  const params: Record<string, unknown> = {};
+  if (typeof opts === "string") {
+    if (opts) params.title = opts;
+  } else if (opts) {
+    if (opts.title) params.title = opts.title;
+    if (opts.cwd) params.cwd = opts.cwd;
+    if (opts.device) params.device = opts.device;
+  }
+  if (isDemoMesh()) {
+    const devName = params.device
+      ? peers.value.find((p) => p.deviceId === params.device)?.name ?? String(params.device)
+      : hostName.value || "This device";
+    showToast(`Demo: would create session on ${devName}${params.cwd ? ` in ${String(params.cwd)}` : ""}`);
+    return;
+  }
   try {
-    const created = await rpc.call<SessionSummary>("session.create", title ? { title } : {});
+    const created = await rpc.call<SessionSummary>("session.create", params);
     if (created?.id) {
       navigateToHash(formatSessionHash(created.id));
     }
   } catch (err) {
     showToast(err instanceof Error ? err.message : "Could not create session.");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// teacode Mesh actions (peers, settings, MCP)
+// ---------------------------------------------------------------------------
+
+export function openDevicesSheet(): void {
+  if (!isOwner.value) return;
+  mcpSheetOpen.value = false;
+  runOnSheetOpen.value = false;
+  devicesSheetOpen.value = true;
+  if (!isDemoMesh()) {
+    void loadPeers();
+    void loadSettings();
+    void loadPairedDevices();
+  }
+}
+
+export function openMcpSheet(): void {
+  if (!isOwner.value) return;
+  devicesSheetOpen.value = false;
+  runOnSheetOpen.value = false;
+  mcpSheetOpen.value = true;
+  if (!isDemoMesh()) {
+    void loadMcpServers(false);
+  }
+}
+
+export function openRunOnSheet(preselectDevice: string | null = null): void {
+  devicesSheetOpen.value = false;
+  mcpSheetOpen.value = false;
+  runOnPreselectDevice.value = preselectDevice;
+  runOnSheetOpen.value = true;
+}
+
+export async function loadPairedDevices(): Promise<void> {
+  if (isDemoMesh()) return;
+  try {
+    const list = await rpc.call<DeviceInfo[]>("devices.list", {});
+    if (Array.isArray(list)) pairedDevices.value = list;
+  } catch {
+    // Non-fatal
+  }
+}
+
+export async function revokePairedDevice(id: string): Promise<void> {
+  pairedDevices.value = pairedDevices.value.filter((d) => d.id !== id);
+  if (isDemoMesh()) {
+    showToast("Device revoked");
+    return;
+  }
+  try {
+    await rpc.call("devices.revoke", { id });
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : "Could not revoke device.");
+  }
+}
+
+export async function loadPeers(): Promise<void> {
+  if (isDemoMesh()) return;
+  peersLoading.value = true;
+  try {
+    const list = await rpc.call<PeerInfo[]>("peers.list", {});
+    peers.value = Array.isArray(list) ? list : [];
+    meshNotImplemented.value = false;
+  } catch (err) {
+    if (isNotImplementedError(err)) {
+      meshNotImplemented.value = true;
+    }
+  } finally {
+    peersLoading.value = false;
+  }
+}
+
+export async function discoverPeers(): Promise<void> {
+  if (isDemoMesh()) {
+    showToast("Tailnet refreshed");
+    return;
+  }
+  peersLoading.value = true;
+  try {
+    const list = await rpc.call<PeerInfo[]>("peers.discover", {});
+    peers.value = Array.isArray(list) ? list : [];
+    meshNotImplemented.value = false;
+  } catch (err) {
+    if (isNotImplementedError(err)) {
+      meshNotImplemented.value = true;
+    } else {
+      showToast(err instanceof Error ? err.message : "Could not scan tailnet.");
+    }
+  } finally {
+    peersLoading.value = false;
+  }
+}
+
+export async function linkPeer(peer: PeerInfo, code?: string): Promise<void> {
+  if (isDemoMesh()) {
+    peers.value = peers.value.map((p) =>
+      p.deviceId === peer.deviceId ? { ...p, state: "linked", rttMs: 19 } : p,
+    );
+    showToast(`Linked ${peer.name}`);
+    return;
+  }
+  try {
+    const params: Record<string, unknown> = { deviceId: peer.deviceId };
+    if (peer.tailscale?.dnsName) params.dnsName = peer.tailscale.dnsName;
+    if (code?.trim()) params.code = code.trim();
+    const updated = await rpc.call<PeerInfo>("peer.link", params);
+    if (updated) {
+      peers.value = peers.value.map((p) => (p.deviceId === updated.deviceId ? updated : p));
+    }
+  } catch (err) {
+    if (isNotImplementedError(err)) {
+      meshNotImplemented.value = true;
+    } else {
+      showToast(err instanceof Error ? err.message : "Could not link device.");
+    }
+  }
+}
+
+export async function unlinkPeer(deviceId: string): Promise<void> {
+  if (isDemoMesh()) {
+    peers.value = peers.value.map((p) =>
+      p.deviceId === deviceId ? { ...p, state: "linkable", rttMs: undefined } : p,
+    );
+    showToast("Device unlinked");
+    return;
+  }
+  try {
+    await rpc.call("peer.unlink", { deviceId });
+    await loadPeers();
+  } catch (err) {
+    if (isNotImplementedError(err)) {
+      meshNotImplemented.value = true;
+    } else {
+      showToast(err instanceof Error ? err.message : "Could not unlink device.");
+    }
+  }
+}
+
+export function applyPeerInstallProgress(ev: PeerInstallProgress): void {
+  const prev = installProgressByTarget.value;
+  const list = prev[ev.target] ? [...prev[ev.target]!] : [];
+  const idx = list.findIndex((x) => x.step === ev.step);
+  if (idx >= 0) list[idx] = ev;
+  else list.push(ev);
+  installProgressByTarget.value = { ...prev, [ev.target]: list };
+}
+
+export async function installOrUpgradePeer(peer: PeerInfo, upgrade: boolean): Promise<void> {
+  const target = peer.ssh?.alias || peer.ssh?.host || peer.deviceId;
+  applyPeerInstallProgress({
+    target,
+    step: "connect",
+    status: "running",
+    message: `Connecting to ${target}…`,
+  });
+  if (isDemoMesh()) {
+    const seq = demoInstallSequence(target);
+    for (const step of seq) {
+      await new Promise((r) => setTimeout(r, 240));
+      applyPeerInstallProgress(step);
+    }
+    peers.value = peers.value.map((p) =>
+      p.deviceId === peer.deviceId ? { ...p, state: "linked", rttMs: 18 } : p,
+    );
+    showToast(`Installed and linked ${target}`);
+    return;
+  }
+  try {
+    await rpc.call("peer.install", upgrade ? { target, upgrade: true } : { target });
+  } catch (err) {
+    if (isNotImplementedError(err)) {
+      meshNotImplemented.value = true;
+    } else {
+      showToast(err instanceof Error ? err.message : "SSH install failed.");
+    }
+  }
+}
+
+export async function loadSettings(): Promise<void> {
+  if (isDemoMesh()) return;
+  try {
+    const res = await rpc.call<DaemonSettingsInfo>("settings.get", {});
+    if (res) daemonSettings.value = res;
+  } catch {
+    // Graceful on v1 or -32010
+  }
+}
+
+export async function setAvailableToDevices(enabled: boolean): Promise<void> {
+  const before = daemonSettings.value;
+  daemonSettings.value = { ...before, availableToDevices: enabled };
+  if (isDemoMesh()) return;
+  try {
+    const res = await rpc.call<DaemonSettingsInfo>("settings.set", { availableToDevices: enabled });
+    if (res) daemonSettings.value = res;
+  } catch (err) {
+    daemonSettings.value = before;
+    if (!isNotImplementedError(err)) {
+      showToast(err instanceof Error ? err.message : "Could not update setting.");
+    }
+  }
+}
+
+export async function addOpenAICompatEndpoint(ep: {
+  name: string;
+  baseUrl: string;
+  apiKey?: string;
+}): Promise<void> {
+  const before = daemonSettings.value;
+  const kept = before.endpoints.filter((e) => e.name !== ep.name);
+  const nextInfo = [...kept, { name: ep.name, baseUrl: ep.baseUrl, hasApiKey: Boolean(ep.apiKey) }];
+  daemonSettings.value = { ...before, endpoints: nextInfo };
+  if (isDemoMesh()) {
+    showToast(`Added ${ep.name}`);
+    return;
+  }
+  try {
+    const payload = [
+      ...kept.map((e) => ({ name: e.name, baseUrl: e.baseUrl })),
+      { name: ep.name, baseUrl: ep.baseUrl, ...(ep.apiKey ? { apiKey: ep.apiKey } : {}) },
+    ];
+    const res = await rpc.call<DaemonSettingsInfo>("settings.set", { endpoints: payload });
+    if (res) daemonSettings.value = res;
+  } catch (err) {
+    daemonSettings.value = before;
+    showToast(err instanceof Error ? err.message : "Could not save endpoint.");
+  }
+}
+
+export async function removeOpenAICompatEndpoint(name: string): Promise<void> {
+  const before = daemonSettings.value;
+  const kept = before.endpoints.filter((e) => e.name !== name);
+  daemonSettings.value = { ...before, endpoints: kept };
+  if (isDemoMesh()) return;
+  try {
+    const payload = kept.map((e) => ({ name: e.name, baseUrl: e.baseUrl }));
+    const res = await rpc.call<DaemonSettingsInfo>("settings.set", { endpoints: payload });
+    if (res) daemonSettings.value = res;
+  } catch (err) {
+    daemonSettings.value = before;
+    showToast(err instanceof Error ? err.message : "Could not remove endpoint.");
+  }
+}
+
+export async function loadMcpServers(refresh = false): Promise<void> {
+  if (isDemoMesh()) return;
+  mcpLoading.value = true;
+  try {
+    const list = await rpc.call<McpServerInfo[]>("mcp.list", { includePeers: true, refresh });
+    mcpServers.value = Array.isArray(list) ? list : [];
+    mcpNotImplemented.value = false;
+  } catch (err) {
+    if (isNotImplementedError(err)) {
+      mcpNotImplemented.value = true;
+    } else {
+      showToast(err instanceof Error ? err.message : "Could not load MCP servers.");
+    }
+  } finally {
+    mcpLoading.value = false;
+  }
+}
+
+export async function setMcpServerEnabled(
+  serverId: string,
+  deviceId: string,
+  enabled: boolean,
+): Promise<void> {
+  const localId = daemonIdentity.value?.deviceId;
+  const isLocal = !localId || localId === deviceId;
+  const before = mcpServers.value;
+  mcpServers.value = before.map((s) =>
+    s.id === serverId && s.device.id === deviceId
+      ? {
+          ...s,
+          enabled,
+          status: enabled ? (isDemoMesh() ? "ready" : "connecting") : "disabled",
+          error: enabled ? s.error : undefined,
+        }
+      : s,
+  );
+  if (isDemoMesh()) return;
+  try {
+    const updated = await rpc.call<McpServerInfo>("mcp.setEnabled", {
+      serverId,
+      enabled,
+      ...(isLocal ? {} : { device: deviceId }),
+    });
+    if (updated) {
+      mcpServers.value = mcpServers.value.map((s) =>
+        s.id === updated.id && s.device.id === updated.device.id ? updated : s,
+      );
+    }
+  } catch (err) {
+    mcpServers.value = before;
+    if (isNotImplementedError(err)) mcpNotImplemented.value = true;
+    else showToast(err instanceof Error ? err.message : "Could not toggle MCP server.");
+  }
+}
+
+export async function restartMcpServer(serverId: string, deviceId: string): Promise<void> {
+  const localId = daemonIdentity.value?.deviceId;
+  const isLocal = !localId || localId === deviceId;
+  mcpServers.value = mcpServers.value.map((s) =>
+    s.id === serverId && s.device.id === deviceId
+      ? { ...s, status: isDemoMesh() ? "ready" : "connecting", error: undefined }
+      : s,
+  );
+  if (isDemoMesh()) {
+    showToast("MCP server restarted");
+    return;
+  }
+  try {
+    const updated = await rpc.call<McpServerInfo>("mcp.restart", {
+      serverId,
+      ...(isLocal ? {} : { device: deviceId }),
+    });
+    if (updated) {
+      mcpServers.value = mcpServers.value.map((s) =>
+        s.id === updated.id && s.device.id === updated.device.id ? updated : s,
+      );
+    }
+  } catch (err) {
+    if (isNotImplementedError(err)) mcpNotImplemented.value = true;
+    else showToast(err instanceof Error ? err.message : "Could not restart MCP server.");
+  }
+}
+
+export async function addMcpServer(opts: {
+  name: string;
+  transport: McpTransport;
+  command?: string;
+  args?: string[];
+  url?: string;
+}): Promise<void> {
+  if (isDemoMesh()) {
+    const local = {
+      id: daemonIdentity.value?.deviceId ?? "dev-workstation",
+      name: hostName.value || "workstation",
+    };
+    mcpServers.value = [
+      ...mcpServers.value,
+      {
+        id: `teacode:${opts.name}`,
+        name: opts.name,
+        device: local,
+        source: "teacode",
+        transport: opts.transport,
+        command: opts.command,
+        args: opts.args,
+        url: opts.url,
+        enabled: true,
+        status: "ready",
+        tools: [],
+      },
+    ];
+    showToast(`Added MCP server ${opts.name}`);
+    return;
+  }
+  try {
+    const created = await rpc.call<McpServerInfo>("mcp.add", opts);
+    if (created) mcpServers.value = [...mcpServers.value, created];
+  } catch (err) {
+    if (isNotImplementedError(err)) mcpNotImplemented.value = true;
+    else showToast(err instanceof Error ? err.message : "Could not add MCP server.");
+  }
+}
+
+export async function removeMcpServer(serverId: string): Promise<void> {
+  mcpServers.value = mcpServers.value.filter(
+    (s) => !(s.id === serverId && s.source === "teacode"),
+  );
+  if (isDemoMesh()) {
+    showToast("MCP server removed");
+    return;
+  }
+  try {
+    await rpc.call("mcp.remove", { serverId });
+  } catch (err) {
+    if (isNotImplementedError(err)) mcpNotImplemented.value = true;
+    else showToast(err instanceof Error ? err.message : "Could not remove MCP server.");
   }
 }
 
@@ -678,6 +1191,7 @@ export function closeActiveSession(): void {
 }
 
 export async function loadMacros(sessionId: string): Promise<void> {
+  if (sessionId.startsWith("@")) return;
   try {
     const list = await rpc.call<MacroInfo[]>("macros.list", { sessionId });
     if (activeSession.value?.id === sessionId && Array.isArray(list)) macros.value = list;

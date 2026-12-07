@@ -1,6 +1,9 @@
 import { useEffect } from "preact/hooks";
 import { GuestEndedView, InviteView, PairView, UnreachableView } from "./components/AuthViews.tsx";
+import { DevicesSheet } from "./components/DevicesSheet.tsx";
 import { Icon } from "./components/Icon.tsx";
+import { McpSheet } from "./components/McpSheet.tsx";
+import { RunOnSheet } from "./components/RunOnSheet.tsx";
 import { SessionView } from "./components/SessionView.tsx";
 import { SessionsList } from "./components/SessionsList.tsx";
 import {
@@ -99,6 +102,9 @@ export function App() {
   return (
     <div class="app-root">
       {renderBody()}
+      <DevicesSheet />
+      <McpSheet />
+      <RunOnSheet />
       {toastMessage.value && (
         <div class="toast" role="status" aria-live="polite">
           {toastMessage.value}

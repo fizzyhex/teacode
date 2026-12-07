@@ -47,6 +47,8 @@ export type IconName =
   | "file"
   | "globe"
   | "image"
+  | "laptop"
+  | "link"
   | "checks";
 
 interface IconProps {
@@ -376,6 +378,21 @@ export function Icon({ name, class: className }: IconProps): JSX.Element {
           <rect x="32" y="48" width="192" height="160" rx="8" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
           <circle cx="96" cy="100" r="14" fill="currentColor" />
           <path d="M32,168l50.34-50.34a8,8,0,0,1,11.32,0L139.31,163.31a8,8,0,0,0,11.32,0l20.68-20.68a8,8,0,0,1,11.32,0L224,184" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+        </svg>
+      );
+    case "laptop":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" aria-hidden="true">
+          <path d="M40,176V72A16,16,0,0,1,56,56H200a16,16,0,0,1,16,16V176" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+          <path d="M24,176H232v16a16,16,0,0,1-16,16H40a16,16,0,0,1-16-16Z" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+          <line x1="144" y1="88" x2="112" y2="88" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+        </svg>
+      );
+    case "link":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" aria-hidden="true">
+          <path d="M141.38,64.68l11-11a46.62,46.62,0,0,1,65.94,0h0a46.62,46.62,0,0,1,0,65.94L193.94,144,183.6,154.34a46.63,46.63,0,0,1-66-.05h0A46.48,46.48,0,0,1,104,120.06" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+          <path d="M114.62,191.32l-11,11a46.63,46.63,0,0,1-66-.05h0a46.63,46.63,0,0,1,.06-65.89L72.4,101.66a46.62,46.62,0,0,1,65.94,0h0A46.45,46.45,0,0,1,152,135.94" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
         </svg>
       );
     case "checks":

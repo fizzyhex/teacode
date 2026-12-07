@@ -6,11 +6,17 @@ import {
   activeSession,
   createSession,
   hostName,
+  isOwner,
   isSessionUnread,
+  linkedPeers,
   models,
+  openDevicesSheet,
+  openMcpSheet,
+  openRunOnSheet,
   permissions,
   sessions,
   sessionsLoading,
+  showToast,
   signOut,
 } from "../state/store.ts";
 import { ConnectionCup } from "./ConnectionCup.tsx";
@@ -25,6 +31,7 @@ const POPOVER_TTL_MS = 3000;
 
 export function SessionsList({ compact = false }: { compact?: boolean }) {
   const [query, setQuery] = useState("");
+  const [deviceFilter, setDeviceFilter] = useState<string | null>(null);
   const [forgetArmed, forgetTap] = useConfirmTap(signOut);
   const [detailPopover, setDetailPopover] = useState<{ id: string; text: string } | null>(null);
   const pressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -81,11 +88,28 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
   };
 
   const q = query.trim().toLowerCase();
+  const filterDevices: Array<{ id: string; name: string }> = [];
+  for (const p of linkedPeers.value) {
+    if (!filterDevices.some((d) => d.id === p.deviceId)) {
+      filterDevices.push({ id: p.deviceId, name: p.name });
+    }
+  }
+  for (const s of sessions.value) {
+    if (s.device && !filterDevices.some((d) => d.id === s.device!.id)) {
+      filterDevices.push({ id: s.device.id, name: s.device.name });
+    }
+  }
+  const hasPeers = filterDevices.length > 0;
+  const byDevice = sessions.value.filter((s) => {
+    if (deviceFilter === null) return true;
+    if (deviceFilter === "__local__") return !s.device;
+    return s.device?.id === deviceFilter;
+  });
   const filtered = q
-    ? sessions.value.filter(
+    ? byDevice.filter(
         (s) => s.title.toLowerCase().includes(q) || (s.cwd ?? "").toLowerCase().includes(q),
       )
-    : sessions.value;
+    : byDevice;
 
   return (
     <aside class={compact ? "sessions-pane sessions-pane-sidebar" : "sessions-pane"}>
@@ -99,6 +123,28 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
         </div>
 
         <div class="header-actions">
+          {isOwner.value && (
+            <>
+              <button
+                type="button"
+                class="icon-btn"
+                aria-label="Devices"
+                title="Devices (/devices)"
+                onClick={() => openDevicesSheet()}
+              >
+                <Icon name="laptop" class="icon-sm" />
+              </button>
+              <button
+                type="button"
+                class="icon-btn"
+                aria-label="MCP servers"
+                title="MCP servers (/mcp)"
+                onClick={() => openMcpSheet()}
+              >
+                <Icon name="stack" class="icon-sm" />
+              </button>
+            </>
+          )}
           <InstallButton />
           <NotificationButton />
         </div>
@@ -118,6 +164,42 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
         </div>
       )}
 
+      {hasPeers && (
+        <div class="device-filter-bar" role="tablist" aria-label="Filter sessions by device">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={deviceFilter === null}
+            class={deviceFilter === null ? "device-filter-chip device-filter-chip-active" : "device-filter-chip"}
+            onClick={() => setDeviceFilter(null)}
+          >
+            All
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={deviceFilter === "__local__"}
+            class={deviceFilter === "__local__" ? "device-filter-chip device-filter-chip-active" : "device-filter-chip"}
+            onClick={() => setDeviceFilter("__local__")}
+          >
+            Local
+          </button>
+          {filterDevices.map((d) => (
+            <button
+              key={d.id}
+              type="button"
+              role="tab"
+              aria-selected={deviceFilter === d.id}
+              class={deviceFilter === d.id ? "device-filter-chip device-filter-chip-active" : "device-filter-chip"}
+              onClick={() => setDeviceFilter(d.id)}
+            >
+              <Icon name="link" class="icon-2xs" />
+              <span>{d.name}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
       <div class="sessions-scroll">
         {sessionsLoading.value && filtered.length === 0 ? (
           <div class="empty-state">
@@ -131,7 +213,7 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
           <>
             <ul class="session-list" role="list">
               {!q && (
-                <li key="__new__">
+                <li key="__new__" class="session-new-item">
                   <button
                     type="button"
                     class="session-row session-row-new"
@@ -140,10 +222,21 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
                     <Icon name="plus" class="icon-sm session-row-new-icon" />
                     <span class="session-row-new-label">New session</span>
                   </button>
+                  {linkedPeers.value.length > 0 && (
+                    <button
+                      type="button"
+                      class="session-run-on-btn"
+                      onClick={() => openRunOnSheet(deviceFilter && deviceFilter !== "__local__" ? deviceFilter : null)}
+                    >
+                      <Icon name="link" class="icon-2xs" />
+                      <span>Run on…</span>
+                    </button>
+                  )}
                 </li>
               )}
               {filtered.map((s) => {
                 const isSelected = s.id === currentId;
+                const isOffline = Boolean(s.offline);
                 const cwdShort = shortenCwd(s.cwd);
                 const status = deriveSessionStatus(s, {
                   models: modelList,
@@ -152,11 +245,18 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
                   isSelected,
                 });
                 const popoverOpen = detailPopover?.id === s.id;
+                const rowCls = [
+                  "session-row",
+                  isSelected ? "session-row-active" : "",
+                  isOffline ? "session-row-offline" : "",
+                ]
+                  .filter(Boolean)
+                  .join(" ");
                 return (
                   <li key={s.id} class="session-list-item">
                     <button
                       type="button"
-                      class={isSelected ? "session-row session-row-active" : "session-row"}
+                      class={rowCls}
                       aria-current={isSelected ? "page" : undefined}
                       onPointerDown={(e) => startLongPress(s.id, status.tooltip, e)}
                       onPointerMove={moveLongPress}
@@ -175,20 +275,32 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
                           return;
                         }
                         if (detailPopover) setDetailPopover(null);
+                        if (isOffline) {
+                          showToast("This device is offline");
+                          return;
+                        }
                         navigateToHash(formatSessionHash(s.id));
                       }}
                     >
                       <div class="session-row-top">
                         <span class="session-row-title">{s.title || "Untitled session"}</span>
-                        <span class="session-row-time">{formatRelativeTime(s.updatedAt)}</span>
+                        <span class="session-row-time">
+                          {isOffline ? `offline · ${formatRelativeTime(s.updatedAt)}` : formatRelativeTime(s.updatedAt)}
+                        </span>
                       </div>
 
                       <div class="session-row-meta">
                         <span class="session-cwd">
+                          {s.device && (
+                            <span class={isOffline ? "session-device-chip session-device-chip-offline" : "session-device-chip"}>
+                              <Icon name="link" class="icon-2xs" />
+                              <span>{s.device.name}</span>
+                            </span>
+                          )}
                           {cwdShort && <Icon name="folder" class="icon-xs" />}
                           <span>{cwdShort || "No folder"}</span>
                         </span>
-                        <SessionStatusCluster status={status} />
+                        {!isOffline && <SessionStatusCluster status={status} />}
                       </div>
                     </button>
                     {popoverOpen && detailPopover && (

@@ -164,6 +164,7 @@ impl DaemonClient {
                                         "name": client_hostname(),
                                         "kind": "desktop",
                                         "capabilities": capabilities,
+                                        "protocolVersion": crate::protocol::PROTOCOL_VERSION,
                                     }
                                 }
                             })

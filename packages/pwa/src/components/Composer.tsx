@@ -62,6 +62,8 @@ import {
   isOwner,
   macros,
   models,
+  openDevicesSheet,
+  openMcpSheet,
   searchSessionFiles,
   sendChatMessage,
   sessionAgent,
@@ -400,6 +402,10 @@ export function Composer() {
       setDraftAndCaret(stripped.text, stripped.cursor);
       if (row.command.action === "schedule") {
         setScheduleOpen(true);
+      } else if (row.command.action === "devices") {
+        openDevicesSheet();
+      } else if (row.command.action === "mcp") {
+        openMcpSheet();
       }
       return;
     }
