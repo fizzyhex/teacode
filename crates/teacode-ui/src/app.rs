@@ -3165,14 +3165,14 @@ impl TeaCodeApp {
                 let local_md = strip_file_url_to_path_str(&url)
                     .filter(|_| !url.contains("://") || url.starts_with("file://"))
                     .map(|raw| resolve_candidate_path(&raw, self.active_cwd.as_deref()))
-                    .filter(|p| docs::is_markdown_path(p) && p.is_file());
+                    .filter(|p| docs::is_markdown_path(p) && !crate::util::is_non_local(p) && p.is_file());
                 if let Some((subagent_id, section_id)) = self.find_target_section(&url) {
                     self.jump_to_section(subagent_id, section_id, cx);
                 } else if let Some(path) = local_md {
                     self.open_doc_path(path, true, cx);
-                } else if let Some(path) = (!url.contains(':'))
+                } else if let Some(path) = (!url.contains(':') && !crate::util::is_non_local_path(&url))
                     .then(|| resolve_candidate_path(&url, self.active_cwd.as_deref()))
-                    .filter(|p| p.is_file())
+                    .filter(|p| !crate::util::is_non_local(p) && p.is_file())
                 {
                     // A bare name like `main.rs` reads as a web address, but
                     // one that names a file here opens that file.
@@ -7387,6 +7387,10 @@ impl TeaCodeApp {
         for (r, label) in crate::input::file_token_ranges(&msg.text, &file_labels) {
             let Some(file) = msg.files.iter().find(|f| f.label == label) else { continue };
             let at = crate::input::file_token_lines(&msg.text, &r, &label);
+            // A network share stays plain text: no chip, no lookup.
+            if crate::util::is_non_local_path(&file.path) {
+                continue;
+            }
             let look = file_chips::look_up_file(&file.path, cwd, None);
             let accent = if look.exists { colors::ACCENT_AMBER() } else { colors::TEXT_MUTED() };
             text.push_str(&msg.text[last..r.start]);
@@ -13221,9 +13225,10 @@ fn strip_file_url_to_path_str(raw: &str) -> Option<String> {
         let rest = rest.strip_prefix("localhost").unwrap_or(rest);
         let decoded = percent_decode_url_path(rest);
         let cleaned = strip_leading_slash_before_drive(&decoded);
-        return Some(cleaned.to_string());
+        return (!crate::util::is_non_local_path(cleaned)).then(|| cleaned.to_string());
     }
-    Some(strip_leading_slash_before_drive(no_query).to_string())
+    let cleaned = strip_leading_slash_before_drive(no_query);
+    (!crate::util::is_non_local_path(cleaned)).then(|| cleaned.to_string())
 }
 
 fn expand_tilde_path(raw: &str) -> String {
@@ -13277,7 +13282,7 @@ fn resolve_markdown_media_path(src: &str, cwd: Option<&str>) -> Option<PathBuf> 
     let raw = strip_file_url_to_path_str(src)?;
     let expanded = expand_tilde_path(&raw);
     let resolved = resolve_candidate_path(&expanded, cwd);
-    Some(resolved)
+    (!crate::util::is_non_local(&resolved)).then_some(resolved)
 }
 
 fn resolve_markdown_media_path_for_section(
@@ -13304,7 +13309,7 @@ fn resolve_markdown_media_path_for_section(
                 .or_else(|| raw.trim().strip_prefix(".\\"))
                 .unwrap_or(raw.trim());
             let candidate = sec_dir.join(rel);
-            if candidate.is_file() {
+            if !crate::util::is_non_local(&candidate) && candidate.is_file() {
                 return Some(candidate);
             }
         }
@@ -13314,7 +13319,8 @@ fn resolve_markdown_media_path_for_section(
 
 fn resolve_tool_image_path(tool: &ToolRunInfo, cwd: Option<&str>) -> Option<PathBuf> {
     if let Some(raw) = tool.image_path.as_deref().filter(|s| !s.trim().is_empty()) {
-        return Some(resolve_candidate_path(raw, cwd));
+        let p = resolve_candidate_path(raw, cwd);
+        return (!crate::util::is_non_local_path(raw) && !crate::util::is_non_local(&p)).then_some(p);
     }
     let tool_lower = tool.tool.to_ascii_lowercase();
     let is_read = tool_lower.contains("read")
@@ -13331,6 +13337,9 @@ fn resolve_tool_image_path(tool: &ToolRunInfo, cwd: Option<&str>) -> Option<Path
         .filter(|s| !s.trim().is_empty())
         .or_else(|| (!tool.title.trim().is_empty()).then_some(tool.title.as_str()))?;
     let resolved = resolve_candidate_path(candidate, cwd);
+    if crate::util::is_non_local_path(candidate) || crate::util::is_non_local(&resolved) {
+        return None;
+    }
     if is_image_extension(&resolved) && resolved.exists() {
         Some(resolved)
     } else {
@@ -13339,6 +13348,9 @@ fn resolve_tool_image_path(tool: &ToolRunInfo, cwd: Option<&str>) -> Option<Path
 }
 
 fn open_path_external(path: &Path) -> std::io::Result<()> {
+    if crate::util::is_non_local(path) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "network and device paths are not opened"));
+    }
     #[cfg(target_os = "windows")]
     {
         std::process::Command::new("cmd")
@@ -14083,6 +14095,44 @@ mod tests {
         assert_eq!(image_format_for_path(Path::new("a.jpeg")), Some(ImageFormat::Jpeg));
         assert_eq!(image_format_for_path(Path::new("a.webp")), Some(ImageFormat::Webp));
         assert_eq!(image_format_for_path(Path::new("a.txt")), None);
+    }
+
+    /// Network shares never resolve to a path the app would look up or open
+    /// (parsing only: nothing here touches the disk).
+    #[test]
+    fn network_paths_never_resolve() {
+        for src in [
+            r"/\localhost\s\x.png",
+            r"\\localhost\s\x.png",
+            "//localhost/s/x.png",
+            "/%5Clocalhost%5Cs%5Cx.png",
+            "file:////localhost/s/x.png",
+            "file:///%5Clocalhost%5Cs%5Cx.png",
+            r"\\?\UNC\localhost\s\x.png",
+            r"\\.\pipe\x",
+        ] {
+            // Without `file:` a link isn't percent-decoded: `/%5Chost` stays a
+            // local name with `%5C` in it. Either way, never a share.
+            let local = |p: Option<PathBuf>| p.is_none_or(|p| !crate::util::is_non_local(&p));
+            assert!(strip_file_url_to_path_str(src).is_none_or(|p| !crate::util::is_non_local_path(&p)), "{src}");
+            assert!(local(resolve_markdown_media_path(src, Some("C:/work"))), "{src}");
+            assert!(local(resolve_markdown_media_path_for_section(src, Some("C:/work"), Some("C:/work/r.md"))), "{src}");
+            if src.contains('\\') || src.starts_with("file:") || src.starts_with("//") {
+                assert!(strip_file_url_to_path_str(src).is_none(), "{src}");
+            }
+        }
+        let share = r"\\localhost\s\x.png";
+        let tool: ToolRunInfo = serde_json::from_value(serde_json::json!({
+            "id": "t1", "sessionId": "s1", "tool": "read_file", "title": share, "status": "completed",
+            "command": share, "logPath": null, "imagePath": share, "exitCode": 0,
+            "startedAt": "2026-01-01T00:00:00Z", "finishedAt": null,
+        }))
+        .unwrap();
+        assert!(resolve_tool_image_path(&tool, Some("C:/work")).is_none());
+        let tool = ToolRunInfo { image_path: None, ..tool };
+        assert!(resolve_tool_image_path(&tool, Some("C:/work")).is_none());
+        let err = open_path_external(Path::new(r"\\localhost\s\x.txt")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
     }
 
     #[test]

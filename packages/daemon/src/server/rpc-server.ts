@@ -1,6 +1,7 @@
 import type { Server, ServerWebSocket } from "bun";
 import { randomUUID } from "node:crypto";
 import { hostname as osHostname } from "node:os";
+import { isNonLocalPath } from "@teacode/protocol/file-links";
 import {
   RpcErrorCodes,
   RpcMethods,
@@ -1081,6 +1082,12 @@ export class DaemonRpcServer implements UiCommandRouter {
           (params.cwd as string | null) ?? null,
         );
       case "chat.send": {
+        // A mention names a file on this machine; a network share or device
+        // path never is one, and clients would otherwise look it up.
+        const files = params.files as { path: string }[] | undefined;
+        if (files?.some((f) => isNonLocalPath(f.path))) {
+          throw new Error("Mentioned files must be on this machine.");
+        }
         const sendParams = isGuest ? this.guestSendParams(params) : params;
         const { result, done } = await this.engine.submitChat({
           ...(sendParams as unknown as Parameters<SessionEngine["submitChat"]>[0]),
