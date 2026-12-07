@@ -18,6 +18,8 @@ export interface StoredPeer {
   token?: string;
   /** Its MagicDNS name, to match it with discovery. */
   dnsName?: string;
+  /** The ssh alias it was installed through ("coi-sim"): what it's called here. */
+  sshAlias?: string;
   /** Tailscale login it linked from (from the Tailscale-User-Login header), if known. */
   tsUser?: string;
   /** The device record *we* made for it in AccessStore (revocable in /devices). */

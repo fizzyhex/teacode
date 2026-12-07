@@ -23,7 +23,19 @@ export class PeerMcpProvider implements McpPeerProvider {
     private readonly linkFor: (deviceId: string) => PeerLink | null,
     /** The hub's peersChanged(). */
     private readonly changed: () => void,
+    /**
+     * What the device is called here (its ssh alias or tailnet name): servers
+     * carry it as `device.name`, and agents see it in tool names
+     * (`mcp__blender_coi-sim__…`). Default: the name the peer gave.
+     */
+    private readonly nameFor: (deviceId: string) => string | undefined = () => undefined,
   ) {}
+
+  /** `info` with the device named as it is here. */
+  private named(deviceId: string, info: McpServerInfo): McpServerInfo {
+    const name = this.nameFor(deviceId);
+    return name && info.device && info.device.name !== name ? { ...info, device: { ...info.device, name } } : info;
+  }
 
   listRemote(): McpServerInfo[] {
     return [...this.servers.values()].flat();
@@ -51,7 +63,7 @@ export class PeerMcpProvider implements McpPeerProvider {
   }
 
   private set(deviceId: string, list: McpServerInfo[]): void {
-    const own = (Array.isArray(list) ? list : []).filter((s) => s?.device?.id === deviceId);
+    const own = (Array.isArray(list) ? list : []).filter((s) => s?.device?.id === deviceId).map((s) => this.named(deviceId, s));
     const before = this.servers.get(deviceId);
     // Unchanged lists don't notify: two linked hubs would otherwise echo `mcp.updated` forever.
     if (before && JSON.stringify(before) === JSON.stringify(own)) return;
@@ -59,7 +71,8 @@ export class PeerMcpProvider implements McpPeerProvider {
     this.changed();
   }
 
-  private replace(deviceId: string, info: McpServerInfo): McpServerInfo {
+  private replace(deviceId: string, raw: McpServerInfo): McpServerInfo {
+    const info = raw?.device ? this.named(deviceId, raw) : raw;
     const list = this.servers.get(deviceId);
     if (list && info?.device?.id === deviceId) {
       this.set(deviceId, list.map((s) => (s.id === info.id ? info : s)));

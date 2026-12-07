@@ -118,7 +118,11 @@ pub struct PeerSsh {
 #[serde(rename_all = "camelCase")]
 pub struct PeerInfo {
     pub device_id: String,
+    /// What the device is called here: ssh alias, else tailnet name.
     pub name: String,
+    /// The name it reports for itself (its host name), when that differs.
+    #[serde(default)]
+    pub host_name: Option<String>,
     #[serde(default)]
     pub os: Option<String>,
     #[serde(default)]

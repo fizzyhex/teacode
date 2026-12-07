@@ -10,7 +10,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { existsSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   RpcErrorCodes,
@@ -119,6 +119,8 @@ async function makeDaemon(
     peers?: FakeNode[];
     /** A live MCP hub (scratch home, user and codex folders), instead of the inert test default. */
     mcp?: boolean;
+    /** The name it reports for itself (its OS host name); default `name`, which is also its tailnet name. */
+    deviceName?: string;
     mesh?: ConstructorParameters<typeof DaemonRpcServer>[1] extends infer O
       ? O extends { mesh?: infer M }
         ? M
@@ -134,7 +136,7 @@ async function makeDaemon(
   // Both daemons run on this one host: give each its own device id and name.
   await writeFile(
     join(home, "device.json"),
-    JSON.stringify({ id: `dev-${name}`, name, createdAt: new Date().toISOString() }),
+    JSON.stringify({ id: `dev-${name}`, name: opts.deviceName ?? name, createdAt: new Date().toISOString() }),
   );
   const dns = `${name}.tail1234.ts.net`;
   const statePath = join(root, "tailscale-state.json");
@@ -242,7 +244,8 @@ function daemonDevices(d: Daemon) {
 
 async function linkedPair(betaOpts: { mcp?: boolean } = {}): Promise<[Daemon, Daemon]> {
   const a = await makeDaemon("alpha", { serve: "command" });
-  const b = await makeDaemon("beta", { serve: "setting", ...betaOpts });
+  // Beta calls itself by its Windows host name; it's "beta" on the tailnet, and here.
+  const b = await makeDaemon("beta", { serve: "setting", deviceName: "XRSimPC", ...betaOpts });
   const info = await a.owner.call<PeerInfo>("peer.link", { dnsName: b.dns });
   expect(info.state).toBe("linked");
   // Beta links back once it has recorded alpha.
@@ -389,7 +392,7 @@ describe("discovery", () => {
     });
     const coi = peers.find((p) => p.deviceId === "ts-n2")!;
     expect(coi).toMatchObject({
-      name: "COI-SIM",
+      name: "coi-sim",
       state: "installable",
       teacode: null,
       ssh: { alias: "coi-sim", host: "coi-sim", installable: true },
@@ -411,7 +414,8 @@ describe("linking", () => {
   test("same Tailscale user: one call links both ways, with device records on each side", async () => {
     const [a, b] = await linkedPair();
     const fromA = (await a.owner.call<PeerInfo[]>("peers.list")).find((p) => p.deviceId === b.id)!;
-    expect(fromA).toMatchObject({ name: "beta", state: "linked", teacode: { url: `https://${b.dns}` } });
+    // Called by its tailnet name here; the host name it reports is secondary.
+    expect(fromA).toMatchObject({ name: "beta", hostName: "XRSimPC", state: "linked", teacode: { url: `https://${b.dns}` } });
     expect(fromA.teacode?.capabilities).toEqual(expect.arrayContaining(["mesh", "model-stream"]));
     expect(typeof fromA.rttMs).toBe("number");
     await a.owner.waitForEvent((e) => e.type === "peers.updated");
@@ -737,14 +741,28 @@ describe("serving and install links", () => {
       token: minted.token,
       identity: daemonIdentity(b.server.device),
       dnsName: b.dns,
+      sshAlias: "beta-box",
     });
     expect(note).toBeUndefined();
+    // Installed through the ssh alias "beta-box": that's its name here, through the link-back too.
+    expect((await a.owner.call<PeerInfo[]>("peers.list")).find((p) => p.deviceId === b.id)?.name).toBe("beta-box");
     await waitFor(() => a.server.mesh.linkFor(b.id)?.isOpen === true);
     await waitFor(() => b.server.mesh.linkFor(a.id)?.isOpen === true);
     await waitFor(() => daemonDevices(b).filter((x) => x.name === "alpha").length === 1);
     expect(daemonDevices(b).map((x) => x.name).sort()).toEqual(["alpha", "other"]);
     expect(daemonDevices(a)).toHaveLength(1);
     expect(b.server.mesh.store.get(a.id)?.url).toBe(`https://${a.dns}`);
+  });
+
+  test("a device still named after its OS host takes its tailnet name", async () => {
+    const d = await makeDaemon("delta", { deviceName: hostname() });
+    await waitFor(() => d.server.device.name === "delta");
+    expect(JSON.parse(await readFile(join(d.home, "device.json"), "utf8")).name).toBe("delta");
+    expect((await fetch(`${d.url.replace(/^ws/, "http").replace(/\/ws$/, "")}/health`).then((r) => r.json())).deviceName).toBe("delta");
+    // A name the owner chose stays.
+    const e = await makeDaemon("epsilon", { deviceName: "My Desk" });
+    expect(await e.server.mesh.adoptTailnetName()).toBe(false);
+    expect(e.server.device.name).toBe("My Desk");
   });
 
   test("an install from a device that isn't served says so, and links one way", async () => {

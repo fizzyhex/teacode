@@ -39,6 +39,14 @@ function defaultDeviceName(): string {
 }
 
 /**
+ * Whether `name` is still the default a device got when first created (its OS
+ * host name): the mesh then replaces it with the device's tailnet name.
+ */
+export function isDefaultDeviceName(name: string): boolean {
+  return name.trim().toLowerCase() === defaultDeviceName().toLowerCase();
+}
+
+/**
  * This daemon's device id and name, created on first use and kept in
  * `<TEACODE_HOME>/device.json`. A missing or corrupt file gets a fresh id.
  */

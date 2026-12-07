@@ -28,7 +28,7 @@ import type { ModelRegistry } from "../models/registry.ts";
 import { isNativeAgentTransport } from "../models/registry.ts";
 import type { StreamChunk } from "../models/types.ts";
 import { findTailscaleCli, TailscaleCli } from "../remote/tailscale.ts";
-import { daemonIdentity, type StoredDeviceIdentity } from "./device-identity.ts";
+import { daemonIdentity, isDefaultDeviceName, renameDeviceIdentity, type StoredDeviceIdentity } from "./device-identity.ts";
 import {
   defaultProbes,
   discoverPeers,
@@ -39,6 +39,7 @@ import {
 } from "./peer-discovery.ts";
 import { PeerLink, PeerRpcError, peerHandshake, type PeerConnector, type PeerLinkStatus } from "./peer-link.ts";
 import { PeerMcpProvider } from "./peer-mcp.ts";
+import { peerDisplayName, secondaryHostName, tailnetShortName } from "./peer-names.ts";
 import { PeerStore, type StoredPeer } from "./peer-store.ts";
 import { chunkToWire, fromWireRequest, RemoteModelAdapter, toRemoteRows } from "./remote-models.ts";
 
@@ -95,6 +96,8 @@ export interface MeshHooks {
    * is on; undefined while peers can't reach it.
    */
   ensureServed(): Promise<string | undefined>;
+  /** This device took its tailnet name (`device` was renamed in place). */
+  selfRenamed?(): void;
 }
 
 /** What the SSH installer (or anything else that set up a daemon) hands over to link it. */
@@ -108,6 +111,8 @@ export interface LinkedPeerRegistration {
   accessDeviceId?: string;
   dnsName?: string;
   tsUser?: string;
+  /** The ssh alias it was installed through, if the SSH installer set it up. */
+  sshAlias?: string;
 }
 
 /** Peer events that never make sense here. */
@@ -163,10 +168,14 @@ export class MeshService {
     this.store = new PeerStore(hooks.home);
     for (const p of this.store.list()) if (p.sessions) this.sessionCache.set(p.deviceId, p.sessions);
     this.remoteAdapter = new RemoteModelAdapter((id) => this.links.get(id) ?? null);
-    this.mcp = new PeerMcpProvider((id) => {
-      const link = this.links.get(id);
-      return link?.isOpen && link.identity?.capabilities.includes("mcp") ? link : null;
-    }, () => hooks.mcpChanged());
+    this.mcp = new PeerMcpProvider(
+      (id) => {
+        const link = this.links.get(id);
+        return link?.isOpen && link.identity?.capabilities.includes("mcp") ? link : null;
+      },
+      () => hooks.mcpChanged(),
+      (id) => this.deviceName(id),
+    );
   }
 
   private get self(): StoredDeviceIdentity {
@@ -177,6 +186,20 @@ export class MeshService {
   start(): void {
     this.stopped = false;
     for (const peer of this.store.list()) this.startLink(peer);
+    void this.adoptTailnetName().catch(() => {});
+  }
+
+  /**
+   * A device still called by its OS host name (the default; never renamed)
+   * takes its tailnet name instead: "coi-sim", not "XRSimPC".
+   */
+  async adoptTailnetName(): Promise<boolean> {
+    const short = tailnetShortName((await this.tailnet()).self?.dnsName);
+    if (this.stopped || !short || !isDefaultDeviceName(this.self.name) || short === this.self.name) return false;
+    const renamed = renameDeviceIdentity(this.hooks.home, short);
+    this.self.name = renamed.name;
+    this.hooks.selfRenamed?.();
+    return true;
   }
 
   stop(): void {
@@ -282,9 +305,12 @@ export class MeshService {
       const link = this.links.get(peer.deviceId);
       const inbound = peer.accessDeviceId ? this.hooks.deviceOnline(peer.accessDeviceId) : false;
       const identity = link?.identity;
+      const name = this.displayName(peer, d?.node.dnsName);
+      const hostName = secondaryHostName(name, identity?.deviceName || peer.name);
       out.push({
         deviceId: peer.deviceId,
-        name: identity?.deviceName || peer.name,
+        name,
+        ...(hostName ? { hostName } : {}),
         os: identity?.os || peer.os,
         tailscale: d
           ? { dnsName: d.node.dnsName, ips: d.node.ips, online: d.node.online, user: d.node.user }
@@ -310,9 +336,12 @@ export class MeshService {
       if (d.identity && d.identity.deviceId === this.self.id) continue;
       if (d.identity) {
         const ok = MeshService.compatible(d.identity);
+        const name = peerDisplayName({ dnsName: d.node.dnsName, reported: d.identity.deviceName, fallback: d.node.hostName });
+        const hostName = secondaryHostName(name, d.identity.deviceName || d.node.hostName);
         out.push({
           deviceId: d.identity.deviceId || `ts-${sanitizeId(d.node.nodeId)}`,
-          name: d.identity.deviceName || d.node.hostName,
+          name,
+          ...(hostName ? { hostName } : {}),
           os: d.identity.os || d.node.os,
           tailscale,
           teacode: {
@@ -326,9 +355,12 @@ export class MeshService {
           sameUser: d.sameUser,
         });
       } else if (d.ssh?.installable) {
+        const name = peerDisplayName({ dnsName: d.node.dnsName, fallback: d.node.hostName });
+        const hostName = secondaryHostName(name, d.node.hostName);
         out.push({
           deviceId: `ts-${sanitizeId(d.node.nodeId)}`,
-          name: d.node.hostName || d.node.dnsName.split(".")[0]!,
+          name,
+          ...(hostName ? { hostName } : {}),
           os: d.node.os,
           tailscale,
           teacode: null,
@@ -398,7 +430,12 @@ export class MeshService {
     if (existing?.accessDeviceId && existing.accessDeviceId !== reg.accessDeviceId) {
       this.hooks.revokeDevice(existing.accessDeviceId);
     }
-    if (reg.accessDeviceId) this.claimAccessDevice(reg.accessDeviceId, reg.identity);
+    const sshAlias = reg.sshAlias ?? existing?.sshAlias;
+    const dnsName = reg.dnsName ?? hostOf(reg.url);
+    if (reg.accessDeviceId) {
+      const shown = peerDisplayName({ sshAlias, dnsName, reported: reg.identity.deviceName, fallback: reg.identity.deviceId });
+      this.claimAccessDevice(reg.accessDeviceId, reg.identity, shown);
+    }
     const peer = this.store.upsert({
       deviceId: reg.identity.deviceId,
       name: reg.identity.deviceName || reg.dnsName || reg.identity.deviceId,
@@ -408,8 +445,9 @@ export class MeshService {
       capabilities: reg.identity.capabilities,
       url: reg.url,
       token: reg.token,
-      dnsName: reg.dnsName ?? hostOf(reg.url),
+      dnsName,
       tsUser: reg.tsUser,
+      sshAlias,
       accessDeviceId: reg.accessDeviceId,
       linkedAt: new Date().toISOString(),
       sessions: existing?.sessions,
@@ -424,8 +462,8 @@ export class MeshService {
    * records for the same device (same peer id, or untagged with its name) are
    * revoked, so re-linking or re-installing never leaves duplicates.
    */
-  private claimAccessDevice(accessDeviceId: string, identity: DaemonIdentity): void {
-    const name = identity.deviceName.slice(0, 64) || "linked device";
+  private claimAccessDevice(accessDeviceId: string, identity: DaemonIdentity, shownName: string): void {
+    const name = shownName.slice(0, 64) || "linked device";
     for (const id of this.hooks.access.claimPeerDevice(accessDeviceId, identity.deviceId, name)) {
       // Never a record another linked peer still signs in with.
       const owner = this.store.byAccessDevice(id);
@@ -442,7 +480,7 @@ export class MeshService {
    */
   async completeInstall(reg: LinkedPeerRegistration): Promise<string | undefined> {
     this.registerLinkedPeer(reg);
-    const name = reg.identity.deviceName || reg.identity.deviceId;
+    const name = this.deviceName(reg.identity.deviceId);
     const served = await this.hooks.ensureServed().catch(() => undefined);
     if (!served) return `${name} can't see this device until "Available to my devices" is on.`;
     try {
@@ -479,7 +517,7 @@ export class MeshService {
     const identity = await this.handshake(url, {
       dnsName,
       tsUser: d?.node.user,
-      name: d?.identity?.deviceName,
+      name: peerDisplayName({ sshAlias: linked?.sshAlias, dnsName, reported: d?.identity?.deviceName }),
       code: params.code,
     });
     return this.info(identity.deviceId)!;
@@ -559,10 +597,17 @@ export class MeshService {
         );
       }
     }
-    const { device, token } = this.hooks.access.addDevice(identity.deviceName.slice(0, 64) || "linked device", "daemon");
     const existing = this.store.get(identity.deviceId);
+    const shown = peerDisplayName({
+      sshAlias: existing?.sshAlias,
+      url: params.url,
+      dnsName: existing?.dnsName,
+      reported: identity.deviceName,
+      fallback: identity.deviceId,
+    });
+    const { device, token } = this.hooks.access.addDevice(shown.slice(0, 64) || "linked device", "daemon");
     if (existing?.accessDeviceId) this.hooks.revokeDevice(existing.accessDeviceId);
-    this.claimAccessDevice(device.id, identity);
+    this.claimAccessDevice(device.id, identity, shown);
     const peer = this.store.upsert({
       deviceId: identity.deviceId,
       name: identity.deviceName || identity.deviceId,
@@ -574,6 +619,7 @@ export class MeshService {
       token: params.reciprocalToken,
       dnsName: params.url ? hostOf(params.url) : existing?.dnsName,
       tsUser: ctx.tailscaleUser || existing?.tsUser,
+      sshAlias: existing?.sshAlias,
       accessDeviceId: device.id,
       linkedAt: new Date().toISOString(),
       sessions: existing?.sessions,
@@ -623,9 +669,25 @@ export class MeshService {
   // Federated sessions
   // ---------------------------------------------------------------------------
 
-  private deviceRef(deviceId: string): DeviceRef {
+  /** What a linked peer is called here: its ssh alias, else its tailnet name, else its own name. */
+  private displayName(peer: StoredPeer, discoveredDns?: string): string {
+    return peerDisplayName({
+      sshAlias: peer.sshAlias,
+      dnsName: peer.dnsName ?? discoveredDns,
+      url: peer.url,
+      reported: this.links.get(peer.deviceId)?.identity?.deviceName || peer.name,
+      fallback: peer.deviceId,
+    });
+  }
+
+  /** A linked device's name for session and model chips, MCP tool names and messages. */
+  deviceName(deviceId: string): string {
     const peer = this.store.get(deviceId);
-    return { id: deviceId, name: this.links.get(deviceId)?.identity?.deviceName || peer?.name || deviceId };
+    return peer ? this.displayName(peer) : this.links.get(deviceId)?.identity?.deviceName || deviceId;
+  }
+
+  private deviceRef(deviceId: string): DeviceRef {
+    return { id: deviceId, name: this.deviceName(deviceId) };
   }
 
   private namespaceSummary(deviceId: string, s: SessionSummary, offline = false): SessionSummary {

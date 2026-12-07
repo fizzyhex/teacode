@@ -53,6 +53,7 @@ pub fn demo_peers() -> Vec<PeerInfo> {
         PeerInfo {
             device_id: "dev-coi-sim".into(),
             name: "coi-sim".into(),
+            host_name: Some("XRSimPC".into()),
             os: Some("win32".into()),
             tailscale: Some(PeerTailscale {
                 dns_name: "coi-sim.tail8a2f.ts.net".into(),
@@ -79,6 +80,7 @@ pub fn demo_peers() -> Vec<PeerInfo> {
         PeerInfo {
             device_id: "dev-macbook".into(),
             name: "macbook-pro".into(),
+            host_name: None,
             os: Some("darwin".into()),
             tailscale: Some(PeerTailscale {
                 dns_name: "macbook-pro.tail8a2f.ts.net".into(),
@@ -105,6 +107,7 @@ pub fn demo_peers() -> Vec<PeerInfo> {
         PeerInfo {
             device_id: "ts-gpu-rig".into(),
             name: "gpu-rig".into(),
+            host_name: None,
             os: Some("linux".into()),
             tailscale: Some(PeerTailscale {
                 dns_name: "gpu-rig.tail8a2f.ts.net".into(),
@@ -126,6 +129,7 @@ pub fn demo_peers() -> Vec<PeerInfo> {
         PeerInfo {
             device_id: "dev-studio".into(),
             name: "studio-mini".into(),
+            host_name: None,
             os: Some("darwin".into()),
             tailscale: Some(PeerTailscale {
                 dns_name: "studio-mini.tail8a2f.ts.net".into(),
@@ -148,6 +152,7 @@ pub fn demo_peers() -> Vec<PeerInfo> {
         PeerInfo {
             device_id: "dev-build-box".into(),
             name: "build-box".into(),
+            host_name: None,
             os: Some("linux".into()),
             tailscale: Some(PeerTailscale {
                 dns_name: "build-box.tail8a2f.ts.net".into(),
@@ -174,6 +179,7 @@ pub fn demo_peers() -> Vec<PeerInfo> {
         PeerInfo {
             device_id: "dev-laptop".into(),
             name: "dev-laptop".into(),
+            host_name: None,
             os: Some("linux".into()),
             tailscale: Some(PeerTailscale {
                 dns_name: "dev-laptop.tail8a2f.ts.net".into(),

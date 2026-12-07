@@ -776,8 +776,13 @@ export const PeerInfoSchema = z.object({
    * stable placeholder derived from the Tailscale node, e.g. "ts-<nodeId>".
    */
   deviceId: z.string(),
-  /** Display name: the teacode device name, else the Tailscale host name. */
+  /**
+   * Display name: the ssh alias it was installed through, else its tailnet
+   * name (MagicDNS first label), else the name it reports.
+   */
   name: z.string(),
+  /** The name it reports for itself (usually its OS host name), when that differs from `name`. */
+  hostName: z.string().optional(),
   os: DeviceOsSchema.optional(),
   tailscale: PeerTailscaleSchema.nullable(),
   /** Null when no teacode answered at its tailnet URL. */

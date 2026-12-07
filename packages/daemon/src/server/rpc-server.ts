@@ -52,6 +52,7 @@ import {
 } from "../mesh/device-identity.ts";
 import { MeshRpcError, MeshService, type MeshOptions } from "../mesh/mesh-service.ts";
 import { PeerInstaller, setInstallCompletionHandler } from "../mesh/ssh-installer.ts";
+import { sshTargetName } from "../mesh/peer-names.ts";
 import { PushService } from "../push/push-service.ts";
 import { RemoteManager, type ListenerGrant, type ListenerKind } from "../remote/remote-manager.ts";
 import type { McpAddInput } from "../mcp/mcp-config.ts";
@@ -267,6 +268,7 @@ export class DaemonRpcServer implements UiCommandRouter {
           if (!this.remote.serveUrl && readSettings(this.home).availableToDevices) await this.remote.serveStart();
           return this.remote.serveUrl;
         },
+        selfRenamed: () => this.engine.mcp.setDevice(this.device),
       },
       opts.mesh,
     );
@@ -274,7 +276,13 @@ export class DaemonRpcServer implements UiCommandRouter {
     this.engine.mcp.setPeerProvider(this.mesh.mcp);
     // A daemon installed over SSH hands back a token it accepts from us: link it (both ways) straight away.
     setInstallCompletionHandler((r) =>
-      this.mesh.completeInstall({ url: r.url, token: r.token, identity: r.identity, dnsName: new URL(r.url).hostname }),
+      this.mesh.completeInstall({
+        url: r.url,
+        token: r.token,
+        identity: r.identity,
+        dnsName: new URL(r.url).hostname,
+        sshAlias: sshTargetName(r.target),
+      }),
     );
   }
 

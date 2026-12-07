@@ -1559,11 +1559,11 @@ impl TeaCodeApp {
                     .as_ref()
                     .map(|t| t.dns_name.as_str())
                     .unwrap_or("");
-                let detail = if dns.is_empty() {
-                    rtt
-                } else {
-                    format!("{rtt} · {dns}")
-                };
+                let detail = [Some(rtt), peer.host_name.clone(), (!dns.is_empty()).then(|| dns.to_string())]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" · ");
 
                 div()
                     .id(SharedString::from(format!("{id_pfx}-peer-{}", peer.device_id)))
@@ -1981,6 +1981,11 @@ impl TeaCodeApp {
                                 "Requires pairing code".into()
                             }
                         }),
+                };
+                // The host name it reports ("XRSimPC") after what it's called here ("coi-sim").
+                let subtitle = match peer.host_name.as_deref() {
+                    Some(host) => format!("{host} · {subtitle}"),
+                    None => subtitle,
                 };
 
                 let action_el: Option<AnyElement> = if is_linking {

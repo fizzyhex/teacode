@@ -22,6 +22,7 @@ import {
 import { METHOD_RULES, authorize, preauthAllowed, ruleFor } from "../auth/authorization.ts";
 import { SessionEngine } from "../engine/session-engine.ts";
 import { loadDeviceIdentity } from "../mesh/device-identity.ts";
+import { peerDisplayName, secondaryHostName, sshTargetName, tailnetShortName } from "../mesh/peer-names.ts";
 import { ModelRegistry } from "../models/registry.ts";
 import type { ModelProviderAdapter, StreamChunk } from "../models/types.ts";
 import { DaemonRpcServer } from "../server/rpc-server.ts";
@@ -353,5 +354,24 @@ describe("RPC: hello v2, stubs, session refs, settings", () => {
     expect(saved.availableToDevices).toBe(true);
 
     expect(await rpcErrorCode(o.call("settings.set", { endpoints: [{ name: "bad name!", baseUrl: "x" }] }))).toBe(-32602);
+  });
+});
+
+describe("peer names", () => {
+  test("ssh alias, else tailnet name, else the reported name; the host name stays secondary", () => {
+    expect(tailnetShortName("coi-sim.tail3129a7.ts.net")).toBe("coi-sim");
+    expect(tailnetShortName("coi-sim.tail3129a7.ts.net.")).toBe("coi-sim");
+    expect(tailnetShortName("100.117.100.83")).toBeUndefined();
+    expect(tailnetShortName("fd7a:115c:a1e0::1")).toBeUndefined();
+    expect(sshTargetName("coi-sim")).toBe("coi-sim");
+    expect(sshTargetName("simul@coi-sim")).toBe("coi-sim");
+    expect(sshTargetName("me@10.0.0.5")).toBeUndefined();
+    expect(peerDisplayName({ dnsName: "coi-sim.tail3129a7.ts.net", reported: "XRSimPC" })).toBe("coi-sim");
+    expect(peerDisplayName({ sshAlias: "sim", dnsName: "coi-sim.tail3129a7.ts.net", reported: "XRSimPC" })).toBe("sim");
+    expect(peerDisplayName({ url: "https://coi-sim.tail3129a7.ts.net:8443", reported: "XRSimPC" })).toBe("coi-sim");
+    expect(peerDisplayName({ reported: "XRSimPC" })).toBe("XRSimPC");
+    expect(peerDisplayName({ dnsName: `${"x".repeat(60)}.ts.net` }).length).toBeLessThanOrEqual(32);
+    expect(secondaryHostName("coi-sim", "XRSimPC")).toBe("XRSimPC");
+    expect(secondaryHostName("coi-sim", "COI-SIM")).toBeUndefined();
   });
 });
