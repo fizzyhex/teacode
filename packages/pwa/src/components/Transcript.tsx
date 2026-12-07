@@ -14,6 +14,7 @@ import {
   editUnreadMessage,
   isAuthorOf,
   isCurrentTurnActive,
+  models,
   retractUnreadMessage,
   sendUnreadNow,
   storedAuth,
@@ -22,6 +23,9 @@ import {
 import { useConfirmTap } from "./useConfirmTap.ts";
 import { DeliveryTicks } from "./DeliveryTicks.tsx";
 import { NO_FOLLOW_UP_LABEL, shouldShowDeliveryTicks } from "../lib/delivery.ts";
+import { reasoningLabel } from "../lib/composer.ts";
+import { sectionByline, type SectionByline } from "../lib/section-author.ts";
+import { ProviderLogo } from "./ProviderLogo.tsx";
 import { Icon, type IconName } from "./Icon.tsx";
 import { FileChip, MarkdownBody, UserText } from "./MessageBody.tsx";
 import {
@@ -308,12 +312,14 @@ function UserMessageBubble({
 function AssistantSectionView({
   sessionId,
   section,
+  byline,
   actionBarVisible,
   actionBarDocked,
   onSelect,
 }: {
   sessionId: string;
   section: ChatSection;
+  byline: SectionByline | null;
   actionBarVisible: boolean;
   actionBarDocked: boolean;
   onSelect: () => void;
@@ -340,6 +346,15 @@ function AssistantSectionView({
         }
       }}
     >
+      {byline && (
+        <div class="section-byline">
+          {byline.provider && <ProviderLogo provider={byline.provider} size="xs" />}
+          <span class="section-byline-name">{byline.label}</span>
+          {byline.effort && byline.effort !== "none" && (
+            <span class="section-byline-effort">{reasoningLabel(byline.effort)}</span>
+          )}
+        </div>
+      )}
       {section.pinned && (
         <div class="section-pin-badge">
           <Icon name="push-pin-fill" class="icon-xs" />
@@ -576,6 +591,7 @@ export function Transcript({
               key={key}
               sessionId={sessionId}
               section={item.data}
+              byline={sectionByline(item.data, messages, models.value)}
               actionBarVisible={barVisible(key)}
               actionBarDocked={key === dockedKey}
               onSelect={() => toggleFocus(key)}

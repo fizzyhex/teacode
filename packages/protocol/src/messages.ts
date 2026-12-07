@@ -264,6 +264,23 @@ export const CacheStatsSchema = z.object({
 });
 export type CacheStats = z.infer<typeof CacheStatsSchema>;
 
+/**
+ * The agent that wrote a section, stored with it (sections written before
+ * this was kept have none; clients guess for those).
+ */
+export const SectionAuthorSchema = z.object({
+  /** Agent alias, e.g. "ClaudeCode". */
+  agent: z.string(),
+  provider: z.string(),
+  /** Model id within the provider. */
+  model: z.string(),
+  /** What clients show, e.g. "Claude Code". */
+  label: z.string(),
+  /** Absent for models without reasoning levels. */
+  effort: ReasoningLevelSchema.optional(),
+});
+export type SectionAuthor = z.infer<typeof SectionAuthorSchema>;
+
 export const ChatSectionSchema = z.object({
   id: z.string(), // e.g. "response-00001"
   path: z.string(), // absolute path on disk
@@ -271,6 +288,8 @@ export const ChatSectionSchema = z.object({
   content: z.string(),
   pinned: z.boolean(),
   agentId: z.string().optional(),
+  /** Who wrote it; absent for sections from before authorship was stored. */
+  author: SectionAuthorSchema.optional(),
   subagentId: z.string().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),

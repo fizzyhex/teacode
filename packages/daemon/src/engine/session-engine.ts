@@ -23,6 +23,7 @@ import type {
   ReasoningLevel,
   ScheduledMessage,
   ScheduleTrigger,
+  SectionAuthor,
   SessionAgentSummary,
   SessionDetail,
   SessionSummary,
@@ -309,7 +310,17 @@ export class SessionEngine {
         return Boolean(set && (set.has(filePath) || set.has(displayPath)));
       },
       (sessionId, section) => {
-        this.emit({ type: "section.updated", sessionId, section });
+        // The file alone doesn't say who wrote it: the log does.
+        void this.store
+          .sectionAuthor(sessionId, section.id, section.subagentId)
+          .catch(() => undefined)
+          .then((author) => {
+            this.emit({
+              type: "section.updated",
+              sessionId,
+              section: author ? { ...section, agentId: author.agent, author } : section,
+            });
+          });
       },
     );
   }
@@ -497,8 +508,9 @@ export class SessionEngine {
 
   /**
    * The note for models named mid-message: a single-use `tc switch` ticket
-   * each (when the author may drive the session) and the `tc delegate` that
-   * runs them as a subagent. Null when there is nothing to offer.
+   * each (when the author may drive the session, and only in the main chat:
+   * `subagent` leaves tickets out) and the `tc delegate` that runs them as a
+   * subagent. Null when there is nothing to offer.
    */
   private mentionSwitchNoteFor(
     sessionId: string,
@@ -506,8 +518,9 @@ export class SessionEngine {
     current: { model: ModelInfo; reasoning: ReasoningLevel } | null | undefined,
     author: Author,
     originText: string,
+    opts: { subagent?: boolean } = {},
   ): string | null {
-    const canSwitch = this.authorCanChat(author, sessionId);
+    const canSwitch = !opts.subagent && this.authorCanChat(author, sessionId);
     const group = this.switchTickets.newGroup();
     const seen = new Set<string>();
     const options: MentionSwitchOption[] = [];
@@ -671,19 +684,30 @@ export class SessionEngine {
     return { primaryMention: data.target };
   }
 
+  /**
+   * Who is writing a section in this chat (or subagent) right now: the model
+   * running its turn, else (main chat) whoever answers next.
+   */
+  private async currentSectionAuthor(sessionId: string, subagentId?: string): Promise<SectionAuthor | undefined> {
+    const running = this.activeModels.get(scheduleKey(sessionId, subagentId));
+    if (running) return sectionAuthorOf(running);
+    if (subagentId) return undefined; // a subagent only writes while its turn runs
+    const meta = await this.store.loadMeta(sessionId);
+    const resolved = this.registry.resolveMention(meta?.activeAgents[0]);
+    return resolved ? sectionAuthorOf(resolved) : undefined;
+  }
+
   async sendUserMessage(opts: {
     sessionId: string;
     content: string;
     subagentId?: string;
     parentToolId?: string;
   }): Promise<{ toolResultText: string; displayPath: string }> {
-    const meta = await this.store.loadMeta(opts.sessionId);
-    const agentId = meta?.activeAgents[0]?.agent ?? "Agent";
     const res = await executeWriteTool({
       store: this.store,
       sessionId: opts.sessionId,
       content: opts.content,
-      agentId,
+      author: await this.currentSectionAuthor(opts.sessionId, opts.subagentId),
       subagentId: opts.subagentId,
     });
     this.emit({ type: "section.updated", sessionId: opts.sessionId, section: res.section });
@@ -1583,6 +1607,7 @@ export class SessionEngine {
             editedFiles: pending.editedFiles,
             cwd: pending.cwd,
             author: msg.entry.author ?? ownerAuthor(),
+            asNote: msg.noFollowUp,
           },
           { startsTurn: false },
         );
@@ -2148,6 +2173,12 @@ export class SessionEngine {
       editedFiles?: string[];
       cwd?: string | null;
       author: Author;
+      /**
+       * Sent without follow-up: inert for routing. The agent reads it as
+       * typed; its mentions pick no responder, reorder no agents and offer no
+       * handover (and it leaves earlier offers standing).
+       */
+      asNote?: boolean;
     },
     opts: { startsTurn: boolean },
   ): Promise<{
@@ -2166,8 +2197,13 @@ export class SessionEngine {
     if (subagentId) {
       const subMeta = await this.store.loadSubagentMeta(sessionId, subagentId);
       const mergedMentions = this.mergeMentions(textForAgent, msg.mentions);
+      // As in the main chat, only mentions the message starts with pick the
+      // model for this turn; a note never does.
+      const { addressed, named } = msg.asNote
+        ? { addressed: [] as Mention[], named: [] as Mention[] }
+        : this.splitMentions(textForAgent, mergedMentions);
       const resolvedSub =
-        (mergedMentions[0] ? this.registry.resolveMention(mergedMentions[0]) : null) ??
+        (addressed[0] ? this.registry.resolveMention(addressed[0]) : null) ??
         (subMeta
           ? subMeta.role === "researcher"
             ? resolveResearcherTarget({
@@ -2188,10 +2224,23 @@ export class SessionEngine {
           : null);
       const subUnavailable = resolvedSub ? this.registry.unavailableReason(resolvedSub.model) : null;
       if (subUnavailable && opts.startsTurn) throw new Error(subUnavailable);
-      let agentText = this.formatAgentFacingText(textForAgent, msg.mentions, mergedMentions);
+      let agentText = msg.asNote
+        ? textForAgent
+        : this.formatAgentFacingText(
+            textForAgent,
+            msg.mentions,
+            mergedMentions,
+            new Set(named.map((m) => m.agent.toLowerCase())),
+          );
       if (attachmentsBlock) {
         agentText = agentText ? `${agentText}\n\n${attachmentsBlock}` : attachmentsBlock;
       }
+      // `tc switch` is for the main chat only, so a model named mid-message
+      // here is offered as a subagent alone.
+      const subNote = this.mentionSwitchNoteFor(sessionId, named, resolvedSub, msg.author, textForAgent, {
+        subagent: true,
+      });
+      if (subNote) agentText = agentText ? `${agentText}\n\n${subNote}` : subNote;
       const macroApplied = await this.applyMacros(
         sessionId,
         msg.text,
@@ -2236,7 +2285,9 @@ export class SessionEngine {
     // answers; a model named later is offered to the agent instead (see
     // mentionSwitchNote), so "talk to @X about Y" stays with the current agent.
     const mergedMentions = this.mergeMentions(textForAgent, msg.mentions);
-    const { addressed, named } = this.splitMentions(textForAgent, mergedMentions);
+    const { addressed, named } = msg.asNote
+      ? { addressed: [] as Mention[], named: [] as Mention[] }
+      : this.splitMentions(textForAgent, mergedMentions);
     if (addressed.length > 0) {
       const seen = new Set<string>();
       const orderedAgents: Mention[] = [];
@@ -2251,12 +2302,15 @@ export class SessionEngine {
     }
 
     // Models only talked about stay as typed (`@ClaudeCode`); the switch note below names them.
-    let agentText = this.formatAgentFacingText(
-      textForAgent,
-      msg.mentions,
-      mergedMentions,
-      new Set(named.map((m) => m.agent.toLowerCase())),
-    );
+    // A note stays exactly as typed.
+    let agentText = msg.asNote
+      ? textForAgent
+      : this.formatAgentFacingText(
+          textForAgent,
+          msg.mentions,
+          mergedMentions,
+          new Set(named.map((m) => m.agent.toLowerCase())),
+        );
     if (attachmentsBlock) {
       agentText = agentText ? `${agentText}\n\n${attachmentsBlock}` : attachmentsBlock;
     }
@@ -2298,12 +2352,12 @@ export class SessionEngine {
     const unavailable = resolvedPrimary ? this.registry.unavailableReason(resolvedPrimary.model) : null;
     if (unavailable && opts.startsTurn) throw new Error(unavailable);
 
-    // A newer message ends the tickets minted for earlier ones.
-    this.switchTickets.supersede(sessionId);
-    const switchNote = this.mentionSwitchNoteFor(sessionId, named, resolvedPrimary, msg.author, textForAgent);
-    if (switchNote) agentText = agentText ? `${agentText}
-
-${switchNote}` : switchNote;
+    if (!msg.asNote) {
+      // A newer message ends the tickets minted for earlier ones (a note doesn't).
+      this.switchTickets.supersede(sessionId);
+      const switchNote = this.mentionSwitchNoteFor(sessionId, named, resolvedPrimary, msg.author, textForAgent);
+      if (switchNote) agentText = agentText ? `${agentText}\n\n${switchNote}` : switchNote;
+    }
     const macroApplied = await this.applyMacros(
       sessionId,
       msg.text,
@@ -2949,7 +3003,7 @@ ${switchNote}` : switchNote;
         let persistedPlainTextSection: ChatSection | null = null;
         if (plainTextSection && assistantText.trim().length > 0 && completedToolCalls.length === 0) {
           const section = await this.store.writeSection(sessionId, assistantText, {
-            agentId: resolved.model.agentAlias,
+            author: sectionAuthorOf(resolved),
             subagentId: opts.subagentId,
             preallocated: plainTextSection,
           });
@@ -2998,7 +3052,7 @@ ${switchNote}` : switchNote;
               store: this.store,
               sessionId,
               content,
-              agentId: resolved.model.agentAlias,
+              author: sectionAuthorOf(resolved),
               subagentId: opts.subagentId,
               preallocated,
             });
@@ -4184,4 +4238,15 @@ export function extractLinkedTabIds(text: string): LinkedTabRef[] {
     }
   }
   return out;
+}
+
+/** A section's author as stored and shown: the model that wrote it, at its effort. */
+export function sectionAuthorOf(r: { model: ModelInfo; reasoning: ReasoningLevel }): SectionAuthor {
+  return {
+    agent: r.model.agentAlias,
+    provider: r.model.provider,
+    model: r.model.id,
+    label: r.model.displayName,
+    ...(r.model.supportsReasoning ? { effort: r.reasoning } : {}),
+  };
 }

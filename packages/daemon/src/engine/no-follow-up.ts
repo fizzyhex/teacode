@@ -17,6 +17,9 @@ import type { ModelInfo } from "@teacode/protocol";
 //
 // Edit and retract work as for any unread message; send now doesn't (it would
 // defeat the point). A stop holds these back like any other unread message.
+//
+// A note never routes: the agent reads it as typed, and its @mentions (leading
+// or not) pick no responder, reorder no agents and offer no `tc switch`.
 
 /** How the agent is told that a message wants no reply. */
 export const NO_FOLLOW_UP_LEAD =

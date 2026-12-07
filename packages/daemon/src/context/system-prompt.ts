@@ -109,6 +109,11 @@ export function formatNote(body: string): string {
   return `<note>\n ${body.trim()}\n</note>`;
 }
 
+/** A note whose lines all start at the margin (multi-line notes that quote or list commands). */
+function formatFlushNote(body: string): string {
+  return `<note>\n${body.trim()}\n</note>`;
+}
+
 export function shellYieldNote(): string {
   return formatNote("You'll be notified when this is done.");
 }
@@ -205,7 +210,7 @@ export function mentionSwitchNote(options: MentionSwitchOption[]): string {
     lines.push(`Use \`${o.delegate}\` to run ${single ? "them" : o.label} as a subagent.`);
     return lines.join("\n");
   });
-  return formatNote(blocks.join("\n\n"));
+  return formatFlushNote(blocks.join("\n\n"));
 }
 
 /** What the new responder reads after `tc switch`. */
@@ -223,7 +228,7 @@ export function handoverNote(opts: { from: string; text: string; handBackTicket?
   if (opts.handBackTicket) {
     lines.push("", `If ${opts.from} should take this back, run \`tc switch ${opts.handBackTicket}\`.`);
   }
-  return formatNote(lines.join("\n"));
+  return formatFlushNote(lines.join("\n"));
 }
 
 export const BROWSER_HELP = `Usage: tc browser <subcommand> [options]

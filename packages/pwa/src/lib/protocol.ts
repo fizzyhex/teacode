@@ -25,6 +25,7 @@ export type {
   ScheduledMessage,
   ScheduleState,
   ScheduleTrigger,
+  SectionAuthor,
   SessionAgentKind,
   SessionAgentSummary,
   SessionDetail,
