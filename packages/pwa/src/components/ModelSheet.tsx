@@ -8,6 +8,7 @@ import {
 import type { ModelInfo } from "../lib/protocol.ts";
 import { models } from "../state/store.ts";
 import { Icon } from "./Icon.tsx";
+import { useLayoutEffect, useRef } from "preact/hooks";
 import { useEscape } from "./useDismiss.ts";
 
 interface ModelSheetProps {
@@ -21,6 +22,11 @@ interface ModelSheetProps {
 /** Pick the agent and model for the next message, grouped by agent. */
 export function ModelSheet({ current, currentReasoning, onPick, onClose }: ModelSheetProps) {
   useEscape(true, onClose);
+  const listRef = useRef<HTMLDivElement | null>(null);
+  // Open on the current pick, not at the top of a long list.
+  useLayoutEffect(() => {
+    listRef.current?.querySelector(".model-row-active")?.scrollIntoView({ block: "center" });
+  }, []);
   const list = usableModels(models.value);
   const groups: Array<{ alias: string; items: ModelInfo[] }> = [];
   for (const m of list) {
@@ -61,7 +67,7 @@ export function ModelSheet({ current, currentReasoning, onPick, onClose }: Model
           </div>
         )}
 
-        <div class="model-list">
+        <div class="model-list" ref={listRef}>
           {list.length === 0 && <p class="model-empty">No models are available on this computer yet.</p>}
           {groups.map((g) => (
             <div key={g.alias} class="model-group">

@@ -191,7 +191,8 @@ export function Composer() {
   if (!canChat.value) {
     return (
       <div class="composer-readonly">
-        <span>View only access for this session</span>
+        <strong>View only</strong>
+        <span>You can follow along as it happens.</span>
       </div>
     );
   }
@@ -561,7 +562,7 @@ export function Composer() {
                     setScheduleOpen(true);
                   }}
                 >
-                  <Icon name="stack" class="icon-sm" />
+                  <Icon name="clock" class="icon-sm" />
                   <span>Schedule message</span>
                 </button>
               </div>

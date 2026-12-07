@@ -1,7 +1,7 @@
 import { useState } from "preact/hooks";
 import type { ScheduleTrigger } from "../lib/protocol.ts";
 import { activeSession, models } from "../state/store.ts";
-import { Icon } from "./Icon.tsx";
+import { Icon, type IconName } from "./Icon.tsx";
 import { useEscape } from "./useDismiss.ts";
 
 type TriggerKind = ScheduleTrigger["kind"];
@@ -15,6 +15,13 @@ interface ScheduleModalProps {
   onConfirm: (trigger: ScheduleTrigger, text?: string) => void | Promise<void>;
   onClose: () => void;
 }
+
+const TRIGGERS: Array<{ kind: TriggerKind; icon: IconName; title: string; hint: string }> = [
+  { kind: "turnEnd", icon: "arrow-bend-down-right", title: "After this turn", hint: "Waits in order until the agent finishes." },
+  { kind: "delay", icon: "timer", title: "After a delay", hint: "Sends after a set number of minutes." },
+  { kind: "at", icon: "calendar-blank", title: "At a time", hint: "Sends at a date and time you pick." },
+  { kind: "usageReset", icon: "battery-charging", title: "When usage resets", hint: "Sends once the agent's usage limit resets." },
+];
 
 function defaultDateTimeLocal(): string {
   const d = new Date(Date.now() + 60 * 60 * 1000);
@@ -127,54 +134,23 @@ export function ScheduleModal({
             </label>
           )}
 
-          <div class="trigger-options" role="radiogroup" aria-label="When to send">
-            <button
-              type="button"
-              class={kind === "turnEnd" ? "trigger-opt trigger-opt-active" : "trigger-opt"}
-              onClick={() => setKind("turnEnd")}
-            >
-              <Icon name="arrow-bend-down-right" class="trigger-opt-icon icon-sm" />
-              <span class="trigger-opt-copy">
-                <span class="trigger-opt-title">When this turn ends</span>
-                <span class="trigger-opt-desc">Waits in order until the agent finishes</span>
-              </span>
-            </button>
-
-            <button
-              type="button"
-              class={kind === "delay" ? "trigger-opt trigger-opt-active" : "trigger-opt"}
-              onClick={() => setKind("delay")}
-            >
-              <Icon name="timer" class="trigger-opt-icon icon-sm" />
-              <span class="trigger-opt-copy">
-                <span class="trigger-opt-title">After a delay</span>
-                <span class="trigger-opt-desc">Send after a set number of minutes</span>
-              </span>
-            </button>
-
-            <button
-              type="button"
-              class={kind === "at" ? "trigger-opt trigger-opt-active" : "trigger-opt"}
-              onClick={() => setKind("at")}
-            >
-              <Icon name="calendar-blank" class="trigger-opt-icon icon-sm" />
-              <span class="trigger-opt-copy">
-                <span class="trigger-opt-title">At a time</span>
-                <span class="trigger-opt-desc">Pick a specific date and time</span>
-              </span>
-            </button>
-
-            <button
-              type="button"
-              class={kind === "usageReset" ? "trigger-opt trigger-opt-active" : "trigger-opt"}
-              onClick={() => setKind("usageReset")}
-            >
-              <Icon name="battery-charging" class="trigger-opt-icon icon-sm" />
-              <span class="trigger-opt-copy">
-                <span class="trigger-opt-title">When usage resets</span>
-                <span class="trigger-opt-desc">Send when the agent limit resets</span>
-              </span>
-            </button>
+          <div class="trigger-block">
+            <div class="trigger-options" role="radiogroup" aria-label="When to send">
+              {TRIGGERS.map((t) => (
+                <button
+                  key={t.kind}
+                  type="button"
+                  role="radio"
+                  aria-checked={kind === t.kind}
+                  class={kind === t.kind ? "trigger-opt trigger-opt-active" : "trigger-opt"}
+                  onClick={() => setKind(t.kind)}
+                >
+                  <Icon name={t.icon} class="trigger-opt-icon icon-sm" />
+                  <span class="trigger-opt-title">{t.title}</span>
+                </button>
+              ))}
+            </div>
+            <p class="trigger-hint">{TRIGGERS.find((t) => t.kind === kind)?.hint}</p>
           </div>
 
           {kind === "delay" && (
@@ -248,9 +224,6 @@ export function ScheduleModal({
           )}
 
           <div class="modal-actions">
-            <button type="button" class="btn btn-secondary" onClick={onClose}>
-              Cancel
-            </button>
             <button type="submit" class="btn btn-primary" disabled={busy}>
               {busy ? "Saving…" : confirmLabel}
             </button>
