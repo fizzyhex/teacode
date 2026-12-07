@@ -27,6 +27,7 @@ export type IconName =
   | "paper-plane-right-fill"
   | "paperclip"
   | "pause"
+  | "question"
   | "pencil-simple"
   | "play-fill"
   | "plus"
@@ -155,6 +156,12 @@ export function Icon({ name, class: className }: IconProps): JSX.Element {
       return (
         <svg class={cls} viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">
           <path d="M128,24A104,104,0,0,0,36.18,176.88L24.83,210.93a16,16,0,0,0,20.24,20.24l34.05-11.35A104,104,0,1,0,128,24Zm0,192a87.87,87.87,0,0,1-44.06-11.81,8,8,0,0,0-6.54-.67L40,216,52.47,178.6a8,8,0,0,0-.66-6.54A88,88,0,1,1,128,216Z" />
+        </svg>
+      );
+    case "question":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">
+          <path d="M140,180a12,12,0,1,1-12-12A12,12,0,0,1,140,180ZM128,72c-22.06,0-40,16.15-40,36v4a8,8,0,0,0,16,0v-4c0-11,10.77-20,24-20s24,9,24,20-10.77,20-24,20a8,8,0,0,0-8,8v8a8,8,0,0,0,16,0v-.72c18.24-3.35,32-17.9,32-35.28C168,88.15,150.06,72,128,72Zm104,56A104,104,0,1,1,128,24,104.11,104.11,0,0,1,232,128Zm-16,0a88,88,0,1,0-88,88A88.1,88.1,0,0,0,216,128Z" />
         </svg>
       );
     case "check":

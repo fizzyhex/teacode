@@ -3,11 +3,13 @@ import { navigateToHash } from "../lib/routing.ts";
 import {
   activeSession,
   activeSubagentId,
+  currentAsks,
   isOwner,
   sessionLoading,
   signOut,
 } from "../state/store.ts";
 import { ApprovalStack } from "./ApprovalCard.tsx";
+import { AskPendingPill } from "./AskCard.tsx";
 import { Composer } from "./Composer.tsx";
 import { ConnectionCup, connectionProblem } from "./ConnectionCup.tsx";
 import { Icon } from "./Icon.tsx";
@@ -30,11 +32,13 @@ export function SessionView() {
   const messages = activeSubagent ? activeSubagent.messages : session?.messages ?? [];
   const sections = activeSubagent ? activeSubagent.sections : session?.sections ?? [];
   const tools = activeSubagent ? activeSubagent.tools : session?.tools ?? [];
+  const asks = currentAsks.value;
 
   const contentCount =
     messages.length +
     sections.length +
     tools.length +
+    asks.length +
     sections.reduce((acc, s) => acc + s.content.length, 0);
 
   useEffect(() => {
@@ -172,6 +176,7 @@ export function SessionView() {
             messages={messages}
             sections={sections}
             tools={tools}
+            asks={asks}
           />
         </div>
       </div>
@@ -187,6 +192,7 @@ export function SessionView() {
             <Icon name="arrow-down" class="icon-sm" />
           </button>
         )}
+        <AskPendingPill />
         <ApprovalStack />
         <ScheduledTray />
         <Composer key={session.id} />

@@ -3,6 +3,7 @@ import { hasFileToken } from "../lib/composer.ts";
 import { formatClockTime } from "../lib/format.ts";
 import { fetchAuthenticatedMedia } from "../lib/media.ts";
 import type {
+  AskInfo,
   ChatSection,
   MediaAttachment,
   ToolRunInfo,
@@ -27,6 +28,7 @@ import { hiddenSwitchRowIds } from "../lib/handover.ts";
 import { reasoningLabel } from "../lib/composer.ts";
 import { sectionByline, type SectionByline } from "../lib/section-author.ts";
 import { ProviderLogo } from "./ProviderLogo.tsx";
+import { AskCard } from "./AskCard.tsx";
 import { Icon, type IconName } from "./Icon.tsx";
 import { FileChip, MarkdownBody, UserText } from "./MessageBody.tsx";
 import {
@@ -483,14 +485,17 @@ function ToolRunRow({ sessionId, tool }: { sessionId: string; tool: ToolRunInfo 
 type TimelineItem =
   | { kind: "message"; sortKey: string; order: number; data: UserMessage }
   | { kind: "section"; sortKey: string; order: number; data: ChatSection }
-  | { kind: "tool"; sortKey: string; order: number; data: ToolRunInfo };
+  | { kind: "tool"; sortKey: string; order: number; data: ToolRunInfo }
+  | { kind: "ask"; sortKey: string; order: number; data: AskInfo };
 
 export function buildTimeline(
   messages: UserMessage[],
   sections: ChatSection[],
   tools: ToolRunInfo[],
+  asks: AskInfo[] = [],
 ): TimelineItem[] {
   const items: TimelineItem[] = [];
+  asks.forEach((a, idx) => items.push({ kind: "ask", sortKey: a.createdAt, order: 30_000 + idx, data: a }));
   messages.forEach((m, idx) =>
     items.push({ kind: "message", sortKey: m.timestamp, order: idx, data: m }),
   );
@@ -512,15 +517,17 @@ export function Transcript({
   messages,
   sections,
   tools,
+  asks = [],
 }: {
   sessionId: string;
   messages: UserMessage[];
   sections: ChatSection[];
   tools: ToolRunInfo[];
+  asks?: AskInfo[];
 }) {
   const items = useMemo(
-    () => buildTimeline(messages, sections, tools),
-    [messages, sections, tools],
+    () => buildTimeline(messages, sections, tools, asks),
+    [messages, sections, tools, asks],
   );
   const hiddenSwitchRows = useMemo(() => hiddenSwitchRowIds(items), [items]);
   const thinking = currentThinking.value;
@@ -546,7 +553,7 @@ export function Transcript({
   // or ending never shift the chat. A bar higher up (a tapped message, an
   // unread one) sits in the flow below its message.
   const last = items[items.length - 1];
-  const lastKey = !last || last.kind === "tool" ? null : `${last.kind === "message" ? "m" : "s"}-${last.data.id}`;
+  const lastKey = !last || last.kind === "tool" || last.kind === "ask" ? null : `${last.kind === "message" ? "m" : "s"}-${last.data.id}`;
   const dockedKey = active ? null : lastKey;
   const barVisible = (key: string) =>
     focusedKey !== null ? focusedKey === key : !active && key === latestMsgKey;
@@ -600,6 +607,7 @@ export function Transcript({
             />
           );
         }
+        if (item.kind === "ask") return <AskCard key={`a-${item.data.id}`} ask={item.data} />;
         // The agent's own `tc switch` run: the handover line says it already.
         if (hiddenSwitchRows.has(item.data.id)) return null;
         if (item.data.tool === "handover") {

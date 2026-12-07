@@ -1,6 +1,11 @@
 // Type-only imports from @teacode/protocol so zod is never bundled into the PWA.
 export type {
   AccessLevel,
+  AskAnswers,
+  AskInfo,
+  AskNotes,
+  AskOption,
+  AskQuestion,
   AuthHelloResult,
   Author,
   ChatSection,

@@ -23,6 +23,9 @@ import {
 } from "../lib/mesh-demo.ts";
 import { RPC_ERROR_CODES } from "../lib/protocol.ts";
 import type {
+  AskAnswers,
+  AskInfo,
+  AskNotes,
   AccessLevel,
   AuthHelloResult,
   DaemonEvent,
@@ -282,6 +285,47 @@ export const currentPermissions = computed<PermissionRequest[]>(() => {
   if (!s || !canDrive.value) return [];
   return permissions.value.filter((p) => p.sessionId === s.id);
 });
+
+/** Agents' questions in the conversation shown (the main chat or the open subagent tab). */
+export const currentAsks = computed<AskInfo[]>(() => {
+  const s = activeSession.value;
+  if (!s) return [];
+  const sub = activeSubagentId.value ?? undefined;
+  return (s.asks ?? []).filter((a) => a.subagentId === sub);
+});
+
+function upsertAsk(ask: AskInfo): void {
+  const s = activeSession.value;
+  if (!s || s.id !== ask.sessionId) return;
+  const list = s.asks ?? [];
+  const i = list.findIndex((a) => a.id === ask.id);
+  activeSession.value = { ...s, asks: i < 0 ? [...list, ask] : list.map((a, j) => (j === i ? ask : a)) };
+}
+
+/** Answer an ask; false (with a toast) when the daemon refused. */
+export async function answerAsk(ask: AskInfo, answers: AskAnswers, notes: AskNotes): Promise<boolean> {
+  try {
+    const next = await rpc.call<AskInfo>("ask.answer", {
+      sessionId: ask.sessionId,
+      askId: ask.id,
+      answers,
+      ...(Object.keys(notes).length > 0 ? { notes } : {}),
+    });
+    upsertAsk(next);
+    return true;
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : "Could not send the answers.");
+    return false;
+  }
+}
+
+export async function dismissAsk(ask: AskInfo): Promise<void> {
+  try {
+    upsertAsk(await rpc.call<AskInfo>("ask.dismiss", { sessionId: ask.sessionId, askId: ask.id }));
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : "Could not dismiss the questions.");
+  }
+}
 
 export function isAuthorOf(authorId?: string): boolean {
   const p = principal.value;
