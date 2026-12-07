@@ -9,6 +9,7 @@ import {
 } from "@teacode/protocol";
 import { binaryName, cachedOrBuild, daemonTargetFor, type BuildResult, type DaemonTarget } from "./daemon-build.ts";
 import { DAEMON_VERSION } from "./device-identity.ts";
+import { sshTargetName } from "./peer-names.ts";
 
 /**
  * One-click install of teacode on another machine over SSH (`peer.install`).
@@ -723,8 +724,10 @@ class InstallRun {
     }
     const result: InstallCompletion = { url, token, identity, target };
     const note = await completionHandler(result);
-    this.emit("link", "done", note ? `${identity.deviceName}. ${note}` : identity.deviceName);
-    this.emit("done", "done", `teacode ${identity.version} on ${identity.deviceName}`);
+    // Named as the owner typed it: a fresh daemon may still report its OS host name.
+    const shown = sshTargetName(this.params.target) ?? identity.deviceName;
+    this.emit("link", "done", note ? `${shown}. ${note}` : shown);
+    this.emit("done", "done", `teacode ${identity.version} on ${shown}`);
     return result;
   }
 
