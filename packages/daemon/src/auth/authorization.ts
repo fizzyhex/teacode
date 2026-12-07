@@ -95,6 +95,7 @@ export const METHOD_RULES = {
   "providers.authenticate": owner,
   "permission.respond": drive("permission"),
   "macros.list": view("optional"),
+  "approvals.set": owner,
   "skills.setEnabled": owner,
 
   "git.status": owner,

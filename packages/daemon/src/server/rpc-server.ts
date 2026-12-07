@@ -734,7 +734,7 @@ export class DaemonRpcServer implements UiCommandRouter {
   }
 
   private helloResult(principal: Principal): AuthHelloResult {
-    return { principal, protocolVersion: 1, host: osHostname() };
+    return { principal, protocolVersion: 1, host: osHostname(), approvals: false };
   }
 
   private authHello(ws: ServerWebSocket<ClientState>, params: Record<string, unknown>): AuthHelloResult {

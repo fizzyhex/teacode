@@ -813,6 +813,10 @@ export const RpcMethods = {
     sessionId: SafeIdSchema.optional(),
     cwd: z.string().optional(),
   }),
+  /** Owner only. Turns approval prompts from vendor agents on or off for every session. */
+  "approvals.set": z.object({
+    enabled: z.boolean(),
+  }),
   "skills.setEnabled": z.object({
     skillId: z.string(),
     enabled: z.boolean(),
@@ -885,6 +889,11 @@ export const AuthHelloResultSchema = z.object({
   protocolVersion: z.literal(1),
   /** The daemon host's name, for display. */
   host: z.string(),
+  /**
+   * Whether vendor agents ask before running tools (approval cards). Off by
+   * default: agents act freely, like teacode's own agent. Toggled with /approvals.
+   */
+  approvals: z.boolean().default(false),
 });
 export type AuthHelloResult = z.infer<typeof AuthHelloResultSchema>;
 
@@ -1148,6 +1157,11 @@ export const DaemonEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("remote.updated"),
     status: RemoteStatusSchema,
+  }),
+  /** Approval prompts were turned on or off (see `approvals.set`). */
+  z.object({
+    type: z.literal("approvals.updated"),
+    enabled: z.boolean(),
   }),
   /** Owner only. */
   z.object({

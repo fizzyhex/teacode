@@ -609,6 +609,9 @@ pub struct AuthHelloResult {
     pub principal: Principal,
     pub protocol_version: u32,
     pub host: String,
+    /// Vendor agents ask before running tools. Off by default; toggled with /approvals.
+    #[serde(default)]
+    pub approvals: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1069,6 +1072,9 @@ pub enum DaemonEvent {
 
     #[serde(rename = "remote.updated", rename_all = "camelCase")]
     RemoteUpdated { status: RemoteStatus },
+
+    #[serde(rename = "approvals.updated", rename_all = "camelCase")]
+    ApprovalsUpdated { enabled: bool },
 
     #[serde(rename = "devices.updated", rename_all = "camelCase")]
     DevicesUpdated { devices: Vec<DeviceInfo> },
