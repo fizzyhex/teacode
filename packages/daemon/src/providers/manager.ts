@@ -14,6 +14,7 @@ import type {
 } from "@teacode/protocol";
 import { AcpAgent, AcpProviderAdapter, AuthRequiredError } from "../models/native/acp.ts";
 import { ClaudeCodeAdapter, probeClaudeCode } from "../models/native/claude-code.ts";
+import { AgentCommandCatalog } from "../models/native/command-catalog.ts";
 import { CodexAppServerAdapter } from "../models/native/codex.ts";
 import { NativeSessionBindings, defaultBindingsFile, teacodeHome } from "../models/native/common.ts";
 import type { PermissionBroker } from "../models/native/permissions.ts";
@@ -109,6 +110,8 @@ export class ProviderManager {
   private readonly listeners = new Set<(event: DaemonEvent) => void>();
   private readonly modelListeners = new Set<() => void>();
   private readonly agents = new Map<string, AcpAgent>();
+  /** Vendor agents' slash commands and skills, by provider id. */
+  readonly commands = new AgentCommandCatalog();
   readonly bindings: NativeSessionBindings;
   readonly acp: AcpProviderAdapter;
   private readonly claude: ClaudeCodeAdapter | null;
@@ -132,7 +135,7 @@ export class ProviderManager {
     this.acp = new AcpProviderAdapter(source, permissions, this.bindings);
     const claudeSpec = catalog.find((s) => s.protocol === "claude-code");
     const codexSpec = catalog.find((s) => s.protocol === "codex-app-server");
-    this.claude = claudeSpec ? new ClaudeCodeAdapter(claudeSpec, source, permissions, this.bindings) : null;
+    this.claude = claudeSpec ? new ClaudeCodeAdapter(claudeSpec, source, permissions, this.bindings, this.commands) : null;
     this.codex = codexSpec ? new CodexAppServerAdapter(codexSpec, source, permissions, this.bindings) : null;
   }
 
@@ -152,6 +155,16 @@ export class ProviderManager {
     if (transport === "claude-code") return this.claude;
     if (transport === "codex-app-server") return this.codex;
     return null;
+  }
+
+  /** Prompt suggestions from vendor agents (Claude Code) for teacode main chats. */
+  onPromptSuggestion(listener: (s: { sessionId: string; suggestion: string }) => void): () => void {
+    return this.claude?.onSuggestion(listener) ?? (() => {});
+  }
+
+  /** Whether a client shows `sessionId`'s composer (agents only predict prompts then). */
+  setPromptSuggestionsWanted(sessionId: string, wanted: boolean): void {
+    this.claude?.setSuggestionsWanted(sessionId, wanted);
   }
 
   usageLimitsFor(providerId: string): UsageLimit[] {
@@ -282,6 +295,7 @@ export class ProviderManager {
       const res = await probeClaudeCode(spec, state.binaryPath!);
       state.version = res.version ?? state.version;
       if (!res.signedIn) throw new AuthRequiredError("Claude Code is signed out");
+      if (res.commands.length > 0) this.commands.set(spec.id, res.commands);
       state.models = res.models;
       state.status = "ready";
       state.statusDetail = res.account?.plan ? `Signed in · ${res.account.plan}` : "Signed in";
@@ -505,6 +519,7 @@ export class ProviderManager {
     let agent = this.agents.get(id);
     if (!agent) {
       agent = new AcpAgent(state.spec, { binaryPath, args: state.spec.acpArgs ?? [], env: state.spec.env });
+      agent.onCommands = (commands) => this.commands.set(id, commands);
       this.agents.set(id, agent);
     } else {
       agent.setLaunch({ binaryPath, args: state.spec.acpArgs ?? [], env: state.spec.env });

@@ -97,6 +97,14 @@ pub fn rasterize_static_svg(svg_bytes: &[u8]) -> Option<Arc<RenderImage>> {
     Some(Arc::new(image))
 }
 
+/// Rasterizes an SVG at `scale` device pixels per SVG unit (an SVG sized in
+/// logical pixels, drawn crisp at the window's scale factor).
+pub fn rasterize_svg_scaled(svg_bytes: &[u8], scale: f32) -> Option<Arc<RenderImage>> {
+    let pixmap = render_svg_pixmap(svg_bytes, scale)?;
+    let buffer = pixmap_to_bgra_buffer(pixmap.width(), pixmap.height(), pixmap.take())?;
+    Some(Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(buffer), 1))))
+}
+
 /// Rasterizes an SVG so its longer side is `target_px` pixels (for crisp icons and logos).
 pub fn rasterize_svg_at(svg_bytes: &[u8], target_px: u32) -> Option<Arc<RenderImage>> {
     rasterize_at(svg_bytes, target_px, false)

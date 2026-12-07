@@ -196,7 +196,9 @@ function PendingAsk({ ask }: { ask: AskInfo }) {
                 placeholder="Your answer"
                 value={draft.other}
                 disabled={!interactive}
-                ref={(el) => el && !draft.other && el.focus()}
+                ref={(el) => {
+                  if (el && !draft.other) el.focus();
+                }}
                 onInput={(e) => setDraft({ ...draft, other: (e.target as HTMLInputElement).value })}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {

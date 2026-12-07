@@ -4,8 +4,10 @@
 import { displayPath, fileBaseName } from "@teacode/protocol/file-links";
 import { render, type ComponentChild } from "preact";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
-import { parseColor, templateDefaultText, tokenizeUserText, cssColor } from "../lib/chips.ts";
-import { modelForMention, reasoningLabel, uniqueAliases, usableModels } from "../lib/composer.ts";
+import { parseColor, templateDefaultText, tokenizeUserText, cssColor, type UserPart } from "../lib/chips.ts";
+import { modelForMention, reasoningLabel } from "../lib/composer.ts";
+import { highlightAliases, modelTitle, splitPills, type ModelHandle, type PillPart } from "../lib/pills.ts";
+import { openModelProfile } from "../state/composer.ts";
 import { fetchSessionFile, fileUnavailableCopy, probeSessionFile, type FileUnavailable } from "../lib/files.ts";
 import { isImagePath, renderMarkdown } from "../lib/markdown.ts";
 import type { ChatSection, FileRef, FilesStatResult, UserMessage } from "../lib/protocol.ts";
@@ -490,16 +492,18 @@ export function FileChip({ sessionId, file, suffix }: { sessionId: string; file:
 export function UserText({ sessionId, message }: { sessionId: string; message: UserMessage }) {
   const all = models.value;
   const macroList = macros.value;
-  const parts = useMemo(
-    () =>
-      tokenizeUserText(message.text, {
-        aliases: uniqueAliases(usableModels(all)),
-        files: message.files ?? [],
-        macroNames: macroList.flatMap((m) => [m.name, ...m.aliases]),
-        mediaNames: (message.attachments ?? []).map((a) => a.name),
-      }),
-    [message.text, message.files, message.attachments, all, macroList],
-  );
+  // Model handles become pills; the plain runs between them get the usual chips.
+  const parts = useMemo(() => {
+    const opts = {
+      aliases: highlightAliases(all),
+      files: message.files ?? [],
+      macroNames: macroList.flatMap((m) => [m.name, ...m.aliases]),
+      mediaNames: (message.attachments ?? []).map((a) => a.name),
+    };
+    return splitPills(message.text, all).flatMap((seg): Array<UserPart | Extract<PillPart, { kind: "pill" }>> =>
+      seg.kind === "pill" ? [seg] : tokenizeUserText(seg.text, opts),
+    );
+  }, [message.text, message.files, message.attachments, all, macroList]);
 
   const agentTitle = (alias: string): string | undefined => {
     const mention = message.mentions?.find((m) => m.agent.toLowerCase() === alias.toLowerCase());
@@ -507,6 +511,12 @@ export function UserText({ sessionId, message }: { sessionId: string; message: U
     const model = modelForMention(all, mention);
     const name = model?.displayName ?? mention.model ?? mention.agent;
     return mention.reasoning && mention.reasoning !== "none" ? `${name} · ${reasoningLabel(mention.reasoning)}` : name;
+  };
+  // A pill's tooltip names the model in full, with the reasoning it was sent at.
+  const pillTitle = (h: ModelHandle | null): string | undefined => {
+    if (!h) return undefined;
+    const sent = message.mentions?.find((m) => m.provider === h.provider && m.model === h.model);
+    return modelTitle(all, h.provider, h.model, h.reasoning ?? sent?.reasoning);
   };
   const macroTitle = (name: string) =>
     macroList.find((m) => m.name.toLowerCase() === name.toLowerCase() || m.aliases.some((a) => a.toLowerCase() === name.toLowerCase()))
@@ -518,6 +528,22 @@ export function UserText({ sessionId, message }: { sessionId: string; message: U
         switch (p.kind) {
           case "text":
             return p.text;
+          case "pill":
+            return (
+              <button
+                key={i}
+                type="button"
+                class="tc-chip tc-chip-model"
+                title={pillTitle(p.handle)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (p.handle) openModelProfile(p.handle, e.currentTarget);
+                }}
+              >
+                {p.label}
+                {p.device && <span class="tc-chip-dev">{`· ${p.device}`}</span>}
+              </button>
+            );
           case "color":
             return (
               <span key={i} class="tc-color">

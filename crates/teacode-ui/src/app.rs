@@ -81,6 +81,7 @@ macro_rules! details_mut {
     }};
 }
 
+mod agent_commands;
 mod asks;
 mod commands;
 mod context_ring;
@@ -89,11 +90,14 @@ mod docs;
 mod file_chips;
 mod files;
 mod finder;
+pub(crate) mod ghost_text;
 mod git_switcher;
 mod mcp;
 mod md_blocks;
 mod mesh_demo;
 mod message_actions;
+mod model_pills;
+mod model_profile;
 mod providers;
 mod qr;
 mod remote;
@@ -562,6 +566,8 @@ enum LinkAction {
     OpenFile(PathBuf, Option<(u32, u32)>),
     /// A reply's link to a local file (its target as written), drawn as a file chip.
     LinkedFile(String),
+    /// A model pill (its `@model:"…"` handle): opens the model's profile card.
+    ModelProfile(String),
 }
 
 #[derive(Clone)]
@@ -925,6 +931,8 @@ pub struct TeaCodeApp {
     /// Label of the git operation in flight, e.g. "Creating worktree".
     git_busy: Option<String>,
     mention_overrides: HashMap<String, (String, ReasoningLevel)>,
+    /// Model pills, vendor slash commands, ghost text and the profile card.
+    composer_x: model_pills::ComposerExtras,
 
     focus_handle: FocusHandle,
     selection: SharedSelection,
@@ -1090,8 +1098,9 @@ impl TeaCodeApp {
         .detach();
 
         cx.subscribe(&chat_input, |this, input, ev, cx| match ev {
-            TextInputEvent::Submit(text) => {
-                let trimmed = text.trim().to_string();
+            TextInputEvent::Submit(_) => {
+                // Sent as canonical text: model pills as their handles.
+                let trimmed = input.read(cx).canonical_value().trim().to_string();
                 if !trimmed.is_empty() || !this.pending_attachments.is_empty() {
                     if this.send_chat_message(trimmed, cx) {
                         input.update(cx, |i, cx| i.clear(cx));
@@ -1106,6 +1115,9 @@ impl TeaCodeApp {
             }
             TextInputEvent::FileClicked { label, lines } => {
                 this.on_file_token_clicked(label, *lines, cx);
+            }
+            TextInputEvent::PillClicked { handle, anchor } => {
+                this.open_profile_for_handle(handle, *anchor, true, cx);
             }
             TextInputEvent::MentionClicked { range, alias, anchor } => {
                 if Self::base_alias(alias).eq_ignore_ascii_case("licensing") {
@@ -1297,6 +1309,7 @@ impl TeaCodeApp {
             git_picker: None,
             git_busy: None,
             mention_overrides: HashMap::new(),
+            composer_x: Default::default(),
             focus_handle,
             selection,
             chat_scroll: ChatScroll::default(),
@@ -1428,6 +1441,11 @@ impl TeaCodeApp {
         }
 
         if matches!(key, "escape" | "enter") && self.finder_key(key, ev.keystroke.modifiers.shift, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+
+        if self.profile_key(key, cx) {
             cx.stop_propagation();
             return;
         }
@@ -1671,7 +1689,7 @@ impl TeaCodeApp {
                 "down" => picker.highlighted = (picker.highlighted + 1) % count,
                 "enter" | "tab" => {
                     let hi = self.command_picker.as_ref().map(|p| p.highlighted).unwrap_or(0);
-                    if let Some(&cmd) = items.get(hi) {
+                    if let Some(cmd) = items.get(hi).cloned() {
                         self.choose_slash_command(cmd, window, cx);
                     }
                 }
@@ -1943,6 +1961,7 @@ impl TeaCodeApp {
                 self.status_error = None;
                 self.client.call("models.list", "models.list", json!({}));
                 self.client.call("providers.list", "providers.list", json!({}));
+                self.client.call("composer.commands", "agentCommands.list", json!({}));
                 self.refresh_macros();
                 self.git_status_key = None;
                 self.git_busy = None;
@@ -1987,6 +2006,9 @@ impl TeaCodeApp {
             }
             RpcInbox::Response { tag, result } if tag.starts_with("context.usage:") || tag.starts_with("compaction.run:") => {
                 self.handle_context_response(&tag, result, cx);
+            }
+            RpcInbox::Response { tag, result } if tag.starts_with("composer.") => {
+                self.handle_composer_response(&tag, result, cx);
             }
             RpcInbox::Response { tag, result } if tag.starts_with("mcp.") => {
                 self.handle_mcp_response(&tag, result, cx);
@@ -2745,6 +2767,13 @@ impl TeaCodeApp {
             DaemonEvent::ModelsUpdated { models } => {
                 self.apply_models(models, cx);
             }
+            DaemonEvent::AgentCommandsUpdated { provider, commands } => {
+                self.composer_x.commands.set(provider, commands);
+                self.add_demo_agent_commands();
+            }
+            DaemonEvent::PromptSuggestion { session_id, suggestion } => {
+                self.set_prompt_suggestion(session_id, suggestion);
+            }
             DaemonEvent::PermissionRequested { request, .. } => {
                 let request_id = request.request_id.clone();
                 self.provider_ui.permissions.retain(|r| r.request_id != request_id);
@@ -2873,7 +2902,7 @@ impl TeaCodeApp {
         if prev_id.as_deref() != Some(id.as_str()) {
             // Preserve per-session composer draft across tab switches, or delete empty new sessions.
             if let Some(prev) = prev_id {
-                let cur_draft = self.chat_input.read(cx).value().to_string();
+                let cur_draft = self.chat_input.read(cx).canonical_value();
                 let cur_attachments = std::mem::take(&mut self.pending_attachments);
                 if self.is_empty_session(&prev, &cur_draft, &cur_attachments) {
                     self.cleanup_empty_session(&prev);
@@ -2887,9 +2916,10 @@ impl TeaCodeApp {
             let next_draft = self.drafts.get(&id).cloned().unwrap_or_default();
             self.pending_attachments = self.draft_attachments.get(&id).cloned().unwrap_or_default();
             let token_names: Vec<String> = self.pending_attachments.iter().map(|a| a.name.clone()).collect();
+            let label = self.pill_labeler();
             self.chat_input.update(cx, |i, cx| {
                 i.set_media_tokens(token_names);
-                i.set_value(&next_draft, cx);
+                i.set_canonical(&next_draft, label, cx);
             });
         }
 
@@ -3024,7 +3054,9 @@ impl TeaCodeApp {
     /// further in is just named.
     fn leading_mentions_from_input(&self, text: &str) -> Vec<Mention> {
         let aliases = unique_aliases(&self.models);
-        self.mentions_for(leading_mention_ranges(text, &aliases))
+        let mut out = self.pill_mentions(text);
+        out.extend(self.mentions_for(leading_mention_ranges(text, &aliases)));
+        out
     }
 
     fn mentions_for(&self, found: Vec<(Range<usize>, String)>) -> Vec<Mention> {
@@ -3188,7 +3220,7 @@ impl TeaCodeApp {
     /// The composer's send button: send the draft (if any) and clear it.
     /// `no_follow_up`: the agent reads it at its next turn; no turn starts for it.
     fn send_draft(&mut self, no_follow_up: bool, cx: &mut Context<Self>) {
-        let text = self.chat_input.read(cx).value().trim().to_string();
+        let text = self.chat_input.read(cx).canonical_value().trim().to_string();
         if text.is_empty() && self.pending_attachments.is_empty() {
             return;
         }
@@ -3238,7 +3270,9 @@ impl TeaCodeApp {
             self.toast("Created a new session — press Enter again to send", false, cx);
             return false;
         };
-        let mentions = self.extract_mentions_from_input(&text);
+        // Leading pills name who answers (the daemon reads handles in the text too).
+        let mut mentions = self.pill_mentions(&text);
+        mentions.extend(self.extract_mentions_from_input(&text));
         let files = self.take_file_mentions(&text, cx);
         let edited = self.take_edited_sections(&session_id, cx);
         let pending = std::mem::take(&mut self.pending_attachments);
@@ -3418,6 +3452,10 @@ impl TeaCodeApp {
             }
             LinkAction::OpenFile(path, lines) => self.open_mentioned_file(path, lines, cx),
             LinkAction::LinkedFile(url) => self.open_linked_file(url, section_id, cx),
+            LinkAction::ModelProfile(handle) => {
+                self.open_profile_for_handle(&handle, anchor.unwrap_or(fallback), false, cx);
+                return;
+            }
         }
         cx.notify();
     }
@@ -3780,6 +3818,25 @@ impl TeaCodeApp {
     }
 
     fn choose_macro(&mut self, macro_info: &MacroInfo, window: &mut Window, cx: &mut Context<Self>) {
+        self.choose_macro_with(macro_info, false, window, cx);
+    }
+
+    /// `keep_open` (a shift-click): insert it and leave the `$` picker open for another.
+    fn choose_macro_with(&mut self, macro_info: &MacroInfo, keep_open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if keep_open {
+            if let Some(range) = self.macro_picker.as_ref().map(|p| p.range.clone()) {
+                let token = format!("${} $", macro_info.name);
+                let at = range.start + token.len() - 1;
+                self.chat_input.update(cx, |i, cx| i.replace_range(range, &token, cx));
+                self.composer_x.sticky_at = Some(at);
+                if let Some(p) = self.macro_picker.as_mut() {
+                    p.range = at..at + 1;
+                    p.query.clear();
+                }
+                cx.notify();
+                return;
+            }
+        }
         let Some(picker) = self.macro_picker.take() else { return };
         self.macro_picker_dismissed_at = None;
         self.flush_pending_macros();
@@ -3833,12 +3890,14 @@ impl TeaCodeApp {
             Some(ModelPicker { mode: PickerMode::Insert { range }, .. }) => Some(range.start),
             _ => None,
         };
+        // A pill's own `@` never starts a query.
         let active_mention = active_mention_query_for_models(
             input.value(),
             input.cursor(),
             &self.models,
             active_at_start,
-        );
+        )
+        .filter(|(r, _)| !input.pills().iter().any(|p| r.start >= p.start && r.start < p.end));
         let active_macro = active_macro_query(input.value(), input.cursor())
             .filter(|(_, q)| !self.macro_picker_items_for(q).is_empty());
 
@@ -3922,13 +3981,32 @@ impl TeaCodeApp {
 
     fn dismiss_picker(&mut self) {
         if let Some(ModelPicker { mode: PickerMode::Insert { range }, .. }) = &self.picker {
-            self.picker_dismissed_at = Some(range.start);
+            // A shift-click's lone `@` goes with the picker (see release_sticky_at).
+            if self.composer_x.sticky_at != Some(range.start) {
+                self.picker_dismissed_at = Some(range.start);
+            }
         }
         self.picker = None;
     }
 
     fn choose_model(&mut self, entry: PickerEntry, window: &mut Window, cx: &mut Context<Self>) {
+        self.choose_model_with(entry, false, window, cx);
+    }
+
+    /// `keep_open` (a shift-click): add the model as another pill (or take its
+    /// pill back out) and leave the `@` picker open.
+    fn choose_model_with(&mut self, entry: PickerEntry, keep_open: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(model) = self.models.get(entry.model_ix).cloned() else { return };
+        let is_remote_session = model.device.is_some() && model.runs_on.as_deref() == Some("remote-session");
+        if let Some(ModelPicker { mode: PickerMode::Insert { range }, .. }) = self.picker.clone().filter(|_| !is_remote_session) {
+            self.pick_model_pill(entry, range, keep_open, cx);
+            if !keep_open {
+                self.picker = None;
+                self.focus_composer(window, cx);
+            }
+            cx.notify();
+            return;
+        }
         let Some(picker) = self.picker.take() else { return };
 
         // A vendor agent on a linked device runs there, in a session on that
@@ -4306,6 +4384,10 @@ impl TeaCodeApp {
                     LinkAction::LinkedFile(url) => {
                         entries.extend(self.linked_file_menu(&link, url, section.map(|s| s.id.as_str())));
                     }
+                    LinkAction::ModelProfile(handle) => {
+                        entries.push(item("Show model", None, MenuAction::Link(link.clone())));
+                        entries.push(item("Copy handle", None, MenuAction::CopyText(handle.clone(), "handle")));
+                    }
                 }
             }
         }
@@ -4347,6 +4429,25 @@ impl TeaCodeApp {
             }
         }
         None
+    }
+
+    /// Shift+click in a menu: options that switch a view (the sessions
+    /// filter) apply and leave the menu open; anything else acts as a click.
+    fn activate_menu_entry_kept(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.context_menu.clone() else { return };
+        let keeps = matches!(menu.entries.get(ix), Some(MenuEntry::Item { action: MenuAction::FilterSessions(_), disabled: false, .. }));
+        self.activate_menu_entry(ix, window, cx);
+        if keeps {
+            let mut menu = menu;
+            for (i, e) in menu.entries.iter_mut().enumerate() {
+                if let MenuEntry::Item { action: MenuAction::FilterSessions(_), checked, .. } = e {
+                    *checked = i == ix;
+                }
+            }
+            menu.highlighted = Some(ix);
+            self.context_menu = Some(menu);
+            cx.notify();
+        }
     }
 
     fn activate_menu_entry(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -7571,9 +7672,9 @@ impl TeaCodeApp {
             .model
             .as_ref()
             .and_then(|id| self.models.iter().find(|m| &m.id == id))
-            .map(|m| m.display_name.clone())
+            .map(crate::mentions::model_label)
             .or_else(|| mention.model.clone())
-            .or_else(|| self.mention_for(&mention.agent).0.map(|m| m.display_name.clone()))
+            .or_else(|| self.mention_for(&mention.agent).0.map(crate::mentions::model_label))
             .unwrap_or_else(|| "auto".into())
     }
 
@@ -7608,11 +7709,11 @@ impl TeaCodeApp {
         if let Some(raw) = self.active_live().and_then(|l| l.active_model.as_deref()) {
             let trimmed = raw.rsplit('/').next().unwrap_or(raw);
             if let Some(found) = self.models.iter().find(|m| m.id == raw || m.id == trimmed) {
-                return Some(found.display_name.clone());
+                return Some(crate::mentions::model_label(found));
             }
             return Some(trimmed.to_string());
         }
-        self.models.iter().find(|m| !m.placeholder).map(|m| m.display_name.clone())
+        self.models.iter().find(|m| !m.placeholder).map(crate::mentions::model_label)
     }
 
     fn render_user_message(&self, msg: &UserMessage, cx: &mut Context<Self>) -> AnyElement {
@@ -7625,18 +7726,26 @@ impl TeaCodeApp {
         // through when the file is gone.
         let file_labels: Vec<String> = msg.files.iter().map(|f| f.label.clone()).collect();
         let cwd = self.active_detail().and_then(|d| d.cwd.as_deref());
-        let mut text = String::with_capacity(msg.text.len());
+        // Model handles read as their pills' labels.
+        let shown = self.message_display(&msg.text);
+        let src = shown.text.as_str();
+        let mut text = String::with_capacity(src.len());
         let mut last = 0;
-        for (r, label) in crate::input::file_token_ranges(&msg.text, &file_labels) {
+        // Where text after each file chip moved to: (end in `src`, shift).
+        let mut shifts: Vec<(usize, isize)> = Vec::new();
+        for (r, label) in crate::input::file_token_ranges(src, &file_labels) {
+            if shown.pills.iter().any(|p| p.start < r.end && r.start < p.end) {
+                continue;
+            }
             let Some(file) = msg.files.iter().find(|f| f.label == label) else { continue };
-            let at = crate::input::file_token_lines(&msg.text, &r, &label);
+            let at = crate::input::file_token_lines(src, &r, &label);
             // A network share stays plain text: no chip, no lookup.
             if crate::util::is_non_local_path(&file.path) {
                 continue;
             }
             let look = file_chips::look_up_file(&file.path, cwd, None);
             let accent = if look.exists { colors::ACCENT_AMBER() } else { colors::TEXT_MUTED() };
-            text.push_str(&msg.text[last..r.start]);
+            text.push_str(&src[last..r.start]);
             last = r.end;
             let start = text.len();
             text.push_str(file_chips::CHIP_PAD);
@@ -7646,10 +7755,11 @@ impl TeaCodeApp {
             text.push_str(&label.replace(' ', "\u{a0}"));
             let suffix = at.as_ref().map(|(s, _)| {
                 let sfx_start = text.len();
-                text.push_str(&msg.text[s.clone()]);
+                text.push_str(&src[s.clone()]);
                 sfx_start..text.len()
             });
             text.push_str(file_chips::CHIP_PAD);
+            shifts.push((r.end, text.len() as isize - r.end as isize));
             let glyph = if look.dir {
                 Icon::Folder
             } else if file_chips::is_image_name(&file.path) {
@@ -7668,7 +7778,48 @@ impl TeaCodeApp {
                 tip: Some((tip, (!look.exists).then_some(file_chips::FileUnavailable::Missing.label()))),
             });
         }
-        text.push_str(&msg.text[last..]);
+        text.push_str(&src[last..]);
+        for p in &shown.pills {
+            let shift = shifts.iter().rev().find(|(end, _)| *end <= p.start).map(|(_, d)| *d).unwrap_or(0);
+            let start = (p.start as isize + shift) as usize;
+            let range = start..start + p.end - p.start;
+            let suffix = crate::input::pill_device_suffix(&text, &crate::mentions::Pill { start: range.start, end: range.end, handle: String::new() });
+            let tip = crate::mentions::parse_model_handle(&p.handle)
+                .map(|h| self.mention_tip(&crate::mentions::mention_for_handle(&self.models, &h)).into());
+            tokens.push(UserToken {
+                range,
+                accent: colors::ACCENT_BLUE(),
+                suffix,
+                link: Some(LinkAction::ModelProfile(p.handle.clone())),
+                icon: None,
+                missing: false,
+                tip: tip.map(|t| (t, None)),
+            });
+        }
+        // A typed `@Alias`: its routed model and reasoning on hover, its profile on click.
+        let mut alias_seen: HashMap<String, usize> = HashMap::new();
+        for (r, label) in mention_ranges(&text, &aliases) {
+            if tokens.iter().any(|t| t.range.start < r.end && r.start < t.range.end) {
+                continue;
+            }
+            let base = Self::base_alias(&label).to_lowercase();
+            let nth = alias_seen.entry(base.clone()).or_insert(0);
+            let m = msg.mentions.iter().filter(|m| Self::base_alias(&m.agent).eq_ignore_ascii_case(&base)).nth(*nth).cloned();
+            *nth += 1;
+            let m = m.unwrap_or_else(|| self.mentions_for(vec![(r.clone(), label.clone())]).remove(0));
+            let handle = m.provider.clone().zip(m.model.clone()).map(|(provider, model)| {
+                crate::mentions::format_model_handle(&crate::mentions::ModelHandle { provider, model, reasoning: m.reasoning })
+            });
+            tokens.push(UserToken {
+                range: r,
+                accent: colors::ACCENT_BLUE(),
+                suffix: None,
+                tip: handle.is_some().then(|| (self.mention_tip(&m).into(), None)),
+                link: handle.map(LinkAction::ModelProfile),
+                icon: None,
+                missing: false,
+            });
+        }
         let text = &text;
         let macro_names = Self::all_macro_names(&self.macros);
         let att_names: Vec<String> = msg.attachments.iter().map(|a| a.name.clone()).collect();
@@ -7700,6 +7851,10 @@ impl TeaCodeApp {
             let mut label = chip_text(accent);
             label.strikethrough = t.missing;
             match &t.suffix {
+                Some(sfx) if matches!(t.link, Some(LinkAction::ModelProfile(_))) => {
+                    tagged.push((r.start..sfx.start, Tag::Style(label)));
+                    tagged.push((sfx.clone(), Tag::Style(crate::input::pill_device_text())));
+                }
                 Some(sfx) => {
                     tagged.push((r.start..sfx.start, Tag::Style(label)));
                     let mut st = chip_suffix_text(accent);
@@ -7748,7 +7903,7 @@ impl TeaCodeApp {
         }
         spans.sort_by_key(|(r, _)| r.start);
         color_links.sort_by_key(|(r, ..)| r.start);
-        let text_for_menu = msg.text.clone();
+        let text_for_menu = shown.text.clone();
         let is_unread = msg.is_unread();
         // Read in the last moment: the amber "unread" edge fades out once.
         let just_read = !is_unread
@@ -7769,6 +7924,10 @@ impl TeaCodeApp {
         let sub_ctx = active_sub.clone();
         let id_ctx = msg_id.clone();
         let text_ctx = msg.text.clone();
+        // Routed without an inline mention: who got it shows on hover.
+        let route_tip = (shown.pills.is_empty() && mention_ranges(&shown.text, &aliases).is_empty() && !msg.mentions.is_empty())
+            .then(|| msg.mentions.iter().map(|m| format!("To @{}", self.mention_tip(m))).collect::<Vec<_>>().join("
+"));
 
         let bubble = div()
                     .max_w(relative_px(0.82))
@@ -7784,6 +7943,9 @@ impl TeaCodeApp {
                         tint(colors::ACCENT_BLUE(), 0.22)
                     })
                     .relative()
+                    .when_some(route_tip, |d, tip| {
+                        d.child(div().id(SharedString::from(format!("route-tip-{}", msg.id))).absolute().inset_0().tooltip(tooltip(tip, None)))
+                    })
                     .when(just_read, |d| {
                         d.child(
                             div()
@@ -7967,39 +8129,6 @@ impl TeaCodeApp {
                                 }),
                         )
                     })
-                    .when(!msg.mentions.is_empty(), |d| {
-                        let mut seen_counts: HashMap<String, usize> = HashMap::new();
-                        let pills: Vec<AnyElement> = msg
-                            .mentions
-                            .iter()
-                            .map(|m| {
-                                let base = Self::base_alias(&m.agent).to_string();
-                                let count = seen_counts
-                                    .entry(base.to_lowercase())
-                                    .and_modify(|c| *c += 1)
-                                    .or_insert(1);
-                                let display_alias = if *count == 1 {
-                                    base
-                                } else {
-                                    format!("{} #{}", base, *count)
-                                };
-                                let pill_text = match self.mention_reasoning_label(m) {
-                                    Some(r) => format!("@{} · {} · {}", display_alias, self.model_label(m), r),
-                                    None => format!("@{} · {}", display_alias, self.model_label(m)),
-                                };
-                                div()
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded(px(4.))
-                                    .bg(colors::BG_ELEVATED())
-                                    .text_size(px(10.5))
-                                    .text_color(colors::TEXT_SECONDARY())
-                                    .child(pill_text)
-                                    .into_any_element()
-                            })
-                            .collect();
-                        d.child(div().flex().flex_wrap().gap(px(5.)).children(pills))
-                    })
                     .when(!msg.attachments.is_empty(), |d| {
                         let cards: Vec<AnyElement> = msg
                             .attachments
@@ -8130,7 +8259,7 @@ impl TeaCodeApp {
         }
         let by_alias = |alias: &str| {
             let (m, _) = self.mention_for(alias);
-            (alias.to_string(), m.map(|m| m.display_name.clone()).unwrap_or_else(|| capitalize(alias)))
+            (alias.to_string(), m.map(crate::mentions::model_label).unwrap_or_else(|| capitalize(alias)))
         };
         if let Some(a) = &section.agent_id {
             return by_alias(a);
@@ -8145,7 +8274,7 @@ impl TeaCodeApp {
         match mention {
             Some(m) => (m.agent.clone(), self.model_label(&m)),
             None => match self.models.iter().find(|m| !m.placeholder) {
-                Some(m) => (m.agent_alias.clone(), m.display_name.clone()),
+                Some(m) => (m.agent_alias.clone(), crate::mentions::model_label(m)),
                 None => ("agent".into(), "Agent".into()),
             },
         }
@@ -8162,6 +8291,17 @@ impl TeaCodeApp {
         let group = if is_popout { GROUP_POPOUT } else { GROUP_CHAT };
         let sec_for_menu = section.clone();
         let (agent, agent_label) = self.section_author(section);
+        // The answering model: its nickname heads the card; a click shows its profile.
+        let author_model = section
+            .author
+            .as_ref()
+            .map(|a| (a.provider.clone(), a.model.clone()))
+            .or_else(|| self.mention_for(&agent).0.map(|m| (m.provider.clone(), m.id.clone())));
+        let agent_label = author_model
+            .as_ref()
+            .and_then(|(p, m)| self.models.iter().find(|x| &x.provider == p && &x.id == m))
+            .and_then(|m| m.nickname.clone().filter(|n| !n.trim().is_empty()))
+            .unwrap_or(agent_label);
 
         div()
             .id(SharedString::from(format!("card-{}-{}", where_, section.id)))
@@ -8204,10 +8344,18 @@ impl TeaCodeApp {
                     .child(self.agent_avatar(&agent))
                     .child(
                         div()
+                            .id(SharedString::from(format!("author-{}-{}", where_, section.id)))
                             .flex_shrink_0()
                             .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(colors::TEXT_PRIMARY())
+                            .when_some(author_model, |d, (provider, model)| {
+                                d.cursor_pointer().hover(|s| s.text_color(colors::ACCENT_BLUE())).on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
+                                    let p = ev.position();
+                                    this.open_model_profile(provider.clone(), model.clone(), point(p.x - px(20.), p.y - px(12.)), false, cx);
+                                    cx.stop_propagation();
+                                }))
+                            })
                             .child(agent_label),
                     )
                     .when_some(section.subagent_id.clone(), |d, sub| {
@@ -10241,15 +10389,17 @@ impl TeaCodeApp {
 
     fn render_chat_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let draft = self.chat_input.read(cx).value().to_string();
+        let canonical_draft = self.chat_input.read(cx).canonical_value();
+        self.composer_x.ghost.note_shown(self.active_session_id.as_deref());
         let lit = self.composer_glow_level(!draft.is_empty());
         let draft_colors = find_colors(&draft);
-        let mentions = self.extract_mentions_from_input(&draft);
-        let answering_mention = !self.leading_mentions_from_input(&draft).is_empty();
+        let mentions = self.extract_mentions_from_input(&canonical_draft);
+        let answering_mention = !self.leading_mentions_from_input(&canonical_draft).is_empty();
         let can_send = !draft.trim().is_empty() || !self.pending_attachments.is_empty();
         let active_cwd = self.active_cwd.clone();
         let default_model = self.active_default_model_label();
-        let target_model = self.target_model_for_composer(&draft);
-        let setup_card = self.render_provider_setup_card(&draft, cx);
+        let target_model = self.target_model_for_composer(&canonical_draft);
+        let setup_card = self.render_provider_setup_card(&canonical_draft, cx);
         let permission_cards = self.render_permission_cards(cx);
         let ask_pill = self.render_ask_pill(cx);
         let auth_banner = self.render_auth_banner();
@@ -11243,8 +11393,8 @@ impl TeaCodeApp {
                     .when(live, |d| {
                         d.cursor_pointer()
                             .hover(|s| s.bg(colors::BG_HOVER()))
-                            .on_click(cx.listener(move |this, _ev, window, cx| {
-                                this.choose_macro(&chosen, window, cx);
+                            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                                this.choose_macro_with(&chosen, model_pills::keep_menu_open(ev.modifiers().shift), window, cx);
                             }))
                     })
                     .child(icon(if is_skill { Icon::BookOpen } else { Icon::Sparkle }, scale::ICON, icon_color))
@@ -11400,6 +11550,15 @@ impl TeaCodeApp {
         let group_by_provider = picker.query.is_empty() && edit_alias.is_none();
         let has_remote_models = self.models.iter().any(|m| m.device.is_some());
         let local_dev_name = self.local_device_name();
+        // Models already pilled in the draft get a quiet check (shift-click multi-add).
+        let pilled: Vec<crate::mentions::ModelHandle> = match picker.mode {
+            PickerMode::Insert { .. } => self.chat_input.read(cx).pills().iter().filter_map(|p| crate::mentions::parse_model_handle(&p.handle)).collect(),
+            _ => Vec::new(),
+        };
+        let in_draft = |m: &ModelInfo, r: Option<ReasoningLevel>| {
+            pilled.iter().any(|h| h.provider == m.provider && h.model == m.id && (r.is_none() || h.reasoning == r))
+        };
+        let draft_check = || icon(Icon::Check, scale::ICON_SM, colors::ACCENT_BLUE());
 
         let mut rows: Vec<AnyElement> = Vec::new();
         let mut last_provider: Option<String> = None;
@@ -11489,7 +11648,7 @@ impl TeaCodeApp {
                         .when(live, |d| {
                             d.cursor_pointer()
                                 .hover(|s| s.bg(colors::BG_HOVER()))
-                                .on_click(cx.listener(move |this, _ev, window, cx| this.choose_model(entry, window, cx)))
+                                .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| this.choose_model_with(entry, model_pills::keep_menu_open(ev.modifiers().shift), window, cx)))
                         })
                         .when(is_child, |d| d.pl(px(40.)))
                         .child(div().text_size(px(10.5)).text_color(colors::TEXT_MUTED()).child("↳"))
@@ -11497,6 +11656,7 @@ impl TeaCodeApp {
                         .when(is_default, |d| {
                             d.child(div().text_size(px(10.)).text_color(colors::TEXT_MUTED()).child("default"))
                         })
+                        .when(in_draft(m, Some(lvl)), |d| d.child(div().flex_1()).child(draft_check()))
                         .into_any_element(),
                 );
                 continue;
@@ -11528,9 +11688,12 @@ impl TeaCodeApp {
                         .when(live, |d| {
                             d.cursor_pointer()
                                 .hover(|s| s.bg(colors::BG_HOVER()))
-                                .on_click(cx.listener(move |this, _ev, window, cx| this.choose_model(entry, window, cx)))
+                                .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| this.choose_model_with(entry, model_pills::keep_menu_open(ev.modifiers().shift), window, cx)))
                         })
-                        .child(div().flex_shrink_0().text_size(px(12.)).text_color(colors::TEXT_PRIMARY()).child(m.display_name.clone()))
+                        .child(div().flex_shrink_0().text_size(px(12.)).text_color(colors::TEXT_PRIMARY()).child(crate::mentions::model_label(m)))
+                        .when(m.nickname.as_deref().is_some_and(|n| !n.trim().is_empty()), |d| {
+                            d.child(div().flex_shrink_0().text_size(px(10.5)).text_color(colors::TEXT_MUTED()).child(m.display_name.clone()))
+                        })
                         .child(
                             div()
                                 .flex_1()
@@ -11541,6 +11704,7 @@ impl TeaCodeApp {
                                 .when(m.display_name != m.id, |d| d.child(m.id.clone())),
                         )
                         .when_some(badge_level, |d, lvl| d.child(pill(lvl.label().to_string(), colors::ACCENT_AMBER())))
+                        .when(in_draft(m, entry.reasoning), |d| d.child(draft_check()))
                         .into_any_element(),
                 );
                 continue;
@@ -11559,7 +11723,7 @@ impl TeaCodeApp {
                     .when(live, |d| {
                         d.cursor_pointer()
                             .hover(|s| s.bg(colors::BG_HOVER()))
-                            .on_click(cx.listener(move |this, _ev, window, cx| this.choose_model(entry, window, cx)))
+                            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| this.choose_model_with(entry, model_pills::keep_menu_open(ev.modifiers().shift), window, cx)))
                     })
                     .child(self.provider_logo(&m.provider, scale::ICON))
                     .child(
@@ -11568,7 +11732,17 @@ impl TeaCodeApp {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .child(div().truncate().text_size(px(12.5)).text_color(colors::TEXT_PRIMARY()).child(m.display_name.clone()))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(px(6.))
+                                    .min_w_0()
+                                    .child(div().flex_shrink_0().text_size(px(12.5)).text_color(colors::TEXT_PRIMARY()).child(crate::mentions::model_label(m)))
+                                    .when(m.nickname.as_deref().is_some_and(|n| !n.trim().is_empty()), |d| {
+                                        d.child(div().truncate().text_size(px(11.)).text_color(colors::TEXT_MUTED()).child(m.display_name.clone()))
+                                    }),
+                            )
                             .child(
                                 div()
                                     .truncate()
@@ -11630,6 +11804,7 @@ impl TeaCodeApp {
                     })
                     .when_some(badge_level.filter(|_| !m.placeholder), |d, lvl| d.child(pill(lvl.label().to_string(), colors::ACCENT_AMBER())))
                     .when(is_current && entry.reasoning.is_none(), |d| d.child(icon(Icon::Check, 13.0, colors::ACCENT_GREEN())))
+                    .when(in_draft(m, entry.reasoning), |d| d.child(draft_check()))
                     .into_any_element(),
             );
         }
@@ -11922,7 +12097,13 @@ impl TeaCodeApp {
                         .when(live && !disabled, |d| {
                             d.cursor_pointer()
                                 .hover(|s| s.bg(if danger { pill_bg(colors::ACCENT_RED()) } else { colors::BG_HOVER() }))
-                                .on_click(cx.listener(move |this, _ev, window, cx| this.activate_menu_entry(i, window, cx)))
+                                .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                                    if model_pills::keep_menu_open(ev.modifiers().shift) {
+                                        this.activate_menu_entry_kept(i, window, cx);
+                                    } else {
+                                        this.activate_menu_entry(i, window, cx);
+                                    }
+                                }))
                         })
                         .child(
                             div()
@@ -13257,6 +13438,8 @@ impl Render for TeaCodeApp {
             "Message…"
         };
         self.chat_input.update(cx, |i, _| i.set_placeholder(composer_placeholder));
+        self.sync_ghost_text(cx);
+        self.release_sticky_at(cx);
         self.process_pending_browser_commands(window, cx);
         self.settle_drag_state(cx);
         self.reconcile_tiles();
@@ -13284,6 +13467,7 @@ impl Render for TeaCodeApp {
         let macro_picker = self.render_macro_picker(cx);
         let closing_command_picker = self.render_closing_command_picker(cx);
         let command_picker = self.render_command_picker(cx);
+        let model_profile = self.render_model_profile(window, cx);
         let context_card = self.render_context_card(cx);
         let closing_schedule_popover = self.render_closing_schedule_popover(cx);
         let schedule_popover = self.render_schedule_popover(cx);
@@ -13416,6 +13600,7 @@ impl Render for TeaCodeApp {
             .children(macro_picker)
             .children(closing_command_picker)
             .children(command_picker)
+            .children(model_profile)
             .children(context_card)
             .children(closing_schedule_popover)
             .children(schedule_popover)

@@ -6,6 +6,7 @@ import {
   canDrive,
   currentSchedule,
   isAuthorOf,
+  models,
   scheduleMove,
   scheduleRemove,
   scheduleResume,
@@ -14,6 +15,8 @@ import {
 } from "../state/store.ts";
 import { Icon } from "./Icon.tsx";
 import { ScheduleModal } from "./ScheduleModal.tsx";
+import { plainText } from "../lib/pills.ts";
+import { PillField } from "./PillField.tsx";
 
 /** Folded away by the user; stays that way across sessions until they open it again. */
 const trayCollapsed = signal(false);
@@ -114,12 +117,11 @@ export function ScheduledTray() {
                 >
                   {isEditing ? (
                     <div class="inline-edit">
-                      <input
-                        type="text"
+                      <PillField
                         class="input input-sm"
                         value={editDraft}
-                        aria-label="Message"
-                        onInput={(e) => setEditDraft((e.target as HTMLInputElement).value)}
+                        ariaLabel="Message"
+                        onChange={setEditDraft}
                         onKeyDown={(e) => {
                           if (e.key === "Enter") {
                             e.preventDefault();
@@ -147,7 +149,7 @@ export function ScheduledTray() {
                       <span class={missed ? "chip chip-amber" : "chip"}>
                         {missed ? "Missed" : formatScheduleTrigger(item.trigger, item.fireAt)}
                       </span>
-                      <span class="scheduled-text">{item.text}</span>
+                      <span class="scheduled-text">{plainText(item.text, models.value)}</span>
                       {item.attachmentCount > 0 && (
                         <span class="scheduled-files" title={`${item.attachmentCount} attached`}>
                           <Icon name="paperclip" class="icon-xs" />

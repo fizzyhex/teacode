@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   LicensingPreferenceSchema,
+  MODEL_NICKNAME_MAX,
   OpenAICompatEndpointSchema,
   type DaemonSettingsInfo,
   type LicensingPreference,
@@ -22,6 +23,8 @@ export interface DaemonSettings {
   availableToDevices: boolean;
   /** OpenAI-compatible endpoints the owner added (vLLM, proxies...). Keys stay in this file (0600). */
   endpoints: OpenAICompatEndpoint[];
+  /** Model nicknames by `<provider>/<model id>` (see models.setNickname). */
+  nicknames: Record<string, string>;
 }
 
 export function settingsPath(home: string): string {
@@ -52,6 +55,28 @@ function parseEndpoints(raw: unknown): OpenAICompatEndpoint[] {
   return out;
 }
 
+/** The key a model's nickname is kept under. */
+export function nicknameKey(provider: string, model: string): string {
+  return `${provider}/${model}`;
+}
+
+/** A nickname as stored: one trimmed line of at most MODEL_NICKNAME_MAX characters; null for none. */
+export function cleanNickname(raw: string | null | undefined): string | null {
+  const one = (raw ?? "").replace(/[\s\p{Cc}]+/gu, " ").trim();
+  if (!one) return null;
+  return [...one].slice(0, MODEL_NICKNAME_MAX).join("").trim();
+}
+
+function parseNicknames(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    const nick = typeof value === "string" ? cleanNickname(value) : null;
+    if (nick && key.includes("/")) out[key] = nick;
+  }
+  return out;
+}
+
 /** Reads the settings; a missing or corrupt file gives the defaults. */
 export function readSettings(home: string): DaemonSettings {
   const raw = readRaw(home);
@@ -61,6 +86,7 @@ export function readSettings(home: string): DaemonSettings {
     licensing: parsedLicensing.success ? parsedLicensing.data : null,
     availableToDevices: raw.availableToDevices === true,
     endpoints: parseEndpoints(raw.endpoints),
+    nicknames: parseNicknames(raw.nicknames),
   };
 }
 

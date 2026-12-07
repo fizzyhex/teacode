@@ -11,6 +11,7 @@ import {
 import { ApprovalStack } from "./ApprovalCard.tsx";
 import { AskPendingPill } from "./AskCard.tsx";
 import { Composer } from "./Composer.tsx";
+import { ModelProfileHost } from "./ModelProfile.tsx";
 import { ConnectionCup, connectionProblem } from "./ConnectionCup.tsx";
 import { Icon } from "./Icon.tsx";
 import { NotificationButton } from "./NotificationButton.tsx";
@@ -198,6 +199,7 @@ export function SessionView() {
         <ApprovalStack />
         <ScheduledTray />
         <Composer key={session.id} />
+        <ModelProfileHost />
       </div>
     </main>
   );

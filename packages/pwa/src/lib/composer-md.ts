@@ -410,7 +410,7 @@ export function styleLine(line: string, prevBlank = false): { prefix: LinePrefix
 // The mirror: lines of styled runs
 // ---------------------------------------------------------------------------
 
-export type ChipKind = "agent" | "file" | "macro" | "media";
+export type ChipKind = "agent" | "file" | "macro" | "media" | "model" | "model-dev";
 
 export interface ChipRange extends TextRange {
   kind: ChipKind;

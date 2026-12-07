@@ -1,4 +1,5 @@
 import type {
+  AgentCommand,
   DaemonEvent,
   LicensingPreference,
   Mention,
@@ -131,6 +132,14 @@ export class ModelRegistry {
       this.rebuild();
       this.emit({ type: "models.updated", models: this.all });
     });
+    this.providers?.commands.onChange((provider, commands) =>
+      this.emit({ type: "agentCommands.updated", provider, commands }),
+    );
+  }
+
+  /** Vendor agents' slash commands and skills, by provider id (`agentCommands.list`). */
+  agentCommands(): Record<string, AgentCommand[]> {
+    return this.providers?.commands.all() ?? {};
   }
 
   /** Provider, model-catalog and permission events for the RPC layer. */
@@ -176,8 +185,37 @@ export class ModelRegistry {
       ...buildSyntheticLicensingModels(licensingPool, this.licensingPref),
       ...usableNative,
       ...this.remote,
-    ];
-    this.all = [...this.detected, ...native.filter((m) => m.placeholder)];
+    ].map((m) => this.withNickname(m));
+    this.all = [...this.detected, ...native.filter((m) => m.placeholder).map((m) => this.withNickname(m))];
+  }
+
+  /** Nicknames by `<provider>/<model id>` (settings.json `nicknames`). */
+  private nicknames = new Map<string, string>();
+
+  private withNickname(m: ModelInfo): ModelInfo {
+    const nick = this.nicknames.get(`${m.provider}/${m.id}`);
+    if (nick) return m.nickname === nick ? m : { ...m, nickname: nick };
+    if (m.nickname === undefined) return m;
+    const { nickname: _drop, ...rest } = m;
+    return rest;
+  }
+
+  /** Replaces every nickname (from settings.json); emits models.updated when the list was built. */
+  setNicknames(nicknames: Record<string, string>): void {
+    this.nicknames = new Map(Object.entries(nicknames));
+    if (this.all.length === 0 && this.detected.length === 0) return;
+    this.rebuild();
+    this.emit({ type: "models.updated", models: this.all });
+  }
+
+  /** The saved nicknames, by `<provider>/<model id>`. */
+  getNicknames(): Record<string, string> {
+    return Object.fromEntries(this.nicknames);
+  }
+
+  /** A listed model by provider and id (setup placeholders included). */
+  findModel(provider: string, id: string): ModelInfo | undefined {
+    return this.searchable().find((m) => m.provider === provider && m.id === id);
   }
 
   /**
@@ -413,6 +451,11 @@ export class ModelRegistry {
     // Match by agentAlias (e.g. "Claude", "Gemini", "GPT", "Researcher", "Gemini Researcher")
     const alias = mention.agent.toLowerCase();
     const aliasNorm = alias.replace(/[\s_-]+/g, " ");
+    // A nickname names one model exactly, so it wins over agent aliases.
+    const byNickname = searchable().find((m) => m.nickname && m.nickname.toLowerCase().replace(/[\s_-]+/g, " ") === aliasNorm);
+    if (byNickname) {
+      return { model: byNickname, reasoning: this.clampReasoning(byNickname, mention.reasoning) };
+    }
     const byAlias =
       searchable().find(
         (m) =>

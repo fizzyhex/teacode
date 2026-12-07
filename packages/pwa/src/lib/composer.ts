@@ -279,10 +279,11 @@ export function searchModels(models: ModelInfo[], query: string): ModelInfo[] {
     const alias = m.agentAlias.toLowerCase();
     const name = m.displayName.toLowerCase();
     const id = m.id.toLowerCase();
+    const nick = m.nickname?.toLowerCase() ?? "";
     let score: number;
-    if (alias.startsWith(q)) score = 0;
+    if (alias.startsWith(q) || (nick && nick.startsWith(q))) score = 0;
     else if (name.startsWith(q) || id.startsWith(q)) score = 1;
-    else if (name.includes(q) || id.includes(q) || alias.includes(q) || m.provider.toLowerCase().includes(q)) score = 2;
+    else if (name.includes(q) || id.includes(q) || alias.includes(q) || nick.includes(q) || m.provider.toLowerCase().includes(q)) score = 2;
     else return;
     scored.push([score, i, m]);
   });
@@ -380,7 +381,7 @@ export function searchPickerEntries(
       const alias = m.agentAlias.toLowerCase();
       const name = m.displayName.toLowerCase();
       const id = m.id.toLowerCase();
-      const hay = `${alias} ${name} ${id} ${m.provider.toLowerCase()}`;
+      const hay = `${alias} ${name} ${id} ${m.provider.toLowerCase()} ${m.nickname?.toLowerCase() ?? ""}`;
       if (!toks.every((t) => hay.includes(t))) return;
       const score = alias.startsWith(first)
         ? 0

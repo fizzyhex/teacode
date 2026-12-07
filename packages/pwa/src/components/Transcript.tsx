@@ -38,6 +38,10 @@ import { AskCard } from "./AskCard.tsx";
 import { Icon, type IconName } from "./Icon.tsx";
 import { FileChip, MarkdownBody, UserText } from "./MessageBody.tsx";
 import { CommandText, OutputText } from "./RichCode.tsx";
+// Model pills and the profile card (composer stream).
+import { implicitRouteTitle, plainText } from "../lib/pills.ts";
+import { BylineName } from "./ModelProfile.tsx";
+import { PillField } from "./PillField.tsx";
 import {
   MessageActionBar,
   shouldIgnoreMessageTap,
@@ -189,7 +193,7 @@ function UserMessageBubble({
       label: copied ? "Copied" : "Copy",
       icon: copied ? "check" : "copy",
       tone: copied ? "leaf" : "default",
-      onAction: () => triggerCopy(message.text),
+      onAction: () => triggerCopy(plainText(message.text, models.value)),
     },
   ];
   if (isUnread && mine) {
@@ -233,7 +237,7 @@ function UserMessageBubble({
         }
       }}
     >
-      <div class="msg-user-card">
+      <div class="msg-user-card" title={implicitRouteTitle(message, models.value) ?? undefined}>
         {showAuthor && message.author && (
           <div class="msg-user-meta">
             <span class="author-tag">
@@ -245,12 +249,7 @@ function UserMessageBubble({
 
         {editing ? (
           <div class="msg-edit-box">
-            <textarea
-              class="textarea"
-              rows={2}
-              value={draft}
-              onInput={(e) => setDraft((e.target as HTMLTextAreaElement).value)}
-            />
+            <PillField multiline class="textarea" rows={2} value={draft} onChange={setDraft} />
             <div class="msg-edit-actions">
               <button
                 type="button"
@@ -359,7 +358,7 @@ function AssistantSectionView({
       {byline && (
         <div class="section-byline">
           {byline.provider && <ProviderLogo provider={byline.provider} size="xs" />}
-          <span class="section-byline-name">{byline.label}</span>
+          <BylineName section={section} label={byline.label} />
           {byline.effort && byline.effort !== "none" && (
             <span class="section-byline-effort">{reasoningLabel(byline.effort)}</span>
           )}

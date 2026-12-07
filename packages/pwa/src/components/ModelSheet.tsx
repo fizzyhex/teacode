@@ -16,12 +16,18 @@ import { daemonIdentity, hostName, models, peers } from "../state/store.ts";
 import { Icon } from "./Icon.tsx";
 import { ProviderLogo } from "./ProviderLogo.tsx";
 import { useEscape } from "./useDismiss.ts";
+import { keepMenuOpen } from "../lib/pills.ts";
+import { modelLabel, parseModelHandle } from "@teacode/protocol/mentions";
+import { pointerTypeOf } from "./composer-extras.ts";
 
 interface ModelSheetProps {
   /** What the message goes to now. */
   current: ModelInfo | null;
   currentReasoning?: ReasoningLevel;
-  onPick: (model: ModelInfo, reasoning: ReasoningLevel | undefined, close: boolean) => void;
+  /** Handles already pilled in the draft (shift-click toggles them); their rows show a check. */
+  pilled?: readonly string[];
+  /** `multi`: Shift+click adds the model as another pill (or takes it off); the sheet stays. */
+  onPick: (model: ModelInfo, reasoning: ReasoningLevel | undefined, close: boolean, multi?: boolean) => void;
   onClose: () => void;
 }
 
@@ -35,9 +41,10 @@ function modelSubtitle(m: ModelInfo, inAgent = false): string {
 }
 
 /** Pick the model and reasoning effort for the next message, grouped by device (or provider). */
-export function ModelSheet({ current, currentReasoning, onPick, onClose }: ModelSheetProps) {
+export function ModelSheet({ current, currentReasoning, pilled = [], onPick, onClose }: ModelSheetProps) {
   useEscape(true, onClose);
   const listRef = useRef<HTMLDivElement | null>(null);
+  const lastPointer = useRef<string | undefined>(undefined);
   useLayoutEffect(() => {
     listRef.current?.querySelector(".model-row-active")?.scrollIntoView({ block: "center" });
   }, []);
@@ -78,11 +85,20 @@ export function ModelSheet({ current, currentReasoning, onPick, onClose }: Model
         type="button"
         class={`model-row${selected ? " model-row-active" : ""}${child ? " model-row-child" : ""}`}
         aria-pressed={selected}
-        onClick={() => onPick(m, selected ? effort : undefined, true)}
+        onPointerDown={(e) => {
+          lastPointer.current = pointerTypeOf(e);
+        }}
+        onClick={(e) => {
+          if (keepMenuOpen(e.shiftKey, pointerTypeOf(e) ?? lastPointer.current)) onPick(m, undefined, false, true);
+          else onPick(m, selected ? effort : undefined, true);
+        }}
       >
         <ProviderLogo provider={m.provider} size="sm" />
         <span class="model-row-copy">
-          <span class="model-row-name">{m.displayName}</span>
+          <span class="model-row-name">
+            {modelLabel(m)}
+            {m.nickname?.trim() && <span class="model-row-realname">{m.displayName}</span>}
+          </span>
           <span class="model-row-desc">{modelSubtitle(m, child)}</span>
         </span>
         <span class="model-row-meta">
@@ -94,7 +110,9 @@ export function ModelSheet({ current, currentReasoning, onPick, onClose }: Model
               {reasoningLabel(badgeLevel)}
             </span>
           )}
-          {selected && <Icon name="check" class="icon-sm model-row-check" />}
+          {(selected || pilled.some((h) => parseModelHandle(h)?.provider === m.provider && parseModelHandle(h)?.model === m.id)) && (
+            <Icon name="check" class="icon-sm model-row-check" />
+          )}
         </span>
       </button>
     );

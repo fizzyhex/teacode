@@ -104,6 +104,10 @@ export const METHOD_RULES = {
   "terminal.stop": owner,
 
   "models.list": view("none"),
+  "models.setNickname": owner,
+  // Command names and descriptions, as `/` offers them in a vendor agent's sessions.
+  "agentCommands.list": view("none"),
+  "promptSuggestions.watch": chat("sessionId"),
   "providers.list": owner,
   "providers.refresh": owner,
   "providers.install": owner,

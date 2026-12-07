@@ -105,6 +105,8 @@ import {
 } from "./schedules.ts";
 import { ownerAuthor } from "../auth/principal.ts";
 import { SwitchTickets } from "./switch-tickets.ts";
+import { PromptSuggestions } from "./prompt-suggestions.ts";
+import { expandModelHandles } from "./model-handles.ts";
 import { getProviderSpec } from "../providers/catalog.ts";
 import { AskService, askReadyNote, claudeAnswers } from "./asks.ts";
 import { parseAskQuestions, type AskInfo } from "@teacode/protocol";
@@ -272,6 +274,8 @@ export class SessionEngine {
   readonly switchTickets = new SwitchTickets();
   /** Agents' questions to the user (`tc ask`, see asks.ts). */
   readonly asks: AskService;
+  /** Agents' guesses at the next prompt, for empty composers (see prompt-suggestions.ts). */
+  readonly promptSuggestions: PromptSuggestions;
   /** Whether a message's author may still drive the session (owner, or a chat/drive guest of it). */
   private authorCanChat: (author: Author, sessionId: string) => boolean = (author) => author.kind === "owner";
   /** A `tc switch` waiting for the current turn to end, by session. */
@@ -320,6 +324,13 @@ export class SessionEngine {
       onResolved: (ask, waited) => this.onAskResolved(ask, waited),
     });
     this.registry.permissions.questionHandler = (question, signal) => this.askFromVendor(question, signal);
+    this.promptSuggestions = new PromptSuggestions(
+      (event) => this.emit(event),
+      (sessionId, wanted) => this.registry.providers?.setPromptSuggestionsWanted(sessionId, wanted),
+    );
+    this.registry.providers?.onPromptSuggestion(({ sessionId, suggestion }) =>
+      this.promptSuggestions.offer(sessionId, suggestion),
+    );
 
     this.shells = new ShellManager(this.store, {
       onStarted: (sessionId, tool, subagentId) => {
@@ -2255,6 +2266,7 @@ export class SessionEngine {
       },
     });
     if (!subagentId) {
+      this.promptSuggestions.clear(sessionId);
       const latest = (await this.store.loadMeta(sessionId)) ?? meta;
       this.emit({
         type: "session.updated",
@@ -2297,7 +2309,18 @@ export class SessionEngine {
   }> {
     const meta = await this.store.loadMeta(sessionId);
     if (!meta) throw new Error(`Session ${sessionId} not found`);
-    const textForAgent = withFilePaths(msg.text, msg.files ?? []);
+    // `@model:"provider/id"` handles route like `@Alias` (with the exact model
+    // as an explicit mention) and read as `@<label>` (see model-handles.ts).
+    const handles = expandModelHandles(msg.text, (p, id) => this.registry.findModel(p, id));
+    const fileCwd = msg.cwd !== undefined ? (msg.cwd ?? undefined) : meta.cwd;
+    const handleAgentText =
+      handles.mentions.length > 0
+        ? withFilePaths(msg.asNote ? handles.labelText : handles.agentText, msg.files ?? [], fileCwd)
+        : null;
+    msg = { ...msg, text: handles.routing, mentions: [...handles.mentions, ...msg.mentions] };
+    const textForAgent = withFilePaths(msg.text, msg.files ?? [], fileCwd);
+    // The message as typed, for a handover ticket.
+    const originText = handles.mentions.length > 0 ? withFilePaths(handles.labelText, msg.files ?? [], fileCwd) : textForAgent;
     const notes = (msg.editedFiles ?? []).map((edited) => sectionEditedNote(edited));
     const attachmentsBlock = this.formatAttachmentsSection(msg.attachments ?? []);
 
@@ -2331,20 +2354,20 @@ export class SessionEngine {
           : null);
       const subUnavailable = resolvedSub ? this.registry.unavailableReason(resolvedSub.model) : null;
       if (subUnavailable && opts.startsTurn) throw new Error(subUnavailable);
-      let agentText = msg.asNote
+      let agentText = handleAgentText ?? (msg.asNote
         ? textForAgent
         : this.formatAgentFacingText(
             textForAgent,
             msg.mentions,
             mergedMentions,
             new Set(named.map((m) => m.agent.toLowerCase())),
-          );
+          ));
       if (attachmentsBlock) {
         agentText = agentText ? `${agentText}\n\n${attachmentsBlock}` : attachmentsBlock;
       }
       // `tc switch` is for the main chat only, so a model named mid-message
       // here is offered as a subagent alone.
-      const subNote = this.mentionSwitchNoteFor(sessionId, named, resolvedSub, msg.author, textForAgent, {
+      const subNote = this.mentionSwitchNoteFor(sessionId, named, resolvedSub, msg.author, originText, {
         subagent: true,
       });
       if (subNote) agentText = agentText ? `${agentText}\n\n${subNote}` : subNote;
@@ -2384,7 +2407,7 @@ export class SessionEngine {
       meta.cwd = trimmed ? trimmed : undefined;
     }
     if (meta.title === "New Session" && msg.text.trim().length > 0) {
-      meta.title = msg.text.trim().slice(0, 60);
+      meta.title = handles.labelText.trim().slice(0, 60);
     }
 
     // Merge explicit mentions + any `@Word` mentions in the text. Only the
@@ -2410,14 +2433,14 @@ export class SessionEngine {
 
     // Models only talked about stay as typed (`@ClaudeCode`); the switch note below names them.
     // A note stays exactly as typed.
-    let agentText = msg.asNote
+    let agentText = handleAgentText ?? (msg.asNote
       ? textForAgent
       : this.formatAgentFacingText(
           textForAgent,
           msg.mentions,
           mergedMentions,
           new Set(named.map((m) => m.agent.toLowerCase())),
-        );
+        ));
     if (attachmentsBlock) {
       agentText = agentText ? `${agentText}\n\n${attachmentsBlock}` : attachmentsBlock;
     }
@@ -2462,7 +2485,7 @@ export class SessionEngine {
     if (!msg.asNote) {
       // A newer message ends the tickets minted for earlier ones (a note doesn't).
       this.switchTickets.supersede(sessionId);
-      const switchNote = this.mentionSwitchNoteFor(sessionId, named, resolvedPrimary, msg.author, textForAgent);
+      const switchNote = this.mentionSwitchNoteFor(sessionId, named, resolvedPrimary, msg.author, originText);
       if (switchNote) agentText = agentText ? `${agentText}\n\n${switchNote}` : switchNote;
     }
     const macroApplied = await this.applyMacros(
@@ -3743,7 +3766,10 @@ export class SessionEngine {
     });
   }
 
-  private mergeMentions(text: string, explicit: Mention[]): Mention[] {
+  private mergeMentions(rawText: string, rawExplicit: Mention[]): Mention[] {
+    const handles = expandModelHandles(rawText, (p, id) => this.registry.findModel(p, id));
+    const text = handles.routing;
+    const explicit = [...handles.mentions, ...rawExplicit];
     const map = new Map<string, Mention>();
     for (const m of explicit) {
       const base = m.agent.replace(/\s+#\d+$/, "");
@@ -3756,7 +3782,14 @@ export class SessionEngine {
     while ((match = regex.exec(text)) !== null) {
       const agent = match[1]!;
       if (!map.has(agent.toLowerCase())) {
-        map.set(agent.toLowerCase(), { agent });
+        // `@<nickname>` names one model: keep which, in case the name moves on.
+        const nicknamed = this.registry
+          .list()
+          .find((m) => m.nickname && m.nickname.toLowerCase() === agent.toLowerCase());
+        map.set(
+          agent.toLowerCase(),
+          nicknamed ? { agent, provider: nicknamed.provider, model: nicknamed.id } : { agent },
+        );
       }
     }
     return Array.from(map.values());

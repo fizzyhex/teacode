@@ -6303,3 +6303,280 @@ button.tc-chip:active {
   font-size: 13px;
   color: var(--text-secondary);
 }
+
+/* ---------------------------------------------------------------------------
+   Model pills, vendor slash commands, ghost text and the model profile card
+   (composer stream: lib/pills.ts, components/ModelProfile.tsx).
+   --------------------------------------------------------------------------- */
+
+/* In the composer mirror: a tinted pill; a linked device's name in it is muted. */
+.cm-chip-model,
+.cm-chip-model-dev {
+  --chip: var(--accent-blue);
+}
+
+.cm-chip-model-dev {
+  color: var(--text-muted);
+  -webkit-text-stroke-width: 0;
+}
+
+/* Label and device are one pill: no seam (their tints would overlap at the join). */
+.cm-chip-model:has(+ .cm-chip-model-dev) {
+  border-radius: 4px 0 0 4px;
+  box-shadow: -2px 0 0 var(--chip-bg);
+}
+
+.cm-chip-model + .cm-chip-model-dev {
+  border-radius: 0 4px 4px 0;
+  box-shadow: 2px 0 0 var(--chip-bg);
+}
+
+/* In sent messages. */
+.tc-chip-model {
+  --chip: var(--accent-blue);
+}
+
+.tc-chip-dev {
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+/* Picker and sheet rows: the nickname, then the model's own name, muted. */
+.picker-model-realname,
+.model-row-realname {
+  margin-left: 6px;
+  font-weight: 400;
+  color: var(--text-muted);
+}
+
+.picker-model-realname {
+  font-size: 12px;
+}
+
+.model-row-realname {
+  font-size: 13px;
+}
+
+/* A model already pilled in the draft (shift-click takes it off again). */
+.picker-pilled {
+  flex-shrink: 0;
+  color: var(--accent-blue);
+  opacity: 0.8;
+}
+
+/* Long vendor command names and hints stay on one line instead of widening the picker. */
+.picker-agent-cmd-row .picker-cmd-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A vendor agent's command: its argument hint quietly after the name. */
+.picker-cmd-hint {
+  margin-left: 6px;
+  font-weight: 400;
+  color: var(--text-muted);
+}
+
+.picker-cmd-logo {
+  flex-shrink: 0;
+  margin: 0 2px;
+  opacity: 0.85;
+}
+
+/* The agent's suggested next prompt, in the empty composer. */
+.composer-field .composer-input-ghost::placeholder {
+  color: var(--text-muted);
+  -webkit-text-fill-color: var(--text-muted);
+}
+
+.section-byline-btn {
+  padding: 0;
+  border: none;
+  background: none;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  border-radius: 4px;
+}
+
+@media (hover: hover) {
+  .section-byline-btn:hover {
+    color: var(--text-primary);
+  }
+}
+
+.section-byline-btn:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: 2px;
+}
+
+/* The card. */
+.mp-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+}
+
+.mp-card {
+  position: fixed;
+  width: min(300px, calc(100vw - 16px));
+  overflow: hidden;
+  background: var(--bg-popover);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-float);
+  animation: pop-in var(--dur) var(--ease-out);
+}
+
+.mp-banner {
+  height: 80px;
+  background: linear-gradient(
+    to bottom,
+    color-mix(in srgb, var(--provider-brand, var(--text-secondary)) 16%, transparent),
+    transparent
+  );
+}
+
+.mp-banner-art {
+  display: block;
+}
+
+.mp-flood {
+  flood-color: var(--provider-brand, var(--text-secondary));
+}
+
+.mp-banner-tiles {
+  opacity: 0.3;
+}
+
+.mp-banner-letter {
+  font: 700 15px var(--font-sans);
+  fill: var(--provider-brand, var(--text-secondary));
+}
+
+.mp-body {
+  position: relative;
+  margin-top: -30px;
+  padding: 0 16px 14px;
+}
+
+.mp-head {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.mp-logo {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 44px;
+  height: 44px;
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+}
+
+.mp-logo .provider-logo-md {
+  width: 24px;
+  height: 24px;
+}
+
+.mp-names {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding-bottom: 1px;
+}
+
+.mp-name-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.mp-name {
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mp-realname {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.mp-nick-edit {
+  color: var(--text-muted);
+}
+
+.mp-nick-input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: 600 16px var(--font-sans);
+  outline: none;
+}
+
+.mp-nick-input:focus {
+  border-color: color-mix(in srgb, var(--accent-blue) 55%, transparent);
+}
+
+.mp-facts {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.mp-fact {
+  display: grid;
+  grid-template-columns: 84px 1fr;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.mp-fact-label {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.mp-fact-value {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.mp-id {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.mp-muted {
+  color: var(--text-muted);
+}
+
+.mp-levels {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.mp-level {
+  color: var(--text-muted);
+  background: transparent;
+  border-color: var(--border-subtle);
+}

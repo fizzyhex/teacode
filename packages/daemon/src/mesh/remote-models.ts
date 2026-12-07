@@ -62,7 +62,8 @@ export function toRemoteRows(models: readonly ModelInfo[], device: DeviceRef): M
         m.role !== "researcher" &&
         m.role !== "licensing",
     )
-    .map((m) => ({
+    .map(({ nickname: _peerNickname, ...m }) => ({
+      // The peer's own nicknames stay there: this daemon's store names its rows.
       ...m,
       provider: remoteProviderId(device.id, m.provider),
       transport: "remote" as const,

@@ -10,6 +10,7 @@ mod input;
 mod live_md;
 mod markdown;
 mod md_edit;
+mod mentions;
 mod media;
 mod mermaid;
 mod prompt_bubble;

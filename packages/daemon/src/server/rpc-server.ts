@@ -36,7 +36,14 @@ import {
 } from "../git/git.ts";
 import { FileSearchIndex } from "../storage/file-search.ts";
 import { resolveCwd } from "../storage/paths.ts";
-import { mergeEndpointKeys, readSettings, settingsInfo, writeSettings } from "../storage/settings.ts";
+import {
+  cleanNickname,
+  mergeEndpointKeys,
+  nicknameKey,
+  readSettings,
+  settingsInfo,
+  writeSettings,
+} from "../storage/settings.ts";
 import { AccessStore, type StoredDevice, type StoredInvite } from "../auth/access-store.ts";
 import { authorize, levelAtLeast, preauthAllowed, ruleFor } from "../auth/authorization.ts";
 import { HandoffManager } from "../auth/handoff.ts";
@@ -240,6 +247,7 @@ export class DaemonRpcServer implements UiCommandRouter {
     const initialSettings = readSettings(home);
     this.engine.registry.permissions.setApprovalsEnabled(initialSettings.approvals);
     this.engine.registry.setLicensingPref(initialSettings.licensing);
+    this.engine.registry.setNicknames(initialSettings.nicknames);
     void this.engine.registry.setOpenAICompatEndpoints(initialSettings.endpoints).catch(() => {});
     this.device = loadDeviceIdentity(home);
     this.engine.mcp.setDevice(this.device);
@@ -565,6 +573,7 @@ export class DaemonRpcServer implements UiCommandRouter {
     this.clients.delete(ws);
     if (ws.data.helloTimer) clearTimeout(ws.data.helloTimer);
     this.mesh.connectionClosed(ws.data.connId);
+    this.engine.promptSuggestions.unwatchAll(ws.data.connId);
     this.engine.failUiCommandsFor(
       ws.data.connId,
       "The teacode desktop app disconnected before the command finished. Reopen it and try again.",
@@ -881,7 +890,7 @@ export class DaemonRpcServer implements UiCommandRouter {
     );
     if (
       decision.ok &&
-      method === "models.list" &&
+      (method === "models.list" || method === "agentCommands.list") &&
       ws.data.gateway === "share" &&
       ws.data.principal?.kind === "guest" &&
       ws.data.principal.level === "view"
@@ -1448,6 +1457,27 @@ export class DaemonRpcServer implements UiCommandRouter {
       case "models.list":
         // A refresh re-probes every provider on the owner's machine: owner only.
         return this.engine.registry.detect(!isGuest && Boolean(params.refresh));
+      case "models.setNickname": {
+        const key = nicknameKey(params.provider as string, params.model as string);
+        const nickname = cleanNickname(params.nickname as string | null);
+        const nicknames = { ...readSettings(this.home).nicknames };
+        if (nickname) nicknames[key] = nickname;
+        else delete nicknames[key];
+        // Save first: a name that can't be kept shouldn't show.
+        writeSettings(this.home, { nicknames });
+        this.engine.registry.setNicknames(nicknames);
+        return { nickname };
+      }
+      case "agentCommands.list":
+        return this.engine.registry.agentCommands();
+      case "promptSuggestions.watch":
+        return {
+          suggestion: this.engine.promptSuggestions.watch(
+            ws.data.connId,
+            params.sessionId as string,
+            Boolean(params.watching),
+          ),
+        };
       case "providers.list": {
         const providers = this.engine.registry.providers;
         if (!providers) return [];

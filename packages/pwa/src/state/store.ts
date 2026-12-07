@@ -81,6 +81,7 @@ import {
 } from "../lib/storage.ts";
 import { applyDaemonEvent, turnKey, type StreamingThinking } from "./reducer.ts";
 import { applyContextEvent, compactionInProgress, contextUsage, loadContextUsage } from "./context.ts";
+import { applyComposerEvent, loadAgentCommands } from "./composer.ts";
 
 // ---------------------------------------------------------------------------
 // Core signals
@@ -393,6 +394,7 @@ export const rpc = new DaemonRpcClient({
 
 async function onAfterAuthenticated(hello: AuthHelloResult): Promise<void> {
   void refreshPushState();
+  void loadAgentCommands();
 
   // Fetch models list for usageReset agent picker
   rpc
@@ -426,6 +428,8 @@ async function onAfterAuthenticated(hello: AuthHelloResult): Promise<void> {
 }
 
 function handleDaemonEvent(event: DaemonEvent): void {
+  // Slash catalogs and prompt suggestions (state/composer.ts).
+  if (applyComposerEvent(event)) return;
   if (event.type === "access.revoked") {
     const msg =
       event.reason === "device_revoked"
@@ -582,6 +586,7 @@ export function initStore(): void {
       activeSession.value = DEMO_ACTIVE_SESSION;
       mcpServers.value = DEMO_MCP_SERVERS.map((s) => ({ ...s, tools: [...s.tools] }));
     });
+    void loadAgentCommands();
     // Sessions open from the list in the demo too.
     window.addEventListener("hashchange", () => {
       const nextRoute = parseHashRoute(window.location.hash);

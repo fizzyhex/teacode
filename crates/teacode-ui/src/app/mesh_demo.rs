@@ -15,6 +15,30 @@ pub fn is_demo_mesh() -> bool {
     )
 }
 
+/// Ghost text for the empty composer when the daemon offers none (demo only).
+pub const DEMO_PROMPT_SUGGESTION: &str = "Run the tests and fix whatever fails";
+
+/// A Claude Code command catalog for the `/` picker when the daemon has none (demo only).
+pub fn demo_agent_commands() -> Vec<crate::protocol::AgentCommand> {
+    let c = |name: &str, description: &str, hint: Option<&str>| crate::protocol::AgentCommand {
+        name: name.into(),
+        description: description.into(),
+        argument_hint: hint.map(str::to_string),
+    };
+    vec![
+        c("review", "Review a pull request", Some("[pr-number]")),
+        c("init", "Initialize a CLAUDE.md file with codebase documentation", None),
+        c("pr-comments", "Get comments from a GitHub pull request", None),
+        c("security-review", "Complete a security review of the pending changes", None),
+        c("simplify", "Review changed code for reuse and simplification", None),
+        c("loop", "Run a prompt on a recurring interval", Some("[interval] <prompt>")),
+        c("schedule", "Create or run cloud scheduled tasks", Some("[task]")),
+        c("context", "Show current context usage", None),
+        c("cost", "Show the total cost and duration of the session", None),
+        c("memory", "Edit Claude memory files", None),
+    ]
+}
+
 pub fn demo_identity() -> DaemonIdentity {
     DaemonIdentity {
         teacode: true,
@@ -236,6 +260,7 @@ pub fn demo_remote_models() -> Vec<ModelInfo> {
             description: Some("Ollama on coi-sim".into()),
             device: Some(coi_sim.clone()),
             runs_on: Some("remote-stream".into()),
+            nickname: None,
         },
         ModelInfo {
             id: "hf.co/mradermacher/Qwen3.8-27B-heretic-ara-GGUF:Q4_K_M".into(),
@@ -260,6 +285,7 @@ pub fn demo_remote_models() -> Vec<ModelInfo> {
             description: Some("Ollama on coi-sim".into()),
             device: Some(coi_sim.clone()),
             runs_on: Some("remote-stream".into()),
+            nickname: None,
         },
         ModelInfo {
             id: "codex-1".into(),
@@ -284,6 +310,7 @@ pub fn demo_remote_models() -> Vec<ModelInfo> {
             description: None,
             device: Some(macbook),
             runs_on: Some("remote-session".into()),
+            nickname: None,
         },
     ]
     .into_iter()
@@ -314,6 +341,7 @@ fn demo_agent_models(device: &DeviceRef, provider: &str, alias: &str, ids: &[&st
             description: None,
             device: Some(device.clone()),
             runs_on: Some("remote-session".into()),
+            nickname: None,
         })
         .collect()
 }

@@ -3,6 +3,7 @@
 // screenshotted before the daemon Mesh RPCs land.
 
 import type {
+  AgentCommand,
   DaemonIdentity,
   DaemonSettingsInfo,
   DeviceInfo,
@@ -307,6 +308,7 @@ export const DEMO_REMOTE_MODELS: ModelInfo[] = [
     transport: "remote",
     displayName: "Qwen 3.5 9B Heretic",
     agentAlias: "Qwen9B",
+    nickname: "Qwen 9B",
     contextWindow: 131_072,
     maxOutputTokens: 8_192,
     supportsReasoning: true,
@@ -423,6 +425,20 @@ export const DEMO_ACTIVE_SESSION: SessionDetail = {
       mentions: [{ agent: "Qwen27B", provider: "remote:dev-coi-sim:ollama", model: "hf.co/mradermacher/Qwen3.8-27B-heretic-ara-GGUF:Q4_K_M" }],
       timestamp: "2026-12-07T15:01:10Z",
     },
+    {
+      id: "m-demo-2",
+      text: '@model:"claude-code/opus" @model:"remote:dev-coi-sim:ollama/teapilot/hf.co-mradermacher-qwen3.5-9b-heretic-gguf:Q4_K_M" review the retry path, then ask @Gemini for a second opinion.',
+      mentions: [
+        { agent: "ClaudeCode", provider: "claude-code", model: "opus" },
+        {
+          agent: "Qwen9B",
+          provider: "remote:dev-coi-sim:ollama",
+          model: "teapilot/hf.co-mradermacher-qwen3.5-9b-heretic-gguf:Q4_K_M",
+          reasoning: "medium",
+        },
+      ],
+      timestamp: "2026-12-07T15:02:10Z",
+    },
   ],
   sections: [
     {
@@ -440,6 +456,16 @@ export const DEMO_ACTIVE_SESSION: SessionDetail = {
       },
       createdAt: "2026-12-07T15:01:14Z",
       updatedAt: "2026-12-07T15:01:28Z",
+    },
+    {
+      id: "response-00002",
+      path: "~/.chat/local-mesh-ui/response-00002.md",
+      displayPath: "~/.chat/local-mesh-ui/response-00002.md",
+      content: "The retry path backs off correctly; the only gap is the missing jitter on the third attempt.",
+      pinned: false,
+      author: { agent: "ClaudeCode", provider: "claude-code", model: "opus", label: "Opus" },
+      createdAt: "2026-12-07T15:02:20Z",
+      updatedAt: "2026-12-07T15:02:31Z",
     },
   ],
   tools: [],
@@ -551,6 +577,25 @@ export const DEMO_MCP_SERVERS: McpServerInfo[] = [
 ];
 
 /** Opening a demo session: the full demo transcript for the local one, an empty one for the rest. */
+/** Claude Code's own commands and skills, as `agentCommands.list` reports them. */
+export const DEMO_AGENT_COMMANDS: Record<string, AgentCommand[]> = {
+  "claude-code": [
+    { name: "review", description: "Review a pull request", argumentHint: "[pr]" },
+    { name: "init", description: "Initialize a CLAUDE.md file with codebase documentation" },
+    { name: "security-review", description: "Complete a security review of the pending changes" },
+    { name: "pr-comments", description: "Get comments from a GitHub pull request" },
+    { name: "compact", description: "Clear history but keep a summary in context", argumentHint: "[instructions]" },
+    { name: "simplify", description: "Review changed code for reuse, quality and efficiency" },
+    { name: "loop", description: "Run a prompt on a recurring interval", argumentHint: "[interval] [prompt]" },
+    { name: "schedule", description: "Create or run scheduled cloud agents" },
+    { name: "code-review", description: "Review the current diff for correctness bugs", argumentHint: "[level] [target]" },
+    { name: "statusline", description: "Set up the status line" },
+  ],
+};
+
+/** The prompt suggestion the demo shows when the daemon sends none. */
+export const DEMO_PROMPT_SUGGESTION = "Add jitter to the third retry and rerun the benchmark";
+
 export function demoSessionDetail(id: string): SessionDetail | null {
   if (id === DEMO_ACTIVE_SESSION.id) return DEMO_ACTIVE_SESSION;
   const summary = DEMO_SESSIONS.find((s) => s.id === id);
