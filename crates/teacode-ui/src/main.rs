@@ -24,17 +24,127 @@ mod util;
 mod visual;
 mod widgets;
 
-use gpui::{point, px, size, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions};
+mod daemon_supervisor;
+mod tray;
+mod ui_prefs;
 
-use crate::app::TeaCodeApp;
+use std::path::PathBuf;
+
+use gpui::{
+    point, px, size, App, AppContext, Bounds, Global, QuitMode, TitlebarOptions, WindowBounds,
+    WindowHandle, WindowOptions,
+};
+
+use crate::app::{AppCommand, TeaCodeApp};
+use crate::daemon_supervisor::DaemonSupervisor;
+use crate::ui_prefs::{UiPrefs, BACKGROUND_FLAG};
+
+/// Desktop-shell state: the one main window, the prefs, and the daemon we may have started.
+pub struct Shell {
+    pub daemon_url: String,
+    pub prefs: UiPrefs,
+    prefs_path: Option<PathBuf>,
+    /// Started with `--background` (e.g. at sign-in): the tray is the app.
+    started_background: bool,
+    window: Option<WindowHandle<TeaCodeApp>>,
+    automation_started: bool,
+    supervisor: DaemonSupervisor,
+}
+
+impl Global for Shell {}
+
+impl Shell {
+    /// The tray is shown only for people who opted in (or started teacode in the background).
+    pub fn tray_wanted(&self) -> bool {
+        self.started_background || self.prefs.run_in_background || self.prefs.launch_at_startup
+    }
+
+    /// True once a daemon this process started has exited on its own.
+    pub fn daemon_exited(&mut self) -> bool {
+        self.supervisor.exited()
+    }
+}
 
 fn main() {
     let daemon_url =
         std::env::var("TEACODE_URL").unwrap_or_else(|_| "ws://127.0.0.1:4789".to_string());
+    let started_background = std::env::args().skip(1).any(|a| a == BACKGROUND_FLAG);
+
+    let prefs_path = UiPrefs::default_path();
+    let prefs = prefs_path.as_deref().map(UiPrefs::load).unwrap_or_default();
+    // Keep the OS autostart entry in step with the pref (and with where this exe lives now).
+    if let Err(err) = ui_prefs::reconcile_startup(prefs.launch_at_startup) {
+        eprintln!("[startup] could not update launch at startup: {err}");
+    }
+    let supervisor = DaemonSupervisor::ensure(&daemon_url);
 
     gpui::application().with_assets(icons::Assets).run(move |cx| {
-        let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
-        let window = cx.open_window(
+        // Closing the last window quits unless the tray keeps teacode alive (see on_window_closed).
+        cx.set_quit_mode(QuitMode::Explicit);
+        cx.set_global(Shell {
+            daemon_url,
+            prefs,
+            prefs_path,
+            started_background,
+            window: None,
+            automation_started: false,
+            supervisor,
+        });
+        cx.on_window_closed(|cx, closed| {
+            let shell = cx.global_mut::<Shell>();
+            if shell.window.is_some_and(|w| w.window_id() == closed) {
+                shell.window = None;
+            }
+            if cx.windows().is_empty() && !tray::is_active(cx) {
+                cx.quit();
+            }
+        })
+        .detach();
+        cx.on_app_quit(|cx| {
+            // Quit stops the daemon only if we started it.
+            cx.global_mut::<Shell>().supervisor.stop();
+            async {}
+        })
+        .detach();
+
+        theme::sync_reduce_motion(cx);
+        cx.spawn(async move |cx| loop {
+            cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
+            cx.update(theme::sync_reduce_motion);
+        })
+        .detach();
+
+        tray::sync(cx);
+        // `--background` starts with no window, unless there's no tray to come back from.
+        if !started_background || !tray::is_active(cx) {
+            show_main_window(cx);
+        }
+    });
+}
+
+/// Brings the main window up: unhides it if it was hidden to the tray, else creates it.
+pub fn show_main_window(cx: &mut App) -> Option<WindowHandle<TeaCodeApp>> {
+    if let Some(handle) = cx.global::<Shell>().window {
+        let shown = handle
+            .update(cx, |_, window, _| {
+                #[cfg(target_os = "windows")]
+                win32_window::show(window);
+                window.activate_window();
+            })
+            .is_ok();
+        if shown {
+            return Some(handle);
+        }
+        cx.global_mut::<Shell>().window = None;
+    }
+    open_main_window(cx)
+}
+
+fn open_main_window(cx: &mut App) -> Option<WindowHandle<TeaCodeApp>> {
+    let daemon_url = cx.global::<Shell>().daemon_url.clone();
+    let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
+    let window = cx
+        .open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 // teacode draws its own title bar (tabs, status, window controls).
@@ -49,18 +159,90 @@ fn main() {
             move |window, cx| {
                 #[cfg(target_os = "windows")]
                 apply_window_icon(window);
+                window.on_window_should_close(cx, |window, cx| {
+                    if !hide_on_close(cx) {
+                        return true;
+                    }
+                    #[cfg(target_os = "windows")]
+                    win32_window::hide(window);
+                    #[cfg(not(target_os = "windows"))]
+                    let _ = window;
+                    false
+                });
                 cx.new(|cx| TeaCodeApp::new(daemon_url.clone(), cx))
             },
         )
-        .expect("failed to open teacode window");
-        theme::sync_reduce_motion(cx);
-        cx.spawn(async move |cx| loop {
-            cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
-            cx.update(theme::sync_reduce_motion);
-        })
-        .detach();
+        .map_err(|err| eprintln!("failed to open teacode window: {err}"))
+        .ok()?;
+    let shell = cx.global_mut::<Shell>();
+    shell.window = Some(window);
+    if !std::mem::replace(&mut shell.automation_started, true) {
         automation::spawn_if_requested(window.into(), cx);
-    });
+    }
+    Some(window)
+}
+
+/// Closing the window hides it to the tray when "Run in background" is on, or when
+/// teacode was started in the background (closing then returns to where it began).
+fn hide_on_close(cx: &App) -> bool {
+    let shell = cx.global::<Shell>();
+    cfg!(target_os = "windows")
+        && tray::is_active(cx)
+        && (shell.prefs.run_in_background || shell.started_background)
+}
+
+/// Shows the window and hands the app a command (the tray's "Devices…", "MCP servers…").
+pub fn run_app_command(cx: &mut App, command: AppCommand) {
+    if let Some(handle) = show_main_window(cx) {
+        let _ = handle.update(cx, |app, _, cx| app.run_command(command, cx));
+    }
+}
+
+/// Changes the shell prefs and saves them to `ui.json`.
+pub fn update_prefs(cx: &mut App, change: impl FnOnce(&mut UiPrefs)) {
+    let shell = cx.global_mut::<Shell>();
+    change(&mut shell.prefs);
+    if let Some(path) = shell.prefs_path.as_deref() {
+        if let Err(err) = shell.prefs.save(path) {
+            eprintln!("[prefs] could not save {}: {err}", path.display());
+        }
+    }
+}
+
+/// Hiding to the tray: the HWND is hidden, not destroyed, so the app keeps its state.
+#[cfg(target_os = "windows")]
+mod win32_window {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsIconic, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW,
+    };
+
+    fn hwnd(window: &gpui::Window) -> Option<HWND> {
+        let handle = HasWindowHandle::window_handle(window).ok()?;
+        let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+            return None;
+        };
+        Some(HWND(win32.hwnd.get() as *mut core::ffi::c_void))
+    }
+
+    pub fn hide(window: &gpui::Window) {
+        if let Some(hwnd) = hwnd(window) {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+
+    pub fn show(window: &gpui::Window) {
+        if let Some(hwnd) = hwnd(window) {
+            unsafe {
+                let cmd = if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW };
+                let _ = ShowWindow(hwnd, cmd);
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+    }
 }
 
 /// Loads icon resource ID 1 (embedded from `assets/icon/teacode.ico` by `build.rs`)

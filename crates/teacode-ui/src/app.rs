@@ -766,6 +766,31 @@ struct SessionLiveState {
     awaiting_reply: bool,
 }
 
+/// Sheets the desktop shell (the tray) can open from outside the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sheet {
+    Devices,
+    Mcp,
+}
+
+/// Commands the desktop shell (`tray.rs`, `main.rs`) sends into the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppCommand {
+    OpenSheet(Sheet),
+}
+
+impl TeaCodeApp {
+    /// The shell's hook into the app: the window is already shown when this runs.
+    pub fn run_command(&mut self, command: AppCommand, cx: &mut Context<Self>) {
+        match command {
+            AppCommand::OpenSheet(Sheet::Devices) => self.open_devices_sheet(cx),
+            // TODO(mesh-ui): open the MCP sheet once it lands (`SlashCommandAction::Mcp`).
+            // Until then the tray's "MCP servers…" just brings the window up.
+            AppCommand::OpenSheet(Sheet::Mcp) => {}
+        }
+    }
+}
+
 pub struct TeaCodeApp {
     pub(crate) client: DaemonClient,
     connected: bool,
