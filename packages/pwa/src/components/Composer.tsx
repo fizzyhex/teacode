@@ -22,6 +22,7 @@ import {
   reasoningLabel,
   reasoningLevels,
   searchPickerEntries,
+  SLASH_COMMANDS,
   stripSlashQuery,
   uniqueAliases,
   usableModels,
@@ -87,6 +88,33 @@ import { SendButton } from "./SendButton.tsx";
 import { ContextRing } from "./ContextRing.tsx";
 import { parseCompactCommand, runCompaction } from "../state/context.ts";
 import { useDismiss } from "./useDismiss.ts";
+// Model pills, vendor slash commands, ghost text, shift-click (composer stream).
+import {
+  modelLabel,
+  parseModelHandle,
+  pillDeleteRange,
+  pillLabel,
+  reconcilePills,
+  toCanonical,
+} from "@teacode/protocol/mentions";
+import type { AgentCommand } from "../lib/protocol.ts";
+import { commandInsert, commandProvider, filterAgentCommands } from "../lib/agent-commands.ts";
+import { acceptGhost, ghostVisible } from "../lib/ghost.ts";
+import {
+  handleFor,
+  highlightAliases,
+  keepMenuOpen,
+  leadingMentions as leadingMentionsOf,
+  leadingPillsEnd,
+  pillRanges,
+  PillHistory,
+  settleSelection,
+  spliceText,
+  togglePill,
+  type Pill,
+} from "../lib/pills.ts";
+import { agentCatalogs, openModelProfile } from "../state/composer.ts";
+import { pillAtPoint, pointerTypeOf, usePromptSuggestion } from "./composer-extras.ts";
 
 interface PendingAttachment {
   id: string;
@@ -100,6 +128,7 @@ interface PendingAttachment {
 
 type PickerRow =
   | { kind: "slash"; command: SlashCommand }
+  | { kind: "agentCmd"; command: AgentCommand }
   | { kind: "model"; entry: PickerEntry; isSubRow: boolean; child?: boolean; groupKey?: string | null }
   | { kind: "agent"; group: AgentGroup }
   | { kind: "file"; hit: FileSearchHit }
@@ -183,34 +212,52 @@ export function Composer() {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const pickerListRef = useRef<HTMLDivElement | null>(null);
   const pendingCaret = useRef<number | null>(null);
+  const caretBeforeKey = useRef<number | null>(null);
   const activeAtStartRef = useRef<number | null>(null);
   const searchSeq = useRef(0);
+
+  // --- Model pills: the textarea holds labels (`@Opus 5.5`), `pills` the handles behind them.
+  const [pills, setPillsState] = useState<Pill[]>([]);
+  const pillsRef = useRef<Pill[]>([]);
+  const setPills = (p: Pill[]) => {
+    pillsRef.current = p;
+    setPillsState(p);
+  };
+  const pillHistory = useRef(new PillHistory());
+  const [composing, setComposing] = useState(false);
+  /** Where shift-click left a fresh `@` / `$` to keep its picker open (removed if the picker closes on it). */
+  const multiAddAt = useRef<number | null>(null);
+  const lastPointerType = useRef<string | undefined>(undefined);
+  const suggestion = usePromptSuggestion(activeSession.value?.id);
+  // ---
 
   const allModels = models.value;
   const sessionCwd = activeSession.value?.cwd;
   const macroList = macros.value;
 
-  // Chips (`@agent`, `@file`, `$macro`, `[image #1]`) and live markdown, drawn
-  // behind the textarea by the mirror.
-  const chips = useMemo(
-    () =>
-      chipRangesFromParts(
-        tokenizeUserText(draft, {
-          aliases: uniqueAliases(usableModels(allModels)),
-          files: fileRefs,
-          macroNames: macroList.flatMap((m) => [m.name, ...m.aliases]),
-          mediaNames: attachments.map((a) => a.name),
-        }),
-      ),
-    [draft, allModels, fileRefs, macroList, attachments],
-  );
+  // Chips (`@agent`, `@file`, `$macro`, `[image #1]`), model pills and live
+  // markdown, drawn behind the textarea by the mirror.
+  const chips = useMemo(() => {
+    const pillChips = pillRanges(draft, pills, allModels);
+    const rest = chipRangesFromParts(
+      tokenizeUserText(draft, {
+        aliases: highlightAliases(allModels),
+        files: fileRefs,
+        macroNames: macroList.flatMap((m) => [m.name, ...m.aliases]),
+        mediaNames: attachments.map((a) => a.name),
+      }),
+    ).filter((c) => !pills.some((p) => c.start < p.end && p.start < c.end));
+    return [...pillChips, ...rest].sort((a, b) => a.start - b.start);
+  }, [draft, pills, allModels, fileRefs, macroList, attachments]);
   const mirror = useMemo(() => mirrorLines(draft, chips), [draft, chips]);
 
   // What the caret is in the middle of typing: `/…` (at start), `@…`, or `$…`.
   const slashQ = activeSlashQuery(draft, cursor);
-  const mentionQ = slashQ
+  const rawMentionQ = slashQ
     ? null
     : activeMentionQueryForModels(draft, cursor, allModels, activeAtStartRef.current);
+  // A pill's own `@` never opens the picker.
+  const mentionQ = rawMentionQ && pills.some((p) => p.start === rawMentionQ.start) ? null : rawMentionQ;
   const macroQ = slashQ || mentionQ ? null : activeMacroQuery(draft, cursor);
 
   const active: (ActiveQuery & { kind: "slash" | "mention" | "macro" }) | null =
@@ -224,12 +271,29 @@ export function Composer() {
 
   activeAtStartRef.current = active?.kind === "mention" ? active.start : null;
 
+  // The model chip: the pills and `@agent`s the message starts with (one further
+  // in is only named, the current agent still answers), else the chip's pick,
+  // else the session's agent.
+  const resolveLegacy = (alias: string) => mentionsFromText(`@${alias}`, allModels, overrides)[0] ?? null;
+  const leadingMentions = leadingMentionsOf({ text: draft, pills }, allModels, overrides, resolveLegacy);
+  const fallback = usableModels(allModels)[0];
+  const target: Mention | null =
+    leadingMentions[0] ?? choice ?? sessionAgent.value ?? (fallback ? mentionFor(fallback) : null);
+  const targetModel = modelForMention(allModels, target);
+
   // Build rows for the active picker.
   let rows: PickerRow[] = [];
   if (active?.kind === "slash") {
-    rows = filterSlashCommands(active.query, isOwner.value, canChat.value, undefined, canDrive.value).map(
-      (command): PickerRow => ({ kind: "slash", command }),
-    );
+    const own = filterSlashCommands(active.query, isOwner.value, canChat.value, undefined, canDrive.value);
+    rows = own.map((command): PickerRow => ({ kind: "slash", command }));
+    // Then the vendor agent's own commands (teacode's names win).
+    const provider = commandProvider(targetModel, agentCatalogs.value);
+    if (provider) {
+      const taken = SLASH_COMMANDS.map((c) => c.name);
+      for (const command of filterAgentCommands(agentCatalogs.value[provider]!, active.query, taken)) {
+        rows.push({ kind: "agentCmd", command });
+      }
+    }
   } else if (active?.kind === "macro") {
     rows = macroMatches(macros.value, active.query).map((macro): PickerRow => ({ kind: "macro", macro }));
   } else if (active?.kind === "mention") {
@@ -276,7 +340,9 @@ export function Composer() {
   const mentionQuery = active?.kind === "mention" ? active.query : null;
 
   useDismiss(plusRef, menuOpen, () => setMenuOpen(false));
-  useDismiss(wrapRef, pickerOpen, () => setDismissedAt(active?.start ?? null));
+  useDismiss(wrapRef, pickerOpen, () => {
+    if (!dropMultiAddTrigger()) setDismissedAt(active?.start ?? null);
+  });
 
   // Files for `@`, from the session's working folder (skip when query contains spaces, which are model+tier searches).
   useEffect(() => {
@@ -331,7 +397,8 @@ export function Composer() {
       pendingCaret.current = null;
     }
     syncMirror();
-  }, [draft]);
+    // A suggestion shown as ghost text sizes the box too.
+  }, [draft, suggestion]);
 
   // Newlines and Backspace arrive as `beforeinput` from hardware and touch
   // keyboards alike (Android often sends no usable keydown for either).
@@ -355,23 +422,68 @@ export function Composer() {
   }
 
   const busy = isCurrentTurnActive.value;
+  const ghostOn = ghostVisible(draft, suggestion, composing, pickerOpen);
   const canSend = (draft.trim().length > 0 || attachments.length > 0) && !sending;
 
-  // The model chip: the first `@agent` the message starts with (an `@agent` further in is only
-  // named, the current agent still answers), else the chip's pick, else the session's agent.
-  const leadingMentions = leadingMentionsFromText(draft, allModels, overrides);
-  const fallback = usableModels(allModels)[0];
-  const target: Mention | null =
-    leadingMentions[0] ?? choice ?? sessionAgent.value ?? (fallback ? mentionFor(fallback) : null);
-  const targetModel = modelForMention(allModels, target);
   const targetReasoning = targetModel?.supportsReasoning
     ? clampReasoning(targetModel, target?.reasoning)
     : undefined;
-  const chipName = targetModel?.displayName ?? target?.agent;
+  const chipName = targetModel ? modelLabel(targetModel) : target?.agent;
 
-  const syncCaret = () => {
+  /** Keeps the caret out of pills (`from`: where it was, so arrows go on past). */
+  const syncCaret = (from?: number) => {
     const el = textareaRef.current;
-    if (el) setCursor(el.selectionStart ?? el.value.length);
+    if (!el) return;
+    const s = el.selectionStart ?? el.value.length;
+    const e = el.selectionEnd ?? s;
+    const settled = settleSelection(pillsRef.current, s, e, from);
+    if (settled.start !== s || settled.end !== e) el.setSelectionRange(settled.start, settled.end);
+    setCursor(settled.end);
+  };
+
+  /** Applies a text change to the draft and its pills together; the caret lands at `caret`. */
+  const editDraft = (start: number, end: number, insert: string, caret: number) => {
+    const next = spliceText({ text: draft, pills }, start, end, insert);
+    setPills(next.pills);
+    pillHistory.current.record(next);
+    setDraftAndCaret(next.text, caret);
+  };
+
+  /** Replaces the active `@query` with a pill for `model` (toggles it with Shift, keeping the picker open). */
+  const insertModelPill = (m: ModelInfo, reasoning: ReasoningLevel | null, start: number, end: number, keepOpen: boolean) => {
+    const handle = handleFor(m, reasoning);
+    let next = togglePill({ text: draft, pills }, start, end, handle, pillLabel(m), keepOpen);
+    let caret = next.cursor;
+    if (keepOpen) {
+      // A fresh `@` after it keeps the picker open with an empty query.
+      const at = next.cursor;
+      const pad = at > 0 && !/\s/.test(next.text[at - 1]!) ? " " : "";
+      const t = next.text.slice(0, at) + pad + "@" + next.text.slice(at);
+      const shift = pad.length + 1;
+      next = {
+        ...next,
+        text: t,
+        pills: next.pills.map((p) => (p.start >= at ? { ...p, start: p.start + shift, end: p.end + shift } : p)),
+      };
+      caret = at + shift;
+      multiAddAt.current = caret - 1;
+    } else {
+      multiAddAt.current = null;
+    }
+    setPills(next.pills);
+    pillHistory.current.record(next);
+    activeAtStartRef.current = null;
+    setDismissedAt(null);
+    setDraftAndCaret(next.text, caret);
+  };
+
+  /** The picker closed: drop a lone `@` / `$` shift-click left behind. */
+  const dropMultiAddTrigger = () => {
+    const at = multiAddAt.current;
+    multiAddAt.current = null;
+    if (at === null || !active || active.start !== at || active.query !== "") return false;
+    editDraft(at, at + 1, "", at);
+    return true;
   };
 
   /**
@@ -406,7 +518,15 @@ export function Composer() {
     const s = el.selectionStart ?? 0;
     const end = el.selectionEnd ?? s;
     let edit: Edit | null = null;
-    if (e.inputType === "insertLineBreak" || e.inputType === "insertParagraph") {
+    // Backspace or Delete at a pill's edge takes the whole pill.
+    const forward = e.inputType === "deleteContentForward";
+    const pillCut =
+      s === end && (forward || e.inputType === "deleteContentBackward")
+        ? pillDeleteRange(pillsRef.current, s, forward)
+        : null;
+    if (pillCut) {
+      edit = { start: pillCut.start, end: pillCut.end, text: "", selStart: pillCut.start, selEnd: pillCut.start };
+    } else if (e.inputType === "insertLineBreak" || e.inputType === "insertParagraph") {
       edit = newlineEdit(el.value, s, end);
     } else if (e.inputType === "deleteContentBackward") {
       edit = backspaceEdit(el.value, s, end);
@@ -422,16 +542,25 @@ export function Composer() {
     setCursor(caret);
   };
 
-  const choose = (row: PickerRow) => {
+  const choose = (row: PickerRow, keepOpen = false) => {
     if (!active) return;
-    if (row.kind === "slash") {
-      const stripped = stripSlashQuery(draft, active.start, active.end);
+    if (row.kind === "agentCmd") {
+      // `/name ` for the agent itself; the rest of the line stays.
+      const ins = commandInsert(row.command);
+      const restStart = draft[active.end] === " " ? active.end + 1 : active.end;
       setDismissedAt(null);
-      setDraftAndCaret(stripped.text, stripped.cursor);
+      editDraft(0, restStart, ins.text, ins.cursor);
+      return;
+    }
+    if (row.kind === "slash") {
+      const stripEnd = draft[active.end] === " " ? active.end + 1 : active.end;
+      const stripped = spliceText({ text: draft, pills }, active.start, stripEnd, "");
+      setDismissedAt(null);
+      editDraft(active.start, stripEnd, "", active.start);
       if (row.command.action === "compact") {
         // Whatever else the draft says is the instructions.
         clearComposer();
-        void runCompaction(stripped.text);
+        void runCompaction(toCanonical(stripped.text, stripped.pills));
       } else if (row.command.action === "schedule") {
         setScheduleOpen(true);
       } else if (row.command.action === "devices") {
@@ -443,41 +572,36 @@ export function Composer() {
     }
     if (row.kind === "macro") {
       const next = insertToken(draft, active.start, active.end, `$${row.macro.name}`);
-      setDraftAndCaret(next.text, next.cursor);
+      const inserted = next.text.length - draft.length + (active.end - active.start);
+      if (keepOpen) {
+        // A fresh `$` keeps the picker open for the next one.
+        multiAddAt.current = next.cursor;
+        setDismissedAt(null);
+        editDraft(active.start, active.end, next.text.slice(active.start, active.start + inserted) + "$", next.cursor + 1);
+      } else {
+        multiAddAt.current = null;
+        editDraft(active.start, active.end, next.text.slice(active.start, active.start + inserted), next.cursor);
+      }
       return;
     }
     if (row.kind === "agent") {
       // Picking the agent itself picks its default model.
       const model = agentDefaultModel(row.group.models);
-      if (model) choose({ kind: "model", entry: { model, reasoning: null }, isSubRow: false });
+      if (model) choose({ kind: "model", entry: { model, reasoning: null }, isSubRow: false }, keepOpen);
       return;
     }
     if (row.kind === "model") {
       const { model: m, reasoning: pickedReasoning } = row.entry;
       if (runsOnPeer(m)) {
         // A vendor agent on a linked device runs there: offer "Run on" with it picked.
-        const stripped = stripSlashQuery(draft, active.start, active.end);
+        const stripEnd = draft[active.end] === " " ? active.end + 1 : active.end;
         activeAtStartRef.current = null;
-        setDraftAndCaret(stripped.text, stripped.cursor);
+        editDraft(active.start, stripEnd, "", active.start);
         openRunOnSheet(m.device.id);
         return;
       }
-      const label = nextMentionLabel(draft, active.start, active.end, allModels, m.agentAlias);
-      const key = label.toLowerCase();
-      const existing = overrides[key];
-      const effectiveReasoning = m.supportsReasoning
-        ? clampReasoning(
-            m,
-            pickedReasoning ??
-              (existing?.model === m.id ? existing.reasoning : undefined) ??
-              m.defaultReasoning,
-          )
-        : undefined;
-      setOverrides((o) => ({ ...o, [key]: mentionFor(m, effectiveReasoning) }));
       setExpandedModelKey(null);
-      activeAtStartRef.current = null;
-      const next = insertToken(draft, active.start, active.end, `@${label}`);
-      setDraftAndCaret(next.text, next.cursor);
+      insertModelPill(m, pickedReasoning, active.start, active.end, keepOpen);
       return;
     }
     const { hit } = row;
@@ -486,18 +610,41 @@ export function Composer() {
     if (!existing) setFileRefs((refs) => [...refs, { label, path: hit.absolutePath }]);
     activeAtStartRef.current = null;
     const next = insertToken(draft, active.start, active.end, `@${label}`);
-    setDraftAndCaret(next.text, next.cursor);
+    const inserted = next.text.length - draft.length + (active.end - active.start);
+    editDraft(active.start, active.end, next.text.slice(active.start, active.start + inserted), next.cursor);
   };
 
-  const pickModel = (model: ModelInfo, reasoning: ReasoningLevel | undefined, close: boolean) => {
+  const pickModel = (model: ModelInfo, reasoning: ReasoningLevel | undefined, close: boolean, multi = false) => {
     if (runsOnPeer(model)) {
       setModelSheetOpen(false);
       openRunOnSheet(model.device.id);
       return;
     }
+    const d = { text: draft, pills };
+    const leadEnd = leadingPillsEnd(d);
+    if (multi) {
+      // Shift+click: another pill up front (or that one off again); the sheet stays.
+      const at = leadEnd;
+      const next = togglePill(d, at, at, handleFor(model), pillLabel(model), true);
+      setPills(next.pills);
+      pillHistory.current.record(next);
+      setDraftAndCaret(next.text, next.removed ? Math.min(next.cursor, next.text.length) : next.text.length);
+      return;
+    }
+    const firstPill = leadEnd > 0 ? pills.find((p) => p.start === d.text.search(/\S/)) : undefined;
     const mention = mentionFor(model, reasoning);
     const first = leadingMentionTokens(draft, uniqueAliases(usableModels(allModels)))[0];
-    if (first) {
+    if (firstPill) {
+      // The message starts with a pill: it now names this model.
+      const shown = `@${pillLabel(model)}`;
+      const next = spliceText(d, firstPill.start, firstPill.end, shown);
+      const pillsAfter = [...next.pills, { start: firstPill.start, end: firstPill.start + shown.length, handle: handleFor(model, reasoning ?? null) }].sort(
+        (x, y) => x.start - y.start,
+      );
+      setPills(pillsAfter);
+      pillHistory.current.record({ text: next.text, pills: pillsAfter });
+      setDraft(next.text);
+    } else if (first) {
       // The text already names an agent: change who that is (preserving any ` #N` suffix).
       const base = baseAlias(first.alias);
       const suffix = first.alias.slice(base.length);
@@ -507,8 +654,7 @@ export function Composer() {
           : `${model.agentAlias}${suffix}`;
       setOverrides((o) => ({ ...o, [newLabel.toLowerCase()]: mention }));
       if (newLabel.toLowerCase() !== first.alias.toLowerCase()) {
-        const text = `${draft.slice(0, first.start)}@${newLabel}${draft.slice(first.end)}`;
-        setDraft(text);
+        editDraft(first.start, first.end, `@${newLabel}`, cursor);
       }
     } else {
       setChoice(mention);
@@ -525,11 +671,19 @@ export function Composer() {
       originalFilename: a.originalFilename,
     }));
 
-  // Leading mentions answer (the chip's pick yields to them); otherwise the chip's pick answers
-  // and any `@agent` typed further in is only named.
+  // Leading pills and mentions answer (the chip's pick yields to them); otherwise the chip's
+  // pick answers and any `@agent` typed further in is only named. `text` is canonical:
+  // pills are handles there, so only hand-typed `@Alias`es count as typed.
   const outgoingMentions = (text: string): Mention[] => {
     const typed = mentionsFromText(text, allModels, overrides);
-    if (leadingMentionsFromText(text, allModels, overrides).length > 0 || !choice) return typed;
+    if (leadingMentions.length > 0) {
+      const lead = [...leadingMentions];
+      for (const m of typed) {
+        if (!lead.some((x) => x.agent.toLowerCase() === m.agent.toLowerCase() && x.model === m.model)) lead.push(m);
+      }
+      return lead;
+    }
+    if (!choice) return typed;
     return [choice, ...typed.filter((m) => m.agent.toLowerCase() !== choice.agent.toLowerCase())];
   };
 
@@ -538,11 +692,16 @@ export function Composer() {
     files: presentFiles(text, fileRefs),
   });
 
+  /** What is sent and saved: each pill back to its handle. */
+  const canonicalDraft = () => toCanonical(draft, pills).trim();
+
   const clearComposer = () => {
     for (const a of attachments) {
       if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
     }
     setDraft("");
+    setPills([]);
+    multiAddAt.current = null;
     setCursor(0);
     setAttachments([]);
     setOverrides({});
@@ -562,7 +721,7 @@ export function Composer() {
     }
     setSending(true);
     try {
-      const text = draft.trim();
+      const text = canonicalDraft();
       await sendChatMessage({ text, attachments: toAttachmentInputs(), ...outgoing(text), ...opts });
       clearComposer();
     } catch {
@@ -573,7 +732,8 @@ export function Composer() {
   };
 
   const handleScheduleConfirm = async (trigger: ScheduleTrigger, modalText?: string) => {
-    const text = (modalText ?? draft).trim();
+    // The modal edits plain text: unchanged, it keeps the draft's pills.
+    const text = modalText !== undefined && modalText.trim() !== draft.trim() ? modalText.trim() : canonicalDraft();
     if (!text && attachments.length === 0) return;
     await sendChatMessage({
       text,
@@ -642,10 +802,29 @@ export function Composer() {
       if (edit) applyEdit(edit);
       return;
     }
+    // Tab or Right takes the agent's suggestion into an empty composer (never sends it).
+    const ghost = acceptGhost(el.value, suggestion, e.key, composing || e.isComposing, pickerOpen);
+    if (ghost !== null && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      setDraftAndCaret(ghost, ghost.length);
+      return;
+    }
+    // Arrows step over a pill in one go.
+    if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey && selStart === selEnd && !pickerOpen) {
+      const right = e.key === "ArrowRight";
+      const p = pillsRef.current.find((x) => (right ? x.start === selStart : x.end === selStart));
+      if (p) {
+        e.preventDefault();
+        const ix = right ? p.end : p.start;
+        el.setSelectionRange(ix, ix);
+        setCursor(ix);
+        return;
+      }
+    }
     if (pickerOpen) {
       if (e.key === "Escape") {
         e.preventDefault();
-        setDismissedAt(active?.start ?? null);
+        if (!dropMultiAddTrigger()) setDismissedAt(active?.start ?? null);
         return;
       }
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
@@ -707,7 +886,12 @@ export function Composer() {
   };
 
   // Tapping a row must not take focus from the text box (that would drop the keyboard).
-  const keepFocus = (e: Event) => e.preventDefault();
+  const keepFocus = (e: Event) => {
+    lastPointerType.current = pointerTypeOf(e);
+    e.preventDefault();
+  };
+  /** Shift+click acts and keeps the picker open (not for touch). */
+  const keep = (e: MouseEvent) => keepMenuOpen(e.shiftKey, pointerTypeOf(e) ?? lastPointerType.current);
 
   const groupMentionByProvider = active?.kind === "mention" && active.query.trim() === "";
 
@@ -734,6 +918,30 @@ export function Composer() {
           <span class="picker-cmd-copy">
             <span class="picker-cmd-name">/{cmd.name}</span>
             <span class="picker-sub">{cmd.description}</span>
+          </span>
+        </button>
+      );
+    }
+
+    if (row.kind === "agentCmd") {
+      const cmd = row.command;
+      return (
+        <button
+          key={`acmd-${cmd.name}`}
+          type="button"
+          role="option"
+          aria-selected={isActive}
+          class={`${cls} picker-cmd-row picker-agent-cmd-row`}
+          onPointerDown={keepFocus}
+          onClick={() => choose(row)}
+        >
+          {targetModel && <ProviderLogo provider={targetModel.provider} size="xs" class="picker-cmd-logo" />}
+          <span class="picker-cmd-copy">
+            <span class="picker-cmd-name">
+              /{cmd.name}
+              {cmd.argumentHint && <span class="picker-cmd-hint">{cmd.argumentHint}</span>}
+            </span>
+            {cmd.description && <span class="picker-sub">{cmd.description}</span>}
           </span>
         </button>
       );
@@ -774,7 +982,7 @@ export function Composer() {
             aria-selected={isActive}
             class={`${cls} picker-effort-subrow`}
             onPointerDown={keepFocus}
-            onClick={() => choose(row)}
+            onClick={(e) => choose(row, keep(e))}
           >
             <span class="picker-effort-branch" aria-hidden="true">↳</span>
             <span class={`effort-pill effort-pill-${reasoning}`}>{reasoningLabel(reasoning)}</span>
@@ -796,13 +1004,19 @@ export function Composer() {
           aria-selected={isActive}
           class={row.child ? `${cls} picker-model-row picker-row-child` : `${cls} picker-model-row`}
           onPointerDown={keepFocus}
-          onClick={() => choose(row)}
+          onClick={(e) => choose(row, keep(e))}
         >
           <ProviderLogo provider={m.provider} size="sm" />
           <span class="picker-model-copy">
-            <span class="picker-model-name">{m.displayName}</span>
+            <span class="picker-model-name">
+              {modelLabel(m)}
+              {m.nickname?.trim() && <span class="picker-model-realname">{m.displayName}</span>}
+            </span>
             <span class="picker-sub">{modelRowSubtitle(m, row.child)}</span>
           </span>
+          {pills.some((p) => p.handle === handleFor(m, reasoning)) && (
+            <Icon name="check" class="icon-xs picker-pilled" aria-label="In the message" />
+          )}
           {badgeLevel && (
             canExpandInline ? (
               <button
@@ -861,7 +1075,7 @@ export function Composer() {
         aria-selected={isActive}
         class={isSkill && !enabled ? `${cls} picker-macro-off` : cls}
         onPointerDown={keepFocus}
-        onClick={() => choose(row)}
+        onClick={(e) => choose(row, keep(e))}
       >
         <Icon name={isSkill ? "book-open" : "sparkle"} class="icon-sm picker-macro-icon" />
         <span class="picker-macro-copy">
@@ -997,6 +1211,9 @@ export function Composer() {
                     {row.kind === "file" && ix === modelRowCount && (
                       <div class="picker-heading">Files</div>
                     )}
+                    {row.kind === "agentCmd" && rows[ix - 1]?.kind !== "agentCmd" && targetModel && (
+                      <div class="picker-heading">{providerLabel(targetModel.provider)}</div>
+                    )}
                     {renderRow(row, ix)}
                   </Fragment>
                 );
@@ -1009,13 +1226,25 @@ export function Composer() {
           <ComposerMirror lines={mirror} mirrorRef={mirrorRef} />
           <textarea
             ref={textareaRef}
-            class="composer-input"
+            class={ghostOn ? "composer-input composer-input-ghost" : "composer-input"}
             rows={1}
             value={draft}
             onInput={(e) => {
               const el = e.target as HTMLTextAreaElement;
-              setDraft(el.value);
-              setCursor(el.selectionStart ?? el.value.length);
+              // Keep pills atomic (a cut pill goes whole); undo and redo bring theirs back.
+              const kind = (e as InputEvent).inputType;
+              const restored =
+                kind === "historyUndo" || kind === "historyRedo" ? pillHistory.current.lookup(el.value) : undefined;
+              const r = restored
+                ? { text: el.value, pills: restored, cursor: el.selectionStart ?? el.value.length }
+                : reconcilePills({ text: draft, pills: pillsRef.current }, el.value, el.selectionStart ?? undefined);
+              setPills(r.pills);
+              pillHistory.current.record(r);
+              if (r.text !== el.value) setDraftAndCaret(r.text, r.cursor);
+              else {
+                setDraft(el.value);
+                setCursor(el.selectionStart ?? el.value.length);
+              }
               if (
                 dismissedAt !== null &&
                 !el.value.startsWith("/") &&
@@ -1025,12 +1254,30 @@ export function Composer() {
                 setDismissedAt(null);
               }
             }}
-            onKeyDown={handleKeyDown}
-            onKeyUp={syncCaret}
-            onClick={syncCaret}
-            onSelect={syncCaret}
+            onKeyDown={(e) => {
+              caretBeforeKey.current = textareaRef.current?.selectionStart ?? null;
+              handleKeyDown(e);
+            }}
+            onKeyUp={() => syncCaret(caretBeforeKey.current ?? undefined)}
+            onClick={(e) => {
+              // A click on a pill opens its model's card; the caret goes to its edge.
+              const el = e.currentTarget as HTMLTextAreaElement;
+              const caret = el.selectionStart ?? 0;
+              const hit = el.selectionEnd === caret ? pillAtPoint(mirrorRef.current, pills, caret, e.clientX, e.clientY) : null;
+              syncCaret();
+              const h = hit ? parseModelHandle(hit.handle) : null;
+              if (h) openModelProfile(h, mirrorRef.current);
+            }}
+            onSelect={() => {
+              const el = textareaRef.current;
+              // A lone caret never rests in a pill; ranges settle on keyup and click.
+              if (el && el.selectionStart === el.selectionEnd) syncCaret(cursor);
+              else if (el) setCursor(el.selectionEnd ?? 0);
+            }}
+            onCompositionStart={() => setComposing(true)}
+            onCompositionEnd={() => setComposing(false)}
             onScroll={syncMirror}
-            placeholder={busy ? "Steer the agent…" : "Message…"}
+            placeholder={ghostOn ? suggestion! : busy ? "Steer the agent…" : "Message…"}
             aria-label="Message"
             enterkeyhint={isCoarsePointer() ? "enter" : "send"}
           />
@@ -1132,6 +1379,7 @@ export function Composer() {
         <ModelSheet
           current={targetModel}
           currentReasoning={targetReasoning}
+          pilled={pills.map((p) => p.handle)}
           onPick={pickModel}
           onClose={() => setModelSheetOpen(false)}
         />
