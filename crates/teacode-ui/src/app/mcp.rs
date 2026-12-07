@@ -123,7 +123,17 @@ impl TeaCodeApp {
         if mesh_demo::is_demo_mesh() {
             if self.mcp_ui.servers.is_empty() {
                 let local_name = self.local_device_name();
-                self.mcp_ui.servers = mesh_demo::demo_mcp_servers(&local_name);
+                let local_id = self.local_device_id().unwrap_or_default();
+                self.mcp_ui.servers = mesh_demo::demo_mcp_servers(&local_id, &local_name);
+            }
+            // The demo's servers were made before the daemon said who this device is.
+            let (demo_id, local) = (mesh_demo::demo_identity().device_id, self.local_device_id());
+            if let Some(local_id) = local.filter(|id| *id != demo_id) {
+                let local_name = self.local_device_name();
+                for srv in self.mcp_ui.servers.iter_mut().filter(|s| s.device.id == demo_id) {
+                    srv.device.id = local_id.clone();
+                    srv.device.name = local_name.clone();
+                }
             }
             self.mcp_ui.loading = false;
             self.mcp_ui.not_implemented = false;
@@ -145,8 +155,9 @@ impl TeaCodeApp {
     pub(super) fn refresh_mcp_servers(&mut self, refresh: bool, cx: &mut Context<Self>) {
         if mesh_demo::is_demo_mesh() {
             let local_name = self.local_device_name();
+            let local_id = self.local_device_id().unwrap_or_default();
             if self.mcp_ui.servers.is_empty() {
-                self.mcp_ui.servers = mesh_demo::demo_mcp_servers(&local_name);
+                self.mcp_ui.servers = mesh_demo::demo_mcp_servers(&local_id, &local_name);
             }
             self.mcp_ui.loading = false;
             cx.notify();
@@ -405,84 +416,46 @@ impl TeaCodeApp {
         let id_pfx = if live { "mcp" } else { "mcp-closing" };
         let local_id = self.local_device_id();
 
-        let header = div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(icon(Icon::Stack, scale::ICON_LG, colors::ACCENT_LEAF()))
-                    .child(
-                        div()
-                            .text_size(px(14.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(colors::TEXT_PRIMARY())
-                            .child("MCP Servers"),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .when(!snap.not_implemented, |d| {
-                        d.child(
-                            sheet_button(
-                                SharedString::from(format!("{id_pfx}-add-toggle")),
-                                Some(if snap.add_open { Icon::X } else { Icon::Plus }),
-                                if snap.add_open { "Cancel" } else { "Add server" },
-                                if snap.add_open {
-                                    ActionTone::Quiet
-                                } else {
-                                    ActionTone::Secondary
-                                },
-                                live,
-                            )
-                            .when(live, |d| {
-                                d.on_click(cx.listener(|this, _ev, _w, cx| {
-                                    this.mcp_ui.add_open = !this.mcp_ui.add_open;
-                                    this.mcp_ui.add_error = None;
-                                    cx.notify();
-                                }))
-                            }),
-                        )
-                        .child(
-                            row_icon_button(
-                                SharedString::from(format!("{id_pfx}-refresh")),
-                                Icon::ArrowClockwise,
-                                colors::TEXT_SECONDARY(),
-                                false,
-                            )
-                            .when(live, |d| {
-                                d.tooltip(tooltip("Refresh servers", None))
-                                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                                        this.refresh_mcp_servers(true, cx);
-                                    }))
-                            }),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("{id_pfx}-close")))
-                            .size(px(scale::CONTROL))
-                            .rounded(px(scale::RADIUS))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .when(live, |d| {
-                                d.cursor_pointer()
-                                    .hover(|s| s.bg(colors::BG_HOVER()))
-                                    .on_click(cx.listener(|this, _ev, _w, cx| this.close_mcp_sheet(cx)))
-                            })
-                            .child(icon(Icon::X, scale::ICON, colors::TEXT_SECONDARY())),
-                    ),
-            )
-            .into_any_element();
+        let actions: Vec<AnyElement> = if snap.not_implemented {
+            Vec::new()
+        } else {
+            vec![
+                sheet_button(
+                    SharedString::from(format!("{id_pfx}-add-toggle")),
+                    Some(if snap.add_open { Icon::X } else { Icon::Plus }),
+                    if snap.add_open { "Cancel" } else { "Add server" },
+                    if snap.add_open { ActionTone::Quiet } else { ActionTone::Secondary },
+                    live,
+                )
+                .when(live, |d| {
+                    d.on_click(cx.listener(|this, _ev, _w, cx| {
+                        this.mcp_ui.add_open = !this.mcp_ui.add_open;
+                        this.mcp_ui.add_error = None;
+                        cx.notify();
+                    }))
+                })
+                .into_any_element(),
+                row_icon_button(
+                    SharedString::from(format!("{id_pfx}-refresh")),
+                    Icon::ArrowClockwise,
+                    colors::TEXT_SECONDARY(),
+                    false,
+                )
+                .when(live, |d| {
+                    d.tooltip(tooltip("Refresh", None))
+                        .on_click(cx.listener(|this, _ev, _w, cx| this.refresh_mcp_servers(true, cx)))
+                })
+                .into_any_element(),
+            ]
+        };
+        let header = sheet_header_with(
+            id_pfx,
+            icon(Icon::Stack, scale::ICON_LG, colors::ACCENT_LEAF()).into_any_element(),
+            "MCP servers",
+            actions,
+            live,
+            cx.listener(|this, _ev, _w, cx| this.close_mcp_sheet(cx)),
+        );
 
         let add_form: Option<AnyElement> = snap.add_open.then(|| {
             let is_stdio = snap.add_transport == McpAddTransport::Stdio;
@@ -616,16 +589,11 @@ impl TeaCodeApp {
                     let dev_id_restart = srv.device.id.clone();
                     let srv_id_remove = srv.id.clone();
                     let key_expand = key.clone();
-                    let dot_color = status_color(srv.status);
-                    let dot: AnyElement = if srv.status == McpServerStatus::Connecting {
-                        pulse_dot(SharedString::from(format!("{id_pfx}-dot-{key}")), dot_color)
-                    } else {
-                        div()
-                            .flex_shrink_0()
-                            .size(px(7.0))
-                            .rounded_full()
-                            .bg(dot_color)
-                            .into_any_element()
+                    // Ready says nothing; only a server that isn't gets a word.
+                    let state_note: Option<(&'static str, Rgba)> = match srv.status {
+                        McpServerStatus::Connecting if srv.enabled => Some(("starting", status_color(srv.status))),
+                        McpServerStatus::Error => Some(("failed", status_color(srv.status))),
+                        _ => None,
                     };
                     let detail_line = srv
                         .command
@@ -669,7 +637,6 @@ impl TeaCodeApp {
                                 .flex()
                                 .items_center()
                                 .gap(px(9.0))
-                                .child(dot)
                                 .child(
                                     div()
                                         .flex_1()
@@ -699,7 +666,10 @@ impl TeaCodeApp {
                                                 .child(pill(
                                                     srv.source.clone(),
                                                     source_color(&srv.source),
-                                                )),
+                                                ))
+                                                .when_some(state_note, |d, (note, color)| {
+                                                    d.child(div().text_size(px(11.0)).text_color(color).child(note))
+                                                }),
                                         )
                                         .child(
                                             div()
@@ -947,9 +917,9 @@ impl TeaCodeApp {
                     .text_size(px(12.0))
                     .text_color(colors::TEXT_MUTED())
                     .child(if snap.loading {
-                        "Loading MCP servers…"
+                        "Loading…"
                     } else {
-                        "No MCP servers configured"
+                        "No MCP servers yet"
                     })
                     .into_any_element()
             } else {
