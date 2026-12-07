@@ -291,9 +291,10 @@ impl TeaCodeApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let row_key: SharedString = format!("u:{}", msg.id).into();
-        let can_send_now = self.can_manage_unread_message(msg);
+        let can_manage = self.can_manage_unread_message(msg);
+        let can_send_now = can_manage && msg.can_send_now();
         let is_own_unread = self.is_own_unread_message(msg);
-        let mode = if editing { BarMode::Hidden } else { self.bar_mode(&row_key, can_send_now || is_own_unread) };
+        let mode = if editing { BarMode::Hidden } else { self.bar_mode(&row_key, can_manage || is_own_unread) };
         if mode == BarMode::Hidden {
             return self.with_action_bar(row_key, Align::Right, mode, bubble, Vec::new(), cx);
         }
@@ -458,7 +459,7 @@ impl TeaCodeApp {
         let unread = msg.is_unread();
         let sent = clock_utc(&msg.timestamp);
         let read = msg.read_at.as_deref().map(clock_utc).filter(|s| !s.is_empty());
-        let (primary, secondary) = delivery_lines(unread, &sent, read.as_deref());
+        let (primary, secondary) = delivery_lines(unread, &sent, read.as_deref(), msg.no_follow_up);
         let st = &self.msg_actions;
         let open = st.ticks_pinned.as_deref() == Some(msg.id.as_str()) || st.ticks_hover.as_deref() == Some(msg.id.as_str());
         let color = if unread { colors::TEXT_MUTED() } else { tint(colors::ACCENT_LEAF(), 0.85) };
@@ -587,9 +588,24 @@ impl TeaCodeApp {
     }
 }
 
+/// The marker's tooltip and the popover's note for a message sent without follow-up.
+pub(crate) const NO_FOLLOW_UP_LABEL: &str = "Sent without follow-up";
+
 /// The popover's two lines: what happened last, then the step before it.
-fn delivery_lines(unread: bool, sent: &str, read: Option<&str>) -> (String, Option<String>) {
+/// A message sent without follow-up says what it waits for, and keeps saying
+/// how it was sent once read.
+pub(crate) fn delivery_lines(unread: bool, sent: &str, read: Option<&str>, no_follow_up: bool) -> (String, Option<String>) {
     let sent = (!sent.is_empty()).then_some(sent);
+    if no_follow_up {
+        let how = Some(match sent {
+            Some(s) => format!("{NO_FOLLOW_UP_LABEL} at {s}"),
+            None => NO_FOLLOW_UP_LABEL.to_string(),
+        });
+        if unread {
+            return ("Waiting for the next turn".into(), how);
+        }
+        return (read.or(sent).map_or_else(|| "Read".into(), |r| format!("Read {r}")), how);
+    }
     if unread {
         ("Unread".into(), sent.map(|s| format!("Delivered {s}")))
     } else {
@@ -671,10 +687,23 @@ mod tests {
 
     #[test]
     fn delivery_popover_lines() {
-        assert_eq!(delivery_lines(true, "10:22", None), ("Unread".into(), Some("Delivered 10:22".into())));
-        assert_eq!(delivery_lines(false, "10:18", Some("10:20")), ("Read 10:20".into(), Some("Sent 10:18".into())));
+        assert_eq!(delivery_lines(true, "10:22", None, false), ("Unread".into(), Some("Delivered 10:22".into())));
+        assert_eq!(delivery_lines(false, "10:18", Some("10:20"), false), ("Read 10:20".into(), Some("Sent 10:18".into())));
         // A message that started a turn was read when sent.
-        assert_eq!(delivery_lines(false, "10:18", None), ("Read 10:18".into(), None));
-        assert_eq!(delivery_lines(true, "", None), ("Unread".into(), None));
+        assert_eq!(delivery_lines(false, "10:18", None, false), ("Read 10:18".into(), None));
+        assert_eq!(delivery_lines(true, "", None, false), ("Unread".into(), None));
+    }
+
+    #[test]
+    fn delivery_lines_for_messages_sent_without_follow_up() {
+        assert_eq!(
+            delivery_lines(true, "10:18", None, true),
+            ("Waiting for the next turn".into(), Some("Sent without follow-up at 10:18".into()))
+        );
+        assert_eq!(
+            delivery_lines(false, "10:18", Some("10:20"), true),
+            ("Read 10:20".into(), Some("Sent without follow-up at 10:18".into()))
+        );
+        assert_eq!(delivery_lines(true, "", None, true), ("Waiting for the next turn".into(), Some("Sent without follow-up".into())));
     }
 }
