@@ -12,8 +12,23 @@
 //! connection) a few times a second, so nothing re-enters GPUI from a window
 //! procedure.
 
-#[cfg(not(target_os = "windows"))]
 use gpui::App;
+
+/// Turns "Run in background" on or off, saves it, and shows or hides the tray to match.
+pub fn set_run_in_background(cx: &mut App, on: bool) {
+    crate::update_prefs(cx, |p| p.run_in_background = on);
+    sync(cx);
+}
+
+/// Turns "Launch at startup" on or off: saves it, writes or removes the OS
+/// autostart entry, and shows or hides the tray to match.
+pub fn set_launch_at_startup(cx: &mut App, on: bool) {
+    crate::update_prefs(cx, |p| p.launch_at_startup = on);
+    if let Err(err) = crate::ui_prefs::reconcile_startup(on) {
+        eprintln!("[tray] could not update launch at startup: {err}");
+    }
+    sync(cx);
+}
 
 /// The status line for the menu and tooltip.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,17 +267,8 @@ mod imp {
             }
             Pick::Sheet(sheet) => crate::run_app_command(cx, AppCommand::OpenSheet(sheet)),
             Pick::Quit => cx.quit(),
-            Pick::RunInBackground(on) => {
-                crate::update_prefs(cx, |p| p.run_in_background = on);
-                sync(cx);
-            }
-            Pick::LaunchAtStartup(on) => {
-                crate::update_prefs(cx, |p| p.launch_at_startup = on);
-                if let Err(err) = crate::ui_prefs::reconcile_startup(on) {
-                    eprintln!("[tray] could not update launch at startup: {err}");
-                }
-                sync(cx);
-            }
+            Pick::RunInBackground(on) => super::set_run_in_background(cx, on),
+            Pick::LaunchAtStartup(on) => super::set_launch_at_startup(cx, on),
             Pick::Available(on) => {
                 if let Some(link) = cx.global::<TrayGlobal>().link.as_ref() {
                     link.client.call("tray.settings.set", "settings.set", json!({ "availableToDevices": on }));
