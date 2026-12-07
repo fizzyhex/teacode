@@ -403,9 +403,6 @@ pub struct SessionDetail {
     pub browsers: Vec<BrowserTabInfo>,
     #[serde(default)]
     pub schedules: Vec<ScheduleState>,
-    /// Deprecated phase-1 queue; removed by the scheduling change.
-    #[serde(default)]
-    pub queues: Vec<QueueState>,
     pub has_interrupted_work: bool,
 }
 
@@ -604,56 +601,6 @@ pub struct RemoteStatus {
     pub tailscale: TailscaleStatus,
     pub serve: RemoteServeStatus,
     pub share: RemoteShareStatus,
-}
-
-// ---- Deprecated phase-1 queue (removed by the scheduling change) ------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum QueueMode {
-    Queue,
-    Steer,
-}
-
-impl QueueMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Queue => "queue",
-            Self::Steer => "steer",
-        }
-    }
-
-    pub fn toggled(self) -> Self {
-        match self {
-            Self::Queue => Self::Steer,
-            Self::Steer => Self::Queue,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct QueuedMessage {
-    pub id: String,
-    pub text: String,
-    pub mode: QueueMode,
-    pub author: Author,
-    pub created_at: String,
-    #[serde(default)]
-    pub attachment_count: u32,
-    #[serde(default)]
-    pub file_count: u32,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct QueueState {
-    #[serde(default)]
-    pub subagent_id: Option<String>,
-    #[serde(default)]
-    pub items: Vec<QueuedMessage>,
-    #[serde(default)]
-    pub paused: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1103,12 +1050,6 @@ pub enum DaemonEvent {
         path: Option<String>,
     },
 
-    #[serde(rename = "queue.updated", rename_all = "camelCase")]
-    QueueUpdated {
-        session_id: String,
-        queue: QueueState,
-    },
-
     #[serde(rename = "schedule.updated", rename_all = "camelCase")]
     ScheduleUpdated {
         session_id: String,
@@ -1243,38 +1184,6 @@ mod tests {
         .expect("PairingCode");
         assert_eq!(pairing.code, "ABCD-EFGH");
         assert_eq!(pairing.addresses.len(), 1);
-
-        let ev = parse_daemon_event(json!({
-            "type": "queue.updated",
-            "sessionId": "s-1",
-            "queue": {
-                "subagentId": "sub-1",
-                "paused": true,
-                "items": [{
-                    "id": "q-1",
-                    "text": "follow up",
-                    "mode": "steer",
-                    "author": { "id": "inv-1", "kind": "guest", "name": "Sam" },
-                    "createdAt": "2026-12-06T18:10:00Z",
-                    "attachmentCount": 1,
-                    "fileCount": 2
-                }]
-            }
-        }))
-        .expect("queue.updated");
-        match ev {
-            DaemonEvent::QueueUpdated { session_id, queue } => {
-                assert_eq!(session_id, "s-1");
-                assert_eq!(queue.subagent_id.as_deref(), Some("sub-1"));
-                assert!(queue.paused);
-                assert_eq!(queue.items.len(), 1);
-                assert_eq!(queue.items[0].mode, QueueMode::Steer);
-                assert_eq!(queue.items[0].author.kind, AuthorKind::Guest);
-                assert_eq!(queue.items[0].attachment_count, 1);
-                assert_eq!(queue.items[0].file_count, 2);
-            }
-            _ => panic!("wrong variant"),
-        }
 
         let dev_ev = parse_daemon_event(json!({
             "type": "pair.completed",

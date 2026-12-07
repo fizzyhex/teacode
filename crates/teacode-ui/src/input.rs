@@ -21,7 +21,6 @@ use crate::theme::{colors, pill_bg};
 
 pub enum TextInputEvent {
     Submit(String),
-    SubmitSteer(String),
     Changed(String),
     /// A recognised `@mention` token was clicked; `anchor` is its window-space top-left.
     MentionClicked { range: Range<usize>, alias: String, anchor: Point<Pixels> },
@@ -445,6 +444,21 @@ pub fn active_macro_query(text: &str, cursor: usize) -> Option<(Range<usize>, St
     Some((dollar..cursor, query.to_string()))
 }
 
+/// The `/command` being typed at the very start of the composer, if any:
+/// `(range of /query, query without leading '/')`.
+pub fn active_slash_query(text: &str, cursor: usize) -> Option<(Range<usize>, String)> {
+    let cursor = cursor.min(text.len());
+    if cursor == 0 || !text.starts_with('/') {
+        return None;
+    }
+    let before = &text[..cursor];
+    let query = &before[1..];
+    if !query.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
+        return None;
+    }
+    Some((0..cursor, query.to_string()))
+}
+
 // ---------------------------------------------------------------------------
 // GPUI view
 // ---------------------------------------------------------------------------
@@ -714,8 +728,6 @@ impl TextInput {
                     if self.multiline && m.shift {
                         self.ed.replace(None, "\n");
                         self.changed(cx);
-                    } else if m.alt {
-                        cx.emit(TextInputEvent::SubmitSteer(self.ed.text.clone()));
                     } else {
                         cx.emit(TextInputEvent::Submit(self.ed.text.clone()));
                     }
@@ -1406,5 +1418,17 @@ mod tests {
             active_macro_query("use $skill:do", 13),
             Some((4..13, "skill:do".into()))
         );
+    }
+
+    #[test]
+    fn slash_queries_only_trigger_at_start() {
+        assert_eq!(active_slash_query("/", 1), Some((0..1, "".into())));
+        assert_eq!(active_slash_query("/ts-serve", 9), Some((0..9, "ts-serve".into())));
+        assert_eq!(active_slash_query("/dev", 4), Some((0..4, "dev".into())));
+        assert_eq!(active_slash_query(" /ts", 4), None);
+        assert_eq!(active_slash_query("hello /ts", 9), None);
+        assert_eq!(active_slash_query("/ts-serve extra", 15), None);
+        assert_eq!(active_slash_query("/ts-serve extra", 9), Some((0..9, "ts-serve".into())));
+        assert_eq!(active_slash_query("/", 0), None);
     }
 }
