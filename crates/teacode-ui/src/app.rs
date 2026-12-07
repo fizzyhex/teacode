@@ -31,7 +31,7 @@ use crate::highlight::{color_for_highlight, highlight_code, HighlightSpan};
 use crate::icons::{broadcast_live_icon, flipbook_book_icon, icon, Icon};
 use crate::input::{
     active_macro_query, active_mention_query_for_models, active_slash_query, macro_ranges,
-    media_token_ranges, mention_ranges, TextInput, TextInputEvent,
+    leading_mention_ranges, media_token_ranges, mention_ranges, TextInput, TextInputEvent,
 };
 use crate::markdown::{parse_markdown, InlineSpan, MdBlock};
 use crate::media::{
@@ -2749,8 +2749,19 @@ impl TeaCodeApp {
 
     fn extract_mentions_from_input(&self, text: &str) -> Vec<Mention> {
         let aliases = unique_aliases(&self.models);
+        self.mentions_for(mention_ranges(text, &aliases))
+    }
+
+    /// Only the mentions `text` starts with: they pick who answers; one
+    /// further in is just named.
+    fn leading_mentions_from_input(&self, text: &str) -> Vec<Mention> {
+        let aliases = unique_aliases(&self.models);
+        self.mentions_for(leading_mention_ranges(text, &aliases))
+    }
+
+    fn mentions_for(&self, found: Vec<(Range<usize>, String)>) -> Vec<Mention> {
         let mut out: Vec<Mention> = Vec::new();
-        for (_, alias) in mention_ranges(text, &aliases) {
+        for (_, alias) in found {
             let (model, reasoning) = self.mention_for(&alias);
             out.push(Mention {
                 agent: model.map(|m| m.agent_alias.clone()).unwrap_or(alias),
@@ -2872,7 +2883,7 @@ impl TeaCodeApp {
     }
 
     fn target_model_for_composer(&self, draft: &str) -> Option<&ModelInfo> {
-        let mentions = self.extract_mentions_from_input(draft);
+        let mentions = self.leading_mentions_from_input(draft);
         let candidate = mentions
             .first()
             .cloned()
@@ -9831,6 +9842,7 @@ impl TeaCodeApp {
         let lit = self.composer_glow_level(!draft.is_empty());
         let draft_colors = find_colors(&draft);
         let mentions = self.extract_mentions_from_input(&draft);
+        let answering_mention = !self.leading_mentions_from_input(&draft).is_empty();
         let can_send = !draft.trim().is_empty() || !self.pending_attachments.is_empty();
         let active_cwd = self.active_cwd.clone();
         let default_model = self.active_default_model_label();
@@ -10341,7 +10353,7 @@ impl TeaCodeApp {
                                     })
                             })
                             .children(self.render_git_chip(cx))
-                            .when(mentions.is_empty(), |d| {
+                            .when(!answering_mention, |d| {
                                 d.children(default_model.map(|name| {
                                     div()
                                         .min_w_0()

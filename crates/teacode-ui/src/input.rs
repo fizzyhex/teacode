@@ -262,6 +262,27 @@ pub(crate) fn next_word(s: &str, ix: usize) -> usize {
     it.peek().map(|(i, _)| ix + i).unwrap_or(s.len())
 }
 
+/// The mentions a message starts with (`@a @b #2, text`, each optionally
+/// followed by a comma or colon), in order. These decide who answers, as in
+/// the daemon's routing; a mention after any other text is only named.
+pub fn leading_mention_ranges(text: &str, aliases: &[String]) -> Vec<(Range<usize>, String)> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    for (r, label) in mention_ranges(text, aliases) {
+        if !text[pos..r.start].chars().all(char::is_whitespace) {
+            break;
+        }
+        let rest = &text[r.end..];
+        let punct = usize::from(rest.starts_with(',') || rest.starts_with(':'));
+        if !rest[punct..].chars().next().is_none_or(char::is_whitespace) {
+            break;
+        }
+        pos = r.end + punct;
+        out.push((r, label));
+    }
+    out
+}
+
 /// `@alias` tokens (start of text or after whitespace) whose alias is known.
 pub fn mention_ranges(text: &str, aliases: &[String]) -> Vec<(Range<usize>, String)> {
     let mut out = Vec::new();
@@ -1666,6 +1687,18 @@ mod tests {
         let mut e = Editor::new();
         e.replace(None, text);
         e
+    }
+
+    #[test]
+    fn only_leading_mentions_are_leading() {
+        let aliases = vec!["Claude".to_string(), "Codex".to_string()];
+        let names = |t: &str| leading_mention_ranges(t, &aliases).into_iter().map(|(_, l)| l).collect::<Vec<_>>();
+        assert_eq!(names("@Claude explain"), ["Claude"]);
+        assert_eq!(names("  @Codex, @Claude #2: compare"), ["Codex", "Claude #2"]);
+        assert_eq!(names("ask @Claude about this"), Vec::<String>::new());
+        assert_eq!(names("@Codex then @Claude"), ["Codex"]);
+        assert_eq!(names("@Codex@Claude hi"), Vec::<String>::new());
+        assert_eq!(names("@Claudette hi"), Vec::<String>::new());
     }
 
     #[test]
