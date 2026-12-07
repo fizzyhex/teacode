@@ -59,7 +59,7 @@ pub const AUTOSCROLL_DEAD_ZONE: f32 = 12.0;
 /// Pointer travel with the middle button held that turns a click into a
 /// press-and-drag autoscroll.
 const DRAG_THRESHOLD: f32 = 6.0;
-const MARKER_R: f32 = 14.0;
+const MARKER_R: f32 = 19.0;
 
 // ---------------------------------------------------------------------------
 // Curves (pure, unit-tested)
@@ -806,22 +806,25 @@ fn autoscroll_marker(origin: Point<Pixels>, t: Rc<dyn ScrollTarget>) -> impl Int
             window.set_window_cursor_style(cursor);
 
             let r = px(MARKER_R);
-            window.paint_quad(fill(b, colors::BORDER_STRONG()).corner_radii(r));
-            let inner = Bounds::new(b.origin + point(px(1.), px(1.)), b.size - size(px(2.), px(2.)));
-            window.paint_quad(fill(inner, colors::BG_POPOVER()).corner_radii(r - px(1.)));
+            // A bright 2px ring around a near-black face, so the disc stands
+            // out on both the dark transcript and light content under it.
+            let ring = crate::theme::tint(colors::TEXT_PRIMARY(), 0.62);
+            window.paint_quad(fill(b, ring).corner_radii(r));
+            let inner = Bounds::new(b.origin + point(px(2.), px(2.)), b.size - size(px(4.), px(4.)));
+            window.paint_quad(fill(inner, colors::BG_POPOVER()).corner_radii(r - px(2.)));
             let c = b.center();
-            let dot = Bounds::new(c - point(px(2.), px(2.)), size(px(4.), px(4.)));
-            window.paint_quad(fill(dot, colors::TEXT_SECONDARY()).corner_radii(px(2.)));
+            let dot = Bounds::new(c - point(px(2.5), px(2.5)), size(px(5.), px(5.)));
+            window.paint_quad(fill(dot, colors::TEXT_PRIMARY()).corner_radii(px(2.5)));
             let on = colors::TEXT_PRIMARY();
             let off = crate::theme::tint(colors::TEXT_SECONDARY(), 0.35);
             for (up, live) in [(true, can_up), (false, can_down)] {
                 let s = if up { -1.0 } else { 1.0 };
-                let tip = c + point(px(0.), px(s * 9.5));
-                let base = c + point(px(0.), px(s * 5.0));
+                let tip = c + point(px(0.), px(s * 13.0));
+                let base = c + point(px(0.), px(s * 7.0));
                 let mut pb = PathBuilder::fill();
                 pb.move_to(tip);
-                pb.line_to(base + point(px(4.), px(0.)));
-                pb.line_to(base - point(px(4.), px(0.)));
+                pb.line_to(base + point(px(5.5), px(0.)));
+                pb.line_to(base - point(px(5.5), px(0.)));
                 pb.close();
                 if let Ok(path) = pb.build() {
                     window.paint_path(path, if live { on } else { off.into() });

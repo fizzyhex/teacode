@@ -30,7 +30,6 @@ function makeStore(root: string): SessionStore {
   return new SessionStore({
     chatRoot: join(root, "chat"),
     tmpRoot: join(root, "tmp"),
-    sessionsRoot: join(root, "sessions"),
   });
 }
 

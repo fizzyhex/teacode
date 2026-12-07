@@ -19,6 +19,7 @@ import {
   storedAuth,
   toolOutputs,
 } from "../state/store.ts";
+import { useConfirmTap } from "./useConfirmTap.ts";
 import { DeliveryTicks } from "./DeliveryTicks.tsx";
 import { Icon, type IconName } from "./Icon.tsx";
 import { FileChip, MarkdownBody, UserText } from "./MessageBody.tsx";
@@ -140,6 +141,7 @@ function UserMessageBubble({
   const [draft, setDraft] = useState(message.text);
   const [busy, setBusy] = useState(false);
   const [copied, triggerCopy] = useCopyFeedback();
+  const [retractArmed, retractTap] = useConfirmTap(() => void retractUnreadMessage(message.id));
 
   const isUnread = message.delivery === "unread";
   const mine = isAuthorOf(message.author?.id);
@@ -176,10 +178,11 @@ function UserMessageBubble({
     actions.push(
       {
         id: "retract",
-        label: "Retract",
+        label: retractArmed ? "Tap again to retract" : "Retract",
         icon: "trash",
         tone: "danger",
-        onAction: () => void retractUnreadMessage(message.id),
+        armed: retractArmed,
+        onAction: retractTap,
       },
       {
         id: "edit",

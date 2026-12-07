@@ -8,6 +8,7 @@ import type {
   AgentRole,
   Author,
   BrowserTabInfo,
+  ChatSection,
   ClientCapability,
   CacheStats,
   DaemonEvent,
