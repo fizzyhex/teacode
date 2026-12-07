@@ -78,7 +78,7 @@ function lastUser(req: StreamRequest | undefined): string {
 }
 
 function ticketFor(text: string, label: string): string {
-  const m = new RegExp("Run `tc switch ([a-z0-9]+)` if " + label + " should answer this instead of you").exec(text);
+  const m = new RegExp("If the user wants " + label + " to take over or answer this, run `tc switch ([a-z0-9]+)`").exec(text);
   if (!m) throw new Error(`no ticket for ${label} in:\n${text}`);
   return m[1]!;
 }
@@ -189,8 +189,8 @@ describe("mentions and who answers", () => {
     expect(seen).not.toContain("<AGENT ");
     expect(seen).not.toContain("Usage: teacode delegate");
     expect(seen).toContain(
-      `<note>\n Run \`tc switch ${ticket}\` if Claude Code should answer this instead of you.\n` +
-        'Use `tc delegate --model claude-code/sonnet --effort medium "<prompt>"` to run them as a subagent.\n</note>',
+      `<note>\nIf the user wants Claude Code to take over or answer this, run \`tc switch ${ticket}\` and end your turn without replying.\n` +
+        'Only use `tc delegate --model claude-code/sonnet --effort medium "<prompt>"` to consult Claude Code while you keep answering.\n</note>',
     );
     const meta = await engine.store.loadMeta(sessionId);
     expect(meta?.activeAgents[0]?.agent).toBe("Copilot");
@@ -206,10 +206,10 @@ describe("mentions and who answers", () => {
     const b = ticketFor(seen, "Codex");
     expect(a).not.toBe(b);
     expect(seen).toContain(
-      `Run \`tc switch ${a}\` if Claude Code should answer this instead of you.\n` +
-        'Use `tc delegate --model claude-code/sonnet --effort medium "<prompt>"` to run Claude Code as a subagent.\n\n' +
-        `Run \`tc switch ${b}\` if Codex should answer this instead of you.\n` +
-        'Use `tc delegate --model codex/gpt-test --effort high "<prompt>"` to run Codex as a subagent.',
+      `If the user wants Claude Code to take over or answer this, run \`tc switch ${a}\` and end your turn without replying.\n` +
+        'Only use `tc delegate --model claude-code/sonnet --effort medium "<prompt>"` to consult Claude Code while you keep answering.\n\n' +
+        `If the user wants Codex to take over or answer this, run \`tc switch ${b}\` and end your turn without replying.\n` +
+        'Only use `tc delegate --model codex/gpt-test --effort high "<prompt>"` to consult Codex while you keep answering.',
     );
   });
 
@@ -231,6 +231,11 @@ describe("tc switch", () => {
     );
     const back = handBackTicket(seen);
     expect(back).not.toBe(ticket);
+    // Every line of the note starts at the margin.
+    expect(seen).toContain(
+      `<note>\n${COPILOT_LABEL} handed the user's message over to you; the user had addressed it to ${COPILOT_LABEL}:\n\n` +
+        `> ${text}\n\nIf ${COPILOT_LABEL} should take this back, run \`tc switch ${back}\`.\n</note>`,
+    );
     expect((await engine.store.loadMeta(sessionId))?.activeAgents[0]?.agent).toBe("ClaudeCode");
     expect(handoverTitles()).toEqual([`${COPILOT_LABEL} handed over to Claude Code`]);
 
@@ -322,7 +327,9 @@ describe("tc switch", () => {
     expect(modelOf(call)).toBe("copilot/default");
     const seen = lastUser(call);
     expect(seen).not.toContain("tc switch");
-    expect(seen).toContain('Use `tc delegate --model claude-code/sonnet --effort medium "<prompt>"` to run them as a subagent.');
+    expect(seen).toContain(
+      '<note>\nUse `tc delegate --model claude-code/sonnet --effort medium "<prompt>"` to consult Claude Code while you keep answering.\n</note>',
+    );
 
     const ticket = ticketFor(lastUser(await send("speak with @ClaudeCode", { author: { ...GUEST, id: "inv-chat" } })), "Claude Code");
     // Demoted before the agent used it: the ticket acts with the author's access now.
@@ -330,6 +337,86 @@ describe("tc switch", () => {
     const res = await engine.switchResponder({ sessionId, ticket });
     expect(res.ok).toBe(false);
     expect(res.content).toContain("can no longer chat here");
+  });
+});
+
+describe("notes sent without follow-up", () => {
+  async function note(text: string): Promise<void> {
+    await engine.submitChat({ sessionId, text, noFollowUp: true });
+  }
+
+  test("a note's mentions pick no responder, reorder no agents and mint no tickets", async () => {
+    await note("@ClaudeCode should own the tests, and ask @Codex about CI");
+    const before = (await engine.store.loadMeta(sessionId))!.activeAgents.map((m) => m.agent);
+    const call = await send("carry on");
+    expect(modelOf(call)).toBe("copilot/default");
+    const seen = lastUser(call);
+    // Read as typed: the leading mention isn't stripped, nothing becomes an <AGENT> tag, no offers.
+    expect(seen).toContain("@ClaudeCode should own the tests, and ask @Codex about CI");
+    expect(seen).not.toContain("<AGENT ");
+    expect(seen).not.toContain("tc switch");
+    expect(seen).not.toContain("tc delegate");
+    const after = (await engine.store.loadMeta(sessionId))!.activeAgents.map((m) => m.agent);
+    expect(after).toEqual(before);
+    expect(after[0]).toBe("Copilot");
+  });
+
+  test("a note read with a handover leaves the ticket and the new responder alone", async () => {
+    const ticket = ticketFor(lastUser(await send("have a word with @ClaudeCode")), "Claude Code");
+    await note("@Codex fyi the build is green");
+    // The note is read when the switched-to turn starts: it neither voids the ticket nor redirects the turn.
+    const call = await switchTo(ticket);
+    expect(modelOf(call)).toBe("claude-code/sonnet");
+    expect((await engine.store.loadMeta(sessionId))!.activeAgents[0]?.agent).toBe("ClaudeCode");
+    const all = call.messages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n");
+    expect(all).toContain("@Codex fyi the build is green");
+  });
+});
+
+describe("subagent tabs", () => {
+  const SUB = "sub1";
+
+  beforeEach(async () => {
+    await engine.store.createSubagentDir(sessionId, SUB);
+    await engine.store.saveSubagentMeta({
+      id: SUB,
+      sessionId,
+      title: "Sub",
+      model: "copilot/default",
+      displayName: "Copilot Default",
+      role: "default",
+      prompt: "p",
+      status: "completed",
+      createdAt: new Date().toISOString(),
+    });
+  });
+
+  async function sendSub(text: string): Promise<StreamRequest> {
+    const from = adapter.calls.length;
+    await engine.sendMessage({ sessionId, subagentId: SUB, text });
+    const needle = text
+      .split(/@\S+/)
+      .map((p) => p.trim())
+      .sort((a, b) => b.length - a.length)[0]!;
+    return callWith(needle, from);
+  }
+
+  test("a leading mention still picks the model for the turn", async () => {
+    expect(modelOf(await sendSub("@ClaudeCode explain rebasing"))).toBe("claude-code/sonnet");
+  });
+
+  test("a mid-message mention keeps the subagent's model and offers only a delegate line", async () => {
+    const call = await sendSub("compare your answer with what @ClaudeCode would say");
+    expect(modelOf(call)).toBe("copilot/default");
+    const seen = lastUser(call);
+    expect(seen).toContain("compare your answer with what @ClaudeCode would say");
+    expect(seen).not.toContain("<AGENT ");
+    expect(seen).not.toContain("tc switch");
+    expect(seen).toContain(
+      '<note>\nUse `tc delegate --model claude-code/sonnet --effort medium "<prompt>"` to consult Claude Code while you keep answering.\n</note>',
+    );
+    // The main chat's responder is untouched.
+    expect((await engine.store.loadMeta(sessionId))!.activeAgents[0]?.agent).toBe("Copilot");
   });
 });
 
@@ -383,6 +470,9 @@ describe("tc switch from the shell", () => {
     expect(help).toContain("Usage: teacode switch <ticket>");
     expect(help).toContain("works once");
     expect(help).toContain("hand back");
+    expect(help).toContain("Hand the conversation over to another model");
+    expect(help).toContain("take over or answer");
+    expect(help).toContain("To consult a model while you stay in charge and keep answering, use tc delegate instead.");
     const main = (await run("tc --help")).outputForAgent;
     expect(main).toContain("delegate");
     expect(main).not.toContain("switch");

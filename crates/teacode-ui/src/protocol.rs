@@ -216,6 +216,21 @@ pub struct CacheStats {
     pub cache_hit_rate: f64,
 }
 
+/// The agent that wrote a section, as the daemon stored it. Sections from
+/// daemons before this was kept have none.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SectionAuthor {
+    /// Agent alias, e.g. "ClaudeCode".
+    pub agent: String,
+    pub provider: String,
+    pub model: String,
+    /// What to show, e.g. "Sonnet".
+    pub label: String,
+    #[serde(default)]
+    pub effort: Option<ReasoningLevel>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatSection {
@@ -225,6 +240,8 @@ pub struct ChatSection {
     pub content: String,
     pub pinned: bool,
     pub agent_id: Option<String>,
+    #[serde(default)]
+    pub author: Option<SectionAuthor>,
     pub subagent_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,

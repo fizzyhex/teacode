@@ -137,11 +137,17 @@ let events: DaemonEvent[];
 let sessionId: string;
 const engines: SessionEngine[] = [];
 
-async function setup(opts: { plan?: (index: number) => StreamChunk[]; model?: ModelInfo } = {}) {
+async function setup(
+  opts: { plan?: (index: number) => StreamChunk[]; model?: ModelInfo; others?: ModelInfo[] } = {},
+) {
   const model = opts.model ?? PI_MODEL;
+  const models = [model, ...(opts.others ?? [])];
   adapter = new GatedAdapter(opts.plan ?? (() => textStep()), model === CODEX_MODEL);
-  const registry = new ModelRegistry({ enableAgyProbe: false, customAdapters: new Map([[model.provider, adapter]]) });
-  registry.registerModels([model]);
+  const registry = new ModelRegistry({
+    enableAgyProbe: false,
+    customAdapters: new Map(models.map((m) => [m.provider, adapter] as const)),
+  });
+  registry.registerModels(models);
   engine = new SessionEngine({ store, registry });
   engines.push(engine);
   const own: DaemonEvent[] = [];
@@ -396,6 +402,62 @@ describe("while pending", () => {
     await expect(engine.editMessage({ sessionId, messageId: a, text: "too late" })).rejects.toThrow(
       "The agent has already read that message.",
     );
+  });
+});
+
+describe("routing", () => {
+  /** A second built-in-loop model the notes name. */
+  const OTHER: ModelInfo = { ...PI_MODEL, id: "gem-test", provider: "mockgem", displayName: "Gem Test", agentAlias: "Gem" };
+  const agents = async () => (await store.loadMeta(sessionId))!.activeAgents.map((m) => m.agent);
+  const modelOf = (req: StreamRequest | undefined) => `${req?.model.provider}/${req?.model.id}`;
+
+  test("a note's mentions, leading or not, never change who answers or the agent order", async () => {
+    await setup({ others: [OTHER] });
+    const first = await engine.submitChat({ sessionId, text: "@Claude hi" });
+    await adapter.waitForCall(1);
+    adapter.release();
+    await first.done;
+    const before = await agents();
+    expect(before[0]).toBe("Claude");
+
+    await note("@Gem takes the next one");
+    await note("and tell @Gem about the cache");
+    await sleep(30);
+    expect(await agents()).toEqual(before);
+
+    const next = await engine.submitChat({ sessionId, text: "Carry on" });
+    await adapter.waitForCall(2);
+    expect(modelOf(adapter.calls[1])).toBe("mock/claude-test");
+    const seen = lastUser(adapter.calls[1])!.content;
+    // The agent reads each note as typed.
+    expect(seen).toContain(`${NO_FOLLOW_UP_LEAD}\n\n@Gem takes the next one`);
+    expect(seen).toContain(`${NO_FOLLOW_UP_LEAD}\n\nand tell @Gem about the cache`);
+    expect(seen).not.toContain("<AGENT ");
+    expect(seen).not.toContain("tc switch");
+    expect(seen).not.toContain("tc delegate");
+    adapter.release();
+    await next.done;
+    expect(await agents()).toEqual(before);
+    // The stored message keeps its mention chips for the transcript.
+    const shown = (await transcript()).find((m) => m.text === "@Gem takes the next one");
+    expect(shown?.mentions.map((m) => m.agent)).toEqual(["Gem"]);
+  });
+
+  test("a note read at the end of a turn doesn't route the next one", async () => {
+    await setup({ others: [OTHER] });
+    const first = await engine.submitChat({ sessionId, text: "@Claude build it" });
+    await adapter.waitForCall(1);
+    const a = await note("@Gem should review this later");
+    adapter.release();
+    await first.done;
+    await until(() => reads().includes(a), "the note to be read at turn end");
+    expect((await agents())[0]).toBe("Claude");
+
+    const next = await engine.submitChat({ sessionId, text: "Next step" });
+    await adapter.waitForCall(2);
+    expect(modelOf(adapter.calls[1])).toBe("mock/claude-test");
+    adapter.release();
+    await next.done;
   });
 });
 

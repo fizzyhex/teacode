@@ -7872,9 +7872,14 @@ impl TeaCodeApp {
             .into_any_element()
     }
 
-    /// Who answered a section: its agent id if the daemon set one, else the
-    /// model mentioned by the latest user message before it, else the default.
+    /// Who answered a section: the author the daemon stored with it. Sections
+    /// from older daemons have none, so for those it's a guess: their agent id
+    /// if set, else the model mentioned by the latest user message before
+    /// them, else the default.
     fn section_author(&self, section: &ChatSection) -> (String, String) {
+        if let Some(stored) = stored_section_author(section) {
+            return stored;
+        }
         let by_alias = |alias: &str| {
             let (m, _) = self.mention_for(alias);
             (alias.to_string(), m.map(|m| m.display_name.clone()).unwrap_or_else(|| capitalize(alias)))
@@ -13390,6 +13395,11 @@ fn provider_color(provider: &str) -> Rgba {
     }
 }
 
+/// A section's stored author as (agent alias, label), when the daemon kept one.
+fn stored_section_author(section: &ChatSection) -> Option<(String, String)> {
+    section.author.as_ref().map(|a| (a.agent.clone(), a.label.clone()))
+}
+
 fn agent_avatar(agent: &str) -> impl IntoElement {
     let color = match agent.to_lowercase().as_str() {
         a if a.contains("claude") => gpui::rgb(0xe5a06b),
@@ -13983,6 +13993,43 @@ mod tests {
         assert!(matches!(links[1].1, LinkAction::Url(ref u) if u == "https://instagram.com/ottotorquay"));
         assert_eq!(styles[2].1.weight, Some(FontWeight::SEMIBOLD));
         assert!(styles[2].1.underline);
+    }
+
+    #[test]
+    fn section_author_uses_the_stored_author_and_falls_back_for_old_sections() {
+        let stored: ChatSection = serde_json::from_value(serde_json::json!({
+            "id": "response-00002",
+            "path": "/c/response-00002.md",
+            "displayPath": "~/.chat/s/response-00002.md",
+            "content": "hi",
+            "pinned": false,
+            "agentId": "Copilot",
+            "author": { "agent": "Copilot", "provider": "copilot", "model": "default", "label": "GitHub Copilot" },
+            "createdAt": "2026-01-01T10:00:05Z",
+            "updatedAt": "2026-01-01T10:00:05Z"
+        }))
+        .unwrap();
+        assert_eq!(
+            stored_section_author(&stored),
+            Some(("Copilot".to_string(), "GitHub Copilot".to_string()))
+        );
+        let with_effort: ChatSection = serde_json::from_value(serde_json::json!({
+            "id": "response-00003", "path": "p", "displayPath": "d", "content": "", "pinned": false,
+            "author": { "agent": "ClaudeCode", "provider": "claude-code", "model": "sonnet", "label": "Sonnet", "effort": "high" },
+            "createdAt": "t", "updatedAt": "t"
+        }))
+        .unwrap();
+        assert_eq!(with_effort.author.as_ref().and_then(|a| a.effort), Some(ReasoningLevel::High));
+        assert_eq!(stored_section_author(&with_effort).map(|a| a.0), Some("ClaudeCode".to_string()));
+
+        // From a daemon that didn't store authors: no author, so the caller guesses.
+        let old: ChatSection = serde_json::from_value(serde_json::json!({
+            "id": "response-00001", "path": "p", "displayPath": "d", "content": "", "pinned": false,
+            "createdAt": "t", "updatedAt": "t"
+        }))
+        .unwrap();
+        assert!(old.author.is_none());
+        assert_eq!(stored_section_author(&old), None);
     }
 
     #[test]
