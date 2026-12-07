@@ -47,8 +47,10 @@ import { DaemonRpcClient, RpcError, type ConnectionStatus } from "../lib/rpc.ts"
 import {
   clearStoredAuth,
   loadGuestName,
+  loadSessionViewedMap,
   loadStoredAuth,
   saveGuestName,
+  saveSessionViewedMap,
   saveStoredAuth,
   type StoredAuth,
 } from "../lib/storage.ts";
@@ -83,6 +85,31 @@ export const sessionsLoading = signal<boolean>(false);
 export const activeSession = signal<SessionDetail | null>(null);
 export const sessionLoading = signal<boolean>(false);
 export const activeSubagentId = signal<string | null>(null);
+export const sessionViewedAt = signal<Record<string, string>>(
+  typeof window !== "undefined" ? loadSessionViewedMap() : {},
+);
+export const unreadSessionIds = signal<Record<string, boolean>>({});
+
+export function markSessionViewed(sessionId: string, timestamp?: string): void {
+  const now = new Date().toISOString();
+  const stamp = timestamp && timestamp > now ? timestamp : now;
+  const prev = sessionViewedAt.value;
+  const nextViewed = { ...prev, [sessionId]: stamp };
+  sessionViewedAt.value = nextViewed;
+  saveSessionViewedMap(nextViewed);
+  if (unreadSessionIds.value[sessionId]) {
+    const nextUnread = { ...unreadSessionIds.value };
+    delete nextUnread[sessionId];
+    unreadSessionIds.value = nextUnread;
+  }
+}
+
+export function isSessionUnread(summary: SessionSummary): boolean {
+  if (activeSession.value?.id === summary.id) return false;
+  if (unreadSessionIds.value[summary.id]) return true;
+  const viewed = sessionViewedAt.value[summary.id];
+  return Boolean(viewed && summary.updatedAt > viewed);
+}
 
 export const models = signal<ModelInfo[]>([]);
 /** Macros and skills for the open session (`$` in the composer). */
@@ -333,10 +360,11 @@ function handleDaemonEvent(event: DaemonEvent): void {
     return;
   }
 
+  const prevSessions = sessions.value;
   const next = applyDaemonEvent(
     {
       session: activeSession.value,
-      sessions: sessions.value,
+      sessions: prevSessions,
       permissions: permissions.value,
       thinkingByKey: thinkingByKey.value,
       toolOutputs: toolOutputs.value,
@@ -344,12 +372,36 @@ function handleDaemonEvent(event: DaemonEvent): void {
     event,
   );
 
+  // Track unread replies for sessions not currently open.
+  let nextUnread = unreadSessionIds.value;
+  const openId = activeSession.value?.id;
+  if (event.type === "turn.finished" && !event.subagentId) {
+    if (event.sessionId === openId) {
+      markSessionViewed(event.sessionId, event.finishedAt);
+    } else if (!nextUnread[event.sessionId]) {
+      nextUnread = { ...nextUnread, [event.sessionId]: true };
+    }
+  } else if (event.type === "session.updated") {
+    const prev = prevSessions.find((s) => s.id === event.session.id);
+    if (event.session.id === openId) {
+      markSessionViewed(event.session.id, event.session.updatedAt);
+    } else if (
+      prev &&
+      prev.activeTurn &&
+      !event.session.activeTurn &&
+      !nextUnread[event.session.id]
+    ) {
+      nextUnread = { ...nextUnread, [event.session.id]: true };
+    }
+  }
+
   batch(() => {
     activeSession.value = next.session;
     sessions.value = next.sessions;
     permissions.value = next.permissions;
     thinkingByKey.value = next.thinkingByKey;
     toolOutputs.value = next.toolOutputs;
+    if (nextUnread !== unreadSessionIds.value) unreadSessionIds.value = nextUnread;
   });
 }
 
@@ -551,6 +603,7 @@ export function signOut(): void {
     activeSession.value = null;
     activeSubagentId.value = null;
     sessions.value = [];
+    unreadSessionIds.value = {};
     permissions.value = [];
     thinkingByKey.value = {};
     toolOutputs.value = {};
@@ -600,6 +653,7 @@ export async function openSession(sessionId: string): Promise<void> {
   try {
     const detail = await rpc.call<SessionDetail>("session.get", { id: sessionId });
     activeSession.value = detail;
+    markSessionViewed(sessionId, detail.updatedAt);
     if (canChat.value) void loadMacros(sessionId);
     // Subscribing replays every approval still waiting in this session, so
     // drop cards that may have been answered while we weren't listening.

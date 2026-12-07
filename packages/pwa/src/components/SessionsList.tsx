@@ -1,10 +1,14 @@
-import { useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { formatRelativeTime, shortenCwd } from "../lib/format.ts";
 import { formatSessionHash, navigateToHash } from "../lib/routing.ts";
+import { deriveSessionStatus } from "../lib/session-status.ts";
 import {
   activeSession,
   createSession,
   hostName,
+  isSessionUnread,
+  models,
+  permissions,
   sessions,
   sessionsLoading,
   signOut,
@@ -13,12 +17,68 @@ import { ConnectionCup } from "./ConnectionCup.tsx";
 import { Icon } from "./Icon.tsx";
 import { InstallButton } from "./InstallButton.tsx";
 import { NotificationButton } from "./NotificationButton.tsx";
+import { SessionStatusCluster } from "./SessionStatusCluster.tsx";
 import { useConfirmTap } from "./useConfirmTap.ts";
+
+const LONG_PRESS_MS = 450;
+const POPOVER_TTL_MS = 3000;
 
 export function SessionsList({ compact = false }: { compact?: boolean }) {
   const [query, setQuery] = useState("");
   const [forgetArmed, forgetTap] = useConfirmTap(signOut);
+  const [detailPopover, setDetailPopover] = useState<{ id: string; text: string } | null>(null);
+  const pressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const popoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const longPressedRef = useRef<string | null>(null);
+  const pressOriginRef = useRef<{ x: number; y: number } | null>(null);
+
   const currentId = activeSession.value?.id;
+  const modelList = models.value;
+  const permList = permissions.value;
+
+  useEffect(() => {
+    return () => {
+      if (pressTimerRef.current) clearTimeout(pressTimerRef.current);
+      if (popoverTimerRef.current) clearTimeout(popoverTimerRef.current);
+    };
+  }, []);
+
+  const cancelLongPress = () => {
+    if (pressTimerRef.current) {
+      clearTimeout(pressTimerRef.current);
+      pressTimerRef.current = null;
+    }
+    pressOriginRef.current = null;
+  };
+
+  const showRowDetail = (id: string, text: string) => {
+    if (!text) return;
+    setDetailPopover({ id, text });
+    if (popoverTimerRef.current) clearTimeout(popoverTimerRef.current);
+    popoverTimerRef.current = setTimeout(() => {
+      setDetailPopover((cur) => (cur?.id === id ? null : cur));
+      popoverTimerRef.current = null;
+    }, POPOVER_TTL_MS);
+  };
+
+  const startLongPress = (id: string, tooltip: string, e: PointerEvent) => {
+    if (!tooltip) return;
+    cancelLongPress();
+    pressOriginRef.current = { x: e.clientX, y: e.clientY };
+    pressTimerRef.current = setTimeout(() => {
+      pressTimerRef.current = null;
+      longPressedRef.current = id;
+      showRowDetail(id, tooltip);
+    }, LONG_PRESS_MS);
+  };
+
+  const moveLongPress = (e: PointerEvent) => {
+    const origin = pressOriginRef.current;
+    if (!origin) return;
+    if (Math.hypot(e.clientX - origin.x, e.clientY - origin.y) > 8) {
+      cancelLongPress();
+    }
+  };
 
   const q = query.trim().toLowerCase();
   const filtered = q
@@ -85,13 +145,38 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
               {filtered.map((s) => {
                 const isSelected = s.id === currentId;
                 const cwdShort = shortenCwd(s.cwd);
+                const status = deriveSessionStatus(s, {
+                  models: modelList,
+                  permissions: permList,
+                  unread: isSessionUnread(s),
+                  isSelected,
+                });
+                const popoverOpen = detailPopover?.id === s.id;
                 return (
-                  <li key={s.id}>
+                  <li key={s.id} class="session-list-item">
                     <button
                       type="button"
                       class={isSelected ? "session-row session-row-active" : "session-row"}
                       aria-current={isSelected ? "page" : undefined}
-                      onClick={() => navigateToHash(formatSessionHash(s.id))}
+                      onPointerDown={(e) => startLongPress(s.id, status.tooltip, e)}
+                      onPointerMove={moveLongPress}
+                      onPointerUp={cancelLongPress}
+                      onPointerCancel={cancelLongPress}
+                      onPointerLeave={cancelLongPress}
+                      onContextMenu={(e) => {
+                        if (status.tooltip) {
+                          e.preventDefault();
+                          showRowDetail(s.id, status.tooltip);
+                        }
+                      }}
+                      onClick={() => {
+                        if (longPressedRef.current === s.id) {
+                          longPressedRef.current = null;
+                          return;
+                        }
+                        if (detailPopover) setDetailPopover(null);
+                        navigateToHash(formatSessionHash(s.id));
+                      }}
                     >
                       <div class="session-row-top">
                         <span class="session-row-title">{s.title || "Untitled session"}</span>
@@ -99,24 +184,22 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
                       </div>
 
                       <div class="session-row-meta">
-                        {s.activeTurn ? (
-                          <span class="session-live">
-                            <span class="pulse-dot" aria-hidden="true" />
-                            <span class="shimmer-text">Working…</span>
-                          </span>
-                        ) : (
-                          <span class="session-cwd">
-                            {cwdShort && <Icon name="folder" class="icon-xs" />}
-                            <span>{cwdShort || "No folder"}</span>
-                          </span>
-                        )}
-                        {s.runningSubagents > 0 && (
-                          <span class="chip chip-purple">
-                            {s.runningSubagents === 1 ? "1 subagent" : `${s.runningSubagents} subagents`}
-                          </span>
-                        )}
+                        <span class="session-cwd">
+                          {cwdShort && <Icon name="folder" class="icon-xs" />}
+                          <span>{cwdShort || "No folder"}</span>
+                        </span>
+                        <SessionStatusCluster status={status} />
                       </div>
                     </button>
+                    {popoverOpen && detailPopover && (
+                      <div
+                        class="session-status-popover"
+                        role="tooltip"
+                        onClick={() => setDetailPopover(null)}
+                      >
+                        {detailPopover.text}
+                      </div>
+                    )}
                   </li>
                 );
               })}

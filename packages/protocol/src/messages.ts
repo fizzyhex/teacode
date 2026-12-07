@@ -310,6 +310,21 @@ export const ToolRunInfoSchema = z.object({
 });
 export type ToolRunInfo = z.infer<typeof ToolRunInfoSchema>;
 
+export const SessionAgentKindSchema = z.enum(["main", "subagent", "terminal"]);
+export type SessionAgentKind = z.infer<typeof SessionAgentKindSchema>;
+
+export const SessionAgentSummarySchema = z.object({
+  id: z.string().optional(),
+  kind: SessionAgentKindSchema,
+  /** Provider id (e.g. "claude-code", "anthropic", "openai", "gemini"). Omitted for terminals. */
+  provider: z.string().optional(),
+  /** Human-readable model or tab label for tooltips (e.g. "Opus 4.5", "Terminal"). */
+  label: z.string(),
+  /** Whether this agent or terminal is actively working right now. */
+  working: z.boolean(),
+});
+export type SessionAgentSummary = z.infer<typeof SessionAgentSummarySchema>;
+
 export const SessionSummarySchema = z.object({
   id: z.string(),
   title: z.string(),
@@ -323,6 +338,16 @@ export const SessionSummarySchema = z.object({
   runningSubagents: z.number(),
   activeTurn: z.boolean().optional(),
   cacheStats: CacheStatsSchema.optional(),
+  /** Compact per-agent/terminal summary for session-list status icons. */
+  agents: z.array(SessionAgentSummarySchema).optional(),
+  /** Pending approval prompts waiting on the user in this session. */
+  pendingApprovals: z.number().optional(),
+  /** Queued scheduled messages waiting to send in this session. */
+  scheduledCount: z.number().optional(),
+  /** Whether the latest turn or subagent in this session ended in an error. */
+  hasError: z.boolean().optional(),
+  /** Whether this session currently has an active guest invite / shared link. */
+  shared: z.boolean().optional(),
 });
 export type SessionSummary = z.infer<typeof SessionSummarySchema>;
 

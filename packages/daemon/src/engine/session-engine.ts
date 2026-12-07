@@ -22,6 +22,7 @@ import type {
   ReasoningLevel,
   ScheduledMessage,
   ScheduleTrigger,
+  SessionAgentSummary,
   SessionDetail,
   SessionSummary,
   ToolRunInfo,
@@ -193,6 +194,8 @@ export class SessionEngine {
     string,
     { model: ModelInfo; reasoning: ReasoningLevel; role?: AgentRole; researchBackend?: ResearchBackendKind }
   >();
+  /** Sessions whose latest turn or subagent ended in an error (cleared on next turn). */
+  private readonly sessionErrors = new Map<string, boolean>();
   private readonly closedSubagents = new Set<string>();
   /** Media read via `tc read` or `tc browser capture` during a bash tool execution, keyed by parentToolId. */
   private readonly pendingToolMedia = new Map<string, ToolResultMedia[]>();
@@ -242,12 +245,16 @@ export class SessionEngine {
       this.emit(event);
       // Usage limits may have changed: a usageReset time may be known now.
       if (event.type === "provider.updated" || event.type === "models.updated") this.refreshUsageResets();
+      if (event.type === "permission.requested" || event.type === "permission.resolved") {
+        void this.emitSessionUpdated(event.sessionId);
+      }
     });
     this.macros = opts.macros ?? new MacroRegistry();
     this.skills = opts.skills ?? new SkillRegistry({ chatRoot: this.store.paths.chatRoot });
     this.schedules = new Schedules(this.store.paths, (sessionId, schedule) => {
       this.bump(scheduleKey(sessionId, schedule.subagentId));
       this.emit({ type: "schedule.updated", sessionId, schedule });
+      void this.emitSessionUpdated(sessionId);
       this.armScheduler();
     });
     this.schedulesReady = this.schedules.loadAll().then(() => this.armScheduler());
@@ -677,19 +684,121 @@ export class SessionEngine {
   async createSession(opts: { cwd?: string; title?: string } = {}): Promise<SessionSummary> {
     const meta = await this.store.createSession(opts);
     this.watcher.watchSession(meta.id);
-    const summary = this.store.toSummary(meta, 0, 0);
+    const summary = this.enrichSummary(this.store.toSummary(meta, 0, 0));
     this.emit({ type: "session.updated", session: summary });
     return summary;
   }
 
   async listSessions(query?: string): Promise<SessionSummary[]> {
     const list = await this.store.listSessions(query);
-    return list.map((s) => ({
-      ...s,
-      runningTools: this.shells.getRunningCount(s.id),
-      runningSubagents: this.activeSubagents.get(s.id)?.size ?? 0,
-      activeTurn: this.activeTurns.has(s.id),
-    }));
+    return list.map((s) => this.enrichSummary(s));
+  }
+
+  private resolveMentionAgent(mention: Mention): { provider?: string; label: string } {
+    const models = this.registry.list();
+    if (mention.model) {
+      const slash = mention.model.indexOf("/");
+      const provHint = mention.provider ?? (slash > 0 ? mention.model.slice(0, slash) : undefined);
+      const idHint = slash > 0 ? mention.model.slice(slash + 1) : mention.model;
+      const found = models.find(
+        (m) =>
+          (provHint ? m.provider === provHint && (m.id === idHint || m.id === mention.model) : false) ||
+          m.id === mention.model ||
+          m.id === idHint,
+      );
+      if (found) return { provider: found.provider, label: found.displayName };
+      if (provHint) return { provider: provHint, label: mention.agent || idHint };
+    }
+    if (mention.provider) {
+      return { provider: mention.provider, label: mention.agent || mention.provider };
+    }
+    const lower = mention.agent.trim().toLowerCase();
+    const byAlias = models.find((m) => m.agentAlias.toLowerCase() === lower);
+    if (byAlias) return { provider: byAlias.provider, label: byAlias.displayName };
+    return { label: mention.agent };
+  }
+
+  private enrichSummary(base: SessionSummary, activeTurnOverride?: boolean): SessionSummary {
+    const sessionId = base.id;
+    const runningTools = this.shells.getRunningCount(sessionId);
+    const activeSubs = this.activeSubagents.get(sessionId);
+    const runningSubagents = activeSubs?.size ?? 0;
+    const activeTurn = activeTurnOverride ?? this.activeTurns.has(sessionId);
+
+    const agents: SessionAgentSummary[] = [];
+    const mainModel = this.activeModels.get(sessionId)?.model;
+    if (mainModel) {
+      agents.push({
+        kind: "main",
+        provider: mainModel.provider,
+        label: mainModel.displayName,
+        working: activeTurn,
+      });
+    } else if (base.activeAgents.length > 0) {
+      const resolved = this.resolveMentionAgent(base.activeAgents[0]!);
+      agents.push({
+        kind: "main",
+        provider: resolved.provider,
+        label: resolved.label,
+        working: activeTurn,
+      });
+    } else if (activeTurn) {
+      agents.push({
+        kind: "main",
+        label: "Agent",
+        working: true,
+      });
+    }
+
+    if (activeSubs) {
+      for (const subId of activeSubs) {
+        const subKey = `${sessionId}:${subId}`;
+        const subModel = this.activeModels.get(subKey)?.model;
+        agents.push({
+          id: subId,
+          kind: "subagent",
+          provider: subModel?.provider,
+          label: subModel?.displayName ?? "Subagent",
+          working: true,
+        });
+      }
+    }
+
+    for (const term of this.shells.getInteractiveTerminals(sessionId)) {
+      agents.push({
+        id: term.id,
+        kind: "terminal",
+        label: term.title,
+        working: true,
+      });
+    }
+
+    const pendingApprovals = this.registry.permissions.pending(sessionId).length;
+    const scheduledCount = this.schedules
+      .states(sessionId)
+      .reduce((acc, st) => acc + st.items.length, 0);
+    const hasError = this.sessionErrors.get(sessionId) === true;
+
+    return {
+      ...base,
+      runningTools,
+      runningSubagents,
+      activeTurn,
+      ...(agents.length > 0 ? { agents } : {}),
+      ...(pendingApprovals > 0 ? { pendingApprovals } : {}),
+      ...(scheduledCount > 0 ? { scheduledCount } : {}),
+      ...(hasError ? { hasError: true } : {}),
+    };
+  }
+
+  /** Re-emits `session.updated` for `sessionId` so sidebar clients refresh live status. */
+  async emitSessionUpdated(sessionId: string): Promise<void> {
+    const meta = await this.store.loadMeta(sessionId);
+    if (!meta) return;
+    this.emit({
+      type: "session.updated",
+      session: this.enrichSummary(this.store.toSummary(meta, 0, 0)),
+    });
   }
 
   async getSession(id: string): Promise<SessionDetail | null> {
@@ -771,12 +880,7 @@ export class SessionEngine {
       this.emit({ type: "section.pinned", sessionId, sectionPath: displayPath, pinned: true });
       this.emit({
         type: "session.updated",
-        session: this.store.toSummary(
-          meta,
-          this.shells.getRunningCount(sessionId),
-          this.activeSubagents.get(sessionId)?.size ?? 0,
-          this.activeTurns.has(sessionId),
-        ),
+        session: this.enrichSummary(this.store.toSummary(meta, 0, 0)),
       });
     }
   }
@@ -795,12 +899,7 @@ export class SessionEngine {
       this.emit({ type: "section.pinned", sessionId, sectionPath: displayPath, pinned: false });
       this.emit({
         type: "session.updated",
-        session: this.store.toSummary(
-          meta,
-          this.shells.getRunningCount(sessionId),
-          this.activeSubagents.get(sessionId)?.size ?? 0,
-          this.activeTurns.has(sessionId),
-        ),
+        session: this.enrichSummary(this.store.toSummary(meta, 0, 0)),
       });
     }
   }
@@ -972,12 +1071,7 @@ export class SessionEngine {
     const trimmed = cwd?.trim();
     meta.cwd = trimmed ? trimmed : undefined;
     await this.store.saveMeta(meta);
-    const summary = this.store.toSummary(
-      meta,
-      this.shells.getRunningCount(sessionId),
-      this.activeSubagents.get(sessionId)?.size ?? 0,
-      this.activeTurns.has(sessionId),
-    );
+    const summary = this.enrichSummary(this.store.toSummary(meta, 0, 0));
     this.emit({ type: "session.updated", session: summary });
     return summary;
   }
@@ -1735,12 +1829,7 @@ export class SessionEngine {
       const latest = (await this.store.loadMeta(sessionId)) ?? meta;
       this.emit({
         type: "session.updated",
-        session: this.store.toSummary(
-          latest,
-          this.shells.getRunningCount(sessionId),
-          this.activeSubagents.get(sessionId)?.size ?? 0,
-          this.isBusy(sessionId),
-        ),
+        session: this.enrichSummary(this.store.toSummary(latest, 0, 0), this.isBusy(sessionId)),
       });
     }
     return { entry, runOpts: composed.runOpts };
@@ -2196,16 +2285,12 @@ export class SessionEngine {
       subagentId: opts.subagentId,
     });
     if (!opts.subagentId) {
+      this.sessionErrors.delete(sessionId);
       meta.inFlightTurnId = turnId;
       await this.store.saveMeta(meta);
       this.emit({
         type: "session.updated",
-        session: this.store.toSummary(
-          meta,
-          this.shells.getRunningCount(sessionId),
-          this.activeSubagents.get(sessionId)?.size ?? 0,
-          true,
-        ),
+        session: this.enrichSummary(this.store.toSummary(meta, 0, 0), true),
       });
     }
 
@@ -2751,6 +2836,11 @@ export class SessionEngine {
         .catch(() => {});
 
       if (!opts.subagentId) {
+        if (turnError) {
+          this.sessionErrors.set(sessionId, true);
+        } else {
+          this.sessionErrors.delete(sessionId);
+        }
         const latestMeta = await this.store.loadMeta(sessionId);
         if (latestMeta) {
           latestMeta.inFlightTurnId = null;
@@ -2758,12 +2848,7 @@ export class SessionEngine {
           await this.store.saveMeta(latestMeta);
           this.emit({
             type: "session.updated",
-            session: this.store.toSummary(
-              latestMeta,
-              this.shells.getRunningCount(sessionId),
-              this.activeSubagents.get(sessionId)?.size ?? 0,
-              false,
-            ),
+            session: this.enrichSummary(this.store.toSummary(latestMeta, 0, 0), false),
           });
         }
       }
@@ -3021,6 +3106,7 @@ export class SessionEngine {
       effort: resolved.reasoning,
       prompt: opts.prompt,
     });
+    void this.emitSessionUpdated(opts.sessionId);
 
     const promptEntry = await this.store.appendLog(
       opts.sessionId,
@@ -3126,6 +3212,7 @@ export class SessionEngine {
         detail: msg,
         output: msg,
       });
+      this.sessionErrors.set(opts.sessionId, true);
       this.emit({
         type: "subagent.finished",
         sessionId: opts.sessionId,
@@ -3136,6 +3223,7 @@ export class SessionEngine {
       return { content: `Subagent failed: ${msg}`, subagentId, isError: true };
     } finally {
       this.activeSubagents.get(opts.sessionId)?.delete(subagentId);
+      void this.emitSessionUpdated(opts.sessionId);
     }
   }
 
