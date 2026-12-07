@@ -6,6 +6,7 @@ import {
   installTipRequested,
   prepareInstallHandoff,
 } from "../lib/install.ts";
+import { clearSessionFileCache } from "../lib/files.ts";
 import { clearMediaCache } from "../lib/media.ts";
 import type {
   AccessLevel,
@@ -298,6 +299,7 @@ function handleDaemonEvent(event: DaemonEvent): void {
     const title = activeSession.value?.title ?? "";
     clearStoredAuth();
     clearMediaCache();
+    clearSessionFileCache();
     clearInstallHandoff();
     batch(() => {
       if (wasGuest) guestEnded.value = { title, reason: msg, rejoinToken: null };
@@ -538,6 +540,7 @@ export function signOut(): void {
   rpc.disconnect();
   clearStoredAuth();
   clearMediaCache();
+  clearSessionFileCache();
   clearInstallHandoff();
   subscribedSessionId = null;
   batch(() => {

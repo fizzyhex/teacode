@@ -1,16 +1,18 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { symlinkSync } from "node:fs";
+import { realpathSync, symlinkSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import type { ModelInfo } from "@teacode/protocol";
+import { fileLinkPath, fileRefId } from "@teacode/protocol/file-links";
 import { SessionStore } from "../storage/session-store.ts";
 import { getSessionChatDir, getSessionTmpDir } from "../storage/paths.ts";
 import { ModelRegistry } from "../models/registry.ts";
 import type { ModelProviderAdapter, StreamChunk } from "../models/types.ts";
 import { SessionEngine } from "../engine/session-engine.ts";
 import { DaemonRpcServer } from "../server/rpc-server.ts";
-import { CONTENT_SECURITY_POLICY, safeSegments } from "../server/web.ts";
+import { CONTENT_SECURITY_POLICY, safeSegments, transcriptFilePaths } from "../server/web.ts";
 import { TestClient } from "./support/rpc-client.ts";
 
 const MODEL: ModelInfo = {
@@ -257,6 +259,143 @@ describe("authenticated media", () => {
     expect(safeSegments("a//b")).toBeNull();
     expect(safeSegments("a/%2e%2e/b")).toBeNull();
     expect(safeSegments("%E0%A4%A")).toBeNull();
+  });
+});
+
+describe("files a transcript links to", () => {
+  async function setup() {
+    const work = join(realpathSync(root), "work");
+    await mkdir(join(work, ".ssh"), { recursive: true });
+    await mkdir(join(work, "folder.png"), { recursive: true });
+    const art = join(work, "art one.png");
+    const notes = join(work, "notes.txt");
+    const rel = join(work, "rel.png");
+    const bPic = join(work, "b.png");
+    await writeFile(art, new Uint8Array([0x89, 0x50, 0x4e, 0x47]));
+    await writeFile(notes, "hello notes");
+    await writeFile(rel, "rel");
+    await writeFile(bPic, "b");
+    await writeFile(join(work, "unlinked.png"), "nope");
+    await writeFile(join(work, ".ssh", "id_rsa"), "PRIVATE KEY");
+    await writeFile(join(work, "x.svg"), "<svg><script>alert(1)</script></svg>");
+    const a = await engine.createSession({ title: "A", cwd: work });
+    const b = await engine.createSession({ title: "B", cwd: work });
+    const link = (p: string) => pathToFileURL(p).href;
+    await store.writeSection(
+      a.id,
+      [
+        `Saved at [art one.png](${link(art)}).`,
+        "![relative](rel.png)",
+        `[key](${link(join(work, ".ssh", "id_rsa"))}) [dir](${link(join(work, "folder.png"))})`,
+        `[svg](${link(join(work, "x.svg"))}) [secret](${link(join(root, "secret.txt"))})`,
+      ].join("\n\n"),
+    );
+    await store.appendLog(a.id, { type: "user", text: "Read @notes.txt", mentions: [], files: [{ label: "notes.txt", path: notes }], sender: "user" } as never);
+    await store.writeSection(b.id, `[b](${link(bPic)})`);
+    const { token: guestA } = server.access.addInvite({ sessionId: a.id, level: "view" });
+    const ref = (p: string) => fileRefId(fileLinkPath(p)!);
+    return { a, b, work, art, notes, rel, bPic, guestA, ref };
+  }
+
+  const get = (path: string, token?: string) =>
+    fetch(`${base}${path}`, token ? { headers: { Authorization: `Bearer ${token}` } } : {});
+
+  test("serves linked pictures in place and other linked files as downloads, never cached", async () => {
+    const { a, art, notes, ref } = await setup();
+    const owner = server.access.getOwnerToken();
+    const pic = await get(`/files/${a.id}/${ref(art)}`, owner);
+    expect(pic.status).toBe(200);
+    expect(pic.headers.get("content-type")).toBe("image/png");
+    expect(pic.headers.get("cache-control")).toBe("no-store");
+    expect(pic.headers.get("content-disposition")).toBeNull();
+    expect(pic.headers.get("content-security-policy")).toEndWith("; sandbox");
+    expectSecurityHeaders(pic);
+
+    const txt = await get(`/files/${a.id}/${ref(notes)}`, owner);
+    expect(txt.status).toBe(200);
+    expect(txt.headers.get("content-type")).toBe("application/octet-stream");
+    expect(txt.headers.get("content-disposition")).toStartWith("attachment;");
+    expect(await txt.text()).toBe("hello notes");
+
+    // Relative links resolve against the session's folder.
+    expect((await get(`/files/${a.id}/${fileRefId("rel.png")}`, owner)).status).toBe(200);
+  });
+
+  test("SVG only ever as text", async () => {
+    const { a, work, ref } = await setup();
+    const svg = await get(`/files/${a.id}/${ref(join(work, "x.svg"))}`, server.access.getOwnerToken());
+    expect(svg.status).toBe(200);
+    expect(svg.headers.get("content-type")).toStartWith("text/plain");
+  });
+
+  test("only files the session's own transcript names", async () => {
+    const { a, b, work, bPic, ref } = await setup();
+    const owner = server.access.getOwnerToken();
+    // Exists, but nothing in the transcript links to it.
+    expect((await get(`/files/${a.id}/${ref(join(work, "unlinked.png"))}`, owner)).status).toBe(404);
+    // Another session's file, asked for under this session.
+    expect((await get(`/files/${a.id}/${ref(bPic)}`, owner)).status).toBe(404);
+    expect((await get(`/files/${b.id}/${ref(bPic)}`, owner)).status).toBe(200);
+    // Malformed refs and ids.
+    for (const path of [
+      `/files/${a.id}/${ref(bPic).toUpperCase()}`,
+      `/files/${a.id}/..%2F..%2Fsecret.txt`,
+      `/files/..%2F/${ref(bPic)}`,
+      `/files/${a.id}/`,
+      `/files/nope/${ref(bPic)}`,
+    ]) {
+      expect((await get(path, owner)).status).toBe(404);
+    }
+  });
+
+  test("linked secrets, directories, the daemon's own files and symlinks are refused", async () => {
+    const { a, work, ref } = await setup();
+    const owner = server.access.getOwnerToken();
+    expect((await get(`/files/${a.id}/${ref(join(work, ".ssh", "id_rsa"))}`, owner)).status).toBe(404);
+    expect((await get(`/files/${a.id}/${ref(join(work, "folder.png"))}`, owner)).status).toBe(404);
+
+    const daemonHome = join(root, "home");
+    await mkdir(daemonHome, { recursive: true });
+    await writeFile(join(daemonHome, "token.png"), "png");
+    const link = join(work, "link.png");
+    let linked = true;
+    try {
+      symlinkSync(join(root, "secret.txt"), link);
+    } catch {
+      linked = false; // No symlink rights on this machine.
+    }
+    const s = await store.writeSection(
+      a.id,
+      `[home](${pathToFileURL(join(daemonHome, "token.png")).href}) [link](${pathToFileURL(link).href})`,
+    );
+    expect(s.content).toContain("token.png");
+    expect((await get(`/files/${a.id}/${ref(join(daemonHome, "token.png"))}`, owner)).status).toBe(404);
+    if (linked) expect((await get(`/files/${a.id}/${ref(link)}`, owner)).status).toBe(404);
+  });
+
+  test("a guest reaches only their own session's files; no token, no file", async () => {
+    const { a, b, art, bPic, guestA, ref } = await setup();
+    expect((await get(`/files/${a.id}/${ref(art)}`, guestA)).status).toBe(200);
+    expect((await get(`/files/${b.id}/${ref(bPic)}`, guestA)).status).toBe(403);
+    expect((await get(`/files/${a.id}/${ref(art)}`)).status).toBe(401);
+    expect((await get(`/files/${a.id}/${ref(art)}`, "nope")).status).toBe(401);
+    expect((await get(`/files/${a.id}/${ref(art)}`, server.agentToken)).status).toBe(401);
+    // A foreign page can't use a token it somehow holds.
+    const cross = await fetch(`${base}/files/${a.id}/${ref(art)}`, {
+      headers: { Authorization: `Bearer ${guestA}`, Origin: "https://evil.example" },
+    });
+    expect(cross.status).toBe(403);
+    expect((await get(`/files/${a.id}/${ref(art)}`, guestA).then((r) => r.status))).toBe(200);
+    expect((await fetch(`${base}/files/${a.id}/${ref(art)}`, { method: "POST", headers: { Authorization: `Bearer ${guestA}` } })).status).toBe(405);
+  });
+
+  test("the transcript's file list", () => {
+    expect(
+      transcriptFilePaths({
+        sections: [{ content: "[a](file:///C:/x/a%20b.png) [w](https://e.com) ![i](./i.png) [j](javascript:alert(1))" }],
+        messages: [{ files: [{ path: "C:\\x\\notes.md" }] }],
+      }),
+    ).toEqual(["C:/x/a b.png", "./i.png", "C:/x/notes.md"]);
   });
 });
 

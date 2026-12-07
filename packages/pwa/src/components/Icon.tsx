@@ -40,7 +40,12 @@ export type IconName =
   | "timer"
   | "trash"
   | "warning"
-  | "x";
+  | "x"
+  | "arrow-bend-up-left"
+  | "download-simple"
+  | "file"
+  | "globe"
+  | "image";
 
 interface IconProps {
   name: IconName;
@@ -324,6 +329,45 @@ export function Icon({ name, class: className }: IconProps): JSX.Element {
       return (
         <svg class={cls} viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">
           <path d="M205.66,194.34a8,8,0,0,1-11.32,11.32L128,139.31,61.66,205.66a8,8,0,0,1-11.32-11.32L116.69,128,50.34,61.66A8,8,0,0,1,61.66,50.34L128,116.69l66.34-66.35a8,8,0,0,1,11.32,11.32L139.31,128Z" />
+        </svg>
+      );
+    case "arrow-bend-up-left":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" aria-hidden="true">
+          <polyline points="80 136 32 88 80 40" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+          <path d="M224,200A112,112,0,0,0,112,88H32" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+        </svg>
+      );
+    case "download-simple":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" aria-hidden="true">
+          <line x1="128" y1="144" x2="128" y2="32" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+          <polyline points="216 144 216 208 40 208 40 144" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+          <polyline points="168 104 128 144 88 104" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+        </svg>
+      );
+    case "file":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" aria-hidden="true">
+          <path d="M200,224H56a8,8,0,0,1-8-8V40a8,8,0,0,1,8-8h96l56,56V216A8,8,0,0,1,200,224Z" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+          <polyline points="152 32 152 88 208 88" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+        </svg>
+      );
+    case "globe":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" aria-hidden="true">
+          <circle cx="128" cy="128" r="96" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+          <path d="M168,128c0,64-40,96-40,96s-40-32-40-96,40-96,40-96S168,64,168,128Z" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+          <line x1="37.46" y1="96" x2="218.54" y2="96" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+          <line x1="37.46" y1="160" x2="218.54" y2="160" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+        </svg>
+      );
+    case "image":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" aria-hidden="true">
+          <rect x="32" y="48" width="192" height="160" rx="8" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+          <circle cx="96" cy="100" r="14" fill="currentColor" />
+          <path d="M32,168l50.34-50.34a8,8,0,0,1,11.32,0L139.31,163.31a8,8,0,0,0,11.32,0l20.68-20.68a8,8,0,0,1,11.32,0L224,184" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
         </svg>
       );
   }
