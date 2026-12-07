@@ -7387,7 +7387,7 @@ impl TeaCodeApp {
                                     .items_center()
                                     .gap(px(2.0))
                                     .child(clock_utc(&msg.timestamp))
-                                    .child(self.delivery_ticks(msg, cx)),
+                                    .when(msg.shows_delivery_ticks(), |d| d.child(self.delivery_ticks(msg, cx))),
                             ),
                     )
                     // Editing swaps the text for a field and the action row for

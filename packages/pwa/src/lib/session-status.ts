@@ -136,47 +136,38 @@ function normalizeAgents(
   }));
 }
 
+function plural(n: number, one: string, many: string): string {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+/**
+ * Plain sentences joined by " • ": who is working, running terminals, then the
+ * indicators in priority order; "Idle" when nothing applies.
+ */
 function buildTooltip(
   agents: readonly SessionAgentSlot[],
   indicators: readonly StatusIndicator[],
 ): string {
   const parts: string[] = [];
 
-  const main = agents.find((a) => a.kind === "main");
-  const subs = agents.filter((a) => a.kind === "subagent");
-  const terms = agents.filter((a) => a.kind === "terminal");
+  const mainWorking = agents.some((a) => a.kind === "main" && a.working);
+  const mainName = agents.find((a) => a.kind === "main")?.label;
+  const subs = agents.filter((a) => a.kind === "subagent" && a.working).length;
+  const terms = agents.filter((a) => a.kind === "terminal" && a.working).length;
 
-  if (main) {
-    parts.push(main.working ? `${main.label} · working` : main.label);
+  if (mainWorking && subs > 0) {
+    parts.push(`${mainName} & ${plural(subs, "subagent", "subagents")} are working`);
+  } else if (mainWorking) {
+    parts.push(`${mainName} is working`);
+  } else if (subs > 0) {
+    parts.push(`${plural(subs, "subagent", "subagents")} ${subs === 1 ? "is" : "are"} working`);
   }
 
-  if (subs.length === 1) {
-    const s = subs[0]!;
-    const name = s.label && s.label !== "Subagent" ? `${s.label} subagent` : "1 subagent";
-    parts.push(s.working ? `${name} · working` : name);
-  } else if (subs.length > 1) {
-    const workingSubs = subs.filter((s) => s.working).length;
-    parts.push(
-      workingSubs === subs.length
-        ? `${subs.length} subagents · working`
-        : workingSubs > 0
-          ? `${subs.length} subagents (${workingSubs} working)`
-          : `${subs.length} subagents`,
-    );
-  }
+  if (terms > 0) parts.push(`${plural(terms, "terminal", "terminals")} running`);
 
-  if (terms.length === 1) {
-    const t = terms[0]!;
-    parts.push(t.working ? `${t.label} · running` : t.label);
-  } else if (terms.length > 1) {
-    parts.push(`${terms.length} terminals`);
-  }
+  for (const ind of indicators) parts.push(ind.label);
 
-  for (const ind of indicators) {
-    parts.push(ind.label);
-  }
-
-  return parts.join(" · ");
+  return parts.length > 0 ? parts.join(" • ") : "Idle";
 }
 
 /**
@@ -201,7 +192,7 @@ export function deriveSessionStatus(
   if (approvalCount > 0) {
     indicators.push({
       kind: "approval",
-      label: approvalCount === 1 ? "Waiting for approval" : `${approvalCount} approvals waiting`,
+      label: "Needs your approval",
       count: approvalCount,
     });
   }
@@ -216,7 +207,7 @@ export function deriveSessionStatus(
   if (opts.unread && !opts.isSelected) {
     indicators.push({
       kind: "unread",
-      label: "Unread reply",
+      label: "New replies",
     });
   }
 
@@ -224,7 +215,7 @@ export function deriveSessionStatus(
   if (scheduled > 0) {
     indicators.push({
       kind: "scheduled",
-      label: scheduled === 1 ? "1 scheduled" : `${scheduled} scheduled`,
+      label: `${plural(scheduled, "message", "messages")} scheduled`,
       count: scheduled,
     });
   }
@@ -232,7 +223,7 @@ export function deriveSessionStatus(
   if (summary.shared) {
     indicators.push({
       kind: "shared",
-      label: "Shared session",
+      label: "Shared with guests",
     });
   }
 
