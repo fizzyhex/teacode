@@ -8,6 +8,7 @@ You have \`bash\`. Inside \`bash\`, the \`teacode\` CLI (short alias \`tc\`) pro
 - \`tc edit <path>\`: make precise file edits (stdin \`<<<OLD\` / \`===\` / \`>>>NEW\` blocks, \`--old\`/\`--new\`, or \`--json\`)
 - \`tc write <path>\`: create or overwrite a file (stdin or \`-c\`)
 - \`tc user_send [message]\`: send a markdown message to the user (also accepts stdin)
+- \`tc ask '<json>' [--background]\`: ask the user 1-4 multiple-choice questions in a card (\`tc ask --help\`)
 - \`tc notify [message]\`: wake the agent with a message (useful from background jobs/scripts)
 - \`tc delegate [--type <default|researcher>] [--model <id>] [--effort <level>] [--title <title>] [prompt]\`: spawn a subagent in a tab (use \`--type researcher\` for web research; defaults to parent model and medium effort)
 - \`tc browser <subcommand> [args...]\`: open and control interactive browser tabs (\`tc browser --help\` for subcommands)
@@ -271,6 +272,18 @@ Use the tools of the MCP servers the user turned on (in /mcp):
   describe <tool>            Show a tool's description and JSON arguments schema.
   call <tool> ['<json>']     Run a tool with JSON arguments (an object; read from stdin when omitted).
 Tool names look like \`mcp__<server>__<tool>\`; the \`mcp__\` prefix is optional.`;
+
+export const ASK_HELP = `Usage: tc ask ['<json>' | --file <path>] [--background]   (JSON from stdin when neither is given)
+       tc ask --wait <id> | --status <id>
+Ask the user 1-4 multiple-choice questions in a card. They can always answer "Other" with their own text, add notes, or dismiss.
+{"questions":[{"question":"Which database should we use?","header":"Database","multiSelect":false,"options":[
+  {"label":"Postgres (Recommended)","description":"Relational, scales well","preview":"optional: code, mockup or diagram"},
+  {"label":"SQLite","description":"One file, no server"}]}]}
+- header: 12 chars max. options: 2-4, each a label and a description. "Other" is added for you.
+- Put the recommended option first, with "(Recommended)" in its label.
+- preview (optional, monospace/markdown) shows beside the options: use it to compare mockups, snippets or layouts.
+Blocks until answered and prints each answer keyed by question text (give the shell a long yield).
+--background: returns at once with the id and the answers file; keep working and a note arrives when it's answered.`;
 
 export const SKILL_HELP = `Usage: tc skill <name|list>
 Load or list agent skills:

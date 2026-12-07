@@ -278,6 +278,7 @@ button:disabled {
 .auth-card::before,
 .composer-box::before,
 .approval-card::before,
+.ask-card::before,
 .modal-sheet::before {
   content: "";
   position: absolute;
@@ -1823,6 +1824,382 @@ button:disabled {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+/* Agents' questions (`tc ask`): the approval card's frame, inline in the transcript. */
+.ask-card {
+  position: relative;
+  background: var(--bg-elevated);
+  border: 1px solid color-mix(in srgb, var(--accent-blue) 30%, transparent);
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-shadow: var(--shadow-float);
+  animation: rise-in var(--dur-slow) var(--ease-out);
+  outline: none;
+}
+
+.ask-card:focus-visible {
+  border-color: color-mix(in srgb, var(--accent-blue) 60%, transparent);
+}
+
+.ask-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.ask-icon {
+  color: var(--accent-blue);
+  margin-top: 2px;
+}
+
+.ask-title {
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.ask-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.ask-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ask-tab,
+.ask-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.ask-tab {
+  cursor: pointer;
+}
+
+.ask-tab-active {
+  color: var(--text-primary);
+  border-color: color-mix(in srgb, var(--accent-blue) 55%, transparent);
+  background: color-mix(in srgb, var(--accent-blue) 14%, transparent);
+}
+
+.ask-question {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--text-primary);
+}
+
+.ask-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.ask-body {
+  display: flex;
+  flex-direction: column;
+}
+
+/* Single-select with previews: options left, the focused option's preview right. */
+.ask-body-side {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr);
+  gap: 10px;
+  align-items: start;
+}
+
+.ask-options {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ask-option-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ask-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
+}
+
+.ask-option:disabled {
+  cursor: default;
+}
+
+.ask-option-focus {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.ask-option-on {
+  border-color: color-mix(in srgb, var(--accent-blue) 55%, transparent);
+  background: color-mix(in srgb, var(--accent-blue) 10%, var(--bg-surface));
+}
+
+.ask-key {
+  flex-shrink: 0;
+  width: 16px;
+  margin-top: 1px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.ask-mark {
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
+  border-radius: 50%;
+  border: 1.5px solid var(--border-strong);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--bg-void);
+}
+
+.ask-mark-check {
+  border-radius: 4px;
+}
+
+.ask-option-on .ask-mark {
+  border-color: var(--accent-blue);
+  background: var(--accent-blue);
+  box-shadow: inset 0 0 0 2px var(--bg-surface);
+}
+
+.ask-option-on .ask-mark-check {
+  box-shadow: none;
+}
+
+.ask-option-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.ask-option-label {
+  font-size: 13.5px;
+  font-weight: 500;
+}
+
+.ask-option-desc {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.ask-other-input,
+.ask-notes {
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-void);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 13px;
+  outline: none;
+}
+
+.ask-notes {
+  resize: vertical;
+  min-height: 52px;
+}
+
+.ask-other-input:focus,
+.ask-notes:focus {
+  border-color: color-mix(in srgb, var(--accent-blue) 55%, transparent);
+}
+
+.ask-preview {
+  margin: 0;
+  padding: 8px 10px;
+  background: var(--bg-void);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  white-space: pre;
+  overflow: auto;
+  max-height: 320px;
+}
+
+.ask-preview-side {
+  min-height: 100%;
+}
+
+.ask-preview-empty {
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+}
+
+/* Wide: the side pane shows the preview, so the copy under the option hides. */
+.ask-body-side .ask-preview-narrow {
+  display: none;
+}
+
+@media (max-width: 639px) {
+  .ask-body-side {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .ask-body-side .ask-preview-narrow {
+    display: block;
+  }
+  .ask-preview-side {
+    display: none;
+  }
+  .ask-key {
+    display: none;
+  }
+}
+
+.ask-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ask-actions-gap {
+  flex: 1;
+}
+
+.ask-card-done {
+  padding: 0;
+  gap: 0;
+  box-shadow: none;
+  border-color: var(--border-subtle);
+  background: var(--bg-surface);
+}
+
+.ask-card-done::before {
+  display: none;
+}
+
+.ask-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 12px;
+  background: transparent;
+  border: none;
+  color: var(--text-secondary);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ask-summary-icon {
+  color: var(--accent-green);
+  flex-shrink: 0;
+}
+
+.ask-card-dismissed .ask-summary-icon {
+  color: var(--text-muted);
+}
+
+.ask-summary-line {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ask-summary-caret {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.ask-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 2px 12px 12px 34px;
+}
+
+.ask-detail-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ask-detail-item .ask-question {
+  font-size: 13px;
+}
+
+.ask-detail-answers {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.ask-detail-notes {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  border-left: 2px solid var(--border-strong);
+  padding-left: 8px;
+  white-space: pre-wrap;
+}
+
+/* On the composer while a question waits. */
+.ask-pending-pill {
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid color-mix(in srgb, var(--accent-blue) 40%, transparent);
+  background: color-mix(in srgb, var(--accent-blue) 12%, var(--bg-elevated));
+  color: var(--text-primary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.ask-pending-pill .icon {
+  color: var(--accent-blue);
 }
 
 /* Scheduled tray */

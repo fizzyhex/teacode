@@ -127,7 +127,7 @@ fn monogram(name: &str, color: Rgba, size: f32) -> AnyElement {
 /// A setup or approval card's button: the shared action-button shape at
 /// `CONTROL` height (these cards sit on the composer), tinted with the
 /// provider's brand colour when primary. The glyph leads the label.
-fn button(id: impl Into<SharedString>, glyph: Option<Icon>, label: impl Into<SharedString>, primary: bool, brand: Rgba) -> StatefulHoverDiv {
+pub(super) fn button(id: impl Into<SharedString>, glyph: Option<Icon>, label: impl Into<SharedString>, primary: bool, brand: Rgba) -> StatefulHoverDiv {
     let (id, label): (SharedString, SharedString) = (id.into(), label.into());
     let glyph_color = if primary { colors::TEXT_PRIMARY() } else { colors::TEXT_SECONDARY() };
     div()

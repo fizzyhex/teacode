@@ -106,6 +106,9 @@ import {
 import { ownerAuthor } from "../auth/principal.ts";
 import { SwitchTickets } from "./switch-tickets.ts";
 import { getProviderSpec } from "../providers/catalog.ts";
+import { AskService, askReadyNote, claudeAnswers } from "./asks.ts";
+import { parseAskQuestions, type AskInfo } from "@teacode/protocol";
+import type { VendorQuestion } from "../models/native/permissions.ts";
 
 const MAX_INLINE_MEDIA_BYTES = 20 * 1024 * 1024; // 20MB safety cap
 
@@ -259,6 +262,8 @@ export class SessionEngine {
   private readonly lastUserNavNoteAt = new Map<string, number>();
   /** `tc switch` tickets (see switch-tickets.ts). */
   readonly switchTickets = new SwitchTickets();
+  /** Agents' questions to the user (`tc ask`, see asks.ts). */
+  readonly asks: AskService;
   /** Whether a message's author may still drive the session (owner, or a chat/drive guest of it). */
   private authorCanChat: (author: Author, sessionId: string) => boolean = (author) => author.kind === "owner";
   /** A `tc switch` waiting for the current turn to end, by session. */
@@ -298,6 +303,14 @@ export class SessionEngine {
       this.armScheduler();
     });
     this.schedulesReady = this.schedules.loadAll().then(() => this.armScheduler());
+    this.asks = new AskService(this.store.paths, {
+      emit: (event) => {
+        this.emit(event);
+        if ("sessionId" in event) void this.emitSessionUpdated(event.sessionId);
+      },
+      onResolved: (ask, waited) => this.onAskResolved(ask, waited),
+    });
+    this.registry.permissions.questionHandler = (question, signal) => this.askFromVendor(question, signal);
 
     this.shells = new ShellManager(this.store, {
       onStarted: (sessionId, tool, subagentId) => {
@@ -490,6 +503,45 @@ export class SessionEngine {
     });
     await this.injectNote(opts.sessionId, formatNote(opts.message), opts.subagentId);
     this.wakeAgent(opts.sessionId, opts.subagentId);
+  }
+
+  // --- `tc ask` -----------------------------------------------------------------
+
+  /** Who is asking, for the card: the model running that key's turn ("Claude Code"). */
+  askingAgentLabel(sessionId: string, subagentId?: string): string | undefined {
+    const active = this.activeModels.get(scheduleKey(sessionId, subagentId));
+    return active ? this.modelLabel(active.model) : undefined;
+  }
+
+  /** Nobody was blocked on the ask (`--background`, a restart): tell the agent with a note. */
+  private async onAskResolved(ask: AskInfo, waited: boolean): Promise<void> {
+    if (waited) return;
+    await this.injectNote(ask.sessionId, askReadyNote(ask), ask.subagentId);
+    this.wakeAgent(ask.sessionId, ask.subagentId);
+  }
+
+  /** Claude's own AskUserQuestion, shown as an ask card and answered the way Claude expects. */
+  private async askFromVendor(
+    question: VendorQuestion,
+    signal?: AbortSignal,
+  ): Promise<{ answers: Record<string, string> } | { dismissed: string } | { aborted: true }> {
+    const parsed = parseAskQuestions(question.input);
+    if (!parsed.ok) throw new Error(parsed.errors.join("\n"));
+    const ask = await this.asks.create({
+      sessionId: question.sessionId,
+      subagentId: question.subagentId,
+      questions: parsed.questions,
+      agent: getProviderSpec(question.providerId)?.displayName ?? this.askingAgentLabel(question.sessionId, question.subagentId),
+    });
+    let current: AskInfo | null = ask;
+    while (current?.status === "pending" && !signal?.aborted) {
+      current = await this.asks.wait(ask.sessionId, ask.id, 60_000, signal);
+    }
+    if (current?.status === "answered") return { answers: claudeAnswers(current) };
+    if (current?.status === "dismissed") {
+      return { dismissed: `The user dismissed the questions without answering${current.reason ? `: ${current.reason}` : "."}` };
+    }
+    return { aborted: true };
   }
 
   // --- `tc switch` -------------------------------------------------------------
@@ -1050,6 +1102,7 @@ export class SessionEngine {
     }
 
     const pendingApprovals = this.registry.permissions.pending(sessionId).length;
+    const pendingAsks = this.asks.pendingCount(sessionId);
     const scheduledCount = this.schedules
       .states(sessionId)
       .reduce((acc, st) => acc + st.items.length, 0);
@@ -1062,6 +1115,7 @@ export class SessionEngine {
       activeTurn,
       ...(agents.length > 0 ? { agents } : {}),
       ...(pendingApprovals > 0 ? { pendingApprovals } : {}),
+      ...(pendingAsks > 0 ? { pendingAsks } : {}),
       ...(scheduledCount > 0 ? { scheduledCount } : {}),
       ...(hasError ? { hasError: true } : {}),
     };
@@ -1089,6 +1143,7 @@ export class SessionEngine {
     if (!detail) return null;
     await this.schedules.ensureLoaded(id);
     detail.schedules = this.schedules.states(id);
+    detail.asks = await this.asks.list(id);
     const activeTurn = this.activeTurnInfo.get(id);
     if (activeTurn && !detail.turns.some((t) => t.id === activeTurn.id)) {
       detail.turns.push({ ...activeTurn });
@@ -1108,6 +1163,7 @@ export class SessionEngine {
     this.stopSession(id);
     await this.watcher.unwatchSession(id);
     await this.store.deleteSession(id);
+    this.asks.drop(id);
   }
 
   async resumeSession(id: string): Promise<SessionDetail | null> {

@@ -552,6 +552,9 @@ pub struct SessionSummary {
     /// Approval prompts waiting on the user in this session.
     #[serde(default)]
     pub pending_approvals: u32,
+    /// Agents' questions (`tc ask`) waiting on the user in this session.
+    #[serde(default)]
+    pub pending_asks: u32,
     /// Scheduled messages queued to send in this session.
     #[serde(default)]
     pub scheduled_count: u32,
@@ -731,7 +734,71 @@ pub struct SessionDetail {
     pub browsers: Vec<BrowserTabInfo>,
     #[serde(default)]
     pub schedules: Vec<ScheduleState>,
+    /// Agents' questions (`tc ask`), the session's and its subagents'.
+    #[serde(default)]
+    pub asks: Vec<AskInfo>,
     pub has_interrupted_work: bool,
+}
+
+// ---- Asks: agents' multiple-choice questions (`tc ask`) ---------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskOption {
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    /// Monospace or markdown shown beside the options (mockups, code).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskQuestion {
+    pub question: String,
+    pub header: String,
+    pub options: Vec<AskOption>,
+    #[serde(default)]
+    pub multi_select: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AskStatus {
+    Pending,
+    Answered,
+    Dismissed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskInfo {
+    pub id: String,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_id: Option<String>,
+    pub questions: Vec<AskQuestion>,
+    pub status: AskStatus,
+    /// The agent kept working while it waits (`tc ask --background`).
+    #[serde(default)]
+    pub background: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<String>,
+    /// Per question text: chosen labels plus any free text ("Other").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<std::collections::BTreeMap<String, Vec<String>>>,
+    /// Per question text: the user's notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub path: String,
 }
 
 // ---- Access & chat queue/steer ---------------------------------------------
@@ -1383,6 +1450,15 @@ pub enum DaemonEvent {
     #[serde(rename = "models.updated")]
     ModelsUpdated { models: Vec<ModelInfo> },
 
+    #[serde(rename = "ask.created", rename_all = "camelCase")]
+    AskCreated { session_id: String, ask: AskInfo },
+
+    #[serde(rename = "ask.updated", rename_all = "camelCase")]
+    AskUpdated { session_id: String, ask: AskInfo },
+
+    #[serde(rename = "ask.answered", rename_all = "camelCase")]
+    AskAnswered { session_id: String, ask: AskInfo },
+
     #[serde(rename = "permission.requested", rename_all = "camelCase")]
     PermissionRequested {
         session_id: String,
@@ -1540,6 +1616,41 @@ pub struct GitStatus {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn deserializes_ask_events() {
+        let ev: DaemonEvent = serde_json::from_value(json!({
+            "type": "ask.answered",
+            "sessionId": "s1",
+            "ask": {
+                "id": "abcd23",
+                "sessionId": "s1",
+                "subagentId": "sub1",
+                "questions": [{
+                    "question": "Which database?",
+                    "header": "Database",
+                    "multiSelect": false,
+                    "options": [
+                        { "label": "SQLite", "description": "File", "preview": "db" },
+                        { "label": "Postgres", "description": "Server" }
+                    ]
+                }],
+                "status": "answered",
+                "background": true,
+                "createdAt": "2026-01-01T00:00:00Z",
+                "answers": { "Which database?": ["SQLite"] },
+                "notes": { "Which database?": "keep it simple" },
+                "path": "~/.chat/s1/sub-sub1/ask-abcd23.md"
+            }
+        }))
+        .unwrap();
+        let DaemonEvent::AskAnswered { session_id, ask } = ev else { panic!("wrong variant") };
+        assert_eq!(session_id, "s1");
+        assert_eq!(ask.status, AskStatus::Answered);
+        assert_eq!(ask.subagent_id.as_deref(), Some("sub1"));
+        assert_eq!(ask.questions[0].options[0].preview.as_deref(), Some("db"));
+        assert_eq!(ask.answers.unwrap()["Which database?"], vec!["SQLite".to_string()]);
+    }
 
     #[test]
     fn deserializes_access_and_queue_types() {

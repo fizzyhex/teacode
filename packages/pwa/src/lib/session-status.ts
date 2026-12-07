@@ -210,6 +210,9 @@ export function deriveSessionStatus(
       label: "Needs your approval",
       count: approvalCount,
     });
+  } else if ((summary.pendingAsks ?? 0) > 0) {
+    // An agent's question waits on the user like an approval does.
+    indicators.push({ kind: "approval", label: "Has a question for you", count: summary.pendingAsks });
   }
 
   if (summary.hasError) {

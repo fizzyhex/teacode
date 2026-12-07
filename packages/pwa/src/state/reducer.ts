@@ -305,6 +305,14 @@ export function applyDaemonEvent(state: SessionViewPatch, event: DaemonEvent): S
       return { ...state, session: { ...state.session, schedules } };
     }
 
+    case "ask.created":
+    case "ask.updated":
+    case "ask.answered": {
+      if (!state.session || state.session.id !== event.sessionId) return state;
+      const asks = upsertById(state.session.asks ?? [], event.ask);
+      return { ...state, session: { ...state.session, asks } };
+    }
+
     case "permission.requested": {
       const exists = state.permissions.some((p) => p.requestId === event.request.requestId);
       const permissions = exists ? state.permissions : [...state.permissions, event.request];

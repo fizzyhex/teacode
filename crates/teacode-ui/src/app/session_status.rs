@@ -166,6 +166,9 @@ pub(super) fn derive_status(s: &SessionSummary, inputs: &StatusInputs) -> Status
     let approvals = (s.pending_approvals as usize).max(inputs.client_approvals);
     if approvals > 0 {
         indicators.push(Indicator { kind: IndicatorKind::Approval, label: "Needs your approval".into() });
+    } else if s.pending_asks > 0 {
+        // An agent's question waits on the user like an approval does.
+        indicators.push(Indicator { kind: IndicatorKind::Approval, label: "Has a question for you".into() });
     }
     if s.has_error {
         indicators.push(Indicator { kind: IndicatorKind::Error, label: "Last turn failed".into() });

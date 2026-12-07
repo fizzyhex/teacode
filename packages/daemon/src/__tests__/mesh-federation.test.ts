@@ -14,6 +14,7 @@ import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   RpcErrorCodes,
+  type AskInfo,
   type DaemonEvent,
   type DaemonIdentity,
   type McpServerInfo,
@@ -844,4 +845,37 @@ describe("MCP servers on a linked device", () => {
     await stopDaemon(b);
     await waitFor(async () => (await a.owner.call<McpServerInfo[]>("mcp.list")).length === 0);
   }, 60_000);
+});
+
+describe("asks on a linked device", () => {
+  test("listed, evented and answered from here, through the link", async () => {
+    const [a, b] = await linkedPair();
+    const session = await b.engine.createSession({});
+    const ref = `@${b.id}/${session.id}`;
+    await a.owner.call("session.subscribe", { id: ref });
+    const ask = await b.engine.asks.create({
+      sessionId: session.id,
+      background: true,
+      questions: [
+        {
+          question: "Ship it?",
+          header: "Ship",
+          multiSelect: false,
+          options: [
+            { label: "Yes", description: "Now" },
+            { label: "No", description: "Later" },
+          ],
+        },
+      ],
+    });
+    const created = await a.owner.waitForEvent<Extract<DaemonEvent, { type: "ask.created" }>>(
+      (e) => e.type === "ask.created" && e.sessionId === ref,
+    );
+    expect(created.ask.sessionId).toBe(ref);
+    const listed = await a.owner.call<AskInfo[]>("ask.list", { sessionId: ref });
+    expect(listed.map((x) => [x.id, x.sessionId])).toEqual([[ask.id, ref]]);
+    await a.owner.call("ask.answer", { sessionId: ref, askId: ask.id, answers: { "Ship it?": ["Yes"] } });
+    expect((await b.engine.asks.get(session.id, ask.id))?.status).toBe("answered");
+    await a.owner.waitForEvent((e) => e.type === "ask.answered" && e.sessionId === ref);
+  });
 });
