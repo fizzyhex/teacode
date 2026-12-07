@@ -68,6 +68,10 @@ function makeAdapter(reply: string) {
           await sleep(10);
         }
       }
+      if (last?.role === "user" && last.content.includes("fail")) {
+        yield { type: "error", message: "undefined is not an object (evaluating 'instrumentCache.get')" };
+        return;
+      }
       yield { type: "text_delta", delta: reply };
       yield { type: "done", stopReason: "stop" };
     },
@@ -613,6 +617,27 @@ describe("remote models", () => {
     expect(b.requests.length).toBe(1);
     expect(b.requests[0]!.tools.length).toBeGreaterThan(0);
     expect((await b.owner.call<SessionSummary[]>("session.list")).length).toBe(0);
+  });
+
+  test("a peer's stream error fails the turn visibly, and the transcript keeps it", async () => {
+    const [a, b] = await linkedPair();
+    await waitFor(() => a.registry.list().some((m) => m.provider === `remote:${b.id}:mock`));
+    const row = a.registry.list().find((m) => m.provider === `remote:${b.id}:mock`)!;
+    const s = await a.owner.call<SessionSummary>("session.create", { cwd: a.root });
+    await a.owner.call("session.subscribe", { id: s.id });
+    await a.owner.call("chat.send", {
+      sessionId: s.id,
+      text: "please fail",
+      mentions: [{ agent: "Claude", provider: row.provider, model: "claude-test" }],
+    });
+    const finished = await a.owner.waitForEvent<Extract<DaemonEvent, { type: "turn.finished" }>>(
+      (e) => e.type === "turn.finished" && e.sessionId === s.id,
+      10_000,
+    );
+    expect(finished.error).toContain("instrumentCache");
+    // Reopened later (another client, a restart), the turn still says why it failed.
+    const detail = await a.owner.call<SessionDetail>("session.get", { id: s.id });
+    expect(detail.turns.at(-1)?.error).toContain("instrumentCache");
   });
 
   test("model.stream: chunks go to the caller only, media arrive as files, cancel stops it", async () => {

@@ -140,6 +140,8 @@ export type SessionLogEntry =
       tokensUsed?: number;
       usagePercent?: number;
       usageLabel?: string;
+      /** The turn's error, when it failed. */
+      error?: string;
     };
 
 /** What an unread message still needs when the agent reads it (attachments are already saved). */
@@ -641,6 +643,7 @@ export class SessionStore {
           usagePercent: entry.usagePercent,
           usageLabel: entry.usageLabel,
           subagentId,
+          ...(entry.error ? { error: entry.error } : {}),
         });
       }
     }

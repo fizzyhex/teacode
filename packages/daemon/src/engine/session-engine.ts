@@ -3243,6 +3243,7 @@ export class SessionEngine {
             tokensUsed,
             usagePercent: turnUsagePercent,
             usageLabel: turnUsageLabel,
+            ...(turnError ? { error: turnError } : {}),
           },
           opts.subagentId,
         )

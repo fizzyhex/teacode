@@ -2586,6 +2586,7 @@ impl TeaCodeApp {
                     usage_percent: usage_percent.or(live_usage_pct),
                     usage_label: usage_label.or(live_usage_lbl),
                     subagent_id: subagent_id.clone(),
+                    error: error.clone(),
                 };
                 if let Some(detail) = details_mut!(self).get_mut(&session_id) {
                     let target_turns = if let Some(sub_id) = subagent_id.as_deref() {
@@ -12747,7 +12748,7 @@ impl TeaCodeApp {
                         Some((f - s).max(0) as u64)
                     })
                     .unwrap_or(0);
-                let el = self.render_turn_subtext(
+                let subtext = self.render_turn_subtext(
                     &turn.id,
                     false,
                     duration_secs,
@@ -12755,6 +12756,28 @@ impl TeaCodeApp {
                     turn.usage_percent,
                     turn.usage_label.as_deref(),
                 );
+                // A failed turn says why in the transcript, not only in a toast the
+                // owner may never have seen (another session was open, or none).
+                let el = match turn.error.as_deref().filter(|e| !e.trim().is_empty()) {
+                    Some(err) => div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("turn-error-{}", turn.id)))
+                                .w_full()
+                                .min_w_0()
+                                .px(px(2.0))
+                                .text_size(px(12.5))
+                                .text_color(colors::ACCENT_RED())
+                                .child(SharedString::from(format!("Turn failed: {}", err.trim()))),
+                        )
+                        .child(subtext)
+                        .into_any_element(),
+                    None => subtext,
+                };
                 self.enter_item(key, el)
             }
             ConvRow::Thinking(_) => {

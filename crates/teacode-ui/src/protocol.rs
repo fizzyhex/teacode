@@ -649,6 +649,9 @@ pub struct TurnInfo {
     pub usage_label: Option<String>,
     #[serde(default)]
     pub subagent_id: Option<String>,
+    /// Why the turn failed (a provider or linked-device error).
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

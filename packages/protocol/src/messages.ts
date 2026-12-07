@@ -625,6 +625,8 @@ export const TurnInfoSchema = z.object({
   usagePercent: z.number().optional(),
   usageLabel: z.string().optional(),
   subagentId: z.string().optional(),
+  /** Why the turn failed (a provider or peer error), kept so the transcript still shows it later. */
+  error: z.string().optional(),
 });
 export type TurnInfo = z.infer<typeof TurnInfoSchema>;
 
