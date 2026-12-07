@@ -8205,6 +8205,28 @@ impl TeaCodeApp {
         box_el.into_any_element()
     }
 
+    /// `tc switch`: one quiet line ("Copilot handed over to Claude Code"), not a tool card.
+    fn render_handover_line(t: &ToolRunInfo) -> AnyElement {
+        div()
+            .id(SharedString::from(format!("handover-{}", t.id)))
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .px(px(2.0))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(icon(Icon::ArrowBendDownRight, 12.0, colors::TEXT_MUTED()))
+            .child(
+                div()
+                    .min_w_0()
+                    .text_size(px(11.5))
+                    .text_color(colors::TEXT_MUTED())
+                    .child(t.title.clone()),
+            )
+            .into_any_element()
+    }
+
     fn render_tool_card(
         &self,
         session_id: &str,
@@ -8212,6 +8234,9 @@ impl TeaCodeApp {
         children: &[ToolRunInfo],
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if t.tool == "handover" {
+            return Self::render_handover_line(t);
+        }
         let tid = t.id.clone();
         let s_id = session_id.to_string();
         let accent = match t.status {

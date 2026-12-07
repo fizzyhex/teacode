@@ -1624,6 +1624,16 @@ button:disabled {
 
 /* Thinking row */
 
+/* `tc switch`: who handed the reply to whom. */
+.handover-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 2px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
 .thinking-row {
   position: absolute;
   left: 0;

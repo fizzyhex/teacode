@@ -166,6 +166,66 @@ export function delegateHelpNote(): string {
   return formatNote(DELEGATE_HELP);
 }
 
+/**
+ * `tc switch`: shown only by `tc switch --help`, never in the tool list or
+ * the system prompt. Agents learn of it from the notes below, which carry
+ * the tickets.
+ */
+export const SWITCH_HELP = `Usage: teacode switch <ticket>
+Hand the reply to the user's message to another model, which answers it in this chat and stays the responder.
+Tickets come in daemon notes (e.g. when the user names another model mid-message); each names one model and effort.
+A ticket belongs to this session and works once. It also ends when a newer user message arrives, or after 30 minutes.
+After switching, end your turn without answering. The new model is told who handed over and gets a ticket to hand back.`;
+
+/** A copy-pasteable `tc delegate` for running `model` as a subagent. */
+export function delegateCommand(
+  model: { provider: string; id: string; role?: string; supportsReasoning: boolean },
+  effort?: string,
+): string {
+  const type = model.role === "researcher" || model.role === "licensing" ? ` --type ${model.role}` : "";
+  const effortFlag = model.supportsReasoning && effort ? ` --effort ${effort}` : "";
+  return `tc delegate${type} --model ${model.provider}/${model.id}${effortFlag} "<prompt>"`;
+}
+
+export interface MentionSwitchOption {
+  /** "Claude Code" */
+  label: string;
+  /** Absent when the message's author can't hand the turn over. */
+  ticket?: string;
+  /** From delegateCommand. */
+  delegate: string;
+}
+
+/** For models the user named mid-message: how to hand them the reply, or run them as a subagent. */
+export function mentionSwitchNote(options: MentionSwitchOption[]): string {
+  const single = options.length === 1;
+  const blocks = options.map((o) => {
+    const lines: string[] = [];
+    if (o.ticket) lines.push(`Run \`tc switch ${o.ticket}\` if ${o.label} should answer this instead of you.`);
+    lines.push(`Use \`${o.delegate}\` to run ${single ? "them" : o.label} as a subagent.`);
+    return lines.join("\n");
+  });
+  return formatNote(blocks.join("\n\n"));
+}
+
+/** What the new responder reads after `tc switch`. */
+export function handoverNote(opts: { from: string; text: string; handBackTicket?: string }): string {
+  const quoted = opts.text
+    .trim()
+    .split(/\r?\n/)
+    .map((line) => (line ? `> ${line}` : ">"))
+    .join("\n");
+  const lines = [
+    `${opts.from} handed the user's message over to you; the user had addressed it to ${opts.from}:`,
+    "",
+    quoted,
+  ];
+  if (opts.handBackTicket) {
+    lines.push("", `If ${opts.from} should take this back, run \`tc switch ${opts.handBackTicket}\`.`);
+  }
+  return formatNote(lines.join("\n"));
+}
+
 export const BROWSER_HELP = `Usage: tc browser <subcommand> [options]
 Control native interactive Browser tabs (all subcommands accept \`-t|--tab <tab_id>\`, defaulting to the session's active/latest browser tab):
   new [url] [--title <title>] [--width <px>] [--height <px>] [--ephemeral] [--focus]

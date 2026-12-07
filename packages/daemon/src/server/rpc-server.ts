@@ -32,7 +32,7 @@ import { FileSearchIndex } from "../storage/file-search.ts";
 import { resolveCwd } from "../storage/paths.ts";
 import { readSettings, writeSettings } from "../storage/settings.ts";
 import { AccessStore, type StoredDevice, type StoredInvite } from "../auth/access-store.ts";
-import { authorize } from "../auth/authorization.ts";
+import { authorize, levelAtLeast } from "../auth/authorization.ts";
 import { HandoffManager } from "../auth/handoff.ts";
 import { HostPolicy } from "../auth/host-policy.ts";
 import { pairingAddresses, PairingManager } from "../auth/pairing.ts";
@@ -206,6 +206,14 @@ export class DaemonRpcServer implements UiCommandRouter {
       this.broadcastEvent(event);
     });
     this.engine.setUiCommandRouter(this);
+    // `tc switch` tickets act with their message author's access as it is now.
+    this.engine.setAuthorAccessCheck((author, sessionId) => {
+      if (author.kind === "owner") return true;
+      const invite = this.access.getInvite(author.id);
+      return Boolean(
+        invite && !this.access.isExpired(invite) && invite.sessionId === sessionId && levelAtLeast(invite.level, "chat"),
+      );
+    });
 
     const self = this;
     this.server = Bun.serve<ClientState>({

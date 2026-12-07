@@ -94,6 +94,14 @@ export async function handleAgentApi(
     });
     return Response.json(result);
   }
+  if (pathname === "/api/switch") {
+    const result = await engine.switchResponder({
+      sessionId: String(body.sessionId ?? ""),
+      ticket: String(body.ticket ?? ""),
+      subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
+    });
+    return Response.json(result);
+  }
   if (pathname === "/api/web-search") {
     const result = await engine.runWebSearch({
       sessionId: String(body.sessionId ?? ""),

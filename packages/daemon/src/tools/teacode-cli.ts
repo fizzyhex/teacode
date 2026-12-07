@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { access } from "node:fs/promises";
 import { basename } from "node:path";
-import { BROWSER_HELP, DELEGATE_HELP, SKILL_HELP, TAB_HELP } from "../context/system-prompt.ts";
+import { BROWSER_HELP, DELEGATE_HELP, SKILL_HELP, SWITCH_HELP, TAB_HELP } from "../context/system-prompt.ts";
 import {
   executeEditFile,
   executeReadFile,
@@ -90,6 +90,8 @@ Send a markdown message to the user. Reads stdin if no positional message is giv
   notify: `Usage: teacode notify [message]
 Wake/trigger the agent with a <note> message. Reads stdin if no positional message is given.`,
   delegate: DELEGATE_HELP,
+  // Not in the main help on purpose: agents learn of it from the notes that carry tickets.
+  switch: SWITCH_HELP,
   browser: BROWSER_HELP,
   tab: TAB_HELP,
   skill: SKILL_HELP,
@@ -484,6 +486,23 @@ async function cmdDelegate(args: string[]): Promise<void> {
   });
   const content = res && typeof res.content === "string" ? res.content : "Subagent finished.";
   if (res && res.isError) {
+    console.error(content);
+    process.exit(1);
+  }
+  console.log(content);
+}
+
+async function cmdSwitch(args: string[]): Promise<void> {
+  if (args.length === 0 || args.includes("--help") || args.includes("-h")) {
+    console.log(TOOL_HELP.switch);
+    return;
+  }
+  if (!DAEMON_HTTP || !SESSION_ID) {
+    throw new Error("teacode switch requires an active teacode session (TEACODE_DAEMON_HTTP / TEACODE_SESSION_ID not set).");
+  }
+  const res = await postDaemon("/api/switch", { ticket: args[0] });
+  const content = res && typeof res.content === "string" ? res.content : "Switch failed.";
+  if (!res || res.ok !== true) {
     console.error(content);
     process.exit(1);
   }
@@ -1001,6 +1020,9 @@ async function main(): Promise<void> {
       break;
     case "delegate":
       await cmdDelegate(rest);
+      break;
+    case "switch":
+      await cmdSwitch(rest);
       break;
     case "web_search":
       await cmdWebSearch(rest);

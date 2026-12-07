@@ -67,11 +67,15 @@ import {
   backgroundedTaskLine,
   browserHelpNote,
   browserUserNavigatedNote,
+  delegateCommand,
   delegateHelpNote,
   formatNote,
+  handoverNote,
   interruptedStepLine,
   interruptedToolsNote,
   licensingClearanceNote,
+  mentionSwitchNote,
+  type MentionSwitchOption,
   sectionEditedNote,
   sectionPinnedNote,
   sectionUnpinnedNote,
@@ -95,6 +99,8 @@ import {
   type ScheduledSend,
 } from "./schedules.ts";
 import { ownerAuthor } from "../auth/principal.ts";
+import { SwitchTickets } from "./switch-tickets.ts";
+import { getProviderSpec } from "../providers/catalog.ts";
 
 const MAX_INLINE_MEDIA_BYTES = 20 * 1024 * 1024; // 20MB safety cap
 
@@ -242,6 +248,15 @@ export class SessionEngine {
   private shuttingDown = false;
   /** Debounce timestamps for user-driven browser navigation notes, keyed by tabId. */
   private readonly lastUserNavNoteAt = new Map<string, number>();
+  /** `tc switch` tickets (see switch-tickets.ts). */
+  readonly switchTickets = new SwitchTickets();
+  /** Whether a message's author may still drive the session (owner, or a chat/drive guest of it). */
+  private authorCanChat: (author: Author, sessionId: string) => boolean = (author) => author.kind === "owner";
+  /** A `tc switch` waiting for the current turn to end, by session. */
+  private readonly pendingHandovers = new Map<
+    string,
+    { target: Mention; from: string; fromMention?: Mention; text: string; author: Author }
+  >();
 
   constructor(opts: { store?: SessionStore; registry?: ModelRegistry; macros?: MacroRegistry; skills?: SkillRegistry } = {}) {
     this.store = opts.store ?? new SessionStore();
@@ -302,6 +317,11 @@ export class SessionEngine {
   onEvent(listener: EventListener): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  /** The server's check of a message author's current access (tickets act with it). */
+  setAuthorAccessCheck(check: (author: Author, sessionId: string) => boolean): void {
+    this.authorCanChat = check;
   }
 
   /** Where agents call back (`/api/*`) and the bearer token they must send. */
@@ -441,6 +461,214 @@ export class SessionEngine {
     });
     await this.injectNote(opts.sessionId, formatNote(opts.message), opts.subagentId);
     this.wakeAgent(opts.sessionId, opts.subagentId);
+  }
+
+  // --- `tc switch` -------------------------------------------------------------
+
+  /** "Claude Code" for a vendor agent, the model's own name otherwise. */
+  private modelLabel(model: ModelInfo): string {
+    return getProviderSpec(model.provider)?.displayName ?? model.displayName;
+  }
+
+  /**
+   * Mentions the message starts with, plus models picked without being typed
+   * (`addressed`: they answer, as before), and the rest (`named`: models the
+   * user only talks about, offered to the agent through a note).
+   */
+  private splitMentions(text: string, merged: Mention[]): { addressed: Mention[]; named: Mention[] } {
+    const byAlias = new Map(merged.map((m) => [m.agent.toLowerCase(), m] as const));
+    const typed = new Set<string>();
+    const anywhere = /(?:^|\s)@([A-Za-z][A-Za-z0-9._-]*(?:\s+Researcher)?)/gi;
+    for (let m = anywhere.exec(text); m; m = anywhere.exec(text)) typed.add(m[1]!.toLowerCase());
+
+    const leading: Mention[] = [];
+    const lead = /^\s*@([A-Za-z][A-Za-z0-9._-]*(?:\s+Researcher)?)(?:\s+#\d+)?[,:]?(?=\s|$)/i;
+    let rest = text;
+    for (let m = lead.exec(rest); m; m = lead.exec(rest)) {
+      const mention = byAlias.get(m[1]!.toLowerCase());
+      if (!mention) break;
+      if (!leading.includes(mention)) leading.push(mention);
+      rest = rest.slice(m[0].length);
+    }
+    const picked = merged.filter((m) => !typed.has(m.agent.toLowerCase()) && !leading.includes(m));
+    const addressed = [...leading, ...picked];
+    return { addressed, named: merged.filter((m) => !addressed.includes(m)) };
+  }
+
+  /**
+   * The note for models named mid-message: a single-use `tc switch` ticket
+   * each (when the author may drive the session) and the `tc delegate` that
+   * runs them as a subagent. Null when there is nothing to offer.
+   */
+  private mentionSwitchNoteFor(
+    sessionId: string,
+    named: Mention[],
+    current: { model: ModelInfo; reasoning: ReasoningLevel } | null | undefined,
+    author: Author,
+    originText: string,
+  ): string | null {
+    const canSwitch = this.authorCanChat(author, sessionId);
+    const group = this.switchTickets.newGroup();
+    const seen = new Set<string>();
+    const options: MentionSwitchOption[] = [];
+    for (const mention of named) {
+      const resolved = this.registry.resolveMention(mention);
+      if (!resolved || this.registry.unavailableReason(resolved.model)) continue;
+      const key = `${resolved.model.provider}/${resolved.model.id}/${resolved.reasoning}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (
+        current &&
+        current.model.provider === resolved.model.provider &&
+        current.model.id === resolved.model.id &&
+        current.reasoning === resolved.reasoning
+      ) {
+        continue; // the agent already answering
+      }
+      const label = this.modelLabel(resolved.model);
+      const ticket = canSwitch
+        ? this.switchTickets.mint({
+            sessionId,
+            target: {
+              agent: mention.agent,
+              provider: resolved.model.provider,
+              model: resolved.model.id,
+              reasoning: resolved.reasoning,
+            },
+            targetLabel: label,
+            originText,
+            author,
+            group,
+            kind: "mention",
+          }).id
+        : undefined;
+      options.push({ label, ticket, delegate: delegateCommand(resolved.model, resolved.reasoning) });
+    }
+    return options.length > 0 ? mentionSwitchNote(options) : null;
+  }
+
+  /**
+   * `tc switch <ticket>`: make the ticket's model the session's responder.
+   * It answers the user's message once the current turn ends (at once if
+   * none is running), told who handed over and how to hand back.
+   */
+  async switchResponder(opts: {
+    sessionId: string;
+    ticket: string;
+    subagentId?: string;
+  }): Promise<{ ok: boolean; content: string }> {
+    const fail = (content: string) => ({ ok: false, content });
+    if (opts.subagentId) return fail("tc switch only works for the main chat's agent.");
+    const ticketId = opts.ticket.trim();
+    if (!ticketId) return fail("Missing ticket. Usage: tc switch <ticket>");
+    const meta = await this.store.loadMeta(opts.sessionId);
+    if (!meta) return fail(`Session ${opts.sessionId} not found.`);
+
+    // Checks that don't use the ticket up come first.
+    const peek = this.switchTickets.get(ticketId);
+    let target: { model: ModelInfo; reasoning: ReasoningLevel } | null = null;
+    if (peek && peek.sessionId === opts.sessionId && peek.state === "open") {
+      if (!this.authorCanChat(peek.author, opts.sessionId)) {
+        return fail(`Ticket ${peek.id} can't be used: whoever wrote that message can no longer chat here.`);
+      }
+      target = this.registry.resolveMention(peek.target);
+      const unavailable = target ? this.registry.unavailableReason(target.model) : `${peek.targetLabel} isn't available.`;
+      if (unavailable) return fail(unavailable);
+    }
+    const running = this.activeModels.get(opts.sessionId);
+    const from =
+      (this.activeTurns.has(opts.sessionId) && running ? running : null) ??
+      this.registry.resolveMention(meta.activeAgents[0]);
+    if (
+      target &&
+      from &&
+      from.model.provider === target.model.provider &&
+      from.model.id === target.model.id &&
+      from.reasoning === target.reasoning
+    ) {
+      return fail(`${peek!.targetLabel} is already answering.`);
+    }
+
+    const taken = this.switchTickets.take(ticketId, opts.sessionId);
+    if (!taken.ok) return fail(taken.error);
+    const ticket = taken.ticket;
+
+    const fromLabel = from ? this.modelLabel(from.model) : "The previous agent";
+    const fromMention: Mention | undefined = from
+      ? {
+          agent:
+            meta.activeAgents[0] && this.registry.resolveMention(meta.activeAgents[0])?.model.id === from.model.id
+              ? meta.activeAgents[0].agent
+              : from.model.agentAlias,
+          provider: from.model.provider,
+          model: from.model.id,
+          reasoning: from.reasoning,
+        }
+      : undefined;
+
+    const seen = new Set<string>();
+    meta.activeAgents = [ticket.target, ...meta.activeAgents].filter((m) => {
+      const k = m.agent.toLowerCase();
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+    await this.store.saveMeta(meta);
+    this.emit({
+      type: "session.updated",
+      session: this.enrichSummary(this.store.toSummary(meta, 0, 0), this.isBusy(opts.sessionId)),
+    });
+
+    await this.reportCliToolEvent({
+      sessionId: opts.sessionId,
+      tool: "handover",
+      title: `${fromLabel} handed over to ${ticket.targetLabel}`,
+      status: "completed",
+    });
+
+    // The hand-back ticket is minted when the new turn starts, after any
+    // newer user message is read (which would end it).
+    this.pendingHandovers.set(opts.sessionId, {
+      target: ticket.target,
+      from: fromLabel,
+      fromMention,
+      text: ticket.originText,
+      author: ticket.author,
+    });
+    this.bump(opts.sessionId);
+    this.drain(opts.sessionId);
+    return {
+      ok: true,
+      content: `Handed over to ${ticket.targetLabel}. End your turn now without answering; ${ticket.targetLabel} will answer the user's message.`,
+    };
+  }
+
+  /** Start the turn a `tc switch` asked for: the hand-back note first, then the new responder. */
+  private async takePendingHandover(sessionId: string): Promise<AgentLoopOptions | null> {
+    const data = this.pendingHandovers.get(sessionId);
+    if (!data) return null;
+    this.pendingHandovers.delete(sessionId);
+    const handBack =
+      data.fromMention && this.authorCanChat(data.author, sessionId)
+        ? this.switchTickets.mint({
+          sessionId,
+          target: data.fromMention,
+          targetLabel: data.from,
+          originText: data.text,
+          author: data.author,
+          group: this.switchTickets.newGroup(),
+          kind: "handback",
+        })
+      : undefined;
+    await this.injectNote(
+      sessionId,
+      handoverNote({
+        from: data.from,
+        text: data.text,
+        handBackTicket: handBack?.id,
+      }),
+    );
+    return { primaryMention: data.target };
   }
 
   async sendUserMessage(opts: {
@@ -1354,6 +1582,7 @@ export class SessionEngine {
             attachments: msg.entry.attachments,
             editedFiles: pending.editedFiles,
             cwd: pending.cwd,
+            author: msg.entry.author ?? ownerAuthor(),
           },
           { startsTurn: false },
         );
@@ -1522,6 +1751,14 @@ export class SessionEngine {
   ): Promise<boolean> {
     const key = scheduleKey(sessionId, subagentId);
     let runOpts = this.stoppedKeys.has(key) ? null : await this.readUnread(sessionId, subagentId, { needsFollowUp: !first });
+    if (!subagentId && this.pendingHandovers.has(sessionId)) {
+      // A stop drops it: the switch already made the new model the responder.
+      const handover = this.stoppedKeys.has(key)
+        ? (this.pendingHandovers.delete(sessionId), null)
+        : await this.takePendingHandover(sessionId);
+      // A message read just now that names who answers wins; otherwise the new responder takes it.
+      runOpts = runOpts ?? handover;
+    }
     if (first) {
       const prepared = await this.prepareUserMessage(sessionId, subagentId, first.payload, first.author, "start");
       onMessageId?.(prepared.entry.id);
@@ -1850,6 +2087,7 @@ export class SessionEngine {
         attachments,
         editedFiles: opts.editedFiles,
         cwd: opts.cwd,
+        author,
       },
       { startsTurn: true },
     );
@@ -1909,6 +2147,7 @@ export class SessionEngine {
       attachments?: MediaAttachment[];
       editedFiles?: string[];
       cwd?: string | null;
+      author: Author;
     },
     opts: { startsTurn: boolean },
   ): Promise<{
@@ -1992,12 +2231,16 @@ export class SessionEngine {
       meta.title = msg.text.trim().slice(0, 60);
     }
 
-    // Merge explicit mentions + any `@Word` mentions in the text
+    // Merge explicit mentions + any `@Word` mentions in the text. Only the
+    // ones the message starts with (or picked without being typed) choose who
+    // answers; a model named later is offered to the agent instead (see
+    // mentionSwitchNote), so "talk to @X about Y" stays with the current agent.
     const mergedMentions = this.mergeMentions(textForAgent, msg.mentions);
-    if (mergedMentions.length > 0) {
+    const { addressed, named } = this.splitMentions(textForAgent, mergedMentions);
+    if (addressed.length > 0) {
       const seen = new Set<string>();
       const orderedAgents: Mention[] = [];
-      for (const m of [...mergedMentions, ...meta.activeAgents]) {
+      for (const m of [...addressed, ...meta.activeAgents]) {
         const k = m.agent.toLowerCase();
         if (!seen.has(k)) {
           seen.add(k);
@@ -2007,7 +2250,13 @@ export class SessionEngine {
       meta.activeAgents = orderedAgents;
     }
 
-    let agentText = this.formatAgentFacingText(textForAgent, msg.mentions, mergedMentions);
+    // Models only talked about stay as typed (`@ClaudeCode`); the switch note below names them.
+    let agentText = this.formatAgentFacingText(
+      textForAgent,
+      msg.mentions,
+      mergedMentions,
+      new Set(named.map((m) => m.agent.toLowerCase())),
+    );
     if (attachmentsBlock) {
       agentText = agentText ? `${agentText}\n\n${attachmentsBlock}` : attachmentsBlock;
     }
@@ -2042,12 +2291,19 @@ export class SessionEngine {
       }
     }
 
-    const primaryMention = mergedMentions[0] ?? meta.activeAgents[0];
+    const primaryMention = addressed[0] ?? meta.activeAgents[0];
     const resolvedPrimary = primaryMention
       ? this.registry.resolveMention(primaryMention)
       : this.registry.resolveMention();
     const unavailable = resolvedPrimary ? this.registry.unavailableReason(resolvedPrimary.model) : null;
     if (unavailable && opts.startsTurn) throw new Error(unavailable);
+
+    // A newer message ends the tickets minted for earlier ones.
+    this.switchTickets.supersede(sessionId);
+    const switchNote = this.mentionSwitchNoteFor(sessionId, named, resolvedPrimary, msg.author, textForAgent);
+    if (switchNote) agentText = agentText ? `${agentText}
+
+${switchNote}` : switchNote;
     const macroApplied = await this.applyMacros(
       sessionId,
       msg.text,
@@ -2159,8 +2415,14 @@ export class SessionEngine {
   /**
    * Expands inline `@Agent` mentions into explicit `<AGENT model=..., effort=...>` tags
    * for the agent-facing prompt, while stripping a leading `@Agent` addressee prefix.
+   * Aliases in `keepAsTyped` stay `@Alias` (a note elsewhere says who they are).
    */
-  formatAgentFacingText(rawText: string, explicitMentions: Mention[], mergedMentions: Mention[]): string {
+  formatAgentFacingText(
+    rawText: string,
+    explicitMentions: Mention[],
+    mergedMentions: Mention[],
+    keepAsTyped: Set<string> = new Set(),
+  ): string {
     const byAlias = new Map<string, Mention>();
     for (const m of [...mergedMentions, ...explicitMentions]) {
       byAlias.set(m.agent.toLowerCase(), m);
@@ -2202,6 +2464,7 @@ export class SessionEngine {
       (full, prefix: string, alias: string) => {
         if (!byAlias.has(alias.toLowerCase())) return full;
         const consumed = consumeMention(alias);
+        if (keepAsTyped.has(alias.toLowerCase())) return full;
         const tag = resolveTag(alias, consumed);
         return tag ? `${prefix}${tag}` : full;
       },

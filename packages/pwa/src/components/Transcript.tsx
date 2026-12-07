@@ -582,6 +582,15 @@ export function Transcript({
             />
           );
         }
+        if (item.data.tool === "handover") {
+          // `tc switch`: one quiet line ("Copilot handed over to Claude Code").
+          return (
+            <div key={`t-${item.data.id}`} class="handover-line">
+              <Icon name="arrow-bend-down-right" class="icon-xs" />
+              <span>{item.data.title}</span>
+            </div>
+          );
+        }
         return <ToolRunRow key={`t-${item.data.id}`} sessionId={sessionId} tool={item.data} />;
       })}
 
