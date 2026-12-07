@@ -22,6 +22,12 @@ import {
   toolOutputs,
 } from "../state/store.ts";
 import { Icon, type IconName } from "./Icon.tsx";
+import {
+  MessageActionBar,
+  shouldIgnoreMessageTap,
+  useCopyFeedback,
+  type MessageActionItem,
+} from "./MessageActionBar.tsx";
 
 /** SVG can carry script: shown only through <img> (which never runs it), never opened as a page. */
 function isSvgPath(rawPath: string): boolean {
@@ -122,13 +128,18 @@ function AttachmentRow({
 function UserMessageBubble({
   sessionId,
   message,
+  actionBarVisible,
+  onSelect,
 }: {
   sessionId: string;
   message: UserMessage;
+  actionBarVisible: boolean;
+  onSelect: () => void;
 }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(message.text);
   const [busy, setBusy] = useState(false);
+  const [copied, triggerCopy] = useCopyFeedback();
 
   const isUnread = message.delivery === "unread";
   const wasSteerRead = message.delivery === "read" && Boolean(message.readAt);
@@ -158,10 +169,54 @@ function UserMessageBubble({
     }
   };
 
+  const actions: MessageActionItem[] = [
+    {
+      id: "copy",
+      label: copied ? "Copied" : "Copy",
+      icon: copied ? "check" : "copy",
+      tone: copied ? "leaf" : "default",
+      onAction: () => triggerCopy(message.text),
+    },
+  ];
+  if (isUnread && mine) {
+    actions.push(
+      {
+        id: "retract",
+        label: "Retract",
+        icon: "trash",
+        tone: "danger",
+        onAction: () => void retractUnreadMessage(message.id),
+      },
+      {
+        id: "edit",
+        label: "Edit",
+        icon: "pencil-simple",
+        onAction: () => {
+          setDraft(message.text);
+          setEditing(true);
+        },
+      },
+    );
+  }
+  if (canSendNow) {
+    actions.push({
+      id: "send-now",
+      label: "Send now",
+      icon: "paper-plane-right-fill",
+      tone: "leaf",
+      onAction: () => void sendUnreadNow(message.id),
+    });
+  }
+
   return (
     <article
       class={isUnread ? "msg-row msg-row-user msg-row-unread" : "msg-row msg-row-user"}
       aria-label="User message"
+      onClick={(e) => {
+        if (!editing && !shouldIgnoreMessageTap(e.target)) {
+          onSelect();
+        }
+      }}
     >
       <div class="msg-user-card">
         {(showAuthor || isUnread) && (
@@ -245,52 +300,53 @@ function UserMessageBubble({
               <span class="msg-read-stamp"> · Read {formatClockTime(message.readAt)}</span>
             )}
           </span>
-
-          {isUnread && !editing && (
-            <div class="msg-actions">
-              {canSendNow && (
-                <button
-                  type="button"
-                  class="text-btn text-btn-xs text-btn-leaf"
-                  onClick={() => void sendUnreadNow(message.id)}
-                >
-                  Send now
-                </button>
-              )}
-              {mine && (
-                <>
-                  <button
-                    type="button"
-                    class="text-btn text-btn-xs"
-                    onClick={() => {
-                      setDraft(message.text);
-                      setEditing(true);
-                    }}
-                  >
-                    Edit
-                  </button>
-                  <button
-                    type="button"
-                    class="text-btn text-btn-xs text-btn-danger"
-                    onClick={() => void retractUnreadMessage(message.id)}
-                  >
-                    Retract
-                  </button>
-                </>
-              )}
-            </div>
-          )}
         </div>
       </div>
+
+      {!editing && (
+        <MessageActionBar
+          actions={actions}
+          align="right"
+          visible={isUnread || actionBarVisible}
+          ariaLabel="User message actions"
+        />
+      )}
     </article>
   );
 }
 
-function AssistantSectionView({ section }: { section: ChatSection }) {
+function AssistantSectionView({
+  section,
+  actionBarVisible,
+  onSelect,
+}: {
+  section: ChatSection;
+  actionBarVisible: boolean;
+  onSelect: () => void;
+}) {
   const html = useMemo(() => renderMarkdown(section.content), [section.content]);
+  const [copied, triggerCopy] = useCopyFeedback();
+
+  const actions: MessageActionItem[] = [
+    {
+      id: "copy",
+      label: copied ? "Copied" : "Copy",
+      icon: copied ? "check" : "copy",
+      tone: copied ? "leaf" : "default",
+      onAction: () => triggerCopy(section.content),
+    },
+  ];
 
   return (
-    <article class="msg-row msg-row-assistant" aria-label="Assistant response">
+    <article
+      class="msg-row msg-row-assistant"
+      aria-label="Assistant response"
+      onClick={(e) => {
+        if (!shouldIgnoreMessageTap(e.target)) {
+          onSelect();
+        }
+      }}
+    >
       {section.pinned && (
         <div class="section-pin-badge">
           <Icon name="push-pin-fill" class="icon-xs" />
@@ -298,6 +354,12 @@ function AssistantSectionView({ section }: { section: ChatSection }) {
         </div>
       )}
       <div class="md-body" dangerouslySetInnerHTML={{ __html: html }} />
+      <MessageActionBar
+        actions={actions}
+        align="left"
+        visible={actionBarVisible}
+        ariaLabel="Assistant response actions"
+      />
     </article>
   );
 }
@@ -452,6 +514,24 @@ export function Transcript({
   );
   const thinking = currentThinking.value;
   const active = isCurrentTurnActive.value;
+  const [focusedKey, setFocusedKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    setFocusedKey(null);
+  }, [sessionId]);
+
+  const latestMsgKey = useMemo(() => {
+    for (let i = items.length - 1; i >= 0; i--) {
+      const it = items[i];
+      if (it.kind === "message") return `m-${it.data.id}`;
+      if (it.kind === "section") return `s-${it.data.id}`;
+    }
+    return null;
+  }, [items]);
+
+  const toggleFocus = (key: string) => {
+    setFocusedKey((prev) => (prev === key ? null : key));
+  };
 
   if (items.length === 0 && !active) {
     return (
@@ -464,19 +544,37 @@ export function Transcript({
   }
 
   return (
-    <div class="transcript-items">
+    <div
+      class="transcript-items"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) setFocusedKey(null);
+      }}
+    >
       {items.map((item) => {
         if (item.kind === "message") {
+          const key = `m-${item.data.id}`;
+          const visible = focusedKey !== null ? focusedKey === key : key === latestMsgKey;
           return (
             <UserMessageBubble
-              key={`m-${item.data.id}`}
+              key={key}
               sessionId={sessionId}
               message={item.data}
+              actionBarVisible={visible}
+              onSelect={() => toggleFocus(key)}
             />
           );
         }
         if (item.kind === "section") {
-          return <AssistantSectionView key={`s-${item.data.id}`} section={item.data} />;
+          const key = `s-${item.data.id}`;
+          const visible = focusedKey !== null ? focusedKey === key : key === latestMsgKey;
+          return (
+            <AssistantSectionView
+              key={key}
+              section={item.data}
+              actionBarVisible={visible}
+              onSelect={() => toggleFocus(key)}
+            />
+          );
         }
         return <ToolRunRow key={`t-${item.data.id}`} sessionId={sessionId} tool={item.data} />;
       })}

@@ -1,0 +1,288 @@
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+import { showToast } from "../state/store.ts";
+import { Icon, type IconName } from "./Icon.tsx";
+
+export type ActionTone = "default" | "leaf" | "danger";
+
+export interface MessageActionItem {
+  id: string;
+  label: string;
+  icon: IconName;
+  tone?: ActionTone;
+  disabled?: boolean;
+  onAction: () => void;
+}
+
+const LONG_PRESS_MS = 450;
+const HOVER_DELAY_MS = 280;
+const TOUCH_TIP_HOLD_MS = 1400;
+const MOVE_CANCEL_PX = 10;
+
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall through to execCommand fallback.
+  }
+
+  try {
+    const el = document.createElement("textarea");
+    el.value = text;
+    el.setAttribute("readonly", "");
+    el.style.position = "fixed";
+    el.style.opacity = "0";
+    el.style.pointerEvents = "none";
+    document.body.appendChild(el);
+    el.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(el);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+export function useCopyFeedback(durationMs = 1500): [boolean, (text: string) => void] {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  const triggerCopy = useCallback(
+    (text: string) => {
+      void copyTextToClipboard(text).then((ok) => {
+        if (!ok) {
+          showToast("Could not copy to clipboard.");
+          return;
+        }
+        setCopied(true);
+        if (timerRef.current) clearTimeout(timerRef.current);
+        timerRef.current = setTimeout(() => {
+          setCopied(false);
+          timerRef.current = null;
+        }, durationMs);
+      });
+    },
+    [durationMs],
+  );
+
+  return [copied, triggerCopy];
+}
+
+/** Returns true if a tap landed on an interactive child or while selecting text. */
+export function shouldIgnoreMessageTap(target: EventTarget | null): boolean {
+  if (typeof window !== "undefined") {
+    const sel = window.getSelection?.()?.toString();
+    if (sel && sel.length > 0) return true;
+  }
+  if (!(target instanceof Element)) return false;
+  return Boolean(
+    target.closest(
+      'a, button, input, textarea, select, label, summary, [role="button"], [role="toolbar"]',
+    ),
+  );
+}
+
+function ActionIconButton({
+  item,
+  tipAlign,
+}: {
+  item: MessageActionItem;
+  tipAlign: "left" | "center" | "right";
+}) {
+  const [tipVisible, setTipVisible] = useState(false);
+  const pressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const startPosRef = useRef<{ x: number; y: number } | null>(null);
+  const longPressedRef = useRef(false);
+  const suppressClickRef = useRef(false);
+
+  const clearTimers = useCallback(() => {
+    if (pressTimerRef.current) {
+      clearTimeout(pressTimerRef.current);
+      pressTimerRef.current = null;
+    }
+    if (hoverTimerRef.current) {
+      clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+    if (hideTimerRef.current) {
+      clearTimeout(hideTimerRef.current);
+      hideTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => clearTimers, [clearTimers]);
+
+  const handlePointerDown = (e: PointerEvent) => {
+    if (e.pointerType !== "touch" || item.disabled) return;
+    clearTimers();
+    longPressedRef.current = false;
+    suppressClickRef.current = false;
+    startPosRef.current = { x: e.clientX, y: e.clientY };
+
+    pressTimerRef.current = setTimeout(() => {
+      pressTimerRef.current = null;
+      longPressedRef.current = true;
+      suppressClickRef.current = true;
+      setTipVisible(true);
+    }, LONG_PRESS_MS);
+  };
+
+  const handlePointerMove = (e: PointerEvent) => {
+    if (e.pointerType !== "touch" || !pressTimerRef.current || !startPosRef.current) return;
+    const dx = e.clientX - startPosRef.current.x;
+    const dy = e.clientY - startPosRef.current.y;
+    if (dx * dx + dy * dy > MOVE_CANCEL_PX * MOVE_CANCEL_PX) {
+      clearTimeout(pressTimerRef.current);
+      pressTimerRef.current = null;
+      startPosRef.current = null;
+    }
+  };
+
+  const finishTouch = (e: PointerEvent) => {
+    if (e.pointerType !== "touch") return;
+    if (pressTimerRef.current) {
+      clearTimeout(pressTimerRef.current);
+      pressTimerRef.current = null;
+    }
+    startPosRef.current = null;
+
+    if (longPressedRef.current) {
+      longPressedRef.current = false;
+      if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
+      hideTimerRef.current = setTimeout(() => {
+        setTipVisible(false);
+        hideTimerRef.current = null;
+      }, TOUCH_TIP_HOLD_MS);
+      // Clear click suppression after the synthetic click window passes.
+      setTimeout(() => {
+        suppressClickRef.current = false;
+      }, 350);
+    }
+  };
+
+  const handlePointerEnter = (e: PointerEvent) => {
+    if (e.pointerType === "touch" || item.disabled) return;
+    if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
+    hoverTimerRef.current = setTimeout(() => {
+      hoverTimerRef.current = null;
+      setTipVisible(true);
+    }, HOVER_DELAY_MS);
+  };
+
+  const handlePointerLeave = (e: PointerEvent) => {
+    if (e.pointerType === "touch") return;
+    if (hoverTimerRef.current) {
+      clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+    setTipVisible(false);
+  };
+
+  const handleClick = (e: MouseEvent) => {
+    e.stopPropagation();
+    if (suppressClickRef.current) {
+      suppressClickRef.current = false;
+      e.preventDefault();
+      return;
+    }
+    clearTimers();
+    setTipVisible(false);
+    item.onAction();
+  };
+
+  const toneClass =
+    item.tone === "leaf"
+      ? " msg-action-btn-leaf"
+      : item.tone === "danger"
+        ? " msg-action-btn-danger"
+        : "";
+
+  const tipClass = [
+    "msg-action-tip",
+    tipAlign === "left"
+      ? "msg-action-tip-left"
+      : tipAlign === "right"
+        ? "msg-action-tip-right"
+        : "msg-action-tip-center",
+    tipVisible ? "msg-action-tip-open" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  return (
+    <button
+      type="button"
+      class={`msg-action-btn${toneClass}`}
+      aria-label={item.label}
+      disabled={item.disabled}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={finishTouch}
+      onPointerCancel={finishTouch}
+      onPointerEnter={handlePointerEnter}
+      onPointerLeave={handlePointerLeave}
+      onFocus={(e) => {
+        if ((e.currentTarget as HTMLButtonElement).matches?.(":focus-visible")) {
+          setTipVisible(true);
+        }
+      }}
+      onBlur={() => {
+        clearTimers();
+        setTipVisible(false);
+      }}
+      onContextMenu={(e) => e.preventDefault()}
+      onClick={handleClick}
+    >
+      <Icon name={item.icon} class="icon-xs" />
+      <span class={tipClass} role="tooltip" aria-hidden={!tipVisible}>
+        {item.label}
+      </span>
+    </button>
+  );
+}
+
+export function MessageActionBar({
+  actions,
+  align,
+  visible,
+  ariaLabel = "Message actions",
+}: {
+  actions: MessageActionItem[];
+  align: "left" | "right";
+  visible: boolean;
+  ariaLabel?: string;
+}) {
+  if (actions.length === 0) return null;
+
+  const wrapClass = [
+    "msg-action-bar-wrap",
+    align === "right" ? "msg-action-bar-right" : "msg-action-bar-left",
+    visible ? "msg-action-bar-visible" : "msg-action-bar-hover",
+  ].join(" ");
+
+  return (
+    <div class={wrapClass} role="toolbar" aria-label={ariaLabel} onClick={(e) => e.stopPropagation()}>
+      <div class="msg-action-bar">
+        {actions.map((item, idx) => {
+          const tipAlign =
+            align === "left" && idx === 0
+              ? "left"
+              : align === "right" && idx === actions.length - 1
+                ? "right"
+                : "center";
+          return <ActionIconButton key={item.id} item={item} tipAlign={tipAlign} />;
+        })}
+      </div>
+    </div>
+  );
+}

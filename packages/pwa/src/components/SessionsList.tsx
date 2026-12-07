@@ -41,15 +41,6 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
         <div class="header-actions">
           <InstallButton />
           <NotificationButton />
-          <button
-            type="button"
-            class="icon-btn"
-            onClick={() => void createSession()}
-            title="New session"
-            aria-label="New session"
-          >
-            <Icon name="plus" />
-          </button>
         </div>
       </header>
 
@@ -72,58 +63,71 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
           <div class="empty-state">
             <span class="shimmer-text">Loading sessions…</span>
           </div>
-        ) : filtered.length === 0 ? (
+        ) : q && filtered.length === 0 ? (
           <div class="empty-state">
-            {!q && <Icon name="teacup-fill" class="empty-mark" />}
-            <p class="empty-title">{q ? "No matching sessions" : "No sessions yet"}</p>
-            {!q && (
-              <button type="button" class="btn btn-secondary btn-sm" onClick={() => void createSession()}>
-                <Icon name="plus" class="icon-sm" />
-                <span>New session</span>
-              </button>
-            )}
+            <p class="empty-title">No matching sessions</p>
           </div>
         ) : (
-          <ul class="session-list" role="list">
-            {filtered.map((s) => {
-              const isSelected = s.id === currentId;
-              const cwdShort = shortenCwd(s.cwd);
-              return (
-                <li key={s.id}>
+          <>
+            <ul class="session-list" role="list">
+              {!q && (
+                <li key="__new__">
                   <button
                     type="button"
-                    class={isSelected ? "session-row session-row-active" : "session-row"}
-                    aria-current={isSelected ? "page" : undefined}
-                    onClick={() => navigateToHash(formatSessionHash(s.id))}
+                    class="session-row session-row-new"
+                    onClick={() => void createSession()}
                   >
-                    <div class="session-row-top">
-                      <span class="session-row-title">{s.title || "Untitled session"}</span>
-                      <span class="session-row-time">{formatRelativeTime(s.updatedAt)}</span>
-                    </div>
-
-                    <div class="session-row-meta">
-                      {s.activeTurn ? (
-                        <span class="session-live">
-                          <span class="pulse-dot" aria-hidden="true" />
-                          <span class="shimmer-text">Working…</span>
-                        </span>
-                      ) : (
-                        <span class="session-cwd">
-                          {cwdShort && <Icon name="folder" class="icon-xs" />}
-                          <span>{cwdShort || "No folder"}</span>
-                        </span>
-                      )}
-                      {s.runningSubagents > 0 && (
-                        <span class="chip chip-purple">
-                          {s.runningSubagents === 1 ? "1 subagent" : `${s.runningSubagents} subagents`}
-                        </span>
-                      )}
-                    </div>
+                    <Icon name="plus" class="icon-sm session-row-new-icon" />
+                    <span class="session-row-new-label">New session</span>
                   </button>
                 </li>
-              );
-            })}
-          </ul>
+              )}
+              {filtered.map((s) => {
+                const isSelected = s.id === currentId;
+                const cwdShort = shortenCwd(s.cwd);
+                return (
+                  <li key={s.id}>
+                    <button
+                      type="button"
+                      class={isSelected ? "session-row session-row-active" : "session-row"}
+                      aria-current={isSelected ? "page" : undefined}
+                      onClick={() => navigateToHash(formatSessionHash(s.id))}
+                    >
+                      <div class="session-row-top">
+                        <span class="session-row-title">{s.title || "Untitled session"}</span>
+                        <span class="session-row-time">{formatRelativeTime(s.updatedAt)}</span>
+                      </div>
+
+                      <div class="session-row-meta">
+                        {s.activeTurn ? (
+                          <span class="session-live">
+                            <span class="pulse-dot" aria-hidden="true" />
+                            <span class="shimmer-text">Working…</span>
+                          </span>
+                        ) : (
+                          <span class="session-cwd">
+                            {cwdShort && <Icon name="folder" class="icon-xs" />}
+                            <span>{cwdShort || "No folder"}</span>
+                          </span>
+                        )}
+                        {s.runningSubagents > 0 && (
+                          <span class="chip chip-purple">
+                            {s.runningSubagents === 1 ? "1 subagent" : `${s.runningSubagents} subagents`}
+                          </span>
+                        )}
+                      </div>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+            {!q && filtered.length === 0 && (
+              <div class="empty-state">
+                <Icon name="teacup-fill" class="empty-mark" />
+                <p class="empty-title">No sessions yet</p>
+              </div>
+            )}
+          </>
         )}
       </div>
 
