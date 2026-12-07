@@ -74,9 +74,13 @@ fn main() {
 
     let prefs_path = UiPrefs::default_path();
     let prefs = prefs_path.as_deref().map(UiPrefs::load).unwrap_or_default();
-    // Keep the OS autostart entry in step with the pref (and with where this exe lives now).
-    if let Err(err) = ui_prefs::reconcile_startup(prefs.launch_at_startup) {
-        eprintln!("[startup] could not update launch at startup: {err}");
+    // Keep the OS autostart entry in step with the pref (and with where this exe lives now),
+    // but only for the real install: a scratch TEACODE_HOME or an automation run must never
+    // rewrite or delete the user's entry.
+    if ui_prefs::startup_entry_blocked().is_none() {
+        if let Err(err) = ui_prefs::reconcile_startup(prefs.launch_at_startup) {
+            eprintln!("[startup] could not update launch at startup: {err}");
+        }
     }
     let supervisor = DaemonSupervisor::ensure(&daemon_url);
 

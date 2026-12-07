@@ -54,9 +54,75 @@ pub fn startup_command(exe: &Path) -> String {
     format!("\"{}\" {BACKGROUND_FLAG}", exe.display())
 }
 
+/// Why this process may not touch the OS autostart entry, or `None` when it may.
+///
+/// The entry is per user, not per teacode home, so only the user's real install
+/// owns it: `TEACODE_HOME` unset or the default `~/.teacode`, and no
+/// `TEACODE_AUTOMATION` script. A scratch home (tests, agents, demos) would
+/// otherwise delete or repoint the user's launch-at-startup entry.
+pub fn startup_entry_blocked() -> Option<&'static str> {
+    if cfg!(test) {
+        return Some("tests never touch the real autostart entry");
+    }
+    startup_entry_blocked_for(
+        std::env::var_os("TEACODE_HOME").as_deref(),
+        std::env::var_os("TEACODE_AUTOMATION").as_deref(),
+        crate::util::home_dir().as_deref(),
+    )
+}
+
+/// [`startup_entry_blocked`] over explicit inputs.
+pub fn startup_entry_blocked_for(
+    teacode_home: Option<&std::ffi::OsStr>,
+    automation: Option<&std::ffi::OsStr>,
+    user_home: Option<&Path>,
+) -> Option<&'static str> {
+    if automation.is_some_and(|v| !v.is_empty()) {
+        return Some("TEACODE_AUTOMATION is set");
+    }
+    let Some(home) = teacode_home.filter(|v| !v.is_empty()) else {
+        return None;
+    };
+    let Some(default) = user_home.map(|h| h.join(".teacode")) else {
+        return Some("TEACODE_HOME is set and the default home is unknown");
+    };
+    if same_dir(Path::new(home), &default) {
+        None
+    } else {
+        Some("TEACODE_HOME is not the default ~/.teacode")
+    }
+}
+
+/// Path equality that ignores trailing separators, `.` parts, separator style
+/// and (on Windows) case; resolves both sides when they exist.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    fn norm(p: &Path) -> String {
+        let parts: Vec<String> = p
+            .components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir))
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        let joined = parts.join("/");
+        if cfg!(windows) {
+            joined.to_lowercase()
+        } else {
+            joined
+        }
+    }
+    norm(a) == norm(b)
+}
+
 /// Makes the OS autostart entry match `enabled`: written (or rewritten, if the exe
 /// moved) when on, removed when off. Errors are returned for logging only.
+///
+/// Refuses (and leaves the entry alone) unless [`startup_entry_blocked`] allows it.
 pub fn reconcile_startup(enabled: bool) -> std::io::Result<()> {
+    if let Some(why) = startup_entry_blocked() {
+        return Err(std::io::Error::other(format!("left the autostart entry alone: {why}")));
+    }
     let exe = std::env::current_exe()?;
     autostart::apply(enabled, &exe)
 }
@@ -336,6 +402,38 @@ mod tests {
         assert!(plist.contains("<string>/opt/tea code/teacode-ui</string>"));
         assert!(plist.contains("<string>--background</string>"));
         assert!(plist.contains("<key>RunAtLoad</key><true/>"));
+    }
+
+    #[test]
+    fn autostart_entry_only_for_the_default_home() {
+        use std::ffi::OsStr;
+        let user = Path::new(r"C:\Users\someone");
+        let default = user.join(".teacode");
+        // Unset or empty home: the real install.
+        assert_eq!(startup_entry_blocked_for(None, None, Some(user)), None);
+        assert_eq!(startup_entry_blocked_for(Some(OsStr::new("")), None, Some(user)), None);
+        // Explicitly the default home, in any spelling.
+        assert_eq!(startup_entry_blocked_for(Some(default.as_os_str()), None, Some(user)), None);
+        let trailing = format!("{}{}", default.display(), std::path::MAIN_SEPARATOR);
+        assert_eq!(startup_entry_blocked_for(Some(OsStr::new(&trailing)), None, Some(user)), None);
+        #[cfg(windows)]
+        assert_eq!(
+            startup_entry_blocked_for(Some(OsStr::new(r"c:\users\SOMEONE\.TeaCode")), None, Some(user)),
+            None
+        );
+        // A scratch home never touches the entry.
+        assert!(startup_entry_blocked_for(Some(OsStr::new(r"C:\Temp\scratch-home")), None, Some(user)).is_some());
+        assert!(startup_entry_blocked_for(Some(default.as_os_str()), None, None).is_some());
+        // Neither does an automation run, even on the default home.
+        assert!(startup_entry_blocked_for(None, Some(OsStr::new("script.txt")), Some(user)).is_some());
+        assert_eq!(startup_entry_blocked_for(None, Some(OsStr::new("")), Some(user)), None);
+    }
+
+    #[test]
+    fn reconcile_refuses_under_test() {
+        assert!(startup_entry_blocked().is_some());
+        assert!(reconcile_startup(true).is_err());
+        assert!(reconcile_startup(false).is_err());
     }
 
     /// Exercises the real registry code against a scratch HKCU key, never the Run key.
