@@ -5,15 +5,23 @@ import { ProviderLogo } from "./ProviderLogo.tsx";
 export function TerminalSprite({ running, class: className }: { running: boolean; class?: string }) {
   const stateCls = running ? "terminal-sprite-running" : "terminal-sprite-idle";
   const extra = className ? ` ${className}` : "";
+  const frames = running ? 8 : 2;
+  const sheet = running ? "/terminal/running-sheet.svg" : "/terminal/idle-sheet.svg";
+  // Stacked frame layers that only crossfade (opacity); see "Animated terminal spritesheet" in styles.css.
   return (
     <span class={`terminal-sprite ${stateCls}${extra}`} aria-hidden="true">
-      <img
-        src={running ? "/terminal/running-sheet.svg" : "/terminal/idle-sheet.svg"}
-        alt=""
-        aria-hidden="true"
-        class="terminal-sprite-strip"
-        decoding="async"
-      />
+      {Array.from({ length: frames }, (_, i) => (
+        <span
+          key={i}
+          class="terminal-sprite-frame"
+          style={{
+            backgroundImage: `url(${sheet})`,
+            backgroundSize: `${frames * 100}% 100%`,
+            backgroundPosition: `${(i * 100) / (frames - 1)}% 0`,
+            animationDelay: running ? `${(i * 1.2 - 9.6).toFixed(1)}s` : undefined,
+          }}
+        />
+      ))}
     </span>
   );
 }
