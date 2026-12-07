@@ -262,13 +262,20 @@ export class DaemonRpcServer implements UiCommandRouter {
         deviceOnline: (id) => [...this.clients].some((ws) => ws.data.principal?.deviceId === id),
         revokeDevice: (id) => this.revokeDevice(id),
         devicesChanged: () => this.emitDevicesUpdated(),
+        mcpChanged: () => this.engine.mcp.peersChanged(),
+        ensureServed: async () => {
+          if (!this.remote.serveUrl && readSettings(this.home).availableToDevices) await this.remote.serveStart();
+          return this.remote.serveUrl;
+        },
       },
       opts.mesh,
     );
-    // A daemon installed over SSH hands back a token it accepts from us: link it straight away.
-    setInstallCompletionHandler((r) => {
-      this.mesh.registerLinkedPeer({ url: r.url, token: r.token, identity: r.identity, dnsName: new URL(r.url).hostname });
-    });
+    // Linked devices' MCP servers join this daemon's /mcp list and agent tools.
+    this.engine.mcp.setPeerProvider(this.mesh.mcp);
+    // A daemon installed over SSH hands back a token it accepts from us: link it (both ways) straight away.
+    setInstallCompletionHandler((r) =>
+      this.mesh.completeInstall({ url: r.url, token: r.token, identity: r.identity, dnsName: new URL(r.url).hostname }),
+    );
   }
 
   /** The random per-process token agents send to `/api/*`. */
@@ -1570,7 +1577,9 @@ export class DaemonRpcServer implements UiCommandRouter {
         const saved = writeSettings(this.home, patch);
         if (patch.endpoints) void this.engine.registry.setOpenAICompatEndpoints(saved.endpoints).catch(() => {});
         // "Available to my devices": serve on the tailnet now (and at every start, see start()).
-        if (patch.availableToDevices) void this.remote.serveStart().catch(() => {});
+        // Off stops it; RemoteManager only ever removes the serve handler teacode configured.
+        if (patch.availableToDevices === true) void this.remote.serveStart().catch(() => {});
+        else if (patch.availableToDevices === false) void this.remote.serveStop().catch(() => {});
         const info: DaemonSettingsInfo = settingsInfo(saved);
         this.broadcastEvent({ type: "settings.updated", settings: info });
         return info;
@@ -1605,6 +1614,7 @@ export class DaemonRpcServer implements UiCommandRouter {
         return (this.peerInstaller ??= new PeerInstaller({
           home: this.home,
           localName: this.device.name,
+          localDeviceId: this.device.id,
           emit: (p) => this.broadcastEvent({ type: "peer.install.progress", ...p }),
         })).start(params as { target: string; upgrade?: boolean });
 

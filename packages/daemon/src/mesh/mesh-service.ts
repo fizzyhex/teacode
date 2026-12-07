@@ -38,6 +38,7 @@ import {
   type Tailnet,
 } from "./peer-discovery.ts";
 import { PeerLink, PeerRpcError, peerHandshake, type PeerConnector, type PeerLinkStatus } from "./peer-link.ts";
+import { PeerMcpProvider } from "./peer-mcp.ts";
 import { PeerStore, type StoredPeer } from "./peer-store.ts";
 import { chunkToWire, fromWireRequest, RemoteModelAdapter, toRemoteRows } from "./remote-models.ts";
 
@@ -87,6 +88,13 @@ export interface MeshHooks {
   revokeDevice(accessDeviceId: string): void;
   /** AccessStore devices changed (emit devices.updated). */
   devicesChanged(): void;
+  /** Linked devices' MCP servers changed (the hub's peersChanged). */
+  mcpChanged(): void;
+  /**
+   * This daemon's tailnet URL, serving it first if "Available to my devices"
+   * is on; undefined while peers can't reach it.
+   */
+  ensureServed(): Promise<string | undefined>;
 }
 
 /** What the SSH installer (or anything else that set up a daemon) hands over to link it. */
@@ -135,6 +143,8 @@ function sanitizeId(v: string): string {
 export class MeshService {
   readonly store: PeerStore;
   readonly remoteAdapter: RemoteModelAdapter;
+  /** Linked devices' MCP servers, for `McpHub.setPeerProvider`. */
+  readonly mcp: PeerMcpProvider;
   private readonly links = new Map<string, PeerLink>();
   private readonly peerModels = new Map<string, ModelInfo[]>();
   private readonly sessionCache = new Map<string, SessionSummary[]>();
@@ -153,6 +163,10 @@ export class MeshService {
     this.store = new PeerStore(hooks.home);
     for (const p of this.store.list()) if (p.sessions) this.sessionCache.set(p.deviceId, p.sessions);
     this.remoteAdapter = new RemoteModelAdapter((id) => this.links.get(id) ?? null);
+    this.mcp = new PeerMcpProvider((id) => {
+      const link = this.links.get(id);
+      return link?.isOpen && link.identity?.capabilities.includes("mcp") ? link : null;
+    }, () => hooks.mcpChanged());
   }
 
   private get self(): StoredDeviceIdentity {
@@ -364,8 +378,10 @@ export class MeshService {
           : {}),
       });
       void this.refreshPeerModels(deviceId).catch(() => {});
-    } else if (this.peerModels.delete(deviceId)) {
-      this.pushModels();
+      void this.mcp.refresh(deviceId).catch(() => {});
+    } else {
+      if (this.peerModels.delete(deviceId)) this.pushModels();
+      this.mcp.drop(deviceId);
     }
     this.emitPeers();
   }
@@ -382,6 +398,7 @@ export class MeshService {
     if (existing?.accessDeviceId && existing.accessDeviceId !== reg.accessDeviceId) {
       this.hooks.revokeDevice(existing.accessDeviceId);
     }
+    if (reg.accessDeviceId) this.claimAccessDevice(reg.accessDeviceId, reg.identity);
     const peer = this.store.upsert({
       deviceId: reg.identity.deviceId,
       name: reg.identity.deviceName || reg.dnsName || reg.identity.deviceId,
@@ -400,6 +417,41 @@ export class MeshService {
     this.startLink(peer);
     this.emitPeers();
     return peer;
+  }
+
+  /**
+   * Make `accessDeviceId` the one AccessStore record for that peer: older
+   * records for the same device (same peer id, or untagged with its name) are
+   * revoked, so re-linking or re-installing never leaves duplicates.
+   */
+  private claimAccessDevice(accessDeviceId: string, identity: DaemonIdentity): void {
+    const name = identity.deviceName.slice(0, 64) || "linked device";
+    for (const id of this.hooks.access.claimPeerDevice(accessDeviceId, identity.deviceId, name)) {
+      // Never a record another linked peer still signs in with.
+      const owner = this.store.byAccessDevice(id);
+      if (!owner || owner.deviceId === identity.deviceId) this.hooks.revokeDevice(id);
+    }
+    this.hooks.devicesChanged();
+  }
+
+  /**
+   * An SSH install finished: link the new daemon with the token it minted for
+   * us, then (if this daemon is reachable on the tailnet) link it back to us,
+   * so it can reach this device too. Returns a note for the install timeline
+   * when it can't.
+   */
+  async completeInstall(reg: LinkedPeerRegistration): Promise<string | undefined> {
+    this.registerLinkedPeer(reg);
+    const name = reg.identity.deviceName || reg.identity.deviceId;
+    const served = await this.hooks.ensureServed().catch(() => undefined);
+    if (!served) return `${name} can't see this device until "Available to my devices" is on.`;
+    try {
+      const identity = await this.handshake(reg.url, { dnsName: reg.dnsName, tsUser: reg.tsUser, name });
+      if (identity.deviceId !== reg.identity.deviceId) throw new Error(`${reg.url} is a different teacode.`);
+      return undefined;
+    } catch (err) {
+      return `${name} couldn't link back to this device: ${err instanceof Error ? err.message : String(err)}`;
+    }
   }
 
   /** An owner-device token for a daemon about to be linked (it signs in here with it). */
@@ -424,7 +476,24 @@ export class MeshService {
     if (!url) {
       throw new MeshRpcError(GENERIC, "Couldn't find that device on your tailnet. Look for devices again, then link.");
     }
-    const minted = this.hooks.access.addDevice(d?.identity?.deviceName || dnsName || "linked device", "daemon");
+    const identity = await this.handshake(url, {
+      dnsName,
+      tsUser: d?.node.user,
+      name: d?.identity?.deviceName,
+      code: params.code,
+    });
+    return this.info(identity.deviceId)!;
+  }
+
+  /**
+   * Ask the daemon at `url` to link with us (its `auth.peerLink`), giving it a
+   * token to reach us with, and link it with the token it answers with.
+   */
+  private async handshake(
+    url: string,
+    opts: { dnsName?: string; tsUser?: string; name?: string; code?: string },
+  ): Promise<DaemonIdentity> {
+    const minted = this.hooks.access.addDevice(opts.name || opts.dnsName || "linked device", "daemon");
     let result: PeerLinkResult;
     try {
       result = await peerHandshake(
@@ -433,7 +502,7 @@ export class MeshService {
           identity: daemonIdentity(this.self),
           url: this.hooks.serveUrl(),
           reciprocalToken: minted.token,
-          ...(params.code ? { code: params.code } : {}),
+          ...(opts.code ? { code: opts.code } : {}),
         },
         this.opts.connector,
       );
@@ -444,18 +513,16 @@ export class MeshService {
       if (err instanceof PeerRpcError) throw new MeshRpcError(err.code, err.message);
       throw new MeshRpcError(GENERIC, err instanceof Error ? err.message : String(err));
     }
-    this.hooks.access.renameDevice(minted.device.id, result.identity.deviceName.slice(0, 64) || "linked device");
-    this.hooks.devicesChanged();
     this.registerLinkedPeer({
       url,
       token: result.token,
       identity: result.identity,
       accessDeviceId: minted.device.id,
-      dnsName,
-      tsUser: d?.node.user,
+      dnsName: opts.dnsName,
+      tsUser: opts.tsUser,
     });
     await this.links.get(result.identity.deviceId)?.waitOpen(5_000);
-    return this.info(result.identity.deviceId)!;
+    return result.identity;
   }
 
   /**
@@ -493,9 +560,9 @@ export class MeshService {
       }
     }
     const { device, token } = this.hooks.access.addDevice(identity.deviceName.slice(0, 64) || "linked device", "daemon");
-    this.hooks.devicesChanged();
     const existing = this.store.get(identity.deviceId);
     if (existing?.accessDeviceId) this.hooks.revokeDevice(existing.accessDeviceId);
+    this.claimAccessDevice(device.id, identity);
     const peer = this.store.upsert({
       deviceId: identity.deviceId,
       name: identity.deviceName || identity.deviceId,
@@ -543,6 +610,7 @@ export class MeshService {
     this.store.remove(peer.deviceId);
     this.sessionCache.delete(peer.deviceId);
     if (this.peerModels.delete(peer.deviceId)) this.pushModels();
+    this.mcp.drop(peer.deviceId);
     if (opts.notify && link?.isOpen) {
       await link.call("peer.unlink", { deviceId: this.self.id }, 5_000).catch(() => {});
     }
@@ -626,6 +694,8 @@ export class MeshService {
   ): Promise<unknown> {
     const link = this.openLink(target.deviceId);
     const forwarded: Record<string, unknown> = { ...params, [target.param]: target.sessionId };
+    // A folder on this device means nothing there: the peer uses its session's own.
+    if (method === "macros.list" || method === "skills.setEnabled") delete forwarded.cwd;
     if (method === "chat.send" && Array.isArray(forwarded.attachments)) {
       // The peer can't read our disk: inline anything given by path.
       forwarded.attachments = await Promise.all(
@@ -664,6 +734,7 @@ export class MeshService {
       this.setPeerModels(deviceId, ev.models);
       return;
     }
+    if (this.mcp.onEvent(deviceId, ev)) return;
     if (NOT_RELAYED.has(ev.type)) return;
     if (ev.type === "session.updated") {
       // Only the peer's own sessions; never ones it relays from elsewhere (us included).

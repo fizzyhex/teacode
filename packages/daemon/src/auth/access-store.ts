@@ -17,6 +17,8 @@ export interface StoredDevice {
   tokenHash: string;
   createdAt: string;
   lastSeenAt?: string;
+  /** For a linked teacode daemon (kind "daemon"): its device id, so a re-link replaces this record. */
+  peerDeviceId?: string;
 }
 
 export interface StoredInvite {
@@ -156,7 +158,7 @@ export class AccessStore {
     return this.data.devices.find((d) => d.id === id);
   }
 
-  addDevice(name: string, kind: ClientKind): { device: StoredDevice; token: string } {
+  addDevice(name: string, kind: ClientKind, opts?: { peerDeviceId?: string }): { device: StoredDevice; token: string } {
     const token = newToken();
     const device: StoredDevice = {
       id: newId("dev"),
@@ -164,6 +166,7 @@ export class AccessStore {
       kind,
       tokenHash: hashToken(token),
       createdAt: this.nowIso(),
+      ...(opts?.peerDeviceId ? { peerDeviceId: opts.peerDeviceId } : {}),
     };
     this.data.devices.push(device);
     this.save();
@@ -176,6 +179,29 @@ export class AccessStore {
     device.name = name;
     this.save();
     return device;
+  }
+
+  /**
+   * Mark `id` as the one record for the linked daemon `peerDeviceId` (named
+   * `name`), and return the other daemon records it supersedes: those for the
+   * same peer id, and older untagged ones with the same name. The caller
+   * removes them (and drops their connections).
+   */
+  claimPeerDevice(id: string, peerDeviceId: string, name: string): string[] {
+    const device = this.getDevice(id);
+    if (device) {
+      device.peerDeviceId = peerDeviceId;
+      device.name = name;
+      this.save();
+    }
+    return this.data.devices
+      .filter(
+        (d) =>
+          d.id !== id &&
+          d.kind === "daemon" &&
+          (d.peerDeviceId ? d.peerDeviceId === peerDeviceId : d.name === name),
+      )
+      .map((d) => d.id);
   }
 
   /** Replace a paired device's token in-place (used when transferring a browser session to a PWA). */

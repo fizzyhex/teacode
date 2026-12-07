@@ -16,6 +16,7 @@ import {
   RpcErrorCodes,
   type DaemonEvent,
   type DaemonIdentity,
+  type McpServerInfo,
   type ModelInfo,
   type PeerInfo,
   type SessionDetail,
@@ -26,6 +27,7 @@ import { ModelRegistry } from "../models/registry.ts";
 import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "../models/types.ts";
 import { SessionEngine } from "../engine/session-engine.ts";
 import { DaemonRpcServer } from "../server/rpc-server.ts";
+import { daemonIdentity } from "../mesh/device-identity.ts";
 import type { PeerConnector } from "../mesh/peer-link.ts";
 import { matchSshAlias, parseSshConfig, parseTailnet } from "../mesh/peer-discovery.ts";
 import { parseRemoteProvider, toRemoteRows } from "../mesh/remote-models.ts";
@@ -35,6 +37,7 @@ import { rpcErrorCode, sleep, TestClient } from "./support/rpc-client.ts";
 setDefaultTimeout(30_000);
 
 const FAKE_CLI = join(import.meta.dir, "fixtures", "fake-tailscale.ts");
+const MCP_FIXTURE = join(import.meta.dir, "fixtures", "mcp-fixture-server.ts");
 const USERS = { "1": "me@github", "2": "someone-else@github" };
 
 const MODEL: ModelInfo = {
@@ -110,6 +113,8 @@ async function makeDaemon(
     userId?: number;
     serve?: "command" | "setting" | false;
     peers?: FakeNode[];
+    /** A live MCP hub (scratch home, user and codex folders), instead of the inert test default. */
+    mcp?: boolean;
     mesh?: ConstructorParameters<typeof DaemonRpcServer>[1] extends infer O
       ? O extends { mesh?: infer M }
         ? M
@@ -136,10 +141,22 @@ async function makeDaemon(
   const { adapter, requests, mediaSeen } = makeAdapter(`hello from ${name}`);
   const registry = new ModelRegistry({ enableAgyProbe: false, customAdapters: new Map([["mock", adapter]]) });
   registry.registerModels([MODEL]);
-  const engine = new SessionEngine({
-    store: new SessionStore({ chatRoot: join(root, "chat"), tmpRoot: join(root, "tmp") }),
-    registry,
-  });
+  const engine = withEnv(
+    opts.mcp
+      ? {
+          TEACODE_MCP_IN_TESTS: "1",
+          TEACODE_HOME: home,
+          HOME: join(root, "user"),
+          USERPROFILE: join(root, "user"),
+          CODEX_HOME: join(root, "user", ".codex"),
+        }
+      : {},
+    () =>
+      new SessionEngine({
+        store: new SessionStore({ chatRoot: join(root, "chat"), tmpRoot: join(root, "tmp") }),
+        registry,
+      }),
+  );
   const server = new DaemonRpcServer(engine, {
     home,
     port: 0,
@@ -183,6 +200,20 @@ async function makeDaemon(
   return d;
 }
 
+/** Run `fn` with these env vars set, then put them back. */
+function withEnv<T>(vars: Record<string, string>, fn: () => T): T {
+  const saved = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]));
+  Object.assign(process.env, vars);
+  try {
+    return fn();
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+}
+
 async function stopDaemon(d: Daemon): Promise<void> {
   if (d.stopped) return;
   d.stopped = true;
@@ -205,9 +236,9 @@ function daemonDevices(d: Daemon) {
   return d.server.access.listDevices().filter((x) => x.kind === "daemon");
 }
 
-async function linkedPair(): Promise<[Daemon, Daemon]> {
+async function linkedPair(betaOpts: { mcp?: boolean } = {}): Promise<[Daemon, Daemon]> {
   const a = await makeDaemon("alpha", { serve: "command" });
-  const b = await makeDaemon("beta", { serve: "setting" });
+  const b = await makeDaemon("beta", { serve: "setting", ...betaOpts });
   const info = await a.owner.call<PeerInfo>("peer.link", { dnsName: b.dns });
   expect(info.state).toBe("linked");
   // Beta links back once it has recorded alpha.
@@ -652,4 +683,122 @@ describe("remote models", () => {
     await a.owner.waitForEvent((e) => e.type === "turn.finished" && e.sessionId === s.id, 10_000);
     await waitFor(() => b.requests[0]!.signal?.aborted === true);
   });
+});
+
+// ---------------------------------------------------------------------------
+// Serving, SSH-install links and device records
+// ---------------------------------------------------------------------------
+
+describe("serving and install links", () => {
+  test('turning "Available to my devices" off stops serving on the tailnet', async () => {
+    const d = await makeDaemon("delta", { serve: "setting" });
+    expect(d.server.remote.serveUrl).toBe(`https://${d.dns}`);
+    await d.owner.call("settings.set", { availableToDevices: false });
+    await d.owner.waitForEvent((e) => e.type === "remote.updated" && !e.status.serve.active);
+    expect(d.server.remote.serveUrl).toBeUndefined();
+    const state = JSON.parse(await readFile(d.statePath, "utf8")) as { calls: string[][] };
+    expect(state.calls.some((c) => c[0] === "serve" && c.includes("off"))).toBe(true);
+  });
+
+  test("after an SSH install the new daemon links back; older records for us there are replaced", async () => {
+    const a = await makeDaemon("alpha", { serve: "command" });
+    const b = await makeDaemon("beta", { serve: "setting" });
+    // An earlier install's record (untagged), another peer's, and what `mint-device --peer-id` makes now.
+    b.server.access.addDevice("alpha", "daemon");
+    b.server.access.addDevice("other", "daemon", { peerDeviceId: "dev-other" });
+    const minted = b.server.access.addDevice("alpha", "daemon", { peerDeviceId: a.id });
+    const note = await a.server.mesh.completeInstall({
+      url: `https://${b.dns}`,
+      token: minted.token,
+      identity: daemonIdentity(b.server.device),
+      dnsName: b.dns,
+    });
+    expect(note).toBeUndefined();
+    await waitFor(() => a.server.mesh.linkFor(b.id)?.isOpen === true);
+    await waitFor(() => b.server.mesh.linkFor(a.id)?.isOpen === true);
+    await waitFor(() => daemonDevices(b).filter((x) => x.name === "alpha").length === 1);
+    expect(daemonDevices(b).map((x) => x.name).sort()).toEqual(["alpha", "other"]);
+    expect(daemonDevices(a)).toHaveLength(1);
+    expect(b.server.mesh.store.get(a.id)?.url).toBe(`https://${a.dns}`);
+  });
+
+  test("an install from a device that isn't served says so, and links one way", async () => {
+    const g = await makeDaemon("gamma");
+    const b = await makeDaemon("beta", { serve: "setting" });
+    const minted = b.server.access.addDevice("gamma", "daemon", { peerDeviceId: g.id });
+    const note = await g.server.mesh.completeInstall({
+      url: `https://${b.dns}`,
+      token: minted.token,
+      identity: daemonIdentity(b.server.device),
+      dnsName: b.dns,
+    });
+    expect(note).toContain('"Available to my devices"');
+    await waitFor(() => g.server.mesh.linkFor(b.id)?.isOpen === true);
+    expect(b.server.mesh.store.get(g.id)).toBeUndefined();
+  });
+
+  test("re-linking a device leaves one device record for it on each side", async () => {
+    const [a, b] = await linkedPair();
+    // Forget it here only (as if peers.json were lost), then link again.
+    a.server.mesh.store.remove(b.id);
+    a.server.mesh.linkFor(b.id)?.stop();
+    await a.owner.call<PeerInfo>("peer.link", { dnsName: b.dns });
+    await waitFor(() => b.server.mesh.linkFor(a.id)?.isOpen === true);
+    expect(daemonDevices(a)).toHaveLength(1);
+    expect(daemonDevices(b)).toHaveLength(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// MCP across devices
+// ---------------------------------------------------------------------------
+
+describe("macros on a linked device", () => {
+  test("macros.list for a peer session lists what that device offers it", async () => {
+    const [a, b] = await linkedPair();
+    const session = await b.engine.createSession({});
+    const here = await a.owner.call<unknown[]>("macros.list", { sessionId: `@${b.id}/${session.id}`, cwd: "/not/there" });
+    expect(here).toEqual(await b.owner.call<unknown[]>("macros.list", { sessionId: session.id }));
+    expect(await rpcErrorCode(a.owner.call("macros.list", { sessionId: "@dev-nowhere/abc" }))).toBe(-32000);
+  });
+});
+
+describe("MCP servers on a linked device", () => {
+  test("listed, called through the hub, toggled and restarted from here; never echoed back", async () => {
+    const [a, b] = await linkedPair({ mcp: true });
+    const added = await b.owner.call<McpServerInfo>("mcp.add", {
+      name: "fixture",
+      transport: "stdio",
+      command: process.execPath,
+      args: ["run", MCP_FIXTURE],
+    });
+    const remoteReady = async () =>
+      (await a.owner.call<McpServerInfo[]>("mcp.list")).find((s) => s.id === added.id && s.device.id === b.id);
+    await waitFor(async () => (await remoteReady())?.status === "ready", 20_000);
+    const seen = (await remoteReady())!;
+    expect(seen.tools.map((t) => t.name).sort()).toEqual(["add", "echo"]);
+    // Only beta's own servers come over; beta doesn't get its own back through alpha.
+    expect((await a.owner.call<McpServerInfo[]>("mcp.list")).every((s) => s.device.id === b.id)).toBe(true);
+    expect(await b.owner.call<McpServerInfo[]>("mcp.list")).toHaveLength(1);
+
+    // Agents here get it, and the call runs on beta.
+    const tool = (await a.engine.mcp.agentTools()).find((t) => t.device === b.id && t.tool === "add")!;
+    expect(tool.name).toBe("mcp__fixture_beta__add");
+    const sum = await a.engine.mcp.callAgentTool(undefined, tool.name, { a: 2, b: 3 });
+    expect(sum.structuredContent).toEqual({ sum: 5 });
+
+    // Toggle and restart on beta from alpha.
+    const off = await a.owner.call<McpServerInfo>("mcp.setEnabled", { serverId: added.id, device: b.id, enabled: false });
+    expect(off).toMatchObject({ enabled: false, status: "disabled" });
+    expect((await b.owner.call<McpServerInfo[]>("mcp.list"))[0]?.enabled).toBe(false);
+    expect((await a.engine.mcp.agentTools()).some((t) => t.device === b.id)).toBe(false);
+    await a.owner.call("mcp.setEnabled", { serverId: added.id, device: b.id, enabled: true });
+    const restarted = await a.owner.call<McpServerInfo>("mcp.restart", { serverId: added.id, device: b.id });
+    expect(restarted).toMatchObject({ id: added.id, enabled: true });
+    expect(restarted.device.id).toBe(b.id);
+
+    // Beta goes away: its servers leave alpha's list.
+    await stopDaemon(b);
+    await waitFor(async () => (await a.owner.call<McpServerInfo[]>("mcp.list")).length === 0);
+  }, 60_000);
 });

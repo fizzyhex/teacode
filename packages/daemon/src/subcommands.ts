@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { SAFE_ID_RE } from "@teacode/protocol";
 import { AccessStore } from "./auth/access-store.ts";
 import { DAEMON_VERSION, daemonIdentity, loadDeviceIdentity } from "./mesh/device-identity.ts";
 import { teacodeHome } from "./models/native/common.ts";
@@ -91,7 +92,12 @@ export async function runSubcommand(argv: string[]): Promise<boolean> {
       const name = (flag(rest, "--name") ?? "linked device").trim().slice(0, 64) || "linked device";
       const home = teacodeHome();
       const access = new AccessStore(home);
+      // A re-install for the same device replaces its earlier record rather than adding one.
+      const peerId = flag(rest, "--peer-id")?.trim();
       const { device, token } = access.addDevice(name, "daemon");
+      if (peerId && SAFE_ID_RE.test(peerId)) {
+        for (const old of access.claimPeerDevice(device.id, peerId, name)) access.removeDevice(old);
+      }
       const identity = daemonIdentity(loadDeviceIdentity(home));
       console.log(JSON.stringify({ token, deviceId: device.id, identity }));
       return true;

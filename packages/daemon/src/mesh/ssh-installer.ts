@@ -418,7 +418,8 @@ export interface InstallCompletion {
   target: string;
 }
 
-export type InstallCompletionHandler = (result: InstallCompletion) => void | Promise<void>;
+/** May return a note for the user, shown with the "link" step. */
+export type InstallCompletionHandler = (result: InstallCompletion) => void | string | Promise<void | string>;
 
 const defaultCompletionHandler: InstallCompletionHandler = (r) => {
   console.log(
@@ -441,6 +442,8 @@ export interface InstallerDeps {
   home: string;
   /** This device's name, given to the device record on the remote. */
   localName: string;
+  /** This device's id: a re-install replaces the remote's earlier record for it. */
+  localDeviceId?: string;
   emit: (progress: PeerInstallProgress) => void;
   exec?: ExecRunner;
   /** Build or reuse the binary for a target. */
@@ -636,7 +639,12 @@ class InstallRun {
     // 5. a device token for us, and stay served on the tailnet
     this.emit("configure", "running");
     const minted = await this.sshOk(
-      remoteScript(platform, selfCommandScript(platform, ["mint-device", "--name", this.deps.localName])),
+      remoteScript(platform, selfCommandScript(platform, [
+        "mint-device",
+        "--name",
+        this.deps.localName,
+        ...(this.deps.localDeviceId ? ["--peer-id", this.deps.localDeviceId] : []),
+      ])),
       "Couldn't create a device token there",
     );
     const mintJson = minted.trim().split(/\r?\n/).find((l) => l.trim().startsWith("{"));
@@ -714,8 +722,8 @@ class InstallRun {
       throw new InstallStepError(`${url} is a different teacode (${remoteHealth.deviceId}).`);
     }
     const result: InstallCompletion = { url, token, identity, target };
-    await completionHandler(result);
-    this.emit("link", "done", identity.deviceName);
+    const note = await completionHandler(result);
+    this.emit("link", "done", note ? `${identity.deviceName}. ${note}` : identity.deviceName);
     this.emit("done", "done", `teacode ${identity.version} on ${identity.deviceName}`);
     return result;
   }

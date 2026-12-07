@@ -1289,7 +1289,8 @@ export const RpcMethods = {
     optionId: z.string().nullable(),
   }),
   "macros.list": z.object({
-    sessionId: SafeIdSchema.optional(),
+    /** A peer session (`@<deviceId>/<id>`) lists the macros and skills that device offers it. */
+    sessionId: SessionRefSchema.optional(),
     cwd: z.string().optional(),
   }),
   /**
@@ -1315,7 +1316,7 @@ export const RpcMethods = {
   "skills.setEnabled": z.object({
     skillId: z.string(),
     enabled: z.boolean(),
-    sessionId: SafeIdSchema.optional(),
+    sessionId: SessionRefSchema.optional(),
     cwd: z.string().optional(),
   }),
   "git.status": z.object({
@@ -1516,6 +1517,8 @@ export const SESSION_REF_PARAMS = {
   "section.toggleCheckbox": "sessionId",
   "files.search": "sessionId",
   "compaction.run": "sessionId",
+  "macros.list": "sessionId",
+  "skills.setEnabled": "sessionId",
 } as const satisfies Partial<Record<RpcMethodName, "id" | "sessionId">>;
 export type SessionRefMethod = keyof typeof SESSION_REF_PARAMS;
 

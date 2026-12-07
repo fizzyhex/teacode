@@ -118,6 +118,7 @@ function installer(remote: ReturnType<typeof fakeRemote>, overrides: { fetchHeal
   const inst = new PeerInstaller({
     home: "/nonexistent-home",
     localName: "laptop",
+    localDeviceId: "dev-laptop",
     emit: (p) => events.push(p),
     exec: remote.exec,
     build: async (target) => {
@@ -311,6 +312,8 @@ describe("ssh installer: the install", () => {
       "coi-sim:C:/Users/u/AppData/Local/teacode/pwa.new",
     ]);
     expect(remote.scripts.find((s) => s.includes("mint-device"))).toContain("'--name' 'laptop'");
+    // A re-install replaces the remote's earlier record for this device.
+    expect(remote.scripts.find((s) => s.includes("mint-device"))).toContain("'--peer-id' 'dev-laptop'");
     for (const s of remote.scripts) expect(s).not.toMatch(POWER_ACTIONS);
     expect(inst.isRunning("coi-sim")).toBe(false);
   });
