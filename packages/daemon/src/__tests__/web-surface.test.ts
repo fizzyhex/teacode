@@ -348,14 +348,22 @@ describe("files a transcript links to", () => {
     }
   });
 
-  test("the owner opens their own linked sensitive-named files; directories, the daemon's own files and symlinks are refused", async () => {
-    const { a, work, ref } = await setup();
+  test("the owner opens their own linked sensitive-named, daemon-folder and symlinked files; guests are refused each", async () => {
+    const { a, work, guestA, ref } = await setup();
     const owner = server.access.getOwnerToken();
-    const key = await get(`/files/${a.id}/${ref(join(work, ".ssh", "id_rsa"))}`, owner);
-    expect(key.status).toBe(200);
-    expect(await key.text()).toBe("PRIVATE KEY");
+    const why = async (res: Response) => ((await res.json()) as { reason: string }).reason;
     expect((await get(`/files/${a.id}/${ref(join(work, "folder.png"))}`, owner)).status).toBe(404);
 
+    // Sensitive name.
+    const keyRef = ref(join(work, ".ssh", "id_rsa"));
+    const key = await get(`/files/${a.id}/${keyRef}`, owner);
+    expect(key.status).toBe(200);
+    expect(await key.text()).toBe("PRIVATE KEY");
+    const guestKey = await get(`/files/${a.id}/${keyRef}`, guestA);
+    expect(guestKey.status).toBe(403);
+    expect(await why(guestKey)).toBe("denied-name");
+
+    // The daemon's own folder, and a symlink.
     const daemonHome = join(root, "home");
     await mkdir(daemonHome, { recursive: true });
     await writeFile(join(daemonHome, "token.png"), "png");
@@ -371,8 +379,21 @@ describe("files a transcript links to", () => {
       `[home](${pathToFileURL(join(daemonHome, "token.png")).href}) [link](${pathToFileURL(link).href})`,
     );
     expect(s.content).toContain("token.png");
-    expect((await get(`/files/${a.id}/${ref(join(daemonHome, "token.png"))}`, owner)).status).toBe(403);
-    if (linked) expect((await get(`/files/${a.id}/${ref(link)}`, owner)).status).toBe(403);
+    const homeRef = ref(join(daemonHome, "token.png"));
+    const home = await get(`/files/${a.id}/${homeRef}`, owner);
+    expect(home.status).toBe(200);
+    expect(await home.text()).toBe("png");
+    const guestHome = await get(`/files/${a.id}/${homeRef}`, guestA);
+    expect(guestHome.status).toBe(403);
+    expect(await why(guestHome)).toBe("denied-path");
+    if (linked) {
+      const owned = await get(`/files/${a.id}/${ref(link)}`, owner);
+      expect(owned.status).toBe(200);
+      expect(await owned.text()).toBe("top secret");
+      const guestLink = await get(`/files/${a.id}/${ref(link)}`, guestA);
+      expect(guestLink.status).toBe(403);
+      expect(await why(guestLink)).toBe("denied-link");
+    }
   });
 
   test("a guest reaches only their own session's files; no token, no file", async () => {
@@ -500,11 +521,11 @@ describe("files a transcript links to", () => {
       const { a, dirLink, fileLink, dirLinked, fileLinked, guestA, ref } = await guestSetup();
       const owner = server.access.getOwnerToken();
       if (dirLinked) {
-        for (const token of [guestA, owner]) {
-          const res = await get(`/files/${a.id}/${ref(join(dirLink, "notes.txt"))}`, token);
-          expect(res.status).toBe(403);
-          expect(await reason(res)).toBe("denied-link");
-        }
+        const res = await get(`/files/${a.id}/${ref(join(dirLink, "notes.txt"))}`, guestA);
+        expect(res.status).toBe(403);
+        expect(await reason(res)).toBe("denied-link");
+        // The owner reaches through the link.
+        expect((await get(`/files/${a.id}/${ref(join(dirLink, "notes.txt"))}`, owner)).status).toBe(200);
         expect((await get(`/files/${a.id}/${ref(join(dirLink, "pic.png"))}`, guestA)).status).toBe(403);
       }
       if (fileLinked) {
