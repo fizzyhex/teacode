@@ -21,6 +21,29 @@ import {
 } from "../state/store.ts";
 import { Icon } from "./Icon.tsx";
 
+/** SVG can carry script: shown only through <img> (which never runs it), never opened as a page. */
+function isSvgPath(rawPath: string): boolean {
+  return /\.svg$/i.test(rawPath.trim());
+}
+
+const svgImageUrls = new Map<string, Promise<string | null>>();
+
+/**
+ * The daemon sends SVG as text/plain so it can't run as a page. Re-type the
+ * bytes as an image for <img>, which renders SVG without running any script.
+ */
+function svgImageUrl(blobUrl: string): Promise<string | null> {
+  let pending = svgImageUrls.get(blobUrl);
+  if (!pending) {
+    pending = fetch(blobUrl)
+      .then((res) => res.blob())
+      .then((blob) => URL.createObjectURL(new Blob([blob], { type: "image/svg+xml" })))
+      .catch(() => null);
+    svgImageUrls.set(blobUrl, pending);
+  }
+  return pending;
+}
+
 function AuthenticatedImage({
   sessionId,
   rawPath,
@@ -33,19 +56,22 @@ function AuthenticatedImage({
   const [src, setSrc] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
   const token = storedAuth.value?.token ?? "";
+  const svg = isSvgPath(rawPath);
 
   useEffect(() => {
     let active = true;
     setFailed(false);
-    void fetchAuthenticatedMedia(sessionId, rawPath, token).then((url) => {
-      if (!active) return;
-      if (url) setSrc(url);
-      else setFailed(true);
-    });
+    void fetchAuthenticatedMedia(sessionId, rawPath, token)
+      .then((url) => (url && svg ? svgImageUrl(url) : url))
+      .then((url) => {
+        if (!active) return;
+        if (url) setSrc(url);
+        else setFailed(true);
+      });
     return () => {
       active = false;
     };
-  }, [sessionId, rawPath, token]);
+  }, [sessionId, rawPath, token, svg]);
 
   if (failed) {
     return <span class="media-fallback">{alt}</span>;
@@ -53,9 +79,12 @@ function AuthenticatedImage({
   if (!src) {
     return <span class="media-placeholder">Loading image…</span>;
   }
+  const img = <img src={src} alt={alt} class="media-img" loading="lazy" />;
+  // An SVG opened as a page would run on the app's origin: inline only.
+  if (svg) return <span class="media-link">{img}</span>;
   return (
     <a href={src} target="_blank" rel="noopener noreferrer" class="media-link">
-      <img src={src} alt={alt} class="media-img" loading="lazy" />
+      {img}
     </a>
   );
 }
