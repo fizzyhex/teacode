@@ -71,6 +71,14 @@ describe("SessionEngine & DaemonRpcServer integration", () => {
     await rm(root, { recursive: true, force: true });
   });
 
+  test("lists sessions past other files in the chat folder", async () => {
+    const s = await store.createSession({ title: "Kept" });
+    await Bun.write(join(root, "chat", "open-docs.json"), "{}");
+    await Bun.write(join(root, "chat", "skills-config.json"), "{}");
+    const list = await store.listSessions();
+    expect(list.map((x) => x.id)).toEqual([s.id]);
+  });
+
   test("streams write tool immediately, injects first-checkbox note, and handles pin/unpin notes", async () => {
     const adapter = new ScriptedAdapter([
       // Turn 1: agent calls `write` with a checkbox

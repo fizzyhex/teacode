@@ -24,6 +24,7 @@ import {
   getDefaultStoragePaths,
   getSessionChatDir,
   getSessionTmpDir,
+  isSafeId,
   isSessionResponseFile,
   toDisplayPath,
   type StoragePaths,
@@ -441,6 +442,8 @@ export class SessionStore {
     const q = query?.trim().toLowerCase();
 
     for (const dir of dirs) {
+      // Other things live beside sessions (the UI's open-docs.json, skills-config.json…).
+      if (!isSafeId(dir)) continue;
       const meta = await this.loadMeta(dir);
       if (!meta) continue;
       if (q && !meta.title.toLowerCase().includes(q) && !meta.id.toLowerCase().includes(q) && !(meta.cwd?.toLowerCase().includes(q))) {
