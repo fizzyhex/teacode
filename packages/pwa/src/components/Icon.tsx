@@ -45,7 +45,8 @@ export type IconName =
   | "download-simple"
   | "file"
   | "globe"
-  | "image";
+  | "image"
+  | "checks";
 
 interface IconProps {
   name: IconName;
@@ -368,6 +369,12 @@ export function Icon({ name, class: className }: IconProps): JSX.Element {
           <rect x="32" y="48" width="192" height="160" rx="8" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
           <circle cx="96" cy="100" r="14" fill="currentColor" />
           <path d="M32,168l50.34-50.34a8,8,0,0,1,11.32,0L139.31,163.31a8,8,0,0,0,11.32,0l20.68-20.68a8,8,0,0,1,11.32,0L224,184" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+        </svg>
+      );
+    case "checks":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">
+          <path d="M157.66,85.66l-88,88a8,8,0,0,1-11.32,0l-40-40a8,8,0,0,1,11.32-11.32L64,156.69,146.34,74.34a8,8,0,0,1,11.32,11.32Zm88-11.32a8,8,0,0,0-11.32,0L152,156.69,138.34,143a8,8,0,0,0-11.32,11.32l19.32,19.32a8,8,0,0,0,11.32,0l88-88A8,8,0,0,0,245.66,74.34Z" />
         </svg>
       );
   }
