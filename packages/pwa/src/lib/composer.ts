@@ -407,6 +407,28 @@ export function mentionTokens(
 }
 
 /**
+ * The mentions a message starts with: `@a @b #2, text`, each optionally followed
+ * by a comma or colon. Mirrors the daemon's routing (`splitMentions` in
+ * session-engine.ts): these answer, the first one first; a mention after any
+ * other text is only named, so it doesn't change the target.
+ */
+export function leadingMentionTokens(
+  text: string,
+  aliases: string[],
+): Array<{ start: number; end: number; alias: string }> {
+  const out: Array<{ start: number; end: number; alias: string }> = [];
+  let pos = 0;
+  for (const t of mentionTokens(text, aliases)) {
+    if (!/^\s*$/.test(text.slice(pos, t.start))) break;
+    const tail = /^[,:]?(?=\s|$)/.exec(text.slice(t.end));
+    if (!tail) break;
+    out.push(t);
+    pos = t.end + tail[0].length;
+  }
+  return out;
+}
+
+/**
  * Label to insert for a new `@` mention of `agentAlias` at `[start, end)`:
  * returns `agentAlias` when it's the first mention of that alias in `text`,
  * or `agentAlias #2`, `agentAlias #3`, etc. when earlier mentions exist.
@@ -512,10 +534,28 @@ export type MentionOverrides = Record<string, Mention>;
  * with the model & reasoning picked for it (or that alias's first model).
  */
 export function mentionsFromText(text: string, models: ModelInfo[], overrides: MentionOverrides): Mention[] {
+  return mentionsForTokens(mentionTokens(text, uniqueAliases(usableModels(models))), models, overrides);
+}
+
+/**
+ * Like {@link mentionsFromText}, but only the mentions the message starts with:
+ * those decide who answers (the daemon's `splitMentions`); an `@agent` further
+ * in is only talked about.
+ */
+export function leadingMentionsFromText(text: string, models: ModelInfo[], overrides: MentionOverrides): Mention[] {
+  const tokens = leadingMentionTokens(text, uniqueAliases(usableModels(models)));
+  return mentionsForTokens(tokens, models, overrides);
+}
+
+function mentionsForTokens(
+  tokens: Array<{ alias: string }>,
+  models: ModelInfo[],
+  overrides: MentionOverrides,
+): Mention[] {
   const usable = usableModels(models);
   const out: Mention[] = [];
   const seen = new Set<string>();
-  for (const t of mentionTokens(text, uniqueAliases(usable))) {
+  for (const t of tokens) {
     const key = t.alias.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);

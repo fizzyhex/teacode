@@ -10,9 +10,10 @@ import {
   filterSlashCommands,
   formatContextWindow,
   insertToken,
+  leadingMentionsFromText,
+  leadingMentionTokens,
   mentionFor,
   mentionsFromText,
-  mentionTokens,
   modelForMention,
   nextMentionLabel,
   presentFiles,
@@ -326,11 +327,12 @@ export function Composer() {
   const busy = isCurrentTurnActive.value;
   const canSend = (draft.trim().length > 0 || attachments.length > 0) && !sending;
 
-  // The model chip: the first `@agent` in the text, else the chip's pick, else the session's agent.
-  const textMentions = mentionsFromText(draft, allModels, overrides);
+  // The model chip: the first `@agent` the message starts with (an `@agent` further in is only
+  // named, the current agent still answers), else the chip's pick, else the session's agent.
+  const leadingMentions = leadingMentionsFromText(draft, allModels, overrides);
   const fallback = usableModels(allModels)[0];
   const target: Mention | null =
-    textMentions[0] ?? choice ?? sessionAgent.value ?? (fallback ? mentionFor(fallback) : null);
+    leadingMentions[0] ?? choice ?? sessionAgent.value ?? (fallback ? mentionFor(fallback) : null);
   const targetModel = modelForMention(allModels, target);
   const targetReasoning = targetModel?.supportsReasoning
     ? clampReasoning(targetModel, target?.reasoning)
@@ -437,7 +439,7 @@ export function Composer() {
 
   const pickModel = (model: ModelInfo, reasoning: ReasoningLevel | undefined, close: boolean) => {
     const mention = mentionFor(model, reasoning);
-    const first = mentionTokens(draft, uniqueAliases(usableModels(allModels)))[0];
+    const first = leadingMentionTokens(draft, uniqueAliases(usableModels(allModels)))[0];
     if (first) {
       // The text already names an agent: change who that is (preserving any ` #N` suffix).
       const base = baseAlias(first.alias);
@@ -466,8 +468,16 @@ export function Composer() {
       originalFilename: a.originalFilename,
     }));
 
+  // Leading mentions answer (the chip's pick yields to them); otherwise the chip's pick answers
+  // and any `@agent` typed further in is only named.
+  const outgoingMentions = (text: string): Mention[] => {
+    const typed = mentionsFromText(text, allModels, overrides);
+    if (leadingMentionsFromText(text, allModels, overrides).length > 0 || !choice) return typed;
+    return [choice, ...typed.filter((m) => m.agent.toLowerCase() !== choice.agent.toLowerCase())];
+  };
+
   const outgoing = (text: string) => ({
-    mentions: textMentions.length > 0 ? mentionsFromText(text, allModels, overrides) : choice ? [choice] : [],
+    mentions: outgoingMentions(text),
     files: presentFiles(text, fileRefs),
   });
 
@@ -940,7 +950,7 @@ export function Composer() {
           {chipName && usableModels(allModels).length > 0 && (
             <button
               type="button"
-              class={textMentions.length > 0 || choice ? "model-chip model-chip-set" : "model-chip"}
+              class={leadingMentions.length > 0 || choice ? "model-chip model-chip-set" : "model-chip"}
               onClick={() => setModelSheetOpen(true)}
               aria-label={`Model: ${chipName}. Change`}
             >

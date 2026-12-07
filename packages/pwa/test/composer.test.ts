@@ -11,6 +11,8 @@ import {
   groupModelsByProvider,
   hasFileToken,
   insertToken,
+  leadingMentionsFromText,
+  leadingMentionTokens,
   matchReasoningToken,
   mentionFor,
   mentionsFromText,
@@ -243,6 +245,24 @@ describe("mentions", () => {
     expect(nextMentionLabel("@ClaudeCode hi @so", 15, 18, MODELS, "ClaudeCode")).toBe("ClaudeCode #2");
     expect(mentionsFromText("mail me@Claude", MODELS, {})).toEqual([]);
     expect(mentionsFromText("@Claudette hi", MODELS, {})).toEqual([]);
+  });
+
+  test("only the mentions a message starts with pick the responder", () => {
+    const names = (text: string) => leadingMentionTokens(text, ["ClaudeCode", "GPT"]).map((t) => t.alias);
+    expect(names("@ClaudeCode explain")).toEqual(["ClaudeCode"]);
+    expect(names("  @GPT, @ClaudeCode #2: compare")).toEqual(["GPT", "ClaudeCode #2"]);
+    expect(names("@GPT@ClaudeCode hi")).toEqual([]);
+    // Anything before it, even one word, makes a mention mid-message.
+    expect(names("ask @ClaudeCode about this")).toEqual([]);
+    expect(names("@GPT and then @ClaudeCode")).toEqual(["GPT"]);
+    expect(names("@Claudette hi")).toEqual([]);
+
+    const lead = (text: string) => leadingMentionsFromText(text, MODELS, {}).map((m) => m.agent);
+    expect(lead("have a chat with @ClaudeCode")).toEqual([]);
+    expect(lead("@GPT have a chat with @ClaudeCode")).toEqual(["GPT"]);
+    expect(lead("@ClaudeCode @GPT go")).toEqual(["ClaudeCode", "GPT"]);
+    // Typing the mention mid-message still counts as a mention for sending (it is named, not addressed).
+    expect(mentionsFromText("have a chat with @ClaudeCode", MODELS, {}).map((m) => m.agent)).toEqual(["ClaudeCode"]);
   });
 
   test("aliases with a space match whole", () => {
