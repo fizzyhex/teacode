@@ -401,6 +401,29 @@ pub fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Where the client keeps one of its own small state files: in teacode's home
+/// (`TEACODE_HOME`, else `~/.teacode`), never in the daemon's chat folder,
+/// where every entry is read as a session. A copy left in the chat folder by
+/// an older build is moved over the first time it is asked for.
+pub fn ui_state_file(name: &str) -> Option<PathBuf> {
+    let dir = crate::rpc::teacode_home()?;
+    let path = dir.join(name);
+    let legacy = std::env::var_os("TEACODE_CHAT_DIR")
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|h| h.join(".chat")))
+        .map(|chat| chat.join(name));
+    if let Some(old) = legacy.filter(|old| old.is_file() && *old != path) {
+        let _ = std::fs::create_dir_all(&dir);
+        if path.exists() || std::fs::rename(&old, &path).is_err() {
+            if !path.exists() {
+                let _ = std::fs::copy(&old, &path);
+            }
+            let _ = std::fs::remove_file(&old);
+        }
+    }
+    Some(path)
+}
+
 /// `path` with the home folder written as `~`.
 pub fn tilde_path(path: &Path) -> String {
     let s = path.to_string_lossy().replace('\\', "/");
@@ -543,10 +566,7 @@ pub struct CwdHistory {
 
 impl CwdHistory {
     pub fn storage_path() -> Option<PathBuf> {
-        let chat_root = std::env::var_os("TEACODE_CHAT_DIR")
-            .map(PathBuf::from)
-            .or_else(|| home_dir().map(|h| h.join(".chat")))?;
-        Some(chat_root.join("cwd-history.json"))
+        ui_state_file("cwd-history.json")
     }
 
     pub fn load() -> Self {
