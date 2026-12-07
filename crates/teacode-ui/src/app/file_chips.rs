@@ -105,14 +105,32 @@ pub(super) fn image_src_target(url: &str) -> Option<FileTarget> {
     Some(FileTarget { path: p.to_string(), lines })
 }
 
-/// What a web link opens: `www.example.com` (no scheme) as `https://…`.
-pub(super) fn web_url(url: &str) -> String {
-    let t = url.trim();
-    if has_scheme(t) || t.starts_with(['#', '/', '.', '\\']) {
-        t.to_string()
-    } else {
-        format!("https://{t}")
+/// What a web link opens, or `None` when it isn't one the shell may be
+/// handed: only `http:`, `https:` and `mailto:` (the PWA's `isSafeUrl`), and
+/// `www.example.com` (no scheme) as `https://…`. Anything else (`file:`,
+/// `search-ms:`, `ms-settings:`, `javascript:`, a leading `/`, `\`, `.`, `~`
+/// or `#`, a drive path, control characters) is never opened: it reads as
+/// plain text. Local files go through the file chips instead.
+pub(super) fn safe_web_url(url: &str) -> Option<String> {
+    let mut t = url.trim();
+    if t.starts_with('<') && t.ends_with('>') {
+        t = t[1..t.len() - 1].trim();
     }
+    if t.is_empty() || t.chars().any(|c| c.is_control()) || t.starts_with(['#', '/', '.', '\\', '~']) {
+        return None;
+    }
+    let b = t.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        // A drive path (`C:\x`, `C:x`), or a one-letter scheme.
+        return None;
+    }
+    if let Some(colon) = t.find(':').filter(|_| has_scheme(t)) {
+        let scheme = t[..colon].to_ascii_lowercase();
+        return matches!(scheme.as_str(), "http" | "https" | "mailto").then(|| t.to_string());
+    }
+    // No scheme: a bare host such as `www.example.com`. A `:` here (`host:8080`)
+    // can't be a scheme, which has_scheme would have taken.
+    Some(format!("https://{t}"))
 }
 
 /// `https:`, `mailto:`, `tab:` … but not a drive letter (`C:\`, `C:/`).

@@ -3177,8 +3177,8 @@ impl TeaCodeApp {
                     // A bare name like `main.rs` reads as a web address, but
                     // one that names a file here opens that file.
                     self.open_mentioned_file(path, None, cx);
-                } else {
-                    cx.open_url(&file_chips::web_url(&url));
+                } else if let Some(web) = file_chips::safe_web_url(&url) {
+                    cx.open_url(&web);
                 }
             }
             LinkAction::FocusTab(tab_id) => {
@@ -6809,9 +6809,12 @@ impl TeaCodeApp {
             }
         }
         let Some(path) = look.filter(|l| l.exists && !l.dir).map(|l| l.path) else {
-            // Fallback: clickable link for a remote URL.
+            // Fallback: clickable link for a remote URL; anything else is plain text.
             let url = src.to_string();
             let label = if alt.is_empty() { src.to_string() } else { alt.to_string() };
+            if file_chips::safe_web_url(&url).is_none() {
+                return div().text_size(px(12.5)).text_color(colors::TEXT_MUTED()).child(label).into_any_element();
+            }
             return div()
                 .id(SharedString::from(format!("md-img-link-{key}")))
                 .text_size(px(12.5))
@@ -13040,6 +13043,13 @@ fn flatten_inlines(
                     push_chip(text, items, c);
                     continue;
                 }
+                // Only web and mail links are links; any other target (another
+                // scheme, a share, a bare `/` or `\` path) is plain text.
+                let Some(web) = file_chips::safe_web_url(url) else {
+                    let r = start_push(text, label);
+                    style(items, r, weight.map(|w| SpanStyle { weight: Some(w), ..Default::default() }));
+                    continue;
+                };
                 let r = start_push(text, label);
                 style(items, r.clone(), Some(SpanStyle {
                     color: Some(colors::ACCENT_BLUE().into()),
@@ -13047,8 +13057,7 @@ fn flatten_inlines(
                     weight,
                     ..Default::default()
                 }));
-                let web = file_chips::web_url(url);
-                let tip = web.starts_with("http").then(|| (SharedString::from(web), None));
+                let tip = Some((SharedString::from(web), None));
                 items.push((r, RichItem::Link(LinkAction::Url(url.clone()), tip)));
             }
             InlineSpan::TabLink { label, tab_id } => {
@@ -13980,6 +13989,47 @@ mod tests {
             let row = run_row("b", "bash", Some(cmd), "completed", Some(0));
             let expect_hidden = cmd == "teacode switch tk-1";
             assert_eq!(!hidden(&[user_row(), row, handover("h")]).is_empty(), expect_hidden, "{cmd}");
+        }
+    }
+
+    /// Only web and mail links reach the shell; every other scheme, and any
+    /// target that isn't a local file chip, is plain text.
+    #[test]
+    fn only_web_and_mail_links_are_links() {
+        for url in [
+            "search-ms:query=a",
+            "ms-settings:",
+            "javascript:alert(1)",
+            "file:////localhost/s/a.exe",
+            "file:///%5Clocalhost%5Cs%5Ca.exe",
+            r"\\localhost\s\a.exe",
+            r"/\localhost\s\a.exe",
+            "//evil.example/x",
+            "#anchor",
+            "vbscript:msgbox",
+            "data:text/html,<b>x</b>",
+            "java\tscript:alert(1)",
+            "host:8080/x",
+            "ms-msdt:/id",
+        ] {
+            let spans = vec![InlineSpan::Text("see ".into()), InlineSpan::WebLink { label: "this".into(), url: url.into() }];
+            let (text, _, links) = rich_from_inlines(&spans);
+            assert_eq!(text, "see this", "{url}");
+            assert!(links.is_empty(), "{url} rendered as a link");
+        }
+        for (url, opens) in [
+            ("https://x.example/a", "https://x.example/a"),
+            ("HTTP://x.example", "HTTP://x.example"),
+            ("mailto:a@b.example", "mailto:a@b.example"),
+            ("www.example.com", "https://www.example.com"),
+            ("<https://x.example>", "https://x.example"),
+        ] {
+            assert_eq!(file_chips::safe_web_url(url).as_deref(), Some(opens), "{url}");
+            let spans = vec![InlineSpan::WebLink { label: "l".into(), url: url.into() }];
+            assert_eq!(rich_from_inlines(&spans).2.len(), 1, "{url}");
+        }
+        for url in ["file:///C:/x.txt", "search-ms:x", "C:\\x.exe", "C:x", "/etc/passwd", "\\x", "./a", "~/a", ""] {
+            assert!(file_chips::safe_web_url(url).is_none(), "{url}");
         }
     }
 
