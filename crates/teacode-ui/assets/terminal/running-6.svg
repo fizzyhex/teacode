@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">
+  <path d="M3 6.8V6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v.8H3Z" fill="currentColor" fill-opacity="0.22"/>
+  <rect x="2" y="3" width="20" height="18" rx="3" stroke="currentColor" stroke-width="1.8"/>
+  <rect x="5.5" y="9.6" width="10.0" height="1.7" rx="0.85" fill="currentColor" fill-opacity="0.42"/>
+  <rect x="5.5" y="12.9" width="7.5" height="1.7" rx="0.85" fill="currentColor" fill-opacity="0.72"/>
+  <rect x="5.5" y="16.2" width="10.0" height="1.7" rx="0.85" fill="currentColor"/>
+  <rect x="16.3" y="16.0" width="2.2" height="2.1" rx="0.5" fill="currentColor"/>
+</svg>

@@ -7,8 +7,44 @@ const REPO_ROOT = path.resolve(PWA_DIR, "..", "..");
 const DIST_DIR = path.resolve(PWA_DIR, "dist");
 const ICON_SRC_DIR = path.resolve(REPO_ROOT, "assets", "icon");
 const PROVIDER_LOGO_SRC_DIR = path.resolve(REPO_ROOT, "crates", "teacode-ui", "assets", "providers");
+const TERMINAL_SPRITE_SRC_DIR = path.resolve(REPO_ROOT, "crates", "teacode-ui", "assets", "terminal");
 /** Matches `--text-primary` in styles.css so monochrome vendor SVGs render crisply on dark surfaces. */
 const MONOCHROME_LOGO_FG = "#f4f4f5";
+/** Matches `--accent-green` in styles.css and `ACCENT_GREEN` in crates/teacode-ui/src/theme.rs. */
+const TERMINAL_ACCENT_GREEN = "#34d399";
+const TERMINAL_FRAME_SIZE = 24;
+
+function extractSvgInner(svg: string): string {
+  const openEnd = svg.indexOf(">");
+  const closeStart = svg.lastIndexOf("</svg>");
+  if (openEnd === -1 || closeStart === -1 || closeStart <= openEnd) {
+    throw new Error("Invalid SVG frame: missing <svg> wrapper");
+  }
+  return svg.slice(openEnd + 1, closeStart).trim();
+}
+
+function frameIndex(filename: string): number {
+  const match = filename.match(/-(\d+)\.svg$/);
+  return match ? Number(match[1]) : 0;
+}
+
+async function buildTerminalSpritesheet(prefix: "idle" | "running"): Promise<string> {
+  const files = (await readdir(TERMINAL_SPRITE_SRC_DIR))
+    .filter((f) => f.startsWith(`${prefix}-`) && f.endsWith(".svg"))
+    .sort((a, b) => frameIndex(a) - frameIndex(b));
+  if (files.length === 0) {
+    throw new Error(`No ${prefix}-*.svg frames found in ${TERMINAL_SPRITE_SRC_DIR}`);
+  }
+  const groups: string[] = [];
+  for (let i = 0; i < files.length; i++) {
+    const raw = await readFile(path.join(TERMINAL_SPRITE_SRC_DIR, files[i]!), "utf8");
+    const inner = extractSvgInner(raw).replaceAll("currentColor", TERMINAL_ACCENT_GREEN);
+    const x = i * TERMINAL_FRAME_SIZE;
+    groups.push(x === 0 ? `<g>${inner}</g>` : `<g transform="translate(${x} 0)">${inner}</g>`);
+  }
+  const totalWidth = files.length * TERMINAL_FRAME_SIZE;
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${totalWidth} ${TERMINAL_FRAME_SIZE}" width="${totalWidth}" height="${TERMINAL_FRAME_SIZE}" fill="none">${groups.join("")}</svg>\n`;
+}
 
 const ICON_FILES: Array<{ src: string; dest: string; size: string }> = [
   { src: "teacode-icon-32.png", dest: "icon-32.png", size: "32x32" },
@@ -22,6 +58,7 @@ export async function buildPwa(): Promise<string> {
   await mkdir(path.join(DIST_DIR, "assets"), { recursive: true });
   await mkdir(path.join(DIST_DIR, "icons"), { recursive: true });
   await mkdir(path.join(DIST_DIR, "providers"), { recursive: true });
+  await mkdir(path.join(DIST_DIR, "terminal"), { recursive: true });
 
   const appBuild = await Bun.build({
     entrypoints: [path.join(PWA_DIR, "src", "main.tsx")],
@@ -70,6 +107,18 @@ export async function buildPwa(): Promise<string> {
     await writeFile(path.join(DIST_DIR, "providers", file), themed, "utf8");
   }
 
+  const terminalSheetFiles = ["idle-sheet.svg", "running-sheet.svg"] as const;
+  await writeFile(
+    path.join(DIST_DIR, "terminal", "idle-sheet.svg"),
+    await buildTerminalSpritesheet("idle"),
+    "utf8",
+  );
+  await writeFile(
+    path.join(DIST_DIR, "terminal", "running-sheet.svg"),
+    await buildTerminalSpritesheet("running"),
+    "utf8",
+  );
+
   const precacheAssets = [
     "/",
     "/index.html",
@@ -77,6 +126,7 @@ export async function buildPwa(): Promise<string> {
     ...(cssAsset ? [cssAsset] : []),
     ...ICON_FILES.map((i) => `/icons/${i.dest}`),
     ...providerLogoFiles.map((f) => `/providers/${f}`),
+    ...terminalSheetFiles.map((f) => `/terminal/${f}`),
     "/manifest.webmanifest",
   ];
   const buildHash = createHash("sha256")
