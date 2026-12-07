@@ -21,6 +21,7 @@ import {
 } from "../state/store.ts";
 import { useConfirmTap } from "./useConfirmTap.ts";
 import { DeliveryTicks } from "./DeliveryTicks.tsx";
+import { shouldShowDeliveryTicks } from "../lib/delivery.ts";
 import { Icon, type IconName } from "./Icon.tsx";
 import { FileChip, MarkdownBody, UserText } from "./MessageBody.tsx";
 import {
@@ -272,11 +273,13 @@ function UserMessageBubble({
 
         <div class="msg-user-footer">
           <span class="msg-time">{formatClockTime(message.timestamp)}</span>
-          <DeliveryTicks
-            delivery={message.delivery}
-            sentAt={message.timestamp}
-            readAt={message.readAt}
-          />
+          {shouldShowDeliveryTicks(message) && (
+            <DeliveryTicks
+              delivery={message.delivery}
+              sentAt={message.timestamp}
+              readAt={message.readAt}
+            />
+          )}
         </div>
       </div>
 
