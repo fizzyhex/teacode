@@ -6,6 +6,7 @@ import type {
   ChatSection,
   MediaAttachment,
   ToolRunInfo,
+  TurnInfo,
   UserMessage,
 } from "../lib/protocol.ts";
 import {
@@ -483,12 +484,14 @@ function ToolRunRow({ sessionId, tool }: { sessionId: string; tool: ToolRunInfo 
 type TimelineItem =
   | { kind: "message"; sortKey: string; order: number; data: UserMessage }
   | { kind: "section"; sortKey: string; order: number; data: ChatSection }
-  | { kind: "tool"; sortKey: string; order: number; data: ToolRunInfo };
+  | { kind: "tool"; sortKey: string; order: number; data: ToolRunInfo }
+  | { kind: "turnError"; sortKey: string; order: number; data: TurnInfo };
 
 export function buildTimeline(
   messages: UserMessage[],
   sections: ChatSection[],
   tools: ToolRunInfo[],
+  turns: readonly TurnInfo[] = [],
 ): TimelineItem[] {
   const items: TimelineItem[] = [];
   messages.forEach((m, idx) =>
@@ -500,6 +503,11 @@ export function buildTimeline(
   sections.forEach((s, idx) =>
     items.push({ kind: "section", sortKey: s.createdAt, order: 20_000 + idx, data: s }),
   );
+  // A failed turn says why where it ended, not only in a toast that may never have been seen.
+  turns.forEach((t, idx) => {
+    if (!t.error?.trim()) return;
+    items.push({ kind: "turnError", sortKey: t.finishedAt ?? t.startedAt, order: 30_000 + idx, data: t });
+  });
   items.sort((a, b) => {
     const cmp = a.sortKey.localeCompare(b.sortKey);
     return cmp !== 0 ? cmp : a.order - b.order;
@@ -512,15 +520,17 @@ export function Transcript({
   messages,
   sections,
   tools,
+  turns = [],
 }: {
   sessionId: string;
   messages: UserMessage[];
   sections: ChatSection[];
   tools: ToolRunInfo[];
+  turns?: readonly TurnInfo[];
 }) {
   const items = useMemo(
-    () => buildTimeline(messages, sections, tools),
-    [messages, sections, tools],
+    () => buildTimeline(messages, sections, tools, turns),
+    [messages, sections, tools, turns],
   );
   const hiddenSwitchRows = useMemo(() => hiddenSwitchRowIds(items), [items]);
   const thinking = currentThinking.value;
@@ -546,7 +556,7 @@ export function Transcript({
   // or ending never shift the chat. A bar higher up (a tapped message, an
   // unread one) sits in the flow below its message.
   const last = items[items.length - 1];
-  const lastKey = !last || last.kind === "tool" ? null : `${last.kind === "message" ? "m" : "s"}-${last.data.id}`;
+  const lastKey = !last || last.kind === "tool" || last.kind === "turnError" ? null : `${last.kind === "message" ? "m" : "s"}-${last.data.id}`;
   const dockedKey = active ? null : lastKey;
   const barVisible = (key: string) =>
     focusedKey !== null ? focusedKey === key : !active && key === latestMsgKey;
@@ -598,6 +608,13 @@ export function Transcript({
               actionBarDocked={key === dockedKey}
               onSelect={() => toggleFocus(key)}
             />
+          );
+        }
+        if (item.kind === "turnError") {
+          return (
+            <p key={`e-${item.data.id}`} class="turn-error" role="note">
+              Turn failed: {item.data.error!.trim()}
+            </p>
           );
         }
         // The agent's own `tc switch` run: the handover line says it already.

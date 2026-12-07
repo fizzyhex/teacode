@@ -143,6 +143,7 @@ export function applyDaemonEvent(state: SessionViewPatch, event: DaemonEvent): S
           tokensUsed: event.tokensUsed,
           usagePercent: event.usagePercent,
           usageLabel: event.usageLabel,
+          error: event.error,
           subagentId: event.subagentId,
         };
         if (event.subagentId) {
