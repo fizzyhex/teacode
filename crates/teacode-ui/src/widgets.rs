@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    canvas, fill, point, px, size, AnyElement, AnyView, App, AppContext, Bounds, ClickEvent, Context,
+    canvas, fill, point, px, size, Animation, AnimationExt, AnyElement, AnyView, App, AppContext, Bounds, ClickEvent, Context,
     CursorStyle, DispatchPhase, Div, ElementId, HitboxBehavior, Hsla, InteractiveElement,
     Interactivity, IntoElement, ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Stateful,
@@ -60,21 +60,50 @@ pub fn tooltip(
     }
 }
 
+thread_local! {
+    /// The switch the user flipped last, and when: only that one slides its
+    /// knob (a picker opening must not animate every switch in it).
+    static LAST_TOGGLED: std::cell::RefCell<Option<(SharedString, std::time::Instant)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+const TOGGLE_SLIDE: std::time::Duration = std::time::Duration::from_millis(160);
+
 /// Compact inline toggle switch (28×16 track, 12px knob) used in picker rows.
 /// Stops mouse-down and click propagation when interactive so toggling does not
-/// activate or close the enclosing row.
+/// activate or close the enclosing row. The knob slides when flipped.
 pub fn toggle_switch(
-    id: impl Into<ElementId>,
+    id: impl Into<SharedString>,
     on: bool,
     live: bool,
     tooltip_text: Option<&'static str>,
     on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> StatefulHoverDiv {
+    let id: SharedString = id.into();
     let track_bg = if on {
         colors::ACCENT_PURPLE()
     } else {
         colors::BORDER_STRONG()
     };
+    let sliding = LAST_TOGGLED.with(|l| {
+        l.borrow().as_ref().is_some_and(|(k, at)| *k == id && at.elapsed() < TOGGLE_SLIDE * 3)
+    });
+    const TRAVEL: f32 = 12.0;
+    let knob = div().size(px(12.)).rounded(px(999.)).bg(colors::TEXT_PRIMARY());
+    let knob = if sliding {
+        knob.with_animation(
+            SharedString::from(format!("{id}-slide-{on}")),
+            Animation::new(TOGGLE_SLIDE).with_easing(crate::theme::ease_out),
+            move |d, t| {
+                let x = if on { TRAVEL * t } else { TRAVEL * (1.0 - t) };
+                d.ml(px(x))
+            },
+        )
+        .into_any_element()
+    } else {
+        knob.ml(px(if on { TRAVEL } else { 0.0 })).into_any_element()
+    };
+    let key = id.clone();
     div()
         .id(id)
         .flex_shrink_0()
@@ -85,8 +114,6 @@ pub fn toggle_switch(
         .bg(track_bg)
         .flex()
         .items_center()
-        .when(on, |s| s.justify_end())
-        .when(!on, |s| s.justify_start())
         .when(live, |d| {
             d.cursor_pointer()
                 .when_some(tooltip_text, |d, tip| d.tooltip(tooltip(tip, None)))
@@ -95,15 +122,11 @@ pub fn toggle_switch(
                 })
                 .on_click(move |ev, window, cx| {
                     cx.stop_propagation();
+                    LAST_TOGGLED.with(|l| *l.borrow_mut() = Some((key.clone(), std::time::Instant::now())));
                     on_toggle(ev, window, cx);
                 })
         })
-        .child(
-            div()
-                .size(px(12.))
-                .rounded(px(999.))
-                .bg(colors::TEXT_PRIMARY()),
-        )
+        .child(knob)
 }
 
 /// Places a drag preview relative to the pointer, independent of the source.
