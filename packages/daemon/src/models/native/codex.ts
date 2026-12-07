@@ -22,8 +22,26 @@ import type { PermissionBroker } from "./permissions.ts";
 
 const REASONING_ORDER: ReasoningLevel[] = ["none", "low", "medium", "high", "xhigh"];
 
-/** Codex's own "Auto" preset: edits inside the workspace freely, asks before anything else. */
-const THREAD_POLICY = { approvalPolicy: "on-request", sandbox: "workspace-write", approvalsReviewer: "user" } as const;
+/**
+ * With approvals on (`/approvals`), Codex's own "Auto" preset: edits inside the
+ * workspace freely, asks before anything else. Off (the default), Codex acts
+ * freely with full access, like TeaCode's own agent: no sandbox, no prompts.
+ */
+export function codexThreadPolicy(approvals: boolean) {
+  return approvals
+    ? ({ approvalPolicy: "on-request", sandbox: "workspace-write", approvalsReviewer: "user" } as const)
+    : ({ approvalPolicy: "never", sandbox: "danger-full-access", approvalsReviewer: "user" } as const);
+}
+
+/**
+ * The same policy as `turn/start` overrides, so flipping `/approvals` applies
+ * from the next turn of a thread that is already open.
+ */
+export function codexTurnPolicy(approvals: boolean) {
+  return approvals
+    ? ({ approvalPolicy: "on-request", sandboxPolicy: { type: "workspaceWrite" } } as const)
+    : ({ approvalPolicy: "never", sandboxPolicy: { type: "dangerFullAccess" } } as const);
+}
 
 interface CodexModelRow {
   id?: string;
@@ -570,7 +588,7 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
     const bound = this.bindings.get(key, this.spec.id);
     if (bound) {
       try {
-        const res = await server.request("thread/resume", { threadId: bound.vendorSessionId, cwd, ...THREAD_POLICY, config, excludeTurns: true }, 60_000);
+        const res = await server.request("thread/resume", { threadId: bound.vendorSessionId, cwd, ...codexThreadPolicy(this.permissions.approvalsEnabled), config, excludeTurns: true }, 60_000);
         const threadId = (res.thread as { id?: string } | undefined)?.id ?? bound.vendorSessionId;
         this.threads.set(key, { threadId, generation: server.generation });
         return { threadId, fresh: false };
@@ -580,7 +598,7 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
     }
     const res = await server.request(
       "thread/start",
-      { cwd, ...THREAD_POLICY, config, developerInstructions: NATIVE_AGENT_INSTRUCTIONS, ...(req.model.id !== "default" ? { model: req.model.id } : {}) },
+      { cwd, ...codexThreadPolicy(this.permissions.approvalsEnabled), config, developerInstructions: NATIVE_AGENT_INSTRUCTIONS, ...(req.model.id !== "default" ? { model: req.model.id } : {}) },
       60_000,
     );
     const threadId = (res.thread as { id?: string } | undefined)?.id;
@@ -625,6 +643,7 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
           input: [{ type: "text", text: promptForTurn(req.messages, { fresh: fresh && req.messages.length > 1 }) }],
           ...(req.model.id !== "default" ? { model: req.model.id } : {}),
           ...(effort ? { effort } : {}),
+          ...codexTurnPolicy(this.permissions.approvalsEnabled),
         },
         60_000,
       );

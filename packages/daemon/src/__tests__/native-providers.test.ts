@@ -1,13 +1,13 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { DaemonEvent } from "@teacode/protocol";
 import { AcpAgent, AcpProviderAdapter, applyToolUpdate, modelsFromControls, parseSessionControls, planMarkdown } from "../models/native/acp.ts";
 import { claudeModelsFromRows, claudeSignedIn, claudeToolCard, claudeUsageLimits } from "../models/native/claude-code.ts";
-import { codexItemCard, codexModelsFromRows, codexUsageLimits } from "../models/native/codex.ts";
+import { CodexAppServerAdapter, codexItemCard, codexModelsFromRows, codexUsageLimits } from "../models/native/codex.ts";
 import { ChunkQueue, NativeSessionBindings, promptForTurn, reasoningFromVendor } from "../models/native/common.ts";
-import { PermissionBroker, standardPermissionOptions } from "../models/native/permissions.ts";
+import { autoAllowOption, PermissionBroker, standardPermissionOptions } from "../models/native/permissions.ts";
 import type { StreamChunk, StreamRequest } from "../models/types.ts";
 import { currentPlatformKey, getProviderSpec, PROVIDER_CATALOG, type ProviderSpec } from "../providers/catalog.ts";
 import { installForOrigin, installOrigin } from "../providers/installers.ts";
@@ -263,7 +263,7 @@ describe("permission broker", () => {
     broker.ask({ sessionId: "s", providerId: "p", title: "Run", kind, options: standardPermissionOptions({ allowAlways: true }) }, signal);
 
   test("relays, resolves and remembers always-allow", async () => {
-    const broker = new PermissionBroker();
+    const broker = new PermissionBroker({ enabled: true });
     const events: DaemonEvent[] = [];
     broker.onEvent((e) => events.push(e));
     const first = ask(broker);
@@ -284,12 +284,77 @@ describe("permission broker", () => {
   });
 
   test("abort cancels", async () => {
-    const broker = new PermissionBroker();
+    const broker = new PermissionBroker({ enabled: true });
     const ac = new AbortController();
     const p = ask(broker, "execute", ac.signal);
     ac.abort();
     expect(await p).toBeNull();
     expect(broker.pending()).toHaveLength(0);
+  });
+
+  test("approvals are off by default: every ask is allowed at once, silently", async () => {
+    const broker = new PermissionBroker();
+    const events: DaemonEvent[] = [];
+    broker.onEvent((e) => events.push(e));
+    expect(broker.approvalsEnabled).toBe(false);
+    // A one-time allow, so the agent keeps no grant of its own once approvals come back on.
+    expect(await ask(broker)).toBe("allow");
+    expect(await ask(broker, "edit")).toBe("allow");
+    expect(broker.pending()).toHaveLength(0);
+    expect(events).toHaveLength(0);
+    // Only an always-allow on offer: that one.
+    const onlyAlways = await broker.ask({
+      sessionId: "s",
+      providerId: "p",
+      title: "Run",
+      options: [
+        { optionId: "deny", name: "Deny", kind: "reject_once" },
+        { optionId: "always", name: "Always", kind: "allow_always" },
+      ],
+    });
+    expect(onlyAlways).toBe("always");
+    // Nothing to allow with: cancelled, never a reject.
+    expect(autoAllowOption([{ optionId: "deny", name: "Deny", kind: "reject_once" }])).toBeNull();
+    // An already-stopped turn still gets nothing.
+    const ac = new AbortController();
+    ac.abort();
+    expect(await ask(broker, "execute", ac.signal)).toBeNull();
+  });
+
+  test("turning approvals off allows what is waiting; turning them on applies to the next ask", async () => {
+    const broker = new PermissionBroker({ enabled: true });
+    const events: DaemonEvent[] = [];
+    broker.onEvent((e) => events.push(e));
+    const a = ask(broker, "execute");
+    const b = ask(broker, "edit");
+    expect(broker.pending()).toHaveLength(2);
+    broker.setApprovalsEnabled(false);
+    expect(await a).toBe("allow");
+    expect(await b).toBe("allow");
+    expect(broker.pending()).toHaveLength(0);
+    expect(events.filter((e) => e.type === "permission.resolved")).toHaveLength(2);
+    expect(events.at(-1)).toEqual({ type: "approvals.updated", enabled: false });
+    // No change, no event.
+    broker.setApprovalsEnabled(false);
+    expect(events.filter((e) => e.type === "approvals.updated")).toHaveLength(1);
+
+    broker.setApprovalsEnabled(true);
+    expect(events.at(-1)).toEqual({ type: "approvals.updated", enabled: true });
+    const c = ask(broker, "execute");
+    expect(broker.pending()).toHaveLength(1);
+    expect(events.at(-1)?.type).toBe("permission.requested");
+    broker.respond(broker.pending()[0]!.requestId, "deny");
+    expect(await c).toBe("deny");
+  });
+
+  test("Claude Code's options auto-allow once, without session-wide grants", () => {
+    // The options claude-code.ts offers for can_use_tool: "allow" replies without updatedPermissions.
+    const claude = [
+      { optionId: "allow", name: "Allow", kind: "allow_once" as const },
+      { optionId: "allow_always", name: "Allow for this session", kind: "allow_always" as const },
+      { optionId: "deny", name: "Deny", kind: "reject_once" as const },
+    ];
+    expect(autoAllowOption(claude)).toBe("allow");
   });
 });
 
@@ -297,9 +362,9 @@ describe("ACP adapter end to end (mock agent)", () => {
   const fixture = resolve(import.meta.dir, "fixtures/mock-acp-agent.ts");
   const mockSpec: ProviderSpec = { ...spec("gemini"), id: "mock", displayName: "Mock", agentAlias: "Mock" };
 
-  function harness(env?: Record<string, string>) {
+  function harness(env?: Record<string, string>, approvals = true) {
     const agent = new AcpAgent(mockSpec, { binaryPath: process.execPath, args: [fixture], env });
-    const broker = new PermissionBroker();
+    const broker = new PermissionBroker({ enabled: approvals });
     const bindings = new NativeSessionBindings(join(tmp, `bindings-${Math.random().toString(36).slice(2)}.json`));
     const adapter = new AcpProviderAdapter({ agentFor: () => agent }, broker, bindings);
     return { agent, broker, adapter };
@@ -361,6 +426,21 @@ describe("ACP adapter end to end (mock agent)", () => {
     }
   }, 30_000);
 
+  test("with approvals off, the agent's allow option is chosen without a card", async () => {
+    const { agent, broker, adapter } = harness(undefined, false);
+    const events: DaemonEvent[] = [];
+    broker.onEvent((e) => events.push(e));
+    try {
+      const chunks: StreamChunk[] = [];
+      for await (const c of adapter.stream(request("mock-large", "medium"))) chunks.push(c);
+      const bash = chunks.filter((c) => c.type === "external_tool_update" && c.id === "t1").at(-1);
+      expect(bash && bash.type === "external_tool_update" ? bash.status : "").toBe("completed");
+      expect(events.filter((e) => e.type.startsWith("permission."))).toHaveLength(0);
+    } finally {
+      agent.stop();
+    }
+  }, 30_000);
+
   test("auth errors become a sign-in message", async () => {
     const { agent, adapter } = harness({ MOCK_ACP_AUTH: "1" });
     try {
@@ -370,6 +450,81 @@ describe("ACP adapter end to end (mock agent)", () => {
       expect(err && err.type === "error" ? err.message : "").toContain("sign in");
     } finally {
       agent.stop();
+    }
+  }, 30_000);
+});
+
+describe("Codex adapter approvals (mock app-server)", () => {
+  const fixture = resolve(import.meta.dir, "fixtures/mock-codex-app-server.ts");
+
+  /** `codex app-server` is spawned as `<binary> app-server`: wrap the fixture in a launcher. */
+  function launcher(): string {
+    if (process.platform === "win32") {
+      const path = join(tmp, "mock-codex.cmd");
+      writeFileSync(path, `@"${process.execPath}" "${fixture}" %*\r\n`);
+      return path;
+    }
+    const path = join(tmp, "mock-codex");
+    writeFileSync(path, `#!/bin/sh\nexec "${process.execPath}" "${fixture}" "$@"\n`);
+    chmodSync(path, 0o755);
+    return path;
+  }
+
+  function request(): StreamRequest {
+    return {
+      sessionKey: "k",
+      sessionId: "sess",
+      model: { ...codexModelsFromRows(spec("codex"), [{ id: "default", displayName: "Default" }])[0]!, id: "default", supportsReasoning: false },
+      systemPrompt: "",
+      messages: [{ role: "user", content: "do it" }],
+      tools: [],
+      reasoning: "medium",
+      cwd: tmp,
+    };
+  }
+
+  async function turnReport(adapter: CodexAppServerAdapter) {
+    let text = "";
+    for await (const c of adapter.stream(request())) {
+      if (c.type === "text_delta") text += c.delta;
+      if (c.type === "error") throw new Error(c.message);
+    }
+    return JSON.parse(text) as {
+      thread: { approvalPolicy: string; sandbox: string };
+      turn: { approvalPolicy: string; sandboxPolicy: { type: string } };
+      decision: string;
+    };
+  }
+
+  test("off by default: full access, never asks; /approvals applies from the next turn", async () => {
+    const bin = launcher();
+    const broker = new PermissionBroker();
+    const events: DaemonEvent[] = [];
+    broker.onEvent((e) => {
+      events.push(e);
+      if (e.type === "permission.requested") broker.respond(e.request.requestId, "accept");
+    });
+    const bindings = new NativeSessionBindings(join(tmp, `codex-bindings-${Math.random().toString(36).slice(2)}.json`));
+    const adapter = new CodexAppServerAdapter(spec("codex"), { binaryFor: () => bin }, broker, bindings);
+    try {
+      const off = await turnReport(adapter);
+      expect(off.thread).toEqual({ approvalPolicy: "never", sandbox: "danger-full-access" });
+      expect(off.turn).toEqual({ approvalPolicy: "never", sandboxPolicy: { type: "dangerFullAccess" } });
+      expect(off.decision).toBe("none");
+      expect(events).toHaveLength(0);
+
+      // Same thread, next turn: turn-level overrides bring the prompts back.
+      broker.setApprovalsEnabled(true);
+      const on = await turnReport(adapter);
+      expect(on.turn).toEqual({ approvalPolicy: "on-request", sandboxPolicy: { type: "workspaceWrite" } });
+      expect(on.decision).toBe("accept");
+      expect(events.some((e) => e.type === "permission.requested")).toBe(true);
+
+      broker.setApprovalsEnabled(false);
+      const offAgain = await turnReport(adapter);
+      expect(offAgain.turn).toEqual({ approvalPolicy: "never", sandboxPolicy: { type: "dangerFullAccess" } });
+    } finally {
+      adapter.shutdown();
     }
   }, 30_000);
 });

@@ -27,6 +27,7 @@ import {
   gitSwitch,
 } from "../git/git.ts";
 import { resolveCwd } from "../storage/paths.ts";
+import { readSettings, writeSettings } from "../storage/settings.ts";
 import { AccessStore, type StoredDevice, type StoredInvite } from "../auth/access-store.ts";
 import { authorize } from "../auth/authorization.ts";
 import { HostPolicy } from "../auth/host-policy.ts";
@@ -125,6 +126,8 @@ const TARGETED_EVENTS = new Set<DaemonEvent["type"]>([
   "access.revoked",
   "access.changed",
 ]);
+/** Global events every principal receives, guests included (hello reports the same state). */
+const EVERYONE_EVENTS = new Set<DaemonEvent["type"]>(["approvals.updated"]);
 /** Session events guests never see: terminals belong to the owner's machine. */
 const OWNER_SESSION_EVENTS = new Set<DaemonEvent["type"]>(["terminal.data", "terminal.exit"]);
 
@@ -153,6 +156,7 @@ export class DaemonRpcServer implements UiCommandRouter {
   private readonly pwa: PwaAssets;
   private readonly listeners: Partial<Record<ListenerKind, Listener>> = {};
   private detachPush: (() => void) | null = null;
+  private readonly home: string;
 
   constructor(
     private readonly engine: SessionEngine,
@@ -160,6 +164,9 @@ export class DaemonRpcServer implements UiCommandRouter {
   ) {
     const now = opts.now ?? Date.now;
     const home = opts.home ?? teacodeHome();
+    this.home = home;
+    // Approval prompts are a daemon-wide setting the owner turns on with /approvals.
+    this.engine.registry.permissions.setApprovalsEnabled(readSettings(home).approvals);
     this.access = new AccessStore(home, now);
     this.pairing = new PairingManager(now);
     this.pwa = new PwaAssets(opts.pwa);
@@ -430,6 +437,7 @@ export class DaemonRpcServer implements UiCommandRouter {
     if (!p) return false;
     if (TARGETED_EVENTS.has(event.type)) return false;
     if (OWNER_ONLY_EVENTS.has(event.type)) return p.kind === "owner";
+    if (EVERYONE_EVENTS.has(event.type)) return true;
 
     const eventSessionId =
       "sessionId" in event ? event.sessionId : "session" in event ? event.session.id : null;
@@ -734,7 +742,7 @@ export class DaemonRpcServer implements UiCommandRouter {
   }
 
   private helloResult(principal: Principal): AuthHelloResult {
-    return { principal, protocolVersion: 1, host: osHostname(), approvals: false };
+    return { principal, protocolVersion: 1, host: osHostname(), approvals: this.engine.registry.permissions.approvalsEnabled };
   }
 
   private authHello(ws: ServerWebSocket<ClientState>, params: Record<string, unknown>): AuthHelloResult {
@@ -1104,6 +1112,13 @@ export class DaemonRpcServer implements UiCommandRouter {
             (params.optionId as string | null) ?? null,
           ),
         };
+      case "approvals.set": {
+        const enabled = params.enabled as boolean;
+        // Save first: a setting that can't be kept shouldn't take effect.
+        writeSettings(this.home, { approvals: enabled });
+        this.engine.registry.permissions.setApprovalsEnabled(enabled);
+        return { enabled };
+      }
       case "macros.list":
         // Guests see the macros of their session only, never an arbitrary folder's.
         return this.engine.listMacros(

@@ -154,7 +154,9 @@ async function guestWith(sessionId: string, level: "view" | "chat" | "drive", pa
   return { invite, c, browser };
 }
 
-function askApproval(sessionId: string) {
+/** Asks for approval as a vendor agent would; prompts are on unless `approvals` is false. */
+function askApproval(sessionId: string, approvals = true) {
+  engine.registry.permissions.setApprovalsEnabled(approvals);
   void engine.registry.permissions.ask({
     sessionId,
     providerId: "p",
@@ -289,6 +291,18 @@ describe("notifications", () => {
     );
     expect(owner.browser.decrypt(received.find((r) => r.path === "/owner")!.body).tag).toBe(`scheduled:${a.id}`);
     expect(otherGuest.invite.sessionId).toBe(b.id);
+  });
+
+  test("with approvals off (the default), agents' asks send no approval push", async () => {
+    const a = await engine.createSession({ title: "A" });
+    await pairedPhone("/owner");
+    await guestWith(a.id, "drive", "/driver-a");
+    expect(engine.registry.permissions.approvalsEnabled).toBe(false);
+
+    askApproval(a.id, false);
+    await new Promise((r) => setTimeout(r, 50));
+    await server.push.idle();
+    expect(received).toEqual([]);
   });
 
   test("subscriptions go when their device or invite goes, or the push service says gone", async () => {

@@ -1,0 +1,71 @@
+// A tiny `codex app-server` for tests: answers initialize / thread/start / turn/start,
+// and in each turn asks to run a command, then reports the policy the turn ran
+// under and the approval decision as the agent's message.
+import { createInterface } from "node:readline";
+
+const rl = createInterface({ input: process.stdin });
+let nextId = 1000;
+let threadPolicy: unknown = null;
+const pending = new Map<number, (result: unknown) => void>();
+
+function send(msg: Record<string, unknown>): void {
+  process.stdout.write(`${JSON.stringify(msg)}\n`);
+}
+
+function request(method: string, params: unknown): Promise<any> {
+  const id = nextId++;
+  send({ id, method, params });
+  return new Promise((resolve) => pending.set(id, resolve));
+}
+
+async function runTurn(threadId: string, params: any): Promise<void> {
+  const turnId = `turn-${nextId++}`;
+  send({ method: "turn/started", params: { threadId, turn: { id: turnId } } });
+  // Codex only asks when its approval policy lets it.
+  let decision = "none";
+  if (params.approvalPolicy !== "never") {
+    const answer = await request("item/commandExecution/requestApproval", {
+      threadId,
+      turnId,
+      itemId: "cmd1",
+      command: "echo hi",
+      availableDecisions: ["accept", "acceptForSession", "decline", "cancel"],
+    });
+    decision = String(answer?.decision);
+  }
+  const report = { thread: threadPolicy, turn: { approvalPolicy: params.approvalPolicy, sandboxPolicy: params.sandboxPolicy }, decision };
+  send({ method: "item/agentMessage/delta", params: { threadId, delta: JSON.stringify(report) } });
+  send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed" } } });
+}
+
+async function handle(msg: any): Promise<void> {
+  if (msg.id !== undefined && !msg.method) {
+    pending.get(msg.id)?.(msg.result);
+    pending.delete(msg.id);
+    return;
+  }
+  const { id, method, params } = msg;
+  switch (method) {
+    case "initialize":
+      send({ id, result: { userAgent: "mock-codex/0.0.1" } });
+      return;
+    case "initialized":
+      return;
+    case "thread/start":
+    case "thread/resume":
+      threadPolicy = { approvalPolicy: params.approvalPolicy, sandbox: params.sandbox };
+      send({ id, result: { thread: { id: params.threadId ?? "thread-1" } } });
+      return;
+    case "turn/start":
+      send({ id, result: { turn: { id: "pending" } } });
+      void runTurn(params.threadId, params);
+      return;
+    default:
+      if (id !== undefined) send({ id, error: { code: -32601, message: `unknown ${method}` } });
+  }
+}
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  void handle(JSON.parse(line));
+});

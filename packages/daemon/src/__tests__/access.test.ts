@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile, mkdir, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RpcErrorCodes, RpcMethods, type DaemonEvent, type ModelInfo } from "@teacode/protocol";
@@ -433,6 +433,7 @@ describe("guests", () => {
   test("approval prompts can be answered only for the guest's session, at drive", async () => {
     const { g, mine, other } = await setup("drive");
     const broker = engine.registry.permissions;
+    broker.setApprovalsEnabled(true);
     const options = [{ optionId: "allow", name: "Allow", kind: "allow_once" as const }];
     const pendingOther = broker.ask({ sessionId: other, providerId: "mock", title: "Run rm", options });
     const pendingMine = broker.ask({ sessionId: mine, providerId: "mock", title: "Run ls", options });
@@ -504,5 +505,104 @@ describe("guests", () => {
       await rpcErrorCode(late.call("auth.hello", { token: token2, client: { name: "Sam", kind: "browser" } })),
     ).toBe(RpcErrorCodes.unauthenticated);
     expect(await o.call<unknown[]>("invite.list", {})).toEqual([]);
+  });
+});
+
+describe("approvals switch", () => {
+  /** Opens a connection and returns it with its auth.hello result. */
+  async function hello(token: string, kind: "desktop" | "browser" = "desktop") {
+    const c = await TestClient.open(url);
+    clients.push(c);
+    const result = await c.call<{ approvals: boolean; principal: { kind: string } }>("auth.hello", {
+      token,
+      client: { name: "Test", kind, capabilities: [] },
+    });
+    return { c, result };
+  }
+
+  async function restart() {
+    for (const c of clients) c.close();
+    clients = [];
+    await server.stop();
+    await engine.shutdown();
+    const registry = new ModelRegistry({ enableAgyProbe: false, customAdapters: new Map([["mock", instantAdapter]]) });
+    registry.registerModels([MODEL]);
+    engine = new SessionEngine({
+      store: new SessionStore({ chatRoot: join(root, "chat"), tmpRoot: join(root, "tmp") }),
+      registry,
+    });
+    startServer();
+  }
+
+  test("off by default; the owner turns it on for everyone, and it survives a restart", async () => {
+    const o = await hello(server.access.getOwnerToken());
+    expect(o.result.approvals).toBe(false);
+    expect(engine.registry.permissions.approvalsEnabled).toBe(false);
+
+    const session = await o.c.call<{ id: string }>("session.create", { title: "Shared", cwd: root });
+    const { token } = await o.c.call<{ token: string }>("invite.create", { sessionId: session.id, level: "drive" });
+    const g = await hello(token, "browser");
+    expect(g.result.principal.kind).toBe("guest");
+    expect(g.result.approvals).toBe(false);
+
+    // Guests (even at drive) can't change it.
+    expect(await rpcErrorCode(g.c.call("approvals.set", { enabled: true }))).toBe(RpcErrorCodes.forbidden);
+    expect(engine.registry.permissions.approvalsEnabled).toBe(false);
+
+    expect(await o.c.call("approvals.set", { enabled: true })).toEqual({ enabled: true });
+    expect(engine.registry.permissions.approvalsEnabled).toBe(true);
+    // Every connected client hears about it.
+    await o.c.waitForEvent((e) => e.type === "approvals.updated" && e.enabled);
+    await g.c.waitForEvent((e) => e.type === "approvals.updated" && e.enabled);
+
+    const file = join(root, "home", "settings.json");
+    expect(JSON.parse(await readFile(file, "utf8"))).toEqual({ approvals: true });
+    if (process.platform !== "win32") expect((await stat(file)).mode & 0o777).toBe(0o600);
+
+    await restart();
+    const again = await hello(server.access.getOwnerToken());
+    expect(again.result.approvals).toBe(true);
+    expect(engine.registry.permissions.approvalsEnabled).toBe(true);
+
+    expect(await again.c.call("approvals.set", { enabled: false })).toEqual({ enabled: false });
+    await restart();
+    expect((await hello(server.access.getOwnerToken())).result.approvals).toBe(false);
+  });
+
+  test("a corrupt settings file means off, and other settings are kept", async () => {
+    const home = join(root, "home");
+    await mkdir(home, { recursive: true });
+    await writeFile(join(home, "settings.json"), "{ not json");
+    await restart();
+    const o = await hello(server.access.getOwnerToken());
+    expect(o.result.approvals).toBe(false);
+
+    await writeFile(join(home, "settings.json"), JSON.stringify({ approvals: "yes", other: 1 }));
+    await restart();
+    const o2 = await hello(server.access.getOwnerToken());
+    expect(o2.result.approvals).toBe(false);
+    await o2.c.call("approvals.set", { enabled: true });
+    expect(JSON.parse(await readFile(join(home, "settings.json"), "utf8"))).toEqual({ approvals: true, other: 1 });
+  });
+
+  test("turning approvals off allows what is waiting; asks while off raise no prompt", async () => {
+    const o = await hello(server.access.getOwnerToken());
+    await o.c.call("approvals.set", { enabled: true });
+    const broker = engine.registry.permissions;
+    const options = [
+      { optionId: "allow", name: "Allow", kind: "allow_once" as const },
+      { optionId: "deny", name: "Deny", kind: "reject_once" as const },
+    ];
+    const waiting = broker.ask({ sessionId: "s1", providerId: "mock", title: "Run ls", options });
+    await o.c.waitForEvent((e) => e.type === "permission.requested");
+    await o.c.call("approvals.set", { enabled: false });
+    expect(await waiting).toBe("allow");
+    await o.c.waitForEvent((e) => e.type === "permission.resolved");
+
+    // While off, asks are answered without any event.
+    const before = o.c.events.length;
+    expect(await broker.ask({ sessionId: "s1", providerId: "mock", title: "Run ls", options })).toBe("allow");
+    await sleep(50);
+    expect(o.c.events.slice(before).some((e) => e.type.startsWith("permission."))).toBe(false);
   });
 });

@@ -16,11 +16,39 @@ interface Waiter {
  * "Always allow" choices are remembered per session, provider and tool kind,
  * so a provider that has no memory of its own (Claude in stream-json mode)
  * still stops asking.
+ *
+ * Approval prompts are off by default (`/approvals` turns them on): vendor
+ * agents then act freely, like TeaCode's own agent, and every ask is answered
+ * at once with the agent's own allow option, without a card or a push.
  */
 export class PermissionBroker {
   private readonly waiters = new Map<string, Waiter>();
   private readonly listeners = new Set<(event: DaemonEvent) => void>();
   private readonly alwaysAllowed = new Set<string>();
+  private enabled: boolean;
+
+  constructor(opts: { enabled?: boolean } = {}) {
+    this.enabled = opts.enabled ?? false;
+  }
+
+  /** Whether vendor agents' approval prompts reach the user. */
+  get approvalsEnabled(): boolean {
+    return this.enabled;
+  }
+
+  /**
+   * Turns approval prompts on or off for every session. Turning them off
+   * allows every open request; turning them on applies to the next request.
+   * Emits `approvals.updated` when the setting changes.
+   */
+  setApprovalsEnabled(enabled: boolean): void {
+    if (this.enabled === enabled) return;
+    this.enabled = enabled;
+    if (!enabled) {
+      for (const waiter of [...this.waiters.values()]) waiter.resolve(autoAllowOption(waiter.request.options));
+    }
+    this.emit({ type: "approvals.updated", enabled });
+  }
 
   onEvent(listener: (event: DaemonEvent) => void): () => void {
     this.listeners.add(listener);
@@ -38,6 +66,7 @@ export class PermissionBroker {
    * request was cancelled (turn stopped, client gone).
    */
   ask(ask: PermissionAsk, signal?: AbortSignal): Promise<string | null> {
+    if (!this.enabled) return Promise.resolve(signal?.aborted ? null : autoAllowOption(ask.options));
     const rememberKey = this.rememberKey(ask);
     if (rememberKey && this.alwaysAllowed.has(rememberKey)) {
       const allow = ask.options.find((o) => o.kind === "allow_always") ?? ask.options.find((o) => o.kind === "allow_once");
@@ -98,6 +127,15 @@ export class PermissionBroker {
   private emit(event: DaemonEvent): void {
     for (const l of this.listeners) l(event);
   }
+}
+
+/**
+ * The option that lets the action run when approvals are off. A one-time
+ * allow is preferred so the agent doesn't remember a grant of its own and
+ * keep skipping prompts after `/approvals` turns them back on.
+ */
+export function autoAllowOption(options: PermissionOption[]): string | null {
+  return (options.find((o) => o.kind === "allow_once") ?? options.find((o) => o.kind === "allow_always"))?.optionId ?? null;
 }
 
 /** Standard four-way choice for agents that only take allow/deny. */
