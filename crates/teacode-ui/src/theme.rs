@@ -616,6 +616,13 @@ impl Fade {
         Self { on: false, from: 0.0, at: std::time::Instant::now(), fade_in, fade_out }
     }
 
+    /// Already at rest in `on`, so a first appearance does not fade in from the other end.
+    pub fn settled(on: bool, fade_in: Duration, fade_out: Duration) -> Self {
+        let base = Self::new(fade_in, fade_out);
+        let at = base.at.checked_sub(fade_in.max(fade_out)).unwrap_or(base.at);
+        Self { on, from: if on { 1.0 } else { 0.0 }, at, ..base }
+    }
+
     /// The eased 0→1 level now, and whether it is still moving.
     pub fn sample(&self) -> (f32, bool) {
         if reduce_motion() {

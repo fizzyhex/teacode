@@ -8803,7 +8803,7 @@ impl TeaCodeApp {
                         }))
                     })
                     .children(self.sessions.iter().map(|s| {
-                        let (sid, sid_del, sid_menu) = (s.id.clone(), s.id.clone(), s.id.clone());
+                        let (sid, sid_del, sid_menu, sid_hover) = (s.id.clone(), s.id.clone(), s.id.clone(), s.id.clone());
                         let cwd_menu = s.cwd.clone();
                         let is_active = active_id.as_deref() == Some(s.id.as_str());
                         let group_name = SharedString::from(format!("sess-g-{}", s.id));
@@ -8836,6 +8836,14 @@ impl TeaCodeApp {
                                 )
                             })
                             .hover(|st| st.bg(colors::BG_HOVER()))
+                            .on_hover(cx.listener(move |this, over: &bool, _w, cx| {
+                                // A quiet row's status cluster comes back in colour under the pointer.
+                                let next = if *over { Some(sid_hover.clone()) } else if this.session_status.row_hover.as_deref() == Some(sid_hover.as_str()) { None } else { return };
+                                if this.session_status.row_hover != next {
+                                    this.session_status.row_hover = next;
+                                    cx.notify();
+                                }
+                            }))
                             .on_click(cx.listener(move |this, _ev, _w, cx| {
                                 this.select_session(sid.clone(), cx);
                                 cx.notify();

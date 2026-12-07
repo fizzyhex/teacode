@@ -5,6 +5,10 @@
 //! that matter (approval, error, unread, scheduled, shared). Hovering it
 //! shows one line of detail beside the sidebar. Ported from the PWA's
 //! `SessionStatusCluster` / `lib/session-status.ts`.
+//!
+//! Rows with nothing working are "quiet": the cluster goes out of focus, with
+//! bare greyscale glyphs and no tile chrome (see [`shows_colour`]), and comes
+//! back in colour under the pointer, on the open row, or when work starts.
 
 use std::collections::HashSet;
 use std::f32::consts::TAU;
@@ -23,6 +27,12 @@ const TILE_RADIUS: f32 = 6.0;
 const CUT: f32 = 1.5;
 const OVERLAP: f32 = 4.0;
 const PILL_OVERLAP: f32 = 3.0;
+/// How strongly the greyscale glyphs of a quiet row show.
+const QUIET_ALPHA: f32 = 0.5;
+/// Colour returns this quickly under the pointer (and when work starts)...
+const FADE_IN: Duration = Duration::from_millis(150);
+/// ...and drains this quickly when the pointer leaves or the session goes quiet.
+const FADE_OUT: Duration = Duration::from_millis(200);
 const VIEWED_FILE: &str = "session-viewed.json";
 const VIEWED_KEEP: usize = 200;
 
@@ -45,6 +55,14 @@ pub(super) enum IndicatorKind {
     Shared,
 }
 
+impl IndicatorKind {
+    /// Indicators that need the user stay coloured on a quiet row; the
+    /// informational ones (scheduled, shared) go greyscale there.
+    pub(super) fn keeps_colour(self) -> bool {
+        matches!(self, IndicatorKind::Approval | IndicatorKind::Error | IndicatorKind::Unread)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Indicator {
     pub kind: IndicatorKind,
@@ -58,6 +76,8 @@ pub(super) struct StatusView {
     /// Tiles behind `+N`.
     pub overflow: usize,
     pub indicators: Vec<Indicator>,
+    /// Nothing in the session is working (no main agent, subagent or terminal).
+    pub quiet: bool,
     /// Plain sentences joined with " • ", or "Idle".
     pub tooltip: String,
 }
@@ -164,9 +184,16 @@ pub(super) fn derive_status(s: &SessionSummary, inputs: &StatusInputs) -> Status
         indicators.push(Indicator { kind: IndicatorKind::Shared, label: "Shared with guests".into() });
     }
     let tooltip = tooltip_text(&all, &indicators);
+    let quiet = !all.iter().any(|a| a.working);
     let overflow = all.len().saturating_sub(MAX_VISIBLE);
     let visible = all.into_iter().take(MAX_VISIBLE).collect();
-    StatusView { visible, overflow, indicators, tooltip }
+    StatusView { visible, overflow, indicators, quiet, tooltip }
+}
+
+/// Whether a row's cluster shows in colour: always while something works, and
+/// otherwise only under the pointer or on the open session.
+pub(super) fn shows_colour(quiet: bool, row_hovered: bool, selected: bool) -> bool {
+    !quiet || row_hovered || selected
 }
 
 // ---- Unread tracking ---------------------------------------------------------
@@ -180,6 +207,10 @@ pub(super) struct SessionStatusState {
     unread: HashSet<String>,
     /// The session whose cluster the pointer is over (shows the tooltip).
     pub hover: Option<String>,
+    /// The session whose row the pointer is over (restores a quiet row's colour).
+    pub row_hover: Option<String>,
+    /// Per session, how far its cluster has faded back to colour (1) from greyscale (0).
+    fades: RefCell<HashMap<String, Fade>>,
 }
 
 fn now_secs() -> i64 {
@@ -312,6 +343,16 @@ pub(super) fn terminal_frames(state: TerminalState, t: f32) -> [(usize, f32); 2]
     }
 }
 
+/// The terminal glyph at rest: the still idle frame in `color`, for quiet rows.
+fn terminal_still(color: Rgba) -> AnyElement {
+    div()
+        .relative()
+        .flex_shrink_0()
+        .size(px(GLYPH))
+        .child(svg().path(TERMINAL_IDLE_FRAMES[IDLE_STILL]).size(px(GLYPH)).text_color(color))
+        .into_any_element()
+}
+
 /// The glyph inside a terminal tile: the terminal sprite (`assets/terminal/`)
 /// at 14px in ACCENT_GREEN, moving gently: idle crossfades its cursor between
 /// lit and dim on a 2.4s sine; running holds each output frame, then
@@ -346,30 +387,58 @@ pub(super) fn terminal_glyph(id: SharedString, state: TerminalState) -> AnyEleme
 pub(super) struct RowBg {
     pub base: Rgba,
     pub group: SharedString,
+    /// The open session's row.
+    pub selected: bool,
 }
 
 impl RowBg {
     pub(super) fn new(is_active: bool, group: SharedString) -> Self {
         // Active rows draw BG_ACTIVE at 85% over the sidebar surface.
         let base = if is_active { mix(colors::BG_SURFACE(), colors::BG_ACTIVE(), 0.85) } else { colors::BG_SURFACE() };
-        Self { base, group }
+        Self { base, group, selected: is_active }
     }
 
-    /// A div filled with the row's background, following its hover.
-    fn fill(&self) -> HoverDiv {
-        div().bg(self.base).group_hover(self.group.clone(), |s| s.bg(colors::BG_HOVER()))
+    /// A div filled with the row's background, following its hover, at `alpha`
+    /// (0 leaves it clear: a quiet row's tiles have no cutout ring).
+    fn fill(&self, alpha: f32) -> HoverDiv {
+        div().bg(scaled(self.base, alpha)).group_hover(self.group.clone(), move |s| s.bg(scaled(colors::BG_HOVER(), alpha)))
     }
 }
 
-/// Wraps `inner` in a ring of row background `CUT` px wide that takes no layout room vertically.
-fn cutout(row: &RowBg, radius: f32, inner: impl IntoElement) -> HoverDiv {
-    row.fill().flex_shrink_0().my(px(-CUT)).p(px(CUT)).rounded(px(radius + CUT)).child(inner)
+/// `c` with its alpha scaled by `k`.
+fn scaled(c: Rgba, k: f32) -> Rgba {
+    Rgba { a: c.a * k.clamp(0.0, 1.0), ..c }
+}
+
+/// Wraps `inner` in a ring of row background `CUT` px wide that takes no layout room
+/// vertically. The ring takes up room (and fades with `level`) even when clear, so a
+/// quiet row lays out exactly like an active one.
+fn cutout(row: &RowBg, radius: f32, level: f32, inner: impl IntoElement) -> HoverDiv {
+    row.fill(level).flex_shrink_0().my(px(-CUT)).p(px(CUT)).rounded(px(radius + CUT)).child(inner)
+}
+
+/// A glyph box holding colour and greyscale renderings of one mark. At rest only the
+/// layer in use is built; mid-fade the two cross-dissolve.
+fn dissolve(size: f32, level: f32, colour: impl FnOnce() -> AnyElement, grey: impl FnOnce() -> AnyElement) -> AnyElement {
+    let layer = |el: AnyElement, alpha: f32| div().absolute().top_0().left_0().size(px(size)).opacity(alpha).child(el);
+    match (level >= 0.999, level <= 0.001) {
+        (true, _) => colour(),
+        (_, true) => div().flex_shrink_0().size(px(size)).opacity(QUIET_ALPHA).child(grey()).into_any_element(),
+        _ => div()
+            .relative()
+            .flex_shrink_0()
+            .size(px(size))
+            .child(layer(grey(), (1.0 - level) * QUIET_ALPHA))
+            .child(layer(colour(), level))
+            .into_any_element(),
+    }
 }
 
 /// The corner throbber: a 7px ring spinning in a 10px disc of row background.
-fn throbber(id: SharedString, brand: Rgba, row: &RowBg) -> AnyElement {
+fn throbber(id: SharedString, brand: Rgba, row: &RowBg, level: f32) -> AnyElement {
     let disc = row
-        .fill()
+        .fill(1.0)
+        .opacity(level)
         .absolute()
         .right(px(-3.))
         .bottom(px(-3.))
@@ -401,7 +470,9 @@ fn throbber(id: SharedString, brand: Rgba, row: &RowBg) -> AnyElement {
     .into_any_element()
 }
 
-fn indicator(ind: &Indicator, sid: &str) -> AnyElement {
+fn indicator(ind: &Indicator, sid: &str, level: f32) -> AnyElement {
+    // Only the informational marks follow the row's colour level.
+    let level = if ind.kind.keeps_colour() { 1.0 } else { level };
     let glyph = |which: Icon, color: Rgba| icon(which, 13.0, color).into_any_element();
     match ind.kind {
         IndicatorKind::Approval => {
@@ -424,8 +495,9 @@ fn indicator(ind: &Indicator, sid: &str) -> AnyElement {
             .bg(colors::ACCENT_LEAF())
             .shadow(vec![leaf_glow(0.5, 8.0, 0.0)])
             .into_any_element(),
-        IndicatorKind::Scheduled => glyph(Icon::Clock, colors::ACCENT_BLUE()),
-        IndicatorKind::Shared => glyph(Icon::Broadcast, colors::ACCENT_PURPLE()),
+        // Informational: muted on a quiet row, colour as the row comes back.
+        IndicatorKind::Scheduled => glyph(Icon::Clock, mix(colors::TEXT_MUTED(), colors::ACCENT_BLUE(), level)),
+        IndicatorKind::Shared => glyph(Icon::Broadcast, mix(colors::TEXT_MUTED(), colors::ACCENT_PURPLE(), level)),
     }
 }
 
@@ -448,43 +520,68 @@ impl TeaCodeApp {
         derive_status(s, &inputs)
     }
 
-    fn status_tile(&self, slot: &Slot, key: &str, row: &RowBg) -> HoverDiv {
+    /// How far a row's cluster is back in colour right now (1) from out-of-focus greyscale (0).
+    /// Eased per session, retargeting mid-fade without a jump; asks for frames while moving.
+    fn colour_level(&self, s: &SessionSummary, view: &StatusView, row: &RowBg) -> f32 {
+        let hovered = self.session_status.row_hover.as_deref() == Some(s.id.as_str());
+        let target = shows_colour(view.quiet, hovered, row.selected);
+        let mut fades = self.session_status.fades.borrow_mut();
+        let fade = fades.entry(s.id.clone()).or_insert_with(|| Fade::settled(target, FADE_IN, FADE_OUT));
+        fade.set(target);
+        let (level, moving) = fade.sample();
+        if moving {
+            self.motion_live.set(true);
+        }
+        level
+    }
+
+    fn status_tile(&self, slot: &Slot, key: &str, row: &RowBg, level: f32) -> HoverDiv {
         let terminal = slot.kind == SessionAgentKind::Terminal;
         let brand = if terminal {
             colors::ACCENT_GREEN()
         } else {
             slot.provider.as_deref().map(|p| self.provider_brand(p)).unwrap_or(colors::TEXT_SECONDARY())
         };
+        // The tile's own chrome (fill and border) fades out with the colour; the size stays.
+        let (fill, edge) = if terminal {
+            (mix(colors::BG_ELEVATED(), colors::ACCENT_GREEN(), 0.14), tint(colors::ACCENT_GREEN(), 0.32))
+        } else {
+            (colors::BG_ELEVATED(), colors::BORDER_SUBTLE())
+        };
         let mut tile = div()
             .relative()
             .size(px(TILE))
             .rounded(px(TILE_RADIUS))
             .border_1()
+            .bg(scaled(fill, level))
+            .border_color(scaled(edge, level))
             .flex()
             .items_center()
             .justify_center();
         tile = if terminal {
             let state = if slot.working { TerminalState::Running } else { TerminalState::Idle };
-            tile.bg(mix(colors::BG_ELEVATED(), colors::ACCENT_GREEN(), 0.14))
-                .border_color(tint(colors::ACCENT_GREEN(), 0.32))
-                .child(terminal_glyph(SharedString::from(format!("sstat-term-{key}")), state))
+            let id = SharedString::from(format!("sstat-term-{key}"));
+            tile.child(dissolve(GLYPH, level, || terminal_glyph(id, state), || terminal_still(colors::TEXT_MUTED())))
         } else {
-            let mark = match slot.provider.as_deref() {
-                Some(p) if self.provider_has_logo(p) => self.provider_logo(p, 13.0),
-                _ => div()
-                    .text_size(px(9.5))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(brand)
-                    .child(slot.label.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "?".into()))
-                    .into_any_element(),
+            let letter = || slot.label.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "?".into());
+            let monogram = |color: Rgba| {
+                div().text_size(px(9.5)).font_weight(FontWeight::BOLD).text_color(color).child(letter()).into_any_element()
             };
-            tile.bg(colors::BG_ELEVATED()).border_color(colors::BORDER_SUBTLE()).child(mark)
+            match slot.provider.as_deref() {
+                Some(p) if self.provider_has_logo(p) => tile.child(dissolve(
+                    13.0,
+                    level,
+                    || self.provider_logo(p, 13.0),
+                    || self.provider_logo_grey(p, 13.0).unwrap_or_else(|| monogram(colors::TEXT_MUTED())),
+                )),
+                _ => tile.child(dissolve(13.0, level, || monogram(brand), || monogram(colors::TEXT_MUTED()))),
+            }
         };
         // Terminals say "running" with their streaming sprite instead.
         if slot.working && !terminal {
-            tile = tile.child(throbber(SharedString::from(format!("sstat-spin-{key}")), brand, row));
+            tile = tile.child(throbber(SharedString::from(format!("sstat-spin-{key}")), brand, row, level));
         }
-        cutout(row, TILE_RADIUS, tile)
+        cutout(row, TILE_RADIUS, level, tile)
     }
 
     /// The status cluster for a sidebar row, or `None` when there is nothing to show.
@@ -492,6 +589,7 @@ impl TeaCodeApp {
         if view.visible.is_empty() && view.indicators.is_empty() {
             return None;
         }
+        let level = self.colour_level(s, &view, &row);
         // Row-reverse so the first tile paints last and sits on top.
         let mut stack: Vec<HoverDiv> = Vec::new();
         if view.overflow > 0 {
@@ -501,21 +599,21 @@ impl TeaCodeApp {
                 .pl(px(6.))
                 .pr(px(5.))
                 .rounded(px(TILE_RADIUS))
-                .bg(colors::BG_ACTIVE())
+                .bg(scaled(colors::BG_ACTIVE(), level))
                 .border_1()
-                .border_color(colors::BORDER_SUBTLE())
+                .border_color(scaled(colors::BORDER_SUBTLE(), level))
                 .flex()
                 .items_center()
                 .justify_center()
                 .text_size(px(10.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors::TEXT_SECONDARY())
+                .text_color(mix(colors::TEXT_MUTED(), colors::TEXT_SECONDARY(), level))
                 .child(format!("+{}", view.overflow));
             pill.text_style().font_features = Some(FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
-            stack.push(cutout(&row, TILE_RADIUS, pill));
+            stack.push(cutout(&row, TILE_RADIUS, level, pill));
         }
         for (i, slot) in view.visible.iter().enumerate().rev() {
-            let tile = self.status_tile(slot, &format!("{}-{i}", s.id), &row);
+            let tile = self.status_tile(slot, &format!("{}-{i}", s.id), &row, level);
             // Overlap the right-hand neighbour; the cutouts overhang by CUT each.
             let tile = match (stack.is_empty(), i + 1 == view.visible.len() && view.overflow > 0) {
                 (true, _) => tile,
@@ -536,7 +634,7 @@ impl TeaCodeApp {
                 .items_center()
                 .gap(px(6.))
                 .when(!view.indicators.is_empty(), |d| {
-                    d.child(div().flex().items_center().gap(px(5.)).children(view.indicators.iter().map(|i| indicator(i, &s.id))))
+                    d.child(div().flex().items_center().gap(px(5.)).children(view.indicators.iter().map(|i| indicator(i, &s.id, level))))
                 })
                 .when(!stack.is_empty(), |d| d.child(div().flex().flex_row_reverse().items_center().mr(px(-CUT)).children(stack)))
                 .on_hover(cx.listener(move |this, over: &bool, _w, cx| {
@@ -676,6 +774,79 @@ mod tests {
             }
         }
         assert_eq!(terminal_frames(TerminalState::Running, 0.0), [(0, 1.0), (1, 0.0)]);
+    }
+
+    #[test]
+    fn a_row_is_quiet_only_when_nothing_is_working() {
+        let mut s = summary();
+        assert!(derive_status(&s, &StatusInputs::default()).quiet, "no agents at all");
+        s.agents = vec![agent(SessionAgentKind::Main, "Opus 5.5", false), agent(SessionAgentKind::Terminal, "Shell", false)];
+        assert!(derive_status(&s, &StatusInputs::default()).quiet, "idle agent and idle terminal");
+        for working in [
+            agent(SessionAgentKind::Main, "Opus 5.5", true),
+            agent(SessionAgentKind::Subagent, "Sub", true),
+            agent(SessionAgentKind::Terminal, "Build", true),
+        ] {
+            let mut s = summary();
+            s.agents = vec![agent(SessionAgentKind::Main, "Idle", false), working];
+            assert!(!derive_status(&s, &StatusInputs::default()).quiet);
+        }
+        // Work hidden behind `+N` still keeps the row active.
+        let mut s = summary();
+        s.agents = (0..4).map(|_| agent(SessionAgentKind::Subagent, "Idle sub", false)).collect();
+        s.agents.push(agent(SessionAgentKind::Terminal, "Build", true));
+        let v = derive_status(&s, &StatusInputs::default());
+        assert_eq!(v.overflow, 2);
+        assert!(!v.quiet);
+        // Legacy summaries without an `agents` list.
+        let mut s = summary();
+        s.active_turn = true;
+        assert!(!derive_status(&s, &StatusInputs::default()).quiet);
+        s.active_turn = false;
+        s.running_subagents = 1;
+        assert!(!derive_status(&s, &StatusInputs::default()).quiet);
+    }
+
+    #[test]
+    fn colour_returns_for_working_hovered_or_open_rows() {
+        assert!(!shows_colour(true, false, false));
+        assert!(shows_colour(true, true, false), "pointer over a quiet row");
+        assert!(shows_colour(true, false, true), "the open session");
+        assert!(shows_colour(false, false, false), "work in progress");
+    }
+
+    #[test]
+    fn only_indicators_that_need_the_user_keep_colour() {
+        assert!(IndicatorKind::Approval.keeps_colour());
+        assert!(IndicatorKind::Error.keeps_colour());
+        assert!(IndicatorKind::Unread.keeps_colour());
+        assert!(!IndicatorKind::Scheduled.keeps_colour());
+        assert!(!IndicatorKind::Shared.keeps_colour());
+    }
+
+    #[test]
+    fn greyscale_logos_keep_their_shape_and_lose_their_colour() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="4" height="8" fill="#ff2020"/><rect x="4" width="4" height="8" fill="#2040ff" fill-opacity="0.5"/></svg>"##;
+        let colour = crate::svg_anim::rasterize_svg_at(svg, 8).unwrap();
+        let grey = crate::svg_anim::rasterize_svg_at_grey(svg, 8).unwrap();
+        let (c, g) = (colour.as_bytes(0).unwrap(), grey.as_bytes(0).unwrap());
+        assert_eq!(c.len(), g.len());
+        assert!(c.chunks(4).any(|p| p[0] != p[2]), "the source has colour");
+        for (cp, gp) in c.chunks(4).zip(g.chunks(4)) {
+            assert!(gp[0] == gp[1] && gp[1] == gp[2], "grey pixel {gp:?}");
+            assert_eq!(cp[3], gp[3], "alpha untouched");
+        }
+    }
+
+    #[test]
+    fn a_settled_fade_starts_at_rest_in_either_state() {
+        let d = Duration::from_millis(150);
+        assert_eq!(Fade::settled(true, d, d).sample(), (1.0, false));
+        assert_eq!(Fade::settled(false, d, d).sample(), (0.0, false));
+        let mut f = Fade::settled(false, d, d);
+        f.set(true);
+        let (level, moving) = f.sample();
+        assert!(moving && level < 1.0, "retargeting starts a fade");
     }
 
     #[test]

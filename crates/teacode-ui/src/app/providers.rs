@@ -6,7 +6,7 @@ use super::*;
 use crate::protocol::{
     PermissionOptionKind, PermissionRequest, ProviderInfo, ProviderInstallPhase, ProviderStatus,
 };
-use crate::svg_anim::rasterize_svg_at;
+use crate::svg_anim::{rasterize_svg_at, rasterize_svg_at_grey};
 
 /// Official vendor marks (see `assets/providers/NOTICE.md`).
 const LOGOS: &[(&str, &[u8])] = &[
@@ -231,8 +231,13 @@ impl TeaCodeApp {
     }
 
     fn logo_image(&self, key: &str) -> Option<Arc<RenderImage>> {
+        self.logo_image_in(key, false)
+    }
+
+    /// The raster of logo `key`; `grey` desaturates it (the "out of focus" form).
+    fn logo_image_in(&self, key: &str, grey: bool) -> Option<Arc<RenderImage>> {
         let fg = colors::TEXT_PRIMARY();
-        let cache_key = (key.to_string(), color_key(fg));
+        let cache_key = (if grey { format!("{key}#grey") } else { key.to_string() }, color_key(fg));
         if let Some(hit) = self.provider_ui.logo_cache.borrow().get(&cache_key) {
             return hit.clone();
         }
@@ -240,7 +245,11 @@ impl TeaCodeApp {
             // Monochrome marks follow the theme's text colour.
             let text = std::str::from_utf8(bytes).ok()?;
             let svg = text.replace("currentColor", &format!("#{:06x}", color_key(fg)));
-            rasterize_svg_at(svg.as_bytes(), LOGO_RASTER_PX)
+            if grey {
+                rasterize_svg_at_grey(svg.as_bytes(), LOGO_RASTER_PX)
+            } else {
+                rasterize_svg_at(svg.as_bytes(), LOGO_RASTER_PX)
+            }
         });
         self.provider_ui.logo_cache.borrow_mut().insert(cache_key, image.clone());
         image
@@ -261,6 +270,14 @@ impl TeaCodeApp {
                 .into_any_element();
         }
         monogram(&self.provider_label(provider), self.provider_brand(provider), size)
+    }
+
+    /// A provider's mark at `size` px in greyscale, or `None` without vendor artwork
+    /// (callers draw their own muted monogram). GPUI has no colour filter, so this is a
+    /// second raster of the same SVG with its pixels desaturated, cached like the original.
+    pub(super) fn provider_logo_grey(&self, provider: &str, size: f32) -> Option<AnyElement> {
+        let image = self.logo_key(provider).and_then(|k| self.logo_image_in(&k, true))?;
+        Some(img(image).size(px(size)).flex_shrink_0().object_fit(ObjectFit::Contain).into_any_element())
     }
 
     /// The tile beside a reply: the answering agent's vendor mark.

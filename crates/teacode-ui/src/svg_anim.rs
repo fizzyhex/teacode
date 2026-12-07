@@ -99,14 +99,41 @@ pub fn rasterize_static_svg(svg_bytes: &[u8]) -> Option<Arc<RenderImage>> {
 
 /// Rasterizes an SVG so its longer side is `target_px` pixels (for crisp icons and logos).
 pub fn rasterize_svg_at(svg_bytes: &[u8], target_px: u32) -> Option<Arc<RenderImage>> {
+    rasterize_at(svg_bytes, target_px, false)
+}
+
+/// Like [`rasterize_svg_at`], but desaturated to greyscale (Rec. 709 luma, alpha
+/// kept): the "out of focus" form of a full-colour mark.
+pub fn rasterize_svg_at_grey(svg_bytes: &[u8], target_px: u32) -> Option<Arc<RenderImage>> {
+    rasterize_at(svg_bytes, target_px, true)
+}
+
+fn rasterize_at(svg_bytes: &[u8], target_px: u32, grey: bool) -> Option<Arc<RenderImage>> {
     let tree = usvg::Tree::from_data(svg_bytes, usvg_options()).ok()?;
     let longest = tree.size().width().max(tree.size().height());
     if longest <= 0.0 {
         return None;
     }
     let pixmap = render_svg_pixmap(svg_bytes, target_px as f32 / longest)?;
-    let buffer = pixmap_to_bgra_buffer(pixmap.width(), pixmap.height(), pixmap.take())?;
+    let (w, h) = (pixmap.width(), pixmap.height());
+    let mut bytes = pixmap.take();
+    if grey {
+        greyscale_premultiplied(&mut bytes);
+    }
+    let buffer = pixmap_to_bgra_buffer(w, h, bytes)?;
     Some(Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(buffer), 1))))
+}
+
+/// Replaces each premultiplied RGBA pixel's colour with its luma. Luma of
+/// premultiplied channels never exceeds alpha, so the result stays valid.
+fn greyscale_premultiplied(bytes: &mut [u8]) {
+    for px in bytes.chunks_exact_mut(4) {
+        let luma = 0.2126 * px[0] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[2] as f32;
+        let l = luma.round().min(px[3] as f32) as u8;
+        px[0] = l;
+        px[1] = l;
+        px[2] = l;
+    }
 }
 
 /// Fast Stage-1 preview for SMIL-animated SVGs: renders only frame 0 (~15ms)
