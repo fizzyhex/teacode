@@ -248,7 +248,7 @@ function handleDaemonEvent(event: DaemonEvent): void {
       activeSession.value = null;
       sessions.value = [];
       permissions.value = [];
-      revokedReason.value = msg;
+      revokedReason.value = wasGuest ? null : msg;
     });
     return;
   }
