@@ -22,6 +22,7 @@ import {
 import { useConfirmTap } from "./useConfirmTap.ts";
 import { DeliveryTicks } from "./DeliveryTicks.tsx";
 import { NO_FOLLOW_UP_LABEL, shouldShowDeliveryTicks } from "../lib/delivery.ts";
+import { hiddenSwitchRowIds } from "../lib/handover.ts";
 import { Icon, type IconName } from "./Icon.tsx";
 import { FileChip, MarkdownBody, UserText } from "./MessageBody.tsx";
 import {
@@ -506,6 +507,7 @@ export function Transcript({
     () => buildTimeline(messages, sections, tools),
     [messages, sections, tools],
   );
+  const hiddenSwitchRows = useMemo(() => hiddenSwitchRowIds(items), [items]);
   const thinking = currentThinking.value;
   const active = isCurrentTurnActive.value;
   const [focusedKey, setFocusedKey] = useState<string | null>(null);
@@ -582,6 +584,8 @@ export function Transcript({
             />
           );
         }
+        // The agent's own `tc switch` run: the handover line says it already.
+        if (hiddenSwitchRows.has(item.data.id)) return null;
         if (item.data.tool === "handover") {
           // `tc switch`: one quiet line ("Copilot handed over to Claude Code").
           return (

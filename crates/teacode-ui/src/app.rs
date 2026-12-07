@@ -297,6 +297,47 @@ impl TimelineItem {
     }
 }
 
+/// A shell run of exactly `tc switch <ticket>` (or `teacode switch <ticket>`).
+fn is_switch_command(cmd: Option<&str>) -> bool {
+    let words: Vec<&str> = cmd.unwrap_or("").split_whitespace().collect();
+    matches!(words.as_slice(), ["tc" | "teacode", "switch", _])
+}
+
+/// Ids of the agent's own `tc switch` rows to leave out: the ones that
+/// succeeded, with the "handed over to" row (tool `handover`) beside them in
+/// the same unbroken run of tool rows, which says the same thing. A switch
+/// that failed has no such row and keeps its row with the error.
+fn hidden_switch_rows(timeline: &[TimelineItem]) -> std::collections::HashSet<String> {
+    let succeeded_switch = |item: &TimelineItem| match item {
+        TimelineItem::Tool(t) => {
+            matches!(t.tool.as_str(), "bash" | "shell")
+                && t.status == ToolRunStatus::Completed
+                && t.exit_code.unwrap_or(0) == 0
+                && is_switch_command(t.command.as_deref())
+        }
+        _ => false,
+    };
+    // Whether a handover row follows (or, going back, precedes) `ix` before any other kind of row.
+    let handover_beside = |ix: usize, forward: bool| {
+        let mut rest: Box<dyn Iterator<Item = &TimelineItem>> =
+            if forward { Box::new(timeline[ix + 1..].iter()) } else { Box::new(timeline[..ix].iter().rev()) };
+        rest.find_map(|it| match it {
+            TimelineItem::Tool(t) => (t.tool == "handover").then_some(true),
+            _ => Some(false),
+        })
+        .unwrap_or(false)
+    };
+    let mut hidden = std::collections::HashSet::new();
+    for (ix, item) in timeline.iter().enumerate() {
+        if let TimelineItem::Tool(t) = item {
+            if succeeded_switch(item) && (handover_beside(ix, true) || handover_beside(ix, false)) {
+                hidden.insert(t.id.clone());
+            }
+        }
+    }
+    hidden
+}
+
 /// A chip in a sent message: a file, an agent, a macro or an attachment.
 struct UserToken {
     range: Range<usize>,
@@ -12139,7 +12180,8 @@ impl TeaCodeApp {
         if empty {
             rows.push(ConvRow::Empty);
         }
-        let mut items = timeline.into_iter().peekable();
+        let hidden_switches = hidden_switch_rows(&timeline);
+        let mut items = timeline.into_iter().filter(|it| !matches!(it, TimelineItem::Tool(t) if hidden_switches.contains(&t.id))).peekable();
         while let Some(item) = items.next() {
             match item {
                 TimelineItem::Tool(tool) => {
@@ -13874,6 +13916,50 @@ fn tab_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run_row(id: &str, tool: &str, command: Option<&str>, status: &str, exit: Option<i32>) -> TimelineItem {
+        TimelineItem::Tool(
+            serde_json::from_value(serde_json::json!({
+                "id": id, "sessionId": "s", "tool": tool, "title": "t", "status": status,
+                "command": command, "logPath": null, "exitCode": exit,
+                "startedAt": "2026-01-01T00:00:00Z", "finishedAt": null,
+            }))
+            .unwrap(),
+        )
+    }
+
+    fn user_row() -> TimelineItem {
+        TimelineItem::TurnActive { id: "t".into(), started_at: "2026-01-01T00:00:00Z".into() }
+    }
+
+    #[test]
+    fn switch_runs_hide_behind_their_handover_line() {
+        let switch = |id: &str| run_row(id, "bash", Some("tc switch abc123"), "completed", Some(0));
+        let handover = |id: &str| run_row(id, "handover", None, "completed", None);
+        let hidden = |tl: &[TimelineItem]| {
+            let mut v: Vec<String> = hidden_switch_rows(tl).into_iter().collect();
+            v.sort();
+            v
+        };
+        assert_eq!(hidden(&[user_row(), switch("b"), handover("h")]), ["b"]);
+        assert_eq!(hidden(&[user_row(), handover("h"), switch("b")]), ["b"]);
+        let ls = run_row("x", "bash", Some("ls"), "completed", Some(0));
+        assert_eq!(hidden(&[user_row(), switch("b"), ls, handover("h")]), ["b"]);
+        // No handover row, or a message between: kept.
+        assert!(hidden(&[user_row(), switch("b")]).is_empty());
+        assert!(hidden(&[switch("b"), user_row(), handover("h")]).is_empty());
+        // A failed switch keeps its row.
+        let failed = run_row("b", "bash", Some("tc switch abc123"), "completed", Some(1));
+        assert!(hidden(&[user_row(), failed, handover("h")]).is_empty());
+        let running = run_row("b", "bash", Some("tc switch abc123"), "running", None);
+        assert!(hidden(&[user_row(), running, handover("h")]).is_empty());
+        // Only exactly `tc switch <ticket>`.
+        for cmd in ["tc switch", "tc switch a b", "tc read a.png", "echo tc switch a", "teacode switch tk-1"] {
+            let row = run_row("b", "bash", Some(cmd), "completed", Some(0));
+            let expect_hidden = cmd == "teacode switch tk-1";
+            assert_eq!(!hidden(&[user_row(), row, handover("h")]).is_empty(), expect_hidden, "{cmd}");
+        }
+    }
 
     #[test]
     fn rich_inlines_track_style_and_link_ranges() {
