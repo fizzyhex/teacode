@@ -5309,35 +5309,157 @@ button.tc-chip:active {
   border-color: rgba(168, 255, 187, 0.38);
 }
 
-/* Sidebar device filter & peer chips */
-.device-filter-bar {
+/* Sidebar "Sessions" header: a device picker once linked devices add sessions */
+.sessions-header {
+  position: relative;
   display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-  padding: 0 12px 8px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 20px 6px;
 }
 
-.device-filter-chip {
+.sessions-header-label,
+.sessions-header-btn {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.sessions-header-btn {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 3px 9px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-elevated);
-  color: var(--text-muted);
-  font-size: 11px;
+  min-width: 0;
+  margin: -3px -6px;
+  padding: 3px 6px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
   cursor: pointer;
 }
 
-.device-filter-chip:hover {
+.sessions-header-btn > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sessions-header-btn[aria-expanded="true"],
+.sessions-header-btn-filtered {
   color: var(--text-secondary);
 }
 
-.device-filter-chip-active {
-  background: rgba(168, 255, 187, 0.14);
-  border-color: rgba(168, 255, 187, 0.35);
+@media (hover: hover) {
+  .sessions-header-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-secondary);
+  }
+}
+
+.sessions-header-count {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.sessions-filter-menu {
+  position: absolute;
+  top: calc(100% - 2px);
+  left: 12px;
+  z-index: 30;
+  min-width: 180px;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.sessions-filter-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+@media (pointer: coarse) {
+  .sessions-filter-item {
+    height: var(--hit);
+  }
+}
+
+@media (hover: hover) {
+  .sessions-filter-item:hover {
+    background: var(--bg-hover);
+  }
+}
+
+.sessions-filter-glyph {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.sessions-filter-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sessions-filter-check {
+  flex-shrink: 0;
   color: var(--accent-leaf);
+}
+
+/* One row per agent (@ picker and model sheet): the agent row, then its
+   models a step beneath it when open. */
+.picker-device-heading {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.picker-agent-caret,
+.model-agent-caret {
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.picker-agent-row[aria-expanded="true"] .picker-agent-caret,
+.model-agent-row[aria-expanded="true"] .model-agent-caret {
+  color: var(--text-secondary);
+}
+
+.picker-list .picker-row-child {
+  min-height: 36px;
+  padding: 5px 10px 5px 30px;
+}
+
+.picker-row-child .picker-model-name {
+  font-size: 13px;
+  font-weight: 400;
+}
+
+.model-row-child {
+  min-height: 40px;
+  padding: 6px 10px 6px 34px;
+}
+
+.model-row-child .model-row-name {
+  font-size: 14px;
 }
 
 .session-new-item {
@@ -5369,22 +5491,4 @@ button.tc-chip:active {
 
 .session-row-offline {
   opacity: 0.55;
-}
-
-.session-device-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: rgba(168, 255, 187, 0.12);
-  color: var(--accent-leaf);
-  font-size: 10px;
-  font-weight: 500;
-  margin-right: 4px;
-}
-
-.session-device-chip-offline {
-  background: var(--bg-elevated);
-  color: var(--text-muted);
 }

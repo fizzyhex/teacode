@@ -4,6 +4,10 @@ import {
   activeMentionQuery,
   activeMentionQueryForModels,
   activeSlashQuery,
+  agentDefaultModel,
+  agentGroupLabel,
+  groupAgentRows,
+  isAgentModel,
   clampReasoning,
   fileLabel,
   filterSlashCommands,
@@ -324,5 +328,58 @@ describe("sent message highlighting", () => {
     expect(splitMentions("mail me@Claude.dev", ["Claude"], [])).toEqual([
       { text: "mail me@Claude.dev", kind: "text" },
     ]);
+  });
+});
+
+describe("one row per agent per device", () => {
+  const coi = { id: "dev-coi", name: "coi-sim" };
+  const sonnet = model({ id: "sonnet", provider: "anthropic", agentAlias: "Claude" });
+  const ccDefault = model({ id: "default", provider: "claude-code", transport: "claude-code", agentAlias: "ClaudeCode" });
+  const ccOpus = model({ id: "opus", provider: "claude-code", transport: "claude-code", agentAlias: "ClaudeCode" });
+  const ocA = model({ id: "a/big", provider: "remote:dev-coi:opencode", transport: "remote", agentAlias: "OpenCode@coi", device: coi, runsOn: "remote-session" });
+  const ocB = model({ id: "default", provider: "remote:dev-coi:opencode", transport: "remote", agentAlias: "OpenCode@coi", device: coi, runsOn: "remote-session" });
+  const qwen = model({ id: "qwen", provider: "remote:dev-coi:ollama", transport: "remote", agentAlias: "Qwen", device: coi, runsOn: "remote-stream" });
+  const lone = model({ id: "x", provider: "remote:dev-coi:codex-app-server", transport: "remote", agentAlias: "Codex", device: coi, runsOn: "remote-session" });
+  const all = [sonnet, ccDefault, qwen, ocA, ccOpus, ocB, lone];
+
+  test("vendor agents are agents, API models are not", () => {
+    expect(isAgentModel(ccOpus)).toBe(true);
+    expect(isAgentModel(ocA)).toBe(true);
+    expect(isAgentModel(qwen)).toBe(false);
+    expect(isAgentModel(sonnet)).toBe(false);
+  });
+
+  test("labels name the device for linked agents only", () => {
+    expect(agentGroupLabel(ocA)).toBe("OpenCode · coi-sim");
+    expect(agentGroupLabel(ccOpus)).toBe("Claude Code");
+  });
+
+  test("the default model answers for the agent", () => {
+    expect(agentDefaultModel([ocA, ocB])).toBe(ocB);
+    expect(agentDefaultModel([ccOpus])).toBe(ccOpus);
+  });
+
+  test("groups fold where their first member was; a lone agent model stays a row", () => {
+    const rows = groupAgentRows(all, (m) => m, () => undefined);
+    expect(rows.map((r) => (r.kind === "group" ? `group:${r.group.label}:${r.group.models.length}` : r.item.id))).toEqual([
+      "sonnet",
+      "group:Claude Code:2",
+      "qwen",
+      "group:OpenCode · coi-sim:2",
+      "x",
+    ]);
+  });
+
+  test("an open group lists its members beneath it", () => {
+    const rows = groupAgentRows(all, (m) => m, (k) => k === "dev-coi|remote:dev-coi:opencode");
+    const ids = rows.map((r) => (r.kind === "group" ? "group" : `${r.item.id}${r.child ? "*" : ""}`));
+    expect(ids).toEqual(["sonnet", "group", "qwen", "group", "a/big*", "default*", "x"]);
+  });
+
+  test("a search with one group opens it, unless it was closed by hand", () => {
+    const only = [ccDefault, ccOpus, sonnet];
+    expect(groupAgentRows(only, (m) => m, () => undefined, true).filter((r) => r.kind === "item" && r.child)).toHaveLength(2);
+    expect(groupAgentRows(only, (m) => m, () => false, true).filter((r) => r.kind === "item" && r.child)).toHaveLength(0);
+    expect(groupAgentRows(all, (m) => m, () => undefined, true).some((r) => r.kind === "item" && r.child)).toBe(false);
   });
 });

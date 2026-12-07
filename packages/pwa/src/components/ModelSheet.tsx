@@ -1,8 +1,10 @@
-import { useLayoutEffect, useRef } from "preact/hooks";
+import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
+  agentGroupKey,
   clampReasoning,
   formatContextWindow,
   groupModelsByDevice,
+  groupAgentRows,
   groupModelsByProvider,
   reasoningLabel,
   reasoningLevels,
@@ -23,11 +25,13 @@ interface ModelSheetProps {
   onClose: () => void;
 }
 
-function modelSubtitle(m: ModelInfo): string {
+function modelSubtitle(m: ModelInfo, inAgent = false): string {
   if (m.role === "licensing" || m.contextWindow <= 0) {
     return m.description ? `@${m.agentAlias} · ${m.description}` : `@${m.agentAlias}`;
   }
-  return `@${m.agentAlias} · ${formatContextWindow(m.contextWindow)} ctx · ${m.id}`;
+  // Under its agent row the alias is said already.
+  const rest = `${formatContextWindow(m.contextWindow)} ctx · ${m.id}`;
+  return inAgent ? rest : `@${m.agentAlias} · ${rest}`;
 }
 
 /** Pick the model and reasoning effort for the next message, grouped by device (or provider). */
@@ -38,6 +42,19 @@ export function ModelSheet({ current, currentReasoning, onPick, onClose }: Model
     listRef.current?.querySelector(".model-row-active")?.scrollIntoView({ block: "center" });
   }, []);
 
+  // Agents open in the list (one row per agent per device); the current model's starts open.
+  const [openAgents, setOpenAgents] = useState<Set<string>>(() => {
+    const k = current ? agentGroupKey(current) : null;
+    return new Set(k ? [k] : []);
+  });
+  const toggleAgent = (key: string) =>
+    setOpenAgents((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+
   const allModels = models.value;
   const hasRemote = allModels.some((m) => Boolean(m.device));
   const localName = daemonIdentity.value?.deviceName || hostName.value || "This device";
@@ -47,7 +64,7 @@ export function ModelSheet({ current, currentReasoning, onPick, onClose }: Model
   const levels = current ? reasoningLevels(current) : [];
   const effort = current ? clampReasoning(current, currentReasoning) : undefined;
 
-  const renderModelRow = (m: ModelInfo) => {
+  const renderModelRow = (m: ModelInfo, child = false) => {
     const selected = current?.id === m.id && current.provider === m.provider;
     const badgeLevel = m.supportsReasoning
       ? selected && effort
@@ -59,28 +76,19 @@ export function ModelSheet({ current, currentReasoning, onPick, onClose }: Model
       <button
         key={`${m.provider}:${m.id}`}
         type="button"
-        class={selected ? "model-row model-row-active" : "model-row"}
+        class={`model-row${selected ? " model-row-active" : ""}${child ? " model-row-child" : ""}`}
         aria-pressed={selected}
         onClick={() => onPick(m, selected ? effort : undefined, true)}
       >
         <ProviderLogo provider={m.provider} size="sm" />
         <span class="model-row-copy">
           <span class="model-row-name">{m.displayName}</span>
-          <span class="model-row-desc">{modelSubtitle(m)}</span>
+          <span class="model-row-desc">{modelSubtitle(m, child)}</span>
         </span>
         <span class="model-row-meta">
-          {m.device ? (
-            isRemoteSession ? (
-              <span class="mesh-pill mesh-pill-purple">runs on {m.device.name}</span>
-            ) : (
-              <span class="mesh-pill mesh-pill-leaf mesh-pill-icon">
-                <Icon name="link" class="icon-2xs" />
-                <span>{m.device.name}</span>
-              </span>
-            )
-          ) : hasRemote ? (
-            <span class="mesh-pill">{localName}</span>
-          ) : null}
+          {m.device && isRemoteSession && !child && (
+            <span class="mesh-pill mesh-pill-purple">runs on {m.device.name}</span>
+          )}
           {badgeLevel && (
             <span class={`effort-pill effort-pill-${badgeLevel}`}>
               {reasoningLabel(badgeLevel)}
@@ -91,6 +99,36 @@ export function ModelSheet({ current, currentReasoning, onPick, onClose }: Model
       </button>
     );
   };
+
+  /** A device's (or provider's) models with each agent folded into one row. */
+  const renderItems = (items: ModelInfo[]) =>
+    groupAgentRows(items, (m) => m, (key) => openAgents.has(key)).map((r) => {
+      if (r.kind === "item") return renderModelRow(r.item, r.child);
+      const g = r.group;
+      const first = g.models[0]!;
+      const holdsCurrent = g.models.some((m) => current?.id === m.id && current.provider === m.provider);
+      return (
+        <button
+          key={`agent-${g.key}`}
+          type="button"
+          class={holdsCurrent && !g.expanded ? "model-row model-agent-row model-row-active" : "model-row model-agent-row"}
+          aria-expanded={g.expanded}
+          onClick={() => toggleAgent(g.key)}
+        >
+          <ProviderLogo provider={first.provider} size="sm" />
+          <span class="model-row-copy">
+            <span class="model-row-name">{g.label}</span>
+            <span class="model-row-desc">{`@${g.alias} · ${g.models.length} models`}</span>
+          </span>
+          <span class="model-row-meta">
+            {first.runsOn === "remote-session" && first.device && (
+              <span class="mesh-pill mesh-pill-purple">runs on {first.device.name}</span>
+            )}
+            <Icon name={g.expanded ? "caret-down" : "caret-right"} class="icon-xs model-agent-caret" />
+          </span>
+        </button>
+      );
+    });
 
   return (
     <div class="modal-backdrop" onClick={onClose}>
@@ -144,7 +182,7 @@ export function ModelSheet({ current, currentReasoning, onPick, onClose }: Model
                             : g.deviceName}
                       </span>
                     </div>
-                    {g.items.map(renderModelRow)}
+                    {renderItems(g.items)}
                   </div>
                 );
               })
@@ -156,7 +194,7 @@ export function ModelSheet({ current, currentReasoning, onPick, onClose }: Model
                       <ProviderLogo provider={g.provider} size="xs" />
                       <span class="model-group-title">{providerLabel(g.provider)}</span>
                     </div>
-                    {g.items.map(renderModelRow)}
+                    {renderItems(g.items)}
                   </div>
                 );
               })}
