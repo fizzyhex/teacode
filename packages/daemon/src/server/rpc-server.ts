@@ -1525,6 +1525,8 @@ export class DaemonRpcServer implements UiCommandRouter {
           params.sessionId as string,
           params.instructions as string | undefined,
         );
+      case "context.usage":
+        return this.engine.contextUsage(params.sessionId as string);
       case "browser.opened":
         await this.engine.handleBrowserOpened(
           params.sessionId as string,

@@ -66,7 +66,7 @@ import { MacroRegistry, type MacroDefinition } from "../context/macros.ts";
 import { SKILL_INDEX_MACRO_ID, SkillRegistry } from "../context/skills.ts";
 import { defaultHubInert, McpHub } from "../mcp/mcp-hub.ts";
 import { teacodeHome } from "../models/native/common.ts";
-import { planCompaction, summarizeEntries } from "../context/compaction.ts";
+import { SessionCompactor, type CompactionResult } from "./compactor.ts";
 import {
   backgroundedTaskLine,
   browserHelpNote,
@@ -232,6 +232,8 @@ export class SessionEngine {
   private uiRouter: UiCommandRouter | null = null;
   /** Scheduled messages per session/subagent (see schedules.ts). */
   readonly schedules: Schedules;
+  /** Compaction and context usage (engine/compactor.ts). */
+  readonly compactor: SessionCompactor;
   /** Resolves once every session's schedules are loaded and the timer is armed. */
   readonly schedulesReady: Promise<void>;
   private schedulerTimer: ReturnType<typeof setTimeout> | null = null;
@@ -291,6 +293,7 @@ export class SessionEngine {
         onUpdated: (servers) => this.emit({ type: "mcp.updated", servers }),
         inert: defaultHubInert(),
       });
+    this.compactor = new SessionCompactor({ store: this.store, registry: this.registry, emit: (e) => this.emit(e) });
     this.schedules = new Schedules(this.store.paths, (sessionId, schedule) => {
       this.bump(scheduleKey(sessionId, schedule.subagentId));
       this.emit({ type: "schedule.updated", sessionId, schedule });
@@ -2568,51 +2571,33 @@ export class SessionEngine {
     return true;
   }
 
-  async compactSession(sessionId: string, instructions?: string): Promise<{
-    compactedEntries: number;
-    summary: string;
-  }> {
+  /** The agent the main conversation talks to now (the running one, else the session's active agent). */
+  private contextAgent(sessionId: string, activeAgent?: Mention): { model: ModelInfo; reasoning: ReasoningLevel } | null {
+    const running = this.activeModels.get(sessionId);
+    if (running) return { model: running.model, reasoning: running.reasoning };
+    return this.registry.resolveMention(activeAgent);
+  }
+
+  /** `compaction.run`: teacode's compaction, or the vendor agent's own (`/compact`). */
+  async compactSession(sessionId: string, instructions?: string): Promise<CompactionResult> {
     const meta = await this.store.loadMeta(sessionId);
     if (!meta) throw new Error(`Session ${sessionId} not found`);
-
-    const entries = await this.store.readLog(sessionId);
-    const resolved = this.registry.resolveMention(meta.activeAgents[0]);
-    const plan = planCompaction(entries, resolved?.model.contextWindow ?? 128_000, {
-      reserveTokens: 0,
-      keepRecentTokens: 4_000,
-      instructions,
-    });
-
-    const toCompact =
-      plan.entriesToCompact.length > 0
-        ? plan.entriesToCompact
-        : entries.filter((e) => e.type !== "tool_state").slice(0, -2);
-
-    if (toCompact.length === 0) {
-      return { compactedEntries: 0, summary: "" };
-    }
-
-    this.emit({ type: "compaction.started", sessionId });
-    const summary = await summarizeEntries(
-      toCompact,
-      resolved?.model ?? null,
-      this.registry,
-      instructions,
-    );
-    await this.store.appendLog(sessionId, {
-      type: "compaction",
-      summary,
-      compactedUpToId: toCompact[toCompact.length - 1]!.id,
-      compactedCount: toCompact.length,
-    });
-    this.emit({
-      type: "compaction.finished",
+    const agent = this.contextAgent(sessionId, meta.activeAgents[0]);
+    return this.compactor.compactNow({
       sessionId,
-      compactedEntries: toCompact.length,
-      summaryPreview: summary.slice(0, 200),
+      model: agent?.model ?? null,
+      reasoning: agent?.reasoning,
+      cwd: meta.cwd,
+      instructions,
+      busy: this.activeTurns.has(sessionId),
     });
+  }
 
-    return { compactedEntries: toCompact.length, summary };
+  /** `context.usage`: how full the main conversation's context is, and with what. */
+  async contextUsage(sessionId: string) {
+    const meta = await this.store.loadMeta(sessionId);
+    if (!meta) throw new Error(`Session ${sessionId} not found`);
+    return this.compactor.usage(sessionId, this.contextAgent(sessionId, meta.activeAgents[0])?.model ?? null);
   }
 
   private async runAgentLoop(sessionId: string, opts: AgentLoopOptions = {}): Promise<string> {
@@ -2714,6 +2699,8 @@ export class SessionEngine {
     });
 
     let lastCacheStats: CacheStats | undefined;
+    /** The context's size as the transport measured it (vendor agents report it this way). */
+    let lastContext: { tokens: number; window?: number } | undefined;
     let lastUsageLimits: UsageLimit[] | undefined;
     let totalTokensUsed = 0;
     let turnUsagePercent: number | undefined;
@@ -2756,29 +2743,10 @@ export class SessionEngine {
 
         // Auto-compact if approaching context window (parent session only).
         // Vendor agents manage their own context, so TeaCode leaves theirs alone.
+        // The threshold is per model (context/auto-compact.ts), measured with the
+        // provider's last reported usage where there is one.
         if (!opts.subagentId && !nativeAgent) {
-          const currentLog = await this.store.readLog(sessionId);
-          const plan = planCompaction(currentLog, resolved.model.contextWindow);
-          if (plan.shouldCompact) {
-            this.emit({ type: "compaction.started", sessionId });
-            const summary = await summarizeEntries(
-              plan.entriesToCompact,
-              resolved.model,
-              this.registry,
-            );
-            await this.store.appendLog(sessionId, {
-              type: "compaction",
-              summary,
-              compactedUpToId: plan.entriesToCompact[plan.entriesToCompact.length - 1]!.id,
-              compactedCount: plan.entriesToCompact.length,
-            });
-            this.emit({
-              type: "compaction.finished",
-              sessionId,
-              compactedEntries: plan.entriesToCompact.length,
-              summaryPreview: summary.slice(0, 200),
-            });
-          }
+          await this.compactor.autoCompact(sessionId, resolved.model);
         }
 
         const logEntries = await this.store.readLog(sessionId, opts.subagentId);
@@ -2986,8 +2954,12 @@ export class SessionEngine {
               await this.store.appendLog(sessionId, { type: "tool_state", tool: ext.info }, opts.subagentId);
               this.emit({ type: "tool.finished", sessionId, tool: ext.info, subagentId: opts.subagentId });
             }
+          } else if (chunk.type === "compaction") {
+            // The vendor agent compacted its own context mid-turn: mark it in the transcript.
+            if (!opts.subagentId) await this.compactor.recordVendor(sessionId, resolved.model, chunk).catch(() => {});
           } else if (chunk.type === "usage") {
             lastCacheStats = chunk.cacheStats;
+            if (chunk.contextTokens) lastContext = { tokens: chunk.contextTokens, window: chunk.contextWindow };
             const iterTokens =
               (chunk.cacheStats.inputTokens ?? 0) +
               (chunk.cacheStats.outputTokens ?? 0) +
@@ -3055,6 +3027,7 @@ export class SessionEngine {
             thinking: assistantThinking || undefined,
             toolCalls: completedToolCalls.length > 0 ? completedToolCalls : undefined,
             usage: lastCacheStats,
+            context: lastContext,
           },
           opts.subagentId,
         );
@@ -3265,6 +3238,7 @@ export class SessionEngine {
             session: this.enrichSummary(this.store.toSummary(latestMeta, 0, 0), false),
           });
         }
+        await this.compactor.emitUsage(sessionId, resolved.model);
       }
 
       this.emit({

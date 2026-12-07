@@ -1,6 +1,7 @@
 import type { AgentRole } from "@teacode/protocol";
 import type { SessionLogEntry } from "../storage/session-store.ts";
 import type { CanonicalMessage, ToolDefinition, ToolResultMedia } from "../models/types.ts";
+import { activeContext } from "./active-context.ts";
 import { LICENSING_SYSTEM_PROMPT, RESEARCHER_SYSTEM_PROMPT, STATIC_SYSTEM_PROMPT } from "./system-prompt.ts";
 
 /**
@@ -78,17 +79,9 @@ export function buildMessagesFromLog(
   systemPrompt: string;
   messages: CanonicalMessage[];
 } {
-  // Find latest compaction entry
-  let startIdx = 0;
-  let compactionSummary: string | null = null;
-  for (let i = entries.length - 1; i >= 0; i--) {
-    const e = entries[i]!;
-    if (e.type === "compaction") {
-      compactionSummary = e.summary;
-      startIdx = i + 1;
-      break;
-    }
-  }
+  // The latest compaction's summary, then what it didn't fold in.
+  const active = activeContext(entries);
+  const compactionSummary = active.summary?.summary ?? null;
 
   const messages: CanonicalMessage[] = [];
   // Attachments of a message read mid-turn live on its original user entry.
@@ -109,8 +102,7 @@ export function buildMessagesFromLog(
     });
   }
 
-  for (let i = startIdx; i < entries.length; i++) {
-    const e = entries[i]!;
+  for (const e of active.entries) {
     // A message sent while the agent was busy enters the context where it was
     // read (its `read` entry), not where it was sent; unread ones not at all.
     const userText =

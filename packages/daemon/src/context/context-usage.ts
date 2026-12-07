@@ -1,0 +1,214 @@
+import type { ContextCategoryKey, ContextUsage, ModelInfo } from "@teacode/protocol";
+import type { SessionLogEntry } from "../storage/session-store.ts";
+import type { ToolDefinition } from "../models/types.ts";
+import { activeContext, latestBoundaryIndex } from "./active-context.ts";
+import { autoCompactPolicy } from "./auto-compact.ts";
+import { estimateEntryTokens } from "./compaction.ts";
+
+/** What one image costs a vision model, roughly (Anthropic: ~1.6k for a 1092px square). */
+const IMAGE_TOKENS = 1_600;
+
+const tok = (chars: number) => Math.ceil(chars / 4);
+
+export const CONTEXT_LABELS: Record<ContextCategoryKey, string> = {
+  system: "System prompt",
+  tools: "Tools",
+  skills: "Skills, MCP & notes",
+  user: "Your messages",
+  assistant: "Replies",
+  thinking: "Thinking",
+  toolResults: "Tool results",
+  attachments: "Images & files",
+  summary: "Compaction summary",
+  other: "Agent's own prompt & tools",
+};
+
+/** Where an assistant reply says how big the context was after it. */
+function measuredTokens(e: SessionLogEntry, vendor: boolean): { tokens: number; window?: number } | null {
+  if (e.type === "compaction") return e.tokensAfter ? { tokens: e.tokensAfter } : null;
+  if (e.type !== "assistant") return null;
+  if (e.context && e.context.tokens > 0) return e.context;
+  // Vendor agents report a whole turn's spend here, not the context's size.
+  if (vendor || !e.usage) return null;
+  const u = e.usage;
+  const tokens = (u.inputTokens ?? 0) + (u.cacheReadTokens ?? 0) + (u.cacheWriteTokens ?? 0) + (u.outputTokens ?? 0);
+  return tokens > 0 ? { tokens } : null;
+}
+
+/**
+ * The entries in the agent's context now. For teacode's loop: the latest
+ * summary and what followed (see activeContext). For a vendor agent, which
+ * keeps its own history: everything since its last compaction of any kind.
+ */
+function contextEntries(entries: readonly SessionLogEntry[], vendor: boolean): SessionLogEntry[] {
+  if (!vendor) {
+    const { summary, entries: rest } = activeContext(entries);
+    return summary ? [summary, ...rest] : rest;
+  }
+  let from = 0;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (entries[i]!.type === "compaction") {
+      from = i;
+      break;
+    }
+  }
+  return entries.slice(from);
+}
+
+export interface ContextSize {
+  tokens: number;
+  window?: number;
+  source: "provider" | "estimate";
+}
+
+/**
+ * The context's size now: the provider's last measurement plus an estimate
+ * of what was added since, or the estimate alone when nothing was measured.
+ */
+export function currentContextSize(entries: readonly SessionLogEntry[], vendor = false): ContextSize {
+  const active = contextEntries(entries, vendor);
+  // Replies kept verbatim through a compaction were measured before it, at the old size.
+  const boundary = vendor ? -1 : latestBoundaryIndex(entries);
+  const stale = new Set(boundary >= 0 ? entries.slice(0, boundary).map((e) => e.id) : []);
+  for (let i = active.length - 1; i >= 0; i--) {
+    if (stale.has(active[i]!.id)) break;
+    const m = measuredTokens(active[i]!, vendor);
+    if (!m) continue;
+    const after = active.slice(i + 1).reduce((n, e) => n + estimateEntryTokens(e), 0);
+    return { tokens: m.tokens + after, window: m.window, source: "provider" };
+  }
+  return { tokens: active.reduce((n, e) => n + estimateEntryTokens(e), 0), source: "estimate" };
+}
+
+/** `tc read src/a.ts` → "tc read"; `rg foo` → "rg"; other tools by name. */
+function toolKey(name: string, command: unknown): string {
+  if (name !== "bash" || typeof command !== "string") return name;
+  const words = command.trim().split(/\s+/);
+  const first = (words[0] ?? "bash").replace(/^.*[\\/]/, "");
+  if ((first === "tc" || first === "teacode") && words[1]) return `tc ${words[1]}`;
+  return first || "bash";
+}
+
+export interface ContextUsageInput {
+  sessionId: string;
+  entries: readonly SessionLogEntry[];
+  model: Pick<ModelInfo, "provider" | "id" | "displayName" | "contextWindow" | "maxOutputTokens"> | null;
+  /** The agent keeps its own context (Claude Code, Codex, ACP). */
+  vendor: boolean;
+  /** teacode's own loop: what it sends ahead of the messages. */
+  systemPrompt?: string;
+  tools?: ToolDefinition[];
+}
+
+/**
+ * What fills a session's context, by kind. Every figure starts as characters
+ * / 4; when the provider measured the context, they're scaled to match its
+ * total. Vendor agents' own prompt and tools are invisible to teacode: what
+ * the measurement leaves over goes to "other", and the split is approximate.
+ */
+export function computeContextUsage(input: ContextUsageInput): ContextUsage {
+  const { entries, vendor } = input;
+  const active = contextEntries(entries, vendor);
+  const cats = new Map<ContextCategoryKey, number>();
+  const add = (k: ContextCategoryKey, n: number) => {
+    if (n > 0) cats.set(k, (cats.get(k) ?? 0) + n);
+  };
+  const byTool = new Map<string, number>();
+  const addTool = (k: string, n: number) => {
+    add("toolResults", n);
+    if (n > 0) byTool.set(k, (byTool.get(k) ?? 0) + n);
+  };
+
+  if (!vendor) {
+    add("system", tok(input.systemPrompt?.length ?? 0));
+    add("tools", tok(JSON.stringify(input.tools ?? []).length));
+  }
+
+  const callArgs = new Map<string, Record<string, unknown>>();
+  for (const e of active) {
+    if (e.type === "assistant") for (const c of e.toolCalls ?? []) callArgs.set(c.id, c.arguments);
+  }
+
+  for (const e of active) {
+    switch (e.type) {
+      case "user": {
+        if (e.delivery === "unread") break;
+        add("user", tok(e.text.length));
+        // Skills, the MCP index and other notes ride along in the agent's text.
+        if (e.agentText && e.agentText.length > e.text.length) add("skills", tok(e.agentText.length - e.text.length));
+        add("attachments", (e.attachments ?? []).filter((a) => a.kind === "image").length * IMAGE_TOKENS);
+        break;
+      }
+      case "message_state":
+        if (e.change === "read") add("user", tok(e.agentText.length));
+        break;
+      case "note":
+        add("skills", tok(e.note.length));
+        break;
+      case "assistant":
+        add("assistant", tok(e.text.length + (e.toolCalls ? JSON.stringify(e.toolCalls).length : 0)));
+        add("thinking", tok(e.thinking?.length ?? 0));
+        break;
+      case "tool_result":
+        addTool(toolKey(e.toolName, callArgs.get(e.toolCallId)?.command), tok(e.content.length));
+        add("attachments", (e.media ?? []).filter((m) => m.kind === "image").length * IMAGE_TOKENS);
+        break;
+      case "tool_state":
+        // Vendor agents' tools only show up as cards; teacode's own have tool_results.
+        if (vendor && e.tool.status !== "running") {
+          addTool(e.tool.tool, tok((e.tool.command?.length ?? 0) + (e.tool.diff?.length ?? 0)) + 12);
+        }
+        break;
+      case "compaction":
+        add("summary", tok(e.summary.length));
+        break;
+    }
+  }
+
+  const estimated = [...cats.values()].reduce((a, b) => a + b, 0);
+  const measured = currentContextSize(entries, vendor);
+  const window = measured.window ?? input.model?.contextWindow ?? 128_000;
+  let used = estimated;
+  let scale = 1;
+  if (measured.source === "provider") {
+    used = measured.tokens;
+    if (vendor && used > estimated) add("other", used - estimated);
+    else if (estimated > 0) scale = used / estimated;
+  }
+
+  const order: ContextCategoryKey[] = [
+    "system",
+    "tools",
+    "other",
+    "skills",
+    "summary",
+    "user",
+    "assistant",
+    "thinking",
+    "toolResults",
+    "attachments",
+  ];
+  const categories = order
+    .filter((k) => (cats.get(k) ?? 0) > 0)
+    .map((k) => ({ key: k, label: CONTEXT_LABELS[k], tokens: Math.round((cats.get(k) ?? 0) * (k === "other" ? 1 : scale)) }));
+  const topTools = [...byTool.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 4)
+    .map(([name, n]) => ({ name, tokens: Math.round(n * scale) }));
+
+  const policy = input.model ? autoCompactPolicy(input.model, measured.window) : null;
+  return {
+    sessionId: input.sessionId,
+    model: input.model ? `${input.model.provider}/${input.model.id}` : undefined,
+    agent: input.model?.displayName,
+    contextWindow: window,
+    usedTokens: Math.round(used),
+    autoCompactAt: policy ? Math.min(policy.threshold, window) : null,
+    source: measured.source,
+    approximate: vendor,
+    vendor,
+    categories,
+    topTools,
+    updatedAt: new Date().toISOString(),
+  };
+}

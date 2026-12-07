@@ -365,6 +365,7 @@ export const DEMO_SESSIONS: SessionSummary[] = [
 
 export const DEMO_ACTIVE_SESSION: SessionDetail = {
   ...DEMO_SESSIONS[0]!,
+  compactions: [],
   messages: [
     {
       id: "m-demo-1",

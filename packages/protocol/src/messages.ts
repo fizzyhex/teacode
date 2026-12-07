@@ -666,7 +666,68 @@ export const BrowserTabInfoSchema = z.object({
 });
 export type BrowserTabInfo = z.infer<typeof BrowserTabInfoSchema>;
 
+/**
+ * A point where a session's context was compacted: the transcript draws a
+ * divider there. `source` "vendor" is a vendor agent's own compaction
+ * (Claude Code, Codex), whose summary teacode may not have.
+ */
+export const CompactionInfoSchema = z.object({
+  id: z.string(),
+  timestamp: z.string(),
+  trigger: z.enum(["manual", "auto"]).default("auto"),
+  source: z.enum(["teacode", "vendor"]).default("teacode"),
+  /** Who compacted, for vendor compactions ("Claude Code"). */
+  agent: z.string().optional(),
+  /** Messages (log entries) folded into the summary; 0 when the agent didn't say. */
+  compactedCount: z.number(),
+  tokensBefore: z.number().optional(),
+  tokensAfter: z.number().optional(),
+  summary: z.string().default(""),
+  instructions: z.string().optional(),
+});
+export type CompactionInfo = z.infer<typeof CompactionInfoSchema>;
+
+export const ContextCategoryKeySchema = z.enum([
+  "system",
+  "tools",
+  "skills",
+  "user",
+  "assistant",
+  "thinking",
+  "toolResults",
+  "attachments",
+  "summary",
+  "other",
+]);
+export type ContextCategoryKey = z.infer<typeof ContextCategoryKeySchema>;
+
+/** How full a session's context is, and what fills it (`context.usage`, `context.updated`). */
+export const ContextUsageSchema = z.object({
+  sessionId: z.string(),
+  /** `provider/id` of the model the figures are for. */
+  model: z.string().optional(),
+  /** Display name of that model or agent. */
+  agent: z.string().optional(),
+  contextWindow: z.number(),
+  usedTokens: z.number(),
+  /** Tokens at which the context compacts on its own (teacode's or the agent's); null if unknown or off. */
+  autoCompactAt: z.number().nullable(),
+  /** "provider": scaled to the provider's last reported usage; "estimate": characters / 4. */
+  source: z.enum(["provider", "estimate"]),
+  /** Vendor agents: teacode can't see their system prompt or tools, so the split is a guess. */
+  approximate: z.boolean().default(false),
+  /** The agent manages its own context (Claude Code, Codex, ACP agents). */
+  vendor: z.boolean().default(false),
+  categories: z.array(z.object({ key: ContextCategoryKeySchema, label: z.string(), tokens: z.number() })),
+  /** Tool results by tool (or command), largest first. */
+  topTools: z.array(z.object({ name: z.string(), tokens: z.number() })).default([]),
+  updatedAt: z.string(),
+});
+export type ContextUsage = z.infer<typeof ContextUsageSchema>;
+
 export const SessionDetailSchema = SessionSummarySchema.extend({
+  /** Where the main session's context was compacted. */
+  compactions: z.array(CompactionInfoSchema).default([]),
   messages: z.array(UserMessageSchema),
   sections: z.array(ChatSectionSchema),
   tools: z.array(ToolRunInfoSchema),
@@ -932,7 +993,23 @@ export const WireStreamChunkSchema = z.discriminatedUnion("type", [
     removedLines: z.number().optional(),
     detail: z.string().optional(),
   }),
-  z.object({ type: z.literal("usage"), cacheStats: CacheStatsSchema, usageLimits: z.array(UsageLimitSchema).optional() }),
+  z.object({
+    type: z.literal("usage"),
+    cacheStats: CacheStatsSchema,
+    usageLimits: z.array(UsageLimitSchema).optional(),
+    /** Tokens in the model's context after its last call (when the transport knows). */
+    contextTokens: z.number().optional(),
+    /** The context window the provider reported for the call. */
+    contextWindow: z.number().optional(),
+  }),
+  /** A vendor agent compacted its own context (Claude Code compact_boundary, Codex contextCompaction). */
+  z.object({
+    type: z.literal("compaction"),
+    trigger: z.enum(["manual", "auto"]),
+    preTokens: z.number().optional(),
+    postTokens: z.number().optional(),
+    summary: z.string().optional(),
+  }),
   z.object({ type: z.literal("done"), stopReason: z.string().optional() }),
   z.object({ type: z.literal("error"), message: z.string() }),
 ]);
@@ -1353,6 +1430,9 @@ export const RpcMethods = {
     sessionId: SessionRefSchema,
     instructions: z.string().optional(),
   }),
+  "context.usage": z.object({
+    sessionId: SessionRefSchema,
+  }),
   "browser.opened": z.object({
     sessionId: SafeIdSchema,
     browser: BrowserTabInfoSchema,
@@ -1524,6 +1604,7 @@ export const SESSION_REF_PARAMS = {
   "section.toggleCheckbox": "sessionId",
   "files.search": "sessionId",
   "compaction.run": "sessionId",
+  "context.usage": "sessionId",
   "macros.list": "sessionId",
   "skills.setEnabled": "sessionId",
 } as const satisfies Partial<Record<RpcMethodName, "id" | "sessionId">>;
@@ -1748,12 +1829,24 @@ export const DaemonEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("compaction.started"),
     sessionId: z.string(),
+    startedAt: z.string().optional(),
+    trigger: z.enum(["manual", "auto"]).optional(),
   }),
   z.object({
     type: z.literal("compaction.finished"),
     sessionId: z.string(),
     compactedEntries: z.number(),
     summaryPreview: z.string(),
+    /** The divider to draw (absent when nothing was compacted). */
+    compaction: CompactionInfoSchema.optional(),
+    /** Why nothing was compacted, or how it was done, when that's worth saying. */
+    note: z.string().optional(),
+  }),
+  /** A session's context usage changed (after a turn or a compaction). */
+  z.object({
+    type: z.literal("context.updated"),
+    sessionId: z.string(),
+    usage: ContextUsageSchema,
   }),
   z.object({
     type: z.literal("note.injected"),

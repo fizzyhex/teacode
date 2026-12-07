@@ -26,6 +26,17 @@ function result(): void {
 
 function onUser(text: string): void {
   send({ type: "system", subtype: "init", cwd: process.cwd() });
+  if (text.startsWith("/compact")) {
+    // Claude Code's own /compact: a boundary, the summary it continues from, a result.
+    send({ type: "system", subtype: "compact_boundary", compact_metadata: { trigger: "manual", pre_tokens: 48_000 } });
+    send({
+      type: "user",
+      isCompactSummary: true,
+      message: { role: "user", content: `This session is being continued from a previous conversation. Asked: ${text}` },
+    });
+    result();
+    return;
+  }
   if (text.includes("RUN_TOOL")) {
     waitingTool = "tu1";
     send({
@@ -36,7 +47,18 @@ function onUser(text: string): void {
   }
   const report = { cwd: process.cwd(), resume: resume ?? null, pid: process.pid, seeded: text.includes("<prior_conversation>") };
   send({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: JSON.stringify(report) } } });
-  result();
+  send({
+    type: "assistant",
+    message: { role: "assistant", content: [{ type: "text", text: "ok" }], usage: { input_tokens: 10, cache_read_input_tokens: 30_000, cache_creation_input_tokens: 2_000, output_tokens: 90 } },
+  });
+  send({
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    stop_reason: "end_turn",
+    usage: { input_tokens: 99, output_tokens: 99 },
+    modelUsage: { "claude-mock": { contextWindow: 200_000 } },
+  });
 }
 
 rl();

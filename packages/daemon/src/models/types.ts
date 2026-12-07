@@ -80,7 +80,17 @@ export type StreamChunk =
       /** Short status text shown on the card, e.g. a line range. */
       detail?: string;
     }
-  | { type: "usage"; cacheStats: CacheStats; usageLimits?: UsageLimit[] }
+  | {
+      type: "usage";
+      cacheStats: CacheStats;
+      usageLimits?: UsageLimit[];
+      /** Tokens in the model's context after its last call (when the transport knows). */
+      contextTokens?: number;
+      /** The context window the provider reported for the call. */
+      contextWindow?: number;
+    }
+  /** A vendor agent compacted its own context. */
+  | { type: "compaction"; trigger: "manual" | "auto"; preTokens?: number; postTokens?: number; summary?: string }
   | { type: "done"; stopReason?: string }
   | { type: "error"; message: string };
 
@@ -127,4 +137,11 @@ export interface ModelProviderAdapter {
    * it can't (the caller keeps it for the next turn).
    */
   inject?(req: SteerRequest): Promise<boolean>;
+  /**
+   * Run the agent's own compaction on the conversation for `req.sessionKey`
+   * (Claude Code `/compact`, Codex `thread/compact/start`). Streams like a
+   * turn; a `compaction` chunk says it happened. `instructions` are passed on
+   * when the agent accepts them.
+   */
+  compact?(req: StreamRequest, instructions?: string): AsyncIterable<StreamChunk>;
 }

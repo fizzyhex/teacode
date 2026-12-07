@@ -137,6 +137,7 @@ describe("session state reducer", () => {
   function makeSession(): SessionDetail {
     return {
       id: "sess1",
+      compactions: [],
       title: "Test session",
       createdAt: "2026-12-06T10:00:00.000Z",
       updatedAt: "2026-12-06T10:00:00.000Z",

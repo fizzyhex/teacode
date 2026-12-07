@@ -297,6 +297,48 @@ interface TurnSink {
   limits: UsageLimit[];
   /** Set once the turn is interrupted (stop, or a message sent now). */
   interrupted: boolean;
+  /** The context's size after the last main-thread API call. */
+  contextTokens?: number;
+  /** A compact_boundary seen, held until its summary (the next user message) arrives. */
+  compaction?: Extract<StreamChunk, { type: "compaction" }>;
+}
+
+/** Context tokens one main-thread API call used (Orca's claudeTokenUsage, output included). */
+function claudeContextTokens(usage: unknown): number | undefined {
+  if (!usage || typeof usage !== "object") return undefined;
+  const u = usage as Record<string, unknown>;
+  const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0);
+  const total = n(u.input_tokens) + n(u.cache_creation_input_tokens) + n(u.cache_read_input_tokens) + n(u.output_tokens);
+  return total > 0 ? total : undefined;
+}
+
+/** The main model's window from a result's `modelUsage` (the largest when unsure, as Orca does). */
+function claudeResultWindow(result: Record<string, unknown>, model: string): number | undefined {
+  const mu = result.modelUsage;
+  if (!mu || typeof mu !== "object") return undefined;
+  let best: number | undefined;
+  let named: number | undefined;
+  const base = model.replace(/\[1m\]$/i, "");
+  for (const [key, v] of Object.entries(mu as Record<string, unknown>)) {
+    const w = (v as { contextWindow?: unknown } | null)?.contextWindow;
+    if (typeof w !== "number" || w <= 0) continue;
+    if (best === undefined || w > best) best = w;
+    if (base !== "default" && key.startsWith(base)) named = Math.max(named ?? 0, w);
+  }
+  return named ?? best;
+}
+
+/** Claude Code's post-compaction summary, sent back as a user message. */
+function compactSummaryText(msg: Record<string, unknown>): string | null {
+  const content = (msg.message as { content?: unknown } | undefined)?.content;
+  const text =
+    typeof content === "string"
+      ? content
+      : Array.isArray(content)
+        ? content.map((b) => (b && typeof b === "object" && typeof (b as { text?: unknown }).text === "string" ? (b as { text: string }).text : "")).join("")
+        : "";
+  if (msg.isCompactSummary === true || /^This session is being continued from a previous conversation/.test(text)) return text;
+  return null;
 }
 
 /**
@@ -453,6 +495,28 @@ class ClaudeCodeSession {
     // Subagent (Task) output stays inside its tool card.
     if (msg.parent_tool_use_id) return;
 
+    if (type === "system" && msg.subtype === "compact_boundary") {
+      const meta = (msg.compact_metadata ?? {}) as { trigger?: string; pre_tokens?: number; post_tokens?: number };
+      this.flushCompaction(turn);
+      turn.compaction = {
+        type: "compaction",
+        trigger: meta.trigger === "manual" ? "manual" : "auto",
+        preTokens: typeof meta.pre_tokens === "number" ? meta.pre_tokens : undefined,
+        postTokens: typeof meta.post_tokens === "number" ? meta.post_tokens : undefined,
+      };
+      turn.contextTokens = undefined;
+      return;
+    }
+    if (turn.compaction) {
+      const summary = type === "user" ? compactSummaryText(msg) : null;
+      if (summary !== null) {
+        turn.compaction.summary = summary;
+        this.flushCompaction(turn);
+        return;
+      }
+      if (type === "assistant" || type === "stream_event") this.flushCompaction(turn);
+    }
+
     if (type === "stream_event") {
       const ev = msg.event as { type?: string; delta?: { type?: string; text?: string; thinking?: string } } | undefined;
       if (ev?.type === "content_block_delta") {
@@ -460,6 +524,8 @@ class ClaudeCodeSession {
         else if (ev.delta?.type === "thinking_delta" && ev.delta.thinking) turn.queue.push({ type: "thinking_delta", delta: ev.delta.thinking });
       }
     } else if (type === "assistant") {
+      const tokens = claudeContextTokens((msg.message as { usage?: unknown })?.usage);
+      if (tokens) turn.contextTokens = tokens;
       const content = ((msg.message as { content?: unknown })?.content ?? []) as Array<Record<string, unknown>>;
       for (const block of content) {
         if (block?.type !== "tool_use") continue;
@@ -514,7 +580,14 @@ class ClaudeCodeSession {
     });
   }
 
+  private flushCompaction(turn: TurnSink): void {
+    if (!turn.compaction) return;
+    turn.queue.push(turn.compaction);
+    turn.compaction = undefined;
+  }
+
   private finishTurn(turn: TurnSink, result: Record<string, unknown>): void {
+    this.flushCompaction(turn);
     for (const [id, card] of turn.tools) {
       if (card.status === "running") {
         card.status = turn.interrupted ? "interrupted" : "completed";
@@ -536,6 +609,8 @@ class ClaudeCodeSession {
         cacheHitRate: totalIn > 0 ? cacheReadTokens / totalIn : 0,
       },
       usageLimits: turn.limits.length > 0 ? turn.limits : undefined,
+      contextTokens: turn.contextTokens,
+      contextWindow: claudeResultWindow(result, this.model),
     });
     const subtype = String(result.subtype ?? "success");
     if (result.is_error && subtype !== "success") {
@@ -666,7 +741,30 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
     }
   }
 
-  private startTurn(req: StreamRequest, queue: ChunkQueue, images: Array<Record<string, unknown>> = []): void {
+  /**
+   * Claude Code's own `/compact`, sent as the next user message in its
+   * stream-json input (the way a terminal user would type it). It answers
+   * with a `compact_boundary` and the summary it continues from.
+   */
+  async *compact(req: StreamRequest, instructions?: string): AsyncIterable<StreamChunk> {
+    const key = `${req.sessionKey ?? "default"}:${req.role ?? "default"}`;
+    const live = this.sessions.get(key);
+    if (!live?.proc.isAlive && !this.bindings.get(key, this.spec.id)) {
+      yield { type: "error", message: "Claude Code has no conversation to compact yet." };
+      return;
+    }
+    const queue = new ChunkQueue();
+    const text = instructions?.trim() ? `/compact ${instructions.trim()}` : "/compact";
+    try {
+      this.startTurn(req, queue, [], text);
+    } catch (err) {
+      yield { type: "error", message: err instanceof Error ? err.message : String(err) };
+      return;
+    }
+    yield* queue.drain();
+  }
+
+  private startTurn(req: StreamRequest, queue: ChunkQueue, images: Array<Record<string, unknown>> = [], text?: string): void {
     const key = `${req.sessionKey ?? "default"}:${req.role ?? "default"}`;
     const cwd = resolveCwd(req.cwd);
     const effort = req.model.supportsReasoning && req.reasoning !== "none" ? req.reasoning : undefined;
@@ -733,7 +831,7 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
       req.signal?.removeEventListener("abort", onAbort);
       this.permissions.cancelSession(req.sessionId ?? "", req.subagentId);
     });
-    active.runTurn(req, queue, promptForTurn(req.messages, { fresh }), images);
+    active.runTurn(req, queue, text ?? promptForTurn(req.messages, { fresh }), images);
   }
 
   shutdown(): void {
