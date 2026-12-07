@@ -19,6 +19,27 @@ Install JavaScript/TypeScript workspace dependencies:
 bun install
 ```
 
+## All-in-one (Daemon + PWA + UI)
+
+Build, start, and stop the daemon, PWA, and desktop UI together:
+
+```sh
+# Build PWA + desktop UI (debug or release)
+bun run stack build
+bun run stack build --release
+
+# Build, start daemon, wait for /health, and launch UI
+bun run stack start
+bun run stack start --release
+bun run stack start --no-build --foreground
+
+# Check status, inspect logs, restart, or stop everything
+bun run stack status
+bun run stack logs
+bun run stack restart --release
+bun run stack stop
+```
+
 ## Daemon
 
 The daemon runs the session engine and WebSocket RPC server (`packages/daemon`).

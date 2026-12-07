@@ -157,6 +157,22 @@ export class AccessStore {
     return device;
   }
 
+  /** Replace a paired device's token in-place (used when transferring a browser session to a PWA). */
+  rotateDeviceToken(
+    id: string,
+    opts?: { name?: string; kind?: ClientKind },
+  ): { device: StoredDevice; token: string } | null {
+    const device = this.getDevice(id);
+    if (!device) return null;
+    const token = newToken();
+    device.tokenHash = hashToken(token);
+    if (opts?.name) device.name = opts.name;
+    if (opts?.kind) device.kind = opts.kind;
+    device.lastSeenAt = this.nowIso();
+    this.save();
+    return { device, token };
+  }
+
   touchDevice(id: string): void {
     const device = this.getDevice(id);
     if (!device) return;

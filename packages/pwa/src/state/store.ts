@@ -1,5 +1,11 @@
 import { batch, computed, signal } from "@preact/signals";
-import { detectClientKind } from "../lib/format.ts";
+import { defaultDeviceName, detectClientKind, isStandalonePwa } from "../lib/format.ts";
+import {
+  clearInstallHandoff,
+  initInstallListeners,
+  installTipRequested,
+  prepareInstallHandoff,
+} from "../lib/install.ts";
 import { clearMediaCache } from "../lib/media.ts";
 import type {
   AccessLevel,
@@ -27,10 +33,14 @@ import {
 } from "../lib/push.ts";
 import {
   clearHash,
+  consumeHandoffParam,
+  consumeInstallTipParam,
   formatSessionHash,
   navigateToHash,
   parseHashRoute,
+  probeDaemonReachability,
   type HashRoute,
+  type ReachabilityState,
 } from "../lib/routing.ts";
 import { DaemonRpcClient, RpcError, type ConnectionStatus } from "../lib/rpc.ts";
 import {
@@ -56,6 +66,9 @@ export const principal = signal<Principal | null>(null);
 export const hostName = signal<string>("");
 export const authError = signal<string | null>(null);
 export const revokedReason = signal<string | null>(null);
+export const hostUnreachable = signal<boolean>(false);
+export const reachabilityState = signal<ReachabilityState>("unknown");
+export const handoffInProgress = signal<boolean>(false);
 /**
  * A guest's visit ended: they left (and may rejoin with the same link) or the
  * owner ended the invite. Guests never see the owner's pairing screen.
@@ -83,6 +96,37 @@ export const toastMessage = signal<string | null>(null);
 
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 let subscribedSessionId: string | null = null;
+let connectGraceTimer: ReturnType<typeof setTimeout> | null = null;
+let probingReachability = false;
+let networkListenersBound = false;
+
+function clearConnectGraceTimer(): void {
+  if (connectGraceTimer) {
+    clearTimeout(connectGraceTimer);
+    connectGraceTimer = null;
+  }
+}
+
+function armConnectGraceTimer(): void {
+  clearConnectGraceTimer();
+  connectGraceTimer = setTimeout(() => {
+    connectGraceTimer = null;
+    if (!principal.value && storedAuth.value) {
+      hostUnreachable.value = true;
+      void refreshReachability();
+    }
+  }, 5000);
+}
+
+async function refreshReachability(): Promise<void> {
+  if (probingReachability) return;
+  probingReachability = true;
+  try {
+    reachabilityState.value = await probeDaemonReachability();
+  } finally {
+    probingReachability = false;
+  }
+}
 
 export function showToast(msg: string): void {
   toastMessage.value = msg;
@@ -172,11 +216,14 @@ export const rpc = new DaemonRpcClient({
     connectionStatus.value = status;
   },
   onAuthenticated(hello: AuthHelloResult) {
+    clearConnectGraceTimer();
     batch(() => {
       principal.value = hello.principal;
       hostName.value = hello.host;
       authError.value = null;
       revokedReason.value = null;
+      hostUnreachable.value = false;
+      reachabilityState.value = "reachable";
     });
     void onAfterAuthenticated(hello);
   },
@@ -184,6 +231,7 @@ export const rpc = new DaemonRpcClient({
     handleDaemonEvent(event);
   },
   onAuthFailure(reason: string) {
+    clearConnectGraceTimer();
     // A guest whose link stopped working lands on the "invite has ended" card, not on pairing.
     const guest = storedAuth.value?.mode === "guest" && route.value.kind !== "invite";
     if (guest) {
@@ -194,7 +242,15 @@ export const rpc = new DaemonRpcClient({
       if (guest) guestEnded.value = { title: activeSession.value?.title ?? "", reason, rejoinToken: null };
       authError.value = reason;
       principal.value = null;
+      hostUnreachable.value = false;
     });
+  },
+  onConnectAttemptFailed() {
+    if (!principal.value && storedAuth.value) {
+      clearConnectGraceTimer();
+      hostUnreachable.value = true;
+      void refreshReachability();
+    }
   },
 });
 
@@ -222,6 +278,7 @@ async function onAfterAuthenticated(hello: AuthHelloResult): Promise<void> {
   }
 
   // Owner: load sessions list and open routed session if any
+  void prepareInstallHandoff(rpc);
   await loadSessions();
   const r = route.value;
   if (r.kind === "session") {
@@ -241,6 +298,7 @@ function handleDaemonEvent(event: DaemonEvent): void {
     const title = activeSession.value?.title ?? "";
     clearStoredAuth();
     clearMediaCache();
+    clearInstallHandoff();
     batch(() => {
       if (wasGuest) guestEnded.value = { title, reason: msg, rejoinToken: null };
       storedAuth.value = null;
@@ -298,17 +356,53 @@ function handleDaemonEvent(event: DaemonEvent): void {
 // ---------------------------------------------------------------------------
 
 export function initStore(): void {
+  initInstallListeners();
+
+  if (consumeInstallTipParam()) {
+    installTipRequested.value = true;
+  }
+
   const initialRoute = parseHashRoute(window.location.hash);
   route.value = initialRoute;
 
   const saved = loadStoredAuth();
   storedAuth.value = saved;
 
+  // Only consume/strip `?handoff=` when we're going to redeem it (!saved) or when
+  // already running inside the installed standalone PWA. In a regular Safari tab
+  // with `saved` auth, keep `?handoff=` in the URL so Share -> Add to Home Screen
+  // bookmarks the handoff URL.
+  const handoffToken = !saved || isStandalonePwa() ? consumeHandoffParam() : null;
+
   window.addEventListener("hashchange", () => {
     const nextRoute = parseHashRoute(window.location.hash);
     route.value = nextRoute;
     handleRouteChange(nextRoute);
   });
+
+  if (!networkListenersBound && typeof window !== "undefined") {
+    networkListenersBound = true;
+    window.addEventListener("online", () => {
+      if (storedAuth.value && !principal.value) {
+        retryConnection();
+      }
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState !== "visible") return;
+      if (principal.value?.kind === "owner") {
+        void prepareInstallHandoff(rpc);
+      } else if (storedAuth.value && !principal.value) {
+        retryConnection();
+      }
+    });
+  }
+
+  // If launched from a dynamic manifest `start_url` (?handoff=...) without stored auth,
+  // redeem the one-time transfer token automatically so the user never has to re-pair.
+  if (handoffToken && !saved) {
+    void completeHandoff(handoffToken);
+    return;
+  }
 
   if (initialRoute.kind === "pair") {
     // Pairing view handles auth.pair
@@ -318,11 +412,13 @@ export function initStore(): void {
   if (initialRoute.kind === "invite") {
     // If we already saved this exact invite token and a guest name, connect straight away.
     if (saved && saved.mode === "guest" && saved.token === initialRoute.token) {
+      armConnectGraceTimer();
       rpc.connectWithToken(saved.token, saved.name, saved.kind);
       return;
     }
     const existingName = loadGuestName();
     if (existingName && saved && saved.token === initialRoute.token) {
+      armConnectGraceTimer();
       rpc.connectWithToken(saved.token, existingName, detectClientKind());
       return;
     }
@@ -331,8 +427,46 @@ export function initStore(): void {
   }
 
   if (saved) {
+    armConnectGraceTimer();
     rpc.connectWithToken(saved.token, saved.name, saved.kind);
   }
+}
+
+async function completeHandoff(token: string): Promise<void> {
+  handoffInProgress.value = true;
+  authError.value = null;
+  revokedReason.value = null;
+  try {
+    const kind = detectClientKind();
+    const res = await rpc.redeemHandoff(token, defaultDeviceName(), kind);
+    const auth: StoredAuth = {
+      token: res.token,
+      deviceId: res.deviceId,
+      name: res.name,
+      kind,
+      mode: "owner",
+    };
+    saveStoredAuth(auth);
+    storedAuth.value = auth;
+    route.value = { kind: "home" };
+    armConnectGraceTimer();
+    rpc.connectWithToken(auth.token, auth.name, auth.kind);
+  } catch (err) {
+    authError.value =
+      err instanceof Error
+        ? err.message
+        : "Could not transfer your session. Pair with a code instead.";
+  } finally {
+    handoffInProgress.value = false;
+  }
+}
+
+export function retryConnection(): void {
+  if (!storedAuth.value) return;
+  reachabilityState.value = "unknown";
+  armConnectGraceTimer();
+  rpc.retryNow();
+  void refreshReachability();
 }
 
 function handleRouteChange(nextRoute: HashRoute): void {
@@ -400,9 +534,11 @@ export function signOut(): void {
     auth?.mode === "guest"
       ? { title: activeSession.value?.title ?? "", reason: null, rejoinToken: auth.token }
       : null;
+  clearConnectGraceTimer();
   rpc.disconnect();
   clearStoredAuth();
   clearMediaCache();
+  clearInstallHandoff();
   subscribedSessionId = null;
   batch(() => {
     guestEnded.value = leaving;
@@ -417,6 +553,8 @@ export function signOut(): void {
     toolOutputs.value = {};
     authError.value = null;
     revokedReason.value = null;
+    hostUnreachable.value = false;
+    reachabilityState.value = "unknown";
   });
   clearHash();
   route.value = { kind: "home" };

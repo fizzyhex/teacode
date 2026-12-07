@@ -30,6 +30,8 @@ const owner: MethodRule = { kind: "owner" };
 export const METHOD_RULES = {
   "auth.hello": { kind: "preauth" },
   "auth.pair": { kind: "preauth" },
+  "auth.handoff.create": owner,
+  "auth.handoff.redeem": { kind: "preauth" },
   "pair.begin": owner,
   "pair.cancel": owner,
   "devices.list": owner,

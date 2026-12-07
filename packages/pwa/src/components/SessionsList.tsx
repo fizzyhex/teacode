@@ -11,6 +11,7 @@ import {
 } from "../state/store.ts";
 import { ConnectionCup } from "./ConnectionCup.tsx";
 import { Icon } from "./Icon.tsx";
+import { InstallButton } from "./InstallButton.tsx";
 import { NotificationButton } from "./NotificationButton.tsx";
 import { useConfirmTap } from "./useConfirmTap.ts";
 
@@ -38,6 +39,7 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
         </div>
 
         <div class="header-actions">
+          <InstallButton />
           <NotificationButton />
           <button
             type="button"

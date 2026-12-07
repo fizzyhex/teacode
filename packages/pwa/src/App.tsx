@@ -1,5 +1,5 @@
 import { useEffect } from "preact/hooks";
-import { GuestEndedView, InviteView, PairView } from "./components/AuthViews.tsx";
+import { GuestEndedView, InviteView, PairView, UnreachableView } from "./components/AuthViews.tsx";
 import { Icon } from "./components/Icon.tsx";
 import { SessionView } from "./components/SessionView.tsx";
 import { SessionsList } from "./components/SessionsList.tsx";
@@ -7,6 +7,8 @@ import {
   activeSession,
   connectionStatus,
   guestEnded,
+  handoffInProgress,
+  hostUnreachable,
   initStore,
   isOwner,
   principal,
@@ -26,6 +28,17 @@ export function App() {
   const status = connectionStatus.value;
 
   const renderBody = () => {
+    if (handoffInProgress.value) {
+      return (
+        <div class="auth-screen">
+          <div class="empty-state">
+            <Icon name="teacup-fill" class="empty-mark cup-status cup-connecting" />
+            <span class="shimmer-text">Finishing setup…</span>
+          </div>
+        </div>
+      );
+    }
+
     if (r.kind === "pair") {
       return <PairView initialCode={r.code} />;
     }
@@ -47,6 +60,9 @@ export function App() {
     if (!p) {
       if (guestEnded.value && !auth) {
         return <GuestEndedView />;
+      }
+      if (auth && hostUnreachable.value) {
+        return <UnreachableView />;
       }
       if (auth && (status === "connecting" || status === "reconnecting")) {
         return (

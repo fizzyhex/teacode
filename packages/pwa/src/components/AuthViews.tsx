@@ -1,6 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
 import { defaultDeviceName, formatPairingCodeInput } from "../lib/format.ts";
-import { navigateToHash } from "../lib/routing.ts";
+import { navigateToHash, normalizeRecoveryUrl, resolveDaemonEndpoints } from "../lib/routing.ts";
 import { loadGuestName } from "../lib/storage.ts";
 import {
   authError,
@@ -8,9 +8,14 @@ import {
   completePairing,
   connectionStatus,
   guestEnded,
+  reachabilityState,
+  retryConnection,
   revokedReason,
+  signOut,
+  storedAuth,
 } from "../state/store.ts";
 import { Icon } from "./Icon.tsx";
+import { useConfirmTap } from "./useConfirmTap.ts";
 
 export function PairView({ initialCode = "" }: { initialCode?: string }) {
   const [code, setCode] = useState(formatPairingCodeInput(initialCode));
@@ -222,6 +227,139 @@ export function InviteView({ token }: { token: string }) {
             {connecting ? "Joining…" : "Join session"}
           </button>
         </form>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Shown when the PWA boots from cache (or loses its host before authenticating)
+ * and cannot reach the daemon at the installed origin.
+ */
+export function UnreachableView() {
+  const [showAddressForm, setShowAddressForm] = useState(false);
+  const [nextAddress, setNextAddress] = useState("");
+  const [addressError, setAddressError] = useState<string | null>(null);
+  const [forgetArmed, forgetTap] = useConfirmTap(signOut);
+
+  const auth = storedAuth.value;
+  const isGuest = auth?.mode === "guest";
+  const probe = reachabilityState.value;
+  const currentOrigin = resolveDaemonEndpoints().httpBase;
+  const retrying = connectionStatus.value === "connecting";
+
+  const title = isGuest ? "Can't reach shared session" : "Can't reach teacode";
+  const subtitle = isGuest
+    ? probe === "http-error"
+      ? "This shared link isn't active anymore. The owner may have stopped sharing this session."
+      : "Couldn't connect to the shared session. Check your connection, or ask the owner if sharing is still on."
+    : probe === "http-error"
+      ? "The host responded, but teacode isn't serving at this address. Check that /ts-serve is running on your desktop and that its port hasn't changed."
+      : "Check that Tailscale is connected on this device and that teacode is running on your desktop.";
+
+  const handleOpenAddress = (e: Event) => {
+    e.preventDefault();
+    const normalized = normalizeRecoveryUrl(nextAddress);
+    if (!normalized) {
+      setAddressError("Enter a valid https:// or http:// address.");
+      return;
+    }
+    setAddressError(null);
+    window.open(normalized, "_blank", "noopener,noreferrer");
+  };
+
+  return (
+    <div class="auth-screen">
+      <div class="auth-card">
+        <div class="auth-brand">
+          <Icon
+            name="teacup-fill"
+            class={`auth-mark cup-status ${retrying ? "cup-connecting" : "cup-disconnected"}`}
+          />
+          <span class="auth-brand-name">teacode</span>
+        </div>
+
+        <h1 class="auth-title">{title}</h1>
+        <p class="auth-subtitle">{subtitle}</p>
+
+        <div class="recovery-origin" title={currentOrigin}>
+          {currentOrigin}
+        </div>
+
+        <div class="recovery-actions">
+          <button
+            type="button"
+            class="btn btn-primary btn-full"
+            onClick={() => retryConnection()}
+            disabled={retrying}
+          >
+            <Icon name="arrow-clockwise" class="icon-sm" />
+            <span>{retrying ? "Checking…" : "Try again"}</span>
+          </button>
+
+          <button
+            type="button"
+            class="btn btn-secondary btn-full"
+            onClick={() => {
+              setShowAddressForm((open) => !open);
+              setAddressError(null);
+            }}
+          >
+            <span>{showAddressForm ? "Hide address recovery" : "Open a different address"}</span>
+          </button>
+        </div>
+
+        {showAddressForm && (
+          <form class="auth-form recovery-form" onSubmit={handleOpenAddress}>
+            <label class="field">
+              <span class="field-label">New teacode address</span>
+              <input
+                type="url"
+                inputMode="url"
+                class="input input-mono"
+                value={nextAddress}
+                onInput={(e) => {
+                  setNextAddress((e.target as HTMLInputElement).value);
+                  setAddressError(null);
+                }}
+                placeholder="https://my-pc.tail1234.ts.net"
+                autocapitalize="none"
+                autocorrect="off"
+                spellcheck={false}
+                required
+              />
+            </label>
+
+            <p class="recovery-hint">
+              Opens in your browser so you can sign in and add the new address to your Home Screen.
+            </p>
+
+            {addressError && (
+              <div class="alert alert-red" role="alert">
+                <Icon name="warning" />
+                <span>{addressError}</span>
+              </div>
+            )}
+
+            <button type="submit" class="btn btn-primary btn-full">
+              Open in browser
+            </button>
+          </form>
+        )}
+
+        <div class="recovery-footer">
+          <button
+            type="button"
+            class={forgetArmed ? "text-btn text-btn-danger" : "text-btn"}
+            onClick={isGuest ? signOut : forgetTap}
+          >
+            {isGuest
+              ? "Leave session"
+              : forgetArmed
+                ? "Tap again to forget this device"
+                : "Forget this device"}
+          </button>
+        </div>
       </div>
     </div>
   );

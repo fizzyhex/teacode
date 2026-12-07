@@ -1,5 +1,6 @@
 import { useRef, useState } from "preact/hooks";
-import { pushBusy, pushState, toggleNotifications } from "../state/store.ts";
+import { prepareInstallHandoff } from "../lib/install.ts";
+import { pushBusy, pushState, rpc, toggleNotifications } from "../state/store.ts";
 import { Icon } from "./Icon.tsx";
 import { useDismiss } from "./useDismiss.ts";
 
@@ -13,6 +14,9 @@ export function NotificationButton() {
 
   const handleClick = () => {
     if (state === "ios-needs-install") {
+      if (!iosTipOpen) {
+        void prepareInstallHandoff(rpc, { openTip: true });
+      }
       setIosTipOpen((open) => !open);
       return;
     }

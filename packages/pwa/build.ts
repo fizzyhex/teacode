@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { cp, mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
@@ -37,22 +38,6 @@ export async function buildPwa(): Promise<string> {
     throw new Error(`PWA app build failed:\n${details}`);
   }
 
-  const swBuild = await Bun.build({
-    entrypoints: [path.join(PWA_DIR, "src", "sw.ts")],
-    outdir: DIST_DIR,
-    target: "browser",
-    format: "esm",
-    minify: true,
-    naming: {
-      entry: "sw.js",
-    },
-  });
-
-  if (!swBuild.success) {
-    const details = swBuild.logs.map((l) => l.message).join("\n");
-    throw new Error(`PWA service worker build failed:\n${details}`);
-  }
-
   let jsAsset: string | null = null;
   let cssAsset: string | null = null;
   for (const output of appBuild.outputs) {
@@ -70,6 +55,39 @@ export async function buildPwa(): Promise<string> {
 
   for (const icon of ICON_FILES) {
     await cp(path.join(ICON_SRC_DIR, icon.src), path.join(DIST_DIR, "icons", icon.dest));
+  }
+
+  const precacheAssets = [
+    "/",
+    "/index.html",
+    jsAsset,
+    ...(cssAsset ? [cssAsset] : []),
+    ...ICON_FILES.map((i) => `/icons/${i.dest}`),
+    "/manifest.webmanifest",
+  ];
+  const buildHash = createHash("sha256")
+    .update(precacheAssets.join("|"))
+    .digest("hex")
+    .slice(0, 12);
+
+  const swBuild = await Bun.build({
+    entrypoints: [path.join(PWA_DIR, "src", "sw.ts")],
+    outdir: DIST_DIR,
+    target: "browser",
+    format: "esm",
+    minify: true,
+    define: {
+      __TEACODE_SW_CACHE__: JSON.stringify(`teacode-shell-${buildHash}`),
+      __TEACODE_SW_ASSETS__: JSON.stringify(precacheAssets),
+    },
+    naming: {
+      entry: "sw.js",
+    },
+  });
+
+  if (!swBuild.success) {
+    const details = swBuild.logs.map((l) => l.message).join("\n");
+    throw new Error(`PWA service worker build failed:\n${details}`);
   }
 
   const manifest = {

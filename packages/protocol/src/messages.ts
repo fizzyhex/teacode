@@ -589,6 +589,13 @@ export const RpcMethods = {
     code: z.string(),
     device: z.object({ name: z.string().min(1).max(64), kind: ClientKindSchema }),
   }),
+  /** Owner: create a one-time token to transfer this paired browser session into an installed PWA. */
+  "auth.handoff.create": z.object({}),
+  /** Redeem a one-time PWA install handoff token. Result: { token, deviceId, name }. */
+  "auth.handoff.redeem": z.object({
+    token: z.string().min(16).max(256),
+    device: z.object({ name: z.string().min(1).max(64), kind: ClientKindSchema }),
+  }),
   /** Owner: start pairing. Result: PairingCode. Replaces any code already showing. */
   "pair.begin": z.object({}),
   "pair.cancel": z.object({}),

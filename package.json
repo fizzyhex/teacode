@@ -9,6 +9,7 @@
     "daemon": "bun run packages/daemon/src/index.ts",
     "cli": "bun run packages/cli/src/index.ts",
     "build:pwa": "bun run packages/pwa/build.ts",
+    "stack": "bun run scripts/stack.ts",
     "test": "bun test",
     "typecheck": "tsc --noEmit"
   },

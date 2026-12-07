@@ -32,6 +32,7 @@ export interface RpcClientHandlers {
   onAuthenticated: (hello: AuthHelloResult) => void;
   onEvent: (event: DaemonEvent) => void;
   onAuthFailure: (reason: string) => void;
+  onConnectAttemptFailed?: (attempt: number) => void;
 }
 
 export class DaemonRpcClient {
@@ -123,6 +124,103 @@ export class DaemonRpcClient {
         }
       };
     });
+  }
+
+  async redeemHandoff(
+    token: string,
+    name: string,
+    kind: ClientKind,
+  ): Promise<{ token: string; deviceId: string; name: string }> {
+    const { wsUrl } = resolveDaemonEndpoints();
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(wsUrl);
+      const reqId = 1;
+      let settled = false;
+
+      const finish = (
+        err: Error | null,
+        value?: { token: string; deviceId: string; name: string },
+      ) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+        if (err) reject(err);
+        else if (value) resolve(value);
+      };
+
+      const timeout = setTimeout(() => {
+        finish(new Error("Transfer timed out. Pair this device with a code instead."));
+      }, 15_000);
+
+      ws.onopen = () => {
+        ws.send(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: reqId,
+            method: "auth.handoff.redeem",
+            params: { token, device: { name, kind } },
+          }),
+        );
+      };
+
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(String(ev.data)) as RpcResponse;
+          if (msg.id !== reqId) return;
+          if (msg.error) {
+            finish(new RpcError(msg.error.code, msg.error.message, msg.error.data));
+          } else {
+            const res = msg.result as { token?: string; deviceId?: string; name?: string } | undefined;
+            if (res?.token && res?.deviceId) {
+              finish(null, { token: res.token, deviceId: res.deviceId, name: res.name || name });
+            } else {
+              finish(new Error("Unexpected transfer response from daemon."));
+            }
+          }
+        } catch {
+          finish(new Error("Invalid response from daemon."));
+        }
+      };
+
+      ws.onerror = () => {
+        finish(new Error("Could not connect to teacode. Check that it is running."));
+      };
+
+      ws.onclose = () => {
+        if (!settled) {
+          finish(new Error("Connection closed before transfer finished."));
+        }
+      };
+    });
+  }
+
+  retryNow(): void {
+    if (!this.authCreds || !this.shouldReconnect) return;
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) return;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.ws) {
+      const sock = this.ws;
+      this.ws = null;
+      sock.onopen = null;
+      sock.onmessage = null;
+      sock.onerror = null;
+      sock.onclose = null;
+      try {
+        sock.close();
+      } catch {
+        // ignore
+      }
+    }
+    this.reconnectAttempt = 0;
+    this.openSocket(true);
   }
 
   disconnect(): void {
@@ -272,6 +370,7 @@ export class DaemonRpcClient {
       }
 
       if (this.shouldReconnect && this.authCreds) {
+        this.handlers.onConnectAttemptFailed?.(this.reconnectAttempt + 1);
         this.scheduleReconnect();
       } else {
         this.handlers.onStatusChange("disconnected");

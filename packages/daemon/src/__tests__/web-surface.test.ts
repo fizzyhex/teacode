@@ -58,7 +58,14 @@ beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), "teacode-web-"));
   pwaDir = join(root, "pwa-dist");
   await mkdir(join(pwaDir, "assets"), { recursive: true });
-  await writeFile(join(pwaDir, "index.html"), "<!doctype html><title>teacode</title>");
+  await writeFile(
+    join(pwaDir, "index.html"),
+    '<!doctype html><title>teacode</title><link rel="manifest" href="/manifest.webmanifest" />',
+  );
+  await writeFile(
+    join(pwaDir, "manifest.webmanifest"),
+    JSON.stringify({ name: "teacode", start_url: "/", scope: "/", display: "standalone" }),
+  );
   await writeFile(join(pwaDir, "sw.js"), "self.addEventListener('push', () => {});");
   await writeFile(join(pwaDir, "assets", "index-a1b2c3d4e5.js"), "console.log(1)");
   await writeFile(join(root, "secret.txt"), "top secret");
@@ -250,5 +257,101 @@ describe("authenticated media", () => {
     expect(safeSegments("a//b")).toBeNull();
     expect(safeSegments("a/%2e%2e/b")).toBeNull();
     expect(safeSegments("%E0%A4%A")).toBeNull();
+  });
+});
+
+describe("PWA install handoff and dynamic manifest", () => {
+  test("mints a one-time handoff, embeds it in dynamic manifest, and transfers device without duplicating", async () => {
+    const { device, token: browserToken } = server.access.addDevice("iPhone", "phone");
+    const browserClient = await TestClient.connect(url, browserToken);
+
+    const { token: handoffToken, expiresAt } = (await browserClient.call("auth.handoff.create")) as {
+      token: string;
+      expiresAt: number;
+    };
+    expect(handoffToken.length).toBeGreaterThanOrEqual(16);
+    expect(expiresAt).toBeGreaterThan(Date.now());
+
+    // Valid active handoff token produces a server-rendered manifest link in index.html (for iOS Safari)
+    const htmlRes = await fetch(`${base}/?handoff=${encodeURIComponent(handoffToken)}`);
+    expect(htmlRes.status).toBe(200);
+    expect(htmlRes.headers.get("cache-control")).toBe("no-store");
+    expect(await htmlRes.text()).toContain(`href="/manifest.webmanifest?handoff=${handoffToken}"`);
+
+    // Unknown handoff param in index.html is ignored
+    const bogusHtml = await fetch(`${base}/?handoff=not-a-real-token-at-all`);
+    expect(await bogusHtml.text()).toContain('href="/manifest.webmanifest"');
+
+    // Valid active handoff token produces a dynamic manifest with start_url pointing to /?handoff=...
+    const dynRes = await fetch(`${base}/manifest.webmanifest?handoff=${encodeURIComponent(handoffToken)}`);
+    expect(dynRes.status).toBe(200);
+    expect(dynRes.headers.get("cache-control")).toBe("no-store");
+    expect(dynRes.headers.get("content-type")).toContain("application/manifest+json");
+    const dynManifest = (await dynRes.json()) as { start_url: string };
+    expect(dynManifest.start_url).toBe(`/?handoff=${handoffToken}`);
+
+    // Unknown/untrusted handoff param is ignored (never reflected into manifest).
+    const bogusRes = await fetch(`${base}/manifest.webmanifest?handoff=not-a-real-token-at-all`);
+    expect(bogusRes.status).toBe(200);
+    const bogusManifest = (await bogusRes.json()) as { start_url: string };
+    expect(bogusManifest.start_url).toBe("/");
+
+    // Installed PWA redeems the handoff token before auth.hello and inherits the same deviceId.
+    const raw = await TestClient.open(url);
+    const redeemed = (await raw.call("auth.handoff.redeem", {
+      token: handoffToken,
+      device: { name: "iPhone", kind: "phone" },
+    })) as { token: string; deviceId: string; name: string };
+    expect(redeemed.deviceId).toBe(device.id);
+    expect(redeemed.name).toBe("iPhone");
+    expect(redeemed.token).not.toBe(browserToken);
+    expect(server.access.listDevices().length).toBe(1);
+    raw.close();
+
+    // Reusing the same handoff token fails (single-use).
+    const replay = await TestClient.open(url);
+    await expect(
+      replay.call("auth.handoff.redeem", {
+        token: handoffToken,
+        device: { name: "iPhone", kind: "phone" },
+      }),
+    ).rejects.toThrow(/expired|already used/i);
+    replay.close();
+
+    // New PWA token authenticates cleanly.
+    const pwaClient = await TestClient.connect(url, redeemed.token);
+    expect(Array.isArray(await pwaClient.call("session.list"))).toBe(true);
+
+    pwaClient.close();
+    browserClient.close();
+  });
+
+  test("revoking a device invalidates its pending handoff token", async () => {
+    const owner = await TestClient.connect(url, server.access.getOwnerToken());
+    const { device, token: devToken } = server.access.addDevice("iPad", "phone");
+    const devClient = await TestClient.connect(url, devToken);
+
+    const { token: handoffToken } = (await devClient.call("auth.handoff.create")) as {
+      token: string;
+    };
+    await owner.call("devices.revoke", { id: device.id });
+
+    // Manifest no longer reflects revoked device's handoff token.
+    const res = await fetch(`${base}/manifest.webmanifest?handoff=${encodeURIComponent(handoffToken)}`);
+    const manifest = (await res.json()) as { start_url: string };
+    expect(manifest.start_url).toBe("/");
+
+    // Redemption is refused.
+    const raw = await TestClient.open(url);
+    await expect(
+      raw.call("auth.handoff.redeem", {
+        token: handoffToken,
+        device: { name: "iPad", kind: "phone" },
+      }),
+    ).rejects.toThrow();
+
+    raw.close();
+    devClient.close();
+    owner.close();
   });
 });

@@ -33,6 +33,7 @@ import { resolveCwd } from "../storage/paths.ts";
 import { readSettings, writeSettings } from "../storage/settings.ts";
 import { AccessStore, type StoredDevice, type StoredInvite } from "../auth/access-store.ts";
 import { authorize } from "../auth/authorization.ts";
+import { HandoffManager } from "../auth/handoff.ts";
 import { HostPolicy } from "../auth/host-policy.ts";
 import { pairingAddresses, PairingManager } from "../auth/pairing.ts";
 import { ownerName } from "../auth/principal.ts";
@@ -154,6 +155,7 @@ export class DaemonRpcServer implements UiCommandRouter {
   private bound: { hostname: string; port: number } | null = null;
   readonly access: AccessStore;
   private readonly pairing: PairingManager;
+  private readonly handoff: HandoffManager;
   readonly remote: RemoteManager;
   readonly push: PushService;
   private readonly pwa: PwaAssets;
@@ -175,6 +177,7 @@ export class DaemonRpcServer implements UiCommandRouter {
     this.engine.registry.setLicensingPref(initialSettings.licensing);
     this.access = new AccessStore(home, now);
     this.pairing = new PairingManager(now);
+    this.handoff = new HandoffManager(now);
     this.pwa = new PwaAssets(opts.pwa);
     this.push = new PushService({ home, access: this.access, endpointAllowed: opts.pushEndpointAllowed });
     this.remote = new RemoteManager(
@@ -376,7 +379,12 @@ export class DaemonRpcServer implements UiCommandRouter {
     }
 
     if (!isWebSocketUpgrade(req) || (url.pathname !== "/" && url.pathname !== "/ws")) {
-      return this.pwa.serve(req, url.pathname);
+      const wantsHandoff =
+        gateway !== "share" &&
+        (url.pathname === "/" || url.pathname === "/index.html" || url.pathname === "/manifest.webmanifest");
+      const rawHandoff = wantsHandoff ? url.searchParams.get("handoff")?.trim() : undefined;
+      const handoffToken = rawHandoff && this.handoff.isActive(rawHandoff) ? rawHandoff : undefined;
+      return this.pwa.serve(req, url.pathname, handoffToken ? { handoffToken } : undefined);
     }
 
     // Counted per listener, so strangers on a shared link or the tailnet can't
@@ -653,12 +661,12 @@ export class DaemonRpcServer implements UiCommandRouter {
     const method = req.method as RpcMethodName;
     const schema = RpcMethods[method];
 
-    if (ws.data.gateway === "share" && method === "auth.pair") {
+    if (ws.data.gateway === "share" && (method === "auth.pair" || method === "auth.handoff.redeem")) {
       this.sendError(ws, req.id, RpcErrorCodes.forbidden, "Pairing isn't available on a shared link.");
       ws.close(CloseCodes.unauthenticated, "Not signed in");
       return;
     }
-    if (!ws.data.principal && method !== "auth.hello" && method !== "auth.pair") {
+    if (!ws.data.principal && method !== "auth.hello" && method !== "auth.pair" && method !== "auth.handoff.redeem") {
       this.sendError(ws, req.id, RpcErrorCodes.unauthenticated, "Sign in first: the connection must start with auth.hello.");
       ws.close(CloseCodes.unauthenticated, "Not signed in");
       return;
@@ -840,6 +848,43 @@ export class DaemonRpcServer implements UiCommandRouter {
     return { token, deviceId: stored.id };
   }
 
+  private authHandoffCreate(ws: ServerWebSocket<ClientState>): { token: string; expiresAt: number } {
+    const deviceId = ws.data.principal?.deviceId;
+    const deviceName = deviceId ? this.access.getDevice(deviceId)?.name : undefined;
+    return this.handoff.create({ deviceId, deviceName });
+  }
+
+  private authHandoffRedeem(
+    params: Record<string, unknown>,
+    remote: string,
+  ): { token: string; deviceId: string; name: string } {
+    const outcome = this.handoff.redeem(String(params.token ?? ""), remote);
+    if (outcome.status === "rateLimited") {
+      throw new RpcFailure(
+        RpcErrorCodes.rateLimited,
+        "Too many failed transfer attempts. Pair this device with a code instead.",
+      );
+    }
+    if (outcome.status === "invalid") {
+      throw new Error("That transfer link has expired or was already used. Pair with a code, or re-add from your browser.");
+    }
+    const device = params.device as { name: string; kind: DeviceInfo["kind"] };
+    if (outcome.deviceId) {
+      const rotated = this.access.rotateDeviceToken(outcome.deviceId, {
+        name: outcome.deviceName || device.name,
+        kind: device.kind,
+      });
+      if (!rotated) {
+        throw new Error("This device was removed by the owner. Pair again on your desktop.");
+      }
+      this.emitDevicesUpdated();
+      return { token: rotated.token, deviceId: rotated.device.id, name: rotated.device.name };
+    }
+    const { device: stored, token } = this.access.addDevice(device.name, device.kind);
+    this.emitDevicesUpdated();
+    return { token, deviceId: stored.id, name: stored.name };
+  }
+
   /** What a guest's chat.send may carry: no session cwd changes, uploads only. */
   private guestSendParams(params: Record<string, unknown>): Record<string, unknown> {
     const attachments = params.attachments as MediaAttachmentInput[] | undefined;
@@ -866,6 +911,10 @@ export class DaemonRpcServer implements UiCommandRouter {
         return this.authHello(ws, params);
       case "auth.pair":
         return this.authPair(params, ws.data.remoteAddress);
+      case "auth.handoff.create":
+        return this.authHandoffCreate(ws);
+      case "auth.handoff.redeem":
+        return this.authHandoffRedeem(params, ws.data.remoteAddress);
       case "pair.begin": {
         const { code, expiresAt } = this.pairing.begin();
         return {
@@ -888,6 +937,7 @@ export class DaemonRpcServer implements UiCommandRouter {
       case "devices.revoke": {
         const id = params.id as string;
         if (!this.access.removeDevice(id)) throw new Error("That device isn't paired any more.");
+        this.handoff.revokeForDevice(id);
         this.push.prune();
         for (const other of [...this.clients]) {
           if (other.data.principal?.deviceId === id) this.revokeConnection(other, "device_revoked");

@@ -6,7 +6,7 @@ import { formatPairingCodeInput, formatScheduleTrigger, shortenCwd } from "../sr
 import { isSafeUrl, renderMarkdown } from "../src/lib/markdown.ts";
 import { extractMediaRelativePath } from "../src/lib/media.ts";
 import type { SessionDetail } from "../src/lib/protocol.ts";
-import { parseHashRoute } from "../src/lib/routing.ts";
+import { normalizeRecoveryUrl, parseHashRoute } from "../src/lib/routing.ts";
 import { applyDaemonEvent, type SessionViewPatch } from "../src/state/reducer.ts";
 
 describe("buildPwa", () => {
@@ -51,8 +51,12 @@ describe("buildPwa", () => {
     expect(Array.isArray(manifest.icons)).toBe(true);
     expect(manifest.icons.length).toBeGreaterThanOrEqual(3);
 
-    // Verify service worker suppresses when focused and handles notification clicks
+    // Verify service worker precaches the app shell, handles offline navigation, and handles push
     const sw = await readFile(path.join(distDir, "sw.js"), "utf8");
+    expect(sw).toContain("teacode-shell-");
+    expect(sw).toContain(`/assets/${jsFiles[0]}`);
+    expect(sw).toContain(`/assets/${cssFiles[0]}`);
+    expect(sw).toContain("navigate");
     expect(sw).toContain("focused");
     expect(sw).toContain("notificationclick");
     expect(sw).toContain("showNotification");
@@ -86,6 +90,15 @@ describe("routing and formatting", () => {
     expect(parseHashRoute("#pair=ABCD-EFGH")).toEqual({ kind: "pair", code: "ABCD-EFGH" });
     expect(parseHashRoute("#invite=inv_tok_123")).toEqual({ kind: "invite", token: "inv_tok_123" });
     expect(parseHashRoute("#session=sess_42")).toEqual({ kind: "session", sessionId: "sess_42" });
+  });
+
+  test("normalizes and validates recovery URLs", () => {
+    expect(normalizeRecoveryUrl("https://box.tail1234.ts.net")).toBe("https://box.tail1234.ts.net/");
+    expect(normalizeRecoveryUrl("http://127.0.0.1:4789")).toBe("http://127.0.0.1:4789/");
+    expect(normalizeRecoveryUrl("box.tail1234.ts.net:4443")).toBe("https://box.tail1234.ts.net:4443/");
+    expect(normalizeRecoveryUrl("javascript:alert(1)")).toBeNull();
+    expect(normalizeRecoveryUrl("data:text/html,hi")).toBeNull();
+    expect(normalizeRecoveryUrl("   ")).toBeNull();
   });
 
   test("formats pairing codes, triggers, and cwds", () => {

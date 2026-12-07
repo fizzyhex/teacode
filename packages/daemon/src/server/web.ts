@@ -154,7 +154,7 @@ export class PwaAssets {
   }
 
   /** Serve `pathname` from the PWA. Not found → 404; no build → 503 for the app's entry. */
-  async serve(req: Request, pathname: string): Promise<Response> {
+  async serve(req: Request, pathname: string, opts?: { handoffToken?: string }): Promise<Response> {
     // Static files only: anything else is simply not here.
     if (req.method !== "GET" && req.method !== "HEAD") return notFound();
     const isEntry = pathname === "/" || pathname === "/index.html";
@@ -171,6 +171,47 @@ export class PwaAssets {
     const file = containedFile(dir, segments);
     if (!file) return notFound();
     const body = Bun.file(file);
+    const validHandoff =
+      opts?.handoffToken && /^[A-Za-z0-9_-]{16,128}$/.test(opts.handoffToken)
+        ? opts.handoffToken
+        : null;
+
+    // Server-rendered dynamic manifest link in index.html so iOS Safari (which reads
+    // <link rel="manifest"> only on initial page load) picks up the handoff manifest.
+    if (isEntry && validHandoff) {
+      try {
+        const html = (await body.text()).replace(
+          'href="/manifest.webmanifest"',
+          `href="/manifest.webmanifest?handoff=${validHandoff}"`,
+        );
+        return new Response(req.method === "HEAD" ? null : html, {
+          headers: {
+            "Content-Type": "text/html; charset=utf-8",
+            "Cache-Control": "no-store",
+          },
+        });
+      } catch {
+        // Fall back to static index.html if reading fails.
+      }
+    }
+
+    // Dynamic manifest for browser → PWA session handoff (iOS Home Screen isolation).
+    if (pathname === "/manifest.webmanifest" && validHandoff) {
+      try {
+        const manifest = JSON.parse(await body.text()) as Record<string, unknown>;
+        manifest.start_url = `/?handoff=${validHandoff}`;
+        const json = `${JSON.stringify(manifest, null, 2)}\n`;
+        return new Response(req.method === "HEAD" ? null : json, {
+          headers: {
+            "Content-Type": "application/manifest+json; charset=utf-8",
+            "Cache-Control": "no-store",
+          },
+        });
+      } catch {
+        // Fall back to serving the static manifest if parsing fails.
+      }
+    }
+
     return new Response(req.method === "HEAD" ? null : body, {
       headers: {
         "Content-Type": body.type || "application/octet-stream",
