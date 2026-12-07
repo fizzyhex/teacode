@@ -96,6 +96,26 @@ export function countDiffLines(diff: string): { addedLines: number; removedLines
 }
 
 /**
+ * `messages` without what the vendor agent already has in its own history
+ * (`nativeDelivered`, put there between turns), for a session that carries on
+ * rather than starting fresh: only the newest user message can hold any.
+ */
+export function withoutNativeDelivered(messages: CanonicalMessage[]): CanonicalMessage[] {
+  const i = messages.findLastIndex((m) => m.role === "user");
+  const last = messages[i];
+  if (!last || last.role !== "user" || !last.nativeDelivered?.length) return messages;
+  let content = last.content;
+  for (const part of last.nativeDelivered) {
+    const at = content.indexOf(part);
+    if (at < 0) continue;
+    content = `${content.slice(0, at)}${content.slice(at + part.length)}`;
+  }
+  content = content.replace(/(\r?\n){3,}/g, "\n\n").trim();
+  const { nativeDelivered: _delivered, ...rest } = last;
+  return [...messages.slice(0, i), { ...rest, content }, ...messages.slice(i + 1)];
+}
+
+/**
  * The text to send when a vendor session starts fresh but the TeaCode
  * conversation already has history (e.g. after a daemon restart without a
  * resumable vendor session, or after switching providers mid-chat).
