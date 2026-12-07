@@ -373,20 +373,6 @@ pub fn file_token_lines(text: &str, range: &Range<usize>, label: &str) -> Option
     parse_line_suffix(suffix).map(|lines| (suffix_start..range.end, lines))
 }
 
-/// The `@query` being typed at `cursor`, if any: (range of `@query`, query).
-pub fn active_mention_query(text: &str, cursor: usize) -> Option<(Range<usize>, String)> {
-    let before = &text[..cursor.min(text.len())];
-    let at = before.rfind('@')?;
-    let query = &before[at + 1..];
-    if !query.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.')) {
-        return None;
-    }
-    if before[..at].chars().next_back().is_some_and(|c| !c.is_whitespace()) {
-        return None;
-    }
-    Some((at..cursor, query.to_string()))
-}
-
 /// Mention query detector that also supports multi-word model/tier searches like `@sonnet low`
 /// or `@claude sonnet high` without reopening the picker when typing normal prose after an
 /// already-accepted `@Agent ` mention.
@@ -1390,11 +1376,6 @@ mod tests {
         assert_eq!(m.len(), 2);
         assert_eq!(&t[m[0].0.clone()], "@claude");
         assert_eq!(m[1].1, "GPT");
-
-        assert_eq!(active_mention_query("ask @Cl", 7), Some((4..7, "Cl".into())));
-        assert_eq!(active_mention_query("ask @", 5), Some((4..5, String::new())));
-        assert_eq!(active_mention_query("a@b", 3), None);
-        assert_eq!(active_mention_query("@x y", 4), None);
 
         let models = vec![crate::protocol::ModelInfo {
             role: None,

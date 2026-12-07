@@ -16,7 +16,7 @@ use gpui::{
     Entity, FocusHandle, FontWeight, Image, ImageFormat, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
     ParentElement, PathPromptOptions, Pixels, Point, Render, RenderImage, Rgba, ScrollDelta,
-    ScrollHandle, ScrollWheelEvent, SharedString, SpringAnimation, SpringConfig, StatefulInteractiveElement,
+    ScrollEvent, ScrollHandle, SharedString, SpringAnimation, SpringConfig, StatefulInteractiveElement,
     Styled, StyledImage, Window, relative, App, DragMoveEvent, ExternalPaths, list, ListOffset,
     StyleRefinement, Subscription, WeakEntity,
 };
@@ -224,7 +224,6 @@ struct PendingBrowserCommand {
 
 struct PendingBrowserIpcWaiter {
     rpc_request_id: String,
-    browser_id: String,
 }
 
 struct TerminalPane {
@@ -4461,7 +4460,6 @@ impl TeaCodeApp {
                         continue;
                     }
                     let code = cmd.params.get("code").and_then(|v| v.as_str()).unwrap_or("");
-                    let bid = self.browsers[idx].id.clone();
                     self.browsers[idx].agent_active = true;
                     let ipc_id = cmd.request_id.clone();
                     if let Err(e) = self.browsers[idx].eval_exec(&ipc_id, code, cx) {
@@ -4472,7 +4470,6 @@ impl TeaCodeApp {
                             ipc_id,
                             PendingBrowserIpcWaiter {
                                 rpc_request_id: cmd.request_id,
-                                browser_id: bid,
                             },
                         );
                     }
@@ -4489,7 +4486,6 @@ impl TeaCodeApp {
                     let x = cmd.params.get("x").and_then(|v| v.as_f64());
                     let y = cmd.params.get("y").and_then(|v| v.as_f64());
                     let selector = cmd.params.get("selector").and_then(|v| v.as_str());
-                    let bid = self.browsers[idx].id.clone();
                     self.browsers[idx].agent_active = true;
                     let ipc_id = cmd.request_id.clone();
                     if let Err(e) = self.browsers[idx].eval_move(&ipc_id, x, y, selector, cx) {
@@ -4500,7 +4496,6 @@ impl TeaCodeApp {
                             ipc_id,
                             PendingBrowserIpcWaiter {
                                 rpc_request_id: cmd.request_id,
-                                browser_id: bid,
                             },
                         );
                     }
@@ -4515,7 +4510,6 @@ impl TeaCodeApp {
                         continue;
                     }
                     let actions = cmd.params.get("actions").cloned().unwrap_or_else(|| json!([]));
-                    let bid = self.browsers[idx].id.clone();
                     self.browsers[idx].agent_active = true;
                     let ipc_id = cmd.request_id.clone();
                     if let Err(e) = self.browsers[idx].eval_input(&ipc_id, &actions, cx) {
@@ -4526,7 +4520,6 @@ impl TeaCodeApp {
                             ipc_id,
                             PendingBrowserIpcWaiter {
                                 rpc_request_id: cmd.request_id,
-                                browser_id: bid,
                             },
                         );
                     }
@@ -11560,7 +11553,7 @@ impl TeaCodeApp {
                 .justify_center()
                 .overflow_hidden()
                 .when(live, |d| {
-                    d.on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _w, cx| {
+                    d.on_scroll(cx.listener(|this, ev: &ScrollEvent, _w, cx| {
                         let dy = match ev.delta {
                             ScrollDelta::Lines(p) => p.y,
                             ScrollDelta::Pixels(p) => f32::from(p.y) / 40.0,

@@ -874,7 +874,7 @@ mod tests {
         assert_eq!(t.checkbox, Some(0..3));
         assert!(t.display.ends_with("ship it"));
 
-        let deco = |label: &str, target: &str, _: bool| {
+        let deco = |_label: &str, target: &str, _: bool| {
             if target.contains('{') { ("✦ ".to_string(), " ▾".to_string()) } else { (String::new(), String::new()) }
         };
         let l = style_line("Try [Tune](Set {a|*b} to {@range(0,100)}%.) now", false, true, &deco);
