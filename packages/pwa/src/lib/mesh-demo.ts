@@ -549,6 +549,14 @@ export const DEMO_MCP_SERVERS: McpServerInfo[] = [
   },
 ];
 
+/** Opening a demo session: the full demo transcript for the local one, an empty one for the rest. */
+export function demoSessionDetail(id: string): SessionDetail | null {
+  if (id === DEMO_ACTIVE_SESSION.id) return DEMO_ACTIVE_SESSION;
+  const summary = DEMO_SESSIONS.find((s) => s.id === id);
+  if (!summary) return null;
+  return { ...DEMO_ACTIVE_SESSION, ...summary, messages: [], sections: [], tools: [], turns: [] };
+}
+
 export function demoInstallSequence(target: string): PeerInstallProgress[] {
   return [
     { target, step: "connect", status: "done", message: `SSH connected to ${target}` },
