@@ -56,6 +56,13 @@ export const principal = signal<Principal | null>(null);
 export const hostName = signal<string>("");
 export const authError = signal<string | null>(null);
 export const revokedReason = signal<string | null>(null);
+/**
+ * A guest's visit ended: they left (and may rejoin with the same link) or the
+ * owner ended the invite. Guests never see the owner's pairing screen.
+ */
+export const guestEnded = signal<{ title: string; reason: string | null; rejoinToken: string | null } | null>(
+  null,
+);
 
 export const sessions = signal<SessionSummary[]>([]);
 export const sessionsLoading = signal<boolean>(false);
@@ -177,7 +184,14 @@ export const rpc = new DaemonRpcClient({
     handleDaemonEvent(event);
   },
   onAuthFailure(reason: string) {
+    // A guest whose link stopped working lands on the "invite has ended" card, not on pairing.
+    const guest = storedAuth.value?.mode === "guest" && route.value.kind !== "invite";
+    if (guest) {
+      clearStoredAuth();
+      storedAuth.value = null;
+    }
     batch(() => {
+      if (guest) guestEnded.value = { title: activeSession.value?.title ?? "", reason, rejoinToken: null };
       authError.value = reason;
       principal.value = null;
     });
@@ -221,17 +235,20 @@ function handleDaemonEvent(event: DaemonEvent): void {
       event.reason === "device_revoked"
         ? "This device was removed by the owner."
         : event.reason === "invite_expired"
-          ? "This invite link has expired."
-          : "This invite link was revoked by the owner.";
+          ? "This invite link has expired. Ask the owner for a new one."
+          : "The owner closed this invite. Ask them for a new link if you need one.";
+    const wasGuest = principal.value?.kind === "guest";
+    const title = activeSession.value?.title ?? "";
     clearStoredAuth();
     clearMediaCache();
     batch(() => {
+      if (wasGuest) guestEnded.value = { title, reason: msg, rejoinToken: null };
       storedAuth.value = null;
       principal.value = null;
       activeSession.value = null;
       sessions.value = [];
       permissions.value = [];
-      revokedReason.value = msg;
+      revokedReason.value = wasGuest ? null : msg;
     });
     return;
   }
@@ -240,7 +257,13 @@ function handleDaemonEvent(event: DaemonEvent): void {
     principal.value = event.principal;
     const lvl = event.principal.level;
     if (lvl) {
-      showToast(`Access level changed to ${lvl}`);
+      showToast(
+        lvl === "view"
+          ? "You can now view this session."
+          : lvl === "chat"
+            ? "You can now chat in this session."
+            : "You can now drive this session.",
+      );
     }
     return;
   }
@@ -367,15 +390,22 @@ export function completeGuestInvite(token: string, displayName: string): void {
   storedAuth.value = auth;
   authError.value = null;
   revokedReason.value = null;
+  guestEnded.value = null;
   rpc.connectWithToken(auth.token, auth.name, auth.kind);
 }
 
 export function signOut(): void {
+  const auth = storedAuth.value;
+  const leaving =
+    auth?.mode === "guest"
+      ? { title: activeSession.value?.title ?? "", reason: null, rejoinToken: auth.token }
+      : null;
   rpc.disconnect();
   clearStoredAuth();
   clearMediaCache();
   subscribedSessionId = null;
   batch(() => {
+    guestEnded.value = leaving;
     storedAuth.value = null;
     principal.value = null;
     hostName.value = "";

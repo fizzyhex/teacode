@@ -1,11 +1,13 @@
 import { useEffect, useState } from "preact/hooks";
 import { defaultDeviceName, formatPairingCodeInput } from "../lib/format.ts";
+import { navigateToHash } from "../lib/routing.ts";
 import { loadGuestName } from "../lib/storage.ts";
 import {
   authError,
   completeGuestInvite,
   completePairing,
   connectionStatus,
+  guestEnded,
   revokedReason,
 } from "../state/store.ts";
 import { Icon } from "./Icon.tsx";
@@ -109,6 +111,47 @@ export function PairView({ initialCode = "" }: { initialCode?: string }) {
             {busy ? "Pairing…" : "Pair device"}
           </button>
         </form>
+      </div>
+    </div>
+  );
+}
+
+/** Where a guest lands after leaving, or when the owner ends their invite. */
+export function GuestEndedView() {
+  const ended = guestEnded.value;
+  if (!ended) return null;
+  const rejoin = ended.rejoinToken;
+  const name = loadGuestName();
+
+  return (
+    <div class="auth-screen">
+      <div class="auth-card">
+        <div class="auth-brand">
+          <Icon
+            name="teacup-fill"
+            class={`auth-mark cup-status ${ended.reason ? "cup-disconnected" : "cup-idle"}`}
+          />
+          <span class="auth-brand-name">teacode</span>
+        </div>
+
+        <h1 class="auth-title">{ended.reason ? "This invite has ended" : "You left the session"}</h1>
+        <p class="auth-subtitle">
+          {ended.reason
+            ? ended.reason
+            : ended.title
+              ? `Your invite to ${ended.title} still works, so you can come back any time.`
+              : "Your invite still works, so you can come back any time."}
+        </p>
+
+        {rejoin && (
+          <button
+            type="button"
+            class="btn btn-primary btn-full"
+            onClick={() => (name ? completeGuestInvite(rejoin, name) : navigateToHash(`#invite=${rejoin}`))}
+          >
+            Rejoin session
+          </button>
+        )}
       </div>
     </div>
   );

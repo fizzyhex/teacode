@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "preact/hooks";
+import { hasFileToken, splitMentions, uniqueAliases, usableModels } from "../lib/composer.ts";
 import { formatClockTime } from "../lib/format.ts";
 import { renderMarkdown } from "../lib/markdown.ts";
 import { fetchAuthenticatedMedia } from "../lib/media.ts";
@@ -14,12 +15,13 @@ import {
   editUnreadMessage,
   isAuthorOf,
   isCurrentTurnActive,
+  models,
   retractUnreadMessage,
   sendUnreadNow,
   storedAuth,
   toolOutputs,
 } from "../state/store.ts";
-import { Icon } from "./Icon.tsx";
+import { Icon, type IconName } from "./Icon.tsx";
 
 /** SVG can carry script: shown only through <img> (which never runs it), never opened as a page. */
 function isSvgPath(rawPath: string): boolean {
@@ -132,8 +134,17 @@ function UserMessageBubble({
   const wasSteerRead = message.delivery === "read" && Boolean(message.readAt);
   const mine = isAuthorOf(message.author?.id);
   const canSendNow = isUnread && (mine || canDrive.value);
+  // Name other people's messages; your own need no label.
   const showAuthor =
-    message.author && (message.author.kind === "guest" || (!mine && message.sender !== "parent"));
+    message.author && !mine && (message.author.kind === "guest" || message.sender !== "parent");
+  const files = message.files ?? [];
+  const agentAliases = useMemo(() => uniqueAliases(usableModels(models.value)), [models.value]);
+  const parts = useMemo(
+    () => splitMentions(message.text, agentAliases, files.map((f) => f.label)),
+    [message.text, agentAliases, message.files],
+  );
+  // Files are highlighted where the text names them; list only any it doesn't.
+  const unnamedFiles = files.filter((f) => !hasFileToken(message.text, f.label));
 
   const saveEdit = async () => {
     const trimmed = draft.trim();
@@ -200,16 +211,26 @@ function UserMessageBubble({
             </div>
           </div>
         ) : (
-          <p class="msg-user-text">{message.text}</p>
+          <p class="msg-user-text">
+            {parts.map((p, i) =>
+              p.kind === "text" ? (
+                p.text
+              ) : (
+                <span key={i} class={p.kind === "agent" ? "mention mention-agent" : "mention mention-file"}>
+                  {p.text}
+                </span>
+              ),
+            )}
+          </p>
         )}
 
         {message.attachments && message.attachments.length > 0 && (
           <AttachmentRow sessionId={sessionId} attachments={message.attachments} />
         )}
 
-        {message.files && message.files.length > 0 && (
+        {unnamedFiles.length > 0 && (
           <div class="file-refs">
-            {message.files.map((f) => (
+            {unnamedFiles.map((f) => (
               <span key={f.path} class="chip">
                 {f.label}
               </span>
@@ -220,7 +241,9 @@ function UserMessageBubble({
         <div class="msg-user-footer">
           <span class="msg-time">
             {formatClockTime(message.timestamp)}
-            {wasSteerRead && message.readAt ? ` · Read ${formatClockTime(message.readAt)}` : ""}
+            {wasSteerRead && message.readAt && (
+              <span class="msg-read-stamp"> · Read {formatClockTime(message.readAt)}</span>
+            )}
           </span>
 
           {isUnread && !editing && (
@@ -279,6 +302,53 @@ function AssistantSectionView({ section }: { section: ChatSection }) {
   );
 }
 
+/** Same words as the desktop: quiet when it went well, said plainly when it didn't. */
+export function toolStatusLabel(tool: ToolRunInfo): string | null {
+  switch (tool.status) {
+    case "backgrounded":
+      return "Background";
+    case "interrupted":
+      return "Stopped";
+    case "failed":
+      return typeof tool.exitCode === "number" && tool.exitCode !== 0 ? `exit ${tool.exitCode}` : "Failed";
+    case "completed":
+      return typeof tool.exitCode === "number" && tool.exitCode !== 0 ? `exit ${tool.exitCode}` : null;
+    default:
+      return null;
+  }
+}
+
+function toolStatusIcon(tool: ToolRunInfo): IconName {
+  switch (tool.status) {
+    case "backgrounded":
+      return "stack";
+    case "interrupted":
+      return "pause";
+    case "failed":
+      return "x";
+    default:
+      return toolKindIcon(tool.tool);
+  }
+}
+
+/** A finished tool shows what kind of thing it did, tinted green. */
+function toolKindIcon(tool: string): IconName {
+  switch (tool) {
+    case "bash":
+    case "shell":
+      return "terminal";
+    case "read":
+      return "file-text";
+    case "edit":
+    case "write":
+      return "pencil-simple";
+    case "skill":
+      return "book-open";
+    default:
+      return "check";
+  }
+}
+
 function ToolRunRow({ sessionId, tool }: { sessionId: string; tool: ToolRunInfo }) {
   const [expanded, setExpanded] = useState(false);
   const streamedOutput = toolOutputs.value[tool.id];
@@ -287,14 +357,7 @@ function ToolRunRow({ sessionId, tool }: { sessionId: string; tool: ToolRunInfo 
     tool.command || tool.detail || tool.diff || streamedOutput || mediaPath || tool.path,
   );
 
-  const statusIcon =
-    tool.status === "completed"
-      ? "check"
-      : tool.status === "failed"
-        ? "warning"
-        : tool.status === "backgrounded"
-          ? "pause"
-          : "terminal";
+  const label = toolStatusLabel(tool);
 
   return (
     <div class={`tool-row tool-row-${tool.status}`}>
@@ -303,9 +366,14 @@ function ToolRunRow({ sessionId, tool }: { sessionId: string; tool: ToolRunInfo 
         class="tool-summary"
         onClick={() => hasDetails && setExpanded((e) => !e)}
         disabled={!hasDetails}
+        aria-expanded={hasDetails ? expanded : undefined}
       >
         <span class={`tool-status-icon tool-status-${tool.status}`}>
-          <Icon name={statusIcon} class="icon-xs" />
+          {tool.status === "running" ? (
+            <span class="pulse-dot" aria-hidden="true" />
+          ) : (
+            <Icon name={toolStatusIcon(tool)} class="icon-xs" />
+          )}
         </span>
         <span class="tool-name">{tool.tool}</span>
         <span class={tool.status === "running" ? "tool-title shimmer-text" : "tool-title"}>
@@ -319,9 +387,9 @@ function ToolRunRow({ sessionId, tool }: { sessionId: string; tool: ToolRunInfo 
           </span>
         )}
 
-        {hasDetails && (
-          <Icon name={expanded ? "caret-up" : "caret-down"} class="tool-chevron icon-xs" />
-        )}
+        {label && <span class={`tool-state tool-state-${tool.status}`}>{label}</span>}
+
+        {hasDetails && <Icon name="caret-down" class="tool-chevron icon-xs" />}
       </button>
 
       {expanded && hasDetails && (
