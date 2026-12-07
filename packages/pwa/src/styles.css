@@ -4264,17 +4264,13 @@ button.tc-chip:active {
   filter: grayscale(1);
 }
 
-/* Terminals sit on their still idle frame instead of blinking. */
-.session-status-quiet .terminal-sprite-frame {
-  animation: none !important;
-}
-
-.session-status-quiet .terminal-sprite-idle .terminal-sprite-frame:nth-child(1) {
-  opacity: 1;
-}
-
+/* Terminals sit on their still idle frame instead of blinking. The cursor's
+   blink keeps running underneath (hidden through filter, which the blink's
+   opacity keyframes don't touch), so hovering the row shows it mid-cycle
+   instead of restarting it. */
 .session-status-quiet .terminal-sprite-idle .terminal-sprite-frame:nth-child(2) {
-  opacity: 0;
+  filter: opacity(0);
+  transition: filter var(--status-fade, 200ms) ease;
 }
 
 /* A mouse hovering a quiet row restores its colour (touch has no hover). */
@@ -4315,7 +4311,7 @@ button.tc-chip:active {
   }
 
   .session-row:hover .session-status-quiet .terminal-sprite-idle .terminal-sprite-frame:nth-child(2) {
-    animation: terminal-sprite-idle-fade 2400ms ease-in-out infinite !important;
+    filter: none;
   }
 }
 
