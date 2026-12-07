@@ -354,7 +354,9 @@ class ClaudeCodeSession {
     ];
     if (opts.model !== "default") argv.push("--model", opts.model);
     if (opts.effort) argv.push("--effort", opts.effort);
-    if (opts.mcpConfig) argv.push("--mcp-config", opts.mcpConfig);
+    // Strict: only teacode's server, which carries every MCP server the user turned on in /mcp
+    // (Claude's own ~/.claude.json and .mcp.json servers included, imported by the daemon).
+    if (opts.mcpConfig) argv.push("--mcp-config", opts.mcpConfig, "--strict-mcp-config");
     if (opts.resume) argv.push("--resume", opts.resume);
     this.argv = argv;
     this.proc = new JsonlProcess({

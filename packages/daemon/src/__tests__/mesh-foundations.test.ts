@@ -289,12 +289,10 @@ describe("RPC: hello v2, stubs, session refs, settings", () => {
 
   test("unimplemented Mesh methods answer notImplemented to the owner and forbidden to guests", async () => {
     const o = await owner();
-    expect(await rpcErrorCode(o.call("mcp.list"))).toBe(RpcErrorCodes.notImplemented);
-    // peer.install is implemented (phase 4): an option-like target is refused before any ssh runs.
+    // Every Mesh method is implemented now. peer.install refuses an option-like target before any ssh runs.
     expect(await rpcErrorCode(o.call("peer.install", { target: "-oProxyCommand=x" }))).not.toBe(
       RpcErrorCodes.notImplemented,
     );
-    // model.stream is implemented (phase 2).
     expect(
       await o.call("model.stream", {
         requestId: "r1",

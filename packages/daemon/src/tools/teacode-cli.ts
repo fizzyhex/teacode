@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { access } from "node:fs/promises";
 import { basename } from "node:path";
-import { BROWSER_HELP, DELEGATE_HELP, SKILL_HELP, SWITCH_HELP, TAB_HELP } from "../context/system-prompt.ts";
+import { BROWSER_HELP, DELEGATE_HELP, MCP_HELP, SKILL_HELP, SWITCH_HELP, TAB_HELP } from "../context/system-prompt.ts";
 import {
   executeEditFile,
   executeReadFile,
@@ -57,7 +57,9 @@ Tools:
   tab <list|focus|close> [tab_id]
       List, focus, or close tabs in the workspace.
   skill <name|list>
-      Load a skill's full SKILL.md instructions or list enabled skills.${researcherSection}
+      Load a skill's full SKILL.md instructions or list enabled skills.
+  mcp <list|describe <tool>|call <tool> [json]>
+      Use the tools of the user's MCP servers.${researcherSection}
 
 Run \`teacode <tool> --help\` for detailed options.`;
 }
@@ -95,6 +97,7 @@ Wake/trigger the agent with a <note> message. Reads stdin if no positional messa
   browser: BROWSER_HELP,
   tab: TAB_HELP,
   skill: SKILL_HELP,
+  mcp: MCP_HELP,
   web_search: `Usage: teacode web_search <query> [--limit <N>]
 Search the web (researcher-only, backed by donsetch).`,
   web_fetch: `Usage: teacode web_fetch <url> [--focus <topic>]
@@ -992,6 +995,115 @@ async function cmdSkill(args: string[]): Promise<void> {
   console.log(output);
 }
 
+interface CliMcpTool {
+  name: string;
+  serverName?: string;
+  device?: string;
+  description?: string;
+  inputSchema?: Record<string, unknown>;
+}
+
+/** Text of an MCP tools/call result, for the terminal. */
+function formatMcpContent(result: Record<string, unknown>): string {
+  const parts: string[] = [];
+  for (const item of Array.isArray(result.content) ? (result.content as Array<Record<string, unknown>>) : []) {
+    if (item.type === "text" && typeof item.text === "string") parts.push(item.text);
+    else if (item.type === "image" || item.type === "audio") {
+      parts.push(`[${item.type} ${String(item.mimeType ?? "")}, ${Math.round(String(item.data ?? "").length * 0.75)} bytes]`);
+    } else if (item.type === "resource" && item.resource && typeof item.resource === "object") {
+      const r = item.resource as Record<string, unknown>;
+      parts.push(typeof r.text === "string" ? r.text : `[resource ${String(r.uri ?? "")}]`);
+    } else if (item.type === "resource_link") {
+      parts.push(`[resource ${String(item.uri ?? "")}]`);
+    } else {
+      parts.push(JSON.stringify(item));
+    }
+  }
+  if (parts.length === 0 && result.structuredContent !== undefined) {
+    parts.push(JSON.stringify(result.structuredContent, null, 2));
+  }
+  return parts.join("\n");
+}
+
+async function cmdMcp(args: string[]): Promise<void> {
+  const sub = args[0];
+  if (!sub || sub === "--help" || sub === "-h" || sub === "help") {
+    console.log(TOOL_HELP.mcp);
+    return;
+  }
+  if (!DAEMON_HTTP || !SESSION_ID) {
+    throw new Error("teacode mcp requires an active teacode session.");
+  }
+  const listTools = async (): Promise<CliMcpTool[]> => {
+    const res = await postDaemon("/api/mcp/tools", {});
+    return Array.isArray(res?.tools) ? (res!.tools as CliMcpTool[]) : [];
+  };
+  const find = (tools: CliMcpTool[], name: string): CliMcpTool | undefined => {
+    const wanted = (name.startsWith("mcp__") ? name : `mcp__${name}`).toLowerCase();
+    return tools.find((t) => t.name.toLowerCase() === wanted);
+  };
+
+  if (sub === "list") {
+    const tools = await listTools();
+    if (tools.length === 0) {
+      console.log("No MCP tools available (turn servers on in /mcp).");
+      return;
+    }
+    let server = "";
+    for (const t of tools) {
+      const label = `${t.serverName ?? "?"}`;
+      if (label !== server) {
+        server = label;
+        console.log(`${label}:`);
+      }
+      const desc = (t.description ?? "").split(/\r?\n/)[0]?.trim() ?? "";
+      console.log(`  ${t.name}${desc ? ` - ${desc.length > 120 ? `${desc.slice(0, 119)}…` : desc}` : ""}`);
+    }
+    return;
+  }
+
+  if (sub === "describe") {
+    const name = args[1];
+    if (!name) throw new Error("Usage: tc mcp describe <tool>");
+    const tool = find(await listTools(), name);
+    if (!tool) throw new Error(`Unknown MCP tool: ${name}. Run \`tc mcp list\` to see the tools.`);
+    console.log(`${tool.name} (server ${tool.serverName ?? "?"})`);
+    if (tool.description) console.log(`\n${tool.description}`);
+    console.log(`\nArguments (JSON Schema):\n${JSON.stringify(tool.inputSchema ?? {}, null, 2)}`);
+    return;
+  }
+
+  if (sub === "call") {
+    const name = args[1];
+    if (!name) throw new Error("Usage: tc mcp call <tool> ['<json>']");
+    let raw: string | null | undefined = args.slice(2).join(" ").trim();
+    if (!raw) raw = (await readStdinIfPiped())?.trim();
+    let parsed: unknown = {};
+    if (raw) {
+      try {
+        parsed = JSON.parse(raw);
+      } catch (err) {
+        throw new Error(`Arguments must be a JSON object: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Arguments must be a JSON object.");
+    }
+    const res = (await postDaemon("/api/mcp/call", { name, arguments: parsed })) ?? {};
+    const text = formatMcpContent(res);
+    if (res.isError) {
+      console.error(text || `${name} failed`);
+      process.exit(1);
+    }
+    console.log(text);
+    return;
+  }
+
+  console.error(`Unknown mcp subcommand: ${sub}\n`);
+  console.error(TOOL_HELP.mcp);
+  process.exit(1);
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const cmd = args[0];
@@ -1035,6 +1147,9 @@ async function main(): Promise<void> {
       break;
     case "tab":
       await cmdTab(rest);
+      break;
+    case "mcp":
+      await cmdMcp(rest);
       break;
     case "skill":
       await cmdSkill(rest);

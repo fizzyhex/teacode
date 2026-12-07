@@ -413,6 +413,8 @@ describe("5. the agent token stays off command lines", () => {
     expect(argv.join(" ")).not.toContain("AGENT-TOKEN-SECRET");
     const configPath = argv[argv.indexOf("--mcp-config") + 1]!;
     expect(configPath.endsWith(".json")).toBe(true);
+    // Only teacode's server: the /mcp toggles are the one control over MCP servers.
+    expect(argv).toContain("--strict-mcp-config");
     expect(await first).toBeDefined();
     const until = Date.now() + 5_000;
     while (existsSync(configPath) && Date.now() < until) await sleep(20);
