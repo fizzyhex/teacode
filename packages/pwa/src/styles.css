@@ -5351,6 +5351,12 @@ button.tc-chip:active {
   white-space: nowrap;
 }
 
+.sessions-header-device {
+  font-size: 11.5px;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
 .sessions-header-btn[aria-expanded="true"],
 .sessions-header-btn-filtered {
   color: var(--text-secondary);
@@ -5430,10 +5436,18 @@ button.tc-chip:active {
 
 /* One row per agent (@ picker and model sheet): the agent row, then its
    models a step beneath it when open. */
+.mesh-section-label.mesh-section-label-device,
+.model-group-device .model-group-title {
+  letter-spacing: 0;
+  text-transform: none;
+}
+
 .picker-device-heading {
   display: flex;
   align-items: center;
   gap: 6px;
+  letter-spacing: 0;
+  text-transform: none;
 }
 
 .picker-agent-caret,

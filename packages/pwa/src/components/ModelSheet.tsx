@@ -172,7 +172,7 @@ export function ModelSheet({ current, currentReasoning, onPick, onClose }: Model
                   : undefined;
                 return (
                   <div key={g.deviceId ?? "__local__"} class="model-group">
-                    <div class="model-group-header">
+                    <div class="model-group-header model-group-device">
                       <Icon name={g.isLocal ? "laptop" : "link"} class="icon-xs" />
                       <span class="model-group-title">
                         {g.isLocal

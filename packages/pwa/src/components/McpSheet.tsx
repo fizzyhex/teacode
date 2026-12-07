@@ -217,7 +217,7 @@ export function McpSheet() {
               return (
                 <section key={group.deviceId} class="mesh-section">
                   <div class="mesh-section-header">
-                    <h3 class="mesh-section-label mesh-section-label-icon">
+                    <h3 class="mesh-section-label mesh-section-label-icon mesh-section-label-device">
                       <Icon name={group.isLocal ? "laptop" : "link"} class="icon-xs" />
                       <span>{group.isLocal ? `${group.deviceName} · This device` : group.deviceName}</span>
                     </h3>

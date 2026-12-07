@@ -191,7 +191,8 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
             aria-expanded={filterOpen}
             onClick={() => setFilterOpen((o) => !o)}
           >
-            <span>{filterLabel}</span>
+            {/* A device keeps its name exactly as given (no uppercasing). */}
+            <span class={activeFilter && activeFilter !== "__local__" ? "sessions-header-device" : undefined}>{filterLabel}</span>
             <Icon name="caret-down" class="icon-2xs" />
           </button>
           {filtered.length > 0 && <span class="sessions-header-count">{filtered.length}</span>}
