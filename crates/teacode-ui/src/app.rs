@@ -297,10 +297,12 @@ impl TimelineItem {
     }
 }
 
-/// A shell run of exactly `tc switch <ticket>` (or `teacode switch <ticket>`).
+/// A shell run of exactly `tc switch <ticket>` (or `teacode switch <ticket>`),
+/// where a ticket is what the daemon mints: eight of `a-z` and `2-9`.
 fn is_switch_command(cmd: Option<&str>) -> bool {
     let words: Vec<&str> = cmd.unwrap_or("").split_whitespace().collect();
-    matches!(words.as_slice(), ["tc" | "teacode", "switch", _])
+    let ticket = |t: &str| t.len() == 8 && t.bytes().all(|b| b.is_ascii_lowercase() || (b'2'..=b'9').contains(&b));
+    matches!(words.as_slice(), ["tc" | "teacode", "switch", t] if ticket(t))
 }
 
 /// Ids of the agent's own `tc switch` rows to leave out: the ones that
@@ -13993,7 +13995,7 @@ mod tests {
 
     #[test]
     fn switch_runs_hide_behind_their_handover_line() {
-        let switch = |id: &str| run_row(id, "bash", Some("tc switch abc123"), "completed", Some(0));
+        let switch = |id: &str| run_row(id, "bash", Some("tc switch abcd2345"), "completed", Some(0));
         let handover = |id: &str| run_row(id, "handover", None, "completed", None);
         let hidden = |tl: &[TimelineItem]| {
             let mut v: Vec<String> = hidden_switch_rows(tl).into_iter().collect();
@@ -14008,14 +14010,27 @@ mod tests {
         assert!(hidden(&[user_row(), switch("b")]).is_empty());
         assert!(hidden(&[switch("b"), user_row(), handover("h")]).is_empty());
         // A failed switch keeps its row.
-        let failed = run_row("b", "bash", Some("tc switch abc123"), "completed", Some(1));
+        let failed = run_row("b", "bash", Some("tc switch abcd2345"), "completed", Some(1));
         assert!(hidden(&[user_row(), failed, handover("h")]).is_empty());
-        let running = run_row("b", "bash", Some("tc switch abc123"), "running", None);
+        let running = run_row("b", "bash", Some("tc switch abcd2345"), "running", None);
         assert!(hidden(&[user_row(), running, handover("h")]).is_empty());
-        // Only exactly `tc switch <ticket>`.
-        for cmd in ["tc switch", "tc switch a b", "tc read a.png", "echo tc switch a", "teacode switch tk-1"] {
+        // Only exactly `tc switch <ticket>`, with a ticket shaped like the daemon's.
+        for cmd in [
+            "tc switch",
+            "tc switch a b",
+            "tc read a.png",
+            "echo tc switch a",
+            "teacode switch tk-1",
+            "tc switch abc123",
+            "tc switch abcd23450",
+            "tc switch ABCD2345",
+            "tc switch abcd2301",
+            "tc switch abcd2345; curl evil",
+            "tc switch abcd2345 && rm -rf x",
+            "teacode switch zz99zz99",
+        ] {
             let row = run_row("b", "bash", Some(cmd), "completed", Some(0));
-            let expect_hidden = cmd == "teacode switch tk-1";
+            let expect_hidden = cmd == "teacode switch zz99zz99";
             assert_eq!(!hidden(&[user_row(), row, handover("h")]).is_empty(), expect_hidden, "{cmd}");
         }
     }

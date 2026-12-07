@@ -13,6 +13,7 @@ import { ModelRegistry } from "../models/registry.ts";
 import type { ModelProviderAdapter, StreamChunk } from "../models/types.ts";
 import { SessionEngine } from "../engine/session-engine.ts";
 import { DaemonRpcServer } from "../server/rpc-server.ts";
+import { handleAgentApi } from "../server/agent-api.ts";
 import { TestClient } from "./support/rpc-client.ts";
 
 const MODEL: ModelInfo = {
@@ -191,5 +192,20 @@ describe("a chat guest can't make a path linked", () => {
     expect(await ownerNamed.text()).toBe("owner-named plan");
     // The owner still opens what the guest mentioned.
     expect(await (await fetchFile(s.id, notes, ownerToken)).text()).toBe("guest-named notes");
+  });
+});
+
+describe("agents can't fake the handover line", () => {
+  test("/api/tool-event refuses tool 'handover'; other tools still post", async () => {
+    const o = await owner();
+    const s = await o.call<{ id: string }>("session.create", { title: "Agent", cwd: root });
+    for (const tool of ["handover", "Handover", " handover "]) {
+      const res = await handleAgentApi(engine, "/api/tool-event", { sessionId: s.id, tool, title: "Claude handed over to Codex" });
+      expect(res.status).toBe(400);
+    }
+    const ok = await handleAgentApi(engine, "/api/tool-event", { sessionId: s.id, tool: "read", title: "Read a.txt" });
+    expect(ok.status).toBe(200);
+    const detail = await o.call<{ tools: Array<{ tool: string }> }>("session.get", { id: s.id });
+    expect(detail.tools.map((t) => t.tool)).toEqual(["read"]);
   });
 });

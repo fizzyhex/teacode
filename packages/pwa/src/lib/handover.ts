@@ -1,7 +1,8 @@
 // `tc switch`: the daemon adds a "↳ X handed over to Y" row (tool `handover`)
 // for it, so the agent's own bash row for the command says the same thing.
 
-export const SWITCH_COMMAND = /^\s*(?:tc|teacode)\s+switch\s+\S+\s*$/;
+/** Exactly `tc switch <ticket>`, a ticket being what the daemon mints: eight of `a-z` and `2-9`. */
+export const SWITCH_COMMAND = /^\s*(?:tc|teacode)\s+switch\s+[a-z2-9]{8}\s*$/;
 
 /** The bits of a transcript row this needs (`ToolRunInfo` has them). */
 export interface SwitchRowInfo {
