@@ -682,14 +682,18 @@ impl Element for ChatOverlay {
         &mut self,
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _request_layout: &mut (),
         window: &mut Window,
         _cx: &mut App,
     ) {
         if let Some(child) = self.child.take() {
             let mask: ContentMask<Pixels> = window.content_mask();
-            window.defer_draw(child, window.element_offset(), 1, Some(mask));
+            // A bar that would hang below the chat's edge (its message is the
+            // last thing in view) is lifted to sit just inside it.
+            let overflow = (bounds.bottom() - mask.bounds.bottom()).max(px(0.));
+            let offset = window.element_offset() - point(px(0.), overflow);
+            window.defer_draw(child, offset, 1, Some(mask));
         }
     }
 
