@@ -25,6 +25,7 @@ import {
   type SpecialLink,
 } from "./chips.ts";
 import { escapeHtml, highlightToHtml, isHighlighted } from "./highlight.ts";
+import { isMermaidFence } from "./mermaid.ts";
 
 const SAFE_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
 
@@ -398,11 +399,15 @@ function createMarkdownRenderer(): MarkdownIt {
       }
       return `<div class="md-visual">${icon("stack")}<span>${escapeHtml(kind ? `${kind[0]!.toUpperCase()}${kind.slice(1)} visual` : "Visual")}</span><span class="md-visual-hint">Shown on the desktop</span></div>\n`;
     }
-    const body = isHighlighted(lang) ? highlightToHtml(lang, code) : escapeHtml(code);
+    // Drawn by MessageBody (lib/mermaid.ts), which falls back to the source.
+    if (isMermaidFence(lang)) return `<div class="md-code md-mermaid" data-tc-mermaid="${attr(code)}"></div>\n`;
+    const hl = isHighlighted(lang);
+    const body = hl ? highlightToHtml(lang, code) : escapeHtml(code);
     return (
       `<div class="md-code"><div class="md-code-head"><span class="md-code-lang">${escapeHtml(lang || "text")}</span>` +
       `<button type="button" class="md-code-copy" data-tc-copy aria-label="Copy code">${icon("copy")}</button></div>` +
-      `<pre><code>${body}</code></pre></div>\n`
+      // data-hl: MessageBody upgrades the colours with Tree-sitter once its grammar loads.
+      `<pre><code${hl ? ` data-hl="${attr(lang)}"` : ""}>${body}</code></pre></div>\n`
     );
   };
   rules.code_block = (tokens, idx) => {

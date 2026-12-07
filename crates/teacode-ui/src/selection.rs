@@ -19,7 +19,7 @@ use gpui::{
     TextAlign, TextRun, TextStyle, TransformationMatrix, UnderlineStyle, WhiteSpace, Window, WrappedLine,
 };
 
-use crate::theme::{colors, MONO_FONT};
+use crate::theme::{colors, tint, MONO_FONT};
 use crate::widgets::Scrollable;
 
 // ---------------------------------------------------------------------------
@@ -401,6 +401,8 @@ pub struct SelectionModel {
     /// When the pointer came to rest on `hovered_link`, and where: its tooltip
     /// (if it has one) shows after [`LINK_TIP_DELAY`] at that spot.
     hovered_at: Option<(std::time::Instant, Point<Pixels>)>,
+    /// The open finder (Ctrl+F) and its matches, painted by the blocks.
+    pub find: Option<crate::find::FindState>,
 }
 
 /// How long the pointer rests on a link before its tooltip shows (as `.tooltip`).
@@ -600,6 +602,45 @@ impl SelectionModel {
             .map(|c| if c == '\u{a0}' { ' ' } else { c })
             .collect();
         (!clean.is_empty()).then_some(clean)
+    }
+
+    /// Blocks of list pane `pane` in `group`, in document order.
+    fn pane_blocks<'a>(&'a self, pane: &'a str, group: u8) -> impl Iterator<Item = (&'a SharedString, &'a Block)> + 'a {
+        let ordered = self.ordered();
+        let keys: Vec<SharedString> = ordered.iter().cloned().collect();
+        keys.into_iter().filter_map(move |k| {
+            let (key, b) = self.blocks.get_key_value(&k)?;
+            (b.group == group && b.item.as_ref().is_some_and(|(p, _)| p == pane)).then_some((key, b))
+        })
+    }
+
+    /// A cheap fingerprint of what pane `pane` shows (block keys and text lengths):
+    /// the finder searches again when it changes.
+    pub fn find_signature(&self, pane: &str, group: u8) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for (k, b) in self.pane_blocks(pane, group) {
+            k.hash(&mut h);
+            b.text.len().hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// Every occurrence of `query` in pane `pane`'s text, in document order.
+    pub fn find_matches(&self, pane: &str, group: u8, query: &str, case_sensitive: bool) -> Vec<crate::find::FindMatch> {
+        let mut out = Vec::new();
+        for (k, b) in self.pane_blocks(pane, group) {
+            for range in crate::find::find_in(&b.text, query, case_sensitive) {
+                out.push(crate::find::FindMatch { key: k.clone(), range });
+            }
+        }
+        out
+    }
+
+    /// The list row a block belongs to, and its lines when it was painted last frame.
+    pub fn block_place(&self, key: &str) -> Option<(SharedString, Option<Rc<TextLines>>)> {
+        let b = self.blocks.get(key)?;
+        Some((b.item.as_ref()?.1.clone(), b.lines.clone()))
     }
 
     pub fn block_text(&self, key: &str) -> Option<SharedString> {
@@ -953,6 +994,14 @@ impl Element for SelectableText {
                 .and_then(|lr| self.chips.iter().position(|(cr, _)| cr == lr))
         };
         lines.paint_chips_with(window, &self.chips, &self.dashed_chips, hot);
+        if let Some(found) = self.model.borrow().find.as_ref().and_then(|f| f.ranges_for(&self.key)) {
+            let (other, current): (Hsla, Hsla) = (tint(colors::ACCENT_AMBER(), 0.22).into(), tint(colors::ACCENT_AMBER(), 0.55).into());
+            for (range, is_current) in found {
+                for r in lines.selection_rects(range.clone()) {
+                    window.paint_quad(fill(r, if *is_current { current } else { other }).corner_radii(px(2.)));
+                }
+            }
+        }
         if let Some(range) = self.model.borrow().range_for(&self.key) {
             let sel: Hsla = colors::SELECTION().into();
             for r in lines.selection_rects(range) {

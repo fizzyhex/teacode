@@ -36,6 +36,7 @@ import { ProviderLogo } from "./ProviderLogo.tsx";
 import { AskCard } from "./AskCard.tsx";
 import { Icon, type IconName } from "./Icon.tsx";
 import { FileChip, MarkdownBody, UserText } from "./MessageBody.tsx";
+import { CommandText, OutputText } from "./RichCode.tsx";
 import {
   MessageActionBar,
   shouldIgnoreMessageTap,
@@ -473,11 +474,11 @@ function ToolRunRow({ sessionId, tool }: { sessionId: string; tool: ToolRunInfo 
 
       {expanded && hasDetails && (
         <div class="tool-details">
-          {tool.command && <pre class="tool-pre">$ {tool.command}</pre>}
+          {tool.command && <CommandText command={tool.command} />}
           {tool.path && !tool.command && <div class="tool-path">{tool.path}</div>}
           {tool.detail && <div class="tool-detail-text">{tool.detail}</div>}
           {tool.diff && <pre class="tool-pre tool-pre-diff">{tool.diff}</pre>}
-          {streamedOutput && <pre class="tool-pre">{streamedOutput}</pre>}
+          {streamedOutput && <OutputText command={tool.command} output={streamedOutput} />}
           {mediaPath && (!tool.mediaKind || tool.mediaKind === "image") && (
             <AuthenticatedImage sessionId={sessionId} rawPath={mediaPath} alt={tool.title} />
           )}

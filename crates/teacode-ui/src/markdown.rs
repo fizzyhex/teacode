@@ -68,6 +68,8 @@ pub enum MdBlock {
     Checkbox { line_index: usize, checked: bool, spans: Vec<InlineSpan> },
     Bullet { spans: Vec<InlineSpan> },
     CodeBlock { lang: String, code: String },
+    /// A ```mermaid fence: drawn as a diagram (see crate::mermaid).
+    Mermaid { code: String },
     Visual { spec: String },
     Image { alt: String, src: String },
     Svg { code: String },
@@ -136,6 +138,8 @@ fn collect_blocks(node: Node, src: &str, is_streaming: bool, out: &mut Vec<MdBlo
                     out.push(MdBlock::StreamingPending);
                 } else if lang.eq_ignore_ascii_case("visual") || lang.eq_ignore_ascii_case("teacode-visual") {
                     out.push(MdBlock::Visual { spec: code });
+                } else if crate::mermaid::is_mermaid_fence(&lang) {
+                    out.push(MdBlock::Mermaid { code });
                 } else {
                     out.push(MdBlock::CodeBlock { lang, code });
                 }
@@ -670,6 +674,21 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn mermaid_fences_become_diagrams() {
+        let blocks = parse_markdown("```mermaid\nflowchart LR\n  A --> B\n```\n\n```Mermaid title=x\ngraph TD\n```\n\n```mmd\nA\n```", false);
+        assert_eq!(
+            blocks,
+            vec![
+                MdBlock::Mermaid { code: "flowchart LR\n  A --> B".into() },
+                MdBlock::Mermaid { code: "graph TD".into() },
+                MdBlock::CodeBlock { lang: "mmd".into(), code: "A".into() },
+            ]
+        );
+        // Still streaming: not drawn until the fence closes.
+        assert_eq!(parse_markdown("```mermaid\nflowchart LR\n  A -->", true), vec![MdBlock::StreamingPending]);
     }
 
     #[test]

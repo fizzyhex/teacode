@@ -11,6 +11,7 @@ import { isImagePath, renderMarkdown } from "../lib/markdown.ts";
 import type { ChatSection, FileRef, UserMessage } from "../lib/protocol.ts";
 import { canChat, canDrive, macros, models, rpc, sendChatMessage, showToast, storedAuth } from "../state/store.ts";
 import { Icon, type IconName } from "./Icon.tsx";
+import { MermaidBlock, upgradeCodeBlocks } from "./RichCode.tsx";
 
 // ---------------------------------------------------------------------------
 // Shared actions
@@ -259,6 +260,10 @@ export function MarkdownBody({ sessionId, section }: { sessionId: string; sectio
     for (const el of root.querySelectorAll<HTMLElement>("[data-tc-svg]")) {
       mount(el, <InlineSvg code={el.dataset.tcSvg!} />);
     }
+    for (const el of root.querySelectorAll<HTMLElement>("[data-tc-mermaid]")) {
+      mount(el, <MermaidBlock code={el.dataset.tcMermaid!} />);
+    }
+    upgradeCodeBlocks(root, () => live);
     for (const el of root.querySelectorAll<HTMLElement>("[data-tc-color]")) {
       // Re-parsed and re-printed, so only a plain rgba() ever reaches the style.
       const c = parseColor(el.dataset.tcColor!);
