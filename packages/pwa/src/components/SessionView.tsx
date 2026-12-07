@@ -106,7 +106,8 @@ export function SessionView() {
         </div>
 
         <div class="header-actions">
-          <NotificationButton />
+          {/* Side by side with the list, the owner already has its bell. */}
+          <NotificationButton class={owner ? "mobile-only" : undefined} />
           {!owner && (
             <button
               type="button"

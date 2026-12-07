@@ -4,7 +4,7 @@ import { pushBusy, pushState, rpc, toggleNotifications } from "../state/store.ts
 import { Icon } from "./Icon.tsx";
 import { useDismiss } from "./useDismiss.ts";
 
-export function NotificationButton() {
+export function NotificationButton({ class: className }: { class?: string } = {}) {
   const [iosTipOpen, setIosTipOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   useDismiss(wrapRef, iosTipOpen, () => setIosTipOpen(false));
@@ -31,7 +31,7 @@ export function NotificationButton() {
         : "Enable notifications";
 
   return (
-    <div class="notif-wrap" ref={wrapRef}>
+    <div class={className ? `notif-wrap ${className}` : "notif-wrap"} ref={wrapRef}>
       <button
         type="button"
         class={state === "enabled" ? "icon-btn icon-btn-lit" : "icon-btn"}
