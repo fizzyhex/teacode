@@ -49,9 +49,41 @@ export function isImagePath(path: string): boolean {
 
 type LinkKind = "web" | "file" | "dead";
 
+/** File types agents name bare (`[README.md](README.md)`): a file, never a site. */
+const BARE_FILE_EXT =
+  /\.(?:md|mdx|txt|log|csv|json|jsonc|ya?ml|toml|ini|cfg|conf|env|lock|xml|html?|css|scss|less|[cm]?[jt]sx?|rs|py|rb|go|java|kt|swift|c|cc|cpp|h|hpp|cs|php|lua|sh|ps1|bat|sql|svg|png|jpe?g|gif|webp|bmp|ico|pdf|zip|wasm)$/i;
+
+/** `www.example.com` or `example.com/docs`: a web address missing its scheme. */
+const SCHEMELESS_HOST = /^(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?::\d+)?(?:[/?#]|$)/;
+
+/**
+ * Whether a link without a web scheme names a local file: `file://`, a drive
+ * letter, `/` `./` `../` `~`, a path that doesn't start with a host, or a bare
+ * file name of a common type. `www.example.com` and `example.com/docs` are not.
+ */
+export function looksLikeFileTarget(raw: string): boolean {
+  let t = raw.trim();
+  if (t.startsWith("<") && t.endsWith(">")) t = t.slice(1, -1).trim();
+  if (/^file:/i.test(t) || /^[A-Za-z]:[\\/]/.test(t) || /^(?:\/|\.{1,2}[\\/]|~(?:[\\/]|$))/.test(t)) return true;
+  if (/^www\./i.test(t)) return false;
+  const bare = t.replace(/#L\d+(?:-L?\d+)?$/i, "").replace(/[?#].*$/, "");
+  const segments = bare.split(/[\\/]/);
+  // `example.com/docs`: a host, then a path on it.
+  if (segments.length > 1) return !(SCHEMELESS_HOST.test(bare) && !BARE_FILE_EXT.test(segments[0]!));
+  return BARE_FILE_EXT.test(bare);
+}
+
+/** Where a web link goes: the link itself, or `https://` + a bare host; null when it isn't one. */
+export function webLinkHref(raw: string): string | null {
+  const t = raw.trim();
+  if (isSafeUrl(t)) return t;
+  if (SCHEMELESS_HOST.test(t) && !looksLikeFileTarget(t) && isSafeUrl(`https://${t}`)) return `https://${t}`;
+  return null;
+}
+
 function linkKind(href: string): LinkKind {
-  if (isSafeUrl(href)) return "web";
-  if (fileLinkPath(href)) return "file";
+  if (webLinkHref(href)) return "web";
+  if (looksLikeFileTarget(href) && fileLinkPath(href)) return "file";
   return "dead";
 }
 
@@ -195,6 +227,7 @@ function teacodeCore(state: StateCore): void {
         const href = t.attrGet("href") ?? "";
         const kind = linkKind(href);
         t.meta = { ...(t.meta ?? {}), kind };
+        if (kind === "web") t.attrSet("href", webLinkHref(href)!);
         stack.push(kind);
         if (kind === "file") {
           const path = fileLinkPath(href)!;
