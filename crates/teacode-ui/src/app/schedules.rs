@@ -542,7 +542,8 @@ impl TeaCodeApp {
         cx: &mut Context<Self>,
     ) {
         self.editing_message = Some(EditingMessage { session_id, subagent_id, message_id });
-        self.message_edit_input.update(cx, |i, cx| i.set_value(&text, cx));
+        let input = self.message_edit_input.clone();
+        self.set_input_canonical(&input, &text, cx);
         let h = self.message_edit_input.read(cx).focus_handle.clone();
         h.focus(window, cx);
         cx.notify();
@@ -552,7 +553,7 @@ impl TeaCodeApp {
         let Some(ed) = self.editing_message.take() else {
             return;
         };
-        let text = self.message_edit_input.read(cx).value().trim().to_string();
+        let text = self.message_edit_input.read(cx).canonical_value().trim().to_string();
         if !text.is_empty() {
             self.message_edit(ed.session_id, ed.subagent_id, ed.message_id, text);
         }
@@ -676,7 +677,8 @@ impl TeaCodeApp {
         cx: &mut Context<Self>,
     ) {
         self.editing_schedule_item = Some(EditingScheduleItem { session_id, subagent_id, item_id });
-        self.schedule_edit_input.update(cx, |i, cx| i.set_value(&text, cx));
+        let input = self.schedule_edit_input.clone();
+        self.set_input_canonical(&input, &text, cx);
         let h = self.schedule_edit_input.read(cx).focus_handle.clone();
         h.focus(window, cx);
         cx.notify();
@@ -686,7 +688,7 @@ impl TeaCodeApp {
         let Some(ed) = self.editing_schedule_item.take() else {
             return;
         };
-        let text = self.schedule_edit_input.read(cx).value().trim().to_string();
+        let text = self.schedule_edit_input.read(cx).canonical_value().trim().to_string();
         if !text.is_empty() {
             self.schedule_update_text(ed.session_id, ed.subagent_id, ed.item_id, text);
         }
@@ -872,7 +874,7 @@ impl TeaCodeApp {
         };
         match pop.mode {
             SchedulePopoverMode::Create => {
-                let text = self.chat_input.read(cx).value().trim().to_string();
+                let text = self.chat_input.read(cx).canonical_value().trim().to_string();
                 if text.is_empty() && self.pending_attachments.is_empty() {
                     self.toast("Write a message first", true, cx);
                     return;
@@ -1427,7 +1429,7 @@ impl TeaCodeApp {
             .map(|(ix, item)| {
                 let is_turn_end = ix < turn_end_count && matches!(item.trigger, ScheduleTrigger::TurnEnd);
                 let is_missed = item.state == ScheduleItemState::Missed;
-                let preview = single_line_preview(&item.text);
+                let preview = single_line_preview(&self.display_text(&item.text));
                 let display_text = if preview.is_empty() {
                     "(attachment)".to_string()
                 } else {
@@ -1881,7 +1883,7 @@ impl TeaCodeApp {
             .iter()
             .map(|(l, t)| {
                 let e = ease_out(*t);
-                let preview = single_line_preview(&l.item.text);
+                let preview = single_line_preview(&self.display_text(&l.item.text));
                 div()
                     .w_full()
                     .min_w_0()

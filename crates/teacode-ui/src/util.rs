@@ -201,7 +201,8 @@ pub fn search_picker_entries(
             .enumerate()
             .filter_map(|(i, m)| {
                 let hay = format!(
-                    "{} {} {} {}",
+                    "{} {} {} {} {}",
+                    m.nickname.as_deref().unwrap_or("").to_lowercase(),
                     m.agent_alias.to_lowercase(),
                     m.display_name.to_lowercase(),
                     m.id.to_lowercase(),
@@ -268,9 +269,10 @@ pub fn filter_models(models: &[ModelInfo], query: &str) -> Vec<usize> {
             let name = m.display_name.to_lowercase();
             let id = m.id.to_lowercase();
             let provider = m.provider.to_lowercase();
-            let score = if alias.starts_with(&q) {
+            let nick = m.nickname.as_deref().unwrap_or("").to_lowercase();
+            let score = if alias.starts_with(&q) || (!nick.is_empty() && nick.starts_with(&q)) {
                 0
-            } else if name.starts_with(&q) || id.starts_with(&q) {
+            } else if name.starts_with(&q) || id.starts_with(&q) || nick.contains(&q) {
                 1
             } else if name.contains(&q) || id.contains(&q) || alias.contains(&q) || provider.contains(&q) {
                 2
@@ -904,6 +906,7 @@ mod tests {
             description: None,
             device: None,
             runs_on: None,
+            nickname: None,
         }
     }
 

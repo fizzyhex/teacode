@@ -11,6 +11,7 @@
 //!                              animations redraw even when the window is not presentable)
 //!   move <x> <y>
 //!   click <x> <y> [left|right|middle] [count]
+//!   shiftclick <x> <y>       (a left click with Shift held, dispatched in-app)
 //!   drag <x1> <y1> <x2> <y2> [left|middle]
 //!   press <x> <y> [left|middle]    (button down and held: later `move`s drag)
 //!   release <x> <y> [left|middle]  (button up)
@@ -28,7 +29,7 @@ use std::time::Duration;
 
 use gpui::{
     point, px, AnyWindowHandle, AsyncApp, ExternalPaths, FileDropEvent, Keystroke, Modifiers,
-    MouseButton, Pixels, PlatformInput, Point,
+    MouseButton, MouseDownEvent, MouseUpEvent, Pixels, PlatformInput, Point,
 };
 
 pub fn spawn_if_requested(window: AnyWindowHandle, cx: &gpui::App) {
@@ -95,6 +96,17 @@ async fn run(window: AnyWindowHandle, script: String, cx: &mut AsyncApp) {
                     press(window, cx, to, button, n, false);
                     sleep(cx, 30).await;
                 }
+            }
+            "shiftclick" => {
+                let to = point(px(num(0)), px(num(1)));
+                move_to(window, cx, &mut mouse, to, None, 4).await;
+                let modifiers = Modifiers { shift: true, ..Default::default() };
+                let down = MouseDownEvent { button: MouseButton::Left, position: to, modifiers, click_count: 1, first_mouse: false };
+                let _ = window.update(cx, |_, w, cx| w.dispatch_event(PlatformInput::MouseDown(down), cx));
+                sleep(cx, 16).await;
+                let up = MouseUpEvent { button: MouseButton::Left, position: to, modifiers, click_count: 1 };
+                let _ = window.update(cx, |_, w, cx| w.dispatch_event(PlatformInput::MouseUp(up), cx));
+                sleep(cx, 30).await;
             }
             "drag" => {
                 let from = point(px(num(0)), px(num(1)));

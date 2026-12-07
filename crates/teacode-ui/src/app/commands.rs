@@ -123,6 +123,23 @@ pub(super) fn filter_slash_commands(
     scored.into_iter().map(|(_, _, cmd)| cmd).collect()
 }
 
+/// A row of the `/` picker: one of teacode's commands, or one of the
+/// session's vendor agent's own (sent to it as `/name args`).
+#[derive(Clone, Debug)]
+pub(super) enum PickerCommand {
+    Teacode(&'static SlashCommand),
+    Agent { provider: String, cmd: crate::protocol::AgentCommand },
+}
+
+impl PickerCommand {
+    fn key(&self) -> String {
+        match self {
+            Self::Teacode(c) => c.name.to_string(),
+            Self::Agent { cmd, .. } => format!("agent-{}", cmd.name),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct CommandPicker {
     pub opened_at: Instant,
@@ -149,11 +166,30 @@ impl TeaCodeApp {
         matches!(p.level, Some(AccessLevel::Chat | AccessLevel::Drive))
     }
 
-    pub(super) fn command_picker_items_for(&self, query: &str) -> Vec<&'static SlashCommand> {
-        filter_slash_commands(query, self.is_owner_principal(), self.can_chat_principal(), self.can_drive_principal())
+    /// teacode's commands, then the session's vendor agent's (a name teacode
+    /// has is teacode's), at most `MAX_COMMAND_ROWS` in all.
+    pub(super) fn command_picker_items_for(&self, query: &str) -> Vec<PickerCommand> {
+        let mut out: Vec<PickerCommand> =
+            filter_slash_commands(query, self.is_owner_principal(), self.can_chat_principal(), self.can_drive_principal())
+                .into_iter()
+                .map(PickerCommand::Teacode)
+                .collect();
+        if !self.can_chat_principal() {
+            return out;
+        }
+        // The picker only opens on a draft starting with `/`, so it has no
+        // leading pill: the target is the session's agent, else the default.
+        if let Some((provider, entries)) = self.draft_agent_commands("") {
+            let taken: Vec<&str> = SLASH_COMMANDS.iter().map(|c| c.name).collect();
+            let room = agent_commands::MAX_COMMAND_ROWS.saturating_sub(out.len());
+            for e in agent_commands::filter_agent_commands(&entries, query, &taken, room) {
+                out.push(PickerCommand::Agent { provider: provider.clone(), cmd: e.cmd.clone() });
+            }
+        }
+        out
     }
 
-    pub(super) fn command_picker_items(&self) -> Vec<&'static SlashCommand> {
+    pub(super) fn command_picker_items(&self) -> Vec<PickerCommand> {
         let Some(picker) = &self.command_picker else {
             return Vec::new();
         };
@@ -169,7 +205,7 @@ impl TeaCodeApp {
 
     pub(super) fn choose_slash_command(
         &mut self,
-        cmd: &SlashCommand,
+        cmd: PickerCommand,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -177,6 +213,18 @@ impl TeaCodeApp {
             return;
         };
         self.command_picker_dismissed_at = None;
+        let cmd = match cmd {
+            PickerCommand::Teacode(c) => c,
+            PickerCommand::Agent { cmd, .. } => {
+                // The agent's own command: typed out for the user to finish and send.
+                let token = format!("/{} ", cmd.name);
+                self.chat_input.update(cx, |i, cx| i.replace_range(picker.range.clone(), &token, cx));
+                self.command_picker_dismissed_at = Some(picker.range.start);
+                self.focus_composer(window, cx);
+                cx.notify();
+                return;
+            }
+        };
 
         // Strip `/query` (and a single following space if present) from the composer.
         let mut strip_end = picker.range.end;
@@ -239,18 +287,35 @@ impl TeaCodeApp {
     fn render_command_picker_panel(
         &self,
         picker: &CommandPicker,
-        items: Vec<&'static SlashCommand>,
+        items: Vec<PickerCommand>,
         live: bool,
         presence: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id_pfx = if live { "cmd" } else { "cmd-closing" };
-        let rows: Vec<AnyElement> = items
-            .into_iter()
-            .enumerate()
-            .map(|(pos, cmd)| {
-                let highlighted = pos == picker.highlighted;
-                div()
+        let any_teacode = items.iter().any(|c| matches!(c, PickerCommand::Teacode(_)));
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(items.len() + 1);
+        let mut agent_heading = false;
+        for (pos, item) in items.into_iter().enumerate() {
+            let highlighted = pos == picker.highlighted;
+            let cmd = match item {
+                PickerCommand::Teacode(cmd) => cmd,
+                PickerCommand::Agent { provider, cmd } => {
+                    if !agent_heading && any_teacode {
+                        agent_heading = true;
+                        rows.push(
+                            section_label(self.provider_label(&provider))
+                                .px(px(12.))
+                                .pt(px(8.))
+                                .pb(px(4.))
+                                .into_any_element(),
+                        );
+                    }
+                    rows.push(self.render_agent_command_row(&provider, cmd, pos, highlighted, id_pfx, live, cx));
+                    continue;
+                }
+            };
+            rows.push(div()
                     .id(SharedString::from(format!("{id_pfx}-pick-{}", cmd.name)))
                     .mx(px(4.))
                     .px(px(8.))
@@ -264,7 +329,7 @@ impl TeaCodeApp {
                         d.cursor_pointer()
                             .hover(|s| s.bg(colors::BG_HOVER()))
                             .on_click(cx.listener(move |this, _ev, window, cx| {
-                                this.choose_slash_command(cmd, window, cx);
+                                this.choose_slash_command(PickerCommand::Teacode(cmd), window, cx);
                             }))
                     })
                     .child(icon(
@@ -312,9 +377,8 @@ impl TeaCodeApp {
                             }),
                         ))
                     })
-                    .into_any_element()
-            })
-            .collect();
+                    .into_any_element());
+        }
 
         let query_label = format!("/{}", picker.query);
         deferred(
@@ -348,8 +412,11 @@ impl TeaCodeApp {
                         .child(popover_header("Commands", Some((query_label, colors::ACCENT_LEAF()))))
                         .child(
                             div()
+                                .id(SharedString::from(format!("{id_pfx}-list")))
                                 .py(px(4.))
                                 .max_h(px(320.))
+                                .overflow_y_scroll()
+                                .scroll_area(format!("{id_pfx}-list"))
                                 .flex()
                                 .flex_col()
                                 .gap(px(1.))
@@ -359,6 +426,72 @@ impl TeaCodeApp {
         )
         .with_priority(2)
         .into_any_element()
+    }
+}
+
+impl TeaCodeApp {
+    /// A vendor agent's command in the `/` picker: its mark, `/name` with the
+    /// argument hint muted after it, and its description under them.
+    #[allow(clippy::too_many_arguments)]
+    fn render_agent_command_row(
+        &self,
+        provider: &str,
+        cmd: crate::protocol::AgentCommand,
+        pos: usize,
+        highlighted: bool,
+        id_pfx: &str,
+        live: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let chosen = PickerCommand::Agent { provider: provider.to_string(), cmd: cmd.clone() };
+        let key = chosen.key();
+        div()
+            .id(SharedString::from(format!("{id_pfx}-pick-{key}-{pos}")))
+            .mx(px(4.))
+            .px(px(8.))
+            .py(px(6.))
+            .rounded(px(scale::RADIUS))
+            .when(highlighted, |d| d.bg(colors::BG_ACTIVE()))
+            .flex()
+            .items_center()
+            .gap(px(9.))
+            .when(live, |d| {
+                d.cursor_pointer()
+                    .hover(|s| s.bg(colors::BG_HOVER()))
+                    .on_click(cx.listener(move |this, _ev, window, cx| this.choose_slash_command(chosen.clone(), window, cx)))
+            })
+            .child(div().flex_shrink_0().size(px(scale::ICON)).flex().items_center().justify_center().child(self.provider_logo(provider, scale::ICON - 1.0)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(6.))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(colors::TEXT_PRIMARY())
+                                    .child(format!("/{}", cmd.name)),
+                            )
+                            .when_some(cmd.argument_hint.filter(|h| !h.trim().is_empty()), |d, hint| {
+                                d.child(div().min_w_0().truncate().font_family(MONO_FONT).text_size(px(11.)).text_color(colors::TEXT_MUTED()).child(hint))
+                            }),
+                    )
+                    .when(!cmd.description.trim().is_empty(), |d| {
+                        d.child(div().truncate().text_size(px(11.)).text_color(colors::TEXT_MUTED()).child(cmd.description.clone()))
+                    }),
+            )
+            .into_any_element()
     }
 }
 

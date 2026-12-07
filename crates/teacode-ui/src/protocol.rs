@@ -376,6 +376,21 @@ pub struct ModelInfo {
     /// or "remote-session" (a vendor agent that runs on the device: "runs on <device>").
     #[serde(default)]
     pub runs_on: Option<String>,
+    /// The owner's name for the model (`models.setNickname`), shown in place of
+    /// `display_name` in pills and headers.
+    #[serde(default)]
+    pub nickname: Option<String>,
+}
+
+/// A vendor agent's slash command or skill (`agentCommands.list`).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentCommand {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub argument_hint: Option<String>,
 }
 
 impl ModelInfo {
@@ -1541,6 +1556,12 @@ pub enum DaemonEvent {
 
     #[serde(rename = "models.updated")]
     ModelsUpdated { models: Vec<ModelInfo> },
+
+    #[serde(rename = "agentCommands.updated", rename_all = "camelCase")]
+    AgentCommandsUpdated { provider: String, commands: Vec<AgentCommand> },
+
+    #[serde(rename = "prompt.suggestion", rename_all = "camelCase")]
+    PromptSuggestion { session_id: String, suggestion: Option<String> },
 
     #[serde(rename = "ask.created", rename_all = "camelCase")]
     AskCreated { session_id: String, ask: AskInfo },

@@ -1,0 +1,405 @@
+//! A model's profile card: opened by clicking a model pill (in the composer
+//! or a sent message) or the name over an answer. A banner of the provider's
+//! mark tiled on the diagonal in its tint, fading into the card; the model's
+//! nickname (editable by the owner) and name; a few facts; and how often it
+//! has answered in this session.
+
+use super::*;
+use crate::mentions::{self, ModelHandle};
+
+const CARD_W: f32 = 300.0;
+const BANNER_H: f32 = 80.0;
+const AVATAR: f32 = 40.0;
+
+/// A nickname shown before the daemon confirmed it, and the one it replaced.
+pub(super) struct NicknameUndo {
+    provider: String,
+    model: String,
+    previous: Option<String>,
+    shown: Option<String>,
+}
+
+pub(super) struct ProfileCard {
+    pub provider: String,
+    pub model: String,
+    pub anchor: Point<Pixels>,
+    /// Opens upward (from the composer) instead of down.
+    pub above: bool,
+    pub opened_at: Instant,
+    /// The nickname field while it is being edited.
+    pub editing: Option<(Entity<TextInput>, Subscription)>,
+}
+
+/// Banner rasters, by logo, tint, size and scale.
+#[derive(Default)]
+pub(super) struct BannerCache {
+    images: RefCell<HashMap<(String, u32, u32, u32, u32), Option<Arc<RenderImage>>>>,
+}
+
+fn hex(c: Rgba) -> String {
+    let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+    format!("#{:02x}{:02x}{:02x}", to(c.r), to(c.g), to(c.b))
+}
+
+fn attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let at = tag.find(&format!(" {name}=\""))? + name.len() + 3;
+    tag[at..].split('"').next()
+}
+
+/// The banner as SVG: a tinted wash with `logo` (an SVG document) tiled on
+/// a -30° diagonal in `tint`, both fading into `card` toward the bottom.
+/// Without a logo, only the wash.
+pub(super) fn banner_svg(logo: Option<&str>, tint: Rgba, card: Rgba, w: f32, h: f32) -> String {
+    let tint = hex(tint);
+    let card = hex(card);
+    let mut defs = String::new();
+    let mut tiles = String::new();
+    if let Some(src) = logo {
+        let open_at = src.find("<svg").unwrap_or(0);
+        let open_end = src[open_at..].find('>').map(|i| open_at + i + 1).unwrap_or(0);
+        let tag = &src[open_at..open_end];
+        let close = src.rfind("</svg>").unwrap_or(src.len());
+        let inner = src.get(open_end..close).unwrap_or("").replace("currentColor", &tint);
+        let view_box = attr(tag, "viewBox").unwrap_or("0 0 24 24");
+        let rule = attr(tag, "fill-rule").map(|r| format!(" fill-rule=\"{r}\"")).unwrap_or_default();
+        // Two marks per tile, offset half a tile, so rows interleave.
+        let (tile, size) = (52.0, 19.0);
+        defs.push_str(&format!(
+            "<symbol id=\"logo\" viewBox=\"{view_box}\"><g fill=\"{tint}\"{rule}>{inner}</g></symbol>\
+             <pattern id=\"tiles\" patternUnits=\"userSpaceOnUse\" width=\"{tile}\" height=\"{tile}\" patternTransform=\"rotate(-30)\">\
+             <use xlink:href=\"#logo\" x=\"4\" y=\"4\" width=\"{size}\" height=\"{size}\"/>\
+             <use xlink:href=\"#logo\" x=\"{hx}\" y=\"{hx}\" width=\"{size}\" height=\"{size}\"/></pattern>\
+             <filter id=\"tint\" x=\"0\" y=\"0\" width=\"1\" height=\"1\"><feFlood flood-color=\"{tint}\"/><feComposite in2=\"SourceAlpha\" operator=\"in\"/></filter>",
+            hx = 4.0 + tile / 2.0,
+        ));
+        tiles = format!("<rect width=\"{w}\" height=\"{h}\" fill=\"url(#tiles)\" filter=\"url(#tint)\" opacity=\"0.34\"/>");
+    }
+    // The wash and the marks fade into the card's own colour toward the bottom.
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">\
+         <defs>{defs}<linearGradient id=\"fade\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"{h}\" gradientUnits=\"userSpaceOnUse\">\
+         <stop offset=\"0\" stop-color=\"{card}\" stop-opacity=\"0\"/><stop offset=\"0.4\" stop-color=\"{card}\" stop-opacity=\"0.15\"/>\
+         <stop offset=\"1\" stop-color=\"{card}\" stop-opacity=\"1\"/></linearGradient></defs>\
+         <rect width=\"{w}\" height=\"{h}\" fill=\"{card}\"/><rect width=\"{w}\" height=\"{h}\" fill=\"{tint}\" opacity=\"0.14\"/>{tiles}\
+         <rect width=\"{w}\" height=\"{h}\" fill=\"url(#fade)\"/></svg>"
+    )
+}
+
+/// Turns in a session's sections answered by `provider`/`model`.
+pub(super) fn turns_by(sections: &[ChatSection], provider: &str, model: &str) -> usize {
+    sections
+        .iter()
+        .filter(|s| s.author.as_ref().is_some_and(|a| a.provider == provider && a.model == model))
+        .count()
+}
+
+impl TeaCodeApp {
+    pub(super) fn open_model_profile(&mut self, provider: String, model: String, anchor: Point<Pixels>, above: bool, cx: &mut Context<Self>) {
+        self.composer_x.profile = Some(ProfileCard { provider, model, anchor, above, opened_at: Instant::now(), editing: None });
+        cx.notify();
+    }
+
+    pub(super) fn open_profile_for_handle(&mut self, handle: &str, anchor: Point<Pixels>, above: bool, cx: &mut Context<Self>) {
+        if let Some(h) = mentions::parse_model_handle(handle) {
+            self.open_model_profile(h.provider, h.model, anchor, above, cx);
+        }
+    }
+
+    pub(super) fn close_model_profile(&mut self, cx: &mut Context<Self>) {
+        self.composer_x.profile = None;
+        cx.notify();
+    }
+
+    /// Escape in the card: stop editing, else close it.
+    pub(super) fn profile_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        let Some(card) = self.composer_x.profile.as_mut() else { return false };
+        if key != "escape" {
+            return false;
+        }
+        if card.editing.take().is_none() {
+            self.composer_x.profile = None;
+        }
+        cx.notify();
+        true
+    }
+
+    fn begin_nickname_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(card) = self.composer_x.profile.as_ref() else { return };
+        let current = self
+            .models
+            .iter()
+            .find(|m| m.provider == card.provider && m.id == card.model)
+            .and_then(|m| m.nickname.clone())
+            .unwrap_or_default();
+        let input = cx.new(|cx| TextInput::new("Nickname", false, cx).with_field_height());
+        input.update(cx, |i, cx| {
+            i.set_value(&current, cx);
+            i.select_all(cx);
+        });
+        let sub = cx.subscribe(&input, |this, input, ev, cx| {
+            if let TextInputEvent::Submit(_) = ev {
+                let value = input.read(cx).value().trim().to_string();
+                this.save_nickname(value, cx);
+            }
+        });
+        input.read(cx).focus_handle.clone().focus(window, cx);
+        if let Some(card) = self.composer_x.profile.as_mut() {
+            card.editing = Some((input, sub));
+        }
+        cx.notify();
+    }
+
+    /// Saves (or, empty, clears) the card's model's nickname on every client.
+    fn save_nickname(&mut self, value: String, cx: &mut Context<Self>) {
+        let Some(card) = self.composer_x.profile.as_mut() else { return };
+        card.editing = None;
+        let (provider, model) = (card.provider.clone(), card.model.clone());
+        let nickname: String = value.chars().take(40).collect();
+        let nickname = (!nickname.is_empty()).then_some(nickname);
+        self.composer_x.nickname_seq += 1;
+        let tag = format!("composer.nickname:{}", self.composer_x.nickname_seq);
+        self.client.call(
+            tag.clone(),
+            "models.setNickname",
+            json!({ "provider": provider, "model": model, "nickname": nickname }),
+        );
+        // Shown at once; models.updated confirms it, a failed save undoes it.
+        if let Some(m) = self.models.iter_mut().find(|m| m.provider == provider && m.id == model) {
+            let previous = std::mem::replace(&mut m.nickname, nickname.clone());
+            self.composer_x.nickname_undo.insert(tag, NicknameUndo { provider, model, previous, shown: nickname });
+        }
+        self.after_nickname_change(cx);
+        cx.notify();
+    }
+
+    /// Puts back the nickname a failed save replaced, unless something newer
+    /// (another save, a models.updated) has changed it since.
+    pub(super) fn undo_nickname(&mut self, tag: &str, cx: &mut Context<Self>) {
+        let Some(u) = self.composer_x.nickname_undo.remove(tag) else { return };
+        let Some(m) = self.models.iter_mut().find(|m| m.provider == u.provider && m.id == u.model) else { return };
+        if m.nickname == u.shown {
+            m.nickname = u.previous;
+            self.after_nickname_change(cx);
+        }
+    }
+
+    pub(super) fn after_nickname_change(&mut self, cx: &mut Context<Self>) {
+        let mut aliases = unique_aliases(&self.models);
+        for m in &self.models {
+            if let Some(n) = m.nickname.as_deref().map(str::trim).filter(|n| !n.is_empty() && !n.contains(char::is_whitespace)) {
+                if !aliases.iter().any(|a| a.eq_ignore_ascii_case(n)) {
+                    aliases.push(n.to_string());
+                }
+            }
+        }
+        self.chat_input.update(cx, |i, _| i.set_mention_aliases(aliases));
+        self.relabel_composer_pills(cx);
+    }
+
+    fn banner_image(&self, provider: &str, w: f32, h: f32, scale_factor: f32) -> Option<Arc<RenderImage>> {
+        let key = self.logo_key(provider);
+        let tint = self.provider_brand(base_provider(provider));
+        let tint_key = {
+            let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+            (to(tint.r) << 16) | (to(tint.g) << 8) | to(tint.b)
+        };
+        let cache_key = (key.clone().unwrap_or_default(), tint_key, w as u32, h as u32, (scale_factor * 100.0) as u32);
+        if let Some(hit) = self.composer_x.banners.images.borrow().get(&cache_key) {
+            return hit.clone();
+        }
+        let svg = banner_svg(key.as_deref().and_then(Self::logo_svg), tint, colors::BG_POPOVER(), w, h);
+        let image = crate::svg_anim::rasterize_svg_scaled(svg.as_bytes(), scale_factor.max(1.0));
+        self.composer_x.banners.images.borrow_mut().insert(cache_key, image.clone());
+        image
+    }
+
+    pub(super) fn render_model_profile(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let card = self.composer_x.profile.as_ref()?;
+        let presence = popover_open_presence(card.opened_at, &self.motion_live);
+        let handle = ModelHandle { provider: card.provider.clone(), model: card.model.clone(), reasoning: None };
+        let model = mentions::model_for_handle(&self.models, &handle);
+        let brand = self.provider_brand(base_provider(&card.provider));
+        let banner = self.banner_image(&card.provider, CARD_W, BANNER_H, window.scale_factor());
+        let owner = self.is_owner_principal();
+
+        let (title, subtitle) = match model {
+            Some(m) => match m.nickname.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                Some(n) => (n.to_string(), Some(m.display_name.clone())),
+                None => (m.display_name.clone(), None),
+            },
+            None => (mentions::fallback_handle_label(&handle), Some("Not available now".to_string())),
+        };
+
+        let label = |t: &'static str| div().w(px(76.)).flex_shrink_0().text_size(px(11.)).text_color(colors::TEXT_MUTED()).child(t);
+        let row = |t: &'static str, v: AnyElement| {
+            div().flex().items_baseline().gap(px(8.)).min_w_0().child(label(t)).child(div().flex_1().min_w_0().child(v)).into_any_element()
+        };
+        let text = |s: String| div().truncate().text_size(px(12.)).text_color(colors::TEXT_SECONDARY()).child(s).into_any_element();
+
+        let mut facts: Vec<AnyElement> = Vec::new();
+        facts.push(row(
+            "Model",
+            div()
+                .truncate()
+                .font_family(MONO_FONT)
+                .text_size(px(11.))
+                .text_color(colors::TEXT_SECONDARY())
+                .child(format!("{}/{}", base_provider(&card.provider), card.model))
+                .into_any_element(),
+        ));
+        if let Some(m) = model {
+            let device = match &m.device {
+                Some(d) => {
+                    let how = match m.runs_on.as_deref() {
+                        Some("remote-session") => " · runs there",
+                        Some("remote-stream") => " · tools run here",
+                        _ => "",
+                    };
+                    format!("{}{how}", d.name)
+                }
+                None => "This device".to_string(),
+            };
+            facts.push(row("Device", text(device)));
+            if m.context_window > 0 {
+                let ctx = match m.max_output_tokens {
+                    Some(out) if out > 0 => format!("{} · {} out", format_tokens(m.context_window), format_tokens(out)),
+                    _ => format_tokens(m.context_window),
+                };
+                facts.push(row("Context", text(ctx)));
+            }
+            let levels = m.reasoning_levels();
+            if !levels.is_empty() {
+                let chips = div().flex().flex_wrap().gap(px(4.)).children(levels.into_iter().map(|l| {
+                    let default = l == m.default_reasoning;
+                    div()
+                        .px(px(6.))
+                        .rounded(px(scale::RADIUS_SM))
+                        .text_size(px(10.5))
+                        .when(default, |d| d.bg(pill_bg(colors::ACCENT_AMBER())).text_color(colors::ACCENT_AMBER()))
+                        .when(!default, |d| d.border_1().border_color(colors::BORDER_SUBTLE()).text_color(colors::TEXT_SECONDARY()))
+                        .child(l.label())
+                }));
+                facts.push(row("Reasoning", chips.into_any_element()));
+            }
+            facts.push(row("Transport", text(m.transport.clone())));
+        }
+        let turns = self.active_detail().map(|d| turns_by(&d.sections, &card.provider, &card.model)).unwrap_or(0);
+        facts.push(row(
+            "This session",
+            text(match turns {
+                0 => "No turns yet".to_string(),
+                1 => "1 turn".to_string(),
+                n => format!("{n} turns"),
+            }),
+        ));
+
+        let name_block: AnyElement = match card.editing.as_ref() {
+            Some((input, _)) => div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(input.clone())
+                .child(div().text_size(px(10.5)).text_color(colors::TEXT_MUTED()).child(match model {
+                    Some(m) => format!("Shown instead of {} everywhere", m.display_name),
+                    None => "Shown everywhere".to_string(),
+                }))
+                .into_any_element(),
+            None => div()
+                .flex()
+                .items_start()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(div().truncate().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(colors::TEXT_PRIMARY()).child(title))
+                        .when_some(subtitle, |d, s| d.child(div().truncate().text_size(px(12.)).text_color(colors::TEXT_MUTED()).child(s))),
+                )
+                .when(owner && model.is_some(), |d| {
+                    d.child(
+                        icon_button("profile-nickname-edit".into(), Icon::PencilSimple, 13.0)
+                            .tooltip(tooltip("Nickname", None))
+                            .on_click(cx.listener(|this, _ev, window, cx| this.begin_nickname_edit(window, cx))),
+                    )
+                })
+                .into_any_element(),
+        };
+
+        let avatar = div()
+            .absolute()
+            .left(px(14.))
+            .top(px(BANNER_H - AVATAR / 2.0 - 6.0))
+            .size(px(AVATAR))
+            .rounded(px(scale::RADIUS_CARD))
+            .bg(colors::BG_ELEVATED())
+            .border_1()
+            .border_color(tint(brand, 0.45))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(self.provider_logo(&card.provider, 22.0));
+
+        let panel = div()
+            .id("model-profile")
+            .relative()
+            .top(px((1.0 - presence) * if card.above { 6.0 } else { -6.0 }))
+            .opacity(presence)
+            .occlude()
+            .w(px(CARD_W))
+            .rounded(px(scale::RADIUS_FLOAT))
+            .bg(colors::BG_POPOVER())
+            .border_1()
+            .border_color(colors::BORDER_STRONG())
+            .shadow(popover_shadow(presence))
+            .overflow_hidden()
+            .on_mouse_down_out(cx.listener(|this, _ev, _w, cx| this.close_model_profile(cx)))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(BANNER_H))
+                    .when_some(banner, |d, image| d.child(img(image).absolute().inset_0().size_full().object_fit(ObjectFit::Fill))),
+            )
+            .child(rim_light(0.09))
+            .child(avatar)
+            .child(
+                div()
+                    .px(px(14.))
+                    .pt(px(AVATAR / 2.0 - 2.0))
+                    .pb(px(14.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(name_block)
+                    .child(div().flex().flex_col().gap(px(6.)).children(facts)),
+            );
+
+        let (position, corner) = if card.above {
+            (point(card.anchor.x - px(8.), self.above_composer(card.anchor.y)), Corner::BottomLeft)
+        } else {
+            (point(card.anchor.x - px(8.), card.anchor.y + px(24.)), Corner::TopLeft)
+        };
+        Some(
+            deferred(anchored().position(position).anchor(corner).snap_to_window_with_margin(px(8.)).child(panel))
+                .with_priority(3)
+                .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn banner_svg_tiles_the_logo_and_parses() {
+        let logo = r##"<svg fill="currentColor" fill-rule="evenodd" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M2 2h20v20H2z"/></svg>"##;
+        let svg = banner_svg(Some(logo), gpui::rgb(0x336699), gpui::rgb(0x141416), 300.0, 80.0);
+        assert!(svg.contains("rotate(-30)") && svg.contains("#336699") && svg.contains("fill-rule=\"evenodd\""));
+        assert!(!svg.contains("currentColor"));
+        assert!(crate::svg_anim::rasterize_svg_scaled(svg.as_bytes(), 1.0).is_some());
+        assert!(crate::svg_anim::rasterize_svg_scaled(banner_svg(None, gpui::rgb(0x336699), gpui::rgb(0x141416), 300.0, 80.0).as_bytes(), 2.0).is_some());
+    }
+}

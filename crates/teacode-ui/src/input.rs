@@ -18,6 +18,7 @@ use gpui::{
 use crate::icons::{icon, Icon};
 use crate::live_md::{self, LineClass, SourceStyle};
 use crate::md_edit;
+use crate::mentions::{pill_delete_range, replace_display, snap_out_of_pill, to_canonical, widen_to_pills, DisplayText, Edge, ModelHandle, Pill};
 use crate::scroll::ScrollAreaExt;
 use crate::media::{read_files_from_clipboard, IncomingFiles};
 use crate::selection::{build_runs, chip_suffix_text, chip_text, CHIP_PAD_X, word_range, Shaped, SpanStyle, TextLines};
@@ -28,6 +29,9 @@ pub enum TextInputEvent {
     Changed(String),
     /// A recognised `@mention` token was clicked; `anchor` is its window-space top-left.
     MentionClicked { range: Range<usize>, alias: String, anchor: Point<Pixels> },
+    /// A model pill was clicked; `handle` is its `@model:"…"` handle and
+    /// `anchor` its window-space top-left.
+    PillClicked { handle: String, anchor: Point<Pixels> },
     /// A recognised `$macro` token was clicked; `anchor` is its window-space top-left.
     MacroClicked { name: String, anchor: Point<Pixels> },
     /// Files (clipboard images, copied files or folders) were pasted into this input.
@@ -51,6 +55,7 @@ pub enum TextInputEvent {
 struct Snapshot {
     text: String,
     sel: Range<usize>,
+    pills: Vec<Pill>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -64,6 +69,9 @@ pub struct Editor {
     pub text: String,
     pub sel: Range<usize>,
     pub reversed: bool,
+    /// Atomic model pills over `text` (see `crate::mentions`): edits never
+    /// cut one and the caret never rests inside one.
+    pub pills: Vec<Pill>,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
     last_edit: EditKind,
@@ -75,6 +83,7 @@ impl Editor {
             text: String::new(),
             sel: 0..0,
             reversed: false,
+            pills: Vec::new(),
             undo: Vec::new(),
             redo: Vec::new(),
             last_edit: EditKind::None,
@@ -98,7 +107,7 @@ impl Editor {
         if kind == EditKind::Typing && self.last_edit == EditKind::Typing {
             return;
         }
-        self.undo.push(Snapshot { text: self.text.clone(), sel: self.sel.clone() });
+        self.undo.push(Snapshot { text: self.text.clone(), sel: self.sel.clone(), pills: self.pills.clone() });
         if self.undo.len() > 200 {
             self.undo.remove(0);
         }
@@ -107,7 +116,7 @@ impl Editor {
     }
 
     pub fn move_to(&mut self, ix: usize) {
-        let ix = clamp_boundary(&self.text, ix);
+        let ix = snap_out_of_pill(&self.pills, clamp_boundary(&self.text, ix), None);
         self.sel = ix..ix;
         self.reversed = false;
         self.last_edit = EditKind::None;
@@ -116,6 +125,8 @@ impl Editor {
     pub fn select_to(&mut self, ix: usize) {
         let ix = clamp_boundary(&self.text, ix);
         let anchor = self.anchor();
+        // A selection takes a pill whole: its moving end leaves the pill away from the anchor.
+        let ix = snap_out_of_pill(&self.pills, ix, Some(if ix < anchor { Edge::Start } else { Edge::End }));
         if ix < anchor {
             self.sel = ix..anchor;
             self.reversed = true;
@@ -127,8 +138,54 @@ impl Editor {
     }
 
     pub fn select_range(&mut self, r: Range<usize>) {
-        self.sel = clamp_boundary(&self.text, r.start)..clamp_boundary(&self.text, r.end);
+        let (a, b) = (clamp_boundary(&self.text, r.start), clamp_boundary(&self.text, r.end));
+        self.sel = if self.pills.is_empty() { a..b } else if a == b { let c = snap_out_of_pill(&self.pills, a, None); c..c } else { widen_to_pills(&self.pills, a, b) };
         self.reversed = false;
+    }
+
+    /// The text with each pill back to its handle (what is sent and saved).
+    pub fn canonical(&self) -> String {
+        if self.pills.is_empty() {
+            return self.text.clone();
+        }
+        to_canonical(&self.text, &self.pills)
+    }
+
+    /// Replaces everything with `d` (one undo step), caret at the end.
+    pub fn set_display(&mut self, d: DisplayText) {
+        self.snapshot(EditKind::Other);
+        self.last_edit = EditKind::Other;
+        self.text = d.text;
+        self.pills = d.pills;
+        let c = self.text.len();
+        self.sel = c..c;
+        self.reversed = false;
+    }
+
+    /// Puts a pill for `handle` (`@label`) over `range`, a space after it, and the caret after that.
+    pub fn insert_pill(&mut self, range: Range<usize>, handle: &str, label: &str) {
+        let range = clamp_boundary(&self.text, range.start)..clamp_boundary(&self.text, range.end);
+        let range = if range.is_empty() { let c = snap_out_of_pill(&self.pills, range.start, Some(Edge::End)); c..c } else { widen_to_pills(&self.pills, range.start, range.end) };
+        self.snapshot(EditKind::Other);
+        self.last_edit = EditKind::Other;
+        let d = DisplayText { text: std::mem::take(&mut self.text), pills: std::mem::take(&mut self.pills) };
+        let (next, cursor) = crate::mentions::insert_pill(&d, range.start, range.end, handle, label);
+        self.text = next.text;
+        self.pills = next.pills;
+        self.sel = cursor..cursor;
+        self.reversed = false;
+    }
+
+    /// Removes the pill at `range` and one space after it (or before it, at the end).
+    pub fn remove_pill(&mut self, range: Range<usize>) {
+        let mut r = range;
+        if self.text[r.end..].starts_with(' ') {
+            r.end += 1;
+        } else if r.start > 0 && self.text[..r.start].ends_with(' ') {
+            r.start -= 1;
+        }
+        self.replace(Some(r), "");
+        self.last_edit = EditKind::Other;
     }
 
     pub fn select_all(&mut self) {
@@ -145,8 +202,37 @@ impl Editor {
         if !typing {
             self.last_edit = EditKind::Other;
         }
-        self.text.replace_range(range.clone(), new);
-        let c = range.start + new.len();
+        if self.pills.is_empty() {
+            self.text.replace_range(range.clone(), new);
+            let c = range.start + new.len();
+            self.sel = c..c;
+            self.reversed = false;
+            return;
+        }
+        // Only what really changes is replaced, so rewriting a whole line
+        // (a list marker, a heading) keeps the pills on it.
+        let old = &self.text[range.clone()];
+        let mut p = old.bytes().zip(new.bytes()).take_while(|(a, b)| a == b).count();
+        while !(old.is_char_boundary(p) && new.is_char_boundary(p)) {
+            p -= 1;
+        }
+        let mut s = old[p..].bytes().rev().zip(new[p..].bytes().rev()).take_while(|(a, b)| a == b).count();
+        while !(old.is_char_boundary(old.len() - s) && new.is_char_boundary(new.len() - s)) {
+            s -= 1;
+        }
+        let (rs, re) = (range.start + p, range.end - s);
+        let ins = &new[p..new.len() - s];
+        let widened = widen_to_pills(&self.pills, rs, re);
+        let d = DisplayText { text: std::mem::take(&mut self.text), pills: std::mem::take(&mut self.pills) };
+        let (next, cursor) = replace_display(&d, rs, re, ins);
+        self.text = next.text;
+        self.pills = next.pills;
+        let c = if widened == (rs..re) {
+            range.start + new.len()
+        } else {
+            cursor + if widened.end == re { s } else { 0 }
+        };
+        let c = clamp_boundary(&self.text, c);
         self.sel = c..c;
         self.reversed = false;
     }
@@ -157,7 +243,11 @@ impl Editor {
             if c == 0 {
                 return false;
             }
-            let to = if word { prev_word(&self.text, c) } else { prev_char(&self.text, c) };
+            let to = match pill_delete_range(&self.pills, c, false) {
+                Some(r) => r.start,
+                None if word => prev_word(&self.text, c),
+                None => prev_char(&self.text, c),
+            };
             self.sel = to..c;
         }
         self.replace(None, "");
@@ -171,7 +261,11 @@ impl Editor {
             if c >= self.text.len() {
                 return false;
             }
-            let to = if word { next_word(&self.text, c) } else { next_char(&self.text, c) };
+            let to = match pill_delete_range(&self.pills, c, true) {
+                Some(r) => r.end,
+                None if word => next_word(&self.text, c),
+                None => next_char(&self.text, c),
+            };
             self.sel = c..to;
         }
         self.replace(None, "");
@@ -181,9 +275,10 @@ impl Editor {
 
     pub fn undo(&mut self) -> bool {
         let Some(prev) = self.undo.pop() else { return false };
-        self.redo.push(Snapshot { text: self.text.clone(), sel: self.sel.clone() });
+        self.redo.push(Snapshot { text: self.text.clone(), sel: self.sel.clone(), pills: self.pills.clone() });
         self.text = prev.text;
         self.sel = prev.sel;
+        self.pills = prev.pills;
         self.reversed = false;
         self.last_edit = EditKind::None;
         true
@@ -191,9 +286,10 @@ impl Editor {
 
     pub fn redo(&mut self) -> bool {
         let Some(next) = self.redo.pop() else { return false };
-        self.undo.push(Snapshot { text: self.text.clone(), sel: self.sel.clone() });
+        self.undo.push(Snapshot { text: self.text.clone(), sel: self.sel.clone(), pills: self.pills.clone() });
         self.text = next.text;
         self.sel = next.sel;
+        self.pills = next.pills;
         self.reversed = false;
         self.last_edit = EditKind::None;
         true
@@ -542,6 +638,9 @@ pub struct TextInput {
     /// Live inline markdown: styled as typed (markup dimmed, never hidden),
     /// with the doc editor's formatting shortcuts while focused.
     markdown: bool,
+    /// A suggested prompt shown in place of the placeholder while empty;
+    /// Tab or Right takes it (see `crate::app::ghost_text`).
+    ghost: Option<SharedString>,
     id: SharedString,
 }
 
@@ -572,6 +671,7 @@ impl TextInput {
             field: false,
             bare: false,
             markdown: false,
+            ghost: None,
             id: SharedString::from(format!("text-input-{n}")),
         }
     }
@@ -626,6 +726,58 @@ impl TextInput {
 
     pub fn value(&self) -> &str {
         &self.ed.text
+    }
+
+    /// The text with model pills as their handles: what to send or save.
+    pub fn canonical_value(&self) -> String {
+        self.ed.canonical()
+    }
+
+    pub fn pills(&self) -> &[Pill] {
+        &self.ed.pills
+    }
+
+    /// Loads canonical text (handles become pills labelled by `label_for`).
+    pub fn set_canonical(&mut self, text: &str, label_for: impl Fn(&ModelHandle) -> String, cx: &mut Context<Self>) {
+        let d = crate::mentions::to_display(text, label_for);
+        self.ed.set_display(d);
+        self.changed(cx);
+    }
+
+    /// Relabels pills (a nickname changed) without touching the undo history.
+    pub fn relabel_pills(&mut self, label_for: impl Fn(&ModelHandle) -> String, cx: &mut Context<Self>) {
+        if self.ed.pills.is_empty() {
+            return;
+        }
+        let d = crate::mentions::to_display(&self.ed.canonical(), label_for);
+        if d.text != self.ed.text {
+            self.ed.text = d.text;
+            self.ed.pills = d.pills;
+            let c = self.ed.text.len();
+            self.ed.sel = c..c;
+            self.ed.reversed = false;
+            self.changed(cx);
+        }
+    }
+
+    /// Puts a pill for `handle` over `range` (see [`Editor::insert_pill`]).
+    pub fn insert_pill(&mut self, range: Range<usize>, handle: &str, label: &str, cx: &mut Context<Self>) {
+        self.ed.insert_pill(range, handle, label);
+        self.changed(cx);
+    }
+
+    /// Removes the pill at `range` with the space beside it.
+    pub fn remove_pill(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        self.ed.remove_pill(range);
+        self.changed(cx);
+    }
+
+    pub fn set_ghost(&mut self, ghost: Option<String>, cx: &mut Context<Self>) {
+        let next = ghost.map(SharedString::from);
+        if self.ghost != next {
+            self.ghost = next;
+            cx.notify();
+        }
     }
 
     pub fn cursor(&self) -> usize {
@@ -767,7 +919,15 @@ impl TextInput {
     fn chip_tokens(&self) -> Vec<(Range<usize>, Rgba, Option<Range<usize>>)> {
         let text = &self.ed.text;
         let mut tokens: Vec<(Range<usize>, Rgba, Option<Range<usize>>)> = Vec::new();
+        // Model pills first: they are atomic, and their ` · device` reads muted.
+        for p in &self.ed.pills {
+            let suffix = pill_device_suffix(text, p);
+            tokens.push((p.range(), colors::ACCENT_BLUE(), suffix));
+        }
         for (r, label) in file_token_ranges(text, &self.file_tokens) {
+            if tokens.iter().any(|(er, _, _)| er.start < r.end && r.start < er.end) {
+                continue;
+            }
             let suffix = file_token_lines(text, &r, &label).map(|(s, _)| s);
             tokens.push((r, colors::ACCENT_AMBER(), suffix));
         }
@@ -807,6 +967,15 @@ impl TextInput {
         let m = ks.modifiers;
         let ctrl = m.control || m.platform;
         let key = ks.key.as_str();
+        if !ctrl && !m.alt && !m.shift {
+            let ghost = self.ghost.as_ref().map(|g| g.to_string());
+            if let Some(text) = crate::app::ghost_text::accept_suggestion(&self.ed.text, ghost.as_deref(), key, self.marked.is_some(), false) {
+                self.ed.replace(None, &text);
+                self.changed(cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
         if self.markdown && self.multiline && self.markdown_key(m, key, cx) {
             self.preferred_x = None;
             cx.stop_propagation();
@@ -843,6 +1012,7 @@ impl TextInput {
                 "left" | "right" => {
                     let c = self.ed.cursor();
                     let t = if key == "left" { prev_word(&self.ed.text, c) } else { next_word(&self.ed.text, c) };
+                    let t = snap_out_of_pill(&self.ed.pills, t, Some(if key == "left" { Edge::Start } else { Edge::End }));
                     if m.shift { self.ed.select_to(t) } else { self.ed.move_to(t) }
                     self.reveal_cursor = true;
                     cx.notify();
@@ -884,9 +1054,9 @@ impl TextInput {
                     let t = if !m.shift && !self.ed.sel.is_empty() {
                         if key == "left" { self.ed.sel.start } else { self.ed.sel.end }
                     } else if key == "left" {
-                        prev_char(&self.ed.text, c)
+                        snap_out_of_pill(&self.ed.pills, prev_char(&self.ed.text, c), Some(Edge::Start))
                     } else {
-                        next_char(&self.ed.text, c)
+                        snap_out_of_pill(&self.ed.pills, next_char(&self.ed.text, c), Some(Edge::End))
                     };
                     if m.shift { self.ed.select_to(t) } else { self.ed.move_to(t) }
                     self.reveal_cursor = true;
@@ -938,6 +1108,10 @@ impl TextInput {
                     _ => {
                         if ev.modifiers.shift {
                             self.ed.select_to(ix)
+                        } else if let Some(p) = self.ed.pills.iter().find(|p| ix >= p.start && ix < p.end).cloned() {
+                            self.ed.move_to(p.end);
+                            let anchor = self.point_for_index(p.start).unwrap_or(ev.position);
+                            cx.emit(TextInputEvent::PillClicked { handle: p.handle, anchor });
                         } else {
                             self.ed.move_to(ix);
                             self.selecting = true;
@@ -1208,7 +1382,7 @@ impl Element for InputElement {
         let line_height = style.line_height.to_pixels(font_size.into(), window.rem_size());
 
         let (text, runs): (SharedString, _) = if input.ed.text.is_empty() {
-            let ph = input.placeholder.clone();
+            let ph = input.ghost.clone().filter(|_| input.marked.is_none()).unwrap_or_else(|| input.placeholder.clone());
             let spans = vec![(0..ph.len(), SpanStyle { color: Some(colors::TEXT_MUTED().into()), ..Default::default() })];
             let runs = build_runs(&ph, &style, &spans);
             (ph, runs)
@@ -1217,7 +1391,12 @@ impl Element for InputElement {
             let tokens = input.chip_tokens();
             let mut spans: Vec<(Range<usize>, SpanStyle)> = Vec::new();
             for (r, accent, suffix) in &tokens {
+                let is_pill = input.ed.pills.iter().any(|p| p.start == r.start);
                 match suffix {
+                    Some(sfx) if is_pill => {
+                        spans.push((r.start..sfx.start, chip_text(*accent)));
+                        spans.push((sfx.clone(), pill_device_text()));
+                    }
                     Some(sfx) => {
                         spans.push((r.start..sfx.start, chip_text(*accent)));
                         spans.push((sfx.clone(), chip_suffix_text(*accent)));
@@ -1482,6 +1661,16 @@ fn paint_markdown_blocks(window: &mut Window, lines: &TextLines, md: &SourceStyl
     }
 }
 
+/// A pill's ` · device` part (from the separator to its end), if it has one.
+pub fn pill_device_suffix(text: &str, p: &Pill) -> Option<Range<usize>> {
+    text.get(p.range())?.rfind(crate::mentions::DEVICE_SEP).map(|i| p.start + i..p.end)
+}
+
+/// Text style for a pill's ` · device` part: muted, so the model reads first.
+pub fn pill_device_text() -> SpanStyle {
+    SpanStyle { color: Some(colors::TEXT_MUTED().into()), weight: Some(gpui::FontWeight::NORMAL), ..Default::default() }
+}
+
 /// Finds all teacode Tab IDs (`<session>:chat`, `<session>:sub:<id>`, `<session>:term:<id>`,
 /// `<session>:browser:<id>`) in `text`.
 pub fn tab_id_ranges(text: &str) -> Vec<(Range<usize>, String)> {
@@ -1539,6 +1728,72 @@ mod tests {
         e.move_to(0);
         assert_eq!(next_word(&e.text, 0), 3);
         assert_eq!(prev_word("foo bar", 7), 4);
+    }
+
+    fn pill_editor() -> Editor {
+        let mut e = Editor::new();
+        e.set_display(crate::mentions::to_display("hi @model:\"a/b\" there", |_| "Big Model · box".into()));
+        e
+    }
+
+    #[test]
+    fn pills_stay_atomic_in_the_editor() {
+        let mut e = pill_editor();
+        assert_eq!(e.text, "hi @Big Model · box there");
+        let p = e.pills[0].clone();
+        // Backspace at its end takes it whole; undo brings it back as a pill.
+        e.move_to(p.end);
+        assert!(e.backspace(false));
+        assert_eq!(e.text, "hi  there");
+        assert!(e.pills.is_empty());
+        assert!(e.undo());
+        assert_eq!(e.pills, vec![p.clone()]);
+        assert_eq!(e.canonical(), "hi @model:\"a/b\" there");
+        assert!(e.redo());
+        assert!(e.pills.is_empty());
+        assert!(e.undo());
+        // Delete at its start too.
+        e.move_to(p.start);
+        assert!(e.delete(false));
+        assert_eq!(e.text, "hi  there");
+        assert!(e.undo());
+        // The caret never rests inside: a click snaps to the nearer edge.
+        e.move_to(p.start + 2);
+        assert_eq!(e.cursor(), p.start);
+        e.move_to(p.end - 1);
+        assert_eq!(e.cursor(), p.end);
+        // A selection cutting into it takes it whole.
+        e.move_to(0);
+        e.select_to(p.start + 3);
+        assert_eq!(e.sel, 0..p.end);
+        // Typing inside lands after it.
+        e.sel = p.start + 3..p.start + 3;
+        e.replace(None, "x");
+        assert_eq!(&e.text[p.end..p.end + 1], "x");
+        assert_eq!(e.pills, vec![p.clone()]);
+    }
+
+    #[test]
+    fn rewriting_a_line_keeps_its_pills() {
+        let mut e = pill_editor();
+        let text = e.text.clone();
+        // A whole-line rewrite (as a list marker toggle does) keeps the pill.
+        e.replace(Some(0..text.len()), &format!("- {text}"));
+        assert_eq!(e.pills.len(), 1);
+        assert_eq!(&e.text[e.pills[0].range()], "@Big Model · box");
+        assert_eq!(e.canonical(), "- hi @model:\"a/b\" there");
+        // Clearing drops them.
+        e.select_all();
+        e.replace(None, "");
+        assert!(e.pills.is_empty());
+        // A pill inserted over a typed query, with a space after.
+        let mut e = Editor::new();
+        e.replace(None, "@op");
+        e.insert_pill(0..3, "@model:\"a/opus\"", "Opus");
+        assert_eq!(e.text, "@Opus ");
+        assert_eq!(e.cursor(), 6);
+        e.remove_pill(0..5);
+        assert_eq!(e.text, "");
     }
 
     #[test]
@@ -1606,6 +1861,7 @@ mod tests {
             description: None,
             device: None,
             runs_on: None,
+            nickname: None,
         }];
         assert_eq!(
             active_mention_query_for_models("@sonnet low", 11, &models, None),

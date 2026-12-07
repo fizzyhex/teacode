@@ -222,15 +222,15 @@ impl TeaCodeApp {
         if !limits.is_empty() {
             self.usage_limits = limits;
         }
-        let aliases = unique_aliases(&models);
-        self.chat_input.update(cx, |i, _| i.set_mention_aliases(aliases));
         self.models = models;
+        // Aliases and single-word nicknames highlight; pills follow new labels.
+        self.after_nickname_change(cx);
         cx.notify();
     }
 
     // ---- Logos -------------------------------------------------------------
 
-    fn logo_key(&self, provider: &str) -> Option<String> {
+    pub(super) fn logo_key(&self, provider: &str) -> Option<String> {
         let effective = if let Some(rest) = provider.strip_prefix("remote:") {
             rest.split_once(':').map(|(_, p)| p).unwrap_or(provider)
         } else {
@@ -240,6 +240,11 @@ impl TeaCodeApp {
             return Some(p.logo.clone());
         }
         fallback_logo_key(effective).map(str::to_string)
+    }
+
+    /// The SVG source of vendor mark `key`.
+    pub(super) fn logo_svg(key: &str) -> Option<&'static str> {
+        LOGOS.iter().find(|(k, _)| *k == key).and_then(|(_, b)| std::str::from_utf8(b).ok())
     }
 
     fn logo_image(&self, key: &str) -> Option<Arc<RenderImage>> {
@@ -404,7 +409,8 @@ impl TeaCodeApp {
 
     /// Placeholder rows (provider not ready) can't take a turn; say why instead of sending.
     pub(super) fn blocked_by_setup(&self, text: &str) -> Option<String> {
-        let mentions = self.extract_mentions_from_input(text);
+        let mut mentions = self.pill_mentions(text);
+        mentions.extend(self.extract_mentions_from_input(text));
         let target = mentions
             .iter()
             .filter_map(|m| m.model.as_ref().and_then(|id| self.models.iter().find(|x| &x.id == id && Some(&x.provider) == m.provider.as_ref())))
@@ -422,8 +428,9 @@ impl TeaCodeApp {
 
     /// Which provider (if any) the setup card should show for the current draft.
     fn setup_card_target(&self, draft: &str) -> Option<&ProviderInfo> {
-        let mentioned = self
-            .extract_mentions_from_input(draft)
+        let mut mentions = self.pill_mentions(draft);
+        mentions.extend(self.extract_mentions_from_input(draft));
+        let mentioned = mentions
             .into_iter()
             .filter_map(|m| {
                 let id = m.model?;
