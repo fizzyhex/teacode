@@ -42,6 +42,8 @@
   --h-lg: 44px;
   /* Smallest comfortable touch target. Small controls reach it through an invisible hit area. */
   --hit: 44px;
+  /* A message's floating action bar: its buttons plus the bar's padding and border. */
+  --msg-bar-h: calc(var(--h-xs) + 8px);
 
   /* One gutter for the transcript and the dock so their edges line up. */
   --gutter: 14px;
@@ -60,6 +62,7 @@
   :root {
     --h-md: 40px;
     --gutter: 12px;
+    --msg-bar-h: calc(var(--h-sm) + 8px);
   }
 }
 
@@ -1178,9 +1181,13 @@ button:disabled {
 }
 
 .transcript-items {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 12px;
+  /* A slot under the last item for its action bar or, while a turn runs, the
+     thinking row: both float there, so neither shifts the chat as it comes and goes. */
+  padding-bottom: calc(6px + var(--msg-bar-h));
 }
 
 /* New messages, answers and tools ease in as they arrive. */
@@ -1669,10 +1676,15 @@ button:disabled {
 /* Thinking row */
 
 .thinking-row {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: var(--msg-bar-h);
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 6px 2px;
+  padding: 0 2px;
   font-size: 13px;
 }
 
@@ -3705,6 +3717,21 @@ button.tc-chip:active {
   animation: pop-in var(--dur) var(--ease-out);
 }
 
+/* The last item's bar floats in the slot `.transcript-items` keeps for it. */
+.msg-action-bar-docked {
+  position: absolute;
+  top: 100%;
+  z-index: 6;
+}
+
+.msg-action-bar-docked.msg-action-bar-right {
+  right: 0;
+}
+
+.msg-action-bar-docked.msg-action-bar-left {
+  left: 0;
+}
+
 .msg-action-bar-hover {
   display: none;
 }
@@ -3713,8 +3740,7 @@ button.tc-chip:active {
   .msg-action-bar-hover {
     display: flex;
     position: absolute;
-    top: calc(100% + 4px);
-    margin-top: 0;
+    top: 100%;
     z-index: 6;
     opacity: 0;
     pointer-events: none;
@@ -3853,29 +3879,35 @@ button.tc-chip:active {
 
 .msg-action-tip-center {
   left: 50%;
-  transform: translateX(-50%) translateY(3px);
+  transform: translateX(calc(-50% + var(--tip-dx, 0px))) translateY(3px);
 }
 
 .msg-action-tip-center.msg-action-tip-open {
-  transform: translateX(-50%) translateY(0);
+  transform: translateX(calc(-50% + var(--tip-dx, 0px)));
 }
 
 .msg-action-tip-left {
   left: 0;
-  transform: translateY(3px);
-}
-
-.msg-action-tip-left.msg-action-tip-open {
-  transform: translateY(0);
 }
 
 .msg-action-tip-right {
   right: 0;
-  transform: translateY(3px);
 }
 
+.msg-action-tip-left,
+.msg-action-tip-right {
+  transform: translateX(var(--tip-dx, 0px)) translateY(3px);
+}
+
+.msg-action-tip-left.msg-action-tip-open,
 .msg-action-tip-right.msg-action-tip-open {
-  transform: translateY(0);
+  transform: translateX(var(--tip-dx, 0px));
+}
+
+/* No room above (the message sits at the top of the transcript): open below instead. */
+.msg-action-tip-below {
+  bottom: auto;
+  top: calc(100% + 7px);
 }
 
 .msg-action-tip-open {

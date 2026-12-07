@@ -131,11 +131,13 @@ function UserMessageBubble({
   sessionId,
   message,
   actionBarVisible,
+  actionBarDocked,
   onSelect,
 }: {
   sessionId: string;
   message: UserMessage;
   actionBarVisible: boolean;
+  actionBarDocked: boolean;
   onSelect: () => void;
 }) {
   const [editing, setEditing] = useState(false);
@@ -288,6 +290,7 @@ function UserMessageBubble({
           actions={actions}
           align="right"
           visible={isUnread || actionBarVisible}
+          docked={actionBarDocked}
           ariaLabel="User message actions"
         />
       )}
@@ -299,11 +302,13 @@ function AssistantSectionView({
   sessionId,
   section,
   actionBarVisible,
+  actionBarDocked,
   onSelect,
 }: {
   sessionId: string;
   section: ChatSection;
   actionBarVisible: boolean;
+  actionBarDocked: boolean;
   onSelect: () => void;
 }) {
   const [copied, triggerCopy] = useCopyFeedback();
@@ -339,6 +344,7 @@ function AssistantSectionView({
         actions={actions}
         align="left"
         visible={actionBarVisible}
+        docked={actionBarDocked}
         ariaLabel="Assistant response actions"
       />
     </article>
@@ -510,6 +516,17 @@ export function Transcript({
     return null;
   }, [items]);
 
+  // The transcript keeps a slot under its last item (see `.transcript-items`)
+  // for the last message's action bar or, while a turn runs, the thinking row.
+  // Neither takes room of its own there, so replies arriving and turns starting
+  // or ending never shift the chat. A bar higher up (a tapped message, an
+  // unread one) sits in the flow below its message.
+  const last = items[items.length - 1];
+  const lastKey = !last || last.kind === "tool" ? null : `${last.kind === "message" ? "m" : "s"}-${last.data.id}`;
+  const dockedKey = active ? null : lastKey;
+  const barVisible = (key: string) =>
+    focusedKey !== null ? focusedKey === key : !active && key === latestMsgKey;
+
   const toggleFocus = (key: string) => {
     setFocusedKey((prev) => (prev === key ? null : key));
   };
@@ -534,26 +551,26 @@ export function Transcript({
       {items.map((item) => {
         if (item.kind === "message") {
           const key = `m-${item.data.id}`;
-          const visible = focusedKey !== null ? focusedKey === key : key === latestMsgKey;
           return (
             <UserMessageBubble
               key={key}
               sessionId={sessionId}
               message={item.data}
-              actionBarVisible={visible}
+              actionBarVisible={barVisible(key)}
+              actionBarDocked={key === dockedKey}
               onSelect={() => toggleFocus(key)}
             />
           );
         }
         if (item.kind === "section") {
           const key = `s-${item.data.id}`;
-          const visible = focusedKey !== null ? focusedKey === key : key === latestMsgKey;
           return (
             <AssistantSectionView
               key={key}
               sessionId={sessionId}
               section={item.data}
-              actionBarVisible={visible}
+              actionBarVisible={barVisible(key)}
+              actionBarDocked={key === dockedKey}
               onSelect={() => toggleFocus(key)}
             />
           );
