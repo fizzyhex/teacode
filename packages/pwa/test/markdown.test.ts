@@ -256,3 +256,21 @@ describe("sent messages", () => {
     expect(parts.every((p) => p.kind === "text")).toBe(true);
   });
 });
+
+describe("tables and ordered lists", () => {
+  test("table column alignment uses classes, never inline styles (CSP)", () => {
+    const html = renderMarkdown("| Name | Kind | Size |\n|:--|:-:|--:|\n| a | **b** | 3 |\n");
+    expect(html).toContain("<table>");
+    expect(html).not.toContain("style=");
+    expect(html).toContain('<th class="md-align-left">Name</th>');
+    expect(html).toContain('<th class="md-align-center">Kind</th>');
+    expect(html).toContain('<td class="md-align-right">3</td>');
+    expect(html).toContain('<td class="md-align-center"><strong>b</strong></td>');
+  });
+
+  test("ordered lists keep their start number and nest", () => {
+    const html = renderMarkdown("3. three\n4. four\n   1. sub\n      - deep\n5. five\n");
+    expect(html).toContain('<ol start="3">');
+    expect(html).toMatch(/<li>four\s*<ol>\s*<li>sub\s*<ul>\s*<li>deep<\/li>/);
+  });
+});

@@ -62,11 +62,30 @@ fn match_tab_id_at(input: &str, start: usize) -> Option<usize> {
     }
 }
 
+/// What starts a list item: a bullet, or its number in an ordered list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListMarker {
+    Bullet,
+    Number(u64),
+}
+
+/// A table column's alignment, from its delimiter cell (`:--`, `:-:`, `--:`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableAlign {
+    None,
+    Left,
+    Center,
+    Right,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MdBlock {
     Heading { level: u8, text: String },
-    Checkbox { line_index: usize, checked: bool, spans: Vec<InlineSpan> },
-    Bullet { spans: Vec<InlineSpan> },
+    /// `depth`: 0 for a top-level item, 1 inside another item, and so on.
+    Checkbox { line_index: usize, checked: bool, spans: Vec<InlineSpan>, depth: u8 },
+    ListItem { depth: u8, marker: ListMarker, spans: Vec<InlineSpan> },
+    /// A GFM pipe table; every row has as many cells as `header`.
+    Table { align: Vec<TableAlign>, header: Vec<Vec<InlineSpan>>, rows: Vec<Vec<Vec<InlineSpan>>> },
     CodeBlock { lang: String, code: String },
     /// A ```mermaid fence: drawn as a diagram (see crate::mermaid).
     Mermaid { code: String },
@@ -161,39 +180,8 @@ fn collect_blocks(node: Node, src: &str, is_streaming: bool, out: &mut Vec<MdBlo
                     });
                 }
             }
-            "list" => {
-                let mut lc = child.walk();
-                let items: Vec<Node> = child.children(&mut lc).collect();
-                let item_total = items.len();
-                for (i_idx, item) in items.into_iter().enumerate() {
-                    if item.kind() != "list_item" {
-                        continue;
-                    }
-                    let item_is_last = is_last && (i_idx + 1 == item_total);
-                    let mut checkbox: Option<bool> = None;
-                    let mut text_parts = Vec::new();
-                    let mut ic = item.walk();
-                    for sub in item.children(&mut ic) {
-                        match sub.kind() {
-                            "task_list_marker_unchecked" => checkbox = Some(false),
-                            "task_list_marker_checked" => checkbox = Some(true),
-                            "paragraph" => text_parts.push(node_text(sub, src).trim().to_string()),
-                            _ => {}
-                        }
-                    }
-                    let joined = text_parts.join(" ");
-                    let spans = parse_inlines(&joined, is_streaming && item_is_last);
-                    if let Some(checked) = checkbox {
-                        out.push(MdBlock::Checkbox {
-                            line_index: item.start_position().row,
-                            checked,
-                            spans,
-                        });
-                    } else if !spans.is_empty() {
-                        out.push(MdBlock::Bullet { spans });
-                    }
-                }
-            }
+            "list" => collect_list(child, src, is_streaming && is_last, 0, out),
+            "pipe_table" => out.push(parse_table(child, src)),
             "paragraph" => {
                 let raw = node_text(child, src).trim();
                 if raw.is_empty() {
@@ -216,6 +204,118 @@ fn collect_blocks(node: Node, src: &str, is_streaming: bool, out: &mut Vec<MdBlo
                     out.push(MdBlock::StreamingPending);
                 }
             }
+        }
+    }
+}
+
+/// The number of an ordered list marker (`3.`, `12)`), if it is one.
+fn marker_number(text: &str) -> Option<u64> {
+    let digits = text.trim().trim_end_matches(['.', ')']);
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then(|| digits.parse().ok()).flatten()
+}
+
+/// A list's items, in order, with nested lists right after their parent item.
+/// Ordered lists count up from their first number, as GFM renders them.
+fn collect_list(list: Node, src: &str, streaming_tail: bool, depth: u8, out: &mut Vec<MdBlock>) {
+    let mut lc = list.walk();
+    let items: Vec<Node> = list.children(&mut lc).filter(|n| n.kind() == "list_item").collect();
+    let total = items.len();
+    let mut next_number: Option<u64> = None;
+    for (i, item) in items.into_iter().enumerate() {
+        let item_is_last = streaming_tail && i + 1 == total;
+        let mut checkbox: Option<bool> = None;
+        let mut marker = ListMarker::Bullet;
+        let mut text_parts = Vec::new();
+        let mut nested = Vec::new();
+        let mut ic = item.walk();
+        for sub in item.children(&mut ic) {
+            match sub.kind() {
+                "task_list_marker_unchecked" => checkbox = Some(false),
+                "task_list_marker_checked" => checkbox = Some(true),
+                "list_marker_dot" | "list_marker_parenthesis" => {
+                    if let Some(n) = marker_number(node_text(sub, src)) {
+                        let n = *next_number.get_or_insert(n);
+                        marker = ListMarker::Number(n);
+                        next_number = Some(n.saturating_add(1));
+                    }
+                }
+                "paragraph" => text_parts.push(node_text(sub, src).trim().to_string()),
+                "list" => nested.push(sub),
+                _ => {}
+            }
+        }
+        let joined = text_parts.join(" ");
+        let spans = parse_inlines(&joined, item_is_last && nested.is_empty());
+        if let Some(checked) = checkbox {
+            out.push(MdBlock::Checkbox { line_index: item.start_position().row, checked, spans, depth });
+        } else if !spans.is_empty() || !nested.is_empty() {
+            out.push(MdBlock::ListItem { depth, marker, spans });
+        }
+        let nested_total = nested.len();
+        for (j, sub) in nested.into_iter().enumerate() {
+            collect_list(sub, src, item_is_last && j + 1 == nested_total, depth.saturating_add(1), out);
+        }
+    }
+}
+
+/// A `pipe_table` node as a [`MdBlock::Table`].
+fn parse_table(table: Node, src: &str) -> MdBlock {
+    let cells = |row: Node| -> Vec<Vec<InlineSpan>> {
+        let mut c = row.walk();
+        row.children(&mut c)
+            .filter(|n| n.kind() == "pipe_table_cell")
+            .map(|cell| parse_inlines(&node_text(cell, src).trim().replace("\\|", "|"), false))
+            .collect()
+    };
+    let mut header = Vec::new();
+    let mut align = Vec::new();
+    let mut rows = Vec::new();
+    let mut tc = table.walk();
+    for part in table.children(&mut tc) {
+        match part.kind() {
+            "pipe_table_header" => header = cells(part),
+            "pipe_table_delimiter_row" => {
+                let mut dc = part.walk();
+                align = part
+                    .children(&mut dc)
+                    .filter(|n| n.kind() == "pipe_table_delimiter_cell")
+                    .map(|cell| {
+                        let mut k = cell.walk();
+                        let kinds: Vec<&str> = cell.children(&mut k).map(|n| n.kind()).collect();
+                        match (kinds.contains(&"pipe_table_align_left"), kinds.contains(&"pipe_table_align_right")) {
+                            (true, true) => TableAlign::Center,
+                            (true, false) => TableAlign::Left,
+                            (false, true) => TableAlign::Right,
+                            (false, false) => TableAlign::None,
+                        }
+                    })
+                    .collect();
+            }
+            "pipe_table_row" => rows.push(cells(part)),
+            _ => {}
+        }
+    }
+    let width = header.len().max(1);
+    header.resize(width, Vec::new());
+    align.resize(width, TableAlign::None);
+    for row in &mut rows {
+        row.resize(width, Vec::new());
+    }
+    MdBlock::Table { align, header, rows }
+}
+
+impl MdBlock {
+    /// Every run of inline text in the block (a table has one per cell), for
+    /// finding links under the pointer.
+    pub fn span_runs(&self) -> Vec<&[InlineSpan]> {
+        match self {
+            MdBlock::Paragraph { spans } | MdBlock::ListItem { spans, .. } | MdBlock::Checkbox { spans, .. } => {
+                vec![spans.as_slice()]
+            }
+            MdBlock::Table { header, rows, .. } => {
+                header.iter().chain(rows.iter().flatten()).map(Vec::as_slice).collect()
+            }
+            _ => Vec::new(),
         }
     }
 }
@@ -730,6 +830,7 @@ mod tests {
                         script_path: "scripts/test.sh".into(),
                         args: Vec::new(),
                     }],
+                    depth: 0,
                 },
                 MdBlock::Checkbox {
                     line_index: 1,
@@ -738,6 +839,7 @@ mod tests {
                         label: "Approve".into(),
                         reply_text: "Looks great, ship it!".into(),
                     }],
+                    depth: 0,
                 },
             ]
         );
@@ -862,5 +964,73 @@ mod tests {
 
         let streaming = parse_markdown("```visual\n{\"kind\":\"metrics\"", true);
         assert_eq!(streaming, vec![MdBlock::StreamingPending]);
+    }
+
+    fn text(s: &str) -> Vec<InlineSpan> {
+        vec![InlineSpan::Text(s.into())]
+    }
+
+    #[test]
+    fn parses_gfm_tables_with_alignment() {
+        let md = "| Name | Kind | Size |\n|:--|:-:|--:|\n| a.rs | **file** | `12` |\n| b | |\n| esc \\| pipe | x | 3 |\n";
+        let blocks = parse_markdown(md, false);
+        assert_eq!(blocks.len(), 1, "{blocks:?}");
+        let MdBlock::Table { align, header, rows } = &blocks[0] else { panic!("{blocks:?}") };
+        assert_eq!(align, &vec![TableAlign::Left, TableAlign::Center, TableAlign::Right]);
+        assert_eq!(header, &vec![text("Name"), text("Kind"), text("Size")]);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0][1], vec![InlineSpan::Bold(text("file"))]);
+        assert_eq!(rows[0][2], vec![InlineSpan::Code("12".into())]);
+        // Short rows are padded to the header's width.
+        assert_eq!(rows[1].len(), 3);
+        assert!(rows[1][2].is_empty());
+        assert_eq!(rows[2][0], text("esc | pipe"));
+
+        let plain = parse_markdown("| a | b |\n|---|---|\n| 1 | 2 |\n", false);
+        let MdBlock::Table { align, .. } = &plain[0] else { panic!("{plain:?}") };
+        assert_eq!(align, &vec![TableAlign::None, TableAlign::None]);
+    }
+
+    #[test]
+    fn parses_ordered_lists_with_start_numbers_and_nesting() {
+        let md = "3. three\n9. four\n   1. sub\n   2. sub two\n      - deep\n5. five\n\n- top\n  - nested\n";
+        let blocks = parse_markdown(md, false);
+        let items: Vec<(u8, ListMarker, Vec<InlineSpan>)> = blocks
+            .iter()
+            .map(|b| match b {
+                MdBlock::ListItem { depth, marker, spans } => (*depth, *marker, spans.clone()),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            items,
+            vec![
+                (0, ListMarker::Number(3), text("three")),
+                (0, ListMarker::Number(4), text("four")),
+                (1, ListMarker::Number(1), text("sub")),
+                (1, ListMarker::Number(2), text("sub two")),
+                (2, ListMarker::Bullet, text("deep")),
+                (0, ListMarker::Number(5), text("five")),
+                (0, ListMarker::Bullet, text("top")),
+                (1, ListMarker::Bullet, text("nested")),
+            ]
+        );
+        // `0.` and `1)` start numbering too.
+        let zero = parse_markdown("0. a\n1. b\n", false);
+        assert!(matches!(zero[1], MdBlock::ListItem { marker: ListMarker::Number(1), .. }), "{zero:?}");
+        let paren = parse_markdown("7) a\n8) b\n", false);
+        assert!(matches!(paren[0], MdBlock::ListItem { marker: ListMarker::Number(7), .. }), "{paren:?}");
+    }
+
+    #[test]
+    fn nested_checkboxes_keep_their_line_and_depth() {
+        let blocks = parse_markdown("- [ ] top\n  - [x] inner\n", false);
+        assert_eq!(
+            blocks,
+            vec![
+                MdBlock::Checkbox { line_index: 0, checked: false, spans: text("top"), depth: 0 },
+                MdBlock::Checkbox { line_index: 1, checked: true, spans: text("inner"), depth: 1 },
+            ]
+        );
     }
 }

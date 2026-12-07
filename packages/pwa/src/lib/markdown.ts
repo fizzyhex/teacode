@@ -189,6 +189,15 @@ function teacodeCore(state: StateCore): void {
   for (let i = 0; i < tokens.length; i++) {
     const block = tokens[i]!;
 
+    // Table column alignment: markdown-it writes `style="text-align:…"`, which
+    // the CSP (style-src 'self') drops; a class carries it instead.
+    if (block.type === "th_open" || block.type === "td_open") {
+      const align = /text-align:\s*(left|center|right)/.exec(block.attrGet("style") ?? "")?.[1];
+      if (block.attrs) block.attrs = block.attrs.filter(([name]) => name !== "style");
+      if (align) block.attrJoin("class", `md-align-${align}`);
+      continue;
+    }
+
     // `- [ ] item` / `- [x] item`
     if (block.type === "list_item_open") {
       const inline = tokens[i + 2];

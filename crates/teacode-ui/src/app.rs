@@ -91,6 +91,7 @@ mod files;
 mod finder;
 mod git_switcher;
 mod mcp;
+mod md_blocks;
 mod mesh_demo;
 mod message_actions;
 mod providers;
@@ -4334,13 +4335,11 @@ impl TeaCodeApp {
         let text = self.selection.borrow().block_text(&key)?;
         // Find the block whose flattened text matches, then index its links.
         for block in parse_markdown(&content, false) {
-            let spans = match block {
-                MdBlock::Paragraph { spans } | MdBlock::Bullet { spans } | MdBlock::Checkbox { spans, .. } => spans,
-                _ => continue,
-            };
-            let (t, _, links) = rich_from_inlines(&spans);
-            if t == text.as_ref() {
-                return links.into_iter().nth(link_ix).map(|(_, a)| a);
+            for spans in block.span_runs() {
+                let (t, _, links) = rich_from_inlines(spans);
+                if t == text.as_ref() {
+                    return links.into_iter().nth(link_ix).map(|(_, a)| a);
+                }
             }
         }
         None
@@ -6057,12 +6056,13 @@ impl TeaCodeApp {
                         .child(SelectableText::new(&self.selection, key.clone(), group, text.clone()))
                         .into_any_element()
                 }
-                MdBlock::Checkbox { line_index, checked, spans } => {
+                MdBlock::Checkbox { line_index, checked, spans, depth } => {
                     linked_spans = Some(spans);
                     let (sid, spath, line, checked) = (session_id.to_string(), section_path.to_string(), *line_index, *checked);
                     div()
                         .w_full()
                         .min_w_0()
+                        .pl(px(*depth as f32 * 22.0))
                         .flex()
                         .items_start()
                         .gap(px(9.0))
@@ -6100,27 +6100,11 @@ impl TeaCodeApp {
                         )
                         .into_any_element()
                 }
-                MdBlock::Bullet { spans } => {
+                MdBlock::ListItem { depth, marker, spans } => {
                     linked_spans = Some(spans);
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .items_start()
-                        .gap(px(9.0))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .w(px(16.0))
-                                .h(px(21.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(div().size(px(5.0)).rounded_full().bg(colors::TEXT_SECONDARY())),
-                        )
-                        .child(div().flex_1().min_w_0().child(self.rich_text(key.clone(), group, spans, cx)))
-                        .into_any_element()
+                    self.render_list_item(key.clone(), group, *depth, *marker, spans, cx)
                 }
+                MdBlock::Table { align, header, rows } => self.render_md_table(key.clone(), group, align, header, rows, cx),
                 MdBlock::CodeBlock { lang, code } => self.render_code_block(session_id, key.clone(), group, lang, code, cx),
                 MdBlock::Mermaid { code } => self.render_mermaid_block(session_id, key.clone(), group, code, cx),
                 MdBlock::Visual { spec } => self.render_visual_block(session_id, section_path, key.clone(), group, spec, cx),
