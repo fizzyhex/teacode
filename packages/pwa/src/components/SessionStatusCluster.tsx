@@ -2,6 +2,22 @@ import type { SessionAgentSlot, SessionStatusView, StatusIndicator } from "../li
 import { Icon } from "./Icon.tsx";
 import { ProviderLogo } from "./ProviderLogo.tsx";
 
+export function TerminalSprite({ running, class: className }: { running: boolean; class?: string }) {
+  const stateCls = running ? "terminal-sprite-running" : "terminal-sprite-idle";
+  const extra = className ? ` ${className}` : "";
+  return (
+    <span class={`terminal-sprite ${stateCls}${extra}`} aria-hidden="true">
+      <img
+        src={running ? "/terminal/running-sheet.svg" : "/terminal/idle-sheet.svg"}
+        alt=""
+        aria-hidden="true"
+        class="terminal-sprite-strip"
+        decoding="async"
+      />
+    </span>
+  );
+}
+
 function AgentTile({ slot, index }: { slot: SessionAgentSlot; index: number }) {
   const isTerminal = slot.kind === "terminal";
   const tileCls = isTerminal
@@ -19,7 +35,7 @@ function AgentTile({ slot, index }: { slot: SessionAgentSlot; index: number }) {
       aria-hidden="true"
     >
       {isTerminal ? (
-        <Icon name="terminal" class="agent-tile-term-icon" />
+        <TerminalSprite running={slot.working} class="agent-tile-term-sprite" />
       ) : slot.provider ? (
         <ProviderLogo provider={slot.provider} size="xs" class="agent-tile-logo" />
       ) : (
