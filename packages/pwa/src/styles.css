@@ -2853,8 +2853,11 @@ button:disabled {
 }
 
 /* A file chip's menu (right-click or long-press), where it was opened. */
+.md-body-wrap {
+  position: relative;
+}
+
 .path-menu {
-  position: fixed;
   min-width: 200px;
   padding: 4px;
   transform-origin: top left;

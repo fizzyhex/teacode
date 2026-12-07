@@ -401,13 +401,16 @@ export function MarkdownBody({ sessionId, section }: { sessionId: string; sectio
     if (!chip || !ref.current?.contains(chip)) return;
     e.preventDefault();
     const d = chip.dataset;
-    const x = Math.min(e.clientX, window.innerWidth - 216);
-    const y = Math.min(e.clientY, window.innerHeight - 100);
-    setMenu({ x: Math.max(8, x), y: Math.max(8, y), path: d.tcFile!, full: d.full ?? d.tcFile!, openable: d.dir === undefined && !d.unavailable });
+    // Placed in the reply's own box (a transformed ancestor would throw off `position: fixed`).
+    const box = wrapRef.current!.getBoundingClientRect();
+    const x = Math.max(0, Math.min(e.clientX - box.left, box.width - 208));
+    const y = Math.max(0, e.clientY - box.top + 4);
+    setMenu({ x, y, path: d.tcFile!, full: d.full ?? d.tcFile!, openable: d.dir === undefined && !d.unavailable });
   };
+  const wrapRef = useRef<HTMLDivElement>(null);
 
   return (
-    <>
+    <div ref={wrapRef} class="md-body-wrap">
       <div
         ref={ref}
         class={canDrive.value ? "md-body" : "md-body md-readonly"}
@@ -445,7 +448,7 @@ export function MarkdownBody({ sessionId, section }: { sessionId: string; sectio
           </button>
         </div>
       )}
-    </>
+    </div>
   );
 }
 
