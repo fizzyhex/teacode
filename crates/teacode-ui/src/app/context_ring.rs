@@ -1,0 +1,695 @@
+//! Context usage and compaction: the ring beside the send button (with its
+//! hover card), `/compact`, and the transcript's compaction dividers.
+//! Mirrors `packages/pwa/src/components/ContextRing.tsx` and `CompactionBreak.tsx`.
+
+use std::collections::HashSet;
+
+use super::*;
+use crate::protocol::{AccessLevel, AuthorKind, CompactionInfo, ContextUsage};
+
+/// How long the card stays after the pointer leaves the ring or the card.
+const CARD_LINGER: Duration = Duration::from_millis(180);
+const CARD_W: f32 = 284.0;
+const RING_D: f32 = 18.0;
+
+#[derive(Default)]
+pub(super) struct ContextUiState {
+    /// Last usage the daemon reported, by session.
+    pub usage: HashMap<String, ContextUsage>,
+    /// Sessions compacting now (session → when it started).
+    pub compacting: HashMap<String, String>,
+    /// Compaction dividers whose summary is open.
+    pub expanded: HashSet<String>,
+    pub ring_hovered: bool,
+    pub card_hovered: bool,
+    /// Clicked open: stays until clicked again or dismissed.
+    pub pinned: bool,
+    pub card_opened_at: Option<Instant>,
+}
+
+impl ContextUiState {
+    fn card_open(&self) -> bool {
+        self.pinned || self.ring_hovered || self.card_hovered
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RingTone {
+    Low,
+    Warn,
+    High,
+}
+
+/// Quiet, then amber from 75% (sooner when the auto-compact mark is low), red
+/// just short of the auto-compact mark (90% without one, where Orca's meter
+/// turns red). Mirrors `ringTone` in packages/pwa/src/lib/context-usage.ts.
+pub(super) fn context_ring_tone(used: u64, window: u64, auto_compact_at: Option<u64>) -> RingTone {
+    let fill = if window > 0 { used as f64 / window as f64 } else { 0.0 };
+    let red_at = match auto_compact_at {
+        Some(at) if at > 0 && window > 0 => (at as f64 / window as f64 * 0.97).min(0.9),
+        _ => 0.9,
+    };
+    let warn_at = (red_at - 0.08).min(0.75);
+    if fill >= red_at {
+        RingTone::High
+    } else if fill >= warn_at {
+        RingTone::Warn
+    } else {
+        RingTone::Low
+    }
+}
+
+/// 38_400 → "38k"; 1_250_000 → "1.3M"; 950 → "950".
+pub(super) fn format_tokens(n: u64) -> String {
+    let short = |v: f64, digits: usize, unit: &str| {
+        // Halves round up, as the PWA's toFixed does (format! rounds 1.25 to 1.2).
+        let p = 10f64.powi(digits as i32);
+        let v = (v * p).round() / p;
+        let s = format!("{v:.digits$}");
+        let s = s.strip_suffix(".0").unwrap_or(&s).to_string();
+        format!("{s}{unit}")
+    };
+    if n >= 1_000_000 {
+        short(n as f64 / 1e6, if n >= 10_000_000 { 0 } else { 1 }, "M")
+    } else if n >= 1_000 {
+        short(n as f64 / 1e3, if n >= 10_000 { 0 } else { 1 }, "k")
+    } else {
+        n.to_string()
+    }
+}
+
+/// "Compacted · 142 messages · 38k → 4k tokens" (what the agent didn't report is left out).
+pub(super) fn compaction_label(c: &CompactionInfo) -> String {
+    let mut parts = vec![match (&c.agent, c.source.as_str()) {
+        (Some(agent), "vendor") => format!("{agent} compacted"),
+        _ => "Compacted".to_string(),
+    }];
+    if c.compacted_count > 0 {
+        parts.push(format!("{} message{}", c.compacted_count, if c.compacted_count == 1 { "" } else { "s" }));
+    }
+    match (c.tokens_before, c.tokens_after) {
+        (Some(b), Some(a)) if b > 0 && a > 0 => parts.push(format!("{} → {} tokens", format_tokens(b), format_tokens(a))),
+        (Some(b), _) if b > 0 => parts.push(format!("from {} tokens", format_tokens(b))),
+        _ => {}
+    }
+    parts.join(" · ")
+}
+
+/// `/compact` → Some(""), `/compact focus on X` → Some("focus on X"), anything else → None.
+pub(super) fn parse_compact_command(text: &str) -> Option<String> {
+    let t = text.trim_start();
+    let rest = t.strip_prefix("/compact")?;
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    Some(rest.trim().to_string())
+}
+
+fn category_color(key: &str) -> Rgba {
+    match key {
+        "tools" => colors::ACCENT_BLUE(),
+        "skills" => colors::ACCENT_PURPLE(),
+        "summary" => colors::ACCENT_LEAF(),
+        "user" => colors::ACCENT_GREEN(),
+        "assistant" => gpui::rgb(0x93c5fd),
+        "thinking" => gpui::rgb(0xf0abfc),
+        "toolResults" => colors::ACCENT_AMBER(),
+        "attachments" => gpui::rgb(0xfda4af),
+        _ => colors::TEXT_SECONDARY(),
+    }
+}
+
+/// A ring `fill` (0–1) of the way round, from twelve o'clock, as short segments.
+fn ring_path(c: Point<Pixels>, r: f32, from: f32, to: f32, width: f32) -> Option<gpui::Path> {
+    if to - from <= 0.001 {
+        return None;
+    }
+    let steps = ((to - from) * 64.0).ceil().max(2.0) as usize;
+    let mut pb = gpui::PathBuilder::stroke(px(width));
+    for i in 0..=steps {
+        let t = from + (to - from) * i as f32 / steps as f32;
+        let a = t * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+        let p = point(c.x + px(r * a.cos()), c.y + px(r * a.sin()));
+        if i == 0 {
+            pb.move_to(p);
+        } else {
+            pb.line_to(p);
+        }
+    }
+    pb.build().ok()
+}
+
+impl TeaCodeApp {
+    pub(super) fn can_drive_principal(&self) -> bool {
+        let Some(p) = &self.principal else { return true };
+        p.kind == AuthorKind::Owner || matches!(p.level, Some(AccessLevel::Drive))
+    }
+
+    pub(super) fn request_context_usage(&self, session_id: &str) {
+        self.client.call(format!("context.usage:{session_id}"), "context.usage", json!({ "sessionId": session_id }));
+    }
+
+    pub(super) fn handle_context_response(&mut self, tag: &str, result: Result<Value, String>, cx: &mut Context<Self>) {
+        if let Some(session_id) = tag.strip_prefix("context.usage:") {
+            if let Ok(Some(usage)) = result.map(|v| serde_json::from_value::<Option<ContextUsage>>(v).ok().flatten()) {
+                self.context_ui.usage.insert(session_id.to_string(), usage);
+                cx.notify();
+            }
+        } else if let Some(session_id) = tag.strip_prefix("compaction.run:") {
+            if let Err(err) = result {
+                if self.context_ui.compacting.remove(session_id).is_some() {
+                    self.details_rev += 1;
+                }
+                self.toast(err, true, cx);
+            }
+        }
+    }
+
+    pub(super) fn on_compaction_started(&mut self, session_id: String, started_at: Option<String>, cx: &mut Context<Self>) {
+        self.context_ui.compacting.insert(session_id, started_at.unwrap_or_else(now_rfc3339));
+        self.details_rev += 1;
+        cx.notify();
+    }
+
+    pub(super) fn on_compaction_finished(
+        &mut self,
+        session_id: String,
+        compaction: Option<CompactionInfo>,
+        note: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_ui.compacting.remove(&session_id);
+        if let Some(c) = compaction {
+            if let Some(detail) = details_mut!(self).get_mut(&session_id) {
+                if let Some(existing) = detail.compactions.iter_mut().find(|x| x.id == c.id) {
+                    *existing = c;
+                } else {
+                    detail.compactions.push(c);
+                }
+            }
+        } else {
+            self.details_rev += 1;
+        }
+        if let Some(note) = note.filter(|_| self.is_active(&session_id)) {
+            self.toast(note, false, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn on_context_updated(&mut self, session_id: String, usage: ContextUsage, cx: &mut Context<Self>) {
+        self.context_ui.usage.insert(session_id, usage);
+        cx.notify();
+    }
+
+    /// `/compact [instructions]`, or the card's Compact now.
+    pub(super) fn run_compaction(&mut self, instructions: String, cx: &mut Context<Self>) {
+        let Some(session_id) = self.active_session_id.clone() else { return };
+        let mut params = json!({ "sessionId": session_id });
+        if !instructions.trim().is_empty() {
+            params["instructions"] = json!(instructions.trim());
+        }
+        self.client.call(format!("compaction.run:{session_id}"), "compaction.run", params);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_compaction_summary(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.context_ui.expanded.remove(id) {
+            self.context_ui.expanded.insert(id.to_string());
+        }
+        self.details_rev += 1;
+        cx.notify();
+    }
+
+    fn set_ring_hover(&mut self, ring: Option<bool>, card: Option<bool>, cx: &mut Context<Self>) {
+        let was_open = self.context_ui.card_open();
+        if let Some(v) = ring {
+            self.context_ui.ring_hovered = v;
+        }
+        if let Some(v) = card {
+            self.context_ui.card_hovered = v;
+        }
+        if self.context_ui.ring_hovered || self.context_ui.card_hovered {
+            if !was_open {
+                self.context_ui.card_opened_at = Some(Instant::now());
+            }
+            cx.notify();
+            return;
+        }
+        // Moving from the ring to the card crosses a gap: close only if the
+        // pointer hasn't arrived anywhere by then.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CARD_LINGER).await;
+            let _ = this.update(cx, |app, cx| {
+                if !app.context_ui.ring_hovered && !app.context_ui.card_hovered {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn active_context_usage(&self) -> Option<&ContextUsage> {
+        let id = self.active_session_id.as_deref()?;
+        self.context_ui.usage.get(id).filter(|u| u.context_window > 0)
+    }
+
+    /// The ring beside the send button; nothing until the daemon has reported usage.
+    pub(super) fn render_context_ring(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let usage = self.active_context_usage()?;
+        let fill = (usage.used_tokens as f32 / usage.context_window as f32).clamp(0.0, 1.0);
+        let tone = context_ring_tone(usage.used_tokens, usage.context_window, usage.auto_compact_at);
+        let color = match tone {
+            RingTone::Low => colors::TEXT_SECONDARY(),
+            RingTone::Warn => colors::ACCENT_AMBER(),
+            RingTone::High => colors::ACCENT_RED(),
+        };
+        let arc = color;
+        // Red breathes (unless motion is reduced) so it's seen.
+        let pulse = tone == RingTone::High && !crate::theme::reduce_motion();
+        let track = colors::BORDER_STRONG();
+        let open = self.context_ui.card_open();
+        Some(
+            div()
+                .id("context-ring")
+                .flex_shrink_0()
+                .size(px(scale::CONTROL))
+                .rounded(px(scale::RADIUS))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .when(open, |d| d.bg(colors::BG_HOVER()))
+                .hover(|s| s.bg(colors::BG_HOVER()))
+                .on_hover(cx.listener(|this, over: &bool, _w, cx| this.set_ring_hover(Some(*over), None, cx)))
+                .on_click(cx.listener(|this, _ev, _w, cx| {
+                    this.context_ui.pinned = !this.context_ui.pinned;
+                    if this.context_ui.pinned {
+                        this.context_ui.card_opened_at.get_or_insert_with(Instant::now);
+                    }
+                    cx.notify();
+                }))
+                .child({
+                    let ring = canvas(
+                        |_, _, _| {},
+                        move |b, _, window, _| {
+                            let c = b.center();
+                            let r = RING_D / 2.0 - 1.5;
+                            if let Some(p) = ring_path(c, r, 0.0, 1.0, 2.25) {
+                                window.paint_path(p, track);
+                            }
+                            if let Some(p) = ring_path(c, r, 0.0, fill.max(0.02), 2.25) {
+                                window.paint_path(p, arc);
+                            }
+                        },
+                    )
+                    .size(px(RING_D));
+                    let wrap = div().size(px(RING_D)).child(ring);
+                    if pulse {
+                        wrap.with_animation(
+                            "context-ring-pulse",
+                            Animation::new(Duration::from_millis(2400)).repeat().with_easing(pulsating_between(0.6, 1.0)),
+                            |d, t| d.opacity(t),
+                        )
+                        .into_any_element()
+                    } else {
+                        wrap.into_any_element()
+                    }
+                })
+                .into_any_element(),
+        )
+    }
+
+    /// The breakdown card above the ring (hover, or click to keep it open).
+    pub(super) fn render_context_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.context_ui.card_open() {
+            return None;
+        }
+        let usage = self.active_context_usage()?.clone();
+        let bounds = self.composer_bounds.get()?;
+        let presence = popover_open_presence(self.context_ui.card_opened_at.unwrap_or_else(Instant::now), &self.motion_live);
+        let total = usage.context_window.max(1);
+        let free = total.saturating_sub(usage.used_tokens);
+        let share = |n: u64| {
+            let p = n as f64 / total as f64 * 100.0;
+            if p >= 10.0 {
+                format!("{p:.0}%")
+            } else if p >= 0.1 {
+                format!("{p:.1}%")
+            } else {
+                "<0.1%".to_string()
+            }
+        };
+        let pct = (usage.used_tokens as f64 / total as f64 * 100.0).round() as u64;
+        let compacting = self.active_session_id.as_ref().is_some_and(|id| self.context_ui.compacting.contains_key(id));
+
+        let bar_w = CARD_W - 24.0;
+        let mut x = 0.0f32;
+        let mut segs: Vec<AnyElement> = Vec::new();
+        for c in &usage.categories {
+            let w = (c.tokens as f32 / total as f32 * bar_w).min(bar_w - x).max(0.0);
+            if w <= 0.0 {
+                continue;
+            }
+            segs.push(div().absolute().left(px(x)).top_0().h_full().w(px(w.max(1.0))).bg(category_color(&c.key)).into_any_element());
+            x += w;
+        }
+        let mark = usage.auto_compact_at.map(|at| {
+            let mx = (at as f32 / total as f32 * bar_w).clamp(1.0, bar_w - 1.0);
+            div()
+                .absolute()
+                .left(px(mx - 1.0))
+                .top(px(-3.0))
+                .w(px(2.0))
+                .h(px(12.0))
+                .rounded(px(1.0))
+                .bg(tint(colors::TEXT_PRIMARY(), 0.7))
+        });
+
+        let row = |dot: Rgba, label: String, tokens: u64, muted: bool, free_dot: bool| {
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .text_size(px(12.0))
+                .text_color(if muted { colors::TEXT_MUTED() } else { colors::TEXT_SECONDARY() })
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .size(px(8.0))
+                        .rounded(px(2.0))
+                        .bg(dot)
+                        .when(free_dot, |d| d.border_1().border_color(colors::BORDER_STRONG())),
+                )
+                .child(div().flex_1().min_w_0().truncate().child(label))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.0))
+                        .text_color(colors::TEXT_PRIMARY())
+                        .child(format_tokens(tokens)),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .w(px(40.0))
+                        .flex()
+                        .justify_end()
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.0))
+                        .text_color(colors::TEXT_MUTED())
+                        .child(share(tokens)),
+                )
+        };
+
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for c in &usage.categories {
+            rows.push(row(category_color(&c.key), c.label.clone(), c.tokens, false, false).into_any_element());
+            if c.key == "toolResults" {
+                let tools: Vec<_> = usage.top_tools.iter().filter(|t| t.tokens > 0).take(3).collect();
+                if !tools.is_empty() {
+                    rows.push(
+                        div()
+                            .pl(px(16.0))
+                            .flex()
+                            .flex_wrap()
+                            .gap_x(px(10.0))
+                            .gap_y(px(2.0))
+                            .text_size(px(11.0))
+                            .text_color(colors::TEXT_MUTED())
+                            .children(tools.into_iter().map(|t| {
+                                div()
+                                    .flex()
+                                    .gap(px(4.0))
+                                    .child(div().font_family(MONO_FONT).text_color(colors::TEXT_SECONDARY()).child(t.name.clone()))
+                                    .child(format_tokens(t.tokens))
+                            }))
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+        rows.push(row(colors::BG_ACTIVE(), "Free".into(), free, true, true).into_any_element());
+
+        let note = format!(
+            "{}{}",
+            match (usage.auto_compact_at, usage.vendor) {
+                (Some(at), true) => format!("{} compacts at {}", usage.agent.clone().unwrap_or_else(|| "The agent".into()), format_tokens(at)),
+                (Some(at), false) => format!("Compacts at {}", format_tokens(at)),
+                (None, _) => "No auto-compact".into(),
+            },
+            if usage.approximate {
+                " · approximate"
+            } else if usage.source == "estimate" {
+                " · estimated"
+            } else {
+                ""
+            }
+        );
+        let can_drive = self.can_drive_principal();
+
+        let card = div()
+            .id("context-card")
+            .relative()
+            .top(px((1.0 - presence) * 6.0))
+            .opacity(presence)
+            .occlude()
+            .w(px(CARD_W))
+            .rounded(px(scale::RADIUS_FLOAT))
+            .bg(colors::BG_POPOVER())
+            .border_1()
+            .border_color(colors::BORDER_STRONG())
+            .shadow(popover_shadow(presence))
+            .p(px(12.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(rim_light(0.09))
+            .on_hover(cx.listener(|this, over: &bool, _w, cx| this.set_ring_hover(None, Some(*over), cx)))
+            .on_mouse_down_out(cx.listener(|this, _ev, _w, cx| {
+                if this.context_ui.pinned && !this.context_ui.ring_hovered {
+                    this.context_ui.pinned = false;
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(colors::TEXT_PRIMARY()).child("Context"))
+                    .child(
+                        div()
+                            .flex()
+                            .font_family(MONO_FONT)
+                            .text_size(px(11.5))
+                            .text_color(colors::TEXT_PRIMARY())
+                            .child(format!("{} / {}", format_tokens(usage.used_tokens), format_tokens(total)))
+                            .child(div().text_color(colors::TEXT_MUTED()).child(format!(" · {pct}%"))),
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .w(px(bar_w))
+                    .h(px(6.0))
+                    .rounded(px(3.0))
+                    .bg(colors::BG_ACTIVE())
+                    .child(div().absolute().inset_0().rounded(px(3.0)).overflow_hidden().children(segs))
+                    .children(mark),
+            )
+            .child(div().flex().flex_col().gap(px(4.0)).children(rows))
+            .child(
+                div()
+                    .pt(px(10.0))
+                    .border_t_1()
+                    .border_color(colors::BORDER_SUBTLE())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(div().min_w_0().truncate().text_size(px(11.0)).text_color(colors::TEXT_MUTED()).child(note))
+                    .when(can_drive, |d| {
+                        d.child(
+                            div()
+                                .id("context-compact-now")
+                                .flex_shrink_0()
+                                .h(px(scale::CONTROL_SM))
+                                .px(px(10.0))
+                                .flex()
+                                .items_center()
+                                .rounded(px(scale::RADIUS))
+                                .border_1()
+                                .border_color(colors::BORDER_STRONG())
+                                .bg(colors::BG_ELEVATED())
+                                .text_size(px(12.0))
+                                .text_color(if compacting { colors::TEXT_MUTED() } else { colors::TEXT_PRIMARY() })
+                                .when(!compacting, |d| {
+                                    d.cursor_pointer()
+                                        .hover(|s| s.border_color(colors::ACCENT_LEAF()).text_color(colors::ACCENT_LEAF()))
+                                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                                            this.context_ui.pinned = false;
+                                            this.run_compaction(String::new(), cx);
+                                        }))
+                                })
+                                .child(if compacting { "Compacting…" } else { "Compact now" }),
+                        )
+                    }),
+            );
+
+        Some(
+            deferred(
+                anchored()
+                    .position(point(bounds.right() - px(8.0), self.above_composer(bounds.top())))
+                    .anchor(Corner::BottomRight)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(card),
+            )
+            .with_priority(2)
+            .into_any_element(),
+        )
+    }
+
+    /// The transcript's divider where the context was compacted.
+    pub(super) fn render_compaction_break(&self, c: &CompactionInfo, expanded: bool, cx: &mut Context<Self>) -> AnyElement {
+        let has_summary = !c.summary.trim().is_empty();
+        let id = c.id.clone();
+        let session_id = self.active_session_id.clone().unwrap_or_default();
+        let line = || div().flex_1().h(px(1.0)).bg(colors::BORDER_STRONG());
+        let rule = div()
+            .id(SharedString::from(format!("compaction-{}", c.id)))
+            .w_full()
+            .py(px(4.0))
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .text_size(px(11.5))
+            .text_color(colors::TEXT_MUTED())
+            .child(line())
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(icon(Icon::ArrowsInSimple, scale::ICON_SM, colors::TEXT_MUTED()))
+                    .child(compaction_label(c))
+                    .when(has_summary, |d| {
+                        d.child(icon(if expanded { Icon::CaretUp } else { Icon::CaretDown }, scale::ICON_SM, colors::TEXT_MUTED()))
+                    }),
+            )
+            .child(line())
+            .when(has_summary, |d| {
+                d.cursor_pointer()
+                    .hover(|s| s.text_color(colors::TEXT_SECONDARY()))
+                    .on_click(cx.listener(move |this, _ev, _w, cx| this.toggle_compaction_summary(&id, cx)))
+            })
+            .when_some(c.instructions.clone(), |d, ins| d.tooltip(tooltip(format!("Instructions: {ins}"), None)));
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(rule)
+            .when(expanded && has_summary, |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .rounded(px(scale::RADIUS_CARD))
+                        .border_1()
+                        .border_color(colors::BORDER_SUBTLE())
+                        .bg(colors::BG_SURFACE())
+                        .child(self.render_markdown_blocks(&format!("compaction:{}", c.id), GROUP_CHAT, &session_id, "", &c.summary, false, cx)),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// Where a running compaction will land.
+    pub(super) fn render_compacting_break(&self) -> AnyElement {
+        let fade = |to_right: bool| {
+            let (a, b) = if to_right { (0.0, 1.0) } else { (1.0, 0.0) };
+            div().flex_1().h(px(1.0)).bg(gpui::linear_gradient(
+                90.,
+                gpui::linear_color_stop(tint(colors::BORDER_STRONG(), a), 0.),
+                gpui::linear_color_stop(tint(colors::BORDER_STRONG(), b), 1.),
+            ))
+        };
+        div()
+            .w_full()
+            .py(px(4.0))
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .text_size(px(11.5))
+            .text_color(colors::TEXT_MUTED())
+            .child(fade(true))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(icon(Icon::ArrowsInSimple, scale::ICON_SM, colors::TEXT_MUTED()))
+                    .child(shimmer_text("compacting-label", "Compacting context…", colors::TEXT_MUTED())),
+            )
+            .child(fade(false))
+            .into_any_element()
+    }
+}
+
+fn now_rfc3339() -> String {
+    now_iso_utc()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_turns_amber_then_red_near_the_auto_compact_mark() {
+        let at = |used| context_ring_tone(used, 200_000, Some(167_000));
+        assert_eq!(at(40_000), RingTone::Low);
+        assert_eq!(at(140_000), RingTone::Low);
+        assert_eq!(at(152_000), RingTone::Warn);
+        assert_eq!(at(163_000), RingTone::High);
+        assert_eq!(context_ring_tone(190_000, 200_000, None), RingTone::High);
+        assert_eq!(context_ring_tone(170_000, 200_000, None), RingTone::Warn);
+        // A low mark (a capped 1M window) warns sooner.
+        assert_eq!(context_ring_tone(340_000, 1_000_000, Some(400_000)), RingTone::Warn);
+        assert_eq!(context_ring_tone(390_000, 1_000_000, Some(400_000)), RingTone::High);
+    }
+
+    #[test]
+    fn compact_command_takes_trailing_instructions() {
+        assert_eq!(parse_compact_command("/compact").as_deref(), Some(""));
+        assert_eq!(parse_compact_command(" /compact focus on the API design ").as_deref(), Some("focus on the API design"));
+        assert_eq!(parse_compact_command("/compacting"), None);
+        assert_eq!(parse_compact_command("please /compact"), None);
+    }
+
+    #[test]
+    fn divider_label_says_what_was_folded() {
+        let c = CompactionInfo {
+            id: "c".into(),
+            timestamp: "2026-01-01T00:00:00Z".into(),
+            trigger: "manual".into(),
+            source: "teacode".into(),
+            agent: None,
+            compacted_count: 142,
+            tokens_before: Some(38_000),
+            tokens_after: Some(4_000),
+            summary: String::new(),
+            instructions: None,
+        };
+        assert_eq!(compaction_label(&c), "Compacted · 142 messages · 38k → 4k tokens");
+        let vendor = CompactionInfo { source: "vendor".into(), agent: Some("Claude Code".into()), compacted_count: 0, tokens_after: None, ..c };
+        assert_eq!(compaction_label(&vendor), "Claude Code compacted · from 38k tokens");
+        assert_eq!(format_tokens(950), "950");
+        assert_eq!(format_tokens(4_200), "4.2k");
+        assert_eq!(format_tokens(1_250_000), "1.3M");
+    }
+}
