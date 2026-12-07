@@ -5,7 +5,12 @@ import type {
   AccessLevel,
   AuthHelloResult,
   DaemonEvent,
+  FileRef,
+  FileSearchHit,
+  FileSearchResult,
+  MacroInfo,
   MediaAttachmentInput,
+  Mention,
   ModelInfo,
   PermissionRequest,
   Principal,
@@ -59,6 +64,8 @@ export const sessionLoading = signal<boolean>(false);
 export const activeSubagentId = signal<string | null>(null);
 
 export const models = signal<ModelInfo[]>([]);
+/** Macros and skills for the open session (`$` in the composer). */
+export const macros = signal<MacroInfo[]>([]);
 export const permissions = signal<PermissionRequest[]>([]);
 export const thinkingByKey = signal<Record<string, StreamingThinking>>({});
 export const toolOutputs = signal<Record<string, string>>({});
@@ -99,6 +106,17 @@ export const canChat = computed(() => {
 export const canDrive = computed(() => {
   const lvl = accessLevel.value;
   return lvl === "owner" || lvl === "drive";
+});
+
+/** Who the next message goes to when it names no one: the session's current agent. */
+export const sessionAgent = computed<Mention | null>(() => {
+  const s = activeSession.value;
+  if (!s) return null;
+  if (activeSubagentId.value) {
+    const sub = s.subagents.find((x) => x.id === activeSubagentId.value);
+    if (sub) return { agent: sub.displayName || sub.model, model: sub.model, reasoning: sub.effort };
+  }
+  return s.activeAgents[0] ?? null;
 });
 
 export const currentSchedule = computed<ScheduleState | null>(() => {
@@ -411,6 +429,7 @@ export async function openSession(sessionId: string): Promise<void> {
   try {
     const detail = await rpc.call<SessionDetail>("session.get", { id: sessionId });
     activeSession.value = detail;
+    if (canChat.value) void loadMacros(sessionId);
     // Subscribing replays every approval still waiting in this session, so
     // drop cards that may have been answered while we weren't listening.
     permissions.value = permissions.value.filter((p) => p.sessionId !== sessionId);
@@ -430,11 +449,61 @@ export function closeActiveSession(): void {
   }
   activeSession.value = null;
   activeSubagentId.value = null;
+  macros.value = [];
+}
+
+export async function loadMacros(sessionId: string): Promise<void> {
+  try {
+    const list = await rpc.call<MacroInfo[]>("macros.list", { sessionId });
+    if (activeSession.value?.id === sessionId && Array.isArray(list)) macros.value = list;
+  } catch {
+    // Non-fatal: the composer just offers no macros.
+  }
+}
+
+/** Owner only: whether agents discover a skill on their own (`$skill` still works when off). */
+export async function setSkillEnabled(skillId: string, enabled: boolean): Promise<void> {
+  const session = activeSession.value;
+  const before = macros.value;
+  macros.value = before.map((m) => (m.id === skillId ? { ...m, enabled } : m));
+  try {
+    const list = await rpc.call<MacroInfo[]>("skills.setEnabled", {
+      skillId,
+      enabled,
+      ...(session ? { sessionId: session.id } : {}),
+    });
+    if (Array.isArray(list)) {
+      // Keep rows where they are, so a toggle never moves the list under a finger.
+      const byId = new Map(list.map((m) => [m.id, m]));
+      const kept = macros.value.flatMap((m) => {
+        const next = byId.get(m.id);
+        return next ? [next] : [];
+      });
+      macros.value = [...kept, ...list.filter((m) => !kept.some((x) => x.id === m.id))];
+    }
+  } catch (err) {
+    macros.value = before;
+    showToast(err instanceof Error ? err.message : "Could not update the skill.");
+  }
+}
+
+/** Files and folders in the open session's working folder, for `@` mentions. */
+export async function searchSessionFiles(query: string): Promise<FileSearchHit[]> {
+  const session = activeSession.value;
+  if (!session?.cwd) return [];
+  try {
+    const res = await rpc.call<FileSearchResult>("files.search", { sessionId: session.id, query, limit: 12 });
+    return res?.files ?? [];
+  } catch {
+    return [];
+  }
 }
 
 export async function sendChatMessage(opts: {
   text: string;
   attachments?: MediaAttachmentInput[];
+  mentions?: Mention[];
+  files?: FileRef[];
   schedule?: ScheduleTrigger;
 }): Promise<void> {
   const session = activeSession.value;
@@ -443,8 +512,11 @@ export async function sendChatMessage(opts: {
   const params: Record<string, unknown> = {
     sessionId: session.id,
     text: opts.text,
-    mentions: [],
+    mentions: opts.mentions ?? [],
   };
+  if (opts.files && opts.files.length > 0) {
+    params.files = opts.files;
+  }
   if (activeSubagentId.value) {
     params.subagentId = activeSubagentId.value;
   }
