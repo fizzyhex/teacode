@@ -1,0 +1,121 @@
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { AccessStore } from "./auth/access-store.ts";
+import { DAEMON_VERSION, daemonIdentity, loadDeviceIdentity } from "./mesh/device-identity.ts";
+import { teacodeHome } from "./models/native/common.ts";
+import { RemoteStore } from "./remote/remote-store.ts";
+import { publicHost } from "./remote/remote-manager.ts";
+import { writeSettings } from "./storage/settings.ts";
+
+/**
+ * `teacode-daemon <subcommand>`: what the compiled binary runs instead of
+ * `bun run <file>.ts`, plus the few commands the SSH installer runs on a
+ * machine it set up. Every one also works from source
+ * (`bun run packages/daemon/src/index.ts <subcommand>`).
+ *
+ *   --version                      print the daemon version
+ *   mcp-bash                       the stdio MCP server agents get (tools/mcp-bash-server.ts)
+ *   tc <args…>                     the `tc` CLI (tools/teacode-cli.ts)
+ *   run-script <file> <args…>      run a .ts/.js script (no bun on this machine)
+ *   mint-device --name <n>         add an owner device (kind "daemon"); prints JSON
+ *                                  { token, deviceId, identity }
+ *   available-to-devices on|off    keep the daemon served on the tailnet from startup
+ *   serve-url                      print the tailnet URL this daemon is served at (exit 1 if none)
+ */
+export const SUBCOMMANDS = [
+  "--version",
+  "mcp-bash",
+  "tc",
+  "run-script",
+  "mint-device",
+  "available-to-devices",
+  "serve-url",
+] as const;
+
+export const SUBCOMMAND_HELP = `teacode-daemon [subcommand]
+
+With no subcommand, runs the daemon (TEACODE_PORT, TEACODE_HOME, TEACODE_PWA_DIR).
+
+  --version                      print the daemon version
+  mcp-bash                       run teacode's stdio MCP server
+  tc <args...>                   run the tc CLI
+  run-script <file> [args...]    run a .ts/.js script
+  mint-device --name <name>      add an owner device for linking; prints {token, deviceId, identity}
+  available-to-devices on|off    serve on the tailnet from startup
+  serve-url                      print the tailnet URL this daemon is served at`;
+
+function flag(args: string[], name: string): string | undefined {
+  const i = args.indexOf(name);
+  return i >= 0 ? args[i + 1] : undefined;
+}
+
+/**
+ * Runs the subcommand in `argv` (`process.argv` shape: runtime, entry, args…).
+ * Returns false when there is none and the daemon itself should start.
+ */
+export async function runSubcommand(argv: string[]): Promise<boolean> {
+  const sub = argv[2];
+  const rest = argv.slice(3);
+  switch (sub) {
+    case "--version":
+    case "-v":
+      console.log(DAEMON_VERSION);
+      return true;
+    case "--help":
+    case "-h":
+      console.log(SUBCOMMAND_HELP);
+      return true;
+    case "mcp-bash":
+      // The server reads stdin until it closes.
+      argv.splice(2, 1);
+      await import("./tools/mcp-bash-server.ts");
+      return true;
+    case "tc":
+      // teacode-cli reads `process.argv.slice(2)` as its own arguments.
+      argv.splice(2, 1);
+      await import("./tools/teacode-cli.ts");
+      return true;
+    case "run-script": {
+      const file = rest[0];
+      if (!file) {
+        console.error("usage: teacode-daemon run-script <file> [args...]");
+        process.exit(2);
+      }
+      // The script sees `process.argv` as if run with `bun <file> args…`.
+      argv.splice(1, 2);
+      argv[1] = resolve(file);
+      await import(pathToFileURL(argv[1]).href);
+      return true;
+    }
+    case "mint-device": {
+      const name = (flag(rest, "--name") ?? "linked device").trim().slice(0, 64) || "linked device";
+      const home = teacodeHome();
+      const access = new AccessStore(home);
+      const { device, token } = access.addDevice(name, "daemon");
+      const identity = daemonIdentity(loadDeviceIdentity(home));
+      console.log(JSON.stringify({ token, deviceId: device.id, identity }));
+      return true;
+    }
+    case "available-to-devices": {
+      const value = rest[0];
+      if (value !== "on" && value !== "off") {
+        console.error("usage: teacode-daemon available-to-devices on|off");
+        process.exit(2);
+      }
+      writeSettings(teacodeHome(), { availableToDevices: value === "on" });
+      console.log(value);
+      return true;
+    }
+    case "serve-url": {
+      const record = new RemoteStore(teacodeHome()).read().serve;
+      if (!record) {
+        process.exitCode = 1;
+        return true;
+      }
+      console.log(publicHost(record.dnsName.replace(/\.$/, ""), record.httpsPort).origin);
+      return true;
+    }
+    default:
+      return false;
+  }
+}

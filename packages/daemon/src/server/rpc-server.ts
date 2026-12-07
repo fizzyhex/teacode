@@ -51,6 +51,7 @@ import {
   type StoredDeviceIdentity,
 } from "../mesh/device-identity.ts";
 import { MeshRpcError, MeshService, type MeshOptions } from "../mesh/mesh-service.ts";
+import { PeerInstaller, setInstallCompletionHandler } from "../mesh/ssh-installer.ts";
 import { PushService } from "../push/push-service.ts";
 import { RemoteManager, type ListenerGrant, type ListenerKind } from "../remote/remote-manager.ts";
 import { handleAgentApi } from "./agent-api.ts";
@@ -213,6 +214,8 @@ export class DaemonRpcServer implements UiCommandRouter {
   readonly device: StoredDeviceIdentity;
   /** teacode Mesh: linked peers, federated sessions, remote models. */
   readonly mesh: MeshService;
+  /** `peer.install` (created on first use). */
+  private peerInstaller: PeerInstaller | null = null;
 
   constructor(
     private readonly engine: SessionEngine,
@@ -260,6 +263,10 @@ export class DaemonRpcServer implements UiCommandRouter {
       },
       opts.mesh,
     );
+    // A daemon installed over SSH hands back a token it accepts from us: link it straight away.
+    setInstallCompletionHandler((r) => {
+      this.mesh.registerLinkedPeer({ url: r.url, token: r.token, identity: r.identity, dnsName: new URL(r.url).hostname });
+    });
   }
 
   /** The random per-process token agents send to `/api/*`. */
@@ -1591,9 +1598,15 @@ export class DaemonRpcServer implements UiCommandRouter {
       case "model.stream.cancel":
         return { ok: this.mesh.cancelModelStream(ws.data.connId, params.requestId as string) };
 
-      // --- teacode Mesh (stubs until each phase lands) ------------------------
-      // TEACODE MESH STUB (phase 4): SSH install / upgrade.
+      // teacode Mesh (phase 4): SSH install / upgrade. Returns at once; progress streams as events.
       case "peer.install":
+        return (this.peerInstaller ??= new PeerInstaller({
+          home: this.home,
+          localName: this.device.name,
+          emit: (p) => this.broadcastEvent({ type: "peer.install.progress", ...p }),
+        })).start(params as { target: string; upgrade?: boolean });
+
+      // --- teacode Mesh (stubs until each phase lands) ------------------------
       // TEACODE MESH STUB (phase 3): MCP servers.
       case "mcp.list":
       case "mcp.setEnabled":
