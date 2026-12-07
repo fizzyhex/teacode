@@ -81,6 +81,7 @@ macro_rules! details_mut {
     }};
 }
 
+mod asks;
 mod commands;
 mod devices;
 mod docs;
@@ -279,6 +280,8 @@ enum TimelineItem {
     Section(ChatSection),
     Tool(ToolRunInfo),
     TurnFinished(TurnInfo),
+    /// An agent's questions (`tc ask`).
+    Ask(crate::protocol::AskInfo),
 }
 
 impl TimelineItem {
@@ -289,6 +292,7 @@ impl TimelineItem {
             Self::Section(s) => &s.created_at,
             Self::Tool(t) => &t.started_at,
             Self::TurnFinished(t) => t.finished_at.as_deref().unwrap_or(&t.started_at),
+            Self::Ask(a) => &a.created_at,
         }
     }
 
@@ -296,7 +300,7 @@ impl TimelineItem {
         match self {
             Self::User(_) => 0,
             Self::TurnActive { .. } => 1,
-            Self::Tool(_) | Self::Section(_) => 2,
+            Self::Tool(_) | Self::Section(_) | Self::Ask(_) => 2,
             Self::TurnFinished(_) => 3,
         }
     }
@@ -382,6 +386,8 @@ enum ConvRow {
     Tool { tool: ToolRunInfo, children: Vec<ToolRunInfo> },
     TurnActive { id: String, last_user_ts: Option<String> },
     TurnFinished(TurnInfo),
+    /// An agent's questions, with a fingerprint of the card's UI state.
+    Ask { ask: crate::protocol::AskInfo, ui: u64 },
     /// The active turn's thinking, in this session.
     Thinking(String),
     /// A section still streaming in, by id.
@@ -404,6 +410,7 @@ impl ConvRow {
             Self::Tool { tool, .. } => format!("t:{}", tool.id).into(),
             Self::TurnActive { id, .. } => format!("turn:{id}").into(),
             Self::TurnFinished(t) => format!("turn:{}", t.id).into(),
+            Self::Ask { ask, .. } => format!("a:{}", ask.id).into(),
             Self::Thinking(sid) => format!("thinking:{sid}").into(),
             // Shares its key with the section it becomes, so the card does
             // not replay its entrance when it lands.
@@ -435,6 +442,7 @@ impl ConvRow {
             Self::Section(s) => of(2, s),
             Self::Tool { tool, children } => of(3, &(tool, children)),
             Self::TurnFinished(t) => of(4, t),
+            Self::Ask { ask, ui } => of(5, &(ask, ui)),
             _ => 0,
         }
     }
@@ -816,6 +824,7 @@ pub struct TeaCodeApp {
     models: Vec<ModelInfo>,
     /// Native agent providers, approvals and the setup card.
     provider_ui: ProviderUiState,
+    asks_ui: asks::AsksUi,
     /// Sidebar status clusters: unread tracking and the hovered tooltip.
     session_status: SessionStatusState,
     macros: Vec<MacroInfo>,
@@ -1201,6 +1210,7 @@ impl TeaCodeApp {
             session_device_filter: None,
             models: initial_models,
             provider_ui: ProviderUiState::default(),
+            asks_ui: asks::AsksUi::default(),
             session_status: SessionStatusState::load(),
             macros: Vec::new(),
             usage_limits: Vec::new(),
@@ -1914,6 +1924,9 @@ impl TeaCodeApp {
                     || tag.starts_with("settings.") =>
             {
                 self.handle_devices_response(&tag, result, cx);
+            }
+            RpcInbox::Response { tag, result } if tag.starts_with("ask.") => {
+                self.handle_ask_response(&tag, result, cx);
             }
             RpcInbox::Response { tag, result } if tag.starts_with("mcp.") => {
                 self.handle_mcp_response(&tag, result, cx);
@@ -2673,6 +2686,11 @@ impl TeaCodeApp {
                 let request_id = request.request_id.clone();
                 self.provider_ui.permissions.retain(|r| r.request_id != request_id);
                 self.provider_ui.permissions.push(request);
+            }
+            DaemonEvent::AskCreated { session_id, ask }
+            | DaemonEvent::AskUpdated { session_id, ask }
+            | DaemonEvent::AskAnswered { session_id, ask } => {
+                self.upsert_ask(&session_id, ask);
             }
             DaemonEvent::PermissionResolved { request_id, .. } => {
                 self.provider_ui.permissions.retain(|r| r.request_id != request_id);
@@ -10239,6 +10257,7 @@ impl TeaCodeApp {
         let target_model = self.target_model_for_composer(&draft);
         let setup_card = self.render_provider_setup_card(&draft, cx);
         let permission_cards = self.render_permission_cards(cx);
+        let ask_pill = self.render_ask_pill(cx);
         let auth_banner = self.render_auth_banner();
         let schedule_tray = self.render_schedule_tray(cx);
 
@@ -10254,6 +10273,7 @@ impl TeaCodeApp {
             .gap(px(8.0))
             .children(auth_banner)
             .children(permission_cards)
+            .children(ask_pill)
             .children(setup_card)
             .children(schedule_tray)
             .child(
@@ -12354,7 +12374,8 @@ impl TeaCodeApp {
         // A jump to a section waits until the section's row exists.
         let pending = self.pending_scroll_section.borrow().clone();
         if let Some(section_id) = pending {
-            let key = format!("s:{section_id}");
+            // An ask card's pill asks for its row by key (`a:<id>`).
+            let key = if section_id.starts_with("a:") { section_id.clone() } else { format!("s:{section_id}") };
             if let Some(ix) = model.keys.iter().position(|k| k.as_ref() == key) {
                 self.chat_smooth.cancel();
                 self.chat_scroll.list().scroll_to(ListOffset { item_ix: ix, offset_in_item: px(0.) });
@@ -12578,6 +12599,7 @@ impl TeaCodeApp {
                 timeline.push(TimelineItem::TurnFinished(turn.clone()));
             }
         }
+        timeline.extend(self.active_asks().into_iter().cloned().map(TimelineItem::Ask));
         if streaming_active {
             let live_key = Self::live_key(&session_id, self.active_subagent_id());
             let live = self.live_sessions.get(&live_key);
@@ -12624,6 +12646,10 @@ impl TeaCodeApp {
                 TimelineItem::Section(s) => rows.push(ConvRow::Section(s)),
                 TimelineItem::TurnFinished(t) => rows.push(ConvRow::TurnFinished(t)),
                 TimelineItem::TurnActive { id, .. } => rows.push(ConvRow::TurnActive { id, last_user_ts: last_user_ts.clone() }),
+                TimelineItem::Ask(ask) => {
+                    let ui = self.ask_ui_signature(&ask);
+                    rows.push(ConvRow::Ask { ask, ui });
+                }
             }
         }
         if streaming_active && active_thinking_nonempty {
@@ -12792,6 +12818,10 @@ impl TeaCodeApp {
                 self.enter_item(key, el)
             }
             ConvRow::Dots => typing_dots("waiting-dots".into()).into_any_element(),
+            ConvRow::Ask { ask, .. } => {
+                let el = self.render_ask_card(&session_id, ask, cx);
+                self.enter_item(key, el)
+            }
         };
         // A centred column, CHAT_MAX_W at most. A row (not column) flex
         // resolves the column's width before its text is measured.
