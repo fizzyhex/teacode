@@ -1673,6 +1673,16 @@ button:disabled {
   color: var(--text-muted);
 }
 
+/* A failed turn's reason, where the turn ended (desktop: "Turn failed: …"). */
+.turn-error {
+  margin: 0;
+  padding: 0 2px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--accent-red);
+  overflow-wrap: anywhere;
+}
+
 .thinking-row {
   position: absolute;
   left: 0;
@@ -4874,8 +4884,14 @@ button.tc-chip:active {
   color: var(--text-muted);
 }
 
+.status-ind-error {
+  transition: color var(--status-fade, 200ms) ease;
+}
+
+/* An error the user has seen (they opened the session since) goes quiet like the tiles. */
 .session-status-quiet .status-ind-scheduled,
-.session-status-quiet .status-ind-shared {
+.session-status-quiet .status-ind-shared,
+.session-status-quiet .status-ind-ack {
   color: var(--text-muted);
   filter: grayscale(1);
 }
@@ -4923,6 +4939,11 @@ button.tc-chip:active {
 
   .session-row:hover .session-status-quiet .status-ind-shared {
     color: var(--accent-purple);
+    filter: none;
+  }
+
+  .session-row:hover .session-status-quiet .status-ind-ack {
+    color: var(--accent-red);
     filter: none;
   }
 
@@ -5082,18 +5103,9 @@ button.tc-chip:active {
   flex-direction: column;
 }
 
-.mesh-header-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.mesh-header-icon {
-  color: var(--accent-leaf);
-}
-
+/* Same insets as .modal-body, so every sheet's content starts the same distance under its header. */
 .mesh-sheet-body {
-  padding: 0 16px 18px;
+  padding: 16px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -5137,12 +5149,6 @@ button.tc-chip:active {
 
 .mesh-link-amber {
   stroke: var(--accent-amber);
-}
-
-.mesh-link-pending {
-  stroke: var(--accent-amber);
-  stroke-dasharray: 4 4;
-  opacity: 0.25;
 }
 
 .mesh-link-offline {
@@ -5202,10 +5208,19 @@ button.tc-chip:active {
   opacity: 0.55;
 }
 
+/* The OS mark carries the link's health: no separate status dot. */
 .mesh-node-os {
-  font-size: 11px;
+  width: 11px;
+  height: 11px;
+  flex-shrink: 0;
   color: var(--text-muted);
 }
+
+.mesh-health-leaf { color: var(--accent-leaf); }
+.mesh-health-green { color: var(--accent-green); }
+.mesh-health-amber { color: var(--accent-amber); }
+.mesh-health-red { color: var(--accent-red); }
+.mesh-health-muted { color: var(--text-muted); }
 
 .mesh-node-name {
   overflow: hidden;
@@ -5218,41 +5233,20 @@ button.tc-chip:active {
   color: var(--text-muted);
 }
 
-.health-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  flex-shrink: 0;
-}
-
-.health-dot-leaf {
-  background: var(--accent-leaf);
-}
-
-.health-dot-green {
-  background: var(--accent-green);
-}
-
-.health-dot-amber {
-  background: var(--accent-amber);
-}
-
-.health-dot-red {
-  background: var(--accent-red);
-}
-
-.health-dot-muted {
-  background: var(--text-muted);
-}
-
 @keyframes dot-pulse {
   0%, 100% { opacity: 0.35; }
   50% { opacity: 1; }
 }
 
-.health-dot-pulse {
-  animation: dot-pulse 1.1s ease-in-out infinite;
+/* An MCP server's state, shown only when it isn't ready. */
+.mesh-state {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--text-muted);
 }
+
+.mesh-state-amber { color: var(--accent-amber); }
+.mesh-state-red { color: var(--accent-red); }
 
 /* Sections & cards */
 .mesh-section {
@@ -5705,35 +5699,181 @@ button.tc-chip:active {
   border-color: rgba(168, 255, 187, 0.38);
 }
 
-/* Sidebar device filter & peer chips */
-.device-filter-bar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-  padding: 0 12px 8px;
-}
-
-.device-filter-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 3px 9px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-elevated);
-  color: var(--text-muted);
-  font-size: 11px;
-  cursor: pointer;
-}
-
-.device-filter-chip:hover {
+.mesh-choice-icon {
+  flex-shrink: 0;
   color: var(--text-secondary);
 }
 
-.device-filter-chip-active {
-  background: rgba(168, 255, 187, 0.14);
-  border-color: rgba(168, 255, 187, 0.35);
+.mesh-choice-check {
+  flex-shrink: 0;
   color: var(--accent-leaf);
+}
+
+/* Sidebar "Sessions" header: a device picker once linked devices add sessions */
+.sessions-header {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 18px 6px 20px;
+}
+
+.sessions-header-label,
+.sessions-header-btn {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.sessions-header-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  margin: -3px -6px;
+  padding: 3px 6px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  cursor: pointer;
+}
+
+.sessions-header-btn > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sessions-header-device {
+  font-size: 11.5px;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.sessions-header-btn[aria-expanded="true"],
+.sessions-header-btn-filtered {
+  color: var(--text-secondary);
+}
+
+@media (hover: hover) {
+  .sessions-header-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-secondary);
+  }
+}
+
+.sessions-header-count {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.sessions-filter-menu {
+  position: absolute;
+  top: calc(100% - 2px);
+  left: 12px;
+  z-index: 30;
+  min-width: 180px;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.sessions-filter-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+@media (pointer: coarse) {
+  .sessions-filter-item {
+    height: var(--hit);
+  }
+}
+
+@media (hover: hover) {
+  .sessions-filter-item:hover {
+    background: var(--bg-hover);
+  }
+}
+
+.sessions-filter-glyph {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.sessions-filter-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sessions-filter-check {
+  flex-shrink: 0;
+  color: var(--accent-leaf);
+}
+
+/* One row per agent (@ picker and model sheet): the agent row, then its
+   models a step beneath it when open. */
+.mesh-section-label.mesh-section-label-device,
+.model-group-device .model-group-title {
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.picker-device-heading {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.picker-agent-caret,
+.model-agent-caret {
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.picker-agent-row[aria-expanded="true"] .picker-agent-caret,
+.model-agent-row[aria-expanded="true"] .model-agent-caret {
+  color: var(--text-secondary);
+}
+
+.picker-list .picker-row-child {
+  min-height: 36px;
+  padding: 5px 10px 5px 30px;
+}
+
+.picker-row-child .picker-model-name {
+  font-size: 13px;
+  font-weight: 400;
+}
+
+.model-row-child {
+  min-height: 40px;
+  padding: 6px 10px 6px 34px;
+}
+
+.model-row-child .model-row-name {
+  font-size: 14px;
 }
 
 .session-new-item {

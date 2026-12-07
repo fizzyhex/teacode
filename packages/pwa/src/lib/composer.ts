@@ -4,6 +4,7 @@
 // app.rs, app/commands.rs) so the daemon reads a phone message like a desktop one.
 
 import type { FileRef, Mention, ModelInfo } from "./protocol.ts";
+import { providerLabel } from "./providers.ts";
 
 export type ReasoningLevel = NonNullable<Mention["reasoning"]>;
 
@@ -411,6 +412,99 @@ export function searchPickerEntries(
       for (const lvl of levels) {
         out.push({ model, reasoning: lvl });
       }
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// One row per agent: vendor agents (Claude Code, OpenCode, Codex, ...) can list
+// dozens of models each; the pickers show one row per agent per device, with
+// its models a step below. Same rule as the desktop picker.
+// ---------------------------------------------------------------------------
+
+const AGENT_TRANSPORTS = new Set(["acp", "claude-code", "codex-app-server", "agy-acp"]);
+
+/** A vendor agent's model (local, or one that runs in a session on a linked device). */
+export function isAgentModel(m: ModelInfo): boolean {
+  return m.runsOn === "remote-session" || AGENT_TRANSPORTS.has(m.transport);
+}
+
+/** `<deviceId or "local">|<provider>` for agent models, `null` for plain API models. */
+export function agentGroupKey(m: ModelInfo): string | null {
+  return isAgentModel(m) ? `${m.device?.id ?? "local"}|${m.provider}` : null;
+}
+
+/** "OpenCode · coi-sim" on a linked device, "Claude Code" here. */
+export function agentGroupLabel(m: ModelInfo): string {
+  const agent = providerLabel(m.provider);
+  return m.device ? `${agent} · ${m.device.name}` : agent;
+}
+
+/** What picking the agent row itself picks: its "default" model, else its first. */
+export function agentDefaultModel(models: ModelInfo[]): ModelInfo | undefined {
+  return models.find((m) => m.id === "default") ?? models[0];
+}
+
+export interface AgentGroup {
+  key: string;
+  label: string;
+  alias: string;
+  /** Distinct models in the group, in list order. */
+  models: ModelInfo[];
+  expanded: boolean;
+}
+
+export type AgentRow<T> =
+  | { kind: "item"; item: T; /** Inside an expanded group. */ child: boolean; groupKey: string | null }
+  | { kind: "group"; group: AgentGroup };
+
+/**
+ * Folds the agent models in `items` into one row per agent per device. A group
+ * with two or more distinct models becomes one group row where its first member
+ * was, followed by its members when `isExpanded(key)`; a lone model stays a plain
+ * row. With `autoExpandSingle`, a result holding exactly one group opens it
+ * unless `isExpanded` says otherwise (`undefined` = no preference).
+ */
+export function groupAgentRows<T>(
+  items: T[],
+  modelOf: (item: T) => ModelInfo,
+  isExpanded: (key: string) => boolean | undefined,
+  autoExpandSingle = false,
+): AgentRow<T>[] {
+  const members = new Map<string, { models: ModelInfo[]; items: T[] }>();
+  for (const item of items) {
+    const m = modelOf(item);
+    const key = agentGroupKey(m);
+    if (!key) continue;
+    const g = members.get(key) ?? { models: [], items: [] };
+    if (!g.models.includes(m)) g.models.push(m);
+    g.items.push(item);
+    members.set(key, g);
+  }
+  const grouped = [...members].filter(([, g]) => g.models.length >= 2);
+  const autoKey = autoExpandSingle && grouped.length === 1 ? grouped[0]![0] : null;
+  const folded = new Set(grouped.map(([k]) => k));
+
+  const out: AgentRow<T>[] = [];
+  const emitted = new Set<string>();
+  for (const item of items) {
+    const m = modelOf(item);
+    const key = agentGroupKey(m);
+    if (!key || !folded.has(key)) {
+      out.push({ kind: "item", item, child: false, groupKey: null });
+      continue;
+    }
+    if (emitted.has(key)) continue;
+    emitted.add(key);
+    const g = members.get(key)!;
+    const expanded = isExpanded(key) ?? key === autoKey;
+    out.push({
+      kind: "group",
+      group: { key, label: agentGroupLabel(m), alias: m.agentAlias, models: g.models, expanded },
+    });
+    if (expanded) {
+      for (const child of g.items) out.push({ kind: "item", item: child, child: true, groupKey: key });
     }
   }
   return out;

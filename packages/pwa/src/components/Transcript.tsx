@@ -8,6 +8,7 @@ import type {
   CompactionInfo,
   MediaAttachment,
   ToolRunInfo,
+  TurnInfo,
   UserMessage,
 } from "../lib/protocol.ts";
 import {
@@ -493,7 +494,8 @@ type TimelineItem =
   | { kind: "section"; sortKey: string; order: number; data: ChatSection }
   | { kind: "tool"; sortKey: string; order: number; data: ToolRunInfo }
   | { kind: "ask"; sortKey: string; order: number; data: AskInfo }
-  | { kind: "compaction"; sortKey: string; order: number; data: CompactionInfo };
+  | { kind: "compaction"; sortKey: string; order: number; data: CompactionInfo }
+  | { kind: "turnError"; sortKey: string; order: number; data: TurnInfo };
 
 export function buildTimeline(
   messages: UserMessage[],
@@ -501,6 +503,7 @@ export function buildTimeline(
   tools: ToolRunInfo[],
   asks: AskInfo[] = [],
   compactions: CompactionInfo[] = [],
+  turns: readonly TurnInfo[] = [],
 ): TimelineItem[] {
   const items: TimelineItem[] = [];
   asks.forEach((a, idx) => items.push({ kind: "ask", sortKey: a.createdAt, order: 30_000 + idx, data: a }));
@@ -516,6 +519,11 @@ export function buildTimeline(
   sections.forEach((s, idx) =>
     items.push({ kind: "section", sortKey: s.createdAt, order: 20_000 + idx, data: s }),
   );
+  // A failed turn says why where it ended, not only in a toast that may never have been seen.
+  turns.forEach((t, idx) => {
+    if (!t.error?.trim()) return;
+    items.push({ kind: "turnError", sortKey: t.finishedAt ?? t.startedAt, order: 30_000 + idx, data: t });
+  });
   items.sort((a, b) => {
     const cmp = a.sortKey.localeCompare(b.sortKey);
     return cmp !== 0 ? cmp : a.order - b.order;
@@ -529,18 +537,20 @@ export function Transcript({
   sections,
   tools,
   asks = [],
+  turns = [],
 }: {
   sessionId: string;
   messages: UserMessage[];
   sections: ChatSection[];
   tools: ToolRunInfo[];
   asks?: AskInfo[];
+  turns?: readonly TurnInfo[];
 }) {
   // Compactions are the main conversation's; a subagent's view has none.
   const compactions = activeSubagentId.value ? undefined : activeSession.value?.compactions;
   const items = useMemo(
-    () => buildTimeline(messages, sections, tools, asks, compactions),
-    [messages, sections, tools, asks, compactions],
+    () => buildTimeline(messages, sections, tools, asks, compactions, turns),
+    [messages, sections, tools, asks, compactions, turns],
   );
   const compacting = compactionInProgress.value?.sessionId === sessionId && !activeSubagentId.value;
   const hiddenSwitchRows = useMemo(() => hiddenSwitchRowIds(items), [items]);
@@ -568,7 +578,7 @@ export function Transcript({
   // unread one) sits in the flow below its message.
   const last = items[items.length - 1];
   const lastKey =
-    !last || last.kind === "tool" || last.kind === "ask" || last.kind === "compaction"
+    !last || last.kind === "tool" || last.kind === "ask" || last.kind === "compaction" || last.kind === "turnError"
       ? null
       : `${last.kind === "message" ? "m" : "s"}-${last.data.id}`;
   const dockedKey = active ? null : lastKey;
@@ -628,6 +638,13 @@ export function Transcript({
           );
         }
         if (item.kind === "ask") return <AskCard key={`a-${item.data.id}`} ask={item.data} />;
+        if (item.kind === "turnError") {
+          return (
+            <p key={`e-${item.data.id}`} class="turn-error" role="note">
+              Turn failed: {item.data.error!.trim()}
+            </p>
+          );
+        }
         // The agent's own `tc switch` run: the handover line says it already.
         if (hiddenSwitchRows.has(item.data.id)) return null;
         if (item.data.tool === "handover") {

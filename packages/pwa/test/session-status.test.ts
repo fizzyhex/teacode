@@ -205,4 +205,13 @@ describe("deriveSessionStatus", () => {
     expect(indicatorKeepsColour("scheduled")).toBe(false);
     expect(indicatorKeepsColour("shared")).toBe(false);
   });
+
+  test("an error the user has seen goes quiet; an approval never does", () => {
+    expect(indicatorKeepsColour("error", true)).toBe(false);
+    expect(indicatorKeepsColour("approval", true)).toBe(true);
+    const fresh = deriveSessionStatus(baseSummary({ hasError: true }));
+    expect(fresh.indicators.find((i) => i.kind === "error")?.acknowledged).toBe(false);
+    const seen = deriveSessionStatus(baseSummary({ hasError: true }), { acknowledged: true });
+    expect(seen.indicators.find((i) => i.kind === "error")?.acknowledged).toBe(true);
+  });
 });

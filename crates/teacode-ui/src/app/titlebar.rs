@@ -301,6 +301,7 @@ impl TeaCodeApp {
                             action: MenuAction::ResetTiles,
                             disabled: false,
                             danger: false,
+                            checked: false,
                         },
                         !split,
                     ),

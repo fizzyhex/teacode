@@ -33,6 +33,7 @@ export function SessionView() {
   const sections = activeSubagent ? activeSubagent.sections : session?.sections ?? [];
   const tools = activeSubagent ? activeSubagent.tools : session?.tools ?? [];
   const asks = currentAsks.value;
+  const turns = activeSubagent ? activeSubagent.turns : session?.turns ?? [];
 
   const contentCount =
     messages.length +
@@ -177,6 +178,7 @@ export function SessionView() {
             sections={sections}
             tools={tools}
             asks={asks}
+            turns={turns}
           />
         </div>
       </div>

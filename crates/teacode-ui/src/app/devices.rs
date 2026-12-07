@@ -134,23 +134,15 @@ fn device_icon(kind: ClientKind) -> Icon {
     }
 }
 
-pub(super) fn os_short_label(os: Option<&str>) -> &'static str {
+/// The OS mark for a device: Windows' four panes, Apple, Tux, Android;
+/// anything else a plain desktop.
+pub(super) fn os_icon(os: Option<&str>) -> Icon {
     match os.map(|s| s.to_ascii_lowercase()).as_deref() {
-        Some("win32" | "windows") => "Win",
-        Some("darwin" | "macos") => "Mac",
-        Some("linux") => "Lin",
-        Some("android") => "And",
-        Some("ios") => "iOS",
-        _ => "OS",
-    }
-}
-
-fn os_glyph(os: Option<&str>) -> &'static str {
-    match os.map(|s| s.to_ascii_lowercase()).as_deref() {
-        Some("win32" | "windows") => "⊞",
-        Some("darwin" | "macos") => "⌘",
-        Some("linux") => "◈",
-        _ => "○",
+        Some("win32" | "windows") => Icon::WindowsLogo,
+        Some("darwin" | "macos" | "ios") => Icon::AppleLogo,
+        Some("linux") => Icon::LinuxLogo,
+        Some("android") => Icon::AndroidLogo,
+        _ => Icon::Desktop,
     }
 }
 
@@ -334,8 +326,12 @@ fn render_mesh_constellation(
                 });
             }
 
-            // Draw link lines from center to each peer as finely stepped luminous dots/dashes
+            // A line is a link: only linked devices get one, its pulse paced by
+            // the round trip. Devices merely on the tailnet float unconnected.
             for (peer, &(nx, ny)) in peers_for_canvas.iter().zip(pos_for_canvas.iter()) {
+                if peer.state != PeerLinkState::Linked {
+                    continue;
+                }
                 let px_end = ox + nx * w;
                 let py_end = oy + ny * h;
                 let dx = px_end - cx_pt;
@@ -418,14 +414,8 @@ fn render_mesh_constellation(
         .flex()
         .items_center()
         .justify_center()
-        .gap(px(5.0))
-        .child(div().size(px(6.0)).rounded_full().bg(colors::ACCENT_LEAF()))
-        .child(
-            div()
-                .text_size(px(10.5))
-                .text_color(colors::TEXT_SECONDARY())
-                .child(os_glyph(local_os.as_deref())),
-        )
+        .gap(px(6.0))
+        .child(icon(os_icon(local_os.as_deref()), 12.0, colors::ACCENT_LEAF()))
         .child(
             div()
                 .min_w_0()
@@ -442,7 +432,9 @@ fn render_mesh_constellation(
         .map(|(peer, &(nx, ny))| {
             let health = peer_health_color(peer);
             let is_linked = peer.state == PeerLinkState::Linked;
-            let node_w = 104.0_f32;
+            // Sized to the name (and round trip) so short names don't float in a wide pill.
+            let rtt_w = if peer.rtt_ms.is_some() { 30.0 } else { 0.0 };
+            let node_w = (peer.name.chars().count() as f32 * 6.2 + 36.0 + rtt_w).clamp(72.0, 150.0);
             let node_h = 26.0_f32;
             let left = (nx * cw - node_w * 0.5).clamp(6.0, cw - node_w - 6.0);
             let top = (ny * ch - node_h * 0.5).clamp(6.0, ch - node_h - 6.0);
@@ -469,15 +461,13 @@ fn render_mesh_constellation(
                 .when(peer.state == PeerLinkState::Offline, |d| d.opacity(0.6))
                 .flex()
                 .items_center()
-                .gap(px(4.0))
-                .child(div().flex_shrink_0().size(px(6.0)).rounded_full().bg(health))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(10.0))
-                        .text_color(colors::TEXT_MUTED())
-                        .child(os_glyph(peer.os.as_deref())),
-                )
+                .gap(px(5.0))
+                // Linked: the mark takes the link's health; the rest stay grey.
+                .child(icon(
+                    os_icon(peer.os.as_deref()),
+                    11.0,
+                    if is_linked { health } else { colors::TEXT_MUTED() },
+                ))
                 .child(
                     div()
                         .flex_1()
@@ -1202,43 +1192,83 @@ impl TeaCodeApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(icon(Icon::Laptop, scale::ICON, colors::ACCENT_LEAF())),
+                            .child(icon(os_icon(local_os.as_deref()), scale::ICON, colors::ACCENT_LEAF())),
                     )
-                    .child(heading(
-                        local_name.clone().into(),
-                        format!(
-                            "{} · {}",
-                            os_short_label(local_os.as_deref()),
-                            if avail {
-                                "Available on your tailnet"
-                            } else {
-                                "Local only"
-                            }
+                    .child(heading(local_name.clone().into(), "This device".into()))
+            )
+            .child({
+                // This machine's switches, one per line: reach from other devices,
+                // and (desktop shell) the tray's background and startup options.
+                let setting = |label: &'static str, toggle: AnyElement| {
+                    div()
+                        .h(px(scale::CONTROL))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(div().text_size(px(12.0)).text_color(colors::TEXT_SECONDARY()).child(label))
+                        .child(toggle)
+                };
+                let prefs = cx.global::<crate::Shell>().prefs;
+                let (background, startup) = (prefs.run_in_background, prefs.launch_at_startup);
+                div()
+                    .pt(px(6.0))
+                    .border_t_1()
+                    .border_color(colors::BORDER_SUBTLE())
+                    .flex()
+                    .flex_col()
+                    .child(setting(
+                        "Available to my devices",
+                        toggle_switch(
+                            SharedString::from(format!("{id_pfx}-avail-toggle")),
+                            avail,
+                            live,
+                            Some("Keep tailscale serve on so linked devices can reach this one"),
+                            cx.listener(move |this, _ev, _w, cx| {
+                                this.set_available_to_devices(!avail, cx);
+                            }),
                         )
-                        .into(),
+                        .into_any_element(),
                     ))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(colors::TEXT_SECONDARY())
-                                    .child("Available to my devices"),
-                            )
-                            .child(toggle_switch(
-                                SharedString::from(format!("{id_pfx}-avail-toggle")),
-                                avail,
+                    .when(cfg!(target_os = "windows"), |d| {
+                        d.child(setting(
+                            "Run in background",
+                            toggle_switch(
+                                SharedString::from(format!("{id_pfx}-bg-toggle")),
+                                background,
                                 live,
-                                Some("Keep tailscale serve active so linked devices can reach this machine"),
-                                cx.listener(move |this, _ev, _w, cx| {
-                                    this.set_available_to_devices(!avail, cx);
+                                Some("Closing the window keeps teacode in the tray"),
+                                cx.listener(move |_this, _ev, _w, cx| {
+                                    // After this update: the tray may need the window.
+                                    let me = cx.entity();
+                                    cx.defer(move |cx| {
+                                        crate::tray::set_run_in_background(cx, !background);
+                                        me.update(cx, |_, cx| cx.notify());
+                                    });
                                 }),
-                            )),
-                    ),
-            );
+                            )
+                            .into_any_element(),
+                        ))
+                        .child(setting(
+                            "Launch at startup",
+                            toggle_switch(
+                                SharedString::from(format!("{id_pfx}-startup-toggle")),
+                                startup,
+                                live,
+                                Some("Start in the tray when you sign in"),
+                                cx.listener(move |_this, _ev, _w, cx| {
+                                    // After this update: the tray may need the window.
+                                    let me = cx.entity();
+                                    cx.defer(move |cx| {
+                                        crate::tray::set_launch_at_startup(cx, !startup);
+                                        me.update(cx, |_, cx| cx.notify());
+                                    });
+                                }),
+                            )
+                            .into_any_element(),
+                        ))
+                    })
+            });
 
         // Pairing section (phone / browser / CLI)
         let pairing_section: AnyElement = match &snap.pairing {
@@ -1592,12 +1622,7 @@ impl TeaCodeApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .text_color(health)
-                                    .child(os_glyph(peer.os.as_deref())),
-                            ),
+                            .child(icon(os_icon(peer.os.as_deref()), scale::ICON, health)),
                     )
                     .child(
                         div()
@@ -1612,7 +1637,6 @@ impl TeaCodeApp {
                                     .items_center()
                                     .gap(px(6.0))
                                     .min_w_0()
-                                    .child(div().size(px(6.0)).rounded_full().bg(health))
                                     .child(
                                         div()
                                             .min_w_0()
@@ -1621,11 +1645,7 @@ impl TeaCodeApp {
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(colors::TEXT_PRIMARY())
                                             .child(peer.name.clone()),
-                                    )
-                                    .child(pill(
-                                        os_short_label(peer.os.as_deref()).into(),
-                                        colors::TEXT_SECONDARY(),
-                                    )),
+                                    ),
                             )
                             .child(
                                 div()
@@ -1932,7 +1952,6 @@ impl TeaCodeApp {
         let tailnet_rows: Vec<AnyElement> = tailnet_peers
             .iter()
             .map(|peer| {
-                let health = peer_health_color(peer);
                 let target = peer_install_target(peer);
                 let progress = snap.install_progress.get(&target);
                 let is_linking =
@@ -2214,12 +2233,7 @@ impl TeaCodeApp {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(
-                                        div()
-                                            .text_size(px(12.5))
-                                            .text_color(colors::TEXT_SECONDARY())
-                                            .child(os_glyph(peer.os.as_deref())),
-                                    ),
+                                    .child(icon(os_icon(peer.os.as_deref()), scale::ICON, colors::TEXT_SECONDARY())),
                             )
                             .child(
                                 div()
@@ -2234,7 +2248,6 @@ impl TeaCodeApp {
                                             .items_center()
                                             .gap(px(6.0))
                                             .min_w_0()
-                                            .child(div().size(px(6.0)).rounded_full().bg(health))
                                             .child(
                                                 div()
                                                     .min_w_0()

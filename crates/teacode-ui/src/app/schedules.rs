@@ -1660,6 +1660,7 @@ impl TeaCodeApp {
                                     },
                                     disabled: false,
                                     danger: true,
+                                    checked: false,
                                 });
                                 this.open_menu(ev.position, entries, None, cx);
                                 cx.stop_propagation();

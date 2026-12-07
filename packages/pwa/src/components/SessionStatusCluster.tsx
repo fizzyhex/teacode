@@ -71,7 +71,11 @@ function IndicatorGlyph({ ind }: { ind: StatusIndicator }) {
       );
     case "error":
       return (
-        <span class="status-ind status-ind-error" title={ind.label} aria-hidden="true">
+        <span
+          class={ind.acknowledged ? "status-ind status-ind-error status-ind-ack" : "status-ind status-ind-error"}
+          title={ind.label}
+          aria-hidden="true"
+        >
           <Icon name="warning" class="status-ind-icon" />
         </span>
       );

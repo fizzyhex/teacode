@@ -18,6 +18,7 @@ import {
   DEMO_REMOTE_MODELS,
   DEMO_SESSIONS,
   DEMO_SETTINGS,
+  demoSessionDetail,
   demoInstallSequence,
   isDemoMesh,
 } from "../lib/mesh-demo.ts";
@@ -167,6 +168,14 @@ export function isSessionUnread(summary: SessionSummary): boolean {
   if (unreadSessionIds.value[summary.id]) return true;
   const viewed = sessionViewedAt.value[summary.id];
   return Boolean(viewed && summary.updatedAt > viewed);
+}
+
+/** The user has had the session open since its last update (so has seen its error). */
+export function isSessionAcknowledged(summary: SessionSummary): boolean {
+  if (activeSession.value?.id === summary.id) return true;
+  if (unreadSessionIds.value[summary.id]) return false;
+  const viewed = sessionViewedAt.value[summary.id];
+  return Boolean(viewed && viewed >= summary.updatedAt);
 }
 
 export const models = signal<ModelInfo[]>([]);
@@ -572,6 +581,12 @@ export function initStore(): void {
       sessions.value = DEMO_SESSIONS.map((s) => ({ ...s }));
       activeSession.value = DEMO_ACTIVE_SESSION;
       mcpServers.value = DEMO_MCP_SERVERS.map((s) => ({ ...s, tools: [...s.tools] }));
+    });
+    // Sessions open from the list in the demo too.
+    window.addEventListener("hashchange", () => {
+      const nextRoute = parseHashRoute(window.location.hash);
+      route.value = nextRoute;
+      if (nextRoute.kind === "session") void openSession(nextRoute.sessionId);
     });
     return;
   }
@@ -1209,6 +1224,15 @@ export async function openSession(sessionId: string): Promise<void> {
 
   sessionLoading.value = true;
   activeSubagentId.value = null;
+  if (isDemoMesh()) {
+    const demo = demoSessionDetail(sessionId);
+    if (demo) {
+      activeSession.value = demo;
+      markSessionViewed(sessionId, demo.updatedAt);
+    }
+    sessionLoading.value = false;
+    return;
+  }
   try {
     const detail = await rpc.call<SessionDetail>("session.get", { id: sessionId });
     batch(() => {

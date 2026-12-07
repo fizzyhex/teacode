@@ -20,7 +20,7 @@ import {
   setAvailableToDevices,
   unlinkPeer,
 } from "../state/store.ts";
-import { Icon } from "./Icon.tsx";
+import { Icon, osIconName } from "./Icon.tsx";
 import { useEscape } from "./useDismiss.ts";
 
 /** Verbatim warning shown before linking any device. */
@@ -40,33 +40,22 @@ const INSTALL_STEPS: ReadonlyArray<[string, string]> = [
   ["done", "Ready"],
 ];
 
-function osGlyph(os?: string): string {
+function osName(os?: string): string | null {
   switch (os?.toLowerCase()) {
     case "win32":
     case "windows":
-      return "⊞";
+      return "Windows";
     case "darwin":
     case "macos":
-      return "⌘";
+      return "macOS";
     case "linux":
-      return "◈";
+      return "Linux";
+    case "android":
+      return "Android";
+    case "ios":
+      return "iOS";
     default:
-      return "○";
-  }
-}
-
-function osShort(os?: string): string {
-  switch (os?.toLowerCase()) {
-    case "win32":
-    case "windows":
-      return "Win";
-    case "darwin":
-    case "macos":
-      return "Mac";
-    case "linux":
-      return "Lin";
-    default:
-      return "OS";
+      return null;
   }
 }
 
@@ -95,6 +84,8 @@ function MeshConstellation({ localName, localOs, peerList }: {
   const rx = 148;
   const ry = 52;
 
+  // Only devices in the mesh (linked, or linked and now offline) get a line;
+  // the rest of the tailnet sits on the orbit unconnected.
   const nodes = shown.map((peer, i) => {
     const angle = -Math.PI / 2 + (i / Math.max(shown.length, 1)) * Math.PI * 2 + (shown.length === 2 ? 0.45 : 0.25);
     return {
@@ -112,14 +103,17 @@ function MeshConstellation({ localName, localOs, peerList }: {
         <ellipse cx={cx} cy={cy} rx={rx} ry={ry} class="mesh-orbit" />
         {nodes.map(({ peer, x, y, health, durSec }) => {
           const isLinked = peer.state === "linked";
-          const lineClass = isLinked
-            ? `mesh-link mesh-link-${health}`
-            : peer.state === "offline"
-              ? "mesh-link mesh-link-offline"
-              : "mesh-link mesh-link-pending";
+          if (!isLinked && peer.state !== "offline") return null;
           return (
             <g key={peer.deviceId}>
-              <line x1={cx} y1={cy} x2={x} y2={y} class={lineClass} />
+              <line
+                x1={cx}
+                y1={cy}
+                x2={x}
+                y2={y}
+                class={isLinked ? `mesh-link mesh-link-${health}` : "mesh-link mesh-link-offline"}
+              />
+              {/* Traffic runs along a live link, faster the lower its round trip. */}
               {isLinked && (
                 <line
                   x1={cx}
@@ -141,16 +135,14 @@ function MeshConstellation({ localName, localOs, peerList }: {
           class={`mesh-node ${peer.state === "linked" ? "mesh-node-linked" : ""} ${peer.state === "offline" ? "mesh-node-offline" : ""}`}
           style={{ left: `${(x / w) * 100}%`, top: `${(y / h) * 100}%` }}
         >
-          <span class={`health-dot health-dot-${health}`} />
-          <span class="mesh-node-os" aria-hidden="true">{osGlyph(peer.os)}</span>
+          <Icon name={osIconName(peer.os)} class={`mesh-node-os mesh-health-${peer.state === "linked" ? health : "muted"}`} />
           <span class="mesh-node-name">{peer.name}</span>
           {peer.rttMs != null && <span class="mesh-node-rtt">{Math.round(peer.rttMs)}ms</span>}
         </div>
       ))}
 
       <div class="mesh-node mesh-node-self" style={{ left: "50%", top: "50%" }}>
-        <span class="health-dot health-dot-leaf" />
-        <span class="mesh-node-os" aria-hidden="true">{osGlyph(localOs)}</span>
+        <Icon name={osIconName(localOs)} class="mesh-node-os mesh-health-leaf" />
         <span class="mesh-node-name">{localName}</span>
       </div>
     </div>
@@ -215,10 +207,7 @@ export function DevicesSheet() {
     <div class="modal-backdrop" onClick={close}>
       <div class="modal-sheet mesh-sheet" role="dialog" aria-label="Devices" onClick={(e) => e.stopPropagation()}>
         <div class="modal-header">
-          <div class="mesh-header-title">
-            <Icon name="laptop" class="icon-sm mesh-header-icon" />
-            <h2 class="modal-title">Devices</h2>
-          </div>
+          <h2 class="modal-title">Devices</h2>
           <button type="button" class="icon-btn" onClick={close} aria-label="Close">
             <Icon name="x" />
           </button>
@@ -233,12 +222,12 @@ export function DevicesSheet() {
             <div class="mesh-card">
               <div class="mesh-row">
                 <div class="mesh-avatar mesh-avatar-leaf">
-                  <Icon name="laptop" class="icon-sm" />
+                  <Icon name={osIconName(localOs)} class="icon-sm" />
                 </div>
                 <div class="mesh-row-copy">
                   <div class="mesh-row-title">{localName}</div>
                   <div class="mesh-row-sub">
-                    {osShort(localOs)} · {settings.availableToDevices ? "Available on your tailnet" : "Local only"}
+                    {settings.availableToDevices ? "On your tailnet" : "This device only"}
                   </div>
                 </div>
                 <label class="mesh-toggle-wrap">
@@ -261,7 +250,7 @@ export function DevicesSheet() {
           <section class="mesh-section">
             <h3 class="mesh-section-label">Linked devices</h3>
             {linked.length === 0 && paired.length === 0 ? (
-              <p class="mesh-empty">No linked or paired devices yet.</p>
+              <p class="mesh-empty">None yet.</p>
             ) : (
               <div class="mesh-list">
                 {linked.map((peer) => {
@@ -270,18 +259,19 @@ export function DevicesSheet() {
                   return (
                     <div key={peer.deviceId} class="mesh-card">
                       <div class="mesh-row">
-                        <div class={`mesh-avatar mesh-avatar-${health}`}>
-                          <span aria-hidden="true">{osGlyph(peer.os)}</span>
+                        <div class={`mesh-avatar mesh-avatar-${health}`} title={osName(peer.os) ?? undefined}>
+                          <Icon name={osIconName(peer.os)} class="icon-sm" />
                         </div>
                         <div class="mesh-row-copy">
-                          <div class="mesh-row-title-line">
-                            <span class={`health-dot health-dot-${health}`} />
-                            <span class="mesh-row-title">{peer.name}</span>
-                            <span class="mesh-pill">{osShort(peer.os)}</span>
-                          </div>
-                          <div class="mesh-row-sub mesh-mono">
-                            {peer.rttMs != null ? `${Math.round(peer.rttMs)} ms` : "Connected"}
-                            {peer.tailscale?.dnsName ? ` · ${peer.tailscale.dnsName}` : ""}
+                          <div class="mesh-row-title">{peer.name}</div>
+                          <div class="mesh-row-sub">
+                            {[
+                              peer.rttMs != null ? `${Math.round(peer.rttMs)} ms` : "Connected",
+                              peer.hostName,
+                              peer.tailscale?.dnsName,
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")}
                           </div>
                         </div>
                         {confirming ? (
@@ -362,16 +352,15 @@ export function DevicesSheet() {
 
             {meshNotImplemented.value ? (
               <div class="mesh-card mesh-empty-card">
-                Mesh peer discovery is not enabled on this daemon yet.
+                This daemon can't look for devices yet.
               </div>
             ) : tailnet.length === 0 ? (
               <p class="mesh-empty">
-                {peersLoading.value ? "Scanning tailnet…" : "No other devices found on your tailnet."}
+                {peersLoading.value ? "Scanning…" : "Nothing else on your tailnet."}
               </p>
             ) : (
               <div class="mesh-list">
                 {tailnet.map((peer) => {
-                  const health = peerHealthClass(peer);
                   const isLinking = linkingPeerId === peer.deviceId;
                   const target = installTargetFor(peer);
                   const steps = progressMap[target] ?? [];
@@ -381,31 +370,36 @@ export function DevicesSheet() {
                       : peer.state === "installable"
                         ? { label: "SSH ready", cls: "mesh-pill-blue" }
                         : peer.state === "incompatible"
-                          ? { label: "Update needed", cls: "mesh-pill-amber" }
+                          ? { label: "Outdated", cls: "mesh-pill-amber" }
                           : { label: "Offline", cls: "" };
 
                   return (
                     <div key={peer.deviceId} class={`mesh-card ${peer.state === "offline" ? "mesh-card-offline" : ""}`}>
                       <div class="mesh-row">
-                        <div class="mesh-avatar">
-                          <span aria-hidden="true">{osGlyph(peer.os)}</span>
+                        <div class="mesh-avatar" title={osName(peer.os) ?? undefined}>
+                          <Icon name={osIconName(peer.os)} class="icon-sm" />
                         </div>
                         <div class="mesh-row-copy">
                           <div class="mesh-row-title-line">
-                            <span class={`health-dot health-dot-${health}`} />
                             <span class="mesh-row-title">{peer.name}</span>
                             <span class={`mesh-pill ${badge.cls}`}>{badge.label}</span>
                           </div>
-                          <div class="mesh-row-sub mesh-mono">
-                            {peer.state === "offline"
-                              ? peer.lastSeen
-                                ? `Last seen ${formatRelativeTime(peer.lastSeen)}`
-                                : "Unreachable"
-                              : peer.state === "installable"
-                                ? `ssh ${peer.ssh?.host ?? peer.name}`
-                                : peer.state === "incompatible" && peer.teacode
-                                  ? `teacode v${peer.teacode.version} (protocol ${peer.teacode.protocol})`
-                                  : peer.tailscale?.dnsName ?? (peer.sameUser ? "Same Tailscale user" : "Requires pairing code")}
+                          <div class="mesh-row-sub">
+                            {/* The host name it reports ("XRSimPC") after what it's called here ("coi-sim"). */}
+                            {[
+                              peer.hostName,
+                              peer.state === "offline"
+                                ? peer.lastSeen
+                                  ? `Last seen ${formatRelativeTime(peer.lastSeen)}`
+                                  : "Unreachable"
+                                : peer.state === "installable"
+                                  ? `ssh ${peer.ssh?.host ?? peer.name}`
+                                  : peer.state === "incompatible" && peer.teacode
+                                    ? `teacode ${peer.teacode.version}`
+                                    : peer.tailscale?.dnsName ?? (peer.sameUser ? "Same Tailscale user" : "Needs a pairing code"),
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")}
                           </div>
                         </div>
 
@@ -427,7 +421,7 @@ export function DevicesSheet() {
                             class="mesh-btn mesh-btn-primary"
                             onClick={() => void installOrUpgradePeer(peer, false)}
                           >
-                            Install over SSH
+                            Install
                           </button>
                         )}
                         {!isLinking && peer.state === "incompatible" && peer.ssh?.installable && (
@@ -510,7 +504,7 @@ export function DevicesSheet() {
                   setEpError(null);
                 }}
               >
-                {addingEndpoint ? "Close" : "+ Add"}
+                {addingEndpoint ? "Cancel" : "Add"}
               </button>
             </div>
 

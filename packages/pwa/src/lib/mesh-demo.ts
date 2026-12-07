@@ -84,6 +84,7 @@ export const DEMO_PEERS: PeerInfo[] = [
       host: "coi-sim",
       installable: true,
     },
+    hostName: "XRSimPC",
     state: "linked",
     rttMs: 11.4,
     lastSeen: "2026-12-07T15:02:00Z",
@@ -206,6 +207,67 @@ const COI_SIM_REF: DeviceRef = { id: "dev-coi-sim", name: "coi-sim" };
 const MACBOOK_REF: DeviceRef = { id: "dev-macbook", name: "macbook-pro" };
 const LOCAL_REF: DeviceRef = { id: "dev-workstation", name: "workstation" };
 
+/** Vendor-agent model lists the way a real peer reports them: one row per model, all on one agent. */
+function demoAgentModels(
+  provider: string,
+  alias: string,
+  ids: string[],
+  device: DeviceRef | undefined,
+  name: (id: string) => string,
+): ModelInfo[] {
+  return ids.map((id) => ({
+    id,
+    provider,
+    transport: device ? "remote" : provider === "claude-code" ? "claude-code" : "acp",
+    displayName: name(id),
+    agentAlias: alias,
+    contextWindow: 200_000,
+    maxOutputTokens: 16_384,
+    supportsReasoning: false,
+    defaultReasoning: "medium" as const,
+    supportsPromptCache: true,
+    ...(device ? { device, runsOn: "remote-session" as const } : { runsOn: "local" as const }),
+  }));
+}
+
+const OPENCODE_IDS = [
+  "default",
+  ...["anthropic", "openai", "google", "openrouter", "groq", "deepseek", "mistral", "xai", "qwen", "moonshot"].flatMap(
+    (vendor) => ["large", "medium", "small", "mini", "reasoning", "coder"].map((size) => `${vendor}/${size}`),
+  ),
+].slice(0, 60);
+
+const CLAUDE_CODE_IDS = [
+  "default",
+  "opus",
+  "sonnet",
+  "haiku",
+  "opus[1m]",
+  "sonnet[1m]",
+  "claude-opus-4-5",
+  "claude-opus-4-1",
+  "claude-opus-4",
+  "claude-sonnet-4-5",
+  "claude-sonnet-4",
+  "claude-sonnet-3-7",
+  "claude-haiku-4-5",
+  "claude-haiku-3-5",
+  "opusplan",
+];
+
+const titleCase = (id: string) =>
+  id === "default"
+    ? "Default"
+    : id
+        .split(/[/-]/)
+        .map((w) => (w ? w[0]!.toUpperCase() + w.slice(1) : w))
+        .join(" ");
+
+const COI_SIM_AGENT_MODELS: ModelInfo[] = [
+  ...demoAgentModels("remote:dev-coi-sim:opencode", "OpenCode@coi-sim", OPENCODE_IDS, COI_SIM_REF, titleCase),
+  ...demoAgentModels("remote:dev-coi-sim:claude-code", "Claude@coi-sim", CLAUDE_CODE_IDS, COI_SIM_REF, titleCase),
+];
+
 export const DEMO_LOCAL_MODELS: ModelInfo[] = [
   {
     id: "claude-sonnet-4-5",
@@ -235,6 +297,7 @@ export const DEMO_LOCAL_MODELS: ModelInfo[] = [
     supportsPromptCache: true,
     runsOn: "local",
   },
+  ...demoAgentModels("claude-code", "ClaudeCode", ["default", "opus", "sonnet", "haiku"], undefined, titleCase),
 ];
 
 export const DEMO_REMOTE_MODELS: ModelInfo[] = [
@@ -270,21 +333,7 @@ export const DEMO_REMOTE_MODELS: ModelInfo[] = [
     device: COI_SIM_REF,
     runsOn: "remote-stream",
   },
-  {
-    id: "claude-sonnet-4-5",
-    provider: "remote:dev-coi-sim:claude-code",
-    transport: "remote",
-    displayName: "Claude Code",
-    agentAlias: "Claude@coi-sim",
-    contextWindow: 200_000,
-    maxOutputTokens: 16_384,
-    supportsReasoning: true,
-    defaultReasoning: "medium",
-    supportedReasoningLevels: ["low", "medium", "high"],
-    supportsPromptCache: true,
-    device: COI_SIM_REF,
-    runsOn: "remote-session",
-  },
+  ...COI_SIM_AGENT_MODELS,
   {
     id: "codex-1",
     provider: "remote:dev-macbook:codex-app-server",
@@ -327,7 +376,8 @@ export const DEMO_SESSIONS: SessionSummary[] = [
     delegateUnlocked: false,
     runningTools: 1,
     runningSubagents: 0,
-    activeTurn: true,
+    activeTurn: false,
+    hasError: true,
     device: COI_SIM_REF,
     offline: false,
   },
@@ -393,7 +443,15 @@ export const DEMO_ACTIVE_SESSION: SessionDetail = {
     },
   ],
   tools: [],
-  turns: [],
+  turns: [
+    {
+      id: "turn-demo-failed",
+      startedAt: "2026-12-07T15:01:30Z",
+      finishedAt: "2026-12-07T15:01:42Z",
+      durationMs: 12_000,
+      error: "coi-sim stopped answering (model.stream timed out after 10 s)",
+    },
+  ],
   subagents: [],
   browsers: [],
   schedules: [],
@@ -491,6 +549,14 @@ export const DEMO_MCP_SERVERS: McpServerInfo[] = [
     ],
   },
 ];
+
+/** Opening a demo session: the full demo transcript for the local one, an empty one for the rest. */
+export function demoSessionDetail(id: string): SessionDetail | null {
+  if (id === DEMO_ACTIVE_SESSION.id) return DEMO_ACTIVE_SESSION;
+  const summary = DEMO_SESSIONS.find((s) => s.id === id);
+  if (!summary) return null;
+  return { ...DEMO_ACTIVE_SESSION, ...summary, messages: [], sections: [], tools: [], turns: [] };
+}
 
 export function demoInstallSequence(target: string): PeerInstallProgress[] {
   return [

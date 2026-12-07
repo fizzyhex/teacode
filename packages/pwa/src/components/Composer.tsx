@@ -4,7 +4,9 @@ import {
   activeMacroQuery,
   activeMentionQueryForModels,
   activeSlashQuery,
+  agentDefaultModel,
   baseAlias,
+  groupAgentRows,
   clampReasoning,
   fileLabel,
   filterSlashCommands,
@@ -24,6 +26,7 @@ import {
   uniqueAliases,
   usableModels,
   type ActiveQuery,
+  type AgentGroup,
   type MentionOverrides,
   type PickerEntry,
   type ReasoningLevel,
@@ -58,6 +61,8 @@ import {
   activeSession,
   canChat,
   canDrive,
+  daemonIdentity,
+  hostName,
   isCurrentTurnActive,
   isOwner,
   macros,
@@ -65,6 +70,7 @@ import {
   openDevicesSheet,
   openMcpSheet,
   openRunOnSheet,
+  peers,
   searchSessionFiles,
   sendChatMessage,
   sessionAgent,
@@ -94,7 +100,8 @@ interface PendingAttachment {
 
 type PickerRow =
   | { kind: "slash"; command: SlashCommand }
-  | { kind: "model"; entry: PickerEntry; isSubRow: boolean }
+  | { kind: "model"; entry: PickerEntry; isSubRow: boolean; child?: boolean; groupKey?: string | null }
+  | { kind: "agent"; group: AgentGroup }
   | { kind: "file"; hit: FileSearchHit }
   | { kind: "macro"; macro: MacroInfo };
 
@@ -128,11 +135,13 @@ function macroMatches(list: MacroInfo[], query: string): MacroInfo[] {
   );
 }
 
-function modelRowSubtitle(m: ModelInfo): string {
+function modelRowSubtitle(m: ModelInfo, inAgent = false): string {
   if (m.role === "licensing" || m.contextWindow <= 0) {
     return m.description ? `@${m.agentAlias} · ${m.description}` : `@${m.agentAlias}`;
   }
-  return `@${m.agentAlias} · ${formatContextWindow(m.contextWindow)} ctx · ${m.id}`;
+  // Under its agent row the alias is said already.
+  const rest = `${formatContextWindow(m.contextWindow)} ctx · ${m.id}`;
+  return inAgent ? rest : `@${m.agentAlias} · ${rest}`;
 }
 
 function modelKey(m: ModelInfo): string {
@@ -158,6 +167,14 @@ export function Composer() {
   const [dismissedAt, setDismissedAt] = useState<number | null>(null);
   // Optional inline expansion when `@` query is empty (touch-friendly effort picking).
   const [expandedModelKey, setExpandedModelKey] = useState<string | null>(null);
+  // The agent (one row per agent per device) whose models are listed beneath it.
+  const [expandedAgentKey, setExpandedAgentKey] = useState<string | null>(null);
+  // An agent closed by hand while a search would open it on its own.
+  const [collapsedAgentKey, setCollapsedAgentKey] = useState<string | null>(null);
+  const setAgentOpen = (key: string, open: boolean) => {
+    setExpandedAgentKey(open ? key : null);
+    setCollapsedAgentKey(open ? null : key);
+  };
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -218,12 +235,12 @@ export function Composer() {
   } else if (active?.kind === "mention") {
     const entries = searchPickerEntries(allModels, active.query, true);
     const seenBase = new Set<string>();
-    const modelRows: PickerRow[] = [];
+    const flatRows: Array<{ entry: PickerEntry; isSubRow: boolean }> = [];
     for (const entry of entries) {
       const k = modelKey(entry.model);
       const isSubRow = entry.reasoning !== null && seenBase.has(k);
       if (entry.reasoning === null) seenBase.add(k);
-      modelRows.push({ kind: "model", entry, isSubRow });
+      flatRows.push({ entry, isSubRow });
 
       // When query is empty, allow expanding a single model's effort levels inline on tap.
       if (
@@ -234,15 +251,21 @@ export function Composer() {
         const lvls = reasoningLevels(entry.model);
         if (lvls.length >= 2) {
           for (const lvl of lvls) {
-            modelRows.push({
-              kind: "model",
-              entry: { model: entry.model, reasoning: lvl },
-              isSubRow: true,
-            });
+            flatRows.push({ entry: { model: entry.model, reasoning: lvl }, isSubRow: true });
           }
         }
       }
     }
+    const modelRows: PickerRow[] = groupAgentRows(
+      flatRows,
+      (r) => r.entry.model,
+      (key) => (key === expandedAgentKey ? true : key === collapsedAgentKey ? false : undefined),
+      active.query.trim() !== "",
+    ).map((r): PickerRow =>
+      r.kind === "group"
+        ? { kind: "agent", group: r.group }
+        : { kind: "model", entry: r.item.entry, isSubRow: r.item.isSubRow, child: r.child, groupKey: r.groupKey },
+    );
     rows = [
       ...modelRows,
       ...fileHits.map((hit): PickerRow => ({ kind: "file", hit })),
@@ -273,6 +296,8 @@ export function Composer() {
   useEffect(() => {
     setHighlighted(0);
     setExpandedModelKey(null);
+    setExpandedAgentKey(null);
+    setCollapsedAgentKey(null);
   }, [active?.kind, active?.query]);
 
   // Keep the keyboard-highlighted picker row visible when scrolling.
@@ -419,6 +444,12 @@ export function Composer() {
     if (row.kind === "macro") {
       const next = insertToken(draft, active.start, active.end, `$${row.macro.name}`);
       setDraftAndCaret(next.text, next.cursor);
+      return;
+    }
+    if (row.kind === "agent") {
+      // Picking the agent itself picks its default model.
+      const model = agentDefaultModel(row.group.models);
+      if (model) choose({ kind: "model", entry: { model, reasoning: null }, isSubRow: false });
       return;
     }
     if (row.kind === "model") {
@@ -623,6 +654,24 @@ export function Composer() {
         setHighlighted((h) => (h + step + rows.length) % rows.length);
         return;
       }
+      // Right opens an agent's models, Left closes them (back onto the agent row).
+      // Anywhere else the arrows move the caret as usual.
+      if ((e.key === "ArrowRight" || e.key === "ArrowLeft") && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
+        const hi = Math.min(highlighted, rows.length - 1);
+        const row = rows[hi];
+        if (row?.kind === "agent" && (e.key === "ArrowRight") !== row.group.expanded) {
+          e.preventDefault();
+          setAgentOpen(row.group.key, e.key === "ArrowRight");
+          return;
+        }
+        if (e.key === "ArrowLeft" && row?.kind === "model" && row.child && row.groupKey) {
+          e.preventDefault();
+          const groupIx = rows.findIndex((r) => r.kind === "agent" && r.group.key === row.groupKey);
+          setAgentOpen(row.groupKey, false);
+          if (groupIx >= 0) setHighlighted(groupIx);
+          return;
+        }
+      }
       if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") {
         const row = rows[Math.min(highlighted, rows.length - 1)];
         if (row) {
@@ -690,6 +739,29 @@ export function Composer() {
       );
     }
 
+    if (row.kind === "agent") {
+      const g = row.group;
+      const first = g.models[0]!;
+      return (
+        <div
+          key={`a-${g.key}`}
+          role="option"
+          aria-selected={isActive}
+          aria-expanded={g.expanded}
+          class={`${cls} picker-model-row picker-agent-row`}
+          onPointerDown={keepFocus}
+          onClick={() => setAgentOpen(g.key, !g.expanded)}
+        >
+          <ProviderLogo provider={first.provider} size="sm" />
+          <span class="picker-model-copy">
+            <span class="picker-model-name">{g.label}</span>
+            <span class="picker-sub">{`@${g.alias} · ${g.models.length} models`}</span>
+          </span>
+          <Icon name={g.expanded ? "caret-down" : "caret-right"} class="icon-xs picker-agent-caret" />
+        </div>
+      );
+    }
+
     if (row.kind === "model") {
       const { model: m, reasoning } = row.entry;
       if (row.isSubRow && reasoning) {
@@ -722,14 +794,14 @@ export function Composer() {
           key={`m-${m.provider}-${m.id}-${reasoning ?? "base"}`}
           role="option"
           aria-selected={isActive}
-          class={`${cls} picker-model-row`}
+          class={row.child ? `${cls} picker-model-row picker-row-child` : `${cls} picker-model-row`}
           onPointerDown={keepFocus}
           onClick={() => choose(row)}
         >
           <ProviderLogo provider={m.provider} size="sm" />
           <span class="picker-model-copy">
             <span class="picker-model-name">{m.displayName}</span>
-            <span class="picker-sub">{modelRowSubtitle(m)}</span>
+            <span class="picker-sub">{modelRowSubtitle(m, row.child)}</span>
           </span>
           {badgeLevel && (
             canExpandInline ? (
@@ -820,7 +892,7 @@ export function Composer() {
     );
   };
 
-  const modelRowCount = rows.filter((r) => r.kind === "model").length;
+  const modelRowCount = rows.filter((r) => r.kind === "model" || r.kind === "agent").length;
   const pickerTitle =
     active?.kind === "slash" ? "Commands" : active?.kind === "macro" ? "Macros" : "Mention";
   const pickerQueryBadge =
@@ -833,6 +905,8 @@ export function Composer() {
           : null;
 
   let lastProvider: string | null = null;
+  const hasRemoteModels = allModels.some((m) => Boolean(m.device));
+  const localDeviceName = daemonIdentity.value?.deviceName || hostName.value || "This device";
 
   return (
     <div class="composer-wrap" ref={wrapRef}>
@@ -873,16 +947,41 @@ export function Composer() {
             <div class="picker-list" ref={pickerListRef}>
               {rows.map((row, ix) => {
                 let providerHeading: string | null = null;
-                if (groupMentionByProvider && row.kind === "model" && !row.isSubRow) {
-                  const p = row.entry.model.provider;
-                  if (lastProvider !== p) {
-                    lastProvider = p;
-                    providerHeading = p;
+                let deviceHeading: { label: string; remote: boolean } | null = null;
+                const headed =
+                  groupMentionByProvider &&
+                  ((row.kind === "model" && !row.isSubRow && !row.child) || row.kind === "agent");
+                if (headed) {
+                  const m = row.kind === "agent" ? row.group.models[0]! : row.entry.model;
+                  if (hasRemoteModels) {
+                    // Linked devices in the list: one heading per device, as in the model sheet.
+                    const k = m.device?.id ?? "__local__";
+                    if (lastProvider !== k) {
+                      lastProvider = k;
+                      const rtt = m.device ? peers.value.find((p) => p.deviceId === m.device!.id)?.rttMs : undefined;
+                      deviceHeading = m.device
+                        ? { label: rtt != null ? `${m.device.name} · ${Math.round(rtt)} ms` : m.device.name, remote: true }
+                        : { label: `${localDeviceName} · This device`, remote: false };
+                    }
+                  } else {
+                    // An agent row names itself; it heads its own "Agents" run.
+                    const p = row.kind === "agent" ? "__agents__" : m.provider;
+                    if (lastProvider !== p) {
+                      lastProvider = p;
+                      providerHeading = p;
+                    }
                   }
                 }
                 return (
                   <Fragment key={ix}>
-                    {providerHeading && (
+                    {deviceHeading && (
+                      <div class="picker-heading picker-device-heading">
+                        <Icon name={deviceHeading.remote ? "link" : "laptop"} class="icon-2xs" />
+                        {deviceHeading.label}
+                      </div>
+                    )}
+                    {providerHeading === "__agents__" && <div class="picker-heading">Agents</div>}
+                    {providerHeading && providerHeading !== "__agents__" && (
                       <div
                         class="picker-heading picker-provider-heading"
                         data-provider-brand={providerBrandKey(providerHeading)}

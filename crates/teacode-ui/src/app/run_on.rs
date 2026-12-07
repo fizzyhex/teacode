@@ -193,7 +193,7 @@ impl TeaCodeApp {
                         }))
                 })
                 .child(icon(
-                    Icon::Laptop,
+                    devices::os_icon(self.local_device_os().as_deref()),
                     scale::ICON,
                     if is_local_selected {
                         colors::ACCENT_LEAF()
@@ -234,7 +234,6 @@ impl TeaCodeApp {
                 .rtt_ms
                 .map(|r| format!("{} ms", r.round() as u32))
                 .unwrap_or_else(|| "Linked".into());
-            let os_tag = devices::os_short_label(peer.os.as_deref());
             device_cards.push(
                 div()
                     .id(SharedString::from(format!("{id_pfx}-dev-{}", peer.device_id)))
@@ -266,7 +265,7 @@ impl TeaCodeApp {
                             }))
                     })
                     .child(icon(
-                        Icon::Link,
+                        devices::os_icon(peer.os.as_deref()),
                         scale::ICON,
                         if selected {
                             colors::ACCENT_LEAF()
@@ -291,8 +290,7 @@ impl TeaCodeApp {
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(colors::TEXT_PRIMARY())
                                             .child(peer.name.clone()),
-                                    )
-                                    .child(pill(os_tag.into(), colors::TEXT_SECONDARY())),
+                                    ),
                             )
                             .child(
                                 div()
