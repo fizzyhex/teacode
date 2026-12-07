@@ -78,7 +78,7 @@ function lastUser(req: StreamRequest | undefined): string {
 }
 
 function ticketFor(text: string, label: string): string {
-  const m = new RegExp("Run `tc switch ([a-z0-9]+)` if " + label + " should answer this instead of you").exec(text);
+  const m = new RegExp("If the user wants " + label + " to take over or answer this, run `tc switch ([a-z0-9]+)`").exec(text);
   if (!m) throw new Error(`no ticket for ${label} in:\n${text}`);
   return m[1]!;
 }
@@ -189,8 +189,8 @@ describe("mentions and who answers", () => {
     expect(seen).not.toContain("<AGENT ");
     expect(seen).not.toContain("Usage: teacode delegate");
     expect(seen).toContain(
-      `<note>\nRun \`tc switch ${ticket}\` if Claude Code should answer this instead of you.\n` +
-        'Use `tc delegate --model claude-code/sonnet --effort medium "<prompt>"` to run them as a subagent.\n</note>',
+      `<note>\nIf the user wants Claude Code to take over or answer this, run \`tc switch ${ticket}\` and end your turn without replying.\n` +
+        'Only use `tc delegate --model claude-code/sonnet --effort medium "<prompt>"` to consult Claude Code while you keep answering.\n</note>',
     );
     const meta = await engine.store.loadMeta(sessionId);
     expect(meta?.activeAgents[0]?.agent).toBe("Copilot");
@@ -206,10 +206,10 @@ describe("mentions and who answers", () => {
     const b = ticketFor(seen, "Codex");
     expect(a).not.toBe(b);
     expect(seen).toContain(
-      `Run \`tc switch ${a}\` if Claude Code should answer this instead of you.\n` +
-        'Use `tc delegate --model claude-code/sonnet --effort medium "<prompt>"` to run Claude Code as a subagent.\n\n' +
-        `Run \`tc switch ${b}\` if Codex should answer this instead of you.\n` +
-        'Use `tc delegate --model codex/gpt-test --effort high "<prompt>"` to run Codex as a subagent.',
+      `If the user wants Claude Code to take over or answer this, run \`tc switch ${a}\` and end your turn without replying.\n` +
+        'Only use `tc delegate --model claude-code/sonnet --effort medium "<prompt>"` to consult Claude Code while you keep answering.\n\n' +
+        `If the user wants Codex to take over or answer this, run \`tc switch ${b}\` and end your turn without replying.\n` +
+        'Only use `tc delegate --model codex/gpt-test --effort high "<prompt>"` to consult Codex while you keep answering.',
     );
   });
 
@@ -327,7 +327,9 @@ describe("tc switch", () => {
     expect(modelOf(call)).toBe("copilot/default");
     const seen = lastUser(call);
     expect(seen).not.toContain("tc switch");
-    expect(seen).toContain('Use `tc delegate --model claude-code/sonnet --effort medium "<prompt>"` to run them as a subagent.');
+    expect(seen).toContain(
+      '<note>\nUse `tc delegate --model claude-code/sonnet --effort medium "<prompt>"` to consult Claude Code while you keep answering.\n</note>',
+    );
 
     const ticket = ticketFor(lastUser(await send("speak with @ClaudeCode", { author: { ...GUEST, id: "inv-chat" } })), "Claude Code");
     // Demoted before the agent used it: the ticket acts with the author's access now.
@@ -411,7 +413,7 @@ describe("subagent tabs", () => {
     expect(seen).not.toContain("<AGENT ");
     expect(seen).not.toContain("tc switch");
     expect(seen).toContain(
-      '<note>\nUse `tc delegate --model claude-code/sonnet --effort medium "<prompt>"` to run them as a subagent.\n</note>',
+      '<note>\nUse `tc delegate --model claude-code/sonnet --effort medium "<prompt>"` to consult Claude Code while you keep answering.\n</note>',
     );
     // The main chat's responder is untouched.
     expect((await engine.store.loadMeta(sessionId))!.activeAgents[0]?.agent).toBe("Copilot");
@@ -468,6 +470,9 @@ describe("tc switch from the shell", () => {
     expect(help).toContain("Usage: teacode switch <ticket>");
     expect(help).toContain("works once");
     expect(help).toContain("hand back");
+    expect(help).toContain("Hand the conversation over to another model");
+    expect(help).toContain("take over or answer");
+    expect(help).toContain("To consult a model while you stay in charge and keep answering, use tc delegate instead.");
     const main = (await run("tc --help")).outputForAgent;
     expect(main).toContain("delegate");
     expect(main).not.toContain("switch");
