@@ -339,6 +339,28 @@ describe("notifications", () => {
     expect(server.push.list().map((s) => s.endpoint)).toEqual([`${pushBase}/guest`]);
   });
 
+  test("an endpoint moves to another holder only with the same browser's keys", async () => {
+    const a = await engine.createSession({ title: "A" });
+    const phone = await pairedPhone("/phone");
+    const { token } = server.access.addInvite({ sessionId: a.id, level: "view" });
+    const guest = await connect(token, "browser");
+    // Someone who only learned the endpoint can't take the owner's notifications.
+    const thief = new FakeBrowser(`${pushBase}/phone`);
+    expect(
+      await guest.call("push.subscribe", { subscription: thief.subscription }).then(
+        () => "taken",
+        (e: Error) => e.message,
+      ),
+    ).toContain("belongs to someone else");
+    expect(server.push.list().map((s) => s.holder)).toEqual([{ kind: "device", id: phone.device.id }]);
+    // The owner's browser re-subscribing with new keys is fine.
+    const renewed = new FakeBrowser(`${pushBase}/phone`);
+    await phone.c.call("push.subscribe", { subscription: renewed.subscription });
+    // The same browser (same keys) signing in as a guest takes it over.
+    await guest.call("push.subscribe", { subscription: renewed.subscription });
+    expect(server.push.list().map((s) => s.holder.kind)).toEqual(["invite"]);
+  });
+
   test("unauthenticated connections can't use push", async () => {
     const c = await TestClient.open(url);
     clients.push(c);

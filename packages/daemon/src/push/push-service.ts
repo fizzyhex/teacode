@@ -153,7 +153,17 @@ export class PushService {
     }
     const holder = PushService.holderOf(principal);
     const data = this.load();
-    // The same browser may sign in as someone else later: the newest holder wins.
+    // The same browser may sign in as someone else later: the newest holder
+    // wins, but only that browser (same keys) can move it. An endpoint alone
+    // isn't proof: anyone who learned it could take someone else's notifications.
+    const existing = data.subscriptions.find((s) => s.endpoint === sub.endpoint);
+    if (
+      existing &&
+      !PushService.sameHolder(existing.holder, holder) &&
+      (existing.keys.p256dh !== sub.keys.p256dh || existing.keys.auth !== sub.keys.auth)
+    ) {
+      throw new Error("That push subscription belongs to someone else.");
+    }
     let subs = data.subscriptions.filter((s) => s.endpoint !== sub.endpoint);
     const mine = subs.filter((s) => PushService.sameHolder(s.holder, holder));
     if (mine.length >= MAX_PER_HOLDER) {
