@@ -246,6 +246,11 @@ impl TeaCodeApp {
         image
     }
 
+    /// Whether `provider` has a vendor mark (else callers draw a monogram).
+    pub(super) fn provider_has_logo(&self, provider: &str) -> bool {
+        self.logo_key(provider).and_then(|k| self.logo_image(&k)).is_some()
+    }
+
     /// A provider's mark at `size` px, or a brand-coloured monogram without one.
     pub(super) fn provider_logo(&self, provider: &str, size: f32) -> AnyElement {
         if let Some(image) = self.logo_key(provider).and_then(|k| self.logo_image(&k)) {
