@@ -4179,11 +4179,15 @@ button.tc-chip:active {
   box-shadow: 0 0 0 1.5px var(--row-bg);
 }
 
+/* Sits inside its own row (over the cwd line, growing up from the row's bottom edge) so
+   it never covers a neighbouring row's title. */
 .session-status-popover {
   position: absolute;
-  right: 10px;
-  bottom: calc(100% - 4px);
-  max-width: calc(100% - 20px);
+  right: 8px;
+  bottom: 6px;
+  max-width: calc(100% - 16px);
+  max-height: calc(100% - 12px);
+  overflow: hidden;
   padding: 5px 9px;
   border-radius: var(--radius-xs);
   background: var(--bg-popover);
@@ -4234,6 +4238,7 @@ button.tc-chip:active {
    --------------------------------------------------------------------------- */
 
 .terminal-sprite {
+  position: relative;
   display: inline-block;
   width: 14px;
   height: 14px;
@@ -4242,35 +4247,61 @@ button.tc-chip:active {
   line-height: 0;
 }
 
-.terminal-sprite-strip {
-  display: block;
-  height: 100%;
-  max-width: none;
-  will-change: transform;
+.terminal-sprite-frame {
+  position: absolute;
+  inset: 0;
+  background-repeat: no-repeat;
+  will-change: opacity;
 }
 
-.terminal-sprite-idle .terminal-sprite-strip {
-  width: 200%;
-  animation: terminal-sprite-step 1250ms steps(2, end) infinite;
+/* Idle: frame 0 stays put, frame 1 (dim cursor) fades in and out over a 2.4s cycle. */
+.terminal-sprite-idle .terminal-sprite-frame:nth-child(2) {
+  opacity: 0;
+  animation: terminal-sprite-idle-fade 2400ms ease-in-out infinite;
 }
 
-.terminal-sprite-running .terminal-sprite-strip {
-  width: 800%;
-  animation: terminal-sprite-step 1333ms steps(8, end) infinite;
-}
-
-@keyframes terminal-sprite-step {
-  from {
-    transform: translateX(0);
+@keyframes terminal-sprite-idle-fade {
+  0%,
+  100% {
+    opacity: 0;
   }
-  to {
-    transform: translateX(-100%);
+  50% {
+    opacity: 1;
+  }
+}
+
+/* Running: 8 layers, 9.6s loop. Each holds ~1.2s and crossfades (~500ms) into the next;
+   layer delays are staggered by 1.2s in the component. */
+.terminal-sprite-running .terminal-sprite-frame {
+  opacity: 0;
+  animation: terminal-sprite-run-fade 9600ms ease-in-out infinite;
+}
+
+@keyframes terminal-sprite-run-fade {
+  0% {
+    opacity: 0;
+  }
+  5.2% {
+    opacity: 1;
+  }
+  12.5% {
+    opacity: 1;
+  }
+  17.7%,
+  100% {
+    opacity: 0;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .terminal-sprite-strip {
-    animation: none;
-    transform: none;
+  .terminal-sprite-frame {
+    animation: none !important;
+    opacity: 0 !important;
+  }
+
+  /* Still frames: idle-0; running frame 2 (3 of 8) so running stays distinct from idle. */
+  .terminal-sprite-idle .terminal-sprite-frame:nth-child(1),
+  .terminal-sprite-running .terminal-sprite-frame:nth-child(3) {
+    opacity: 1 !important;
   }
 }

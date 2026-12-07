@@ -337,7 +337,7 @@ const INLINE_FILE_TYPES: Record<string, string> = {
   ".m4a": "audio/mp4",
 };
 
-/** Never handed out, even when an agent links to them: keys, credentials, secrets. */
+/** Not handed to share-link guests, even when an agent links to them: keys, credentials, secrets. */
 const SECRET_SEGMENT = /^(?:\.ssh|\.gnupg|\.aws|\.azure|\.kube|\.docker|\.password-store|\.netrc|\.npmrc|\.pypirc|\.git-credentials|\.env(?:\..*)?|id_[a-z0-9]+(?:\.pub)?|known_hosts|authorized_keys|credentials(?:\.json)?|.*\.(?:pem|key|p12|pfx|kdbx|keystore|jks))$/i;
 
 export interface SessionFileSource {
@@ -377,11 +377,11 @@ export type SessionFileRefusal =
   | "outside-workspace"
   /** A share-link guest asked for a file named like media from outside the folder whose bytes aren't that media. */
   | "not-media"
-  /** Looks like a key, credential or secret (by name). */
+  /** A share-link guest asked for a file named like a key, credential or secret. */
   | "denied-name"
-  /** Inside the daemon's own home (tokens, settings). */
+  /** A share-link guest asked for a file inside the daemon's own home (tokens, settings). */
   | "denied-path"
-  /** Reached through a symlink or junction. */
+  /** A share-link guest asked for a file reached through a symlink or junction. */
   | "denied-link"
   /** Gone, never there, or not a plain file. */
   | "missing"
@@ -541,8 +541,12 @@ export async function serveSessionFile(
   else if (transcript.cwd) abs = resolve(resolveCwd(transcript.cwd), named);
   else return refuse(404, "missing");
 
-  if (abs.split(/[\\/]/).some((seg) => SECRET_SEGMENT.test(seg))) return refuse(403, "denied-name");
-  if ((opts.denyRoots ?? []).some((root) => isInside(abs, root))) return refuse(403, "denied-path");
+  // The owner and paired devices may open anything their own transcript links
+  // (sensitive names, the daemon's own folder, files behind symlinks). The
+  // protective refusals below apply to share-link guests only.
+  const denyRoots = guest ? (opts.denyRoots ?? []) : [];
+  if (guest && abs.split(/[\\/]/).some((seg) => SECRET_SEGMENT.test(seg))) return refuse(403, "denied-name");
+  if (denyRoots.some((root) => isInside(abs, root))) return refuse(403, "denied-path");
 
   const ext = extname(abs).toLowerCase();
   const inlineType = INLINE_FILE_TYPES[ext];
@@ -556,17 +560,17 @@ export async function serveSessionFile(
   let real: string;
   let size: number;
   try {
-    // The named path itself must be the file: no symlink (or junction) hops anywhere along it.
-    if (lstatSync(abs).isSymbolicLink()) return refuse(403, "denied-link");
+    // For a guest the named path itself must be the file: no symlink (or junction) hops anywhere along it.
+    if (guest && lstatSync(abs).isSymbolicLink()) return refuse(403, "denied-link");
     real = realpathSync(abs);
-    if (!samePath(real, abs)) return refuse(403, "denied-link");
+    if (guest && !samePath(real, abs)) return refuse(403, "denied-link");
     const st = statSync(real);
     if (!st.isFile()) return refuse(404, "missing");
     size = st.size;
   } catch {
     return refuse(404, "missing");
   }
-  if ((opts.denyRoots ?? []).some((root) => isInside(real, root))) return refuse(403, "denied-path");
+  if (denyRoots.some((root) => isInside(real, root))) return refuse(403, "denied-path");
 
   if (guest && !inWorkspace(real, workspace?.real)) {
     // Outside the folder: only real pictures, video and sound.

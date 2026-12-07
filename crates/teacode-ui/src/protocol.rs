@@ -358,6 +358,12 @@ impl UserMessage {
     pub fn is_unread(&self) -> bool {
         self.delivery == Some(DeliveryState::Unread)
     }
+
+    /// Delivery ticks only say something for messages that waited: unread now,
+    /// or read later (`read_at`). A message that started a turn shows its time only.
+    pub fn shows_delivery_ticks(&self) -> bool {
+        self.is_unread() || self.read_at.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1332,9 +1338,20 @@ mod tests {
                          "delivery": "read", "readAt": "t2" }
         }));
         match ev {
-            Some(DaemonEvent::MessageUpdated { message: Some(m), .. }) => assert!(!m.is_unread()),
+            Some(DaemonEvent::MessageUpdated { message: Some(m), .. }) => {
+                assert!(!m.is_unread());
+                assert!(m.shows_delivery_ticks());
+            }
             other => panic!("unexpected {other:?}"),
         }
+        let msg = |extra: serde_json::Value| -> UserMessage {
+            let mut v = serde_json::json!({ "id": "m", "text": "x", "mentions": [], "timestamp": "t" });
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            serde_json::from_value(v).unwrap()
+        };
+        assert!(!msg(serde_json::json!({})).shows_delivery_ticks());
+        assert!(!msg(serde_json::json!({ "delivery": "read" })).shows_delivery_ticks());
+        assert!(msg(serde_json::json!({ "delivery": "unread" })).shows_delivery_ticks());
         let ev = parse_daemon_event(serde_json::json!({
             "type": "remote.updated",
             "status": { "tailscale": { "installed": true, "running": true, "dnsName": "pc.ts.net" },
