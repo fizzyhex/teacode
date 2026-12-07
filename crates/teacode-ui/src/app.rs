@@ -1781,6 +1781,7 @@ impl TeaCodeApp {
                     "session.list" => {
                         if let Ok(list) = serde_json::from_value::<Vec<SessionSummary>>(val) {
                             self.sessions = list;
+                            self.session_status.forget_unlisted(&self.sessions);
                             if self.active_session_id.is_none() {
                                 if let Some(first) = self.sessions.first().map(|s| s.id.clone()) {
                                     self.select_session(first, cx);
@@ -2563,6 +2564,7 @@ impl TeaCodeApp {
     fn cleanup_empty_session(&mut self, id: &str) {
         self.client.call("session.delete", "session.delete", json!({ "id": id }));
         self.sessions.retain(|x| x.id != id);
+        self.session_status.forget_unlisted(&self.sessions);
         self.live_sessions.remove(id);
         details_mut!(self).remove(id);
         self.newly_created_sessions.remove(id);
@@ -2650,6 +2652,7 @@ impl TeaCodeApp {
         self.confirm_delete = None;
         self.client.call("session.delete", "session.delete", json!({ "id": id }));
         self.sessions.retain(|x| x.id != id);
+        self.session_status.forget_unlisted(&self.sessions);
         self.live_sessions.remove(&id);
         details_mut!(self).remove(&id);
         self.newly_created_sessions.remove(&id);
