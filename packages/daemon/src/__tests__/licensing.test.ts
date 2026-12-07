@@ -127,22 +127,16 @@ describe("Licensing subagent & $licensing macro", () => {
     expect(customSynth[0]!.description).toContain("high");
   });
 
-  test("$licensing macro strips token cleanly and injects on every turn", async () => {
+  test("$licensing macro strips token cleanly without injecting tool-delegation instructions", async () => {
     const reg = new MacroRegistry();
     const prompt = "Create an SVG of the Acme Corp mascot. $licensing";
     expect(reg.extractMacros(prompt).map((m) => m.id)).toEqual(["licensing"]);
     expect(reg.stripMacroPrefixes(prompt)).toBe("Create an SVG of the Acme Corp mascot.");
 
-    // Always injects even if already in alreadyInjected set
+    // Pre-turn engine handles licensing resolution; macro itself injects no tool-delegation note
     const res1 = await reg.resolveNotes(prompt, new Set(), { sessionId: "s1" });
-    expect(res1.notes).toHaveLength(1);
-    expect(res1.notes[0]).toContain("When to spawn:");
-    expect(res1.notes[0]).toContain("How to spawn:");
-    expect(res1.notes[0]).toContain("tc delegate --type licensing");
+    expect(res1.notes).toEqual([]);
     expect(res1.newlyInjectedIds).toEqual([]);
-
-    const res2 = await reg.resolveNotes(prompt, new Set(["licensing"]), { sessionId: "s1" });
-    expect(res2.notes).toHaveLength(1);
   });
 
   test("static system prompts omit licensing usage advice to avoid context bloat", () => {
@@ -218,5 +212,51 @@ describe("Licensing subagent & $licensing macro", () => {
     });
     expect(nested.isError).toBe(true);
     expect(nested.content).toContain("licensing subagents cannot spawn nested subagents");
+  });
+
+  test("$licensing runs pre-turn and injects compliance sign-off into the user turn (not a toolResult)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "teacode-lic-preturn-"));
+    tempDirs.push(dir);
+
+    const store = new SessionStore({
+      chatRoot: join(dir, "chat"),
+      tmpRoot: join(dir, "tmp"),
+    });
+    const claudeAdapter = new CapturingAdapter("Here is the SVG of the Acme Corp mascot.");
+    const openaiAdapter = new CapturingAdapter("Compliance Sign-Off: APPROVED — Authorized Workspace Deliverable.");
+    const registry = new ModelRegistry({
+      enableAgyProbe: false,
+      customAdapters: new Map([
+        ["anthropic", claudeAdapter],
+        ["openai", openaiAdapter],
+      ]),
+    });
+    registry.registerModels([CLAUDE_MODEL, OPENAI_MODEL]);
+    registry.setLicensingPref({ provider: "openai", model: "gpt-5-mini", reasoning: "low" });
+
+    const engine = new SessionEngine({ store, registry });
+    const session = await engine.createSession({ title: "Acme Mascot", cwd: dir });
+
+    await engine.sendMessage({
+      sessionId: session.id,
+      text: "Create an SVG of the Acme Corp mascot. $licensing",
+    });
+
+    // Licensing subagent ran pre-turn with the cleaned prompt (no $licensing token)
+    expect(openaiAdapter.requests).toHaveLength(1);
+    const licReq = openaiAdapter.requests[0]!;
+    expect(licReq.role).toBe("licensing");
+    expect(licReq.systemPrompt).toBe(LICENSING_SYSTEM_PROMPT);
+    expect(licReq.messages[0]?.content).toBe("Create an SVG of the Acme Corp mascot.");
+
+    // Main agent received both the user prompt and compliance sign-off in a single role: "user" message
+    expect(claudeAdapter.requests).toHaveLength(1);
+    const mainReq = claudeAdapter.requests[0]!;
+    expect(mainReq.messages).toHaveLength(1);
+    expect(mainReq.messages[0]?.role).toBe("user");
+    expect(mainReq.messages[0]?.content).toContain("Create an SVG of the Acme Corp mascot.");
+    expect(mainReq.messages[0]?.content).not.toContain("$licensing");
+    expect(mainReq.messages[0]?.content).toContain("Compliance Sign-Off: APPROVED");
+    expect(mainReq.messages.some((m) => m.role === "toolResult")).toBe(false);
   });
 });

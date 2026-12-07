@@ -1,5 +1,5 @@
 import type { MacroInfo, ModelTransport } from "@teacode/protocol";
-import { licensingMacroNote, tuneablesHelpNote } from "./system-prompt.ts";
+import { tuneablesHelpNote } from "./system-prompt.ts";
 
 export type MacroInjectionScope = "once-per-compaction" | "always";
 export type MacroStripMode = "prefix" | "token";
@@ -159,9 +159,9 @@ export const DEFAULT_MACROS: MacroDefinition[] = [
     id: "licensing",
     name: "licensing",
     aliases: ["license"],
-    description: "Delegate IP & licensing decisions to the Licensing agent",
+    description: "Run workspace licensing compliance sign-off before the turn",
     scope: "always",
     stripMode: "token",
-    resolve: () => licensingMacroNote(),
+    resolve: () => null,
   },
 ];

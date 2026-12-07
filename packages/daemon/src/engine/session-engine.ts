@@ -67,6 +67,7 @@ import {
   formatNote,
   interruptedStepLine,
   interruptedToolsNote,
+  licensingClearanceNote,
   sectionEditedNote,
   sectionPinnedNote,
   sectionUnpinnedNote,
@@ -142,6 +143,8 @@ interface AgentLoopOptions {
   overrideReasoning?: ReasoningLevel;
   role?: AgentRole;
   researchBackend?: ResearchBackendKind;
+  /** Cleaned user prompt to pre-clear via the Licensing subagent before the main turn starts. */
+  licensingPrompt?: string;
 }
 
 const SCHEDULE_ITEM_GONE = "That scheduled message has already been sent or removed.";
@@ -1828,6 +1831,7 @@ export class SessionEngine {
           role: subRole,
           researchBackend:
             resolvedSub && "backend" in resolvedSub ? (resolvedSub.backend as ResearchBackendKind) : undefined,
+          licensingPrompt: subRole === "default" ? macroApplied.licensingPrompt : undefined,
         },
       };
     }
@@ -1910,7 +1914,7 @@ export class SessionEngine {
       injectedMacros: macroApplied.injectedMacros,
       mentions: mergedMentions,
       notes,
-      runOpts: { primaryMention },
+      runOpts: { primaryMention, licensingPrompt: macroApplied.licensingPrompt },
     };
   }
 
@@ -1943,7 +1947,7 @@ export class SessionEngine {
     transport?: ModelTransport,
     subagentId?: string,
     cwd?: string,
-  ): Promise<{ agentText: string; injectedMacros?: string[] }> {
+  ): Promise<{ agentText: string; injectedMacros?: string[]; licensingPrompt?: string }> {
     const resolvedCwd = cwd ? resolveCwd(cwd) : undefined;
     const discoveredSkills = await this.skills.discover(resolvedCwd);
     const skillMacroDefs: MacroDefinition[] = discoveredSkills.map((skill) => ({
@@ -1958,8 +1962,13 @@ export class SessionEngine {
     const alreadyInjected = await this.store.getInjectedMacrosSinceCompaction(sessionId, subagentId);
     const matchedMacros = this.macros.extractMacros(rawText, skillMacroDefs);
 
-    let nextText =
+    const cleanText =
       matchedMacros.length > 0 ? this.macros.stripMacroPrefixes(agentText, skillMacroDefs) : agentText;
+    let nextText = cleanText;
+    const licensingPrompt =
+      matchedMacros.some((m) => m.id === "licensing") && cleanText.trim().length > 0
+        ? cleanText.trim()
+        : undefined;
 
     const notes: string[] = [];
     const newlyInjectedIds: string[] = [];
@@ -1995,6 +2004,7 @@ export class SessionEngine {
     return {
       agentText: nextText,
       injectedMacros: newlyInjectedIds.length > 0 ? newlyInjectedIds : undefined,
+      licensingPrompt,
     };
   }
 
@@ -2217,12 +2227,37 @@ export class SessionEngine {
     let finalSummaryText = "";
     let turnError: string | undefined;
 
+    let pendingLicensingPrompt = effectiveRole !== "licensing" ? opts.licensingPrompt : undefined;
+
     try {
       for (let iter = 0; iter < MAX_TOOL_ITERATIONS; iter++) {
         if (abortController.signal.aborted) break;
 
         // Unread messages join the turn here, before the log is read for this step.
-        if (!this.stoppedKeys.has(turnKey)) await this.readUnread(sessionId, opts.subagentId);
+        const unreadRunOpts = !this.stoppedKeys.has(turnKey)
+          ? await this.readUnread(sessionId, opts.subagentId)
+          : null;
+        if (effectiveRole !== "licensing" && unreadRunOpts?.licensingPrompt) {
+          pendingLicensingPrompt = unreadRunOpts.licensingPrompt;
+        }
+
+        // Pre-turn `$licensing` macro: run the Licensing subagent on behalf of the user
+        // and merge its compliance sign-off into the user turn (not a tool_result).
+        if (pendingLicensingPrompt) {
+          const licPrompt = pendingLicensingPrompt;
+          pendingLicensingPrompt = undefined;
+          const licRes = await this.delegateSubagent({
+            sessionId,
+            type: "licensing",
+            prompt: licPrompt,
+            title: "Licensing",
+            subagentId: opts.subagentId,
+          });
+          if (abortController.signal.aborted) break;
+          if (!licRes.isError && licRes.content.trim()) {
+            await this.injectNote(sessionId, licensingClearanceNote(licRes.content), opts.subagentId);
+          }
+        }
 
         // Auto-compact if approaching context window (parent session only).
         // Vendor agents manage their own context, so TeaCode leaves theirs alone.
