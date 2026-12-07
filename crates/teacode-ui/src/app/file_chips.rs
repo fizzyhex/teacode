@@ -35,7 +35,34 @@ pub(super) struct FileTarget {
 /// The local file a link target names, or `None` for anything else (web and
 /// mail links, other schemes, in-page anchors, network shares). Mirrors the
 /// PWA's `fileLinkPath`, plus the `#L12-L40` / `:12-40` lines a link may carry.
+/// Without `file:` a target must look like a path (see `looks_like_path`):
+/// `[site](www.example.com)` is a web link.
 pub(super) fn file_link_target(url: &str) -> Option<FileTarget> {
+    let t = url.trim();
+    let t = t.strip_prefix('<').and_then(|r| r.strip_suffix('>')).unwrap_or(t).trim();
+    let file_scheme = t.len() >= 5 && t[..5].eq_ignore_ascii_case("file:");
+    image_src_target(url).filter(|target| file_scheme || looks_like_path(&target.path))
+}
+
+/// Whether a scheme-less link target reads as a path rather than a web
+/// address: a drive letter, a leading `/`, `\`, `./`, `../` or `~`, or a
+/// separator and a file name with an extension.
+fn looks_like_path(p: &str) -> bool {
+    let b = p.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return true;
+    }
+    let rest = p.trim_start_matches('.');
+    if p.starts_with('~') || (p.len() - rest.len() <= 2 && rest.starts_with(['/', '\\'])) {
+        return true;
+    }
+    let Some((_, name)) = p.rsplit_once(['/', '\\']) else { return false };
+    name.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
+}
+
+/// The local file an image's source names: like `file_link_target`, but any
+/// scheme-less source counts (`![x](out.png)` is always a file).
+pub(super) fn image_src_target(url: &str) -> Option<FileTarget> {
     let mut t = url.trim();
     if t.starts_with('<') && t.ends_with('>') {
         t = t[1..t.len() - 1].trim();
@@ -73,6 +100,16 @@ pub(super) fn file_link_target(url: &str) -> Option<FileTarget> {
         return None;
     }
     Some(FileTarget { path: p.to_string(), lines })
+}
+
+/// What a web link opens: `www.example.com` (no scheme) as `https://…`.
+pub(super) fn web_url(url: &str) -> String {
+    let t = url.trim();
+    if has_scheme(t) || t.starts_with(['#', '/', '.', '\\']) {
+        t.to_string()
+    } else {
+        format!("https://{t}")
+    }
 }
 
 /// `https:`, `mailto:`, `tab:` … but not a drive letter (`C:\`, `C:/`).
@@ -404,6 +441,18 @@ mod tests {
         assert!(file_link_target("#section").is_none());
         assert!(file_link_target("//server/share/a.txt").is_none());
         assert!(file_link_target("file:////server/share/a.txt").is_none());
+    }
+
+    #[test]
+    fn scheme_less_links_are_files_only_when_they_look_like_paths() {
+        for web in ["www.example.com", "example.com/docs", "README.md", "teacode.dev", "...x"] {
+            assert!(file_link_target(web).is_none(), "{web}");
+        }
+        for path in ["C:/x", "D:\\a", "/etc/hosts", "\\temp\\a", "./a", "../b", "~/notes", "src/lib.rs", "a\\b.txt", "<./out.png>"] {
+            assert!(file_link_target(path).is_some(), "{path}");
+        }
+        assert!(file_link_target("file:README.md").is_some());
+        assert_eq!(image_src_target("out.png").unwrap().path, "out.png");
     }
 
     #[test]

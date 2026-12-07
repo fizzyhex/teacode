@@ -3051,8 +3051,15 @@ impl TeaCodeApp {
                     self.jump_to_section(subagent_id, section_id, cx);
                 } else if let Some(path) = local_md {
                     self.open_doc_path(path, true, cx);
+                } else if let Some(path) = (!url.contains(':'))
+                    .then(|| resolve_candidate_path(&url, self.active_cwd.as_deref()))
+                    .filter(|p| p.is_file())
+                {
+                    // A bare name like `main.rs` reads as a web address, but
+                    // one that names a file here opens that file.
+                    self.open_mentioned_file(path, None, cx);
                 } else {
-                    cx.open_url(&url);
+                    cx.open_url(&file_chips::web_url(&url));
                 }
             }
             LinkAction::FocusTab(tab_id) => {
@@ -5660,7 +5667,7 @@ impl TeaCodeApp {
         let mut seen_image_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
         for block in blocks.iter() {
             if let MdBlock::Image { src, .. } = block {
-                if let Some(t) = file_chips::file_link_target(src) {
+                if let Some(t) = file_chips::image_src_target(src) {
                     let look = file_chips::look_up_file(&t.path, cwd, Some(section_path));
                     seen_image_paths.insert(normalize_path_cmp(&look.path.to_string_lossy()));
                 }
@@ -6661,7 +6668,7 @@ impl TeaCodeApp {
             .get(session_id)
             .and_then(|d| d.cwd.as_deref())
             .or_else(|| self.active_detail().and_then(|d| d.cwd.as_deref()));
-        let target = file_chips::file_link_target(src);
+        let target = file_chips::image_src_target(src);
         let look = target.as_ref().map(|t| file_chips::look_up_file(&t.path, cwd, Some(section_path)));
         let card_name = || {
             if !alt.is_empty() {
@@ -12786,7 +12793,8 @@ fn flatten_inlines(
                     weight,
                     ..Default::default()
                 }));
-                let tip = url.starts_with("http").then(|| (SharedString::from(url.clone()), None));
+                let web = file_chips::web_url(url);
+                let tip = web.starts_with("http").then(|| (SharedString::from(web), None));
                 items.push((r, RichItem::Link(LinkAction::Url(url.clone()), tip)));
             }
             InlineSpan::TabLink { label, tab_id } => {
