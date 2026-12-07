@@ -272,6 +272,7 @@ button:disabled {
   padding: 28px 24px;
   box-shadow: var(--shadow-float);
   position: relative;
+  animation: sheet-pop var(--dur-slow) var(--ease-out);
 }
 
 .auth-card::before,
@@ -338,10 +339,6 @@ button:disabled {
 
 .auth-card > :last-child {
   margin-bottom: 0;
-}
-
-.auth-card {
-  animation: sheet-pop var(--dur-slow) var(--ease-out);
 }
 
 .recovery-origin {
@@ -595,8 +592,7 @@ button:disabled {
   .text-btn::after,
   .btn-xs::after,
   .btn-sm::after,
-  .switch::after,
-  .chip-btn::after {
+  .switch::after {
     content: "";
     position: absolute;
     left: 50%;
@@ -658,19 +654,9 @@ button:disabled {
   white-space: nowrap;
 }
 
-.chip-leaf {
-  background: rgba(168, 255, 187, 0.12);
-  color: var(--accent-leaf);
-}
-
 .chip-amber {
   background: rgba(251, 191, 36, 0.14);
   color: var(--accent-amber);
-}
-
-.chip-purple {
-  background: rgba(192, 132, 252, 0.14);
-  color: var(--accent-purple);
 }
 
 /* ---------------------------------------------------------------------------
@@ -855,12 +841,6 @@ button:disabled {
   }
 }
 
-.session-live {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
 .brand-meta {
   display: flex;
   flex-direction: column;
@@ -951,6 +931,8 @@ button:disabled {
 }
 
 .session-row {
+  /* What the status cluster's tiles cut their outline from. */
+  --row-bg: var(--bg-surface);
   width: 100%;
   text-align: left;
   background: transparent;
@@ -967,11 +949,17 @@ button:disabled {
 }
 
 .session-row:hover {
+  --row-bg: var(--bg-hover);
   background: var(--bg-hover);
 }
 
 .session-row:active {
   transform: scale(0.99);
+}
+
+.session-row-active,
+.session-row-active:hover {
+  --row-bg: var(--bg-active);
 }
 
 .session-row-active {
@@ -1004,8 +992,9 @@ button:disabled {
 .session-row-meta {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 6px;
-  min-height: 18px;
+  min-height: 22px;
   min-width: 0;
 }
 
@@ -1024,11 +1013,6 @@ button:disabled {
 .session-cwd > span {
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.session-live {
-  font-size: 12px;
-  font-weight: 500;
 }
 
 .pane-footer {
@@ -1235,7 +1219,9 @@ button:disabled {
 
 .msg-row-user {
   display: flex;
+  flex-direction: column;
   justify-content: flex-end;
+  align-items: flex-end;
 }
 
 .msg-user-card {
@@ -1254,29 +1240,6 @@ button:disabled {
   border-color: rgba(251, 191, 36, 0.3);
 }
 
-.mention {
-  border-radius: 4px;
-  padding: 0 2px;
-  margin: 0 -2px;
-}
-
-.mention-agent {
-  color: var(--accent-blue);
-  font-weight: 500;
-}
-
-.mention-file {
-  color: var(--text-primary);
-  background: rgba(255, 255, 255, 0.07);
-  font-family: var(--font-mono);
-  font-size: 0.9em;
-}
-
-/* "Read 12:04" arrives with a short fade once the agent picks a steer up. */
-.msg-read-stamp {
-  animation: fade-in var(--dur-slow) var(--ease-out);
-}
-
 .msg-user-meta {
   display: flex;
   align-items: center;
@@ -1290,14 +1253,6 @@ button:disabled {
   font-weight: 500;
 }
 
-.unread-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  color: var(--accent-amber);
-  font-weight: 500;
-}
-
 .msg-user-text {
   margin: 0;
   white-space: pre-wrap;
@@ -1308,20 +1263,14 @@ button:disabled {
 .msg-user-footer {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  justify-content: flex-end;
+  gap: 5px;
   flex-wrap: wrap;
 }
 
 .msg-time {
   font-size: 11px;
   color: var(--text-muted);
-}
-
-.msg-actions {
-  display: flex;
-  align-items: center;
-  gap: 2px;
 }
 
 .msg-edit-box {
@@ -2344,12 +2293,6 @@ button:disabled {
   background: var(--bg-active);
 }
 
-.picker-agent {
-  font-weight: 600;
-  color: var(--accent-blue);
-  flex-shrink: 0;
-}
-
 .picker-name {
   flex-shrink: 0;
   max-width: 60%;
@@ -2750,13 +2693,10 @@ button:disabled {
 }
 
 .trigger-detail {
-  animation: rise-in var(--dur) var(--ease-out);
-}
-
-.trigger-detail {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  animation: rise-in var(--dur) var(--ease-out);
 }
 
 .preset-row {
@@ -3702,11 +3642,6 @@ button.tc-chip:active {
   position: relative;
 }
 
-.msg-row-user {
-  flex-direction: column;
-  align-items: flex-end;
-}
-
 .msg-action-bar-wrap {
   display: flex;
   align-items: center;
@@ -3927,11 +3862,6 @@ button.tc-chip:active {
    Message delivery ticks & read-receipt popover
    --------------------------------------------------------------------------- */
 
-.msg-user-footer {
-  justify-content: flex-end;
-  gap: 5px;
-}
-
 .delivery-wrap {
   position: relative;
   display: inline-flex;
@@ -4047,24 +3977,6 @@ button.tc-chip:active {
   position: relative;
 }
 
-.session-row {
-  --row-bg: var(--bg-surface);
-}
-
-.session-row:hover {
-  --row-bg: var(--bg-hover);
-}
-
-.session-row-active,
-.session-row-active:hover {
-  --row-bg: var(--bg-active);
-}
-
-.session-row-meta {
-  justify-content: space-between;
-  min-height: 22px;
-}
-
 .session-status-cluster {
   margin-left: auto;
   flex-shrink: 0;
@@ -4177,15 +4089,6 @@ button.tc-chip:active {
   background: color-mix(in srgb, var(--accent-green) 14%, var(--bg-elevated));
   border-color: color-mix(in srgb, var(--accent-green) 32%, transparent);
   color: var(--accent-green);
-}
-
-.agent-tile-term-icon {
-  width: 12px;
-  height: 12px;
-}
-
-.agent-tile-terminal.agent-tile-working .agent-tile-term-icon {
-  animation: term-pulse 1.4s ease-in-out infinite;
 }
 
 .agent-throbber {
@@ -4357,15 +4260,6 @@ button.tc-chip:active {
   }
   50% {
     opacity: 0.45;
-  }
-}
-
-@keyframes term-pulse {
-  0%, 100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.65;
   }
 }
 
