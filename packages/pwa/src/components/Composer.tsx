@@ -58,6 +58,7 @@ import { Icon } from "./Icon.tsx";
 import { ModelSheet } from "./ModelSheet.tsx";
 import { ProviderLogo } from "./ProviderLogo.tsx";
 import { ScheduleModal } from "./ScheduleModal.tsx";
+import { SendButton } from "./SendButton.tsx";
 import { useDismiss } from "./useDismiss.ts";
 
 interface PendingAttachment {
@@ -386,12 +387,12 @@ export function Composer() {
     setExpandedModelKey(null);
   };
 
-  const handleSend = async () => {
+  const handleSend = async (opts: { noFollowUp?: boolean } = {}) => {
     if (!canSend) return;
     setSending(true);
     try {
       const text = draft.trim();
-      await sendChatMessage({ text, attachments: toAttachmentInputs(), ...outgoing(text) });
+      await sendChatMessage({ text, attachments: toAttachmentInputs(), ...outgoing(text), ...opts });
       clearComposer();
     } catch {
       // The store already said what went wrong; keep the draft.
@@ -832,16 +833,12 @@ export function Composer() {
                 <Icon name="stop-fill" />
               </button>
             )}
-            <button
-              type="button"
-              class="btn-circle btn-circle-send"
+            <SendButton
               disabled={!canSend}
-              onClick={() => void handleSend()}
-              title={busy ? "Send steer" : "Send message"}
-              aria-label={busy ? "Send steer" : "Send message"}
-            >
-              <Icon name="paper-plane-right-fill" />
-            </button>
+              busy={busy}
+              onSend={() => void handleSend()}
+              onSendWithoutFollowUp={() => void handleSend({ noFollowUp: true })}
+            />
           </div>
         </div>
       </div>
