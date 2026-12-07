@@ -813,6 +813,16 @@ export const RpcMethods = {
     sessionId: SafeIdSchema.optional(),
     cwd: z.string().optional(),
   }),
+  /**
+   * Files and folders in the session's working folder whose path matches `query`
+   * (an empty query lists the top level), for `@file` mentions on remote clients.
+   * Never looks outside that folder. Result: FileSearchResult.
+   */
+  "files.search": z.object({
+    sessionId: SafeIdSchema,
+    query: z.string().max(200),
+    limit: z.number().int().min(1).max(50).optional(),
+  }),
   /** Owner only. Turns approval prompts from vendor agents on or off for every session. */
   "approvals.set": z.object({
     enabled: z.boolean(),
@@ -896,6 +906,20 @@ export const AuthHelloResultSchema = z.object({
   approvals: z.boolean().default(false),
 });
 export type AuthHelloResult = z.infer<typeof AuthHelloResultSchema>;
+
+export const FileSearchHitSchema = z.object({
+  /** Relative to the session's working folder, with forward slashes. */
+  path: z.string(),
+  kind: z.enum(["file", "dir"]),
+  /** Absolute path, as `chat.send` `files` expects it. */
+  absolutePath: z.string(),
+});
+export type FileSearchHit = z.infer<typeof FileSearchHitSchema>;
+
+export const FileSearchResultSchema = z.object({
+  files: z.array(FileSearchHitSchema),
+});
+export type FileSearchResult = z.infer<typeof FileSearchResultSchema>;
 
 export const PairingCodeSchema = z.object({
   /** Shown as XXXX-XXXX; accepted with or without the dash, any case. */
