@@ -62,6 +62,7 @@ interface FakeState {
   calls: string[][];
   failServe?: boolean;
   failFunnel?: boolean;
+  failOff?: boolean;
 }
 
 let root: string;
@@ -93,6 +94,12 @@ function startServer(tailscale: string[] | null = [process.execPath, FAKE_CLI, s
   const started = server.start();
   url = started.url;
   port = started.port;
+}
+
+/** The loopback port `tailscale serve` was pointed at. */
+async function servedPort(): Promise<number> {
+  const call = (await readState()).calls.findLast((c) => c[0] === "serve" && c[1] === "--bg")!;
+  return Number(new URL(call[3]!).port);
 }
 
 async function owner(): Promise<TestClient> {
@@ -208,27 +215,40 @@ describe("/ts-serve", () => {
     const status = await o.call<RemoteStatus>("remote.serve.start");
     expect(status.serve).toEqual({ active: true, url: `https://${DNS}` });
 
-    const state = await readState();
-    expect(state.calls).toContainEqual(["serve", "--bg", "--https=443", `http://127.0.0.1:${port}`]);
+    // Tailscale proxies to a loopback listener of its own, not to the daemon's port.
+    const servePort = await servedPort();
+    expect(servePort).not.toBe(port);
+    const serveBase = `http://127.0.0.1:${servePort}`;
     const recorded = JSON.parse(await readFile(join(home, "remote.json"), "utf8"));
-    expect(recorded.serve).toMatchObject({ kind: "serve", httpsPort: 443, target: `http://127.0.0.1:${port}`, dnsName: DNS });
+    expect(recorded.serve).toMatchObject({ kind: "serve", httpsPort: 443, target: serveBase, dnsName: DNS });
 
     const updated = await o.waitForEvent((e) => e.type === "remote.updated");
     expect((updated as Extract<DaemonEvent, { type: "remote.updated" }>).status.serve.active).toBe(true);
 
-    // The served name and its https origin are accepted.
-    const served = await fetch(`http://127.0.0.1:${port}/`, { headers: { Host: DNS, Origin: `https://${DNS}` } });
+    // The served name and its https origin are accepted there.
+    const served = await fetch(`${serveBase}/`, { headers: { Host: DNS, Origin: `https://${DNS}` } });
     expect(served.status).toBe(503); // no PWA built in this test, but past the host check
-    const wrongOrigin = await fetch(`http://127.0.0.1:${port}/`, { headers: { Host: DNS, Origin: `http://${DNS}:${port}` } });
+    const wrongOrigin = await fetch(`${serveBase}/`, { headers: { Host: DNS, Origin: `http://${DNS}:${servePort}` } });
     expect(wrongOrigin.status).toBe(403);
+    // The daemon's own port never takes the tailnet name: provenance is the listener, not the Host header.
+    expect((await fetch(`http://127.0.0.1:${port}/`, { headers: { Host: DNS } })).status).toBe(403);
+    // No agent API through Tailscale.
+    expect((await fetch(`${serveBase}/api/notify`, { method: "POST", headers: { Host: DNS } })).status).toBe(404);
 
     // Pairing offers the HTTPS URL, never a LAN address.
     const pc = await o.call<{ addresses: string[] }>("pair.begin");
     expect(pc.addresses).toEqual([`https://${DNS}`]);
 
-    const remoteDevice = await TestClient.open(url, { Host: DNS, Origin: `https://${DNS}` });
+    const remoteDevice = await TestClient.open(`ws://127.0.0.1:${servePort}/ws`, { Host: DNS, Origin: `https://${DNS}` });
     clients.push(remoteDevice);
     await remoteDevice.call("auth.hello", {
+      token: server.access.getOwnerToken(),
+      client: { name: "Phone", kind: "phone", capabilities: [] },
+    });
+    // Through Tailscale, but claiming to be local: it still came through Tailscale.
+    const sneaky = await TestClient.open(`ws://127.0.0.1:${servePort}/ws`, { Host: "localhost" });
+    clients.push(sneaky);
+    await sneaky.call("auth.hello", {
       token: server.access.getOwnerToken(),
       client: { name: "Phone", kind: "phone", capabilities: [] },
     });
@@ -237,10 +257,10 @@ describe("/ts-serve", () => {
     expect(stopped.serve).toEqual({ active: false });
     expect((await readState()).config.TCP).toEqual({});
     expect(existsSync(join(home, "remote.json"))).toBe(false);
-    // Connections made through the served name are dropped, and the name is refused again.
+    // Every connection made through Tailscale is dropped, whatever Host it sent; the listener is gone.
     expect((await remoteDevice.closed).code).toBe(4403);
-    const after = await fetch(`http://127.0.0.1:${port}/`, { headers: { Host: DNS } });
-    expect(after.status).toBe(403);
+    expect((await sneaky.closed).code).toBe(4403);
+    await expect(fetch(`${serveBase}/`, { headers: { Host: DNS } })).rejects.toThrow();
     const pc2 = await o.call<{ addresses: string[] }>("pair.begin");
     expect(pc2.addresses).toEqual([`ws://127.0.0.1:${port}`]);
   });
@@ -492,5 +512,221 @@ describe("/ts-share", () => {
     expect(served.serve.url).toBe(`https://${DNS}`);
     expect(shared.share.url).toBe(`https://${DNS}:8443`);
     expect(shared.serve.active).toBe(true);
+  });
+});
+
+describe("when Tailscale won't let go (security review)", () => {
+  async function failOff(on: boolean): Promise<void> {
+    const state = await readState();
+    state.failOff = on;
+    await writeFile(statePath, JSON.stringify(state));
+  }
+
+  async function sharedGateway(o: TestClient, sessionId: string): Promise<number> {
+    await o.call("remote.share.start", { sessionId });
+    const call = (await readState()).calls.findLast((c) => c[0] === "funnel" && c[1] === "--bg")!;
+    return Number(new URL(call[3]!).port);
+  }
+
+  test("a failed funnel off keeps the share reported, recorded and its port held, refusing everything", async () => {
+    const o = await owner();
+    const s = await o.call<{ id: string }>("session.create", {});
+    const gatewayPort = await sharedGateway(o, s.id);
+    const { token } = await o.call<{ token: string }>("invite.create", { sessionId: s.id, level: "view" });
+    const g = await connectTo(`ws://127.0.0.1:${gatewayPort}/ws`, token);
+
+    await failOff(true);
+    await expect(o.call("remote.share.stop")).rejects.toThrow("Tailscale couldn't remove the teacode settings.");
+    // Access is cut at once...
+    expect((await g.closed).code).toBe(4403);
+    // ...but the link is still public, so status says so, and the record stays.
+    const status = await o.call<RemoteStatus>("remote.status");
+    expect(status.share).toEqual({ active: true, sessionId: s.id, url: `https://${DNS}:8443` });
+    expect(JSON.parse(await readFile(join(home, "remote.json"), "utf8")).share.httpsPort).toBe(8443);
+    // The port Funnel points at stays ours, answering nothing.
+    const held = await fetch(`http://127.0.0.1:${gatewayPort}/`, { headers: { Host: `${DNS}:8443` } });
+    expect(held.status).toBe(404);
+    await expect(TestClient.open(`ws://127.0.0.1:${gatewayPort}/ws`, { Host: `${DNS}:8443` })).rejects.toThrow();
+    // Sharing again first has to get rid of the old handler.
+    await expect(o.call("remote.share.start", { sessionId: s.id })).rejects.toThrow("couldn't remove");
+
+    // A retry once Tailscale cooperates removes it and frees the port.
+    await failOff(false);
+    const stopped = await o.call<RemoteStatus>("remote.share.stop");
+    expect(stopped.share).toEqual({ active: false });
+    expect((await readState()).config.AllowFunnel).toEqual({});
+    expect(existsSync(join(home, "remote.json"))).toBe(false);
+    await expect(fetch(`http://127.0.0.1:${gatewayPort}/`)).rejects.toThrow();
+  });
+
+  test("the removal is retried on its own", async () => {
+    await server.stop();
+    server = new DaemonRpcServer(engine, {
+      home,
+      port: 0,
+      hostname: "127.0.0.1",
+      sweepIntervalMs: 60_000,
+      tailscale: [process.execPath, FAKE_CLI, statePath],
+      pwa: null,
+      remoteRetryMs: 100,
+    });
+    url = server.start().url;
+    const o = await owner();
+    const s = await o.call<{ id: string }>("session.create", {});
+    await sharedGateway(o, s.id);
+    await failOff(true);
+    await expect(o.call("remote.share.stop")).rejects.toThrow();
+    await failOff(false);
+    await o.waitForEvent((e) => e.type === "remote.updated" && !e.status.share.active);
+    expect((await readState()).config.AllowFunnel).toEqual({});
+    expect(existsSync(join(home, "remote.json"))).toBe(false);
+  });
+
+  test("after a crash, the stale funnel's port is held until it is removed", async () => {
+    await server.stop();
+    // A previous daemon shared through a loopback port and died; Funnel still points there.
+    const probe = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("x") });
+    const stalePort = probe.port!;
+    probe.stop(true);
+    const target = `http://127.0.0.1:${stalePort}`;
+    await writeState({
+      failOff: true,
+      config: {
+        TCP: { "8443": { HTTPS: true } },
+        Web: { [`${DNS}:8443`]: { Handlers: { "/": { Proxy: target } } } },
+        AllowFunnel: { [`${DNS}:8443`]: true },
+      },
+    });
+    await mkdir(home, { recursive: true });
+    await writeFile(
+      join(home, "remote.json"),
+      JSON.stringify({
+        share: { kind: "funnel", dnsName: DNS, httpsPort: 8443, target, sessionId: "s1", createdAt: "2026-01-01T00:00:00Z" },
+      }),
+    );
+    startServer();
+    const o = await owner();
+    let status = await o.call<RemoteStatus>("remote.status");
+    for (let i = 0; i < 100 && !status.share.active; i++) {
+      await sleep(50);
+      status = await o.call<RemoteStatus>("remote.status");
+    }
+    expect(status.share).toMatchObject({ active: true, url: `https://${DNS}:8443` });
+    expect((await fetch(`${target}/`, { headers: { Host: `${DNS}:8443` } })).status).toBe(404);
+
+    await failOff(false);
+    expect((await o.call<RemoteStatus>("remote.share.stop")).share.active).toBe(false);
+    expect(existsSync(join(home, "remote.json"))).toBe(false);
+    await expect(fetch(`${target}/`)).rejects.toThrow();
+  });
+
+  test("serve: if someone added handlers next to ours, nothing is removed and it isn't reported stopped", async () => {
+    const o = await owner();
+    await o.call("remote.serve.start");
+    const servePort = await servedPort();
+    const state = await readState();
+    const web = state.config.Web as Record<string, { Handlers: Record<string, unknown> }>;
+    web[`${DNS}:443`]!.Handlers["/theirs"] = { Proxy: "http://127.0.0.1:9999" };
+    await writeFile(statePath, JSON.stringify(state));
+
+    await expect(o.call("remote.serve.stop")).rejects.toThrow("--set-path=/ off");
+    const after = await readState();
+    expect(after.calls.some((c) => c.includes("off"))).toBe(false);
+    expect((after.config.Web as typeof web)[`${DNS}:443`]!.Handlers["/theirs"]).toBeDefined();
+    expect((await o.call<RemoteStatus>("remote.status")).serve).toEqual({ active: true, url: `https://${DNS}` });
+    expect(JSON.parse(await readFile(join(home, "remote.json"), "utf8")).serve.httpsPort).toBe(443);
+    // Tailscale still proxies "/" here: the port stays ours, refusing everything.
+    expect((await fetch(`http://127.0.0.1:${servePort}/`, { headers: { Host: DNS } })).status).toBe(404);
+    // Pairing no longer offers it.
+    expect((await o.call<{ addresses: string[] }>("pair.begin")).addresses).toEqual([`ws://127.0.0.1:${port}`]);
+  });
+});
+
+describe("connections through Tailscale (security review)", () => {
+  const hello = (c: TestClient, token: string) =>
+    c.call("auth.hello", { token, client: { name: "x", kind: "browser", capabilities: [] } });
+
+  test("X-Forwarded-For counts only on the Tailscale listeners", async () => {
+    const o = await owner();
+    await o.call("remote.serve.start");
+    const servePort = await servedPort();
+    const tryPair = async (wsUrl: string, headers: Record<string, string>) => {
+      const c = await TestClient.open(wsUrl, headers);
+      clients.push(c);
+      try {
+        await c.call("auth.pair", { code: "0000-0000", device: { name: "x", kind: "phone" } });
+        return 0;
+      } catch (err) {
+        return (err as { code: number }).code;
+      }
+    };
+    // Straight to the daemon, rotating X-Forwarded-For: one address, rate limited after 5.
+    await o.call("pair.begin");
+    const direct: number[] = [];
+    for (let i = 0; i < 7; i++) direct.push(await tryPair(url, { "X-Forwarded-For": `100.64.0.${i}` }));
+    expect(direct.filter((c) => c === RpcErrorCodes.rateLimited).length).toBeGreaterThan(0);
+
+    // Through tailscale serve, tailscaled sets it: each tailnet device is counted on its own.
+    await o.call("pair.begin");
+    const viaServe: number[] = [];
+    for (let i = 0; i < 3; i++) {
+      viaServe.push(
+        await tryPair(`ws://127.0.0.1:${servePort}/ws`, { Host: DNS, "X-Forwarded-For": `100.64.1.${i}` }),
+      );
+    }
+    expect(viaServe.includes(RpcErrorCodes.rateLimited)).toBe(false);
+  });
+
+  test("share gateway: oversized pre-auth frames close, per-address waiting caps, view guests can't list models", async () => {
+    const o = await owner();
+    const s = await o.call<{ id: string }>("session.create", {});
+    await o.call("remote.share.start", { sessionId: s.id });
+    const call = (await readState()).calls.findLast((c) => c[0] === "funnel" && c[1] === "--bg")!;
+    const gw = `ws://127.0.0.1:${new URL(call[3]!).port}/ws`;
+
+    // A sign-in is a few hundred bytes: a big first frame is dropped unparsed.
+    const big = await TestClient.open(gw, { "X-Forwarded-For": "203.0.113.9" });
+    clients.push(big);
+    big.ws.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "auth.hello", params: { token: "x".repeat(64 * 1024) } }));
+    expect((await big.closed).code).toBe(1009);
+
+    // One internet address can't hold every waiting slot.
+    const idle: TestClient[] = [];
+    for (let i = 0; i < 4; i++) idle.push(await TestClient.open(gw, { "X-Forwarded-For": "203.0.113.7" }));
+    clients.push(...idle);
+    await expect(TestClient.open(gw, { "X-Forwarded-For": "203.0.113.7" })).rejects.toThrow();
+    const { token: viewToken } = await o.call<{ token: string }>("invite.create", { sessionId: s.id, level: "view" });
+    const viewer = await TestClient.open(gw, { "X-Forwarded-For": "198.51.100.1" });
+    clients.push(viewer);
+    await hello(viewer, viewToken);
+    expect(await rpcErrorCode(viewer.call("models.list", {}))).toBe(RpcErrorCodes.forbidden);
+
+    const { token: chatToken } = await o.call<{ token: string }>("invite.create", { sessionId: s.id, level: "chat" });
+    const chatter = await connectTo(gw, chatToken);
+    expect(Array.isArray(await chatter.call("models.list", {}))).toBe(true);
+
+    // This machine's own clients aren't capped per address.
+    const local: TestClient[] = [];
+    for (let i = 0; i < 6; i++) local.push(await TestClient.open(url));
+    clients.push(...local);
+  });
+
+  test("the gateways ignore TEACODE_ALLOWED_HOSTS / ORIGINS", () => {
+    const before = [process.env.TEACODE_ALLOWED_HOSTS, process.env.TEACODE_ALLOWED_ORIGINS];
+    process.env.TEACODE_ALLOWED_HOSTS = "proxy.example";
+    process.env.TEACODE_ALLOWED_ORIGINS = "https://proxy.example";
+    try {
+      const main = new HostPolicy("127.0.0.1", 4789);
+      expect(main.hostAllowed("proxy.example")).toBe(true);
+      expect(main.originAllowed("https://proxy.example")).toBe(true);
+      const gw = new HostPolicy("127.0.0.1", 5555, { gateway: true });
+      expect(gw.hostAllowed("proxy.example")).toBe(false);
+      expect(gw.originAllowed("https://proxy.example")).toBe(false);
+    } finally {
+      process.env.TEACODE_ALLOWED_HOSTS = before[0];
+      process.env.TEACODE_ALLOWED_ORIGINS = before[1];
+      if (before[0] === undefined) delete process.env.TEACODE_ALLOWED_HOSTS;
+      if (before[1] === undefined) delete process.env.TEACODE_ALLOWED_ORIGINS;
+    }
   });
 });

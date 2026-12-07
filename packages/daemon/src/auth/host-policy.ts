@@ -52,12 +52,19 @@ export class HostPolicy {
    */
   private readonly publicNames = new Map<string, { host: string; origin: string }>();
 
-  /** `port`: the daemon's own port; host-derived origins must use it. */
+  /**
+   * `port`: the daemon's own port; host-derived origins must use it.
+   * `gateway`: a loopback listener only Tailscale proxies to: loopback and
+   * its public names only, never this machine's name or TEACODE_ALLOWED_HOSTS/ORIGINS.
+   */
   constructor(
     bindHostname: string,
     private readonly port?: number,
+    opts: { gateway?: boolean } = {},
   ) {
-    const hosts = [...LOOPBACK_HOSTS, osHostname(), ...csvEnv("TEACODE_ALLOWED_HOSTS")];
+    const hosts = opts.gateway
+      ? [...LOOPBACK_HOSTS]
+      : [...LOOPBACK_HOSTS, osHostname(), ...csvEnv("TEACODE_ALLOWED_HOSTS")];
     if (isWildcardHost(bindHostname)) {
       // Bound to every interface: its own addresses are what other devices will use.
       hosts.push(...interfaceAddresses());
@@ -65,7 +72,9 @@ export class HostPolicy {
       hosts.push(bindHostname);
     }
     this.hosts = new Set(hosts.map(normalizeHost));
-    this.origins = new Set(csvEnv("TEACODE_ALLOWED_ORIGINS").map((o) => o.replace(/\/+$/, "").toLowerCase()));
+    this.origins = new Set(
+      opts.gateway ? [] : csvEnv("TEACODE_ALLOWED_ORIGINS").map((o) => o.replace(/\/+$/, "").toLowerCase()),
+    );
   }
 
   /** `Host` header: `name`, `name:port` or `[v6]:port`. */

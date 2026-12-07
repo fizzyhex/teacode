@@ -152,11 +152,26 @@ export function portInUse(config: ServeConfig, port: number): boolean {
  * handler proxying to `target`? Anything else there belongs to someone else.
  */
 export function portServesTarget(config: ServeConfig, dnsName: string, port: number, target: string): boolean {
-  const web = config.Web?.[`${dnsName}:${port}`];
-  const handlers = Object.entries(web?.Handlers ?? {});
-  if (handlers.length !== 1) return false;
-  const [path, handler] = handlers[0]!;
-  return path === "/" && normalizeTarget(handler.Proxy) === normalizeTarget(target);
+  return ourHandler(config, dnsName, port, target) === "alone";
+}
+
+/**
+ * What became of the root handler we configured on `port`:
+ *  - "alone": still ours, and the only handler there (safe to turn the port off).
+ *  - "shared": still ours, but someone added other handlers next to it, so
+ *    turning the port off would remove theirs too.
+ *  - "gone": not there any more, or it proxies somewhere else (not ours).
+ */
+export function ourHandler(
+  config: ServeConfig,
+  dnsName: string,
+  port: number,
+  target: string,
+): "alone" | "shared" | "gone" {
+  const handlers = config.Web?.[`${dnsName}:${port}`]?.Handlers ?? {};
+  const root = handlers["/"];
+  if (!root || normalizeTarget(root.Proxy) !== normalizeTarget(target)) return "gone";
+  return Object.keys(handlers).length === 1 ? "alone" : "shared";
 }
 
 function normalizeTarget(t: string | undefined): string {
@@ -206,7 +221,11 @@ export class TailscaleCli {
     return parseServeConfig(res.stdout);
   }
 
-  /** `tailscale serve --bg --https=<port> <target>` (tailnet only). */
+  /**
+   * `tailscale serve --bg --https=<port> <target>` (tailnet only). tailscaled
+   * proxies with the original Host and *sets* X-Forwarded-For to the peer's
+   * address (any value the client sent is dropped).
+   */
   async serve(port: number, target: string): Promise<void> {
     const res = await this.run(["serve", "--bg", `--https=${port}`, target]);
     if (res.code !== 0) throw new Error(cliError(res, "Tailscale couldn't start serving teacode."));

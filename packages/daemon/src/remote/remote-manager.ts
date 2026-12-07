@@ -2,8 +2,8 @@ import type { RemoteStatus, TailscaleStatus } from "@teacode/protocol";
 import { RemoteStore, type RemoteRecord } from "./remote-store.ts";
 import {
   findTailscaleCli,
+  ourHandler,
   portInUse,
-  portServesTarget,
   TailscaleCli,
   type TailscaleInfo,
 } from "./tailscale.ts";
@@ -15,6 +15,9 @@ const FUNNEL_PORTS = [8443, 10000, 443];
 
 const NOT_INSTALLED = "Install Tailscale to use teacode from your other devices.";
 
+/** How often a handler Tailscale wouldn't remove is tried again. */
+const DEFAULT_RETRY_MS = 30_000;
+
 /** A public name the daemon must accept while it is served or shared. */
 export interface PublicHost {
   /** e.g. cayd-pc.tail1234.ts.net */
@@ -23,16 +26,28 @@ export interface PublicHost {
   origin: string;
 }
 
+/** The two loopback listeners Tailscale proxies to. */
+export type ListenerKind = "serve" | "share";
+
+/** Who a listener lets in: the public name, and for "share" the one shared session. */
+export interface ListenerGrant {
+  host: PublicHost;
+  sessionId?: string;
+}
+
 /** What the remote manager needs from the daemon. */
 export interface RemoteHooks {
-  /** Where `tailscale serve` should proxy: the daemon, e.g. http://127.0.0.1:4789. */
-  daemonTarget(): string;
   sessionExists(sessionId: string): Promise<boolean>;
-  /** Accept (or stop accepting, and drop connections made through) the served name. */
-  setServeHost(host: PublicHost | null): void;
-  /** Start the guest-only gateway for one session. Returns its loopback URL for Funnel. */
-  openShareGateway(sessionId: string, host: PublicHost): string;
-  closeShareGateway(): void;
+  /**
+   * Bind (or re-grant) the loopback listener Tailscale will proxy to, and
+   * return its URL. `grant` null: bound but refusing everything. `port` 0:
+   * any free port. Throws if the port can't be bound.
+   */
+  openListener(kind: ListenerKind, grant: ListenerGrant | null, port?: number): string;
+  /** Drop every connection made through it and refuse everything from now on; keep the port bound. */
+  sealListener(kind: ListenerKind): void;
+  /** Free the port (only once Tailscale no longer points at it). */
+  releaseListener(kind: ListenerKind): void;
   emitStatus(status: RemoteStatus): void;
 }
 
@@ -42,23 +57,38 @@ export interface RemoteManagerOptions {
    * usual install location). Null: behave as if Tailscale isn't installed.
    */
   tailscale?: string[] | null;
+  /** How often to retry removing a handler Tailscale refused to remove. Default 30 s. */
+  retryMs?: number;
+  /** The daemon's own port: never held as a listener (old records proxied straight to it). */
+  daemonPort?: () => number | undefined;
 }
 
-interface Active {
-  url: string;
+/** One handler teacode configured in Tailscale (or is still trying to remove). */
+interface Slot {
   record: RemoteRecord;
+  /** The public origin, e.g. https://box.tail1234.ts.net:8443 */
+  url: string;
+  sessionId?: string;
+  /**
+   * Access is cut and the listener refuses everything, but the handler is
+   * still configured in Tailscale (removal failed, or is under way). The
+   * slot stays (and status says active) until Tailscale lets go of it.
+   */
+  stopping: boolean;
 }
 
 /**
  * /ts-serve and /ts-share. Every change to the node's Tailscale config is
  * recorded in remote.json first, and only handlers that still match a record
- * are ever removed.
+ * are ever removed. A record (and the loopback port it points at) is kept
+ * until Tailscale has really let go of it.
  */
 export class RemoteManager {
   private readonly store: RemoteStore;
-  private serving: Active | null = null;
-  private sharing: (Active & { sessionId: string }) | null = null;
+  private readonly slots: { serve?: Slot; share?: Slot } = {};
   private queue: Promise<unknown> = Promise.resolve();
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private closed = false;
 
   constructor(
     home: string,
@@ -70,11 +100,13 @@ export class RemoteManager {
 
   /** The tailnet URL while serving. */
   get serveUrl(): string | undefined {
-    return this.serving?.url;
+    const s = this.slots.serve;
+    return s && !s.stopping ? s.url : undefined;
   }
 
   get sharedSessionId(): string | undefined {
-    return this.sharing?.sessionId;
+    const s = this.slots.share;
+    return s && !s.stopping ? s.sessionId : undefined;
   }
 
   private cli(): TailscaleCli | null {
@@ -98,12 +130,18 @@ export class RemoteManager {
     }
   }
 
+  /**
+   * A slot that is still configured in Tailscale is reported active (with its
+   * URL), even while stopping: the address is still out there.
+   */
   private snapshot(tailscale: TailscaleStatus): RemoteStatus {
     const { funnelPorts: _ports, ...ts } = tailscale as TailscaleInfo;
+    const serve = this.slots.serve;
+    const share = this.slots.share;
     return {
       tailscale: ts,
-      serve: { active: Boolean(this.serving), url: this.serving?.url },
-      share: { active: Boolean(this.sharing), sessionId: this.sharing?.sessionId, url: this.sharing?.url },
+      serve: serve ? { active: true, url: serve.url } : { active: false },
+      share: share ? { active: true, sessionId: share.sessionId, url: share.url } : { active: false },
     };
   }
 
@@ -146,48 +184,27 @@ export class RemoteManager {
 
   serveStart(): Promise<RemoteStatus> {
     return this.serial(async () => {
-      if (this.serving) return this.status();
+      if (this.slots.serve && !this.slots.serve.stopping) return this.status();
+      // A handler Tailscale wouldn't remove last time has to go first.
+      await this.remove("serve");
       const { cli, info } = await this.ready();
       const config = await cli.serveConfig();
       const port = SERVE_PORTS.find((p) => !portInUse(config, p));
       if (port === undefined) {
         throw new Error("Every HTTPS port teacode can use is taken by other Tailscale Serve settings.");
       }
-      const record: RemoteRecord = {
+      const host = publicHost(info.dnsName, port);
+      await this.configure(cli, "serve", { host }, {
         kind: "serve",
         dnsName: info.dnsName,
         httpsPort: port,
-        target: this.hooks.daemonTarget(),
-        createdAt: new Date().toISOString(),
-      };
-      // Record first: if we die halfway, the next start still cleans up.
-      this.store.set("serve", record);
-      try {
-        await cli.serve(port, record.target);
-      } catch (err) {
-        await this.removeRecorded(cli, "serve", record).catch(() => {});
-        throw err;
-      }
-      const host = publicHost(info.dnsName, port);
-      this.serving = { url: host.origin, record };
-      this.hooks.setServeHost(host);
+      });
       return this.changed();
     });
   }
 
   serveStop(): Promise<RemoteStatus> {
-    return this.serial(async () => {
-      return this.afterChange(() => this.stopServing());
-    });
-  }
-
-  private async stopServing(): Promise<void> {
-    const active = this.serving;
-    if (!active) return;
-    this.serving = null;
-    // Cut access first; the Tailscale side follows.
-    this.hooks.setServeHost(null);
-    await this.removeRecorded(this.cli(), "serve", active.record);
+    return this.serial(() => this.afterChange(() => this.remove("serve")));
   }
 
   // ---------------------------------------------------------------------------
@@ -196,105 +213,198 @@ export class RemoteManager {
 
   shareStart(sessionId: string): Promise<RemoteStatus> {
     return this.serial(async () => {
-      if (this.sharing?.sessionId === sessionId) return this.status();
+      const current = this.slots.share;
+      if (current && !current.stopping && current.sessionId === sessionId) return this.status();
       if (!(await this.hooks.sessionExists(sessionId))) throw new Error(`Session ${sessionId} not found`);
       const { cli, info } = await this.ready();
       if (!info.funnelAllowed) {
         throw new Error("Allow Funnel for this computer in the Tailscale admin console to share sessions.");
       }
-      await this.stopSharing();
+      // Another session (or a share Tailscale wouldn't remove) has to go first.
+      await this.remove("share");
       const config = await cli.serveConfig();
+      const servePort = this.slots.serve?.record.httpsPort;
       const port = FUNNEL_PORTS.find(
-        (p) => info.funnelPorts.includes(p) && !portInUse(config, p) && p !== this.serving?.record.httpsPort,
+        (p) => info.funnelPorts.includes(p) && !portInUse(config, p) && p !== servePort,
       );
       if (port === undefined) {
         throw new Error("Every port Tailscale Funnel can use is taken by other Tailscale settings.");
       }
       const host = publicHost(info.dnsName, port);
-      const target = this.hooks.openShareGateway(sessionId, host);
-      const record: RemoteRecord = {
+      await this.configure(cli, "share", { host, sessionId }, {
         kind: "funnel",
         dnsName: info.dnsName,
         httpsPort: port,
-        target,
         sessionId,
-        createdAt: new Date().toISOString(),
-      };
-      this.store.set("share", record);
-      try {
-        await cli.funnel(port, target);
-      } catch (err) {
-        this.hooks.closeShareGateway();
-        await this.removeRecorded(cli, "share", record).catch(() => {});
-        throw err;
-      }
-      this.sharing = { url: host.origin, record, sessionId };
+      });
       return this.changed();
     });
   }
 
   shareStop(): Promise<RemoteStatus> {
-    return this.serial(async () => {
-      return this.afterChange(() => this.stopSharing());
-    });
-  }
-
-  private async stopSharing(): Promise<void> {
-    const active = this.sharing;
-    if (!active) return;
-    this.sharing = null;
-    this.hooks.closeShareGateway();
-    await this.removeRecorded(this.cli(), "share", active.record);
+    return this.serial(() => this.afterChange(() => this.remove("share")));
   }
 
   /** A deleted session can't stay shared. */
   async onSessionDeleted(sessionId: string): Promise<void> {
-    if (this.sharing?.sessionId !== sessionId) return;
+    if (this.slots.share?.sessionId !== sessionId) return;
     await this.shareStop().catch(() => {});
   }
 
+  /**
+   * Open the listener, record what we're about to configure, then tell
+   * Tailscale. If Tailscale fails, undo; if even that fails, the record and
+   * the (sealed) listener stay until a retry succeeds.
+   */
+  private async configure(
+    cli: TailscaleCli,
+    slot: ListenerKind,
+    grant: ListenerGrant,
+    partial: Omit<RemoteRecord, "target" | "createdAt">,
+  ): Promise<void> {
+    const target = this.hooks.openListener(slot, grant);
+    const record: RemoteRecord = { ...partial, target, createdAt: new Date().toISOString() };
+    // Record first: if we die halfway, the next start still cleans up.
+    this.store.set(slot, record);
+    this.slots[slot] = { record, url: grant.host.origin, sessionId: grant.sessionId, stopping: false };
+    try {
+      if (record.kind === "serve") await cli.serve(record.httpsPort, target);
+      else await cli.funnel(record.httpsPort, target);
+    } catch (err) {
+      await this.remove(slot).catch(() => {});
+      throw err;
+    }
+  }
+
   // ---------------------------------------------------------------------------
-  // Cleanup
+  // Removal
   // ---------------------------------------------------------------------------
 
   /**
-   * Remove one handler we recorded, but only if the node still has exactly
-   * what we configured there; then forget the record. If Tailscale can't be
-   * asked right now, keep the record so a later start tries again.
+   * Cut access, then remove the handler from Tailscale. Only when Tailscale
+   * has let go are the record and the listener's port released; otherwise the
+   * slot stays (reported active), the listener keeps refusing everything, and
+   * a retry is scheduled. Throws what went wrong.
    */
-  private async removeRecorded(cli: TailscaleCli | null, slot: "serve" | "share", record: RemoteRecord): Promise<void> {
+  private async remove(slot: ListenerKind): Promise<void> {
+    const s = this.slots[slot];
+    if (!s) return;
+    s.stopping = true;
+    this.hooks.sealListener(slot);
+    try {
+      await this.removeRecorded(this.cli(), slot, s.record);
+    } catch (err) {
+      this.scheduleRetry();
+      throw err;
+    }
+    if (this.slots[slot] === s) delete this.slots[slot];
+    this.hooks.releaseListener(slot);
+  }
+
+  /**
+   * Remove one handler we recorded, but only if the node still has what we
+   * configured there; then forget the record. Throws (keeping the record) if
+   * Tailscale can't be asked, refuses, or has other handlers on that port.
+   */
+  private async removeRecorded(cli: TailscaleCli | null, slot: ListenerKind, record: RemoteRecord): Promise<void> {
     if (!cli) {
       // Tailscale is gone, and its config with it.
       this.store.set(slot, undefined);
       return;
     }
     const config = await cli.serveConfig();
-    if (portServesTarget(config, record.dnsName, record.httpsPort, record.target)) {
-      await cli.off(record.kind, record.httpsPort);
+    const state = ourHandler(config, record.dnsName, record.httpsPort, record.target);
+    if (state === "shared") {
+      throw new Error(
+        `Other Tailscale Serve settings were added on port ${record.httpsPort}, so teacode won't turn it off. ` +
+          `Remove teacode's part with \`tailscale ${record.kind} --https=${record.httpsPort} --set-path=/ off\`, then try again.`,
+      );
     }
+    if (state === "alone") await cli.off(record.kind, record.httpsPort);
     this.store.set(slot, undefined);
   }
 
-  /** At startup: undo whatever a previous daemon left configured. */
-  cleanupStale(): Promise<void> {
+  private scheduleRetry(): void {
+    if (this.retryTimer || this.closed) return;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      void this.retryStopping();
+    }, this.opts.retryMs ?? DEFAULT_RETRY_MS);
+    (this.retryTimer as { unref?: () => void }).unref?.();
+  }
+
+  /** Try again to remove whatever Tailscale wouldn't let go of. */
+  private retryStopping(): Promise<void> {
     return this.serial(async () => {
-      const recorded = this.store.read();
-      const cli = this.cli();
+      if (this.closed) return;
+      let removed = false;
       for (const slot of ["serve", "share"] as const) {
-        const record = recorded[slot];
-        if (!record) continue;
-        if (slot === "serve" && this.serving) continue;
-        if (slot === "share" && this.sharing) continue;
-        await this.removeRecorded(cli, slot, record).catch(() => {});
+        if (!this.slots[slot]?.stopping) continue;
+        try {
+          await this.remove(slot);
+          removed = true;
+        } catch {
+          // Scheduled again by remove().
+        }
       }
+      if (removed) await this.changed().catch(() => {});
     });
   }
 
-  /** On daemon shutdown: stop serving and sharing. */
+  /**
+   * At startup: undo whatever a previous daemon left configured. While that
+   * is pending, hold the loopback port it points at (refusing everything) so
+   * nothing else on this machine can take it and receive Tailscale's traffic.
+   */
+  cleanupStale(): Promise<void> {
+    return this.serial(async () => {
+      const recorded = this.store.read();
+      let stuck = false;
+      for (const slot of ["serve", "share"] as const) {
+        const record = recorded[slot];
+        if (!record || this.slots[slot]) continue;
+        this.slots[slot] = {
+          record,
+          url: publicHost(record.dnsName, record.httpsPort).origin,
+          sessionId: record.sessionId,
+          stopping: true,
+        };
+        this.hold(slot, record.target);
+        try {
+          await this.remove(slot);
+        } catch {
+          stuck = true;
+        }
+      }
+      if (stuck) await this.changed().catch(() => {});
+    });
+  }
+
+  private hold(slot: ListenerKind, target: string): void {
+    let port: number;
+    try {
+      const url = new URL(target);
+      if (url.hostname !== "127.0.0.1") return;
+      port = Number(url.port);
+    } catch {
+      return;
+    }
+    if (!Number.isInteger(port) || port <= 0 || port === this.opts.daemonPort?.()) return;
+    try {
+      this.hooks.openListener(slot, null, port);
+    } catch {
+      // Taken already: nothing we can do but remove the handler.
+    }
+  }
+
+  /** On daemon shutdown: stop serving and sharing. What Tailscale refuses stays recorded for next start. */
   shutdown(): Promise<void> {
     return this.serial(async () => {
-      await this.stopSharing().catch(() => {});
-      await this.stopServing().catch(() => {});
+      this.closed = true;
+      if (this.retryTimer) clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+      await this.remove("share").catch(() => {});
+      await this.remove("serve").catch(() => {});
     });
   }
 }

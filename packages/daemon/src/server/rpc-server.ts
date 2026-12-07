@@ -34,7 +34,7 @@ import { pairingAddresses, PairingManager } from "../auth/pairing.ts";
 import { ownerName } from "../auth/principal.ts";
 import { teacodeHome } from "../models/native/common.ts";
 import { PushService } from "../push/push-service.ts";
-import { RemoteManager, type PublicHost } from "../remote/remote-manager.ts";
+import { RemoteManager, type ListenerGrant, type ListenerKind } from "../remote/remote-manager.ts";
 import { handleAgentApi } from "./agent-api.ts";
 import { isWebSocketUpgrade, notFound, PwaAssets, serveMedia, withSecurityHeaders, type PwaSource } from "./web.ts";
 
@@ -47,16 +47,33 @@ interface ClientState {
   /** Increases with each successful hello; picks the most recent executor. */
   authSeq: number;
   helloTimer: ReturnType<typeof setTimeout> | null;
-  /** Peer address, for per-address pairing limits. */
+  /** Peer address, for per-address limits (pairing attempts, connections waiting to sign in). */
   remoteAddress: string;
-  /** Which listener it came in on: the daemon itself, or the guest-only share gateway. */
+  /**
+   * Which listener it came in on, which is also where it came from: "main" is
+   * the daemon itself (this machine, or the LAN if bound there); "serve" is
+   * the loopback listener only `tailscale serve` proxies to (the tailnet);
+   * "share" is the guest-only listener only Funnel proxies to (the internet).
+   */
   gateway: Gateway;
-  /** Connected through the served tailnet name (dropped when serving stops). */
-  viaPublicHost: boolean;
 }
 
-/** "share": the share gateway, which accepts only invites to the shared session. */
-type Gateway = "main" | "share";
+type Gateway = "main" | ListenerKind;
+
+/** A loopback listener Tailscale proxies to. */
+interface Listener {
+  server: Server<ClientState>;
+  port: number;
+  /** Null: sealed. Tailscale may still point here, but every request is refused. */
+  grant: (ListenerGrant & { hosts: HostPolicy }) | null;
+}
+
+/** A frame before auth.hello is a token and a client name: anything bigger is not a sign-in. */
+const MAX_PREAUTH_FRAME_BYTES = 8 * 1024;
+/** Largest frame after sign-in (attachments arrive as base64 in chat.send). */
+const MAX_FRAME_BYTES = 16 * 1024 * 1024;
+/** The same on the public share gateway, where anyone on the internet can connect. */
+const MAX_SHARE_FRAME_BYTES = 10 * 1024 * 1024;
 
 export interface RpcServerOptions {
   port?: number;
@@ -69,8 +86,17 @@ export interface RpcServerOptions {
   helloTimeoutMs?: number;
   /** How often expired invites are swept. Default 30 s. */
   sweepIntervalMs?: number;
-  /** Most connections allowed to wait for auth.hello at once; more get 503. Default 32. */
+  /** Most connections allowed to wait for auth.hello at once, per listener; more get 503. Default 32. */
   maxUnauthenticated?: number;
+  /**
+   * Most of those from one address (tailnet and internet peers, and non-loopback
+   * peers of the daemon itself). Default 4.
+   */
+  maxUnauthenticatedPerAddress?: number;
+  /** The hello timeout on the public share gateway. Default 5 s (or helloTimeoutMs, if shorter). */
+  shareHelloTimeoutMs?: number;
+  /** How often to retry removing a Tailscale handler that wouldn't go. Default 30 s. */
+  remoteRetryMs?: number;
   /** The `tailscale` CLI as an argv prefix (tests use a fake). Null: not installed. Default: discover. */
   tailscale?: string[] | null;
   /** The built phone app. Default: TEACODE_PWA_DIR, else packages/pwa's buildPwa(). Null: none. */
@@ -125,7 +151,7 @@ export class DaemonRpcServer implements UiCommandRouter {
   readonly remote: RemoteManager;
   readonly push: PushService;
   private readonly pwa: PwaAssets;
-  private shareGateway: { server: Server<ClientState>; sessionId: string; hosts: HostPolicy } | null = null;
+  private readonly listeners: Partial<Record<ListenerKind, Listener>> = {};
   private detachPush: (() => void) | null = null;
 
   constructor(
@@ -141,14 +167,13 @@ export class DaemonRpcServer implements UiCommandRouter {
     this.remote = new RemoteManager(
       home,
       {
-        daemonTarget: () => `http://${HostPolicy.callbackHost(this.bound!.hostname)}:${this.bound!.port}`,
         sessionExists: async (id) => Boolean(await this.engine.store.loadMeta(id).catch(() => null)),
-        setServeHost: (host) => this.setServeHost(host),
-        openShareGateway: (sessionId, host) => this.openShareGateway(sessionId, host),
-        closeShareGateway: () => this.closeShareGateway(),
+        openListener: (kind, grant, port) => this.openListener(kind, grant, port),
+        sealListener: (kind) => this.sealListener(kind),
+        releaseListener: (kind) => this.releaseListener(kind),
         emitStatus: (status) => this.broadcastEvent({ type: "remote.updated", status }),
       },
-      { tailscale: opts.tailscale },
+      { tailscale: opts.tailscale, retryMs: opts.remoteRetryMs, daemonPort: () => this.bound?.port },
     );
   }
 
@@ -173,7 +198,7 @@ export class DaemonRpcServer implements UiCommandRouter {
       async fetch(req, server) {
         return self.handleHttp(req, server, "main");
       },
-      websocket: this.websocketHandlers(),
+      websocket: this.websocketHandlers("main"),
     });
 
     const boundPort = this.server.port ?? port;
@@ -187,17 +212,25 @@ export class DaemonRpcServer implements UiCommandRouter {
     return { port: boundPort, url: `ws://${HostPolicy.urlHost(hostname)}:${boundPort}` };
   }
 
-  /** The same WebSocket handling for the daemon and the share gateway. */
-  private websocketHandlers() {
+  /** The same WebSocket handling for the daemon and the Tailscale listeners. */
+  private websocketHandlers(gateway: Gateway) {
+    const helloTimeoutMs = this.opts.helloTimeoutMs ?? 10_000;
+    const timeout =
+      gateway === "share" ? Math.min(helloTimeoutMs, this.opts.shareHelloTimeoutMs ?? 5_000) : helloTimeoutMs;
     return {
+      maxPayloadLength: gateway === "share" ? MAX_SHARE_FRAME_BYTES : MAX_FRAME_BYTES,
       open: (ws: ServerWebSocket<ClientState>) => {
         this.clients.add(ws);
         ws.data.helloTimer = setTimeout(() => {
           if (!ws.data.principal) ws.close(CloseCodes.unauthenticated, "Sign-in timed out");
-        }, this.opts.helloTimeoutMs ?? 10_000);
+        }, timeout);
       },
       close: (ws: ServerWebSocket<ClientState>) => this.onClose(ws),
       message: async (ws: ServerWebSocket<ClientState>, message: string | Buffer) => {
+        if (!ws.data.principal && message.length > MAX_PREAUTH_FRAME_BYTES) {
+          ws.close(1009, "Sign in first");
+          return;
+        }
         const text = typeof message === "string" ? message : new TextDecoder().decode(message);
         await this.handleMessage(ws, text);
       },
@@ -208,49 +241,56 @@ export class DaemonRpcServer implements UiCommandRouter {
   // Remote: the served tailnet name and the share gateway
   // ---------------------------------------------------------------------------
 
-  /** While serving, accept the tailnet name; when it stops, drop connections made through it. */
-  private setServeHost(host: PublicHost | null): void {
-    const hosts = this.hosts!;
-    if (host) {
-      hosts.addPublic("serve", host.host, host.origin);
-      return;
-    }
-    hosts.removePublic("serve");
-    for (const ws of [...this.clients]) {
-      if (ws.data.gateway === "main" && ws.data.viaPublicHost) ws.close(CloseCodes.accessRevoked, "No longer served");
-    }
-  }
-
   /**
-   * The guest-only listener Funnel points at: same RPC handling, but only
-   * invites to `sessionId` may sign in, and there is no /api or pairing.
-   * Returns its loopback URL.
+   * The loopback listener `tailscale serve` (kind "serve") or Funnel ("share")
+   * proxies to: same HTTP and RPC handling, but no /api, and on "share" only
+   * invites to the shared session may sign in and there is no pairing.
+   * Everything that arrives here came through Tailscale, whatever its Host
+   * header says. `grant` null: bound but refusing everything. Returns its URL.
    */
-  private openShareGateway(sessionId: string, host: PublicHost): string {
-    this.closeShareGateway();
-    const self = this;
-    const server = Bun.serve<ClientState>({
-      port: 0,
-      hostname: "127.0.0.1",
-      async fetch(req, srv) {
-        return self.handleHttp(req, srv, "share");
-      },
-      websocket: this.websocketHandlers(),
-    });
-    const hosts = new HostPolicy("127.0.0.1", server.port);
-    hosts.addPublic("share", host.host, host.origin);
-    this.shareGateway = { server, sessionId, hosts };
-    return `http://127.0.0.1:${server.port}`;
+  private openListener(kind: ListenerKind, grant: ListenerGrant | null, port = 0): string {
+    let listener = this.listeners[kind];
+    if (listener) {
+      // Re-granted (e.g. shared again): nobody admitted under the old grant stays.
+      this.sealListener(kind);
+    } else {
+      const self = this;
+      const server = Bun.serve<ClientState>({
+        port,
+        hostname: "127.0.0.1",
+        async fetch(req, srv) {
+          return self.handleHttp(req, srv, kind);
+        },
+        websocket: this.websocketHandlers(kind),
+      });
+      listener = { server, port: server.port ?? port, grant: null };
+      this.listeners[kind] = listener;
+    }
+    if (grant) {
+      const hosts = new HostPolicy("127.0.0.1", listener.port, { gateway: true });
+      hosts.addPublic(kind, grant.host.host, grant.host.origin);
+      listener.grant = { ...grant, hosts };
+    }
+    return `http://127.0.0.1:${listener.port}`;
   }
 
-  private closeShareGateway(): void {
-    const gw = this.shareGateway;
-    if (!gw) return;
-    this.shareGateway = null;
+  /** Refuse everything from now on and drop every connection made through this listener; the port stays bound. */
+  private sealListener(kind: ListenerKind): void {
+    const listener = this.listeners[kind];
+    if (listener) listener.grant = null;
     for (const ws of [...this.clients]) {
-      if (ws.data.gateway === "share") ws.close(CloseCodes.accessRevoked, "Sharing stopped");
+      if (ws.data.gateway !== kind) continue;
+      ws.close(CloseCodes.accessRevoked, kind === "share" ? "Sharing stopped" : "No longer served");
     }
-    gw.server.stop(true);
+  }
+
+  /** Close the listener and free its port. */
+  private releaseListener(kind: ListenerKind): void {
+    const listener = this.listeners[kind];
+    this.sealListener(kind);
+    if (!listener) return;
+    delete this.listeners[kind];
+    listener.server.stop(true);
   }
 
   /** Who a bearer token belongs to, for /media. On the share gateway only invites to the shared session count. */
@@ -262,7 +302,7 @@ export class DaemonRpcServer implements UiCommandRouter {
       return { id: "owner", kind: "owner", name: ownerName(), deviceId: match.deviceId };
     }
     if (this.access.isExpired(match.invite)) return null;
-    if (gateway === "share" && match.invite.sessionId !== this.shareGateway?.sessionId) return null;
+    if (gateway === "share" && match.invite.sessionId !== this.listeners.share?.grant?.sessionId) return null;
     return {
       id: match.invite.id,
       kind: "guest",
@@ -286,9 +326,15 @@ export class DaemonRpcServer implements UiCommandRouter {
     if (gateway === "main" && url.pathname === "/health") {
       return Response.json({ ok: true, service: "teacode-daemon" });
     }
-    const share = this.shareGateway;
-    if (gateway === "share" && !share) return notFound();
-    const hosts = gateway === "share" ? share!.hosts : this.hosts!;
+    let hosts = this.hosts!;
+    let onlySession: string | undefined;
+    if (gateway !== "main") {
+      // A sealed (or closed) listener answers nothing.
+      const grant = this.listeners[gateway]?.grant;
+      if (!grant) return notFound();
+      hosts = grant.hosts;
+      onlySession = gateway === "share" ? grant.sessionId : undefined;
+    }
     if (!hosts.hostAllowed(req.headers.get("host")) || !hosts.originAllowed(req.headers.get("origin"))) {
       return new Response("Forbidden", { status: 403 });
     }
@@ -312,7 +358,7 @@ export class DaemonRpcServer implements UiCommandRouter {
       return serveMedia(req, url.pathname, {
         paths: this.engine.store.paths,
         principal: this.principalForToken(bearerToken(req), gateway),
-        onlySession: gateway === "share" ? share!.sessionId : undefined,
+        onlySession,
       });
     }
 
@@ -320,14 +366,24 @@ export class DaemonRpcServer implements UiCommandRouter {
       return this.pwa.serve(req, url.pathname);
     }
 
-    // Counted per listener: strangers on a shared link can't crowd out the owner's own clients.
+    // Counted per listener, so strangers on a shared link or the tailnet can't
+    // crowd out this machine's own clients; and per address within it.
+    const remoteAddress = peerAddress(req, server, gateway);
+    const capAddress = gateway !== "main" || !isLoopbackAddress(remoteAddress);
     let waiting = 0;
-    for (const ws of this.clients) if (!ws.data.principal && ws.data.gateway === gateway) waiting++;
-    if (waiting >= (this.opts.maxUnauthenticated ?? 32)) {
+    let waitingHere = 0;
+    for (const ws of this.clients) {
+      if (ws.data.principal || ws.data.gateway !== gateway) continue;
+      waiting++;
+      if (ws.data.remoteAddress === remoteAddress) waitingHere++;
+    }
+    if (
+      waiting >= (this.opts.maxUnauthenticated ?? 32) ||
+      (capAddress && waitingHere >= (this.opts.maxUnauthenticatedPerAddress ?? 4))
+    ) {
       return new Response("Too many connections are waiting to sign in. Try again shortly.", { status: 503 });
     }
 
-    const viaPublicHost = hosts.isPublicHost(HostPolicy.headerHost(req.headers.get("host")));
     const data: ClientState = {
       connId: randomUUID(),
       subscribedSessions: new Set<string>(),
@@ -335,9 +391,8 @@ export class DaemonRpcServer implements UiCommandRouter {
       capabilities: new Set(),
       authSeq: 0,
       helloTimer: null,
-      remoteAddress: peerAddress(req, server, viaPublicHost),
+      remoteAddress,
       gateway,
-      viaPublicHost,
     };
     if (server.upgrade(req, { data })) {
       return undefined;
@@ -549,6 +604,8 @@ export class DaemonRpcServer implements UiCommandRouter {
   }
 
   private async handleMessage(ws: ServerWebSocket<ClientState>, raw: string): Promise<void> {
+    // Anything still in flight through a sealed Tailscale listener is dropped.
+    if (ws.data.gateway !== "main" && !this.listeners[ws.data.gateway]?.grant) return;
     let parsedJson: unknown;
     try {
       parsedJson = JSON.parse(raw);
@@ -594,6 +651,17 @@ export class DaemonRpcServer implements UiCommandRouter {
     const decision = authorize(ws.data.principal, method, params, (requestId) =>
       this.engine.registry.permissions.pending().find((r) => r.requestId === requestId)?.sessionId,
     );
+    if (
+      decision.ok &&
+      method === "models.list" &&
+      ws.data.gateway === "share" &&
+      ws.data.principal?.kind === "guest" &&
+      ws.data.principal.level === "view"
+    ) {
+      // Which models this machine has is nothing a viewer on the internet needs.
+      this.sendError(ws, req.id, RpcErrorCodes.forbidden, "Viewers on a shared link can't list models.");
+      return;
+    }
     if (!decision.ok) {
       const code = decision.reason === "unauthenticated" ? RpcErrorCodes.unauthenticated : RpcErrorCodes.forbidden;
       this.sendError(ws, req.id, code, decision.message);
@@ -680,7 +748,7 @@ export class DaemonRpcServer implements UiCommandRouter {
     }
     if (
       ws.data.gateway === "share" &&
-      (match.kind !== "guest" || match.invite.sessionId !== this.shareGateway?.sessionId)
+      (match.kind !== "guest" || match.invite.sessionId !== this.listeners.share?.grant?.sessionId)
     ) {
       // A shared link is for guests of that session only; owner and device tokens never travel over it.
       throw new RpcFailure(RpcErrorCodes.unauthenticated, "This link only accepts invites to the shared session.");
@@ -1145,7 +1213,7 @@ export class DaemonRpcServer implements UiCommandRouter {
   async stop(): Promise<void> {
     // Remove what we configured in Tailscale before the listeners go away.
     await this.remote.shutdown().catch(() => {});
-    this.closeShareGateway();
+    for (const kind of ["serve", "share"] as const) this.releaseListener(kind);
     this.detachPush?.();
     this.detachPush = null;
     this.unsubscribeEngine?.();
@@ -1167,15 +1235,21 @@ export class DaemonRpcServer implements UiCommandRouter {
 }
 
 /**
- * The peer, for per-address pairing limits. Through `tailscale serve` every
- * request comes from loopback; tailscaled appends the real tailnet address to
- * X-Forwarded-For, so the last entry identifies the device.
+ * The peer, for per-address limits. Through Tailscale every request comes
+ * from loopback; tailscaled *sets* X-Forwarded-For to the real peer address
+ * (whatever the client sent is dropped), so it is trusted on the Tailscale
+ * listeners only. On the daemon's own listener it is ignored: anyone can send it.
  */
-function peerAddress(req: Request, server: Server<ClientState>, viaPublicHost: boolean): string {
+function peerAddress(req: Request, server: Server<ClientState>, gateway: Gateway): string {
   const direct = server.requestIP(req)?.address ?? "unknown";
-  if (!viaPublicHost) return direct;
+  if (gateway === "main") return direct;
   const forwarded = (req.headers.get("x-forwarded-for") ?? "").split(",").map((s) => s.trim()).filter(Boolean);
-  return forwarded.length > 0 ? `tailnet:${forwarded[forwarded.length - 1]}` : direct;
+  const prefix = gateway === "serve" ? "tailnet" : "internet";
+  return `${prefix}:${forwarded.length > 0 ? forwarded[forwarded.length - 1] : direct}`;
+}
+
+function isLoopbackAddress(address: string): boolean {
+  return address === "::1" || address.startsWith("127.") || address.startsWith("::ffff:127.");
 }
 
 function bearerToken(req: Request): string {

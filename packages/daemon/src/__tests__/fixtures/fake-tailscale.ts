@@ -1,6 +1,6 @@
 /**
  * A stand-in for the `tailscale` CLI. Usage: bun fake-tailscale.ts <state.json> <tailscale args...>
- * State: { status, config, calls, failServe?, failFunnel? }. Implements just
+ * State: { status, config, calls, failServe?, failFunnel?, failOff? }. Implements just
  * `status --json`, `serve status --json`, `serve|funnel --bg --https=N <target>`
  * and `serve|funnel --https=N off`, keeping the serve config in the state file.
  */
@@ -17,6 +17,7 @@ interface State {
   calls: string[][];
   failServe?: boolean;
   failFunnel?: boolean;
+  failOff?: boolean;
 }
 
 const [statePath, ...args] = process.argv.slice(2);
@@ -49,6 +50,7 @@ if (cmd === "serve" || cmd === "funnel") {
   const key = `${dns}:${port}`;
   const last = rest[rest.length - 1]!;
   if (last === "off") {
+    if (state.failOff) fail("off failed");
     if (!state.config.TCP?.[port]) fail(`error: no serve config for port ${port}`);
     delete state.config.TCP![port];
     delete state.config.Web?.[key];
