@@ -33,7 +33,7 @@ interface PushFile {
 }
 
 /** What a notification is about. */
-export type PushKind = "approval" | "finished" | "scheduled";
+export type PushKind = "approval" | "question" | "finished" | "scheduled";
 
 /** The decrypted payload the PWA's service worker receives. */
 export interface PushPayload {
@@ -45,6 +45,7 @@ export interface PushPayload {
 
 const BODY: Record<PushKind, string> = {
   approval: "Needs your approval",
+  question: "Has a question for you",
   finished: "Finished",
   scheduled: "Scheduled message sent",
 };
@@ -216,7 +217,7 @@ export class PushService {
     this.save();
   }
 
-  /** Same visibility as events: guests only for their session, approvals only at drive. */
+  /** Same visibility as events: guests only for their session, approvals only at drive, questions at chat. */
   private recipients(sessionId: string, kind: PushKind): StoredSubscription[] {
     this.prune();
     if (!this.data) return [];
@@ -224,7 +225,9 @@ export class PushService {
       if (s.holder.kind !== "invite") return true;
       const invite = this.opts.access.getInvite(s.holder.id);
       if (!invite || invite.sessionId !== sessionId) return false;
-      return kind !== "approval" || invite.level === "drive";
+      if (kind === "approval") return invite.level === "drive";
+      if (kind === "question") return invite.level !== "view";
+      return true;
     });
   }
 
@@ -258,7 +261,7 @@ export class PushService {
         headers: {
           Authorization: vapidAuthorization(sub.endpoint, data.vapid, this.subject()),
           TTL: "86400",
-          Urgency: kind === "approval" ? "high" : "normal",
+          Urgency: kind === "approval" || kind === "question" ? "high" : "normal",
           "Content-Encoding": "aes128gcm",
           "Content-Type": "application/octet-stream",
         },
@@ -294,6 +297,7 @@ export class PushService {
     };
     const offEvents = engine.onEvent((event: DaemonEvent) => {
       if (event.type === "permission.requested") send(event.sessionId, "approval");
+      else if (event.type === "ask.created") send(event.sessionId, "question");
       // The main conversation only, and not when someone pressed stop.
       else if (event.type === "turn.finished" && !event.subagentId && !event.stopped) send(event.sessionId, "finished");
     });

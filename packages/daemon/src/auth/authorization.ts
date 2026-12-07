@@ -110,6 +110,10 @@ export const METHOD_RULES = {
   "providers.cancelInstall": owner,
   "providers.authenticate": owner,
   "permission.respond": drive("permission"),
+  // Agents' questions: anyone who may chat in the session may answer them.
+  "ask.answer": chat("sessionId"),
+  "ask.dismiss": chat("sessionId"),
+  "ask.list": view("sessionId"),
   "macros.list": view("optional"),
   "files.search": chat("sessionId"),
   "approvals.set": owner,

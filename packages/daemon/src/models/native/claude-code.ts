@@ -568,7 +568,19 @@ class ClaudeCodeSession {
       return;
     }
     if (toolName === "AskUserQuestion") {
-      reply({ behavior: "deny", message: "TeaCode cannot show interactive question forms. Ask the user in your reply instead." });
+      // Shown as a teacode question card (the same as `tc ask`); the answers go back as Claude expects them.
+      const handler = this.permissions.questionHandler;
+      const result = handler
+        ? await handler(
+            { sessionId: turn.req.sessionId ?? "", subagentId: turn.req.subagentId, providerId: this.spec.id, input },
+            turn.req.signal,
+          ).catch((err: unknown) => ({ invalid: err instanceof Error ? err.message : String(err) }))
+        : null;
+      if (result && "answers" in result) reply({ behavior: "allow", updatedInput: { ...input, answers: result.answers } });
+      else if (result && "dismissed" in result) reply({ behavior: "deny", message: result.dismissed });
+      else if (result && "invalid" in result) reply({ behavior: "deny", message: `Invalid questions:\n${result.invalid}` });
+      else if (result && "aborted" in result) reply({ behavior: "deny", message: "The turn was stopped before the user answered." });
+      else reply({ behavior: "deny", message: "TeaCode cannot show interactive question forms. Ask the user in your reply instead." });
       return;
     }
     const card = claudeToolCard(toolName, input, turn.cwd);

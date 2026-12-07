@@ -1,7 +1,9 @@
 import { z } from "zod";
 import { PEER_SESSION_ID_RE, SAFE_ID_RE } from "./session-ref.ts";
+import { AskAnswersSchema, AskInfoSchema, AskNotesSchema, ASK_LIMITS } from "./asks.ts";
 
 export * from "./session-ref.ts";
+export * from "./asks.ts";
 
 // ---------------------------------------------------------------------------
 // Protocol version and daemon capabilities
@@ -446,6 +448,8 @@ export const SessionSummarySchema = z.object({
   agents: z.array(SessionAgentSummarySchema).optional(),
   /** Pending approval prompts waiting on the user in this session. */
   pendingApprovals: z.number().optional(),
+  /** Agents' questions (`tc ask`) waiting on the user in this session. */
+  pendingAsks: z.number().optional(),
   /** Queued scheduled messages waiting to send in this session. */
   scheduledCount: z.number().optional(),
   /** Whether the latest turn or subagent in this session ended in an error. */
@@ -675,6 +679,8 @@ export const SessionDetailSchema = SessionSummarySchema.extend({
   browsers: z.array(BrowserTabInfoSchema).default([]),
   /** Scheduled messages for the session (no subagentId) and each subagent with any. */
   schedules: z.array(ScheduleStateSchema).default([]),
+  /** Questions agents asked (`tc ask`), pending and resolved, the session's and its subagents'. */
+  asks: z.array(AskInfoSchema).optional(),
   hasInterruptedWork: z.boolean(),
 });
 export type SessionDetail = z.infer<typeof SessionDetailSchema>;
@@ -1295,6 +1301,23 @@ export const RpcMethods = {
     /** Chosen option; null cancels the request (the agent treats it as denied). */
     optionId: z.string().nullable(),
   }),
+  /** Answer an agent's question (chat guests and up). `answers` and `notes` are keyed by question text. */
+  "ask.answer": z.object({
+    sessionId: SessionRefSchema,
+    askId: z.string(),
+    answers: AskAnswersSchema,
+    notes: AskNotesSchema.optional(),
+  }),
+  /** Decline to answer; the agent is told, with `reason` if given. */
+  "ask.dismiss": z.object({
+    sessionId: SessionRefSchema,
+    askId: z.string(),
+    reason: z.string().max(ASK_LIMITS.text).optional(),
+  }),
+  /** Every ask of the session and its subagents. Result: AskInfo[]. */
+  "ask.list": z.object({
+    sessionId: SessionRefSchema,
+  }),
   "macros.list": z.object({
     /** A peer session (`@<deviceId>/<id>`) lists the macros and skills that device offers it. */
     sessionId: SessionRefSchema.optional(),
@@ -1526,6 +1549,9 @@ export const SESSION_REF_PARAMS = {
   "compaction.run": "sessionId",
   "macros.list": "sessionId",
   "skills.setEnabled": "sessionId",
+  "ask.answer": "sessionId",
+  "ask.dismiss": "sessionId",
+  "ask.list": "sessionId",
 } as const satisfies Partial<Record<RpcMethodName, "id" | "sessionId">>;
 export type SessionRefMethod = keyof typeof SESSION_REF_PARAMS;
 
@@ -1798,6 +1824,23 @@ export const DaemonEventSchema = z.discriminatedUnion("type", [
     sessionId: z.string(),
     requestId: z.string(),
     optionId: z.string().nullable(),
+  }),
+  /** An agent asked the user something (`tc ask`). */
+  z.object({
+    type: z.literal("ask.created"),
+    sessionId: z.string(),
+    ask: AskInfoSchema,
+  }),
+  /** An ask changed (dismissed). */
+  z.object({
+    type: z.literal("ask.updated"),
+    sessionId: z.string(),
+    ask: AskInfoSchema,
+  }),
+  z.object({
+    type: z.literal("ask.answered"),
+    sessionId: z.string(),
+    ask: AskInfoSchema,
   }),
   z.object({
     type: z.literal("tab.command"),

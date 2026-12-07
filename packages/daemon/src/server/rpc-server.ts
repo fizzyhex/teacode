@@ -649,6 +649,24 @@ export class DaemonRpcServer implements UiCommandRouter {
     }
   }
 
+  /** ask.answer / ask.dismiss / ask.list (see engine/asks.ts); `by` names who answered. */
+  private async askRpc(method: "ask.answer" | "ask.dismiss" | "ask.list", params: Record<string, unknown>, by?: string): Promise<unknown> {
+    const sessionId = params.sessionId as string;
+    if (!(await this.engine.store.loadMeta(sessionId).catch(() => null))) throw new Error(`Session ${sessionId} not found`);
+    if (method === "ask.list") return this.engine.asks.list(sessionId);
+    const askId = params.askId as string;
+    if (method === "ask.dismiss") {
+      return this.engine.asks.dismiss({ sessionId, askId, reason: params.reason as string | undefined, by });
+    }
+    return this.engine.asks.answer({
+      sessionId,
+      askId,
+      answers: params.answers as Record<string, string[]>,
+      notes: params.notes as Record<string, string> | undefined,
+      by,
+    });
+  }
+
   private inviteStillValid(inviteId: string): boolean {
     const invite = this.access.getInvite(inviteId);
     return Boolean(invite && !this.access.isExpired(invite));
@@ -1436,6 +1454,10 @@ export class DaemonRpcServer implements UiCommandRouter {
         return { ok: this.requireProviders().cancelInstall(params.providerId as string) };
       case "providers.authenticate":
         return this.requireProviders().authenticate(params.providerId as string, params.methodId as string);
+      case "ask.answer":
+      case "ask.dismiss":
+      case "ask.list":
+        return this.askRpc(method, params, principal?.name);
       case "permission.respond":
         return {
           ok: this.engine.registry.permissions.respond(

@@ -3,6 +3,26 @@ import type { DaemonEvent, PermissionOption, PermissionRequest } from "@teacode/
 
 export type PermissionAsk = Omit<PermissionRequest, "requestId" | "createdAt">;
 
+/** A vendor agent's question tool call, e.g. Claude's AskUserQuestion input. */
+export interface VendorQuestion {
+  sessionId: string;
+  subagentId?: string;
+  providerId: string;
+  /** The tool's raw input (`{ questions: [...] }`). */
+  input: unknown;
+}
+
+/**
+ * Shows the questions and resolves with the result once the user answers or
+ * dismisses: `answers` keyed by question text (several picks joined with ", "),
+ * or null when dismissed. Throws when the input isn't a valid question set;
+ * resolves `{ aborted: true }` when `signal` aborts first.
+ */
+export type VendorQuestionHandler = (
+  question: VendorQuestion,
+  signal?: AbortSignal,
+) => Promise<{ answers: Record<string, string> } | { dismissed: string } | { aborted: true }>;
+
 interface Waiter {
   request: PermissionRequest;
   resolve: (optionId: string | null) => void;
@@ -118,6 +138,13 @@ export class PermissionBroker {
       waiter.resolve(null);
     }
   }
+
+  /**
+   * Where vendor agents' own question tools (Claude's AskUserQuestion) go:
+   * the engine shows them as `tc ask` cards. Null (tests, no engine): such
+   * tools are refused and the agent asks in its reply instead.
+   */
+  questionHandler: VendorQuestionHandler | null = null;
 
   private rememberKey(ask: PermissionAsk): string | null {
     if (!ask.kind) return null;

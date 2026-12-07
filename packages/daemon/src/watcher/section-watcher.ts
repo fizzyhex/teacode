@@ -2,7 +2,7 @@ import chokidar, { type FSWatcher } from "chokidar";
 import { readFile, stat } from "node:fs/promises";
 import { basename, dirname, relative, sep } from "node:path";
 import type { ChatSection } from "@teacode/protocol";
-import { getSessionChatDir, toDisplayPath, type StoragePaths } from "../storage/paths.ts";
+import { getSessionChatDir, isAskFileName, toDisplayPath, type StoragePaths } from "../storage/paths.ts";
 
 export type SectionChangeCallback = (sessionId: string, section: ChatSection) => void;
 
@@ -34,7 +34,7 @@ export class SectionWatcher {
     });
 
     const handleFile = (filePath: string) => {
-      if (!filePath.endsWith(".md")) return;
+      if (!filePath.endsWith(".md") || isAskFileName(basename(filePath))) return;
       // Sections live at the top level or in a `sub-*` folder; anything else
       // (the user's `notes/`, say) is not a response.
       const parent = relative(dir, dirname(filePath));

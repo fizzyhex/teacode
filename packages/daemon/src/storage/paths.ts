@@ -8,6 +8,11 @@ export interface StoragePaths {
 
 const RESPONSE_FILE_RE = /^response-\d+\.md$/i;
 
+/** An agent's question file (`ask-<id>.md`, see engine/asks.ts): kept beside the responses but not one. */
+export function isAskFileName(name: string): boolean {
+  return /^ask-[a-z0-9]+\.md$/.test(name);
+}
+
 function isPathInside(childPath: string, parentPath: string): boolean {
   const normChild = resolve(childPath);
   const normParent = resolve(parentPath);
@@ -135,7 +140,8 @@ export function resolveSessionSectionFile(
   const full = resolve(absolute);
   if (!isPathInside(full, sessionDir)) return null;
   const parts = relative(resolve(sessionDir), full).split(sep);
-  if (!parts[parts.length - 1]!.toLowerCase().endsWith(".md")) return null;
+  const name = parts[parts.length - 1]!;
+  if (!name.toLowerCase().endsWith(".md") || isAskFileName(name)) return null;
   if (parts.length === 1) return full;
   if (parts.length === 2 && parts[0]!.startsWith("sub-") && isSafeId(parts[0]!.slice(4))) return full;
   return null;

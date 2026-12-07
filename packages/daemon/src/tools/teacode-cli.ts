@@ -1,7 +1,8 @@
 #!/usr/bin/env bun
 import { access } from "node:fs/promises";
 import { basename } from "node:path";
-import { BROWSER_HELP, DELEGATE_HELP, MCP_HELP, SKILL_HELP, SWITCH_HELP, TAB_HELP } from "../context/system-prompt.ts";
+import { parseAskQuestions } from "@teacode/protocol";
+import { ASK_HELP, BROWSER_HELP, DELEGATE_HELP, MCP_HELP, SKILL_HELP, SWITCH_HELP, TAB_HELP } from "../context/system-prompt.ts";
 import {
   executeEditFile,
   executeReadFile,
@@ -48,6 +49,8 @@ Tools:
       Create or overwrite a file (auto-creates parent dirs). Reads stdin if -c omitted.
   user_send [message]
       Send a markdown message to the user (accepts positional text or stdin).
+  ask ['<json>'] [--background] | --wait <id> | --status <id>
+      Ask the user 1-4 multiple-choice questions in a card (tc ask --help).
   notify [message]
       Trigger/wake the agent with a message (accepts positional text or stdin).
   delegate [--type <default|researcher|licensing>] [--model <id>] [--effort <level>] [--title <title>] [prompt]
@@ -91,6 +94,7 @@ Reads content from stdin when -c/--content is not provided:
 Send a markdown message to the user. Reads stdin if no positional message is given.`,
   notify: `Usage: teacode notify [message]
 Wake/trigger the agent with a <note> message. Reads stdin if no positional message is given.`,
+  ask: ASK_HELP,
   delegate: DELEGATE_HELP,
   // Not in the main help on purpose: agents learn of it from the notes that carry tickets.
   switch: SWITCH_HELP,
@@ -493,6 +497,101 @@ async function cmdDelegate(args: string[]): Promise<void> {
     process.exit(1);
   }
   console.log(content);
+}
+
+/** Poll window per `/api/ask/wait` call; the daemon holds each one at most this long. */
+const ASK_POLL_MS = 8_000;
+
+async function cmdAsk(args: string[]): Promise<void> {
+  if (args.includes("--help") || args.includes("-h")) {
+    console.log(TOOL_HELP.ask);
+    return;
+  }
+  let background = false;
+  let file: string | undefined;
+  let waitId: string | undefined;
+  let statusId: string | undefined;
+  const positional: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--background" || a === "-b") background = true;
+    else if (a === "--file" || a === "-f") file = args[++i];
+    else if (a.startsWith("--file=")) file = a.slice("--file=".length);
+    else if (a === "--wait") waitId = args[++i];
+    else if (a.startsWith("--wait=")) waitId = a.slice("--wait=".length);
+    else if (a === "--status") statusId = args[++i];
+    else if (a.startsWith("--status=")) statusId = a.slice("--status=".length);
+    else positional.push(a);
+  }
+  if (!DAEMON_HTTP || !SESSION_ID) {
+    throw new Error("teacode ask requires an active teacode session (TEACODE_DAEMON_HTTP / TEACODE_SESSION_ID not set).");
+  }
+  if (statusId) {
+    const res = await askCall("/api/ask/status", { askId: statusId });
+    console.log(res.status === "pending" ? `ask-${normalizeId(statusId)} is still waiting for the user.` : String(res.text ?? ""));
+    return;
+  }
+  if (waitId) {
+    console.log(await waitForAsk(waitId));
+    return;
+  }
+
+  let raw = positional.join(" ").trim();
+  if (file) raw = await Bun.file(file).text();
+  else if (!raw) raw = ((await readStdinIfPiped()) ?? "").trim();
+  if (!raw) throw new Error(`Missing questions JSON.\n\n${TOOL_HELP.ask}`);
+  const parsed = parseAskQuestions(raw);
+  if (!parsed.ok) {
+    console.error(`tc ask: invalid questions\n${parsed.errors.map((e) => `- ${e}`).join("\n")}\nSee tc ask --help.`);
+    process.exit(2);
+  }
+  const created = await askCall("/api/ask", { questions: parsed.questions, background });
+  const id = String(created.id);
+  if (background) {
+    console.log(
+      `ask-${id} is waiting for the user; keep working. A note will say when the answers are ready.\n` +
+        `Answers file: ${String(created.path)}\nBlock for them: tc ask --wait ${id}`,
+    );
+    return;
+  }
+  console.log(await waitForAsk(id));
+}
+
+function normalizeId(raw: string): string {
+  return raw.trim().replace(/^ask-/i, "").toLowerCase();
+}
+
+async function askCall(endpoint: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const res = await fetch(`${DAEMON_HTTP}${endpoint}`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      ...(DAEMON_TOKEN ? { authorization: `Bearer ${DAEMON_TOKEN}` } : {}),
+    },
+    body: JSON.stringify({ sessionId: SESSION_ID, subagentId: SUBAGENT_ID || undefined, ...body }),
+  });
+  const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) {
+    console.error(`tc ask: ${typeof json.error === "string" ? json.error : `daemon error ${res.status}`}`);
+    process.exit(res.status === 400 ? 2 : 1);
+  }
+  return json;
+}
+
+/** Long-poll until the ask is answered or dismissed; the result text the daemon formats. */
+async function waitForAsk(rawId: string): Promise<string> {
+  const askId = normalizeId(rawId);
+  for (;;) {
+    let res: Record<string, unknown>;
+    try {
+      res = await askCall("/api/ask/wait", { askId, timeoutMs: ASK_POLL_MS });
+    } catch {
+      // The daemon restarting: the ask is on disk, so keep asking.
+      await new Promise((r) => setTimeout(r, 2_000));
+      continue;
+    }
+    if (res.status !== "pending") return String(res.text ?? "");
+  }
 }
 
 async function cmdSwitch(args: string[]): Promise<void> {
@@ -1129,6 +1228,9 @@ async function main(): Promise<void> {
       break;
     case "notify":
       await cmdNotify(rest);
+      break;
+    case "ask":
+      await cmdAsk(rest);
       break;
     case "delegate":
       await cmdDelegate(rest);

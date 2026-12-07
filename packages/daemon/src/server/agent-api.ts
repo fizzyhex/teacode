@@ -1,4 +1,6 @@
+import { parseAskQuestions, type AskInfo } from "@teacode/protocol";
 import type { SessionEngine } from "../engine/session-engine.ts";
+import { formatAskResult, normalizeAskId } from "../engine/asks.ts";
 import { isSafeId, resolveCwd } from "../storage/paths.ts";
 
 /**
@@ -173,8 +175,50 @@ export async function handleAgentApi(
     });
     return Response.json(result);
   }
+  if (pathname === "/api/ask" || pathname.startsWith("/api/ask/")) return handleAskApi(engine, pathname, body);
   if (pathname.startsWith("/api/mcp/")) return handleMcpApi(engine, pathname, body);
   return Response.json({ error: `Unknown API route: ${pathname}` }, { status: 404 });
+}
+
+/** Longest a `/api/ask/wait` long-poll is held (the CLI polls again until there's an answer). */
+const ASK_POLL_MAX_MS = 8_000;
+
+/**
+ * `tc ask`:
+ *  - /api/ask:        { questions, background? } -> { id, path, displayPath } (400 with `error` lines if invalid)
+ *  - /api/ask/wait:   { askId, timeoutMs? } -> { status, text, ask } once resolved or after the poll window
+ *  - /api/ask/status: { askId } -> { status, text, ask }
+ */
+async function handleAskApi(engine: SessionEngine, pathname: string, body: Record<string, unknown>): Promise<Response> {
+  const sessionId = String(body.sessionId ?? "");
+  const meta = sessionId ? await engine.store.loadMeta(sessionId).catch(() => null) : null;
+  if (!meta) return Response.json({ error: `Session ${sessionId} not found` }, { status: 404 });
+  const subagentId = typeof body.subagentId === "string" && body.subagentId ? body.subagentId : undefined;
+  if (pathname === "/api/ask") {
+    const parsed = parseAskQuestions(body.questions);
+    if (!parsed.ok) return Response.json({ error: parsed.errors.join("\n") }, { status: 400 });
+    const ask = await engine.asks.create({
+      sessionId,
+      subagentId,
+      questions: parsed.questions,
+      background: body.background === true,
+      agent: engine.askingAgentLabel(sessionId, subagentId),
+    });
+    return Response.json({ ok: true, id: ask.id, path: engine.asks.absolutePath(ask), displayPath: ask.path });
+  }
+  const askId = normalizeAskId(String(body.askId ?? ""));
+  if (!/^[a-z0-9]{4,16}$/.test(askId)) return Response.json({ error: "Invalid ask id." }, { status: 400 });
+  let ask: AskInfo | null;
+  if (pathname === "/api/ask/wait") {
+    const timeoutMs = Math.min(ASK_POLL_MAX_MS, Math.max(0, Number(body.timeoutMs ?? ASK_POLL_MAX_MS) || 0));
+    ask = await engine.asks.wait(sessionId, askId, timeoutMs);
+  } else if (pathname === "/api/ask/status") {
+    ask = await engine.asks.get(sessionId, askId);
+  } else {
+    return Response.json({ error: `Unknown API route: ${pathname}` }, { status: 404 });
+  }
+  if (!ask) return Response.json({ error: `No question ask-${askId} in this session.` }, { status: 404 });
+  return Response.json({ ok: true, status: ask.status, text: formatAskResult(ask), path: engine.asks.absolutePath(ask), ask });
 }
 
 /**

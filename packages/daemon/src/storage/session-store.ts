@@ -25,6 +25,7 @@ import {
   getDefaultStoragePaths,
   getSessionChatDir,
   getSessionTmpDir,
+  isAskFileName,
   isSafeId,
   isSessionResponseFile,
   toDisplayPath,
@@ -777,7 +778,7 @@ export class SessionStore {
         const fullPath = join(targetDir, ent.name);
         if (ent.isDirectory() && ent.name.startsWith("sub-") && !subagentId) {
           await readDirSections(fullPath, ent.name.slice(4));
-        } else if (ent.isFile() && ent.name.endsWith(".md")) {
+        } else if (ent.isFile() && ent.name.endsWith(".md") && !isAskFileName(ent.name)) {
           const content = await readFile(fullPath, "utf8").catch(() => "");
           const info = await stat(fullPath).catch(() => null);
           const displayPath = toDisplayPath(this.paths, fullPath);
