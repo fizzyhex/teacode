@@ -1,5 +1,5 @@
 import { Fragment } from "preact";
-import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   activeMacroQuery,
   activeMentionQueryForModels,
@@ -10,9 +10,10 @@ import {
   filterSlashCommands,
   formatContextWindow,
   insertToken,
+  leadingMentionsFromText,
+  leadingMentionTokens,
   mentionFor,
   mentionsFromText,
-  mentionTokens,
   modelForMention,
   nextMentionLabel,
   presentFiles,
@@ -28,6 +29,20 @@ import {
   type ReasoningLevel,
   type SlashCommand,
 } from "../lib/composer.ts";
+import { tokenizeUserText } from "../lib/chips.ts";
+import {
+  applyEditToText,
+  backspaceEdit,
+  chipRangesFromParts,
+  indentEdit,
+  inFence,
+  mdShortcut,
+  mirrorLines,
+  moveLinesEdit,
+  newlineEdit,
+  shortcutEdit,
+  type Edit,
+} from "../lib/composer-md.ts";
 import type {
   FileRef,
   FileSearchHit,
@@ -54,10 +69,12 @@ import {
   showToast,
   stopCurrentTurn,
 } from "../state/store.ts";
+import { ComposerMirror } from "./ComposerMirror.tsx";
 import { Icon } from "./Icon.tsx";
 import { ModelSheet } from "./ModelSheet.tsx";
 import { ProviderLogo } from "./ProviderLogo.tsx";
 import { ScheduleModal } from "./ScheduleModal.tsx";
+import { SendButton } from "./SendButton.tsx";
 import { useDismiss } from "./useDismiss.ts";
 
 interface PendingAttachment {
@@ -139,6 +156,7 @@ export function Composer() {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const mirrorRef = useRef<HTMLDivElement | null>(null);
   const plusRef = useRef<HTMLDivElement | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const pickerListRef = useRef<HTMLDivElement | null>(null);
@@ -148,6 +166,23 @@ export function Composer() {
 
   const allModels = models.value;
   const sessionCwd = activeSession.value?.cwd;
+  const macroList = macros.value;
+
+  // Chips (`@agent`, `@file`, `$macro`, `[image #1]`) and live markdown, drawn
+  // behind the textarea by the mirror.
+  const chips = useMemo(
+    () =>
+      chipRangesFromParts(
+        tokenizeUserText(draft, {
+          aliases: uniqueAliases(usableModels(allModels)),
+          files: fileRefs,
+          macroNames: macroList.flatMap((m) => [m.name, ...m.aliases]),
+          mediaNames: attachments.map((a) => a.name),
+        }),
+      ),
+    [draft, allModels, fileRefs, macroList, attachments],
+  );
+  const mirror = useMemo(() => mirrorLines(draft, chips), [draft, chips]);
 
   // What the caret is in the middle of typing: `/…` (at start), `@…`, or `$…`.
   const slashQ = activeSlashQuery(draft, cursor);
@@ -244,6 +279,16 @@ export function Composer() {
     }
   }, [highlighted, pickerOpen]);
 
+  /** Keeps the mirror on the textarea's scroll position and text width (a scrollbar narrows it). */
+  const syncMirror = () => {
+    const el = textareaRef.current;
+    const m = mirrorRef.current;
+    if (!el || !m) return;
+    m.style.right = `${el.offsetWidth - el.clientWidth}px`;
+    m.style.height = `${el.clientHeight}px`;
+    m.scrollTop = el.scrollTop;
+  };
+
   // Grow with the text up to the CSS max-height, then scroll; shrink back after sending.
   useLayoutEffect(() => {
     const el = textareaRef.current;
@@ -255,7 +300,20 @@ export function Composer() {
       el.setSelectionRange(pendingCaret.current, pendingCaret.current);
       pendingCaret.current = null;
     }
+    syncMirror();
   }, [draft]);
+
+  // Newlines and Backspace arrive as `beforeinput` from hardware and touch
+  // keyboards alike (Android often sends no usable keydown for either).
+  const beforeInputRef = useRef<(e: InputEvent) => void>(() => {});
+  const canChatNow = canChat.value;
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    const onBeforeInput = (e: InputEvent) => beforeInputRef.current(e);
+    el.addEventListener("beforeinput", onBeforeInput);
+    return () => el.removeEventListener("beforeinput", onBeforeInput);
+  }, [canChatNow]);
 
   if (!canChat.value) {
     return (
@@ -269,11 +327,12 @@ export function Composer() {
   const busy = isCurrentTurnActive.value;
   const canSend = (draft.trim().length > 0 || attachments.length > 0) && !sending;
 
-  // The model chip: the first `@agent` in the text, else the chip's pick, else the session's agent.
-  const textMentions = mentionsFromText(draft, allModels, overrides);
+  // The model chip: the first `@agent` the message starts with (an `@agent` further in is only
+  // named, the current agent still answers), else the chip's pick, else the session's agent.
+  const leadingMentions = leadingMentionsFromText(draft, allModels, overrides);
   const fallback = usableModels(allModels)[0];
   const target: Mention | null =
-    textMentions[0] ?? choice ?? sessionAgent.value ?? (fallback ? mentionFor(fallback) : null);
+    leadingMentions[0] ?? choice ?? sessionAgent.value ?? (fallback ? mentionFor(fallback) : null);
   const targetModel = modelForMention(allModels, target);
   const targetReasoning = targetModel?.supportsReasoning
     ? clampReasoning(targetModel, target?.reasoning)
@@ -283,6 +342,48 @@ export function Composer() {
   const syncCaret = () => {
     const el = textareaRef.current;
     if (el) setCursor(el.selectionStart ?? el.value.length);
+  };
+
+  /**
+   * Applies a markdown edit as the browser's own text insertion, so it is one
+   * step on the textarea's undo stack and fires the usual `input` event.
+   */
+  const applyEdit = (edit: Edit) => {
+    const el = textareaRef.current;
+    if (!el) return;
+    const expected = applyEditToText(el.value, edit);
+    el.focus();
+    el.setSelectionRange(edit.start, edit.end);
+    let ok = edit.start === edit.end && !edit.text;
+    if (!ok) {
+      try {
+        ok = document.execCommand(edit.text ? "insertText" : "delete", false, edit.text);
+      } catch {
+        ok = false;
+      }
+    }
+    if (!ok || el.value !== expected) {
+      el.value = expected;
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    el.setSelectionRange(edit.selStart, edit.selEnd);
+    setCursor(edit.selEnd);
+  };
+
+  beforeInputRef.current = (e: InputEvent) => {
+    const el = textareaRef.current;
+    if (!el || e.isComposing || !e.cancelable) return;
+    const s = el.selectionStart ?? 0;
+    const end = el.selectionEnd ?? s;
+    let edit: Edit | null = null;
+    if (e.inputType === "insertLineBreak" || e.inputType === "insertParagraph") {
+      edit = newlineEdit(el.value, s, end);
+    } else if (e.inputType === "deleteContentBackward") {
+      edit = backspaceEdit(el.value, s, end);
+    }
+    if (!edit) return;
+    e.preventDefault();
+    applyEdit(edit);
   };
 
   const setDraftAndCaret = (text: string, caret: number) => {
@@ -338,7 +439,7 @@ export function Composer() {
 
   const pickModel = (model: ModelInfo, reasoning: ReasoningLevel | undefined, close: boolean) => {
     const mention = mentionFor(model, reasoning);
-    const first = mentionTokens(draft, uniqueAliases(usableModels(allModels)))[0];
+    const first = leadingMentionTokens(draft, uniqueAliases(usableModels(allModels)))[0];
     if (first) {
       // The text already names an agent: change who that is (preserving any ` #N` suffix).
       const base = baseAlias(first.alias);
@@ -367,8 +468,16 @@ export function Composer() {
       originalFilename: a.originalFilename,
     }));
 
+  // Leading mentions answer (the chip's pick yields to them); otherwise the chip's pick answers
+  // and any `@agent` typed further in is only named.
+  const outgoingMentions = (text: string): Mention[] => {
+    const typed = mentionsFromText(text, allModels, overrides);
+    if (leadingMentionsFromText(text, allModels, overrides).length > 0 || !choice) return typed;
+    return [choice, ...typed.filter((m) => m.agent.toLowerCase() !== choice.agent.toLowerCase())];
+  };
+
   const outgoing = (text: string) => ({
-    mentions: textMentions.length > 0 ? mentionsFromText(text, allModels, overrides) : choice ? [choice] : [],
+    mentions: outgoingMentions(text),
     files: presentFiles(text, fileRefs),
   });
 
@@ -386,12 +495,12 @@ export function Composer() {
     setExpandedModelKey(null);
   };
 
-  const handleSend = async () => {
+  const handleSend = async (opts: { noFollowUp?: boolean } = {}) => {
     if (!canSend) return;
     setSending(true);
     try {
       const text = draft.trim();
-      await sendChatMessage({ text, attachments: toAttachmentInputs(), ...outgoing(text) });
+      await sendChatMessage({ text, attachments: toAttachmentInputs(), ...outgoing(text), ...opts });
       clearComposer();
     } catch {
       // The store already said what went wrong; keep the draft.
@@ -409,8 +518,8 @@ export function Composer() {
       ...outgoing(text),
       schedule: trigger,
     });
+    // The scheduled tray above the composer shows it: no toast to say so again.
     clearComposer();
-    showToast("Message scheduled.");
   };
 
   const handleFilesSelected = async (e: Event) => {
@@ -456,7 +565,21 @@ export function Composer() {
   };
 
   const handleKeyDown = (e: KeyboardEvent) => {
-    if (pickerOpen && !e.isComposing) {
+    if (e.isComposing) return;
+    const el = e.currentTarget as HTMLTextAreaElement;
+    const selStart = el.selectionStart ?? 0;
+    const selEnd = el.selectionEnd ?? selStart;
+    // Markdown shortcuts own their keys while the composer has focus, ahead of
+    // the browser's (Ctrl+B, Ctrl+K, …) and anything listening further up.
+    const shortcut = mdShortcut(e);
+    if (shortcut) {
+      e.preventDefault();
+      e.stopPropagation();
+      const edit = shortcutEdit(shortcut, el.value, selStart, selEnd, chips);
+      if (edit) applyEdit(edit);
+      return;
+    }
+    if (pickerOpen) {
       if (e.key === "Escape") {
         e.preventDefault();
         setDismissedAt(active?.start ?? null);
@@ -477,10 +600,28 @@ export function Composer() {
         }
       }
     }
-    // Keyboards: Enter sends, Shift+Enter is a new line. Touch keyboards: Return is a new line.
-    if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !isCoarsePointer()) {
+    // Keyboards: Enter sends, Shift+Enter is a new line; in a code block Enter
+    // is a new line too. Touch keyboards: Return is a new line. New lines
+    // continue lists (see beforeinput).
+    if (e.key === "Enter" && !e.shiftKey && !isCoarsePointer() && !inFence(el.value, selStart)) {
       e.preventDefault();
       void handleSend();
+      return;
+    }
+    if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const edit = indentEdit(el.value, selStart, selEnd, e.shiftKey);
+      if (edit) {
+        e.preventDefault();
+        applyEdit(edit);
+      }
+      return;
+    }
+    if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+      const edit = moveLinesEdit(el.value, selStart, selEnd, e.key === "ArrowUp");
+      if (edit) {
+        e.preventDefault();
+        applyEdit(edit);
+      }
     }
   };
 
@@ -733,32 +874,36 @@ export function Composer() {
           </div>
         )}
 
-        <textarea
-          ref={textareaRef}
-          class="composer-input"
-          rows={1}
-          value={draft}
-          onInput={(e) => {
-            const el = e.target as HTMLTextAreaElement;
-            setDraft(el.value);
-            setCursor(el.selectionStart ?? el.value.length);
-            if (
-              dismissedAt !== null &&
-              !el.value.startsWith("/") &&
-              !el.value.includes("@") &&
-              !el.value.includes("$")
-            ) {
-              setDismissedAt(null);
-            }
-          }}
-          onKeyDown={handleKeyDown}
-          onKeyUp={syncCaret}
-          onClick={syncCaret}
-          onSelect={syncCaret}
-          placeholder={busy ? "Steer the agent…" : "Message…"}
-          aria-label="Message"
-          enterkeyhint={isCoarsePointer() ? "enter" : "send"}
-        />
+        <div class="composer-field">
+          <ComposerMirror lines={mirror} mirrorRef={mirrorRef} />
+          <textarea
+            ref={textareaRef}
+            class="composer-input"
+            rows={1}
+            value={draft}
+            onInput={(e) => {
+              const el = e.target as HTMLTextAreaElement;
+              setDraft(el.value);
+              setCursor(el.selectionStart ?? el.value.length);
+              if (
+                dismissedAt !== null &&
+                !el.value.startsWith("/") &&
+                !el.value.includes("@") &&
+                !el.value.includes("$")
+              ) {
+                setDismissedAt(null);
+              }
+            }}
+            onKeyDown={handleKeyDown}
+            onKeyUp={syncCaret}
+            onClick={syncCaret}
+            onSelect={syncCaret}
+            onScroll={syncMirror}
+            placeholder={busy ? "Steer the agent…" : "Message…"}
+            aria-label="Message"
+            enterkeyhint={isCoarsePointer() ? "enter" : "send"}
+          />
+        </div>
 
         <div class="composer-toolbar">
           <div class="composer-plus-wrap" ref={plusRef}>
@@ -805,7 +950,7 @@ export function Composer() {
           {chipName && usableModels(allModels).length > 0 && (
             <button
               type="button"
-              class={textMentions.length > 0 || choice ? "model-chip model-chip-set" : "model-chip"}
+              class={leadingMentions.length > 0 || choice ? "model-chip model-chip-set" : "model-chip"}
               onClick={() => setModelSheetOpen(true)}
               aria-label={`Model: ${chipName}. Change`}
             >
@@ -832,16 +977,12 @@ export function Composer() {
                 <Icon name="stop-fill" />
               </button>
             )}
-            <button
-              type="button"
-              class="btn-circle btn-circle-send"
+            <SendButton
               disabled={!canSend}
-              onClick={() => void handleSend()}
-              title={busy ? "Send steer" : "Send message"}
-              aria-label={busy ? "Send steer" : "Send message"}
-            >
-              <Icon name="paper-plane-right-fill" />
-            </button>
+              busy={busy}
+              onSend={() => void handleSend()}
+              onSendWithoutFollowUp={() => void handleSend({ noFollowUp: true })}
+            />
           </div>
         </div>
       </div>

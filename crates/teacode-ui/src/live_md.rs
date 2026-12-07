@@ -711,6 +711,89 @@ fn parse_link(src: &str, from: usize, end: usize) -> Option<(usize, usize)> {
 }
 
 // ---------------------------------------------------------------------------
+// Whole-buffer styling, markup always shown (the chat composer)
+// ---------------------------------------------------------------------------
+
+/// How a whole line is drawn, beyond its inline spans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineClass {
+    Heading,
+    Quote,
+    /// A ticked task.
+    Done,
+    /// Inside a fenced code block, fences included.
+    Code,
+}
+
+/// `text` styled as if every line were being edited: what is drawn is the
+/// source itself, so offsets need no mapping. Ranges are absolute.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SourceStyle {
+    /// Inline style flags (`MARKER` for markup, drawn dim).
+    pub spans: Vec<(Range<usize>, u8)>,
+    /// Lines (newline excluded) with a whole-line look.
+    pub lines: Vec<(Range<usize>, LineClass)>,
+    /// Each fenced code block, first line start to last line end.
+    pub blocks: Vec<Range<usize>>,
+}
+
+impl SourceStyle {
+    /// The class of the line containing byte `ix`, if it has one.
+    pub fn class_at(&self, ix: usize) -> Option<LineClass> {
+        self.lines.iter().find(|(r, _)| r.start <= ix && ix < r.end).map(|(_, c)| *c)
+    }
+
+    /// The inline flags covering `r`.
+    pub fn flags_for(&self, r: &Range<usize>) -> u8 {
+        self.spans.iter().filter(|(s, _)| s.start <= r.start && r.end <= s.end).fold(0, |a, (_, f)| a | f)
+    }
+}
+
+pub fn style_source(text: &str) -> SourceStyle {
+    fn plain(_: &str, _: &str, _: bool) -> (String, String) {
+        (String::new(), String::new())
+    }
+    let lines = line_ranges(text);
+    let mut out = SourceStyle::default();
+    for seg in segments(text, &lines) {
+        match seg.kind {
+            SegKind::Fence { closed, .. } => {
+                let first = seg.lines.start;
+                let last = seg.lines.end - 1;
+                out.blocks.push(lines[first].start..lines[last].end);
+                for i in seg.lines.clone() {
+                    let r = lines[i].clone();
+                    out.lines.push((r.clone(), LineClass::Code));
+                    let fence = i == first || (closed && i == last);
+                    if fence && !r.is_empty() {
+                        out.spans.push((r, MARKER));
+                    }
+                }
+            }
+            // SVG and image lines stay text in a message: style them as lines.
+            _ => {
+                for i in seg.lines.clone() {
+                    let r = lines[i].clone();
+                    let prev_blank = i == 0 || text[lines[i - 1].clone()].trim().is_empty();
+                    let s = style_line(&text[r.clone()], true, prev_blank, &plain);
+                    let class = match s.kind {
+                        LineKind::Heading(_) => Some(LineClass::Heading),
+                        LineKind::Quote => Some(LineClass::Quote),
+                        LineKind::Task(true) => Some(LineClass::Done),
+                        _ => None,
+                    };
+                    if let Some(c) = class {
+                        out.lines.push((r.clone(), c));
+                    }
+                    out.spans.extend(s.spans.into_iter().map(|(d, f)| (r.start + d.start..r.start + d.end, f)));
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Editing helpers
 // ---------------------------------------------------------------------------
 
@@ -874,7 +957,7 @@ mod tests {
         assert_eq!(t.checkbox, Some(0..3));
         assert!(t.display.ends_with("ship it"));
 
-        let deco = |label: &str, target: &str, _: bool| {
+        let deco = |_label: &str, target: &str, _: bool| {
             if target.contains('{') { ("✦ ".to_string(), " ▾".to_string()) } else { (String::new(), String::new()) }
         };
         let l = style_line("Try [Tune](Set {a|*b} to {@range(0,100)}%.) now", false, true, &deco);
@@ -904,6 +987,37 @@ mod tests {
         let t = render("| a | b |", false);
         assert_eq!(t.display, "| a | b |");
         assert_eq!(t.spans.iter().filter(|(_, f)| *f == MARKER).count(), 3);
+    }
+
+    #[test]
+    fn source_style_shows_markup_dimmed() {
+        let t = "# Plan\nSome **bold**, *it*, `code`, ~~x~~ and [link](https://a.b)\n- item\n> quote\n- [x] done\n```rust\nfn a() {}\n```\nafter";
+        let s = style_source(t);
+        let span = |needle: &str| {
+            let at = t.find(needle).unwrap();
+            s.flags_for(&(at..at + needle.len()))
+        };
+        assert_eq!(span("# "), MARKER);
+        assert_eq!(span("bold"), BOLD);
+        assert_eq!(span("**"), MARKER);
+        assert_eq!(span("it"), ITALIC);
+        assert_eq!(span("code"), CODE);
+        assert_eq!(span("~~"), MARKER);
+        assert_eq!(span("link"), LINK);
+        assert_eq!(span("](https://a.b)"), MARKER);
+        assert_eq!(span("- "), MARKER);
+        assert_eq!(s.class_at(0), Some(LineClass::Heading));
+        assert_eq!(s.class_at(t.find("> quote").unwrap()), Some(LineClass::Quote));
+        assert_eq!(s.class_at(t.find("- [x]").unwrap()), Some(LineClass::Done));
+        // The fence: dim delimiters, plain body, one block.
+        let open = t.find("```rust").unwrap();
+        assert_eq!(span("```rust"), MARKER);
+        assert_eq!(span("fn a() {}"), 0);
+        assert_eq!(s.class_at(t.find("fn a").unwrap()), Some(LineClass::Code));
+        assert_eq!(s.blocks, vec![open..t.find("\nafter").unwrap()]);
+        assert_eq!(s.class_at(t.len()), None);
+        // Inline markup inside the fence is not styled.
+        assert!(style_source("```\n**no**\n").spans.iter().all(|(_, f)| *f == MARKER));
     }
 
     #[test]

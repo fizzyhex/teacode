@@ -1,9 +1,10 @@
-import { closeSync, existsSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Principal } from "@teacode/protocol";
 import { fileLinkPath, fileRefId, isAbsoluteFilePath, referencedFilePaths } from "@teacode/protocol/file-links";
+import { hardLinkNames } from "./hard-links.ts";
 import { getSessionChatDir, getSessionTmpDir, isSafeId, resolveCwd, type StoragePaths } from "../storage/paths.ts";
 
 /** The phone app's Content-Security-Policy: same origin only, no inline code. */
@@ -338,7 +339,41 @@ const INLINE_FILE_TYPES: Record<string, string> = {
 };
 
 /** Not handed to share-link guests, even when an agent links to them: keys, credentials, secrets. */
-const SECRET_SEGMENT = /^(?:\.ssh|\.gnupg|\.aws|\.azure|\.kube|\.docker|\.password-store|\.netrc|\.npmrc|\.pypirc|\.git-credentials|\.env(?:\..*)?|id_[a-z0-9]+(?:\.pub)?|known_hosts|authorized_keys|credentials(?:\.json)?|.*\.(?:pem|key|p12|pfx|kdbx|keystore|jks))$/i;
+const SECRET_SEGMENT =
+  /^(?:\.ssh|\.gnupg|\.aws|\.azure|\.kube|\.docker|\.password-store|\.netrc|\.npmrc|\.pypirc|\.git-credentials|\.envrc|\.dev\.vars|\.env(?:\..*)?|secrets(?:\..*)?|id_[a-z0-9]+(?:\.pub)?|known_hosts|authorized_keys|credentials(?:\.json)?|.*\.tfstate(?:\.backup)?|.*\.(?:pem|key|p12|pfx|kdbx|keystore|jks))$/i;
+
+/** Windows device names, which name a device in any folder and with any extension. */
+const DEVICE_NAME = /^(?:con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b9\u00b2\u00b3]|conin\$|conout\$)(?:\..*)?$/i;
+
+/**
+ * Whether a path names something a share-link guest never gets. Each name is
+ * checked the way Windows reads it (trailing dots and spaces dropped, so
+ * `id_rsa.` is `id_rsa`); a `:` past the drive letter (an NTFS stream such as
+ * `.env::$DATA`) or a device name is refused outright. With `canonical` (a
+ * path whose long names the filesystem has filled in) any name still shaped
+ * like a short 8.3 name (`ENV~1`, `CREDEN~1.JSO`) is refused too: its long
+ * name may be a secret.
+ */
+function guestDeniedName(path: string, canonical = false): boolean {
+  const segs = path.replace(/^[A-Za-z]:/, "").split(/[\\/]/).filter(Boolean);
+  for (let i = 0; i < segs.length; i++) {
+    const raw = segs[i]!;
+    if (raw.includes(":") || (canonical && /~\d/.test(raw))) return true;
+    const seg = raw === "." || raw === ".." ? raw : raw.replace(/[. ]+$/, "");
+    if (SECRET_SEGMENT.test(seg) || DEVICE_NAME.test(seg)) return true;
+    // `.git/config` can hold a remote URL with a token in it.
+    if (/^\.git$/i.test(seg) && /^config$/i.test((segs[i + 1] ?? "").replace(/[. ]+$/, ""))) return true;
+  }
+  return false;
+}
+
+/**
+ * A path as the filesystem knows it: links followed, and on Windows the long
+ * name of every part (`ENV~1` is `.env`) with its real casing.
+ */
+function canonicalPath(path: string): string {
+  return realpathSync.native(path);
+}
 
 export interface SessionFileSource {
   /** The session's messages and sections (main and subagents), or null if there is no such session. */
@@ -348,14 +383,21 @@ export interface SessionFileSource {
 export interface SessionFileTranscript {
   cwd?: string;
   sections: Array<{ content: string }>;
-  messages: Array<{ files?: Array<{ path: string }> }>;
+  /** `author` absent: written before authors were recorded, which only the owner could. */
+  messages: Array<{ files?: Array<{ path: string }>; author?: { kind: "owner" | "guest" } }>;
 }
 
-/** Every local file the transcript names: section links/images and `@file` mentions. */
-export function transcriptFilePaths(t: SessionFileTranscript): string[] {
+/**
+ * Every local file the transcript names: section links/images and `@file`
+ * mentions. With `forGuest`, a guest's own mentions don't count: a share-link
+ * guest may only fetch what the agents or the owner linked, so naming a path
+ * in a message can't make it fetchable (or reveal whether it exists).
+ */
+export function transcriptFilePaths(t: SessionFileTranscript, opts: { forGuest?: boolean } = {}): string[] {
   const out = new Set<string>();
   for (const s of t.sections) for (const p of referencedFilePaths(s.content)) out.add(p);
   for (const m of t.messages) {
+    if (opts.forGuest && m.author?.kind === "guest") continue;
     for (const f of m.files ?? []) {
       const p = fileLinkPath(f.path);
       if (p) out.add(p);
@@ -430,7 +472,7 @@ export function looksLikeMedia(ext: string, head: Uint8Array): boolean {
     case ".webm":
       return at(0, "\x1a\x45\xdf\xa3");
     case ".mp3":
-      return at(0, "ID3") || (head.length >= 2 && head[0] === 0xff && (head[1]! & 0xe0) === 0xe0);
+      return at(0, "ID3") || isMp3Frame(head);
     case ".wav":
       return at(0, "RIFF") && at(8, "WAVE");
     case ".ogg":
@@ -444,16 +486,67 @@ export function looksLikeMedia(ext: string, head: Uint8Array): boolean {
   }
 }
 
-/** The first bytes of a file (enough to tell its format). */
-function readHead(path: string, bytes = 512): Uint8Array {
-  const fd = openSync(path, "r");
-  try {
-    const buf = new Uint8Array(bytes);
-    const n = readSync(fd, buf, 0, bytes, 0);
-    return buf.subarray(0, n);
-  } finally {
-    closeSync(fd);
-  }
+/**
+ * An MPEG audio Layer III frame header: the 11-bit sync, a known MPEG
+ * version, Layer III, and a usable bitrate and sample rate. Checking the
+ * layer keeps a UTF-16LE text file (which starts FF FE) from passing.
+ */
+function isMp3Frame(head: Uint8Array): boolean {
+  if (head.length < 3 || head[0] !== 0xff) return false;
+  const b1 = head[1]!;
+  const b2 = head[2]!;
+  const sync = (b1 & 0xe0) === 0xe0;
+  const version = (b1 >> 3) & 0x3; // 01 is reserved
+  const layer = (b1 >> 1) & 0x3; // 01 is Layer III
+  const bitrate = b2 >> 4; // 1111 is invalid
+  const sampleRate = (b2 >> 2) & 0x3; // 11 is reserved
+  return sync && version !== 1 && layer === 1 && bitrate !== 0xf && sampleRate !== 3;
+}
+
+/** The first bytes of an open file (enough to tell its format). */
+function readHead(fd: number, bytes = 512): Uint8Array {
+  const buf = new Uint8Array(bytes);
+  const n = readSync(fd, buf, 0, bytes, 0);
+  return buf.subarray(0, n);
+}
+
+/** An open file's bytes as a response body; the descriptor is closed when it ends or is dropped. */
+function streamFile(fd: number, size: number): ReadableStream<Uint8Array> {
+  let offset = 0;
+  let closed = false;
+  const close = () => {
+    if (!closed) {
+      closed = true;
+      closeSync(fd);
+    }
+  };
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      try {
+        const want = Math.min(256 * 1024, size - offset);
+        if (want <= 0) {
+          close();
+          controller.close();
+          return;
+        }
+        const buf = new Uint8Array(want);
+        const n = readSync(fd, buf, 0, want, offset);
+        if (n <= 0) {
+          close();
+          controller.close();
+          return;
+        }
+        offset += n;
+        controller.enqueue(n === want ? buf : buf.subarray(0, n));
+      } catch (err) {
+        close();
+        controller.error(err);
+      }
+    },
+    cancel() {
+      close();
+    },
+  });
 }
 
 /**
@@ -466,13 +559,13 @@ function sessionWorkspace(cwd: string | undefined): { lexical: string; real: str
   if (!cwd?.trim()) return null;
   const lexical = resolve(resolveCwd(cwd));
   try {
-    const real = realpathSync(lexical);
+    const real = canonicalPath(lexical);
     if (!statSync(real).isDirectory()) return null;
     if (dirname(real) === real || dirname(lexical) === lexical) return null;
     const home = resolve(homedir());
     let realHome = home;
     try {
-      realHome = realpathSync(home);
+      realHome = canonicalPath(home);
     } catch {
       // No home folder: compare as written.
     }
@@ -532,7 +625,8 @@ export async function serveSessionFile(
 
   const transcript = await opts.source.transcript(sessionId).catch(() => null);
   if (!transcript) return notFound();
-  const named = transcriptFilePaths(transcript).find((path) => fileRefId(path) === match[2]);
+  // A path no agent or owner linked gets the same answer whether or not it exists.
+  const named = transcriptFilePaths(transcript, { forGuest: guest }).find((path) => fileRefId(path) === match[2]);
   if (!named) return refuse(404, "missing");
 
   let abs: string;
@@ -544,8 +638,8 @@ export async function serveSessionFile(
   // The owner and paired devices may open anything their own transcript links
   // (sensitive names, the daemon's own folder, files behind symlinks). The
   // protective refusals below apply to share-link guests only.
-  const denyRoots = guest ? (opts.denyRoots ?? []) : [];
-  if (guest && abs.split(/[\\/]/).some((seg) => SECRET_SEGMENT.test(seg))) return refuse(403, "denied-name");
+  const denyRoots = guest ? (opts.denyRoots ?? []).flatMap((root) => withCanonical(root)) : [];
+  if (guest && guestDeniedName(abs)) return refuse(403, "denied-name");
   if (denyRoots.some((root) => isInside(abs, root))) return refuse(403, "denied-path");
 
   const ext = extname(abs).toLowerCase();
@@ -557,45 +651,84 @@ export async function serveSessionFile(
   const inWorkspace = (path: string, root: string | undefined) => root !== undefined && isInside(path, root);
   if (guest && !inlineType && !inWorkspace(abs, workspace?.lexical)) return refuse(403, "outside-workspace");
 
-  let real: string;
-  let size: number;
+  // The file is opened once; every check below is about that open file, and
+  // the bytes sent are read from it, so nothing can be swapped in between.
+  let fd: number;
   try {
     // For a guest the named path itself must be the file: no symlink (or junction) hops anywhere along it.
     if (guest && lstatSync(abs).isSymbolicLink()) return refuse(403, "denied-link");
-    real = realpathSync(abs);
-    if (guest && !samePath(real, abs)) return refuse(403, "denied-link");
-    const st = statSync(real);
-    if (!st.isFile()) return refuse(404, "missing");
-    size = st.size;
+    fd = openSync(abs, "r");
   } catch {
     return refuse(404, "missing");
   }
-  if (denyRoots.some((root) => isInside(real, root))) return refuse(403, "denied-path");
-
-  if (guest && !inWorkspace(real, workspace?.real)) {
-    // Outside the folder: only real pictures, video and sound.
-    if (!inlineType) return refuse(403, "outside-workspace");
-    let head: Uint8Array;
+  let handedOff = false;
+  try {
+    let real: string;
+    let size: number;
     try {
-      head = readHead(real);
+      const st = fstatSync(fd, { bigint: true });
+      if (!st.isFile()) return refuse(404, "missing");
+      if (guest && !samePath(realpathSync(abs), abs)) return refuse(403, "denied-link");
+      // Its canonical name, and proof that the name is still this open file.
+      real = canonicalPath(abs);
+      const named = statSync(real, { bigint: true });
+      if (named.ino !== st.ino || named.dev !== st.dev) return refuse(404, "missing");
+      size = Number(st.size);
+      if (guest) {
+        if (guestDeniedName(real, true)) return refuse(403, "denied-name");
+        if (denyRoots.some((root) => isInside(real, root))) return refuse(403, "denied-path");
+        // A hard link is the same file as its other names, wherever they are:
+        // a guest's non-media file needs every one of them in the folder.
+        if (!inlineType && st.nlink > 1n) {
+          const names = await hardLinkNames(real);
+          if (!names?.every((n) => inWorkspace(n, workspace?.real) && !guestDeniedName(n, true))) {
+            return refuse(403, "denied-link");
+          }
+        }
+      }
     } catch {
       return refuse(404, "missing");
     }
-    if (!looksLikeMedia(ext, head)) return refuse(403, "not-media");
-  }
 
-  if (size > SESSION_FILE_MAX_BYTES) return refuse(413, "too-large");
+    if (guest && !inWorkspace(real, workspace?.real)) {
+      // Outside the folder: only real pictures, video and sound.
+      if (!inlineType) return refuse(403, "outside-workspace");
+      let head: Uint8Array;
+      try {
+        head = readHead(fd);
+      } catch {
+        return refuse(404, "missing");
+      }
+      if (!looksLikeMedia(ext, head)) return refuse(403, "not-media");
+    }
 
-  const name = basename(real);
-  const headers: Record<string, string> = {
-    "Content-Type": inlineType ?? "application/octet-stream",
-    "Content-Length": String(size),
-    "Cache-Control": "no-store",
-    "Content-Security-Policy": `${CONTENT_SECURITY_POLICY}; sandbox`,
-  };
-  if (!inlineType) {
-    const ascii = name.replace(/[^\x20-\x7e]|["\\]/g, "_");
-    headers["Content-Disposition"] = `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`;
+    if (size > SESSION_FILE_MAX_BYTES) return refuse(413, "too-large");
+
+    const name = basename(real);
+    const headers: Record<string, string> = {
+      "Content-Type": inlineType ?? "application/octet-stream",
+      "Content-Length": String(size),
+      "Cache-Control": "no-store",
+      "Content-Security-Policy": `${CONTENT_SECURITY_POLICY}; sandbox`,
+    };
+    if (!inlineType) {
+      const ascii = name.replace(/[^\x20-\x7e]|["\\]/g, "_");
+      headers["Content-Disposition"] = `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`;
+    }
+    if (req.method === "HEAD") return new Response(null, { headers });
+    handedOff = true;
+    return new Response(streamFile(fd, size), { headers });
+  } finally {
+    if (!handedOff) closeSync(fd);
   }
-  return new Response(req.method === "HEAD" ? null : Bun.file(real), { headers });
+}
+
+/** A folder as written and, when it exists, as the filesystem knows it. */
+function withCanonical(path: string): string[] {
+  try {
+    const real = canonicalPath(path);
+    return real === path ? [path] : [path, real];
+  } catch {
+    return [path];
+  }
 }

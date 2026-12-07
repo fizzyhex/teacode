@@ -23,6 +23,7 @@ import type {
   ReasoningLevel,
   ScheduledMessage,
   ScheduleTrigger,
+  SectionAuthor,
   SessionAgentSummary,
   SessionDetail,
   SessionSummary,
@@ -39,7 +40,9 @@ import {
   toUserMessage,
   unreadMessages,
   type ResolvedUserMessage,
+  type UnreadScope,
 } from "../storage/user-messages.ts";
+import { endOfTurnDelivery, frameNoFollowUp } from "./no-follow-up.ts";
 import {
   getSessionTmpDir,
   resolveCwd,
@@ -65,11 +68,15 @@ import {
   backgroundedTaskLine,
   browserHelpNote,
   browserUserNavigatedNote,
+  delegateCommand,
   delegateHelpNote,
   formatNote,
+  handoverNote,
   interruptedStepLine,
   interruptedToolsNote,
   licensingClearanceNote,
+  mentionSwitchNote,
+  type MentionSwitchOption,
   sectionEditedNote,
   sectionPinnedNote,
   sectionUnpinnedNote,
@@ -93,6 +100,8 @@ import {
   type ScheduledSend,
 } from "./schedules.ts";
 import { ownerAuthor } from "../auth/principal.ts";
+import { SwitchTickets } from "./switch-tickets.ts";
+import { getProviderSpec } from "../providers/catalog.ts";
 
 const MAX_INLINE_MEDIA_BYTES = 20 * 1024 * 1024; // 20MB safety cap
 
@@ -116,6 +125,8 @@ export interface ChatSendOptions extends ChatSendPayload {
   schedule?: ScheduleTrigger;
   /** Defaults to the owner. */
   author?: Author;
+  /** Send without follow-up: never starts or steers a turn (see no-follow-up.ts). */
+  noFollowUp?: boolean;
 }
 
 export interface ChatSendResult {
@@ -152,6 +163,7 @@ interface AgentLoopOptions {
 const SCHEDULE_ITEM_GONE = "That scheduled message has already been sent or removed.";
 const MESSAGE_GONE = "That message no longer exists.";
 const MESSAGE_READ = "The agent has already read that message.";
+const NO_FOLLOW_UP_SEND_NOW = "That message was sent without follow-up; send a new message to get a reply.";
 /** How often to look for a usage reset time that isn't known yet. */
 const USAGE_POLL_MS = 60_000;
 /** setTimeout's ceiling (about 24.8 days); later times are re-armed on the way. */
@@ -237,6 +249,15 @@ export class SessionEngine {
   private shuttingDown = false;
   /** Debounce timestamps for user-driven browser navigation notes, keyed by tabId. */
   private readonly lastUserNavNoteAt = new Map<string, number>();
+  /** `tc switch` tickets (see switch-tickets.ts). */
+  readonly switchTickets = new SwitchTickets();
+  /** Whether a message's author may still drive the session (owner, or a chat/drive guest of it). */
+  private authorCanChat: (author: Author, sessionId: string) => boolean = (author) => author.kind === "owner";
+  /** A `tc switch` waiting for the current turn to end, by session. */
+  private readonly pendingHandovers = new Map<
+    string,
+    { target: Mention; from: string; fromMention?: Mention; text: string; author: Author }
+  >();
 
   constructor(opts: { store?: SessionStore; registry?: ModelRegistry; macros?: MacroRegistry; skills?: SkillRegistry } = {}) {
     this.store = opts.store ?? new SessionStore();
@@ -289,7 +310,17 @@ export class SessionEngine {
         return Boolean(set && (set.has(filePath) || set.has(displayPath)));
       },
       (sessionId, section) => {
-        this.emit({ type: "section.updated", sessionId, section });
+        // The file alone doesn't say who wrote it: the log does.
+        void this.store
+          .sectionAuthor(sessionId, section.id, section.subagentId)
+          .catch(() => undefined)
+          .then((author) => {
+            this.emit({
+              type: "section.updated",
+              sessionId,
+              section: author ? { ...section, agentId: author.agent, author } : section,
+            });
+          });
       },
     );
   }
@@ -297,6 +328,11 @@ export class SessionEngine {
   onEvent(listener: EventListener): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  /** The server's check of a message author's current access (tickets act with it). */
+  setAuthorAccessCheck(check: (author: Author, sessionId: string) => boolean): void {
+    this.authorCanChat = check;
   }
 
   /** Where agents call back (`/api/*`) and the bearer token they must send. */
@@ -438,19 +474,240 @@ export class SessionEngine {
     this.wakeAgent(opts.sessionId, opts.subagentId);
   }
 
+  // --- `tc switch` -------------------------------------------------------------
+
+  /** "Claude Code" for a vendor agent, the model's own name otherwise. */
+  private modelLabel(model: ModelInfo): string {
+    return getProviderSpec(model.provider)?.displayName ?? model.displayName;
+  }
+
+  /**
+   * Mentions the message starts with, plus models picked without being typed
+   * (`addressed`: they answer, as before), and the rest (`named`: models the
+   * user only talks about, offered to the agent through a note).
+   */
+  private splitMentions(text: string, merged: Mention[]): { addressed: Mention[]; named: Mention[] } {
+    const byAlias = new Map(merged.map((m) => [m.agent.toLowerCase(), m] as const));
+    const typed = new Set<string>();
+    const anywhere = /(?:^|\s)@([A-Za-z][A-Za-z0-9._-]*(?:\s+Researcher)?)/gi;
+    for (let m = anywhere.exec(text); m; m = anywhere.exec(text)) typed.add(m[1]!.toLowerCase());
+
+    const leading: Mention[] = [];
+    const lead = /^\s*@([A-Za-z][A-Za-z0-9._-]*(?:\s+Researcher)?)(?:\s+#\d+)?[,:]?(?=\s|$)/i;
+    let rest = text;
+    for (let m = lead.exec(rest); m; m = lead.exec(rest)) {
+      const mention = byAlias.get(m[1]!.toLowerCase());
+      if (!mention) break;
+      if (!leading.includes(mention)) leading.push(mention);
+      rest = rest.slice(m[0].length);
+    }
+    const picked = merged.filter((m) => !typed.has(m.agent.toLowerCase()) && !leading.includes(m));
+    const addressed = [...leading, ...picked];
+    return { addressed, named: merged.filter((m) => !addressed.includes(m)) };
+  }
+
+  /**
+   * The note for models named mid-message: a single-use `tc switch` ticket
+   * each (when the author may drive the session, and only in the main chat:
+   * `subagent` leaves tickets out) and the `tc delegate` that runs them as a
+   * subagent. Null when there is nothing to offer.
+   */
+  private mentionSwitchNoteFor(
+    sessionId: string,
+    named: Mention[],
+    current: { model: ModelInfo; reasoning: ReasoningLevel } | null | undefined,
+    author: Author,
+    originText: string,
+    opts: { subagent?: boolean } = {},
+  ): string | null {
+    const canSwitch = !opts.subagent && this.authorCanChat(author, sessionId);
+    const group = this.switchTickets.newGroup();
+    const seen = new Set<string>();
+    const options: MentionSwitchOption[] = [];
+    for (const mention of named) {
+      const resolved = this.registry.resolveMention(mention);
+      if (!resolved || this.registry.unavailableReason(resolved.model)) continue;
+      const key = `${resolved.model.provider}/${resolved.model.id}/${resolved.reasoning}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (
+        current &&
+        current.model.provider === resolved.model.provider &&
+        current.model.id === resolved.model.id &&
+        current.reasoning === resolved.reasoning
+      ) {
+        continue; // the agent already answering
+      }
+      const label = this.modelLabel(resolved.model);
+      const ticket = canSwitch
+        ? this.switchTickets.mint({
+            sessionId,
+            target: {
+              agent: mention.agent,
+              provider: resolved.model.provider,
+              model: resolved.model.id,
+              reasoning: resolved.reasoning,
+            },
+            targetLabel: label,
+            originText,
+            author,
+            group,
+            kind: "mention",
+          }).id
+        : undefined;
+      options.push({ label, ticket, delegate: delegateCommand(resolved.model, resolved.reasoning) });
+    }
+    return options.length > 0 ? mentionSwitchNote(options) : null;
+  }
+
+  /**
+   * `tc switch <ticket>`: make the ticket's model the session's responder.
+   * It answers the user's message once the current turn ends (at once if
+   * none is running), told who handed over and how to hand back.
+   */
+  async switchResponder(opts: {
+    sessionId: string;
+    ticket: string;
+    subagentId?: string;
+  }): Promise<{ ok: boolean; content: string }> {
+    const fail = (content: string) => ({ ok: false, content });
+    if (opts.subagentId) return fail("tc switch only works for the main chat's agent.");
+    const ticketId = opts.ticket.trim();
+    if (!ticketId) return fail("Missing ticket. Usage: tc switch <ticket>");
+    const meta = await this.store.loadMeta(opts.sessionId);
+    if (!meta) return fail(`Session ${opts.sessionId} not found.`);
+
+    // Checks that don't use the ticket up come first.
+    const peek = this.switchTickets.get(ticketId);
+    let target: { model: ModelInfo; reasoning: ReasoningLevel } | null = null;
+    if (peek && peek.sessionId === opts.sessionId && peek.state === "open") {
+      if (!this.authorCanChat(peek.author, opts.sessionId)) {
+        return fail(`Ticket ${peek.id} can't be used: whoever wrote that message can no longer chat here.`);
+      }
+      target = this.registry.resolveMention(peek.target);
+      const unavailable = target ? this.registry.unavailableReason(target.model) : `${peek.targetLabel} isn't available.`;
+      if (unavailable) return fail(unavailable);
+    }
+    const running = this.activeModels.get(opts.sessionId);
+    const from =
+      (this.activeTurns.has(opts.sessionId) && running ? running : null) ??
+      this.registry.resolveMention(meta.activeAgents[0]);
+    if (
+      target &&
+      from &&
+      from.model.provider === target.model.provider &&
+      from.model.id === target.model.id &&
+      from.reasoning === target.reasoning
+    ) {
+      return fail(`${peek!.targetLabel} is already answering.`);
+    }
+
+    const taken = this.switchTickets.take(ticketId, opts.sessionId);
+    if (!taken.ok) return fail(taken.error);
+    const ticket = taken.ticket;
+
+    const fromLabel = from ? this.modelLabel(from.model) : "The previous agent";
+    const fromMention: Mention | undefined = from
+      ? {
+          agent:
+            meta.activeAgents[0] && this.registry.resolveMention(meta.activeAgents[0])?.model.id === from.model.id
+              ? meta.activeAgents[0].agent
+              : from.model.agentAlias,
+          provider: from.model.provider,
+          model: from.model.id,
+          reasoning: from.reasoning,
+        }
+      : undefined;
+
+    const seen = new Set<string>();
+    meta.activeAgents = [ticket.target, ...meta.activeAgents].filter((m) => {
+      const k = m.agent.toLowerCase();
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+    await this.store.saveMeta(meta);
+    this.emit({
+      type: "session.updated",
+      session: this.enrichSummary(this.store.toSummary(meta, 0, 0), this.isBusy(opts.sessionId)),
+    });
+
+    await this.reportCliToolEvent({
+      sessionId: opts.sessionId,
+      tool: "handover",
+      title: `${fromLabel} handed over to ${ticket.targetLabel}`,
+      status: "completed",
+    });
+
+    // The hand-back ticket is minted when the new turn starts, after any
+    // newer user message is read (which would end it).
+    this.pendingHandovers.set(opts.sessionId, {
+      target: ticket.target,
+      from: fromLabel,
+      fromMention,
+      text: ticket.originText,
+      author: ticket.author,
+    });
+    this.bump(opts.sessionId);
+    this.drain(opts.sessionId);
+    return {
+      ok: true,
+      content: `Handed over to ${ticket.targetLabel}. End your turn now without answering; ${ticket.targetLabel} will answer the user's message.`,
+    };
+  }
+
+  /** Start the turn a `tc switch` asked for: the hand-back note first, then the new responder. */
+  private async takePendingHandover(sessionId: string): Promise<AgentLoopOptions | null> {
+    const data = this.pendingHandovers.get(sessionId);
+    if (!data) return null;
+    this.pendingHandovers.delete(sessionId);
+    const handBack =
+      data.fromMention && this.authorCanChat(data.author, sessionId)
+        ? this.switchTickets.mint({
+          sessionId,
+          target: data.fromMention,
+          targetLabel: data.from,
+          originText: data.text,
+          author: data.author,
+          group: this.switchTickets.newGroup(),
+          kind: "handback",
+        })
+      : undefined;
+    await this.injectNote(
+      sessionId,
+      handoverNote({
+        from: data.from,
+        text: data.text,
+        handBackTicket: handBack?.id,
+      }),
+    );
+    return { primaryMention: data.target };
+  }
+
+  /**
+   * Who is writing a section in this chat (or subagent) right now: the model
+   * running its turn, else (main chat) whoever answers next.
+   */
+  private async currentSectionAuthor(sessionId: string, subagentId?: string): Promise<SectionAuthor | undefined> {
+    const running = this.activeModels.get(scheduleKey(sessionId, subagentId));
+    if (running) return sectionAuthorOf(running);
+    if (subagentId) return undefined; // a subagent only writes while its turn runs
+    const meta = await this.store.loadMeta(sessionId);
+    const resolved = this.registry.resolveMention(meta?.activeAgents[0]);
+    return resolved ? sectionAuthorOf(resolved) : undefined;
+  }
+
   async sendUserMessage(opts: {
     sessionId: string;
     content: string;
     subagentId?: string;
     parentToolId?: string;
   }): Promise<{ toolResultText: string; displayPath: string }> {
-    const meta = await this.store.loadMeta(opts.sessionId);
-    const agentId = meta?.activeAgents[0]?.agent ?? "Agent";
     const res = await executeWriteTool({
       store: this.store,
       sessionId: opts.sessionId,
       content: opts.content,
-      agentId,
+      author: await this.currentSectionAuthor(opts.sessionId, opts.subagentId),
       subagentId: opts.subagentId,
     });
     this.emit({ type: "section.updated", sessionId: opts.sessionId, section: res.section });
@@ -1129,8 +1386,15 @@ export class SessionEngine {
     const payload = sendPayload(opts);
 
     if (opts.schedule) {
+      if (opts.noFollowUp) throw new Error("A message sent without follow-up can't be scheduled.");
       const scheduled = await this.scheduleMessage(sessionId, subagentId, author, payload, opts.schedule);
       return { result: { accepted: true, scheduled }, done: Promise.resolve() };
+    }
+
+    if (opts.noFollowUp) {
+      // Busy or idle, it only waits: no turn, no steer, and it doesn't lift a stop.
+      const { entry } = await this.prepareUserMessage(sessionId, subagentId, payload, author, "unread", { noFollowUp: true });
+      return { result: { accepted: true, messageId: entry.id }, done: Promise.resolve() };
     }
 
     const key = scheduleKey(sessionId, subagentId);
@@ -1248,7 +1512,8 @@ export class SessionEngine {
   async sendMessageNow(opts: { sessionId: string; subagentId?: string; messageId: string }): Promise<{ ok: true }> {
     const { sessionId, subagentId, messageId } = opts;
     const key = scheduleKey(sessionId, subagentId);
-    await this.requireUnread(sessionId, subagentId, messageId);
+    const msg = await this.requireUnread(sessionId, subagentId, messageId);
+    if (msg.noFollowUp) throw new Error(NO_FOLLOW_UP_SEND_NOW);
     this.stoppedKeys.delete(key);
     const active = this.activeModels.get(key);
     const ctrl = this.activeTurns.get(key);
@@ -1301,20 +1566,31 @@ export class SessionEngine {
    * Deliver every unread message of the key into the agent's context, oldest
    * first: a short note in front when the agent did things since it was
    * written (and any send-now notes), a `read` entry, `message.updated`.
-   * With `deliver`, each is handed to a running vendor turn first and stays
-   * unread if that fails. Returns how to run a turn for the last one read.
+   * With `deliver`, each is handed to the agent first and stays unread if
+   * that fails. Returns how to run a turn for the last plain one read (null
+   * when none was: ones sent without follow-up never start a turn).
+   *
+   * `scope` picks which unread messages (see UnreadScope); `needsFollowUp`
+   * reads nothing unless a plain one is waiting (a turn is about to start for
+   * it); `nativeDelivered` marks the reads as already in the vendor's history.
    */
   private async readUnread(
     sessionId: string,
     subagentId: string | undefined,
-    deliver?: (agentText: string) => Promise<boolean>,
+    opts: {
+      deliver?: (agentText: string) => Promise<boolean>;
+      scope?: UnreadScope;
+      needsFollowUp?: boolean;
+      nativeDelivered?: boolean;
+    } = {},
   ): Promise<AgentLoopOptions | null> {
+    const { deliver, scope = "all" } = opts;
     const key = scheduleKey(sessionId, subagentId);
     return this.withMessageLock(key, async () => {
       const entries = await this.store.readLog(sessionId, subagentId);
-      const unread = unreadMessages(entries);
-      if (unread.length === 0) {
-        this.pendingReadNotes.delete(key);
+      const unread = unreadMessages(entries, scope);
+      if (unread.length === 0 || (opts.needsFollowUp && unread.every((m) => m.noFollowUp))) {
+        if (scope !== "noFollowUp") this.pendingReadNotes.delete(key);
         return null;
       }
       let runOpts: AgentLoopOptions | null = null;
@@ -1330,17 +1606,21 @@ export class SessionEngine {
             attachments: msg.entry.attachments,
             editedFiles: pending.editedFiles,
             cwd: pending.cwd,
+            author: msg.entry.author ?? ownerAuthor(),
+            asNote: msg.noFollowUp,
           },
           { startsTurn: false },
         );
-        const lines = [...(this.pendingReadNotes.get(key) ?? [])];
+        // Send-now notes belong with a plain message, not with a note.
+        const lines = msg.noFollowUp ? [] : [...(this.pendingReadNotes.get(key) ?? [])];
         const since = sinceThenNote(activitySince(entries, msg.index));
         if (since) lines.push(since);
-        const agentText = [lines.length > 0 ? formatNote(lines.join("\n")) : "", ...composed.notes, composed.agentText]
+        const body = msg.noFollowUp ? frameNoFollowUp(composed.agentText) : composed.agentText;
+        const agentText = [lines.length > 0 ? formatNote(lines.join("\n")) : "", ...composed.notes, body]
           .filter(Boolean)
           .join("\n\n");
         if (deliver && !(await deliver(agentText))) break;
-        this.pendingReadNotes.delete(key);
+        if (!msg.noFollowUp) this.pendingReadNotes.delete(key);
         const read = await this.store.appendLog(
           sessionId,
           {
@@ -1349,6 +1629,7 @@ export class SessionEngine {
             change: "read",
             agentText,
             injectedMacros: composed.injectedMacros,
+            ...(opts.nativeDelivered ? { nativeDelivered: true } : {}),
           },
           subagentId,
         );
@@ -1359,7 +1640,7 @@ export class SessionEngine {
           messageId: msg.entry.id,
           message: toUserMessage({ ...msg, delivery: "read", readAt: read.timestamp }),
         });
-        runOpts = composed.runOpts;
+        if (!msg.noFollowUp) runOpts = composed.runOpts;
       }
       return runOpts;
     });
@@ -1376,14 +1657,42 @@ export class SessionEngine {
     if (!active || !this.activeTurns.has(key) || active.model.transport === "pi-ai") return false;
     if (this.stoppedKeys.has(key) || !this.registry.canSteer(active.model)) return false;
     let delivered = true;
-    await this.readUnread(sessionId, subagentId, async (text) => {
-      if (!this.activeTurns.has(key)) return (delivered = false);
-      delivered = await this.registry
-        .steer(active.model, { sessionKey: key, role: active.role, text })
-        .catch(() => false);
-      return delivered;
+    await this.readUnread(sessionId, subagentId, {
+      // Messages sent without follow-up never steer.
+      scope: "followUp",
+      deliver: async (text) => {
+        if (!this.activeTurns.has(key)) return (delivered = false);
+        delivered = await this.registry
+          .steer(active.model, { sessionKey: key, role: active.role, text })
+          .catch(() => false);
+        return delivered;
+      },
     });
     return delivered;
+  }
+
+  /**
+   * A turn ended cleanly: hand over messages sent without follow-up where the
+   * agent can take them without replying (see endOfTurnDelivery). Elsewhere
+   * they wait for the start of the next turn.
+   */
+  private async readNoFollowUpAtTurnEnd(
+    sessionId: string,
+    subagentId: string | undefined,
+    model: ModelInfo,
+    role: AgentRole,
+  ): Promise<void> {
+    const key = scheduleKey(sessionId, subagentId);
+    const how = endOfTurnDelivery(model, this.registry.canInject(model));
+    if (how === "history") {
+      await this.readUnread(sessionId, subagentId, { scope: "noFollowUp" });
+    } else if (how === "inject") {
+      await this.readUnread(sessionId, subagentId, {
+        scope: "noFollowUp",
+        nativeDelivered: true,
+        deliver: (text) => this.registry.inject(model, { sessionKey: key, role, text }).catch(() => false),
+      });
+    }
   }
 
   // --- Turns -----------------------------------------------------------------
@@ -1456,7 +1765,8 @@ export class SessionEngine {
   /**
    * Start a turn (the key must be held): unread messages first, in send order
    * (unless a stop holds them back), then `first` if given. False when there
-   * was nothing to run.
+   * was nothing to run. Messages sent without follow-up are read with the rest
+   * but never start a turn on their own.
    */
   private async startTurn(
     sessionId: string,
@@ -1465,7 +1775,15 @@ export class SessionEngine {
     onMessageId?: (id: string) => void,
   ): Promise<boolean> {
     const key = scheduleKey(sessionId, subagentId);
-    let runOpts = this.stoppedKeys.has(key) ? null : await this.readUnread(sessionId, subagentId);
+    let runOpts = this.stoppedKeys.has(key) ? null : await this.readUnread(sessionId, subagentId, { needsFollowUp: !first });
+    if (!subagentId && this.pendingHandovers.has(sessionId)) {
+      // A stop drops it: the switch already made the new model the responder.
+      const handover = this.stoppedKeys.has(key)
+        ? (this.pendingHandovers.delete(sessionId), null)
+        : await this.takePendingHandover(sessionId);
+      // A message read just now that names who answers wins; otherwise the new responder takes it.
+      runOpts = runOpts ?? handover;
+    }
     if (first) {
       const prepared = await this.prepareUserMessage(sessionId, subagentId, first.payload, first.author, "start");
       onMessageId?.(prepared.entry.id);
@@ -1725,6 +2043,7 @@ export class SessionEngine {
     opts: ChatSendPayload,
     author: Author,
     mode: "start" | "unread",
+    flags: { noFollowUp?: boolean } = {},
   ): Promise<{ entry: SessionLogEntry; runOpts: AgentLoopOptions | null }> {
     const meta = await this.store.loadMeta(sessionId);
     if (!meta) throw new Error(`Session ${sessionId} not found`);
@@ -1755,7 +2074,8 @@ export class SessionEngine {
           files,
           sender: "user",
           author,
-          steered: true,
+          // Sent without follow-up it never steers, busy or not.
+          ...(flags.noFollowUp ? { noFollowUp: true } : { steered: true }),
           delivery: "unread",
           pending: Object.keys(pending).length > 0 ? pending : undefined,
         },
@@ -1776,7 +2096,7 @@ export class SessionEngine {
           sender: "user",
           author,
           delivery: "unread",
-          steered: true,
+          ...(flags.noFollowUp ? { noFollowUp: true } : { steered: true }),
         },
       });
       return { entry, runOpts: null };
@@ -1792,6 +2112,7 @@ export class SessionEngine {
         attachments,
         editedFiles: opts.editedFiles,
         cwd: opts.cwd,
+        author,
       },
       { startsTurn: true },
     );
@@ -1851,6 +2172,13 @@ export class SessionEngine {
       attachments?: MediaAttachment[];
       editedFiles?: string[];
       cwd?: string | null;
+      author: Author;
+      /**
+       * Sent without follow-up: inert for routing. The agent reads it as
+       * typed; its mentions pick no responder, reorder no agents and offer no
+       * handover (and it leaves earlier offers standing).
+       */
+      asNote?: boolean;
     },
     opts: { startsTurn: boolean },
   ): Promise<{
@@ -1869,8 +2197,13 @@ export class SessionEngine {
     if (subagentId) {
       const subMeta = await this.store.loadSubagentMeta(sessionId, subagentId);
       const mergedMentions = this.mergeMentions(textForAgent, msg.mentions);
+      // As in the main chat, only mentions the message starts with pick the
+      // model for this turn; a note never does.
+      const { addressed, named } = msg.asNote
+        ? { addressed: [] as Mention[], named: [] as Mention[] }
+        : this.splitMentions(textForAgent, mergedMentions);
       const resolvedSub =
-        (mergedMentions[0] ? this.registry.resolveMention(mergedMentions[0]) : null) ??
+        (addressed[0] ? this.registry.resolveMention(addressed[0]) : null) ??
         (subMeta
           ? subMeta.role === "researcher"
             ? resolveResearcherTarget({
@@ -1891,10 +2224,23 @@ export class SessionEngine {
           : null);
       const subUnavailable = resolvedSub ? this.registry.unavailableReason(resolvedSub.model) : null;
       if (subUnavailable && opts.startsTurn) throw new Error(subUnavailable);
-      let agentText = this.formatAgentFacingText(textForAgent, msg.mentions, mergedMentions);
+      let agentText = msg.asNote
+        ? textForAgent
+        : this.formatAgentFacingText(
+            textForAgent,
+            msg.mentions,
+            mergedMentions,
+            new Set(named.map((m) => m.agent.toLowerCase())),
+          );
       if (attachmentsBlock) {
         agentText = agentText ? `${agentText}\n\n${attachmentsBlock}` : attachmentsBlock;
       }
+      // `tc switch` is for the main chat only, so a model named mid-message
+      // here is offered as a subagent alone.
+      const subNote = this.mentionSwitchNoteFor(sessionId, named, resolvedSub, msg.author, textForAgent, {
+        subagent: true,
+      });
+      if (subNote) agentText = agentText ? `${agentText}\n\n${subNote}` : subNote;
       const macroApplied = await this.applyMacros(
         sessionId,
         msg.text,
@@ -1934,12 +2280,18 @@ export class SessionEngine {
       meta.title = msg.text.trim().slice(0, 60);
     }
 
-    // Merge explicit mentions + any `@Word` mentions in the text
+    // Merge explicit mentions + any `@Word` mentions in the text. Only the
+    // ones the message starts with (or picked without being typed) choose who
+    // answers; a model named later is offered to the agent instead (see
+    // mentionSwitchNote), so "talk to @X about Y" stays with the current agent.
     const mergedMentions = this.mergeMentions(textForAgent, msg.mentions);
-    if (mergedMentions.length > 0) {
+    const { addressed, named } = msg.asNote
+      ? { addressed: [] as Mention[], named: [] as Mention[] }
+      : this.splitMentions(textForAgent, mergedMentions);
+    if (addressed.length > 0) {
       const seen = new Set<string>();
       const orderedAgents: Mention[] = [];
-      for (const m of [...mergedMentions, ...meta.activeAgents]) {
+      for (const m of [...addressed, ...meta.activeAgents]) {
         const k = m.agent.toLowerCase();
         if (!seen.has(k)) {
           seen.add(k);
@@ -1949,7 +2301,16 @@ export class SessionEngine {
       meta.activeAgents = orderedAgents;
     }
 
-    let agentText = this.formatAgentFacingText(textForAgent, msg.mentions, mergedMentions);
+    // Models only talked about stay as typed (`@ClaudeCode`); the switch note below names them.
+    // A note stays exactly as typed.
+    let agentText = msg.asNote
+      ? textForAgent
+      : this.formatAgentFacingText(
+          textForAgent,
+          msg.mentions,
+          mergedMentions,
+          new Set(named.map((m) => m.agent.toLowerCase())),
+        );
     if (attachmentsBlock) {
       agentText = agentText ? `${agentText}\n\n${attachmentsBlock}` : attachmentsBlock;
     }
@@ -1984,12 +2345,19 @@ export class SessionEngine {
       }
     }
 
-    const primaryMention = mergedMentions[0] ?? meta.activeAgents[0];
+    const primaryMention = addressed[0] ?? meta.activeAgents[0];
     const resolvedPrimary = primaryMention
       ? this.registry.resolveMention(primaryMention)
       : this.registry.resolveMention();
     const unavailable = resolvedPrimary ? this.registry.unavailableReason(resolvedPrimary.model) : null;
     if (unavailable && opts.startsTurn) throw new Error(unavailable);
+
+    if (!msg.asNote) {
+      // A newer message ends the tickets minted for earlier ones (a note doesn't).
+      this.switchTickets.supersede(sessionId);
+      const switchNote = this.mentionSwitchNoteFor(sessionId, named, resolvedPrimary, msg.author, textForAgent);
+      if (switchNote) agentText = agentText ? `${agentText}\n\n${switchNote}` : switchNote;
+    }
     const macroApplied = await this.applyMacros(
       sessionId,
       msg.text,
@@ -2101,8 +2469,14 @@ export class SessionEngine {
   /**
    * Expands inline `@Agent` mentions into explicit `<AGENT model=..., effort=...>` tags
    * for the agent-facing prompt, while stripping a leading `@Agent` addressee prefix.
+   * Aliases in `keepAsTyped` stay `@Alias` (a note elsewhere says who they are).
    */
-  formatAgentFacingText(rawText: string, explicitMentions: Mention[], mergedMentions: Mention[]): string {
+  formatAgentFacingText(
+    rawText: string,
+    explicitMentions: Mention[],
+    mergedMentions: Mention[],
+    keepAsTyped: Set<string> = new Set(),
+  ): string {
     const byAlias = new Map<string, Mention>();
     for (const m of [...mergedMentions, ...explicitMentions]) {
       byAlias.set(m.agent.toLowerCase(), m);
@@ -2144,6 +2518,7 @@ export class SessionEngine {
       (full, prefix: string, alias: string) => {
         if (!byAlias.has(alias.toLowerCase())) return full;
         const consumed = consumeMention(alias);
+        if (keepAsTyped.has(alias.toLowerCase())) return full;
         const tag = resolveTag(alias, consumed);
         return tag ? `${prefix}${tag}` : full;
       },
@@ -2319,9 +2694,10 @@ export class SessionEngine {
       for (let iter = 0; iter < MAX_TOOL_ITERATIONS; iter++) {
         if (abortController.signal.aborted) break;
 
-        // Unread messages join the turn here, before the log is read for this step.
+        // Unread messages join the turn here, before the log is read for this
+        // step. Ones sent without follow-up only at its start, never mid-turn.
         const unreadRunOpts = !this.stoppedKeys.has(turnKey)
-          ? await this.readUnread(sessionId, opts.subagentId)
+          ? await this.readUnread(sessionId, opts.subagentId, { scope: iter === 0 ? "all" : "followUp" })
           : null;
         if (effectiveRole !== "licensing" && unreadRunOpts?.licensingPrompt) {
           pendingLicensingPrompt = unreadRunOpts.licensingPrompt;
@@ -2627,7 +3003,7 @@ export class SessionEngine {
         let persistedPlainTextSection: ChatSection | null = null;
         if (plainTextSection && assistantText.trim().length > 0 && completedToolCalls.length === 0) {
           const section = await this.store.writeSection(sessionId, assistantText, {
-            agentId: resolved.model.agentAlias,
+            author: sectionAuthorOf(resolved),
             subagentId: opts.subagentId,
             preallocated: plainTextSection,
           });
@@ -2676,7 +3052,7 @@ export class SessionEngine {
               store: this.store,
               sessionId,
               content,
-              agentId: resolved.model.agentAlias,
+              author: sectionAuthorOf(resolved),
               subagentId: opts.subagentId,
               preallocated,
             });
@@ -2813,6 +3189,9 @@ export class SessionEngine {
       // Interrupted to deliver a message: not a stop, and not an error either.
       const interrupted = this.interrupting.delete(turnKey);
       if (interrupted) turnError = undefined;
+      if (!abortController.signal.aborted && !turnError && !this.stoppedKeys.has(turnKey)) {
+        await this.readNoFollowUpAtTurnEnd(sessionId, opts.subagentId, resolved.model, effectiveRole).catch(() => {});
+      }
       if (lastUsageLimits) this.refreshUsageResets();
       const finishedAtMs = Date.now();
       const finishedAt = new Date(finishedAtMs).toISOString();
@@ -3859,4 +4238,15 @@ export function extractLinkedTabIds(text: string): LinkedTabRef[] {
     }
   }
   return out;
+}
+
+/** A section's author as stored and shown: the model that wrote it, at its effort. */
+export function sectionAuthorOf(r: { model: ModelInfo; reasoning: ReasoningLevel }): SectionAuthor {
+  return {
+    agent: r.model.agentAlias,
+    provider: r.model.provider,
+    model: r.model.id,
+    label: r.model.displayName,
+    ...(r.model.supportsReasoning ? { effort: r.reasoning } : {}),
+  };
 }

@@ -12,6 +12,7 @@ import type {
   MediaKind,
   Mention,
   ReasoningLevel,
+  SectionAuthor,
   SessionDetail,
   SessionSummary,
   SubagentDetail,
@@ -31,6 +32,15 @@ import {
 } from "./paths.ts";
 import { transcriptMessages } from "./user-messages.ts";
 import { responseEditedTipNote, responseWrittenTipNote } from "../context/system-prompt.ts";
+
+/** Section id to author, from a log's `section_author` entries (the last one wins). */
+export function sectionAuthorsFrom(entries: SessionLogEntry[]): Map<string, SectionAuthor> {
+  const out = new Map<string, SectionAuthor>();
+  for (const e of entries) {
+    if (e.type === "section_author") out.set(e.sectionId, e.author);
+  }
+  return out;
+}
 
 // ---------------------------------------------------------------------------
 // Append-Only Session Log Entries (pi-core tree-structured style)
@@ -55,6 +65,8 @@ export type SessionLogEntry =
       delivery?: "unread";
       /** For unread messages: what the agent-facing text is built from when it is read. */
       pending?: UnreadPayload;
+      /** Sent without follow-up: never starts or steers a turn (see no-follow-up.ts). */
+      noFollowUp?: boolean;
     }
   | MessageStateEntry
   | {
@@ -108,6 +120,18 @@ export type SessionLogEntry =
       id: string;
       parentId: string | null;
       timestamp: string;
+      /**
+       * Who wrote a section (response-NNNNN.md in the same folder as this log).
+       * Sections from before this entry existed have none.
+       */
+      type: "section_author";
+      sectionId: string;
+      author: SectionAuthor;
+    }
+  | {
+      id: string;
+      parentId: string | null;
+      timestamp: string;
       type: "turn";
       turnId: string;
       startedAt: string;
@@ -141,6 +165,11 @@ export type MessageStateEntry =
       /** Everything the agent sees for it, notes in front included. */
       agentText: string;
       injectedMacros?: string[];
+      /**
+       * Already put into the vendor agent's own history (Codex `thread/inject_items`
+       * at the end of a turn), so its next turn's prompt leaves it out.
+       */
+      nativeDelivered?: boolean;
     }
   | {
       id: string;
@@ -701,9 +730,22 @@ export class SessionStore {
   async writeSection(
     sessionId: string,
     content: string,
-    opts: { subagentId?: string; agentId?: string; preallocated?: { id: string; path: string; displayPath: string } } = {},
+    opts: {
+      subagentId?: string;
+      /** Who wrote it; kept in the log so history shows it after a reload. */
+      author?: SectionAuthor;
+      preallocated?: { id: string; path: string; displayPath: string };
+    } = {},
   ): Promise<ChatSection> {
     const target = opts.preallocated ?? (await this.allocateNextSectionPath(sessionId, opts.subagentId));
+    // The author goes in first, so a watcher event for the new file finds it.
+    if (opts.author) {
+      await this.appendLog(
+        sessionId,
+        { type: "section_author", sectionId: target.id, author: opts.author },
+        opts.subagentId,
+      );
+    }
     await writeFile(target.path, content, "utf8");
     const now = new Date().toISOString();
     return {
@@ -712,7 +754,8 @@ export class SessionStore {
       displayPath: target.displayPath,
       content,
       pinned: false,
-      agentId: opts.agentId,
+      agentId: opts.author?.agent,
+      author: opts.author,
       subagentId: opts.subagentId,
       createdAt: now,
       updatedAt: now,
@@ -726,6 +769,7 @@ export class SessionStore {
 
     const readDirSections = async (targetDir: string, subagentId?: string) => {
       const entries = await readdir(targetDir, { withFileTypes: true }).catch(() => []);
+      const authors = sectionAuthorsFrom(await this.readLog(sessionId, subagentId));
       for (const ent of entries) {
         const fullPath = join(targetDir, ent.name);
         if (ent.isDirectory() && ent.name.startsWith("sub-") && !subagentId) {
@@ -734,12 +778,15 @@ export class SessionStore {
           const content = await readFile(fullPath, "utf8").catch(() => "");
           const info = await stat(fullPath).catch(() => null);
           const displayPath = toDisplayPath(this.paths, fullPath);
+          const id = basename(ent.name, ".md");
+          const author = authors.get(id);
           sections.push({
-            id: basename(ent.name, ".md"),
+            id,
             path: fullPath,
             displayPath,
             content,
             pinned: pinnedSet.has(fullPath) || pinnedSet.has(displayPath),
+            ...(author ? { agentId: author.agent, author } : {}),
             subagentId,
             createdAt: info ? info.birthtime.toISOString() : new Date().toISOString(),
             updatedAt: info ? info.mtime.toISOString() : new Date().toISOString(),
@@ -751,6 +798,11 @@ export class SessionStore {
     await readDirSections(dir);
     sections.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
     return sections;
+  }
+
+  /** The stored author of one section, if any (see `section_author` log entries). */
+  async sectionAuthor(sessionId: string, sectionId: string, subagentId?: string): Promise<SectionAuthor | undefined> {
+    return sectionAuthorsFrom(await this.readLog(sessionId, subagentId)).get(sectionId);
   }
 
   async toggleCheckbox(

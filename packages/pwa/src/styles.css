@@ -42,6 +42,8 @@
   --h-lg: 44px;
   /* Smallest comfortable touch target. Small controls reach it through an invisible hit area. */
   --hit: 44px;
+  /* A message's floating action bar: its buttons plus the bar's padding and border. */
+  --msg-bar-h: calc(var(--h-xs) + 8px);
 
   /* One gutter for the transcript and the dock so their edges line up. */
   --gutter: 14px;
@@ -60,6 +62,7 @@
   :root {
     --h-md: 40px;
     --gutter: 12px;
+    --msg-bar-h: calc(var(--h-sm) + 8px);
   }
 }
 
@@ -269,6 +272,7 @@ button:disabled {
   padding: 28px 24px;
   box-shadow: var(--shadow-float);
   position: relative;
+  animation: sheet-pop var(--dur-slow) var(--ease-out);
 }
 
 .auth-card::before,
@@ -335,10 +339,6 @@ button:disabled {
 
 .auth-card > :last-child {
   margin-bottom: 0;
-}
-
-.auth-card {
-  animation: sheet-pop var(--dur-slow) var(--ease-out);
 }
 
 .recovery-origin {
@@ -488,8 +488,10 @@ button:disabled {
   color: var(--bg-void);
 }
 
-.btn-primary:hover:not(:disabled) {
-  background: #ffffff;
+@media (hover: hover) {
+  .btn-primary:hover:not(:disabled) {
+    background: #ffffff;
+  }
 }
 
 .btn-secondary {
@@ -498,9 +500,11 @@ button:disabled {
   color: var(--text-primary);
 }
 
-.btn-secondary:hover:not(:disabled) {
-  background: var(--bg-hover);
-  border-color: var(--border-strong);
+@media (hover: hover) {
+  .btn-secondary:hover:not(:disabled) {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+  }
 }
 
 .btn-approve {
@@ -509,8 +513,10 @@ button:disabled {
   color: var(--accent-green);
 }
 
-.btn-approve:hover:not(:disabled) {
-  background: rgba(52, 211, 153, 0.22);
+@media (hover: hover) {
+  .btn-approve:hover:not(:disabled) {
+    background: rgba(52, 211, 153, 0.22);
+  }
 }
 
 .icon-btn {
@@ -532,9 +538,11 @@ button:disabled {
     transform var(--dur-fast) var(--ease-out);
 }
 
-.icon-btn:hover:not(:disabled) {
-  background: var(--bg-hover);
-  color: var(--text-primary);
+@media (hover: hover) {
+  .icon-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
 }
 
 .icon-btn-lit {
@@ -551,9 +559,11 @@ button:disabled {
   height: 16px;
 }
 
-.icon-btn-danger:hover:not(:disabled) {
-  color: var(--accent-red);
-  background: rgba(248, 113, 113, 0.12);
+@media (hover: hover) {
+  .icon-btn-danger:hover:not(:disabled) {
+    color: var(--accent-red);
+    background: rgba(248, 113, 113, 0.12);
+  }
 }
 
 .text-btn {
@@ -575,9 +585,11 @@ button:disabled {
     transform var(--dur-fast) var(--ease-out);
 }
 
-.text-btn:hover:not(:disabled) {
-  background: var(--bg-hover);
-  color: var(--text-primary);
+@media (hover: hover) {
+  .text-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
 }
 
 .text-btn-xs {
@@ -592,8 +604,7 @@ button:disabled {
   .text-btn::after,
   .btn-xs::after,
   .btn-sm::after,
-  .switch::after,
-  .chip-btn::after {
+  .switch::after {
     content: "";
     position: absolute;
     left: 50%;
@@ -655,19 +666,9 @@ button:disabled {
   white-space: nowrap;
 }
 
-.chip-leaf {
-  background: rgba(168, 255, 187, 0.12);
-  color: var(--accent-leaf);
-}
-
 .chip-amber {
   background: rgba(251, 191, 36, 0.14);
   color: var(--accent-amber);
-}
-
-.chip-purple {
-  background: rgba(192, 132, 252, 0.14);
-  color: var(--accent-purple);
 }
 
 /* ---------------------------------------------------------------------------
@@ -852,12 +853,6 @@ button:disabled {
   }
 }
 
-.session-live {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
 .brand-meta {
   display: flex;
   flex-direction: column;
@@ -948,6 +943,8 @@ button:disabled {
 }
 
 .session-row {
+  /* What the status cluster's tiles cut their outline from. */
+  --row-bg: var(--bg-surface);
   width: 100%;
   text-align: left;
   background: transparent;
@@ -963,12 +960,25 @@ button:disabled {
     transform var(--dur-fast) var(--ease-out);
 }
 
-.session-row:hover {
-  background: var(--bg-hover);
+@media (hover: hover) {
+  .session-row:hover {
+    --row-bg: var(--bg-hover);
+    background: var(--bg-hover);
+  }
 }
 
 .session-row:active {
   transform: scale(0.99);
+}
+
+.session-row-active {
+  --row-bg: var(--bg-active);
+}
+
+@media (hover: hover) {
+  .session-row-active:hover {
+    --row-bg: var(--bg-active);
+  }
 }
 
 .session-row-active {
@@ -1001,8 +1011,9 @@ button:disabled {
 .session-row-meta {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 6px;
-  min-height: 18px;
+  min-height: 22px;
   min-width: 0;
 }
 
@@ -1021,11 +1032,6 @@ button:disabled {
 .session-cwd > span {
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.session-live {
-  font-size: 12px;
-  font-weight: 500;
 }
 
 .pane-footer {
@@ -1129,8 +1135,10 @@ button:disabled {
     color var(--dur) var(--ease-out);
 }
 
-.subagent-pill:hover {
-  color: var(--text-primary);
+@media (hover: hover) {
+  .subagent-pill:hover {
+    color: var(--text-primary);
+  }
 }
 
 @media (pointer: coarse) {
@@ -1178,9 +1186,13 @@ button:disabled {
 }
 
 .transcript-items {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 12px;
+  /* A slot under the last item for its action bar or, while a turn runs, the
+     thinking row: both float there, so neither shifts the chat as it comes and goes. */
+  padding-bottom: calc(6px + var(--msg-bar-h));
 }
 
 /* New messages, answers and tools ease in as they arrive. */
@@ -1228,7 +1240,9 @@ button:disabled {
 
 .msg-row-user {
   display: flex;
+  flex-direction: column;
   justify-content: flex-end;
+  align-items: flex-end;
 }
 
 .msg-user-card {
@@ -1247,29 +1261,6 @@ button:disabled {
   border-color: rgba(251, 191, 36, 0.3);
 }
 
-.mention {
-  border-radius: 4px;
-  padding: 0 2px;
-  margin: 0 -2px;
-}
-
-.mention-agent {
-  color: var(--accent-blue);
-  font-weight: 500;
-}
-
-.mention-file {
-  color: var(--text-primary);
-  background: rgba(255, 255, 255, 0.07);
-  font-family: var(--font-mono);
-  font-size: 0.9em;
-}
-
-/* "Read 12:04" arrives with a short fade once the agent picks a steer up. */
-.msg-read-stamp {
-  animation: fade-in var(--dur-slow) var(--ease-out);
-}
-
 .msg-user-meta {
   display: flex;
   align-items: center;
@@ -1283,14 +1274,6 @@ button:disabled {
   font-weight: 500;
 }
 
-.unread-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  color: var(--accent-amber);
-  font-weight: 500;
-}
-
 .msg-user-text {
   margin: 0;
   white-space: pre-wrap;
@@ -1301,20 +1284,14 @@ button:disabled {
 .msg-user-footer {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  justify-content: flex-end;
+  gap: 5px;
   flex-wrap: wrap;
 }
 
 .msg-time {
   font-size: 11px;
   color: var(--text-muted);
-}
-
-.msg-actions {
-  display: flex;
-  align-items: center;
-  gap: 2px;
 }
 
 .msg-edit-box {
@@ -1375,6 +1352,21 @@ button:disabled {
   flex-direction: column;
   gap: 6px;
   padding: 2px 2px;
+}
+
+/* Who wrote a reply: provider mark, model, effort. */
+.section-byline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.section-byline-effort {
+  font-weight: 400;
+  color: var(--text-muted);
 }
 
 .section-pin-badge {
@@ -1537,8 +1529,10 @@ button:disabled {
   opacity: 1;
 }
 
-.tool-summary:hover:not(:disabled) {
-  background: var(--bg-hover);
+@media (hover: hover) {
+  .tool-summary:hover:not(:disabled) {
+    background: var(--bg-hover);
+  }
 }
 
 .tool-status-icon {
@@ -1668,11 +1662,26 @@ button:disabled {
 
 /* Thinking row */
 
+/* `tc switch`: who handed the reply to whom. */
+.handover-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 2px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
 .thinking-row {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: var(--msg-bar-h);
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 6px 2px;
+  padding: 0 2px;
   font-size: 13px;
 }
 
@@ -1708,8 +1717,10 @@ button:disabled {
   transition: background var(--dur) var(--ease-out), transform var(--dur-fast) var(--ease-out);
 }
 
-.jump-bottom-btn:hover {
-  background: var(--bg-active);
+@media (hover: hover) {
+  .jump-bottom-btn:hover {
+    background: var(--bg-active);
+  }
 }
 
 .jump-bottom-btn:active {
@@ -1850,8 +1861,10 @@ button:disabled {
   transition: color var(--dur) var(--ease-out);
 }
 
-.scheduled-toggle:hover {
-  color: var(--text-primary);
+@media (hover: hover) {
+  .scheduled-toggle:hover {
+    color: var(--text-primary);
+  }
 }
 
 .scheduled-toggle-icon {
@@ -1919,8 +1932,10 @@ button:disabled {
   transition: background var(--dur-fast) var(--ease-out);
 }
 
-.scheduled-row:hover:not(:disabled) {
-  background: var(--bg-hover);
+@media (hover: hover) {
+  .scheduled-row:hover:not(:disabled) {
+    background: var(--bg-hover);
+  }
 }
 
 .scheduled-row:disabled {
@@ -2116,8 +2131,10 @@ button:disabled {
     transform var(--dur-fast) var(--ease-out);
 }
 
-.model-chip:hover {
-  background: var(--bg-hover);
+@media (hover: hover) {
+  .model-chip:hover {
+    background: var(--bg-hover);
+  }
 }
 
 .model-chip:active {
@@ -2156,6 +2173,179 @@ button:disabled {
 
 .composer-input::placeholder {
   color: var(--text-muted);
+}
+
+/* ---------------------------------------------------------------------------
+   Live markdown in the composer: the textarea's own text is transparent and a
+   mirror behind it draws the same characters styled (ComposerMirror.tsx).
+   Both must lay text out identically, so the mirror shares the textarea's
+   metrics and its styles never change a glyph's width: bold is a stroke,
+   italic a slant, code and chips are backgrounds with no padding.
+   --------------------------------------------------------------------------- */
+
+.composer-field {
+  position: relative;
+}
+
+.composer-field .composer-input {
+  position: relative;
+  z-index: 1;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  caret-color: var(--text-primary);
+}
+
+.composer-field .composer-input::placeholder {
+  color: var(--text-muted);
+  -webkit-text-fill-color: var(--text-muted);
+}
+
+.composer-field .composer-input::selection {
+  background: var(--selection);
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+}
+
+.composer-mirror {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 0;
+  isolation: isolate;
+  overflow: hidden;
+  pointer-events: none;
+  /* The textarea's box and text metrics (.composer-input). */
+  padding: 6px calc((var(--h-md) - 18px) / 2) 2px;
+  font-size: 16px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: normal;
+  tab-size: 8;
+  color: var(--text-primary);
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.cm-line {
+  position: relative;
+}
+
+.cm-mk {
+  color: var(--text-muted);
+  -webkit-text-stroke-width: 0;
+}
+
+.cm-glyph {
+  color: var(--text-secondary);
+}
+
+.cm-b,
+.cm-heading {
+  -webkit-text-stroke: 0.55px currentColor;
+}
+
+.cm-word {
+  white-space: nowrap;
+}
+
+.cm-i {
+  display: inline-block;
+  transform: skewX(-11deg);
+  transform-origin: 0 75%;
+}
+
+.cm-s {
+  text-decoration: line-through;
+  text-decoration-color: var(--text-secondary);
+}
+
+.cm-link {
+  color: var(--accent-blue);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.cm-code {
+  color: #d4d4d8;
+  background: var(--bg-active);
+  border-radius: 4px;
+  box-shadow: 0 0 0 1px var(--border-subtle);
+}
+
+/* Chips as in sent messages, minus the padding (it would move the text). */
+.cm-chip {
+  --chip: var(--text-secondary);
+  --chip-bg: color-mix(in srgb, var(--chip) 16%, transparent);
+  color: var(--chip);
+  background: var(--chip-bg);
+  border-radius: 4px;
+  box-shadow: -2px 0 0 var(--chip-bg), 2px 0 0 var(--chip-bg);
+  -webkit-text-stroke: 0.3px currentColor;
+}
+
+.cm-chip-agent {
+  --chip: var(--accent-blue);
+}
+
+.cm-chip-file {
+  --chip: var(--accent-amber);
+}
+
+.cm-chip-macro {
+  --chip: var(--accent-purple);
+}
+
+.cm-chip-media {
+  --chip: var(--accent-green);
+}
+
+/* Quotes: grey text after the dimmed `>`, as on the desktop (no bar). */
+.cm-quote {
+  color: var(--text-secondary);
+}
+
+/* A fenced block: the rendered code block's surface and border, drawn per line. */
+.cm-fence,
+.cm-fence-delim {
+  color: #d4d4d8;
+}
+
+.cm-fence::before,
+.cm-fence-delim::before {
+  content: "";
+  position: absolute;
+  inset: 0 -6px;
+  z-index: -1;
+  background: var(--bg-surface);
+  box-shadow:
+    inset 1px 0 0 var(--border-subtle),
+    inset -1px 0 0 var(--border-subtle);
+}
+
+.cm-fence-first::before {
+  top: -2px;
+  border-top-left-radius: var(--radius-xs);
+  border-top-right-radius: var(--radius-xs);
+  box-shadow:
+    inset 1px 0 0 var(--border-subtle),
+    inset -1px 0 0 var(--border-subtle),
+    inset 0 1px 0 var(--border-subtle);
+}
+
+.cm-fence-last::before {
+  bottom: -2px;
+  border-bottom-left-radius: var(--radius-xs);
+  border-bottom-right-radius: var(--radius-xs);
+  box-shadow:
+    inset 1px 0 0 var(--border-subtle),
+    inset -1px 0 0 var(--border-subtle),
+    inset 0 -1px 0 var(--border-subtle);
+}
+
+.cm-fence-first.cm-fence-last::before {
+  box-shadow: inset 0 0 0 1px var(--border-subtle);
 }
 
 .composer-actions {
@@ -2198,8 +2388,31 @@ button:disabled {
   color: var(--bg-void);
 }
 
-.btn-circle-send:hover:not(:disabled) {
-  background: #ffffff;
+@media (hover: hover) {
+  .btn-circle-send:hover:not(:disabled) {
+    background: #ffffff;
+  }
+}
+
+/* Send button: long-press / right-click opens its menu, so no OS callout or text selection. */
+.send-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.btn-circle-send {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+  touch-action: manipulation;
+}
+
+.send-menu {
+  bottom: calc(100% + 8px);
+  right: 0;
+  min-width: 220px;
+  padding: 4px;
+  transform-origin: bottom right;
 }
 
 /* Nothing to send: a quiet outline rather than a greyed-out white disc. */
@@ -2217,8 +2430,10 @@ button:disabled {
   animation: pop-in var(--dur) var(--ease-out);
 }
 
-.btn-circle-stop:hover:not(:disabled) {
-  background: rgba(248, 113, 113, 0.25);
+@media (hover: hover) {
+  .btn-circle-stop:hover:not(:disabled) {
+    background: rgba(248, 113, 113, 0.25);
+  }
 }
 
 /* ---------------------------------------------------------------------------
@@ -2266,8 +2481,10 @@ button:disabled {
   color: var(--text-secondary);
 }
 
-.menu-item:hover {
-  background: var(--bg-hover);
+@media (hover: hover) {
+  .menu-item:hover {
+    background: var(--bg-hover);
+  }
 }
 
 @media (pointer: coarse) {
@@ -2327,15 +2544,14 @@ button:disabled {
   min-width: 0;
 }
 
-.picker-row:hover,
 .picker-row-active {
   background: var(--bg-active);
 }
 
-.picker-agent {
-  font-weight: 600;
-  color: var(--accent-blue);
-  flex-shrink: 0;
+@media (hover: hover) {
+  .picker-row:hover {
+    background: var(--bg-active);
+  }
 }
 
 .picker-name {
@@ -2516,8 +2732,10 @@ button:disabled {
   text-align: left;
 }
 
-.model-row:hover {
-  background: var(--bg-hover);
+@media (hover: hover) {
+  .model-row:hover {
+    background: var(--bg-hover);
+  }
 }
 
 .model-row-active {
@@ -2714,14 +2932,22 @@ button:disabled {
   color: var(--accent-leaf);
 }
 
-.trigger-opt:hover {
-  background: var(--bg-hover);
+@media (hover: hover) {
+  .trigger-opt:hover {
+    background: var(--bg-hover);
+  }
 }
 
-.trigger-opt-active,
-.trigger-opt-active:hover {
+.trigger-opt-active {
   border-color: rgba(168, 255, 187, 0.4);
   background: rgba(168, 255, 187, 0.06);
+}
+
+@media (hover: hover) {
+  .trigger-opt-active:hover {
+    border-color: rgba(168, 255, 187, 0.4);
+    background: rgba(168, 255, 187, 0.06);
+  }
 }
 
 .trigger-opt-title {
@@ -2738,13 +2964,10 @@ button:disabled {
 }
 
 .trigger-detail {
-  animation: rise-in var(--dur) var(--ease-out);
-}
-
-.trigger-detail {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  animation: rise-in var(--dur) var(--ease-out);
 }
 
 .preset-row {
@@ -2771,8 +2994,10 @@ button:disabled {
     transform var(--dur-fast) var(--ease-out);
 }
 
-.preset-chip:hover {
-  color: var(--text-primary);
+@media (hover: hover) {
+  .preset-chip:hover {
+    color: var(--text-primary);
+  }
 }
 
 .preset-chip:active {
@@ -2870,11 +3095,12 @@ button:disabled {
   max-width: 100%;
   min-height: 22px;
   margin: 1px 0;
-  padding: 0 7px;
+  padding: 0 6px;
   vertical-align: 1px;
-  border: none;
+  /* Tint and edge as on the desktop (selection.rs chip quads). */
+  border: 1px solid color-mix(in srgb, var(--chip) 28%, transparent);
   border-radius: var(--radius-xs);
-  background: color-mix(in srgb, var(--chip) 14%, transparent);
+  background: color-mix(in srgb, var(--chip) 13%, transparent);
   color: var(--chip);
   font: inherit;
   font-size: 0.88em;
@@ -2882,7 +3108,10 @@ button:disabled {
   line-height: 1.2;
   white-space: nowrap;
   text-decoration: none;
-  transition: background var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out);
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    opacity var(--dur-fast) var(--ease-out);
 }
 
 button.md-chip,
@@ -2895,12 +3124,14 @@ button.tc-chip {
 button.md-chip:active,
 button.tc-chip:active {
   background: color-mix(in srgb, var(--chip) 26%, transparent);
+  border-color: color-mix(in srgb, var(--chip) 40%, transparent);
 }
 
 @media (hover: hover) {
   button.md-chip:hover,
   button.tc-chip:hover {
     background: color-mix(in srgb, var(--chip) 22%, transparent);
+    border-color: color-mix(in srgb, var(--chip) 40%, transparent);
   }
 }
 
@@ -2947,8 +3178,17 @@ button.tc-chip:active {
   --chip: var(--text-muted);
   text-decoration: line-through;
   text-decoration-color: color-mix(in srgb, var(--chip) 70%, transparent);
-  outline: 1px dashed color-mix(in srgb, var(--chip) 60%, transparent);
-  outline-offset: -1px;
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--chip) 55%, transparent);
+  background: color-mix(in srgb, var(--chip) 8%, transparent);
+}
+
+@media (hover: hover) {
+  button.md-chip.is-unavailable:hover,
+  button.tc-chip.is-unavailable:hover {
+    background: color-mix(in srgb, var(--chip) 14%, transparent);
+    border-color: color-mix(in srgb, var(--chip) 70%, transparent);
+  }
 }
 
 .file-unavailable {
@@ -3045,7 +3285,7 @@ button.tc-chip:active {
 /* Chips inside a sent message read as words of it: same size, no extra lift. */
 .msg-user-text .tc-chip {
   font-size: 0.93em;
-  padding: 0 5px;
+  padding: 0 4px;
   min-height: 0;
   vertical-align: 0;
 }
@@ -3440,9 +3680,14 @@ button.tc-chip:active {
   transition: filter var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
 }
 
-.effort-pill-btn:hover,
 .effort-pill-open {
   filter: brightness(1.18);
+}
+
+@media (hover: hover) {
+  .effort-pill-btn:hover {
+    filter: brightness(1.18);
+  }
 }
 
 .effort-pill-btn:active {
@@ -3471,9 +3716,11 @@ button.tc-chip:active {
     color var(--dur-fast) var(--ease-out);
 }
 
-.effort-chip:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
+@media (hover: hover) {
+  .effort-chip:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
 }
 
 .effort-chip-active.effort-chip-none {
@@ -3512,20 +3759,13 @@ button.tc-chip:active {
   display: flex;
   align-items: center;
   gap: 7px;
-  padding: 10px 8px 4px;
+  /* The group's logo centred over its rows' larger logos. */
+  padding: 10px 8px 4px 12px;
 }
 
 .model-group-header .model-group-title {
   padding: 0;
   color: color-mix(in srgb, var(--provider-brand, var(--text-muted)) 55%, var(--text-secondary));
-}
-
-.model-group-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  flex-shrink: 0;
-  background: var(--provider-brand, var(--text-muted));
 }
 
 .model-row-meta {
@@ -3660,8 +3900,10 @@ button.tc-chip:active {
   color: var(--text-muted);
 }
 
-.session-row-new:hover {
-  color: var(--text-secondary);
+@media (hover: hover) {
+  .session-row-new:hover {
+    color: var(--text-secondary);
+  }
 }
 
 .session-row-new-icon {
@@ -3682,11 +3924,6 @@ button.tc-chip:active {
   position: relative;
 }
 
-.msg-row-user {
-  flex-direction: column;
-  align-items: flex-end;
-}
-
 .msg-action-bar-wrap {
   display: flex;
   align-items: center;
@@ -3705,6 +3942,21 @@ button.tc-chip:active {
   animation: pop-in var(--dur) var(--ease-out);
 }
 
+/* The last item's bar floats in the slot `.transcript-items` keeps for it. */
+.msg-action-bar-docked {
+  position: absolute;
+  top: 100%;
+  z-index: 6;
+}
+
+.msg-action-bar-docked.msg-action-bar-right {
+  right: 0;
+}
+
+.msg-action-bar-docked.msg-action-bar-left {
+  left: 0;
+}
+
 .msg-action-bar-hover {
   display: none;
 }
@@ -3713,8 +3965,7 @@ button.tc-chip:active {
   .msg-action-bar-hover {
     display: flex;
     position: absolute;
-    top: calc(100% + 4px);
-    margin-top: 0;
+    top: 100%;
     z-index: 6;
     opacity: 0;
     pointer-events: none;
@@ -3772,9 +4023,11 @@ button.tc-chip:active {
     transform var(--dur-fast) var(--ease-out);
 }
 
-.msg-action-btn:hover:not(:disabled) {
-  background: var(--bg-hover);
-  color: var(--text-primary);
+@media (hover: hover) {
+  .msg-action-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
 }
 
 .msg-action-btn:active:not(:disabled) {
@@ -3785,26 +4038,37 @@ button.tc-chip:active {
   color: var(--accent-leaf);
 }
 
-.msg-action-btn-leaf:hover:not(:disabled) {
-  background: rgba(168, 255, 187, 0.14);
-  color: var(--accent-leaf);
+@media (hover: hover) {
+  .msg-action-btn-leaf:hover:not(:disabled) {
+    background: rgba(168, 255, 187, 0.14);
+    color: var(--accent-leaf);
+  }
 }
 
 .msg-action-btn-danger {
   color: rgba(248, 113, 113, 0.82);
 }
 
-.msg-action-btn-danger:hover:not(:disabled) {
-  background: rgba(248, 113, 113, 0.14);
-  color: var(--accent-red);
+@media (hover: hover) {
+  .msg-action-btn-danger:hover:not(:disabled) {
+    background: rgba(248, 113, 113, 0.14);
+    color: var(--accent-red);
+  }
 }
 
 /* First tap of a two-tap confirm: solid red until the window lapses. */
-.msg-action-btn-armed,
-.msg-action-btn-armed:hover:not(:disabled) {
+.msg-action-btn-armed {
   background: rgba(248, 113, 113, 0.26);
   color: var(--accent-red);
   box-shadow: inset 0 0 0 1px var(--accent-red);
+}
+
+@media (hover: hover) {
+  .msg-action-btn-armed:hover:not(:disabled) {
+    background: rgba(248, 113, 113, 0.26);
+    color: var(--accent-red);
+    box-shadow: inset 0 0 0 1px var(--accent-red);
+  }
 }
 
 @media (pointer: coarse) {
@@ -3853,29 +4117,35 @@ button.tc-chip:active {
 
 .msg-action-tip-center {
   left: 50%;
-  transform: translateX(-50%) translateY(3px);
+  transform: translateX(calc(-50% + var(--tip-dx, 0px))) translateY(3px);
 }
 
 .msg-action-tip-center.msg-action-tip-open {
-  transform: translateX(-50%) translateY(0);
+  transform: translateX(calc(-50% + var(--tip-dx, 0px)));
 }
 
 .msg-action-tip-left {
   left: 0;
-  transform: translateY(3px);
-}
-
-.msg-action-tip-left.msg-action-tip-open {
-  transform: translateY(0);
 }
 
 .msg-action-tip-right {
   right: 0;
-  transform: translateY(3px);
 }
 
+.msg-action-tip-left,
+.msg-action-tip-right {
+  transform: translateX(var(--tip-dx, 0px)) translateY(3px);
+}
+
+.msg-action-tip-left.msg-action-tip-open,
 .msg-action-tip-right.msg-action-tip-open {
-  transform: translateY(0);
+  transform: translateX(var(--tip-dx, 0px));
+}
+
+/* No room above (the message sits at the top of the transcript): open below instead. */
+.msg-action-tip-below {
+  bottom: auto;
+  top: calc(100% + 7px);
 }
 
 .msg-action-tip-open {
@@ -3887,9 +4157,12 @@ button.tc-chip:active {
    Message delivery ticks & read-receipt popover
    --------------------------------------------------------------------------- */
 
-.msg-user-footer {
-  justify-content: flex-end;
-  gap: 5px;
+/* Sent without follow-up: a quiet bell-slash beside the time. */
+.msg-no-follow-up {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-muted);
+  opacity: 0.8;
 }
 
 .delivery-wrap {
@@ -3918,8 +4191,10 @@ button.tc-chip:active {
     transform var(--dur-fast) var(--ease-out);
 }
 
-.delivery-ticks:hover {
-  background: rgba(255, 255, 255, 0.06);
+@media (hover: hover) {
+  .delivery-ticks:hover {
+    background: rgba(255, 255, 255, 0.06);
+  }
 }
 
 .delivery-ticks:active {
@@ -3930,16 +4205,20 @@ button.tc-chip:active {
   color: var(--text-muted);
 }
 
-.delivery-ticks-unread:hover {
-  color: var(--text-secondary);
+@media (hover: hover) {
+  .delivery-ticks-unread:hover {
+    color: var(--text-secondary);
+  }
 }
 
 .delivery-ticks-read {
   color: rgba(168, 255, 187, 0.85);
 }
 
-.delivery-ticks-read:hover {
-  color: var(--accent-leaf);
+@media (hover: hover) {
+  .delivery-ticks-read:hover {
+    color: var(--accent-leaf);
+  }
 }
 
 @media (pointer: coarse) {
@@ -4005,24 +4284,6 @@ button.tc-chip:active {
 
 .session-list-item {
   position: relative;
-}
-
-.session-row {
-  --row-bg: var(--bg-surface);
-}
-
-.session-row:hover {
-  --row-bg: var(--bg-hover);
-}
-
-.session-row-active,
-.session-row-active:hover {
-  --row-bg: var(--bg-active);
-}
-
-.session-row-meta {
-  justify-content: space-between;
-  min-height: 22px;
 }
 
 .session-status-cluster {
@@ -4139,15 +4400,6 @@ button.tc-chip:active {
   color: var(--accent-green);
 }
 
-.agent-tile-term-icon {
-  width: 12px;
-  height: 12px;
-}
-
-.agent-tile-terminal.agent-tile-working .agent-tile-term-icon {
-  animation: term-pulse 1.4s ease-in-out infinite;
-}
-
 .agent-throbber {
   position: absolute;
   right: -3px;
@@ -4232,17 +4484,13 @@ button.tc-chip:active {
   filter: grayscale(1);
 }
 
-/* Terminals sit on their still idle frame instead of blinking. */
-.session-status-quiet .terminal-sprite-frame {
-  animation: none !important;
-}
-
-.session-status-quiet .terminal-sprite-idle .terminal-sprite-frame:nth-child(1) {
-  opacity: 1;
-}
-
+/* Terminals sit on their still idle frame instead of blinking. The cursor's
+   blink keeps running underneath (hidden through filter, which the blink's
+   opacity keyframes don't touch), so hovering the row shows it mid-cycle
+   instead of restarting it. */
 .session-status-quiet .terminal-sprite-idle .terminal-sprite-frame:nth-child(2) {
-  opacity: 0;
+  filter: opacity(0);
+  transition: filter var(--status-fade, 200ms) ease;
 }
 
 /* A mouse hovering a quiet row restores its colour (touch has no hover). */
@@ -4283,7 +4531,7 @@ button.tc-chip:active {
   }
 
   .session-row:hover .session-status-quiet .terminal-sprite-idle .terminal-sprite-frame:nth-child(2) {
-    animation: terminal-sprite-idle-fade 2400ms ease-in-out infinite !important;
+    filter: none;
   }
 }
 
@@ -4321,15 +4569,6 @@ button.tc-chip:active {
   }
   50% {
     opacity: 0.45;
-  }
-}
-
-@keyframes term-pulse {
-  0%, 100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.65;
   }
 }
 
@@ -4411,5 +4650,20 @@ button.tc-chip:active {
   .terminal-sprite-idle .terminal-sprite-frame:nth-child(1),
   .terminal-sprite-running .terminal-sprite-frame:nth-child(3) {
     opacity: 1 !important;
+  }
+}
+
+/* Touch has no hover, so list rows and buttons that only had a hover tint get a press tint instead. */
+@media (hover: none) {
+  .menu-item:active,
+  .model-row:active,
+  .scheduled-row:active:not(:disabled),
+  .tool-summary:active:not(:disabled),
+  .effort-chip:active {
+    background: var(--bg-hover);
+  }
+
+  .picker-row:active {
+    background: var(--bg-active);
   }
 }

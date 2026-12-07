@@ -730,6 +730,8 @@ export async function sendChatMessage(opts: {
   mentions?: Mention[];
   files?: FileRef[];
   schedule?: ScheduleTrigger;
+  /** Send without follow-up: the agent reads it next turn; no turn starts for it. */
+  noFollowUp?: boolean;
 }): Promise<void> {
   const session = activeSession.value;
   if (!session) return;
@@ -750,6 +752,9 @@ export async function sendChatMessage(opts: {
   }
   if (opts.schedule) {
     params.schedule = opts.schedule;
+  }
+  if (opts.noFollowUp) {
+    params.noFollowUp = true;
   }
 
   try {

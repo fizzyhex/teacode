@@ -16,7 +16,7 @@ use gpui::{
     Entity, FocusHandle, FontWeight, Image, ImageFormat, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
     ParentElement, PathPromptOptions, Pixels, Point, Render, RenderImage, Rgba, ScrollDelta,
-    ScrollHandle, ScrollWheelEvent, SharedString, SpringAnimation, SpringConfig, StatefulInteractiveElement,
+    ScrollEvent, ScrollHandle, SharedString, SpringAnimation, SpringConfig, StatefulInteractiveElement,
     Styled, StyledImage, Window, relative, App, DragMoveEvent, ExternalPaths, list, ListOffset,
     StyleRefinement, Subscription, WeakEntity,
 };
@@ -31,7 +31,7 @@ use crate::highlight::{color_for_highlight, highlight_code, HighlightSpan};
 use crate::icons::{broadcast_live_icon, flipbook_book_icon, icon, Icon};
 use crate::input::{
     active_macro_query, active_mention_query_for_models, active_slash_query, macro_ranges,
-    media_token_ranges, mention_ranges, TextInput, TextInputEvent,
+    leading_mention_ranges, media_token_ranges, mention_ranges, TextInput, TextInputEvent,
 };
 use crate::markdown::{parse_markdown, InlineSpan, MdBlock};
 use crate::media::{
@@ -224,7 +224,6 @@ struct PendingBrowserCommand {
 
 struct PendingBrowserIpcWaiter {
     rpc_request_id: String,
-    browser_id: String,
 }
 
 struct TerminalPane {
@@ -296,6 +295,63 @@ impl TimelineItem {
             Self::TurnFinished(_) => 3,
         }
     }
+}
+
+/// A shell run of exactly `tc switch <ticket>` (or `teacode switch <ticket>`),
+/// where a ticket is what the daemon mints: eight of `a-z` and `2-9`.
+fn is_switch_command(cmd: Option<&str>) -> bool {
+    let words: Vec<&str> = cmd.unwrap_or("").split_whitespace().collect();
+    let ticket = |t: &str| t.len() == 8 && t.bytes().all(|b| b.is_ascii_lowercase() || (b'2'..=b'9').contains(&b));
+    matches!(words.as_slice(), ["tc" | "teacode", "switch", t] if ticket(t))
+}
+
+/// Ids of the agent's own `tc switch` rows to leave out: the ones that
+/// succeeded, with the "handed over to" row (tool `handover`) beside them in
+/// the same unbroken run of tool rows, which says the same thing. A switch
+/// that failed has no such row and keeps its row with the error.
+fn hidden_switch_rows(timeline: &[TimelineItem]) -> std::collections::HashSet<String> {
+    let succeeded_switch = |item: &TimelineItem| match item {
+        TimelineItem::Tool(t) => {
+            matches!(t.tool.as_str(), "bash" | "shell")
+                && t.status == ToolRunStatus::Completed
+                && t.exit_code.unwrap_or(0) == 0
+                && is_switch_command(t.command.as_deref())
+        }
+        _ => false,
+    };
+    // Whether a handover row follows (or, going back, precedes) `ix` before any other kind of row.
+    let handover_beside = |ix: usize, forward: bool| {
+        let mut rest: Box<dyn Iterator<Item = &TimelineItem>> =
+            if forward { Box::new(timeline[ix + 1..].iter()) } else { Box::new(timeline[..ix].iter().rev()) };
+        rest.find_map(|it| match it {
+            TimelineItem::Tool(t) => (t.tool == "handover").then_some(true),
+            _ => Some(false),
+        })
+        .unwrap_or(false)
+    };
+    let mut hidden = std::collections::HashSet::new();
+    for (ix, item) in timeline.iter().enumerate() {
+        if let TimelineItem::Tool(t) = item {
+            if succeeded_switch(item) && (handover_beside(ix, true) || handover_beside(ix, false)) {
+                hidden.insert(t.id.clone());
+            }
+        }
+    }
+    hidden
+}
+
+/// A chip in a sent message: a file, an agent, a macro or an attachment.
+struct UserToken {
+    range: Range<usize>,
+    accent: Rgba,
+    /// A file's dimmed `:12-40`.
+    suffix: Option<Range<usize>>,
+    link: Option<LinkAction>,
+    /// The room left for a file's icon, and which icon.
+    icon: Option<(Range<usize>, Icon)>,
+    /// A file that isn't there any more: struck through, dashed edge.
+    missing: bool,
+    tip: Option<(SharedString, Option<&'static str>)>,
 }
 
 /// The view scope conversation rows register their selectable text under.
@@ -397,8 +453,11 @@ struct ConvModel {
     rows: Vec<ConvRow>,
     keys: Vec<SharedString>,
     sigs: Vec<u64>,
-    /// The last message or section: it keeps its action bar in the layout.
+    /// The last message or section, when only turn summaries follow it: its
+    /// action bar is docked in the bottom pad.
     latest: Option<SharedString>,
+    /// Row index of `latest`.
+    latest_ix: Option<usize>,
 }
 
 /// A tab that was just closed, drawn falling out of the strip.
@@ -580,6 +639,8 @@ enum MenuAction {
         subagent_id: Option<String>,
         message_id: String,
     },
+    /// The send button's menu: send the draft without asking for a reply.
+    SendWithoutFollowUp,
 }
 
 #[derive(Clone)]
@@ -607,6 +668,8 @@ fn icon_item(icon: Icon, label: impl Into<SharedString>, hint: Option<&'static s
 enum MenuOwner {
     NewTab,
     ComposerPlus,
+    /// The send button's menu (right-click): grows upward from its right edge.
+    ComposerSend,
     Layout,
 }
 
@@ -800,6 +863,9 @@ pub struct TeaCodeApp {
     focus_handle: FocusHandle,
     selection: SharedSelection,
     chat_scroll: ChatScroll,
+    /// Set when a message is sent without a follow-up turn (nothing streams
+    /// to keep the view pinned): the next row to land scrolls into view.
+    follow_sent_until: std::cell::Cell<Option<Instant>>,
     chat_scrollbar: ScrollbarState,
     pending_scroll_section: Rc<RefCell<Option<String>>>,
     highlighted_section: Option<String>,
@@ -888,6 +954,7 @@ impl TeaCodeApp {
         let search_input = cx.new(|cx| TextInput::new("Search", false, cx).with_leading_icon(Icon::MagnifyingGlass));
         let chat_input = cx.new(|cx| {
             TextInput::new("Message…", true, cx)
+                .with_markdown(true)
                 .with_media_paste(true)
                 .with_color_swatches(true)
         });
@@ -1118,6 +1185,7 @@ impl TeaCodeApp {
             focus_handle,
             selection,
             chat_scroll: ChatScroll::default(),
+            follow_sent_until: std::cell::Cell::new(None),
             chat_scrollbar: ScrollbarState::default(),
             pending_scroll_section: Rc::new(RefCell::new(None)),
             highlighted_section: None,
@@ -1550,6 +1618,9 @@ impl TeaCodeApp {
                     self.open_markdown_dialog(cx);
                     true
                 }
+                // Ctrl+K / Ctrl+B are link / bold while the composer or a doc
+                // has focus (they take the key first); with Shift they reach
+                // search / the sidebar from anywhere.
                 "k" => {
                     let handle = self.search_input.read(cx).focus_handle.clone();
                     handle.focus(window, cx);
@@ -1778,6 +1849,7 @@ impl TeaCodeApp {
                     "session.list" => {
                         if let Ok(list) = serde_json::from_value::<Vec<SessionSummary>>(val) {
                             self.sessions = list;
+                            self.session_status.forget_unlisted(&self.sessions);
                             if self.active_session_id.is_none() {
                                 if let Some(first) = self.sessions.first().map(|s| s.id.clone()) {
                                     self.select_session(first, cx);
@@ -2560,6 +2632,7 @@ impl TeaCodeApp {
     fn cleanup_empty_session(&mut self, id: &str) {
         self.client.call("session.delete", "session.delete", json!({ "id": id }));
         self.sessions.retain(|x| x.id != id);
+        self.session_status.forget_unlisted(&self.sessions);
         self.live_sessions.remove(id);
         details_mut!(self).remove(id);
         self.newly_created_sessions.remove(id);
@@ -2647,6 +2720,7 @@ impl TeaCodeApp {
         self.confirm_delete = None;
         self.client.call("session.delete", "session.delete", json!({ "id": id }));
         self.sessions.retain(|x| x.id != id);
+        self.session_status.forget_unlisted(&self.sessions);
         self.live_sessions.remove(&id);
         details_mut!(self).remove(&id);
         self.newly_created_sessions.remove(&id);
@@ -2718,8 +2792,19 @@ impl TeaCodeApp {
 
     fn extract_mentions_from_input(&self, text: &str) -> Vec<Mention> {
         let aliases = unique_aliases(&self.models);
+        self.mentions_for(mention_ranges(text, &aliases))
+    }
+
+    /// Only the mentions `text` starts with: they pick who answers; one
+    /// further in is just named.
+    fn leading_mentions_from_input(&self, text: &str) -> Vec<Mention> {
+        let aliases = unique_aliases(&self.models);
+        self.mentions_for(leading_mention_ranges(text, &aliases))
+    }
+
+    fn mentions_for(&self, found: Vec<(Range<usize>, String)>) -> Vec<Mention> {
         let mut out: Vec<Mention> = Vec::new();
-        for (_, alias) in mention_ranges(text, &aliases) {
+        for (_, alias) in found {
             let (model, reasoning) = self.mention_for(&alias);
             out.push(Mention {
                 agent: model.map(|m| m.agent_alias.clone()).unwrap_or(alias),
@@ -2841,7 +2926,7 @@ impl TeaCodeApp {
     }
 
     fn target_model_for_composer(&self, draft: &str) -> Option<&ModelInfo> {
-        let mentions = self.extract_mentions_from_input(draft);
+        let mentions = self.leading_mentions_from_input(draft);
         let candidate = mentions
             .first()
             .cloned()
@@ -2872,13 +2957,46 @@ impl TeaCodeApp {
     /// Sends `text` to the active conversation. Returns false (and keeps the
     /// draft) when it couldn't be sent yet.
     pub(crate) fn send_chat_message(&mut self, text: String, cx: &mut Context<Self>) -> bool {
-        self.send_chat_message_with_schedule(text, None, cx)
+        self.send_chat_message_with(text, None, false, cx)
+    }
+
+    /// The composer's send button: send the draft (if any) and clear it.
+    /// `no_follow_up`: the agent reads it at its next turn; no turn starts for it.
+    fn send_draft(&mut self, no_follow_up: bool, cx: &mut Context<Self>) {
+        let text = self.chat_input.read(cx).value().trim().to_string();
+        if text.is_empty() && self.pending_attachments.is_empty() {
+            return;
+        }
+        if self.send_chat_message_with(text, None, no_follow_up, cx) {
+            self.chat_input.update(cx, |i, cx| i.clear(cx));
+        }
+    }
+
+    /// Right-click on the send button: "Send without follow-up", growing
+    /// upward from the composer's right edge.
+    fn open_send_menu(&mut self, fallback: Point<Pixels>, cx: &mut Context<Self>) {
+        let pos = match self.composer_bounds.get() {
+            Some(b) => point(b.right() - px(1.), b.top()),
+            None => fallback,
+        };
+        let entries = vec![icon_item(Icon::BellSlash, "Send without follow-up", None, MenuAction::SendWithoutFollowUp)];
+        self.open_menu_for(MenuOwner::ComposerSend, pos, entries, cx);
     }
 
     pub(crate) fn send_chat_message_with_schedule(
         &mut self,
         text: String,
         schedule: Option<ScheduleTrigger>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.send_chat_message_with(text, schedule, false, cx)
+    }
+
+    fn send_chat_message_with(
+        &mut self,
+        text: String,
+        schedule: Option<ScheduleTrigger>,
+        no_follow_up: bool,
         cx: &mut Context<Self>,
     ) -> bool {
         if let Some(reason) = self.blocked_by_setup(&text) {
@@ -2920,6 +3038,8 @@ impl TeaCodeApp {
         let mut params = json!({ "sessionId": session_id, "text": text, "mentions": mentions });
         if let Some(trigger) = schedule {
             params["schedule"] = json!(trigger);
+        } else if no_follow_up {
+            params["noFollowUp"] = json!(true);
         }
         if !attachments_json.is_empty() {
             params["attachments"] = json!(attachments_json);
@@ -2941,11 +3061,15 @@ impl TeaCodeApp {
             params["cwd"] = json!(null);
         }
         let live_key = Self::live_key(&session_id, self.active_subagent_id());
-        if !is_scheduled && !self.is_active_streaming() {
+        // Sent without follow-up, no reply is coming.
+        if !is_scheduled && !no_follow_up && !self.is_active_streaming() {
             self.live_sessions.entry(live_key.clone()).or_default().awaiting_reply = true;
         }
         self.client.call(format!("chat.send:{live_key}"), "chat.send", params);
         self.chat_scroll.scroll_to_bottom();
+        if no_follow_up && !is_scheduled {
+            self.follow_sent_until.set(Some(Instant::now() + Duration::from_secs(10)));
+        }
         self.picker = None;
         self.macro_picker = None;
         self.command_picker = None;
@@ -3043,13 +3167,20 @@ impl TeaCodeApp {
                 let local_md = strip_file_url_to_path_str(&url)
                     .filter(|_| !url.contains("://") || url.starts_with("file://"))
                     .map(|raw| resolve_candidate_path(&raw, self.active_cwd.as_deref()))
-                    .filter(|p| docs::is_markdown_path(p) && p.is_file());
+                    .filter(|p| docs::is_markdown_path(p) && !crate::util::is_non_local(p) && p.is_file());
                 if let Some((subagent_id, section_id)) = self.find_target_section(&url) {
                     self.jump_to_section(subagent_id, section_id, cx);
                 } else if let Some(path) = local_md {
                     self.open_doc_path(path, true, cx);
-                } else {
-                    cx.open_url(&url);
+                } else if let Some(path) = (!url.contains(':') && !crate::util::is_non_local_path(&url))
+                    .then(|| resolve_candidate_path(&url, self.active_cwd.as_deref()))
+                    .filter(|p| !crate::util::is_non_local(p) && p.is_file())
+                {
+                    // A bare name like `main.rs` reads as a web address, but
+                    // one that names a file here opens that file.
+                    self.open_mentioned_file(path, None, cx);
+                } else if let Some(web) = file_chips::safe_web_url(&url) {
+                    cx.open_url(&web);
                 }
             }
             LinkAction::FocusTab(tab_id) => {
@@ -4053,6 +4184,7 @@ impl TeaCodeApp {
             MenuAction::MessageRetract { session_id, subagent_id, message_id } => {
                 self.message_retract(session_id, subagent_id, message_id);
             }
+            MenuAction::SendWithoutFollowUp => self.send_draft(true, cx),
         }
         cx.notify();
     }
@@ -4434,7 +4566,6 @@ impl TeaCodeApp {
                         continue;
                     }
                     let code = cmd.params.get("code").and_then(|v| v.as_str()).unwrap_or("");
-                    let bid = self.browsers[idx].id.clone();
                     self.browsers[idx].agent_active = true;
                     let ipc_id = cmd.request_id.clone();
                     if let Err(e) = self.browsers[idx].eval_exec(&ipc_id, code, cx) {
@@ -4445,7 +4576,6 @@ impl TeaCodeApp {
                             ipc_id,
                             PendingBrowserIpcWaiter {
                                 rpc_request_id: cmd.request_id,
-                                browser_id: bid,
                             },
                         );
                     }
@@ -4462,7 +4592,6 @@ impl TeaCodeApp {
                     let x = cmd.params.get("x").and_then(|v| v.as_f64());
                     let y = cmd.params.get("y").and_then(|v| v.as_f64());
                     let selector = cmd.params.get("selector").and_then(|v| v.as_str());
-                    let bid = self.browsers[idx].id.clone();
                     self.browsers[idx].agent_active = true;
                     let ipc_id = cmd.request_id.clone();
                     if let Err(e) = self.browsers[idx].eval_move(&ipc_id, x, y, selector, cx) {
@@ -4473,7 +4602,6 @@ impl TeaCodeApp {
                             ipc_id,
                             PendingBrowserIpcWaiter {
                                 rpc_request_id: cmd.request_id,
-                                browser_id: bid,
                             },
                         );
                     }
@@ -4488,7 +4616,6 @@ impl TeaCodeApp {
                         continue;
                     }
                     let actions = cmd.params.get("actions").cloned().unwrap_or_else(|| json!([]));
-                    let bid = self.browsers[idx].id.clone();
                     self.browsers[idx].agent_active = true;
                     let ipc_id = cmd.request_id.clone();
                     if let Err(e) = self.browsers[idx].eval_input(&ipc_id, &actions, cx) {
@@ -4499,7 +4626,6 @@ impl TeaCodeApp {
                             ipc_id,
                             PendingBrowserIpcWaiter {
                                 rpc_request_id: cmd.request_id,
-                                browser_id: bid,
                             },
                         );
                     }
@@ -5657,7 +5783,7 @@ impl TeaCodeApp {
         let mut seen_image_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
         for block in blocks.iter() {
             if let MdBlock::Image { src, .. } = block {
-                if let Some(t) = file_chips::file_link_target(src) {
+                if let Some(t) = file_chips::image_src_target(src) {
                     let look = file_chips::look_up_file(&t.path, cwd, Some(section_path));
                     seen_image_paths.insert(normalize_path_cmp(&look.path.to_string_lossy()));
                 }
@@ -6658,7 +6784,7 @@ impl TeaCodeApp {
             .get(session_id)
             .and_then(|d| d.cwd.as_deref())
             .or_else(|| self.active_detail().and_then(|d| d.cwd.as_deref()));
-        let target = file_chips::file_link_target(src);
+        let target = file_chips::image_src_target(src);
         let look = target.as_ref().map(|t| file_chips::look_up_file(&t.path, cwd, Some(section_path)));
         let card_name = || {
             if !alt.is_empty() {
@@ -6685,9 +6811,12 @@ impl TeaCodeApp {
             }
         }
         let Some(path) = look.filter(|l| l.exists && !l.dir).map(|l| l.path) else {
-            // Fallback: clickable link for a remote URL.
+            // Fallback: clickable link for a remote URL; anything else is plain text.
             let url = src.to_string();
             let label = if alt.is_empty() { src.to_string() } else { alt.to_string() };
+            if file_chips::safe_web_url(&url).is_none() {
+                return div().text_size(px(12.5)).text_color(colors::TEXT_MUTED()).child(label).into_any_element();
+            }
             return div()
                 .id(SharedString::from(format!("md-img-link-{key}")))
                 .text_size(px(12.5))
@@ -7250,20 +7379,59 @@ impl TeaCodeApp {
 
     fn render_user_message(&self, msg: &UserMessage, cx: &mut Context<Self>) -> AnyElement {
         let aliases = unique_aliases(&self.models);
-        let text = &msg.text;
         // Each token once, files first (they outrank a model alias sharing
         // their first word), each a chip in its accent.
-        let mut tokens: Vec<(Range<usize>, Rgba, Option<Range<usize>>, Option<LinkAction>)> = Vec::new();
+        let mut tokens: Vec<UserToken> = Vec::new();
+        // A file token `@src/app.rs:12` reads like a reply's file chip: an
+        // icon in place of the `@`, the name, the lines dimmed; struck
+        // through when the file is gone.
         let file_labels: Vec<String> = msg.files.iter().map(|f| f.label.clone()).collect();
-        for (r, label) in crate::input::file_token_ranges(text, &file_labels) {
-            let at = crate::input::file_token_lines(text, &r, &label);
-            let link = msg
-                .files
-                .iter()
-                .find(|f| f.label == label)
-                .map(|f| LinkAction::OpenFile(PathBuf::from(&f.path), at.as_ref().map(|(_, l)| *l)));
-            tokens.push((r, colors::ACCENT_AMBER(), at.map(|(s, _)| s), link));
+        let cwd = self.active_detail().and_then(|d| d.cwd.as_deref());
+        let mut text = String::with_capacity(msg.text.len());
+        let mut last = 0;
+        for (r, label) in crate::input::file_token_ranges(&msg.text, &file_labels) {
+            let Some(file) = msg.files.iter().find(|f| f.label == label) else { continue };
+            let at = crate::input::file_token_lines(&msg.text, &r, &label);
+            // A network share stays plain text: no chip, no lookup.
+            if crate::util::is_non_local_path(&file.path) {
+                continue;
+            }
+            let look = file_chips::look_up_file(&file.path, cwd, None);
+            let accent = if look.exists { colors::ACCENT_AMBER() } else { colors::TEXT_MUTED() };
+            text.push_str(&msg.text[last..r.start]);
+            last = r.end;
+            let start = text.len();
+            text.push_str(file_chips::CHIP_PAD);
+            let icon_at = text.len();
+            text.push_str(file_chips::CHIP_ICON_ROOM);
+            let icon_r = icon_at..text.len();
+            text.push_str(&label.replace(' ', "\u{a0}"));
+            let suffix = at.as_ref().map(|(s, _)| {
+                let sfx_start = text.len();
+                text.push_str(&msg.text[s.clone()]);
+                sfx_start..text.len()
+            });
+            text.push_str(file_chips::CHIP_PAD);
+            let glyph = if look.dir {
+                Icon::Folder
+            } else if file_chips::is_image_name(&file.path) {
+                Icon::Image
+            } else {
+                Icon::File
+            };
+            let tip: SharedString = look.path.to_string_lossy().into_owned().into();
+            tokens.push(UserToken {
+                range: start..text.len(),
+                accent,
+                suffix,
+                link: Some(LinkAction::OpenFile(PathBuf::from(&file.path), at.map(|(_, l)| l))),
+                icon: Some((icon_r, glyph)),
+                missing: !look.exists,
+                tip: Some((tip, (!look.exists).then_some(file_chips::FileUnavailable::Missing.label()))),
+            });
         }
+        text.push_str(&msg.text[last..]);
+        let text = &text;
         let macro_names = Self::all_macro_names(&self.macros);
         let att_names: Vec<String> = msg.attachments.iter().map(|a| a.name.clone()).collect();
         let kinds: [(Vec<Range<usize>>, Rgba); 3] = [
@@ -7273,60 +7441,81 @@ impl TeaCodeApp {
         ];
         for (ranges, accent) in kinds {
             for r in ranges {
-                if !tokens.iter().any(|(er, ..)| er.start < r.end && r.start < er.end) {
-                    tokens.push((r, accent, None, None));
+                if !tokens.iter().any(|t| t.range.start < r.end && r.start < t.range.end) {
+                    tokens.push(UserToken { range: r, accent, suffix: None, link: None, icon: None, missing: false, tip: None });
                 }
             }
         }
-        tokens.sort_by_key(|(r, ..)| r.start);
-        let skip: Vec<Range<usize>> = tokens.iter().map(|(r, ..)| r.clone()).collect();
-        // Styled pieces, chips and links all ride through the swatch insertion.
+        tokens.sort_by_key(|t| t.range.start);
+        let skip: Vec<Range<usize>> = tokens.iter().map(|t| t.range.clone()).collect();
+        // Styled pieces, chips, icons and links all ride through the swatch insertion.
         #[derive(Clone)]
         enum Tag {
             Style(SpanStyle),
-            Chip(gpui::Hsla),
-            Link(LinkAction),
+            Chip(gpui::Hsla, bool),
+            Icon(Icon, gpui::Hsla),
+            Link(LinkAction, Option<(SharedString, Option<&'static str>)>),
         }
         let mut tagged: Vec<(Range<usize>, Tag)> = Vec::new();
-        for (r, accent, suffix, link) in &tokens {
-            match suffix {
+        for t in &tokens {
+            let (r, accent) = (&t.range, t.accent);
+            let mut label = chip_text(accent);
+            label.strikethrough = t.missing;
+            match &t.suffix {
                 Some(sfx) => {
-                    tagged.push((r.start..sfx.start, Tag::Style(chip_text(*accent))));
-                    tagged.push((sfx.clone(), Tag::Style(chip_suffix_text(*accent))));
+                    tagged.push((r.start..sfx.start, Tag::Style(label)));
+                    let mut st = chip_suffix_text(accent);
+                    st.strikethrough = t.missing;
+                    tagged.push((sfx.clone(), Tag::Style(st)));
                 }
-                None => tagged.push((r.clone(), Tag::Style(chip_text(*accent)))),
+                None => tagged.push((r.clone(), Tag::Style(label))),
             }
-            tagged.push((r.clone(), Tag::Chip((*accent).into())));
-            if let Some(l) = link {
-                tagged.push((r.clone(), Tag::Link(l.clone())));
+            tagged.push((r.clone(), Tag::Chip(accent.into(), t.missing)));
+            if let Some((icon_r, glyph)) = &t.icon {
+                tagged.push((icon_r.clone(), Tag::Icon(*glyph, accent.into())));
+            }
+            if let Some(l) = &t.link {
+                tagged.push((r.clone(), Tag::Link(l.clone(), t.tip.clone())));
             }
         }
         let (text, tagged, skip) = crate::prompt_link::nobreak_hyphens(text, &skip, &tagged);
         let (text, remapped, swatches) = insert_swatches(&text, &tagged, &skip);
         let mut spans: Vec<(Range<usize>, SpanStyle)> = Vec::new();
         let mut chips: Vec<(Range<usize>, gpui::Hsla)> = Vec::new();
-        let mut color_links: Vec<(Range<usize>, LinkAction)> = Vec::new();
+        let mut dashed: Vec<bool> = Vec::new();
+        let mut icons: Vec<crate::selection::InlineIcon> = Vec::new();
+        let mut color_links: Vec<(Range<usize>, LinkAction, Option<(SharedString, Option<&'static str>)>)> = Vec::new();
         for (r, tag) in remapped {
             match tag {
                 Tag::Style(st) => spans.push((r, st)),
-                Tag::Chip(c) => chips.push((r, c)),
-                Tag::Link(l) => color_links.push((r, l)),
+                Tag::Chip(c, d) => {
+                    chips.push((r, c));
+                    dashed.push(d);
+                }
+                Tag::Icon(glyph, color) => icons.push(crate::selection::InlineIcon {
+                    at: r,
+                    path: glyph.path().into(),
+                    color,
+                    size: px(file_chips::CHIP_ICON),
+                    inset: px(0.5),
+                }),
+                Tag::Link(l, tip) => color_links.push((r, l, tip)),
             }
         }
         for (full_r, sw_len, c) in swatches {
             let sw_r = full_r.start..full_r.start + sw_len;
             let raw = text[full_r.start + sw_len..full_r.end].to_string();
             spans.push((sw_r, SpanStyle { color: Some(rgba(c.to_u32()).into()), ..Default::default() }));
-            color_links.push((full_r, LinkAction::Color { color: c, raw }));
+            color_links.push((full_r, LinkAction::Color { color: c, raw }, None));
         }
         spans.sort_by_key(|(r, _)| r.start);
-        color_links.sort_by_key(|(r, _)| r.start);
+        color_links.sort_by_key(|(r, ..)| r.start);
         let text_for_menu = msg.text.clone();
         let is_unread = msg.is_unread();
         // Read in the last moment: the amber "unread" edge fades out once.
         let just_read = !is_unread
             && msg.read_at.as_deref().and_then(elapsed_secs_since_rfc3339).is_some_and(|s| s <= 1);
-        let can_send_now = self.can_manage_unread_message(msg);
+        let can_send_now = self.can_manage_unread_message(msg) && msg.can_send_now();
         let is_own_unread = self.is_own_unread_message(msg);
         let active_sid = self.active_session_id.clone();
         let active_sub = self.active_subagent_id().map(str::to_string);
@@ -7460,6 +7649,18 @@ impl TeaCodeApp {
                                     .flex()
                                     .items_center()
                                     .gap(px(2.0))
+                                    .when(msg.no_follow_up, |d| {
+                                        // Sent without follow-up: a quiet bell-slash, no banner.
+                                        d.child(
+                                            div()
+                                                .id(SharedString::from(format!("msg-nfu-{}", msg.id)))
+                                                .mr(px(2.0))
+                                                .flex()
+                                                .items_center()
+                                                .tooltip(tooltip(message_actions::NO_FOLLOW_UP_LABEL, None))
+                                                .child(icon(Icon::BellSlash, 11.0, colors::TEXT_MUTED())),
+                                        )
+                                    })
                                     .child(clock_utc(&msg.timestamp))
                                     .when(msg.shows_delivery_ticks(), |d| d.child(self.delivery_ticks(msg, cx))),
                             ),
@@ -7501,13 +7702,24 @@ impl TeaCodeApp {
                                 .line_height(px(21.0))
                                 .text_color(colors::TEXT_PRIMARY())
                                 .child({
-                                    let st = SelectableText::new(&self.selection, format!("msg:{}", msg.id), GROUP_CHAT, text).spans(spans).chips(chips);
+                                    let st = SelectableText::new(&self.selection, format!("msg:{}", msg.id), GROUP_CHAT, text)
+                                        .spans(spans)
+                                        .chips(chips)
+                                        .dashed_chips(dashed)
+                                        .icons(icons);
                                     if color_links.is_empty() {
                                         st
                                     } else {
                                         let weak = cx.entity().downgrade();
-                                        let (ranges, actions): (Vec<_>, Vec<_>) = color_links.into_iter().unzip();
-                                        st.links(ranges, move |ix, anchor, _window, cx| {
+                                        let mut ranges = Vec::with_capacity(color_links.len());
+                                        let mut actions = Vec::with_capacity(color_links.len());
+                                        let mut tips = Vec::with_capacity(color_links.len());
+                                        for (r, a, t) in color_links {
+                                            ranges.push(r);
+                                            actions.push(a);
+                                            tips.push(t);
+                                        }
+                                        st.link_tips(tips).links(ranges, move |ix, anchor, _window, cx| {
                                             if let Some(a) = actions.get(ix).cloned() {
                                                 let _ = weak.update(cx, |this, cx| this.run_link(a, None, Some(anchor), cx));
                                             }
@@ -7669,9 +7881,14 @@ impl TeaCodeApp {
             .into_any_element()
     }
 
-    /// Who answered a section: its agent id if the daemon set one, else the
-    /// model mentioned by the latest user message before it, else the default.
+    /// Who answered a section: the author the daemon stored with it. Sections
+    /// from older daemons have none, so for those it's a guess: their agent id
+    /// if set, else the model mentioned by the latest user message before
+    /// them, else the default.
     fn section_author(&self, section: &ChatSection) -> (String, String) {
+        if let Some(stored) = stored_section_author(section) {
+            return stored;
+        }
         let by_alias = |alias: &str| {
             let (m, _) = self.mention_for(alias);
             (alias.to_string(), m.map(|m| m.display_name.clone()).unwrap_or_else(|| capitalize(alias)))
@@ -8061,6 +8278,28 @@ impl TeaCodeApp {
         box_el.into_any_element()
     }
 
+    /// `tc switch`: one quiet line ("Copilot handed over to Claude Code"), not a tool card.
+    fn render_handover_line(t: &ToolRunInfo) -> AnyElement {
+        div()
+            .id(SharedString::from(format!("handover-{}", t.id)))
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .px(px(2.0))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(icon(Icon::ArrowBendDownRight, 12.0, colors::TEXT_MUTED()))
+            .child(
+                div()
+                    .min_w_0()
+                    .text_size(px(11.5))
+                    .text_color(colors::TEXT_MUTED())
+                    .child(t.title.clone()),
+            )
+            .into_any_element()
+    }
+
     fn render_tool_card(
         &self,
         session_id: &str,
@@ -8068,6 +8307,9 @@ impl TeaCodeApp {
         children: &[ToolRunInfo],
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if t.tool == "handover" {
+            return Self::render_handover_line(t);
+        }
         let tid = t.id.clone();
         let s_id = session_id.to_string();
         let accent = match t.status {
@@ -8778,7 +9020,7 @@ impl TeaCodeApp {
                     .items_center()
                     .justify_between()
                     .child(section_label("Sessions"))
-                    .child(section_label(self.sessions.len().to_string())),
+                    .when(!self.sessions.is_empty(), |d| d.child(section_label(self.sessions.len().to_string()))),
             )
             .child(
                 div()
@@ -8793,14 +9035,11 @@ impl TeaCodeApp {
                     .flex_col()
                     .gap(px(2.0))
                     .when(searching.is_none() && self.connected, |d| d.child(self.render_new_session_row(cx)))
-                    .when(self.sessions.is_empty(), |d| {
-                        d.child(div().px(px(8.)).py(px(12.)).text_size(px(12.)).text_color(colors::TEXT_MUTED()).child(if self.connected {
-                            "No sessions".to_string()
-                        } else if let Some(hint) = &self.auth_error {
-                            hint.clone()
-                        } else {
-                            "Connecting…".to_string()
-                        }))
+                    // A sign-in failure is told once, by the banner over the composer.
+                    .when(self.sessions.is_empty() && (self.connected || self.auth_error.is_none()), |d| {
+                        d.child(div().px(px(8.)).py(px(12.)).text_size(px(12.)).text_color(colors::TEXT_MUTED()).child(
+                            if self.connected { "No sessions" } else { "Connecting…" },
+                        ))
                     })
                     .children(self.sessions.iter().map(|s| {
                         let (sid, sid_del, sid_menu, sid_hover) = (s.id.clone(), s.id.clone(), s.id.clone(), s.id.clone());
@@ -9658,6 +9897,7 @@ impl TeaCodeApp {
         let lit = self.composer_glow_level(!draft.is_empty());
         let draft_colors = find_colors(&draft);
         let mentions = self.extract_mentions_from_input(&draft);
+        let answering_mention = !self.leading_mentions_from_input(&draft).is_empty();
         let can_send = !draft.trim().is_empty() || !self.pending_attachments.is_empty();
         let active_cwd = self.active_cwd.clone();
         let default_model = self.active_default_model_label();
@@ -10168,7 +10408,7 @@ impl TeaCodeApp {
                                     })
                             })
                             .children(self.render_git_chip(cx))
-                            .when(mentions.is_empty(), |d| {
+                            .when(!answering_mention, |d| {
                                 d.children(default_model.map(|name| {
                                     div()
                                         .min_w_0()
@@ -10181,6 +10421,10 @@ impl TeaCodeApp {
                             .child(div().flex_1())
                             .child({
                                 let streaming = self.is_active_streaming();
+                                let send_menu_open = self
+                                    .context_menu
+                                    .as_ref()
+                                    .is_some_and(|m| m.owner == Some(MenuOwner::ComposerSend));
                                 div()
                                     .flex_shrink_0()
                                     .flex()
@@ -10200,15 +10444,17 @@ impl TeaCodeApp {
                                                 .justify_center()
                                                 .cursor_pointer()
                                                 .hover(|s| s.bg(colors::ACCENT_LEAF()).shadow(vec![leaf_glow(0.35, 16.0, 0.0)]))
-                                                .tooltip(tooltip("Send — read at the agent's next step", Some("Enter")))
-                                                .on_click(cx.listener(|this, _ev, _w, cx| {
-                                                    let text = this.chat_input.read(cx).value().trim().to_string();
-                                                    if !text.is_empty() || !this.pending_attachments.is_empty() {
-                                                        if this.send_chat_message(text, cx) {
-                                                            this.chat_input.update(cx, |i, cx| i.clear(cx));
-                                                        }
-                                                    }
-                                                }))
+                                                .when(!send_menu_open, |d| {
+                                                    d.tooltip(tooltip("Send — read at the agent's next step", Some("Enter")))
+                                                })
+                                                .on_click(cx.listener(|this, _ev, _w, cx| this.send_draft(false, cx)))
+                                                .on_mouse_down(
+                                                    MouseButton::Right,
+                                                    cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
+                                                        this.open_send_menu(ev.position, cx);
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
                                                 .child(icon(Icon::PaperPlaneRightFill, scale::ICON, colors::BG_VOID())),
                                         )
                                     })
@@ -10241,15 +10487,17 @@ impl TeaCodeApp {
                                                         .hover(|s| s.bg(colors::ACCENT_LEAF()).shadow(vec![leaf_glow(0.35, 16.0, 0.0)]))
                                                 })
                                                 .when(!can_send, |d| d.bg(colors::BG_ACTIVE()))
-                                                .tooltip(tooltip("Send", Some("Enter")))
-                                                .on_click(cx.listener(|this, _ev, _w, cx| {
-                                                    let text = this.chat_input.read(cx).value().trim().to_string();
-                                                    if !text.is_empty() || !this.pending_attachments.is_empty() {
-                                                        if this.send_chat_message(text, cx) {
-                                                            this.chat_input.update(cx, |i, cx| i.clear(cx));
-                                                        }
-                                                    }
-                                                }))
+                                                .when(!send_menu_open, |d| d.tooltip(tooltip("Send", Some("Enter"))))
+                                                .on_click(cx.listener(|this, _ev, _w, cx| this.send_draft(false, cx)))
+                                                .when(can_send, |d| {
+                                                    d.on_mouse_down(
+                                                        MouseButton::Right,
+                                                        cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
+                                                            this.open_send_menu(ev.position, cx);
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    )
+                                                })
                                                 .child(icon(
                                                     Icon::PaperPlaneRightFill,
                                                     14.0,
@@ -11172,6 +11420,8 @@ impl TeaCodeApp {
         let upward = menu.owner == Some(MenuOwner::ComposerPlus);
         let (position, corner, drift) = if upward {
             (point(menu.position.x, self.above_composer(menu.position.y)), Corner::BottomLeft, 6.0)
+        } else if menu.owner == Some(MenuOwner::ComposerSend) {
+            (point(menu.position.x, self.above_composer(menu.position.y)), Corner::BottomRight, 6.0)
         } else {
             (menu.position, Corner::TopLeft, -6.0)
         };
@@ -11469,7 +11719,7 @@ impl TeaCodeApp {
                 .justify_center()
                 .overflow_hidden()
                 .when(live, |d| {
-                    d.on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _w, cx| {
+                    d.on_scroll(cx.listener(|this, ev: &ScrollEvent, _w, cx| {
                         let dy = match ev.delta {
                             ScrollDelta::Lines(p) => p.y,
                             ScrollDelta::Pixels(p) => f32::from(p.y) / 40.0,
@@ -11667,16 +11917,31 @@ impl TeaCodeApp {
     fn render_conversation_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let tab = self.active_tab.clone().unwrap_or(ActiveTab::Chat);
         let pane_key = self.conv_key(&tab);
+        let rows_before = self.conv_models.borrow().get(&pane_key).map(|m| m.keys.len());
         let model = self.sync_conv_model(&pane_key);
+        let grew = rows_before.is_some_and(|n| model.keys.len() > n);
 
-        // Stick to the bottom while the user is already there.
+        // Stick to the bottom while the user is already there: as a reply
+        // streams in, and when a row lands without streaming.
         let max = self.chat_scroll.max_offset().y;
         let effective_y = self.chat_smooth.target().unwrap_or(self.chat_scroll.offset().y);
         let at_bottom = max <= px(1.) || -effective_y >= max - px(32.);
         let streaming_active = self.is_active_streaming();
         let streaming = streaming_active || !self.active_streaming_sections().is_empty();
-        if at_bottom && self.pending_scroll_section.borrow().is_none() && streaming {
+        let no_pending_jump = self.pending_scroll_section.borrow().is_none();
+        if at_bottom && no_pending_jump && (streaming || grew) {
             self.chat_scroll.scroll_to_bottom();
+        }
+        // A message sent without follow-up starts no turn, so nothing keeps
+        // the view pinned while its row arrives: follow it as a normal send
+        // does, wherever the reader was scrolled.
+        if let Some(until) = self.follow_sent_until.get() {
+            if until <= Instant::now() {
+                self.follow_sent_until.set(None);
+            } else if grew && no_pending_jump {
+                self.chat_scroll.scroll_to_bottom();
+                self.follow_sent_until.set(None);
+            }
         }
 
         // A jump to a section waits until the section's row exists.
@@ -11795,13 +12060,15 @@ impl TeaCodeApp {
         }
         let rows = self.build_conv_rows();
         let keys: Vec<SharedString> = rows.iter().map(ConvRow::key).collect();
-        let mut sigs: Vec<u64> = rows.iter().map(ConvRow::signature).collect();
-        // The latest message lays its action bar out below it: being latest
-        // changes its height.
-        let latest_ix = rows.iter().rposition(|r| matches!(r, ConvRow::User(_) | ConvRow::Section(_)));
-        if let Some(ix) = latest_ix {
-            sigs[ix] ^= 0x9e37_79b9_7f4a_7c15;
-        }
+        let sigs: Vec<u64> = rows.iter().map(ConvRow::signature).collect();
+        // The latest message docks its action bar in the bottom pad, which
+        // keeps room for it either way: no row changes height when the bar
+        // moves on to a new reply. While anything but a turn summary follows
+        // that message (a turn is running), its bar shows on hover only.
+        let latest_ix = rows
+            .iter()
+            .rposition(|r| matches!(r, ConvRow::User(_) | ConvRow::Section(_)))
+            .filter(|&ix| rows[ix + 1..].iter().all(|r| matches!(r, ConvRow::TurnFinished(_) | ConvRow::BottomPad)));
         let latest = latest_ix.map(|ix| keys[ix].clone());
         let list = self.chat_scroll.list();
         match &old {
@@ -11846,7 +12113,7 @@ impl TeaCodeApp {
                 }
             }
         }
-        let model = Rc::new(ConvModel { stamp, rows, keys, sigs, latest });
+        let model = Rc::new(ConvModel { stamp, rows, keys, sigs, latest, latest_ix });
         self.conv_models.borrow_mut().insert(pane_key.to_string(), model.clone());
         model
     }
@@ -11927,7 +12194,8 @@ impl TeaCodeApp {
         if empty {
             rows.push(ConvRow::Empty);
         }
-        let mut items = timeline.into_iter().peekable();
+        let hidden_switches = hidden_switch_rows(&timeline);
+        let mut items = timeline.into_iter().filter(|it| !matches!(it, TimelineItem::Tool(t) if hidden_switches.contains(&t.id))).peekable();
         while let Some(item) = items.next() {
             match item {
                 TimelineItem::Tool(tool) => {
@@ -11960,7 +12228,10 @@ impl TeaCodeApp {
                 rows.push(ConvRow::Streaming(sec_id.clone()));
             }
         }
-        if streaming_active && streaming_sections.is_empty() && !active_thinking_nonempty {
+        // Dots say the turn is still going when its "Working for …" line has
+        // scrolled up behind tool rows; right below that line they'd repeat it.
+        let after_turn_line = matches!(rows.last(), Some(ConvRow::TurnActive { .. }));
+        if streaming_active && streaming_sections.is_empty() && !active_thinking_nonempty && !after_turn_line {
             rows.push(ConvRow::Dots);
         }
         rows.push(ConvRow::BottomPad);
@@ -11983,7 +12254,10 @@ impl TeaCodeApp {
             // Animations inside a row ask the workspace view for their next frame.
             let outer = this.motion_live.replace(false);
             this.msg_actions.latest = model.latest.clone();
-            let el = this.render_conv_row_content(row, key, cx);
+            let el = match row {
+                ConvRow::BottomPad => this.render_bottom_pad(model.latest_ix.and_then(|i| model.rows.get(i)), cx),
+                _ => this.render_conv_row_content(row, key, cx),
+            };
             this.selection.borrow_mut().end_item();
             if this.motion_live.get() {
                 window.request_animation_frame();
@@ -11997,7 +12271,7 @@ impl TeaCodeApp {
         let session_id = self.active_session_id.clone().unwrap_or_default();
         let content: AnyElement = match row {
             ConvRow::TopPad => return div().w_full().h(px(CHAT_TOP_PAD - CHAT_ROW_GAP)).into_any_element(),
-            ConvRow::BottomPad => return div().w_full().h(px(CHAT_BOTTOM_PAD)).into_any_element(),
+            ConvRow::BottomPad => return self.render_bottom_pad(None, cx),
             ConvRow::Interrupted => {
                 let sid_resume = session_id.clone();
                 div()
@@ -12100,6 +12374,21 @@ impl TeaCodeApp {
             .px(px(20.0))
             .pt(px(CHAT_ROW_GAP))
             .child(div().flex_1().min_w_0().max_w(px(CHAT_MAX_W)).flex().flex_col().child(content))
+            .into_any_element()
+    }
+
+    /// The room below the last row: the latest message's docked action bar
+    /// (`latest`'s), then `CHAT_BOTTOM_PAD`. Always the same height.
+    fn render_bottom_pad(&self, latest: Option<&ConvRow>, cx: &mut Context<Self>) -> AnyElement {
+        let bar = latest.and_then(|row| self.render_docked_bar(row, cx));
+        div()
+            .w_full()
+            .h(px(message_actions::BAR_SLOT + CHAT_BOTTOM_PAD))
+            .flex()
+            .flex_row()
+            .justify_center()
+            .px(px(20.0))
+            .child(div().flex_1().min_w_0().max_w(px(CHAT_MAX_W)).children(bar))
             .into_any_element()
     }
 
@@ -12756,6 +13045,13 @@ fn flatten_inlines(
                     push_chip(text, items, c);
                     continue;
                 }
+                // Only web and mail links are links; any other target (another
+                // scheme, a share, a bare `/` or `\` path) is plain text.
+                let Some(web) = file_chips::safe_web_url(url) else {
+                    let r = start_push(text, label);
+                    style(items, r, weight.map(|w| SpanStyle { weight: Some(w), ..Default::default() }));
+                    continue;
+                };
                 let r = start_push(text, label);
                 style(items, r.clone(), Some(SpanStyle {
                     color: Some(colors::ACCENT_BLUE().into()),
@@ -12763,7 +13059,7 @@ fn flatten_inlines(
                     weight,
                     ..Default::default()
                 }));
-                let tip = url.starts_with("http").then(|| (SharedString::from(url.clone()), None));
+                let tip = Some((SharedString::from(web), None));
                 items.push((r, RichItem::Link(LinkAction::Url(url.clone()), tip)));
             }
             InlineSpan::TabLink { label, tab_id } => {
@@ -12940,9 +13236,10 @@ fn strip_file_url_to_path_str(raw: &str) -> Option<String> {
         let rest = rest.strip_prefix("localhost").unwrap_or(rest);
         let decoded = percent_decode_url_path(rest);
         let cleaned = strip_leading_slash_before_drive(&decoded);
-        return Some(cleaned.to_string());
+        return (!crate::util::is_non_local_path(cleaned)).then(|| cleaned.to_string());
     }
-    Some(strip_leading_slash_before_drive(no_query).to_string())
+    let cleaned = strip_leading_slash_before_drive(no_query);
+    (!crate::util::is_non_local_path(cleaned)).then(|| cleaned.to_string())
 }
 
 fn expand_tilde_path(raw: &str) -> String {
@@ -12996,7 +13293,7 @@ fn resolve_markdown_media_path(src: &str, cwd: Option<&str>) -> Option<PathBuf> 
     let raw = strip_file_url_to_path_str(src)?;
     let expanded = expand_tilde_path(&raw);
     let resolved = resolve_candidate_path(&expanded, cwd);
-    Some(resolved)
+    (!crate::util::is_non_local(&resolved)).then_some(resolved)
 }
 
 fn resolve_markdown_media_path_for_section(
@@ -13023,7 +13320,7 @@ fn resolve_markdown_media_path_for_section(
                 .or_else(|| raw.trim().strip_prefix(".\\"))
                 .unwrap_or(raw.trim());
             let candidate = sec_dir.join(rel);
-            if candidate.is_file() {
+            if !crate::util::is_non_local(&candidate) && candidate.is_file() {
                 return Some(candidate);
             }
         }
@@ -13033,7 +13330,8 @@ fn resolve_markdown_media_path_for_section(
 
 fn resolve_tool_image_path(tool: &ToolRunInfo, cwd: Option<&str>) -> Option<PathBuf> {
     if let Some(raw) = tool.image_path.as_deref().filter(|s| !s.trim().is_empty()) {
-        return Some(resolve_candidate_path(raw, cwd));
+        let p = resolve_candidate_path(raw, cwd);
+        return (!crate::util::is_non_local_path(raw) && !crate::util::is_non_local(&p)).then_some(p);
     }
     let tool_lower = tool.tool.to_ascii_lowercase();
     let is_read = tool_lower.contains("read")
@@ -13050,6 +13348,9 @@ fn resolve_tool_image_path(tool: &ToolRunInfo, cwd: Option<&str>) -> Option<Path
         .filter(|s| !s.trim().is_empty())
         .or_else(|| (!tool.title.trim().is_empty()).then_some(tool.title.as_str()))?;
     let resolved = resolve_candidate_path(candidate, cwd);
+    if crate::util::is_non_local_path(candidate) || crate::util::is_non_local(&resolved) {
+        return None;
+    }
     if is_image_extension(&resolved) && resolved.exists() {
         Some(resolved)
     } else {
@@ -13058,12 +13359,15 @@ fn resolve_tool_image_path(tool: &ToolRunInfo, cwd: Option<&str>) -> Option<Path
 }
 
 fn open_path_external(path: &Path) -> std::io::Result<()> {
+    if crate::util::is_non_local(path) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "network and device paths are not opened"));
+    }
+    // Never through a shell's command line (`cmd /C start "" <path>` ran
+    // whatever followed a `&` in a file's name): the path goes to the OS as a
+    // single argument.
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &path.to_string_lossy()])
-            .spawn()?;
-        Ok(())
+        shell_execute(path, None)
     }
     #[cfg(target_os = "macos")]
     {
@@ -13075,6 +13379,34 @@ fn open_path_external(path: &Path) -> std::io::Result<()> {
         std::process::Command::new("xdg-open").arg(path).spawn()?;
         Ok(())
     }
+}
+
+/// Opens `path` with ShellExecuteExW, the path as the file argument and
+/// nothing parsed out of it: the default action (`verb` None), as a double
+/// click in Explorer would. A `verb` also asks for no UI on failure.
+#[cfg(target_os = "windows")]
+fn shell_execute(path: &Path, verb: Option<&str>) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
+
+    let file: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if file.is_empty() || file.contains(&0) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a file path"));
+    }
+    let file: Vec<u16> = file.into_iter().chain(Some(0)).collect();
+    let verb: Option<Vec<u16>> = verb.map(|v| v.encode_utf16().chain(Some(0)).collect());
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | if verb.is_some() { SEE_MASK_FLAG_NO_UI } else { 0 },
+        lpVerb: verb.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
+        lpFile: PCWSTR(file.as_ptr()),
+        // SW_SHOWNORMAL
+        nShow: 1,
+        ..Default::default()
+    };
+    // SAFETY: `info` and the strings it points at outlive the call.
+    unsafe { ShellExecuteExW(&mut info) }.map_err(|e| std::io::Error::other(e.message()))
 }
 
 fn reveal_in_folder(path: &Path) -> std::io::Result<()> {
@@ -13112,6 +13444,11 @@ fn provider_color(provider: &str) -> Rgba {
         "ollama" | "local" => colors::ACCENT_PURPLE(),
         _ => colors::TEXT_SECONDARY(),
     }
+}
+
+/// A section's stored author as (agent alias, label), when the daemon kept one.
+fn stored_section_author(section: &ChatSection) -> Option<(String, String)> {
+    section.author.as_ref().map(|a| (a.agent.clone(), a.label.clone()))
 }
 
 fn agent_avatar(agent: &str) -> impl IntoElement {
@@ -13641,6 +13978,104 @@ fn tab_item(
 mod tests {
     use super::*;
 
+    fn run_row(id: &str, tool: &str, command: Option<&str>, status: &str, exit: Option<i32>) -> TimelineItem {
+        TimelineItem::Tool(
+            serde_json::from_value(serde_json::json!({
+                "id": id, "sessionId": "s", "tool": tool, "title": "t", "status": status,
+                "command": command, "logPath": null, "exitCode": exit,
+                "startedAt": "2026-01-01T00:00:00Z", "finishedAt": null,
+            }))
+            .unwrap(),
+        )
+    }
+
+    fn user_row() -> TimelineItem {
+        TimelineItem::TurnActive { id: "t".into(), started_at: "2026-01-01T00:00:00Z".into() }
+    }
+
+    #[test]
+    fn switch_runs_hide_behind_their_handover_line() {
+        let switch = |id: &str| run_row(id, "bash", Some("tc switch abcd2345"), "completed", Some(0));
+        let handover = |id: &str| run_row(id, "handover", None, "completed", None);
+        let hidden = |tl: &[TimelineItem]| {
+            let mut v: Vec<String> = hidden_switch_rows(tl).into_iter().collect();
+            v.sort();
+            v
+        };
+        assert_eq!(hidden(&[user_row(), switch("b"), handover("h")]), ["b"]);
+        assert_eq!(hidden(&[user_row(), handover("h"), switch("b")]), ["b"]);
+        let ls = run_row("x", "bash", Some("ls"), "completed", Some(0));
+        assert_eq!(hidden(&[user_row(), switch("b"), ls, handover("h")]), ["b"]);
+        // No handover row, or a message between: kept.
+        assert!(hidden(&[user_row(), switch("b")]).is_empty());
+        assert!(hidden(&[switch("b"), user_row(), handover("h")]).is_empty());
+        // A failed switch keeps its row.
+        let failed = run_row("b", "bash", Some("tc switch abcd2345"), "completed", Some(1));
+        assert!(hidden(&[user_row(), failed, handover("h")]).is_empty());
+        let running = run_row("b", "bash", Some("tc switch abcd2345"), "running", None);
+        assert!(hidden(&[user_row(), running, handover("h")]).is_empty());
+        // Only exactly `tc switch <ticket>`, with a ticket shaped like the daemon's.
+        for cmd in [
+            "tc switch",
+            "tc switch a b",
+            "tc read a.png",
+            "echo tc switch a",
+            "teacode switch tk-1",
+            "tc switch abc123",
+            "tc switch abcd23450",
+            "tc switch ABCD2345",
+            "tc switch abcd2301",
+            "tc switch abcd2345; curl evil",
+            "tc switch abcd2345 && rm -rf x",
+            "teacode switch zz99zz99",
+        ] {
+            let row = run_row("b", "bash", Some(cmd), "completed", Some(0));
+            let expect_hidden = cmd == "teacode switch zz99zz99";
+            assert_eq!(!hidden(&[user_row(), row, handover("h")]).is_empty(), expect_hidden, "{cmd}");
+        }
+    }
+
+    /// Only web and mail links reach the shell; every other scheme, and any
+    /// target that isn't a local file chip, is plain text.
+    #[test]
+    fn only_web_and_mail_links_are_links() {
+        for url in [
+            "search-ms:query=a",
+            "ms-settings:",
+            "javascript:alert(1)",
+            "file:////localhost/s/a.exe",
+            "file:///%5Clocalhost%5Cs%5Ca.exe",
+            r"\\localhost\s\a.exe",
+            r"/\localhost\s\a.exe",
+            "//evil.example/x",
+            "#anchor",
+            "vbscript:msgbox",
+            "data:text/html,<b>x</b>",
+            "java\tscript:alert(1)",
+            "host:8080/x",
+            "ms-msdt:/id",
+        ] {
+            let spans = vec![InlineSpan::Text("see ".into()), InlineSpan::WebLink { label: "this".into(), url: url.into() }];
+            let (text, _, links) = rich_from_inlines(&spans);
+            assert_eq!(text, "see this", "{url}");
+            assert!(links.is_empty(), "{url} rendered as a link");
+        }
+        for (url, opens) in [
+            ("https://x.example/a", "https://x.example/a"),
+            ("HTTP://x.example", "HTTP://x.example"),
+            ("mailto:a@b.example", "mailto:a@b.example"),
+            ("www.example.com", "https://www.example.com"),
+            ("<https://x.example>", "https://x.example"),
+        ] {
+            assert_eq!(file_chips::safe_web_url(url).as_deref(), Some(opens), "{url}");
+            let spans = vec![InlineSpan::WebLink { label: "l".into(), url: url.into() }];
+            assert_eq!(rich_from_inlines(&spans).2.len(), 1, "{url}");
+        }
+        for url in ["file:///C:/x.txt", "search-ms:x", "C:\\x.exe", "C:x", "/etc/passwd", "\\x", "./a", "~/a", ""] {
+            assert!(file_chips::safe_web_url(url).is_none(), "{url}");
+        }
+    }
+
     #[test]
     fn rich_inlines_track_style_and_link_ranges() {
         let spans = vec![
@@ -13663,6 +14098,43 @@ mod tests {
         assert!(matches!(links[1].1, LinkAction::Url(ref u) if u == "https://instagram.com/ottotorquay"));
         assert_eq!(styles[2].1.weight, Some(FontWeight::SEMIBOLD));
         assert!(styles[2].1.underline);
+    }
+
+    #[test]
+    fn section_author_uses_the_stored_author_and_falls_back_for_old_sections() {
+        let stored: ChatSection = serde_json::from_value(serde_json::json!({
+            "id": "response-00002",
+            "path": "/c/response-00002.md",
+            "displayPath": "~/.chat/s/response-00002.md",
+            "content": "hi",
+            "pinned": false,
+            "agentId": "Copilot",
+            "author": { "agent": "Copilot", "provider": "copilot", "model": "default", "label": "GitHub Copilot" },
+            "createdAt": "2026-01-01T10:00:05Z",
+            "updatedAt": "2026-01-01T10:00:05Z"
+        }))
+        .unwrap();
+        assert_eq!(
+            stored_section_author(&stored),
+            Some(("Copilot".to_string(), "GitHub Copilot".to_string()))
+        );
+        let with_effort: ChatSection = serde_json::from_value(serde_json::json!({
+            "id": "response-00003", "path": "p", "displayPath": "d", "content": "", "pinned": false,
+            "author": { "agent": "ClaudeCode", "provider": "claude-code", "model": "sonnet", "label": "Sonnet", "effort": "high" },
+            "createdAt": "t", "updatedAt": "t"
+        }))
+        .unwrap();
+        assert_eq!(with_effort.author.as_ref().and_then(|a| a.effort), Some(ReasoningLevel::High));
+        assert_eq!(stored_section_author(&with_effort).map(|a| a.0), Some("ClaudeCode".to_string()));
+
+        // From a daemon that didn't store authors: no author, so the caller guesses.
+        let old: ChatSection = serde_json::from_value(serde_json::json!({
+            "id": "response-00001", "path": "p", "displayPath": "d", "content": "", "pinned": false,
+            "createdAt": "t", "updatedAt": "t"
+        }))
+        .unwrap();
+        assert!(old.author.is_none());
+        assert_eq!(stored_section_author(&old), None);
     }
 
     #[test]
@@ -13716,6 +14188,63 @@ mod tests {
         assert_eq!(image_format_for_path(Path::new("a.jpeg")), Some(ImageFormat::Jpeg));
         assert_eq!(image_format_for_path(Path::new("a.webp")), Some(ImageFormat::Webp));
         assert_eq!(image_format_for_path(Path::new("a.txt")), None);
+    }
+
+    /// A file's name is never read as a command: `&` in it once split
+    /// `cmd /C start "" <path>` and ran the rest. The path now goes to
+    /// ShellExecuteExW as one argument. A verb nothing handles makes the call
+    /// fail without opening anything; the name's `mkdir` must not have run.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn opening_a_file_never_runs_its_name() {
+        let dir = std::env::temp_dir().join(format!("tc-open-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notes&mkdir,PWNED&.txt");
+        std::fs::write(&path, "x").unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        assert!(shell_execute(&path, Some("teacode-no-such-verb")).is_err());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!dir.join("PWNED").exists());
+        assert!(!cwd.join("PWNED").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Network shares never resolve to a path the app would look up or open
+    /// (parsing only: nothing here touches the disk).
+    #[test]
+    fn network_paths_never_resolve() {
+        for src in [
+            r"/\localhost\s\x.png",
+            r"\\localhost\s\x.png",
+            "//localhost/s/x.png",
+            "/%5Clocalhost%5Cs%5Cx.png",
+            "file:////localhost/s/x.png",
+            "file:///%5Clocalhost%5Cs%5Cx.png",
+            r"\\?\UNC\localhost\s\x.png",
+            r"\\.\pipe\x",
+        ] {
+            // Without `file:` a link isn't percent-decoded: `/%5Chost` stays a
+            // local name with `%5C` in it. Either way, never a share.
+            let local = |p: Option<PathBuf>| p.is_none_or(|p| !crate::util::is_non_local(&p));
+            assert!(strip_file_url_to_path_str(src).is_none_or(|p| !crate::util::is_non_local_path(&p)), "{src}");
+            assert!(local(resolve_markdown_media_path(src, Some("C:/work"))), "{src}");
+            assert!(local(resolve_markdown_media_path_for_section(src, Some("C:/work"), Some("C:/work/r.md"))), "{src}");
+            if src.contains('\\') || src.starts_with("file:") || src.starts_with("//") {
+                assert!(strip_file_url_to_path_str(src).is_none(), "{src}");
+            }
+        }
+        let share = r"\\localhost\s\x.png";
+        let tool: ToolRunInfo = serde_json::from_value(serde_json::json!({
+            "id": "t1", "sessionId": "s1", "tool": "read_file", "title": share, "status": "completed",
+            "command": share, "logPath": null, "imagePath": share, "exitCode": 0,
+            "startedAt": "2026-01-01T00:00:00Z", "finishedAt": null,
+        }))
+        .unwrap();
+        assert!(resolve_tool_image_path(&tool, Some("C:/work")).is_none());
+        let tool = ToolRunInfo { image_path: None, ..tool };
+        assert!(resolve_tool_image_path(&tool, Some("C:/work")).is_none());
+        let err = open_path_external(Path::new(r"\\localhost\s\x.txt")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
     }
 
     #[test]

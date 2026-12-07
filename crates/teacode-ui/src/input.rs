@@ -9,12 +9,14 @@ use gpui::{
     div, fill, point, px, size, App, AvailableSpace, Bounds, ClipboardItem, Context, CursorStyle,
     Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
     Focusable, GlobalElementId, Hsla, InspectorElementId, InteractiveElement,
-    IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    IntoElement, KeyDownEvent, LayoutId, Modifiers, TextRun, TextStyle, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement, Pixels, Point, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
     Rgba, Style, Styled, UTF16Selection, Window,
 };
 
 use crate::icons::{icon, Icon};
+use crate::live_md::{self, LineClass, SourceStyle};
+use crate::md_edit;
 use crate::scroll::ScrollAreaExt;
 use crate::media::{read_files_from_clipboard, IncomingFiles};
 use crate::selection::{build_runs, chip_suffix_text, chip_text, CHIP_PAD_X, word_range, Shaped, SpanStyle, TextLines};
@@ -260,6 +262,27 @@ pub(crate) fn next_word(s: &str, ix: usize) -> usize {
     it.peek().map(|(i, _)| ix + i).unwrap_or(s.len())
 }
 
+/// The mentions a message starts with (`@a @b #2, text`, each optionally
+/// followed by a comma or colon), in order. These decide who answers, as in
+/// the daemon's routing; a mention after any other text is only named.
+pub fn leading_mention_ranges(text: &str, aliases: &[String]) -> Vec<(Range<usize>, String)> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    for (r, label) in mention_ranges(text, aliases) {
+        if !text[pos..r.start].chars().all(char::is_whitespace) {
+            break;
+        }
+        let rest = &text[r.end..];
+        let punct = usize::from(rest.starts_with(',') || rest.starts_with(':'));
+        if !rest[punct..].chars().next().is_none_or(char::is_whitespace) {
+            break;
+        }
+        pos = r.end + punct;
+        out.push((r, label));
+    }
+    out
+}
+
 /// `@alias` tokens (start of text or after whitespace) whose alias is known.
 pub fn mention_ranges(text: &str, aliases: &[String]) -> Vec<(Range<usize>, String)> {
     let mut out = Vec::new();
@@ -371,20 +394,6 @@ pub fn file_token_lines(text: &str, range: &Range<usize>, label: &str) -> Option
     let suffix_start = range.start + 1 + label.len();
     let suffix = text.get(suffix_start..range.end).filter(|s| !s.is_empty())?;
     parse_line_suffix(suffix).map(|lines| (suffix_start..range.end, lines))
-}
-
-/// The `@query` being typed at `cursor`, if any: (range of `@query`, query).
-pub fn active_mention_query(text: &str, cursor: usize) -> Option<(Range<usize>, String)> {
-    let before = &text[..cursor.min(text.len())];
-    let at = before.rfind('@')?;
-    let query = &before[at + 1..];
-    if !query.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.')) {
-        return None;
-    }
-    if before[..at].chars().next_back().is_some_and(|c| !c.is_whitespace()) {
-        return None;
-    }
-    Some((at..cursor, query.to_string()))
 }
 
 /// Mention query detector that also supports multi-word model/tier searches like `@sonnet low`
@@ -527,6 +536,9 @@ pub struct TextInput {
     /// Sized like the other 32px fields (search, sheet fields) instead of a
     /// roomier message line.
     field: bool,
+    /// Live inline markdown: styled as typed (markup dimmed, never hidden),
+    /// with the doc editor's formatting shortcuts while focused.
+    markdown: bool,
     id: SharedString,
 }
 
@@ -555,6 +567,7 @@ impl TextInput {
             max_height: if multiline { px(220.) } else { px(22.) },
             leading_icon: None,
             field: false,
+            markdown: false,
             id: SharedString::from(format!("text-input-{n}")),
         }
     }
@@ -567,6 +580,12 @@ impl TextInput {
     /// A 32px field, to sit in a row beside 32px buttons.
     pub fn with_field_height(mut self) -> Self {
         self.field = true;
+        self
+    }
+
+    /// Live inline markdown and its formatting shortcuts (the chat composer).
+    pub fn with_markdown(mut self, enabled: bool) -> Self {
+        self.markdown = enabled;
         self
     }
 
@@ -732,11 +751,57 @@ impl TextInput {
         true
     }
 
+    /// Everything drawn as a chip in the current text, each token once and
+    /// earlier kinds first; a file outranks a model alias that happens to
+    /// share its first word. The optional range is a file token's line suffix.
+    fn chip_tokens(&self) -> Vec<(Range<usize>, Rgba, Option<Range<usize>>)> {
+        let text = &self.ed.text;
+        let mut tokens: Vec<(Range<usize>, Rgba, Option<Range<usize>>)> = Vec::new();
+        for (r, label) in file_token_ranges(text, &self.file_tokens) {
+            let suffix = file_token_lines(text, &r, &label).map(|(s, _)| s);
+            tokens.push((r, colors::ACCENT_AMBER(), suffix));
+        }
+        let kinds: [(Vec<Range<usize>>, Rgba); 4] = [
+            (mention_ranges(text, &self.mention_aliases).into_iter().map(|(r, _)| r).collect(), colors::ACCENT_BLUE()),
+            (macro_ranges(text, &self.macro_names).into_iter().map(|(r, _)| r).collect(), colors::ACCENT_PURPLE()),
+            (media_token_ranges(text, &self.media_tokens).into_iter().map(|(r, _)| r).collect(), colors::ACCENT_GREEN()),
+            (tab_id_ranges(text).into_iter().map(|(r, _)| r).collect(), colors::ACCENT_BLUE()),
+        ];
+        for (ranges, accent) in kinds {
+            for r in ranges {
+                if !tokens.iter().any(|(er, _, _)| er.start < r.end && r.start < er.end) {
+                    tokens.push((r, accent, None));
+                }
+            }
+        }
+        tokens
+    }
+
+    /// Markdown shortcuts go first, so they win over the app's global
+    /// bindings while this input has focus. Returns whether the key was taken.
+    fn markdown_key(&mut self, m: Modifiers, key: &str, cx: &mut Context<Self>) -> bool {
+        let chips: Vec<Range<usize>> = if self.markdown { self.chip_tokens().into_iter().map(|(r, _, _)| r).collect() } else { Vec::new() };
+        match markdown_shortcut(&mut self.ed, m, key, &chips) {
+            Some(changed) => {
+                if changed {
+                    self.changed(cx);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
     fn on_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
         let m = ks.modifiers;
         let ctrl = m.control || m.platform;
         let key = ks.key.as_str();
+        if self.markdown && self.multiline && self.markdown_key(m, key, cx) {
+            self.preferred_x = None;
+            cx.stop_propagation();
+            return;
+        }
         let mut handled = true;
         let keep_x = matches!(key, "up" | "down" | "pageup" | "pagedown");
 
@@ -1051,7 +1116,7 @@ impl Render for TextInput {
         let focused = self.focus_handle.is_focused(window);
         div()
             .id(self.id.clone())
-            .key_context("TextInput")
+            .key_context(if self.markdown { "TextInput Composer" } else { "TextInput" })
             .track_focus(&self.focus_handle)
             .cursor(CursorStyle::IBeam)
             .on_key_down(cx.listener(Self::on_key_down))
@@ -1086,7 +1151,7 @@ impl Render for TextInput {
                     .overflow_y_scroll()
                     .scroll_with(&self.scroll, &self.scroll_ctl)
                     // Room for a chip's padding at the edges, inside the scroll's clip.
-                    .child(div().px(CHIP_PAD_X).child(InputElement { input: cx.entity(), chips: Vec::new() })),
+                    .child(div().px(CHIP_PAD_X).child(InputElement { input: cx.entity(), chips: Vec::new(), md: None })),
             )
     }
 }
@@ -1099,6 +1164,8 @@ struct InputElement {
     input: Entity<TextInput>,
     /// Tokens to draw as chips, found while laying out the text.
     chips: Vec<(Range<usize>, Hsla)>,
+    /// Live markdown styling, for a markdown input with text.
+    md: Option<SourceStyle>,
 }
 
 type Measured = Rc<RefCell<Option<Shaped>>>;
@@ -1134,26 +1201,7 @@ impl Element for InputElement {
             (ph, runs)
         } else {
             let text = &input.ed.text;
-            // Each token once, earlier kinds first; a file outranks a model
-            // alias that happens to share its first word.
-            let mut tokens: Vec<(Range<usize>, Rgba, Option<Range<usize>>)> = Vec::new();
-            for (r, label) in file_token_ranges(text, &input.file_tokens) {
-                let suffix = file_token_lines(text, &r, &label).map(|(s, _)| s);
-                tokens.push((r, colors::ACCENT_AMBER(), suffix));
-            }
-            let kinds: [(Vec<Range<usize>>, Rgba); 4] = [
-                (mention_ranges(text, &input.mention_aliases).into_iter().map(|(r, _)| r).collect(), colors::ACCENT_BLUE()),
-                (macro_ranges(text, &input.macro_names).into_iter().map(|(r, _)| r).collect(), colors::ACCENT_PURPLE()),
-                (media_token_ranges(text, &input.media_tokens).into_iter().map(|(r, _)| r).collect(), colors::ACCENT_GREEN()),
-                (tab_id_ranges(text).into_iter().map(|(r, _)| r).collect(), colors::ACCENT_BLUE()),
-            ];
-            for (ranges, accent) in kinds {
-                for r in ranges {
-                    if !tokens.iter().any(|(er, _, _)| er.start < r.end && r.start < er.end) {
-                        tokens.push((r, accent, None));
-                    }
-                }
-            }
+            let tokens = input.chip_tokens();
             let mut spans: Vec<(Range<usize>, SpanStyle)> = Vec::new();
             for (r, accent, suffix) in &tokens {
                 match suffix {
@@ -1175,7 +1223,14 @@ impl Element for InputElement {
                 spans.push((m.clone(), SpanStyle { underline: true, ..Default::default() }));
                 spans.sort_by_key(|(r, _)| r.start);
             }
-            let runs = build_runs(&input.ed.text, &style, &spans);
+            let runs = if input.markdown {
+                let md = live_md::style_source(text);
+                let runs = markdown_runs(text, &style, &md, &spans);
+                self.md = Some(md);
+                runs
+            } else {
+                build_runs(&input.ed.text, &style, &spans)
+            };
             (SharedString::from(input.ed.text.clone()), runs)
         };
 
@@ -1259,6 +1314,9 @@ impl Element for InputElement {
 
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.input.clone()), cx);
 
+        if let Some(md) = self.md.as_ref().filter(|_| !empty) {
+            paint_markdown_blocks(window, &lines, md);
+        }
         lines.paint(window, cx, true);
         if !empty {
             lines.paint_chips(window, &self.chips);
@@ -1287,6 +1345,127 @@ impl Element for InputElement {
             let caret: Hsla = colors::ACCENT_BLUE().into();
             window.paint_quad(fill(Bounds::new(point(p.x, p.y + px(2.)), size(px(1.5), lines.line_height - px(4.))), caret));
         }
+    }
+}
+
+/// A markdown input's formatting keys (the doc editor's set, see `md_edit`):
+/// `None` when `key` isn't one, else whether the text changed. Keys taken here
+/// never reach the app's global bindings (Ctrl+B is bold here, not the sidebar).
+pub(crate) fn markdown_shortcut(ed: &mut Editor, m: Modifiers, key: &str, chips: &[Range<usize>]) -> Option<bool> {
+    let ctrl = m.control || m.platform;
+    let changed = if ctrl && !m.alt {
+        match key {
+            "b" if !m.shift => {
+                md_edit::toggle_wrap_around(ed, "**", chips)
+            }
+            "i" if !m.shift => {
+                md_edit::toggle_wrap_around(ed, "*", chips)
+            }
+            "e" if !m.shift => {
+                md_edit::toggle_wrap_around(ed, "`", chips)
+            }
+            "x" if m.shift => {
+                md_edit::toggle_wrap_around(ed, "~~", chips)
+            }
+            "k" if !m.shift => {
+                md_edit::insert_link_around(ed, chips)
+            }
+            "enter" if !m.shift => md_edit::cycle_task(ed),
+            "0" | "1" | "2" | "3" | "4" | "5" | "6" if !m.shift => {
+                md_edit::set_heading(ed, key.parse::<u8>().unwrap_or(0))
+            }
+            _ => return None,
+        }
+    } else if m.alt && !ctrl && !m.shift && matches!(key, "up" | "down") {
+        md_edit::move_lines(ed, key == "up")
+    } else if !ctrl && !m.alt {
+        let fenced = md_edit::in_fence(&ed.text, ed.cursor());
+        let multi_line = ed.text[ed.sel.clone()].contains('\n');
+        match key {
+            // Shift+Enter breaks the line, continuing a list or quote;
+            // Enter sends, except inside a code block where it breaks too.
+            "enter" if m.shift || fenced => {
+                md_edit::newline(ed, !fenced);
+                true
+            }
+            "tab" if fenced && !m.shift && !multi_line => {
+                ed.replace(None, "    ");
+                true
+            }
+            "tab" if fenced || multi_line || md_edit::caret_in_list(ed) => md_edit::indent_lines(ed, m.shift),
+            "backspace" if !m.shift && md_edit::backspace_marker(ed) => true,
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    Some(changed)
+}
+
+/// Runs for live markdown in an input: the markdown look (line classes and
+/// inline flags, as in the doc editor), then `overlays` (chips, IME marking)
+/// on top. `overlays` may overlap the markdown freely.
+fn markdown_runs(text: &str, base: &TextStyle, md: &SourceStyle, overlays: &[(Range<usize>, SpanStyle)]) -> Vec<TextRun> {
+    let mut cuts: Vec<usize> = vec![0, text.len()];
+    for r in md.spans.iter().map(|(r, _)| r).chain(md.lines.iter().map(|(r, _)| r)).chain(overlays.iter().map(|(r, _)| r)) {
+        cuts.extend([r.start, r.end]);
+    }
+    cuts.retain(|&c| c <= text.len() && text.is_char_boundary(c));
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut runs = Vec::with_capacity(cuts.len());
+    for w in cuts.windows(2) {
+        let piece = w[0]..w[1];
+        let mut run = base.to_run(piece.len());
+        match md.class_at(piece.start) {
+            Some(LineClass::Heading) => run.font.weight = gpui::FontWeight::SEMIBOLD,
+            Some(LineClass::Quote) | Some(LineClass::Done) => run.color = colors::TEXT_SECONDARY().into(),
+            Some(LineClass::Code) => {
+                run.font.family = crate::theme::MONO_FONT.into();
+                run.color = gpui::rgb(0xd4d4d8).into();
+            }
+            None => {}
+        }
+        let weight = run.font.weight;
+        md_edit::apply_flags(&mut run, md.flags_for(&piece), weight);
+        for (r, st) in overlays {
+            if r.start <= piece.start && piece.end <= r.end {
+                if let Some(c) = st.color {
+                    run.color = c;
+                }
+                if st.background.is_some() {
+                    run.background_color = st.background;
+                }
+                if let Some(w) = st.weight {
+                    run.font.weight = w;
+                }
+                if st.italic {
+                    run.font.style = gpui::FontStyle::Italic;
+                }
+                if st.underline {
+                    run.underline = Some(gpui::UnderlineStyle { color: Some(run.color), thickness: px(1.), wavy: false });
+                }
+            }
+        }
+        runs.push(run);
+    }
+    if runs.is_empty() {
+        runs.push(base.to_run(0));
+    }
+    runs
+}
+
+/// The code-block panel behind each fenced block of a markdown input. (Quotes
+/// keep their dimmed `>` instead of the doc editor's bar: the input has no
+/// gutter to draw one in.)
+fn paint_markdown_blocks(window: &mut Window, lines: &TextLines, md: &SourceStyle) {
+    let lh = lines.line_height;
+    let (left, right) = (lines.bounds.left() - CHIP_PAD_X, lines.bounds.right() + CHIP_PAD_X);
+    for b in &md.blocks {
+        let top = lines.position_for_index(b.start).y;
+        let bottom = lines.position_for_index(b.end).y + lh;
+        let r = Bounds::from_corners(point(left, top), point(right, bottom));
+        window.paint_quad(gpui::quad(r, px(4.), colors::BG_ELEVATED(), px(0.), gpui::transparent_black(), gpui::BorderStyle::default()));
     }
 }
 
@@ -1391,11 +1570,6 @@ mod tests {
         assert_eq!(&t[m[0].0.clone()], "@claude");
         assert_eq!(m[1].1, "GPT");
 
-        assert_eq!(active_mention_query("ask @Cl", 7), Some((4..7, "Cl".into())));
-        assert_eq!(active_mention_query("ask @", 5), Some((4..5, String::new())));
-        assert_eq!(active_mention_query("a@b", 3), None);
-        assert_eq!(active_mention_query("@x y", 4), None);
-
         let models = vec![crate::protocol::ModelInfo {
             role: None,
             id: "claude-sonnet-5-5".into(),
@@ -1497,6 +1671,114 @@ mod tests {
             active_macro_query("use $skill:do", 13),
             Some((4..13, "skill:do".into()))
         );
+    }
+
+    fn mods(spec: &str) -> Modifiers {
+        Modifiers {
+            control: spec.contains("ctrl"),
+            platform: spec.contains("cmd"),
+            shift: spec.contains("shift"),
+            alt: spec.contains("alt"),
+            ..Default::default()
+        }
+    }
+
+    fn typed(text: &str) -> Editor {
+        let mut e = Editor::new();
+        e.replace(None, text);
+        e
+    }
+
+    #[test]
+    fn only_leading_mentions_are_leading() {
+        let aliases = vec!["Claude".to_string(), "Codex".to_string()];
+        let names = |t: &str| leading_mention_ranges(t, &aliases).into_iter().map(|(_, l)| l).collect::<Vec<_>>();
+        assert_eq!(names("@Claude explain"), ["Claude"]);
+        assert_eq!(names("  @Codex, @Claude #2: compare"), ["Codex", "Claude #2"]);
+        assert_eq!(names("ask @Claude about this"), Vec::<String>::new());
+        assert_eq!(names("@Codex then @Claude"), ["Codex"]);
+        assert_eq!(names("@Codex@Claude hi"), Vec::<String>::new());
+        assert_eq!(names("@Claudette hi"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn composer_bold_leaves_a_leading_mention_outside() {
+        let mut e = typed("@Claude fix this");
+        e.select_all();
+        let chips: Vec<Range<usize>> =
+            mention_ranges(&e.text, &["Claude".to_string()]).into_iter().map(|(r, _)| r).collect();
+        assert_eq!(markdown_shortcut(&mut e, mods("ctrl"), "b", &chips), Some(true));
+        assert_eq!(e.text, "@Claude **fix this**");
+        // Only a mention selected: nothing to format, and the key is still taken.
+        let mut e = typed("@Claude");
+        e.select_all();
+        assert_eq!(markdown_shortcut(&mut e, mods("ctrl"), "b", &[0..7]), Some(false));
+        assert_eq!(e.text, "@Claude");
+    }
+
+    #[test]
+    fn composer_shortcuts_take_their_keys_before_the_app() {
+        // Ctrl+B / Cmd+B bold the selection and are consumed, so the global
+        // sidebar toggle never sees them; Ctrl+Shift+B is left for it.
+        let mut e = typed("hello");
+        e.select_range(0..5);
+        assert_eq!(markdown_shortcut(&mut e, mods("ctrl"), "b", &[]), Some(true));
+        assert_eq!(e.text, "**hello**");
+        assert_eq!(markdown_shortcut(&mut e, mods("cmd"), "b", &[]), Some(true));
+        assert_eq!(e.text, "hello");
+        assert_eq!(markdown_shortcut(&mut e, mods("ctrl shift"), "b", &[]), None);
+        // Ctrl+K is a link here; Ctrl+Shift+K still reaches search.
+        assert_eq!(markdown_shortcut(&mut e, mods("ctrl"), "k", &[]), Some(true));
+        assert_eq!(e.text, "[hello]()");
+        assert_eq!(markdown_shortcut(&mut e, mods("ctrl shift"), "k", &[]), None);
+
+        let mut e = typed("x");
+        e.select_range(0..1);
+        assert_eq!(markdown_shortcut(&mut e, mods("ctrl"), "i", &[]), Some(true));
+        assert_eq!(e.text, "*x*");
+        e.select_all();
+        assert_eq!(markdown_shortcut(&mut e, mods("ctrl"), "e", &[]), Some(true));
+        assert_eq!(e.text, "`*x*`");
+        e.select_all();
+        assert_eq!(markdown_shortcut(&mut e, mods("ctrl shift"), "x", &[]), Some(true));
+        assert_eq!(e.text, "~~`*x*`~~");
+        // Plain Ctrl+X, Ctrl+Z, Ctrl+A... stay with the input's own handling.
+        for k in ["x", "z", "a", "c", "v"] {
+            assert_eq!(markdown_shortcut(&mut e, mods("ctrl"), k, &[]), None, "{k}");
+        }
+        assert_eq!(markdown_shortcut(&mut e, mods("ctrl"), "2", &[]), Some(true));
+        assert_eq!(e.text, "## ~~`*x*`~~");
+    }
+
+    #[test]
+    fn composer_enter_sends_except_in_code_and_shift_continues_lists() {
+        // Enter outside a fence is not taken: the input sends.
+        let mut e = typed("- item");
+        assert_eq!(markdown_shortcut(&mut e, mods(""), "enter", &[]), None);
+        // Shift+Enter continues the list, and ends it on an empty item.
+        assert_eq!(markdown_shortcut(&mut e, mods("shift"), "enter", &[]), Some(true));
+        assert_eq!(e.text, "- item\n- ");
+        assert_eq!(markdown_shortcut(&mut e, mods("shift"), "enter", &[]), Some(true));
+        assert_eq!(e.text, "- item\n");
+        // Inside a code fence Enter breaks the line, without list continuation.
+        let mut e = typed("```rust\n- x");
+        assert_eq!(markdown_shortcut(&mut e, mods(""), "enter", &[]), Some(true));
+        assert_eq!(e.text, "```rust\n- x\n");
+        // Once the fence is closed, Enter after it sends again.
+        let mut e = typed("```\ncode\n```");
+        assert_eq!(markdown_shortcut(&mut e, mods(""), "enter", &[]), None);
+        // Tab indents list items, and is left alone in plain text.
+        let mut e = typed("- a");
+        assert_eq!(markdown_shortcut(&mut e, mods(""), "tab", &[]), Some(true));
+        assert_eq!(e.text, "  - a");
+        let mut e = typed("plain");
+        assert_eq!(markdown_shortcut(&mut e, mods(""), "tab", &[]), None);
+        // Undo takes a format back as one step.
+        let mut e = typed("word");
+        e.select_all();
+        markdown_shortcut(&mut e, mods("ctrl"), "b", &[]);
+        assert!(e.undo());
+        assert_eq!(e.text, "word");
     }
 
     #[test]

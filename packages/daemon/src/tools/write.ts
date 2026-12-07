@@ -1,4 +1,4 @@
-import type { ChatSection } from "@teacode/protocol";
+import type { ChatSection, SectionAuthor } from "@teacode/protocol";
 import type { SessionStore } from "../storage/session-store.ts";
 import { checkboxTipNote } from "../context/system-prompt.ts";
 
@@ -14,12 +14,12 @@ export async function executeWriteTool(opts: {
   store: SessionStore;
   sessionId: string;
   content: string;
-  agentId?: string;
+  author?: SectionAuthor;
   subagentId?: string;
   preallocated?: { id: string; path: string; displayPath: string };
 }): Promise<WriteToolResult> {
   const section = await opts.store.writeSection(opts.sessionId, opts.content, {
-    agentId: opts.agentId,
+    author: opts.author,
     subagentId: opts.subagentId,
     preallocated: opts.preallocated,
   });

@@ -14,6 +14,8 @@ export interface ResolvedUserMessage {
   delivery?: "unread" | "read";
   readAt?: string;
   retracted: boolean;
+  /** Sent without follow-up: never starts or steers a turn. */
+  noFollowUp: boolean;
 }
 
 /** Every user message in `entries`, keyed by id, in send order. */
@@ -28,6 +30,7 @@ export function resolveUserMessages(entries: SessionLogEntry[]): Map<string, Res
         mentions: e.mentions,
         delivery: e.delivery,
         retracted: false,
+        noFollowUp: e.noFollowUp === true,
       });
       return;
     }
@@ -47,9 +50,20 @@ export function resolveUserMessages(entries: SessionLogEntry[]): Map<string, Res
   return out;
 }
 
+/**
+ * Which unread messages: all, only plain ones (steers, which may start or join
+ * a turn), or only ones sent without follow-up (which never do).
+ */
+export type UnreadScope = "all" | "followUp" | "noFollowUp";
+
 /** Messages waiting for the agent, oldest first. */
-export function unreadMessages(entries: SessionLogEntry[]): ResolvedUserMessage[] {
-  return [...resolveUserMessages(entries).values()].filter((m) => m.delivery === "unread" && !m.retracted);
+export function unreadMessages(entries: SessionLogEntry[], scope: UnreadScope = "all"): ResolvedUserMessage[] {
+  return [...resolveUserMessages(entries).values()].filter(
+    (m) =>
+      m.delivery === "unread" &&
+      !m.retracted &&
+      (scope === "all" || (scope === "noFollowUp") === m.noFollowUp),
+  );
 }
 
 export function toUserMessage(m: ResolvedUserMessage): UserMessage {
@@ -66,6 +80,7 @@ export function toUserMessage(m: ResolvedUserMessage): UserMessage {
     delivery: m.delivery,
     readAt: m.readAt,
     steered: e.steered,
+    noFollowUp: m.noFollowUp || undefined,
   };
 }
 

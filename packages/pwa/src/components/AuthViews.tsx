@@ -190,7 +190,7 @@ export function InviteView({ token }: { token: string }) {
 
         <h1 class="auth-title">Join shared session</h1>
         <p class="auth-subtitle">
-          Choose the name shown next to your messages in this session.
+          Pick the name others in this session will see.
         </p>
 
         {revokedReason.value && (

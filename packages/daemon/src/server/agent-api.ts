@@ -19,6 +19,11 @@ export async function handleAgentApi(
     }
   }
   if (pathname === "/api/tool-event") {
+    // The handover line is the daemon's own; clients hide a `tc switch` row
+    // beside it, so an agent must not be able to post one.
+    if (String(body.tool ?? "").trim().toLowerCase() === "handover") {
+      return Response.json({ error: "Reserved tool name." }, { status: 400 });
+    }
     const result = await engine.reportCliToolEvent({
       sessionId: String(body.sessionId ?? ""),
       subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
@@ -91,6 +96,14 @@ export async function handleAgentApi(
       title: typeof body.title === "string" ? body.title : undefined,
       subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
       parentToolId: typeof body.parentToolId === "string" ? body.parentToolId : undefined,
+    });
+    return Response.json(result);
+  }
+  if (pathname === "/api/switch") {
+    const result = await engine.switchResponder({
+      sessionId: String(body.sessionId ?? ""),
+      ticket: String(body.ticket ?? ""),
+      subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
     });
     return Response.json(result);
   }

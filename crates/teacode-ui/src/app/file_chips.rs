@@ -35,7 +35,34 @@ pub(super) struct FileTarget {
 /// The local file a link target names, or `None` for anything else (web and
 /// mail links, other schemes, in-page anchors, network shares). Mirrors the
 /// PWA's `fileLinkPath`, plus the `#L12-L40` / `:12-40` lines a link may carry.
+/// Without `file:` a target must look like a path (see `looks_like_path`):
+/// `[site](www.example.com)` is a web link.
 pub(super) fn file_link_target(url: &str) -> Option<FileTarget> {
+    let t = url.trim();
+    let t = t.strip_prefix('<').and_then(|r| r.strip_suffix('>')).unwrap_or(t).trim();
+    let file_scheme = t.len() >= 5 && t[..5].eq_ignore_ascii_case("file:");
+    image_src_target(url).filter(|target| file_scheme || looks_like_path(&target.path))
+}
+
+/// Whether a scheme-less link target reads as a path rather than a web
+/// address: a drive letter, a leading `/`, `\`, `./`, `../` or `~`, or a
+/// separator and a file name with an extension.
+fn looks_like_path(p: &str) -> bool {
+    let b = p.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return true;
+    }
+    let rest = p.trim_start_matches('.');
+    if p.starts_with('~') || (p.len() - rest.len() <= 2 && rest.starts_with(['/', '\\'])) {
+        return true;
+    }
+    let Some((_, name)) = p.rsplit_once(['/', '\\']) else { return false };
+    name.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
+}
+
+/// The local file an image's source names: like `file_link_target`, but any
+/// scheme-less source counts (`![x](out.png)` is always a file).
+pub(super) fn image_src_target(url: &str) -> Option<FileTarget> {
     let mut t = url.trim();
     if t.starts_with('<') && t.ends_with('>') {
         t = t[1..t.len() - 1].trim();
@@ -69,10 +96,41 @@ pub(super) fn file_link_target(url: &str) -> Option<FileTarget> {
         }
     }
     let p = path.trim();
-    if p.is_empty() || p.starts_with("//") || p.starts_with("\\\\") || p.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
+    // A network share or device path (`\\host\s`, `/\host\s`, `//host/s`,
+    // `\\?\UNC\…`, `\\.\pipe\…`) is never this machine's file: it reads as
+    // plain text and is never looked up.
+    if p.is_empty() || crate::util::is_non_local_path(p) || p.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
         return None;
     }
     Some(FileTarget { path: p.to_string(), lines })
+}
+
+/// What a web link opens, or `None` when it isn't one the shell may be
+/// handed: only `http:`, `https:` and `mailto:` (the PWA's `isSafeUrl`), and
+/// `www.example.com` (no scheme) as `https://…`. Anything else (`file:`,
+/// `search-ms:`, `ms-settings:`, `javascript:`, a leading `/`, `\`, `.`, `~`
+/// or `#`, a drive path, control characters) is never opened: it reads as
+/// plain text. Local files go through the file chips instead.
+pub(super) fn safe_web_url(url: &str) -> Option<String> {
+    let mut t = url.trim();
+    if t.starts_with('<') && t.ends_with('>') {
+        t = t[1..t.len() - 1].trim();
+    }
+    if t.is_empty() || t.chars().any(|c| c.is_control()) || t.starts_with(['#', '/', '.', '\\', '~']) {
+        return None;
+    }
+    let b = t.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        // A drive path (`C:\x`, `C:x`), or a one-letter scheme.
+        return None;
+    }
+    if let Some(colon) = t.find(':').filter(|_| has_scheme(t)) {
+        let scheme = t[..colon].to_ascii_lowercase();
+        return matches!(scheme.as_str(), "http" | "https" | "mailto").then(|| t.to_string());
+    }
+    // No scheme: a bare host such as `www.example.com`. A `:` here (`host:8080`)
+    // can't be a scheme, which has_scheme would have taken.
+    Some(format!("https://{t}"))
 }
 
 /// `https:`, `mailto:`, `tab:` … but not a drive letter (`C:\`, `C:/`).
@@ -204,6 +262,11 @@ pub(super) fn forget_file(raw: &str) {
 
 fn look_on_disk(raw: &str, cwd: Option<&str>, section_path: Option<&str>) -> FileLook {
     let primary = resolve_candidate_path(&expand_tilde_path(raw), cwd);
+    let missing = |path: PathBuf| FileLook { path, exists: false, dir: false, real_image: false };
+    // Never ask the disk about a share: that alone connects to the host.
+    if crate::util::is_non_local_path(raw) || crate::util::is_non_local(&primary) {
+        return missing(primary);
+    }
     let mut found = primary.exists().then(|| primary.clone());
     if found.is_none() && !crate::util::expand_tilde(raw).is_absolute() {
         let rel = raw.strip_prefix("./").or_else(|| raw.strip_prefix(".\\")).unwrap_or(raw);
@@ -211,7 +274,7 @@ fn look_on_disk(raw: &str, cwd: Option<&str>, section_path: Option<&str>) -> Fil
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .and_then(|s| crate::util::expand_tilde(s).parent().map(|d| d.join(rel)))
-            .filter(|p| p.exists());
+            .filter(|p| !crate::util::is_non_local(p) && p.exists());
     }
     match found {
         Some(path) => {
@@ -219,7 +282,7 @@ fn look_on_disk(raw: &str, cwd: Option<&str>, section_path: Option<&str>) -> Fil
             let real_image = !dir && is_image_extension(&path) && sniff_image(&path);
             FileLook { path, exists: true, dir, real_image }
         }
-        None => FileLook { path: primary, exists: false, dir: false, real_image: false },
+        None => missing(primary),
     }
 }
 
@@ -404,6 +467,42 @@ mod tests {
         assert!(file_link_target("#section").is_none());
         assert!(file_link_target("//server/share/a.txt").is_none());
         assert!(file_link_target("file:////server/share/a.txt").is_none());
+    }
+
+    /// Network shares and device paths, in every spelling a reply might use,
+    /// are never file chips (parsing only: nothing here touches the disk).
+    #[test]
+    fn network_paths_are_never_file_targets() {
+        for url in [
+            r"/\localhost\s\x.txt",
+            r"\\localhost\s\x.txt",
+            "//localhost/s/x.txt",
+            "/%5Clocalhost%5Cs%5Cx.txt",
+            "/%5C%5Clocalhost/s/x.txt",
+            "file:////localhost/s/x.txt",
+            "file:///%5Clocalhost%5Cs%5Cx.txt",
+            "file://localhost//localhost/s/x.txt",
+            "<file:////localhost/s/x.txt>",
+            r"\\?\UNC\localhost\s\x.txt",
+            r"\\.\pipe\x",
+            "file:///%5C%5C.%5Cpipe%5Cx",
+        ] {
+            assert!(file_link_target(url).is_none(), "{url}");
+            assert!(image_src_target(url).is_none(), "{url}");
+        }
+        assert!(image_src_target(r"/\localhost\s\pic.png").is_none());
+    }
+
+    #[test]
+    fn scheme_less_links_are_files_only_when_they_look_like_paths() {
+        for web in ["www.example.com", "example.com/docs", "README.md", "teacode.dev", "...x"] {
+            assert!(file_link_target(web).is_none(), "{web}");
+        }
+        for path in ["C:/x", "D:\\a", "/etc/hosts", "\\temp\\a", "./a", "../b", "~/notes", "src/lib.rs", "a\\b.txt", "<./out.png>"] {
+            assert!(file_link_target(path).is_some(), "{path}");
+        }
+        assert!(file_link_target("file:README.md").is_some());
+        assert_eq!(image_src_target("out.png").unwrap().path, "out.png");
     }
 
     #[test]

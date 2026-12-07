@@ -82,7 +82,6 @@ export function ModelSheet({ current, currentReasoning, onPick, onClose }: Model
             return (
               <div key={g.provider} class="model-group" data-provider-brand={brand}>
                 <div class="model-group-header">
-                  <span class="model-group-dot" data-provider-brand={brand} aria-hidden="true" />
                   <ProviderLogo provider={g.provider} size="xs" />
                   <span class="model-group-title">{providerLabel(g.provider)}</span>
                 </div>

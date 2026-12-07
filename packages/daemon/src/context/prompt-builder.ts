@@ -126,12 +126,19 @@ export function buildMessagesFromLog(
       // and ensure single-turn transports (like ACP) receive both notes and the prompt.
       const text = userText;
       const media = attachmentsById.get(e.type === "user" ? e.id : e.type === "message_state" ? e.messageId : "");
+      const native = e.type === "message_state" && e.change === "read" && e.nativeDelivered === true;
       const prev = messages[messages.length - 1];
       if (prev && prev.role === "user") {
         prev.content = `${prev.content}\n\n${text}`;
         if (media) prev.media = [...(prev.media ?? []), ...media];
+        if (native) prev.nativeDelivered = [...(prev.nativeDelivered ?? []), text];
       } else {
-        messages.push(media ? { role: "user", content: text, media } : { role: "user", content: text });
+        messages.push({
+          role: "user",
+          content: text,
+          ...(media ? { media } : {}),
+          ...(native ? { nativeDelivered: [text] } : {}),
+        });
       }
     } else if (e.type === "note") {
       // Notes are appended as user messages (or merged if immediately following a user message)

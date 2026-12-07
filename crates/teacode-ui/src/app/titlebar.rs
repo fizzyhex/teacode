@@ -127,7 +127,7 @@ impl TeaCodeApp {
                             .justify_center()
                             .cursor_pointer()
                             .hover(|s| s.bg(colors::BG_HOVER()))
-                            .tooltip(tooltip(if open { "Hide sidebar" } else { "Show sidebar" }, Some("Ctrl+B")))
+                            .tooltip(tooltip(if open { "Hide sidebar" } else { "Show sidebar" }, Some("Ctrl+Shift+B")))
                             .on_click(cx.listener(|this, _ev, _w, cx| {
                                 this.sidebar_collapsed = !this.sidebar_collapsed;
                                 cx.notify();

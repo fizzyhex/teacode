@@ -8,6 +8,7 @@ mod doc;
 mod input;
 mod live_md;
 mod markdown;
+mod md_edit;
 mod media;
 mod prompt_bubble;
 mod prompt_link;

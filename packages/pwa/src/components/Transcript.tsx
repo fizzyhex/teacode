@@ -14,6 +14,7 @@ import {
   editUnreadMessage,
   isAuthorOf,
   isCurrentTurnActive,
+  models,
   retractUnreadMessage,
   sendUnreadNow,
   storedAuth,
@@ -21,7 +22,11 @@ import {
 } from "../state/store.ts";
 import { useConfirmTap } from "./useConfirmTap.ts";
 import { DeliveryTicks } from "./DeliveryTicks.tsx";
-import { shouldShowDeliveryTicks } from "../lib/delivery.ts";
+import { NO_FOLLOW_UP_LABEL, shouldShowDeliveryTicks } from "../lib/delivery.ts";
+import { hiddenSwitchRowIds } from "../lib/handover.ts";
+import { reasoningLabel } from "../lib/composer.ts";
+import { sectionByline, type SectionByline } from "../lib/section-author.ts";
+import { ProviderLogo } from "./ProviderLogo.tsx";
 import { Icon, type IconName } from "./Icon.tsx";
 import { FileChip, MarkdownBody, UserText } from "./MessageBody.tsx";
 import {
@@ -131,11 +136,13 @@ function UserMessageBubble({
   sessionId,
   message,
   actionBarVisible,
+  actionBarDocked,
   onSelect,
 }: {
   sessionId: string;
   message: UserMessage;
   actionBarVisible: boolean;
+  actionBarDocked: boolean;
   onSelect: () => void;
 }) {
   const [editing, setEditing] = useState(false);
@@ -146,7 +153,8 @@ function UserMessageBubble({
 
   const isUnread = message.delivery === "unread";
   const mine = isAuthorOf(message.author?.id);
-  const canSendNow = isUnread && (mine || canDrive.value);
+  // Sent without follow-up: sending it now would defeat the point.
+  const canSendNow = isUnread && !message.noFollowUp && (mine || canDrive.value);
   // Name other people's messages; your own need no label.
   const showAuthor =
     message.author && !mine && (message.author.kind === "guest" || message.sender !== "parent");
@@ -272,12 +280,18 @@ function UserMessageBubble({
         )}
 
         <div class="msg-user-footer">
+          {message.noFollowUp && (
+            <span class="msg-no-follow-up" title={NO_FOLLOW_UP_LABEL} aria-label={NO_FOLLOW_UP_LABEL} role="img">
+              <Icon name="bell-slash" class="icon-xs" />
+            </span>
+          )}
           <span class="msg-time">{formatClockTime(message.timestamp)}</span>
           {shouldShowDeliveryTicks(message) && (
             <DeliveryTicks
               delivery={message.delivery}
               sentAt={message.timestamp}
               readAt={message.readAt}
+              noFollowUp={message.noFollowUp}
             />
           )}
         </div>
@@ -288,6 +302,7 @@ function UserMessageBubble({
           actions={actions}
           align="right"
           visible={isUnread || actionBarVisible}
+          docked={actionBarDocked}
           ariaLabel="User message actions"
         />
       )}
@@ -298,12 +313,16 @@ function UserMessageBubble({
 function AssistantSectionView({
   sessionId,
   section,
+  byline,
   actionBarVisible,
+  actionBarDocked,
   onSelect,
 }: {
   sessionId: string;
   section: ChatSection;
+  byline: SectionByline | null;
   actionBarVisible: boolean;
+  actionBarDocked: boolean;
   onSelect: () => void;
 }) {
   const [copied, triggerCopy] = useCopyFeedback();
@@ -328,6 +347,15 @@ function AssistantSectionView({
         }
       }}
     >
+      {byline && (
+        <div class="section-byline">
+          {byline.provider && <ProviderLogo provider={byline.provider} size="xs" />}
+          <span class="section-byline-name">{byline.label}</span>
+          {byline.effort && byline.effort !== "none" && (
+            <span class="section-byline-effort">{reasoningLabel(byline.effort)}</span>
+          )}
+        </div>
+      )}
       {section.pinned && (
         <div class="section-pin-badge">
           <Icon name="push-pin-fill" class="icon-xs" />
@@ -339,6 +367,7 @@ function AssistantSectionView({
         actions={actions}
         align="left"
         visible={actionBarVisible}
+        docked={actionBarDocked}
         ariaLabel="Assistant response actions"
       />
     </article>
@@ -493,6 +522,7 @@ export function Transcript({
     () => buildTimeline(messages, sections, tools),
     [messages, sections, tools],
   );
+  const hiddenSwitchRows = useMemo(() => hiddenSwitchRowIds(items), [items]);
   const thinking = currentThinking.value;
   const active = isCurrentTurnActive.value;
   const [focusedKey, setFocusedKey] = useState<string | null>(null);
@@ -509,6 +539,17 @@ export function Transcript({
     }
     return null;
   }, [items]);
+
+  // The transcript keeps a slot under its last item (see `.transcript-items`)
+  // for the last message's action bar or, while a turn runs, the thinking row.
+  // Neither takes room of its own there, so replies arriving and turns starting
+  // or ending never shift the chat. A bar higher up (a tapped message, an
+  // unread one) sits in the flow below its message.
+  const last = items[items.length - 1];
+  const lastKey = !last || last.kind === "tool" ? null : `${last.kind === "message" ? "m" : "s"}-${last.data.id}`;
+  const dockedKey = active ? null : lastKey;
+  const barVisible = (key: string) =>
+    focusedKey !== null ? focusedKey === key : !active && key === latestMsgKey;
 
   const toggleFocus = (key: string) => {
     setFocusedKey((prev) => (prev === key ? null : key));
@@ -534,28 +575,40 @@ export function Transcript({
       {items.map((item) => {
         if (item.kind === "message") {
           const key = `m-${item.data.id}`;
-          const visible = focusedKey !== null ? focusedKey === key : key === latestMsgKey;
           return (
             <UserMessageBubble
               key={key}
               sessionId={sessionId}
               message={item.data}
-              actionBarVisible={visible}
+              actionBarVisible={barVisible(key)}
+              actionBarDocked={key === dockedKey}
               onSelect={() => toggleFocus(key)}
             />
           );
         }
         if (item.kind === "section") {
           const key = `s-${item.data.id}`;
-          const visible = focusedKey !== null ? focusedKey === key : key === latestMsgKey;
           return (
             <AssistantSectionView
               key={key}
               sessionId={sessionId}
               section={item.data}
-              actionBarVisible={visible}
+              byline={sectionByline(item.data, messages, models.value)}
+              actionBarVisible={barVisible(key)}
+              actionBarDocked={key === dockedKey}
               onSelect={() => toggleFocus(key)}
             />
+          );
+        }
+        // The agent's own `tc switch` run: the handover line says it already.
+        if (hiddenSwitchRows.has(item.data.id)) return null;
+        if (item.data.tool === "handover") {
+          // `tc switch`: one quiet line ("Copilot handed over to Claude Code").
+          return (
+            <div key={`t-${item.data.id}`} class="handover-line">
+              <Icon name="arrow-bend-down-right" class="icon-xs" />
+              <span>{item.data.title}</span>
+            </div>
           );
         }
         return <ToolRunRow key={`t-${item.data.id}`} sessionId={sessionId} tool={item.data} />;

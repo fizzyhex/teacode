@@ -103,6 +103,19 @@ describe("file links", () => {
     expect(html).not.toContain("md-previews");
   });
 
+  test("links without a scheme are web links unless they look like a path", () => {
+    const html = renderMarkdown(
+      "[site](www.example.com) [guide](example.com/guide) [readme](README.md) [main](src/main.ts) [dir](src/lib) [p](~/notes.txt)",
+    );
+    expect(html).toContain('<a href="https://www.example.com" target="_blank" rel="noopener noreferrer">site</a>');
+    expect(html).toContain('<a href="https://example.com/guide" target="_blank" rel="noopener noreferrer">guide</a>');
+    // The desktop's rule: a bare name is a web address, a path needs a separator and an extension.
+    expect(html).toContain('<a href="https://README.md" target="_blank" rel="noopener noreferrer">readme</a>');
+    expect(html).toContain('data-tc-script="src/main.ts"');
+    expect(html).toContain("<span>dir</span>");
+    expect(html).toContain('data-tc-file="~/notes.txt"');
+  });
+
   test("an explicit picture embeds once, even when also linked", () => {
     const html = renderMarkdown("![cube](file:///C:/x/cube.svg)\n\nSee [cube.svg](file:///C:/x/cube.svg).");
     expect(html.match(/data-tc-img=/g)?.length).toBe(1);

@@ -24,6 +24,11 @@ export type CanonicalMessage =
       content: string;
       /** Files the user attached (already listed in `content`); transports that accept images inline send them natively. */
       media?: ToolResultMedia[];
+      /**
+       * Parts of `content` the vendor agent already has in its own history
+       * (put there between turns by `inject`), so its next prompt leaves them out.
+       */
+      nativeDelivered?: string[];
     }
   | {
       role: "assistant";
@@ -100,4 +105,10 @@ export interface ModelProviderAdapter {
    * supports mid-turn input. Resolves false when it can't (the caller queues it).
    */
   steer?(req: SteerRequest): Promise<boolean>;
+  /**
+   * Add `text` to the agent's own history for `sessionKey` between turns,
+   * without running a turn (Codex `thread/inject_items`). Resolves false when
+   * it can't (the caller keeps it for the next turn).
+   */
+  inject?(req: SteerRequest): Promise<boolean>;
 }

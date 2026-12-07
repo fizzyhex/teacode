@@ -2,10 +2,13 @@
 //! message (copy, retract, edit, send now, open in tab), the delivery ticks
 //! beside a user message's time, and the sidebar's "New session" row.
 //!
-//! The bar is in the layout below the latest message and below an unread
-//! steer you can act on, so their actions are always one click away. Every
+//! The latest message's bar is docked in the room kept at the end of the
+//! chat (see `render_docked_bar`), and an unread steer you can act on lays
+//! its bar out below it, so their actions are always one click away. Every
 //! other message shows it on hover, floating over what follows (drawn last,
-//! clipped to the chat) so rows don't jump.
+//! clipped to the chat) so rows don't jump. The docked bar's room is there
+//! whether or not a bar is in it, so the bar moving on to a new reply never
+//! moves the chat.
 
 use gpui::{ContentMask, Element, GlobalElementId, InspectorElementId, LayoutId};
 
@@ -22,6 +25,11 @@ const HOVER_GRACE: Duration = Duration::from_millis(250);
 
 const BAR_BUTTON: f32 = 22.0;
 const BAR_GLYPH: f32 = 12.5;
+/// Space between a message and the bar below it.
+const BAR_GAP: f32 = 6.0;
+/// The room a bar takes below its message: the gap, the buttons, the strip's
+/// padding (3px a side) and border (1px a side).
+pub(super) const BAR_SLOT: f32 = BAR_GAP + BAR_BUTTON + 2.0 * 3.0 + 2.0;
 
 #[derive(Default)]
 pub(super) struct MessageActionsState {
@@ -32,7 +40,8 @@ pub(super) struct MessageActionsState {
     hover_bar: Option<SharedString>,
     /// Bumped on every row hover change (see `set_row_hover`).
     hover_gen: u64,
-    /// The latest message of the pane drawn now (see `render_conv_row`).
+    /// The latest message of the pane drawn now, when its bar is docked at
+    /// the end of the chat (see `render_conv_row`).
     pub(super) latest: Option<SharedString>,
     /// Message whose Retract was clicked once, and when.
     retract_armed: Option<(String, Instant)>,
@@ -41,6 +50,8 @@ pub(super) struct MessageActionsState {
     /// Message whose ticks are hovered / were clicked open.
     ticks_hover: Option<String>,
     ticks_pinned: Option<String>,
+    /// The sidebar's "New session" row is under the pointer.
+    new_session_hover: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -105,8 +116,11 @@ fn bar_strip(buttons: Vec<AnyElement>) -> AnyElement {
 impl TeaCodeApp {
     fn bar_mode(&self, row_key: &SharedString, always: bool) -> BarMode {
         let st = &self.msg_actions;
-        if always || st.latest.as_ref() == Some(row_key) {
+        if always {
             BarMode::InFlow
+        } else if st.latest.as_ref() == Some(row_key) {
+            // Docked at the end of the chat instead.
+            BarMode::Hidden
         } else if st.hover_row.as_ref() == Some(row_key) || st.hover_bar.as_ref() == Some(row_key) {
             BarMode::Floating
         } else {
@@ -273,7 +287,7 @@ impl TeaCodeApp {
                 d.child(
                     div()
                         .w_full()
-                        .pt(px(6.0))
+                        .pt(px(BAR_GAP))
                         .flex()
                         .when(align == Align::Right, |d| d.justify_end())
                         .child(bar_strip(buttons)),
@@ -291,12 +305,20 @@ impl TeaCodeApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let row_key: SharedString = format!("u:{}", msg.id).into();
-        let can_send_now = self.can_manage_unread_message(msg);
+        let mode = if editing { BarMode::Hidden } else { self.bar_mode(&row_key, self.user_bar_in_flow(msg)) };
+        let buttons = if mode == BarMode::Hidden { Vec::new() } else { self.user_bar_buttons(msg, cx) };
+        self.with_action_bar(row_key, Align::Right, mode, bubble, buttons, cx)
+    }
+
+    /// An unread message you can still act on keeps its bar below it.
+    fn user_bar_in_flow(&self, msg: &UserMessage) -> bool {
+        self.can_manage_unread_message(msg) || self.is_own_unread_message(msg)
+    }
+
+    fn user_bar_buttons(&self, msg: &UserMessage, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let row_key: SharedString = format!("u:{}", msg.id).into();
+        let can_send_now = self.can_manage_unread_message(msg) && msg.can_send_now();
         let is_own_unread = self.is_own_unread_message(msg);
-        let mode = if editing { BarMode::Hidden } else { self.bar_mode(&row_key, can_send_now || is_own_unread) };
-        if mode == BarMode::Hidden {
-            return self.with_action_bar(row_key, Align::Right, mode, bubble, Vec::new(), cx);
-        }
         let sid = self.active_session_id.clone();
         let sub = self.active_subagent_id().map(str::to_string);
         let id = msg.id.clone();
@@ -304,7 +326,7 @@ impl TeaCodeApp {
         let copied = self.is_copied(&row_key);
         let armed = self.is_retract_armed(&id);
         let weak_key = row_key.clone();
-        let buttons = {
+        {
             let mut out: Vec<AnyElement> = Vec::new();
             let key_copy = weak_key.clone();
             let text_copy = text.clone();
@@ -316,7 +338,8 @@ impl TeaCodeApp {
                 )
                 .tooltip(tooltip(if copied { "Copied" } else { "Copy" }, None))
                 .on_click(cx.listener(move |this, _ev, _w, cx| {
-                    this.copy_with_toast(text_copy.clone(), "message", cx);
+                    // The check on the button says it was copied; no toast as well.
+                    cx.write_to_clipboard(ClipboardItem::new_string(text_copy.clone()));
                     this.mark_copied(key_copy.clone(), cx);
                     cx.stop_propagation();
                 }))
@@ -390,8 +413,7 @@ impl TeaCodeApp {
                 );
             }
             out
-        };
-        self.with_action_bar(row_key.clone(), Align::Right, mode, bubble, buttons, cx)
+        }
     }
 
     /// A chat section card (`card`, already built) with its bar.
@@ -399,16 +421,19 @@ impl TeaCodeApp {
         let row_key: SharedString = format!("s:{}", section.id).into();
         let mode = self.bar_mode(&row_key, false);
         let body = div().relative().w_full().min_w_0().child(card);
-        if mode == BarMode::Hidden {
-            return self.with_action_bar(row_key, Align::Left, mode, body, Vec::new(), cx);
-        }
+        let buttons = if mode == BarMode::Hidden { Vec::new() } else { self.section_bar_buttons(section, cx) };
+        self.with_action_bar(row_key, Align::Left, mode, body, buttons, cx)
+    }
+
+    fn section_bar_buttons(&self, section: &ChatSection, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let row_key: SharedString = format!("s:{}", section.id).into();
         let copied = self.is_copied(&row_key);
         let is_pinned = self.section_doc(&section.display_path).is_some();
         let content = section.content.clone();
         let path = section.display_path.clone();
         let sec_id = section.id.clone();
         let key = row_key.clone();
-        let buttons = {
+        {
             let key_copy = key.clone();
             vec![
                 bar_button(
@@ -418,7 +443,7 @@ impl TeaCodeApp {
                 )
                 .tooltip(tooltip(if copied { "Copied" } else { "Copy" }, None))
                 .on_click(cx.listener(move |this, _ev, _w, cx| {
-                    this.copy_with_toast(content.clone(), "section", cx);
+                    cx.write_to_clipboard(ClipboardItem::new_string(content.clone()));
                     this.mark_copied(key_copy.clone(), cx);
                     cx.stop_propagation();
                 }))
@@ -447,8 +472,27 @@ impl TeaCodeApp {
                     }))
                     .into_any_element(),
             ]
+        }
+    }
+
+    /// The latest message's bar, docked in the room the end of the chat
+    /// keeps for it (`BAR_SLOT` of `row`'s bottom pad), or `None` when that
+    /// message keeps its bar below it.
+    pub(super) fn render_docked_bar(&self, row: &ConvRow, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (align, buttons) = match row {
+            ConvRow::User(msg) if !self.user_bar_in_flow(msg) => (Align::Right, self.user_bar_buttons(msg, cx)),
+            ConvRow::Section(sec) => (Align::Left, self.section_bar_buttons(sec, cx)),
+            _ => return None,
         };
-        self.with_action_bar(row_key.clone(), Align::Left, mode, body, buttons, cx)
+        Some(
+            div()
+                .w_full()
+                .pt(px(BAR_GAP))
+                .flex()
+                .when(align == Align::Right, |d| d.justify_end())
+                .child(bar_strip(buttons))
+                .into_any_element(),
+        )
     }
 
     /// Delivery ticks for the time line of a user message: one muted tick
@@ -458,7 +502,7 @@ impl TeaCodeApp {
         let unread = msg.is_unread();
         let sent = clock_utc(&msg.timestamp);
         let read = msg.read_at.as_deref().map(clock_utc).filter(|s| !s.is_empty());
-        let (primary, secondary) = delivery_lines(unread, &sent, read.as_deref());
+        let (primary, secondary) = delivery_lines(unread, &sent, read.as_deref(), msg.no_follow_up);
         let st = &self.msg_actions;
         let open = st.ticks_pinned.as_deref() == Some(msg.id.as_str()) || st.ticks_hover.as_deref() == Some(msg.id.as_str());
         let color = if unread { colors::TEXT_MUTED() } else { tint(colors::ACCENT_LEAF(), 0.85) };
@@ -544,9 +588,9 @@ impl TeaCodeApp {
     /// The first row of the sessions list: starts a new session. Same box
     /// as a session row (an invisible two-line stack sets the height).
     pub(super) fn render_new_session_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let fg = if self.msg_actions.new_session_hover { colors::TEXT_SECONDARY() } else { colors::TEXT_MUTED() };
         div()
             .id("new-session-row")
-            .group("new-session-row")
             .relative()
             .w_full()
             .min_w_0()
@@ -555,7 +599,8 @@ impl TeaCodeApp {
             .rounded(px(scale::RADIUS))
             .cursor_pointer()
             .hover(|st| st.bg(colors::BG_HOVER()))
-            .tooltip(tooltip("New session", Some("Ctrl+N")))
+            // The row already says what it does; the tip adds only the key.
+            .tooltip(tooltip("Ctrl+N", None))
             .on_click(cx.listener(|this, _ev, _w, cx| {
                 this.create_session(cx);
                 cx.notify();
@@ -569,6 +614,12 @@ impl TeaCodeApp {
                     .child(div().text_size(px(12.5)).child("\u{a0}"))
                     .child(div().text_size(px(10.5)).child("\u{a0}")),
             )
+            // Glyph and label brighten together. Held as state: a hover style
+            // can't recolour text, which is shaped before hover is known.
+            .on_hover(cx.listener(|this, hovered: &bool, _w, cx| {
+                this.msg_actions.new_session_hover = *hovered;
+                cx.notify();
+            }))
             .child(
                 div()
                     .absolute()
@@ -578,18 +629,32 @@ impl TeaCodeApp {
                     .items_center()
                     .gap(px(8.0))
                     .text_size(px(12.5))
-                    .text_color(colors::TEXT_MUTED())
-                    .group_hover("new-session-row", |s| s.text_color(colors::TEXT_SECONDARY()))
-                    .child(icon(Icon::Plus, 13.0, colors::TEXT_MUTED()))
+                    .text_color(fg)
+                    .child(icon(Icon::Plus, 13.0, fg))
                     .child("New session"),
             )
             .into_any_element()
     }
 }
 
+/// The marker's tooltip and the popover's note for a message sent without follow-up.
+pub(crate) const NO_FOLLOW_UP_LABEL: &str = "Sent without follow-up";
+
 /// The popover's two lines: what happened last, then the step before it.
-fn delivery_lines(unread: bool, sent: &str, read: Option<&str>) -> (String, Option<String>) {
+/// A message sent without follow-up says what it waits for, and keeps saying
+/// how it was sent once read.
+pub(crate) fn delivery_lines(unread: bool, sent: &str, read: Option<&str>, no_follow_up: bool) -> (String, Option<String>) {
     let sent = (!sent.is_empty()).then_some(sent);
+    if no_follow_up {
+        let how = Some(match sent {
+            Some(s) => format!("{NO_FOLLOW_UP_LABEL} at {s}"),
+            None => NO_FOLLOW_UP_LABEL.to_string(),
+        });
+        if unread {
+            return ("Waiting for the next turn".into(), how);
+        }
+        return (read.or(sent).map_or_else(|| "Read".into(), |r| format!("Read {r}")), how);
+    }
     if unread {
         ("Unread".into(), sent.map(|s| format!("Delivered {s}")))
     } else {
@@ -641,14 +706,18 @@ impl Element for ChatOverlay {
         &mut self,
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
         _request_layout: &mut (),
         window: &mut Window,
         _cx: &mut App,
     ) {
         if let Some(child) = self.child.take() {
             let mask: ContentMask<Pixels> = window.content_mask();
-            window.defer_draw(child, window.element_offset(), 1, Some(mask));
+            // A bar that would hang below the chat's edge (its message is the
+            // last thing in view) is lifted to sit just inside it.
+            let overflow = (bounds.bottom() - mask.bounds.bottom()).max(px(0.));
+            let offset = window.element_offset() - point(px(0.), overflow);
+            window.defer_draw(child, offset, 1, Some(mask));
         }
     }
 
@@ -671,10 +740,23 @@ mod tests {
 
     #[test]
     fn delivery_popover_lines() {
-        assert_eq!(delivery_lines(true, "10:22", None), ("Unread".into(), Some("Delivered 10:22".into())));
-        assert_eq!(delivery_lines(false, "10:18", Some("10:20")), ("Read 10:20".into(), Some("Sent 10:18".into())));
+        assert_eq!(delivery_lines(true, "10:22", None, false), ("Unread".into(), Some("Delivered 10:22".into())));
+        assert_eq!(delivery_lines(false, "10:18", Some("10:20"), false), ("Read 10:20".into(), Some("Sent 10:18".into())));
         // A message that started a turn was read when sent.
-        assert_eq!(delivery_lines(false, "10:18", None), ("Read 10:18".into(), None));
-        assert_eq!(delivery_lines(true, "", None), ("Unread".into(), None));
+        assert_eq!(delivery_lines(false, "10:18", None, false), ("Read 10:18".into(), None));
+        assert_eq!(delivery_lines(true, "", None, false), ("Unread".into(), None));
+    }
+
+    #[test]
+    fn delivery_lines_for_messages_sent_without_follow_up() {
+        assert_eq!(
+            delivery_lines(true, "10:18", None, true),
+            ("Waiting for the next turn".into(), Some("Sent without follow-up at 10:18".into()))
+        );
+        assert_eq!(
+            delivery_lines(false, "10:18", Some("10:20"), true),
+            ("Read 10:20".into(), Some("Sent without follow-up at 10:18".into()))
+        );
+        assert_eq!(delivery_lines(true, "", None, true), ("Waiting for the next turn".into(), Some("Sent without follow-up".into())));
     }
 }
