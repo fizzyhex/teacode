@@ -1522,7 +1522,7 @@ export class SessionEngine {
       this.drain(sessionId, subagentId);
       return { ok: true };
     }
-    if (active.model.transport === "pi-ai") {
+    if (active.model.transport === "pi-ai" || active.model.runsOn === "remote-stream") {
       const moved = this.shells.moveToBackground(sessionId, subagentId);
       this.addReadNotes(key, moved.map((s) => backgroundedTaskLine(s.id, s.title, s.logDisplayPath)));
       // The loop reads it at the start of its next step.
@@ -1654,7 +1654,7 @@ export class SessionEngine {
   private async tryNativeSteer(sessionId: string, subagentId: string | undefined): Promise<boolean> {
     const key = scheduleKey(sessionId, subagentId);
     const active = this.activeModels.get(key);
-    if (!active || !this.activeTurns.has(key) || active.model.transport === "pi-ai") return false;
+    if (!active || !this.activeTurns.has(key) || (active.model.transport === "pi-ai" || active.model.runsOn === "remote-stream")) return false;
     if (this.stoppedKeys.has(key) || !this.registry.canSteer(active.model)) return false;
     let delivered = true;
     await this.readUnread(sessionId, subagentId, {
@@ -1875,7 +1875,7 @@ export class SessionEngine {
     if (!resolved) return undefined;
     const model = resolved.model;
     // pi-ai models without their own limits would get another provider's from the registry.
-    const known = model.transport === "pi-ai" ? (model.usageLimits ?? []) : this.registry.getUsageLimits(model);
+    const known = (model.transport === "pi-ai" || model.runsOn === "remote-stream") ? (model.usageLimits ?? []) : this.registry.getUsageLimits(model);
     const limits = known.length > 0 ? known : (this.reportedUsageLimits.get(`${model.provider}/${model.id}`) ?? []);
     const exhausted = limits.filter(
       (l) =>

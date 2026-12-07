@@ -284,21 +284,20 @@ describe("RPC: hello v2, stubs, session refs, settings", () => {
   test("a linked daemon can sign in as ClientKind daemon", async () => {
     const c = await TestClient.connect(url, server.access.getOwnerToken(), { name: "coi-sim", kind: "daemon" });
     clients.push(c);
-    expect(await rpcErrorCode(c.call("peers.list"))).toBe(RpcErrorCodes.notImplemented);
+    expect(await c.call("peers.list")).toEqual([]);
   });
 
   test("unimplemented Mesh methods answer notImplemented to the owner and forbidden to guests", async () => {
     const o = await owner();
     expect(await rpcErrorCode(o.call("mcp.list"))).toBe(RpcErrorCodes.notImplemented);
     expect(await rpcErrorCode(o.call("peer.install", { target: "coi-sim" }))).toBe(RpcErrorCodes.notImplemented);
+    // model.stream is implemented (phase 2).
     expect(
-      await rpcErrorCode(
-        o.call("model.stream", {
-          requestId: "r1",
-          request: { model: { provider: "mock", id: "claude-test" }, systemPrompt: "", messages: [], reasoning: "none" },
-        }),
-      ),
-    ).toBe(RpcErrorCodes.notImplemented);
+      await o.call("model.stream", {
+        requestId: "r1",
+        request: { model: { provider: "mock", id: "claude-test" }, systemPrompt: "", messages: [], reasoning: "none" },
+      }),
+    ).toEqual({ accepted: true });
 
     const session = await o.call<{ id: string }>("session.create", {});
     const { token } = await o.call<{ token: string }>("invite.create", { sessionId: session.id, level: "drive" });
@@ -310,19 +309,17 @@ describe("RPC: hello v2, stubs, session refs, settings", () => {
     expect(await rpcErrorCode(g.call("session.get", { id: `@other-dev/${session.id}` }))).toBe(RpcErrorCodes.forbidden);
   });
 
-  test("@<this device>/<id> is the local session; @<peer>/<id> is not implemented yet", async () => {
+  test("@<this device>/<id> is the local session; @<unlinked device>/<id> is refused", async () => {
     const o = await owner();
     const session = await o.call<{ id: string }>("session.create", { title: "Here" });
     const local = await o.call<{ id: string; title: string }>("session.get", { id: `@${server.device.id}/${session.id}` });
     expect(local.id).toBe(session.id);
     expect(local.title).toBe("Here");
-    expect(await rpcErrorCode(o.call("session.get", { id: `@dev-elsewhere/${session.id}` }))).toBe(
-      RpcErrorCodes.notImplemented,
-    );
-    expect(await rpcErrorCode(o.call("session.create", { device: "dev-elsewhere" }))).toBe(RpcErrorCodes.notImplemented);
+    expect(await rpcErrorCode(o.call("session.get", { id: `@dev-elsewhere/${session.id}` }))).toBe(-32000);
+    expect(await rpcErrorCode(o.call("session.create", { device: "dev-elsewhere" }))).toBe(-32000);
     const here = await o.call<{ id: string }>("session.create", { device: server.device.id });
     expect(here.id).toMatch(/^[A-Za-z0-9_-]+$/);
-    // includePeers is accepted (local sessions only until federation lands).
+    // includePeers with no linked devices lists the local sessions.
     const list = await o.call<{ id: string }[]>("session.list", { includePeers: true });
     expect(list.map((s) => s.id)).toContain(session.id);
   });

@@ -45,6 +45,6 @@ export function frameNoFollowUp(agentText: string): string {
  *   and Antigravity (`session/prompt` is the only input and always runs).
  */
 export function endOfTurnDelivery(model: ModelInfo, canInject: boolean): "history" | "inject" | null {
-  if (model.transport === "pi-ai") return "history";
+  if (model.transport === "pi-ai" || model.runsOn === "remote-stream") return "history";
   return canInject ? "inject" : null;
 }

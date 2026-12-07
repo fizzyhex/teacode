@@ -9,7 +9,7 @@ import {
 } from "./tailscale.ts";
 
 /** Serve avoids the Funnel ports so a session can still be shared alongside it. */
-const SERVE_PORTS = [443, 4443, 5443, 6443, 7443, 9443];
+export const SERVE_PORTS = [443, 4443, 5443, 6443, 7443, 9443];
 /** Funnel: 8443, else 10000, else 443 if nothing else uses it. */
 const FUNNEL_PORTS = [8443, 10000, 443];
 
