@@ -63,6 +63,8 @@ import { describePreparedImage, prepareImageForModel } from "../models/image-pre
 import { buildLicensingToolDefinitions, buildMessagesFromLog, buildToolDefinitions } from "../context/prompt-builder.ts";
 import { MacroRegistry, type MacroDefinition } from "../context/macros.ts";
 import { SKILL_INDEX_MACRO_ID, SkillRegistry } from "../context/skills.ts";
+import { defaultHubInert, McpHub } from "../mcp/mcp-hub.ts";
+import { teacodeHome } from "../models/native/common.ts";
 import { planCompaction, summarizeEntries } from "../context/compaction.ts";
 import {
   backgroundedTaskLine,
@@ -188,12 +190,16 @@ const NO_EXECUTOR: Record<ClientCapability, string> = {
 };
 
 const MAX_TOOL_ITERATIONS = 16;
+/** Marks the MCP tools index note as delivered (once per compaction, like the skills index). */
+const MCP_INDEX_MACRO_ID = "__mcp_index__";
 
 export class SessionEngine {
   readonly store: SessionStore;
   readonly registry: ModelRegistry;
   readonly macros: MacroRegistry;
   readonly skills: SkillRegistry;
+  /** MCP servers every agent reaches through the teacode MCP server and `tc mcp`. */
+  readonly mcp: McpHub;
   readonly shells: ShellManager;
   private readonly watcher: SectionWatcher;
   private readonly listeners = new Set<EventListener>();
@@ -259,7 +265,9 @@ export class SessionEngine {
     { target: Mention; from: string; fromMention?: Mention; text: string; author: Author }
   >();
 
-  constructor(opts: { store?: SessionStore; registry?: ModelRegistry; macros?: MacroRegistry; skills?: SkillRegistry } = {}) {
+  constructor(
+    opts: { store?: SessionStore; registry?: ModelRegistry; macros?: MacroRegistry; skills?: SkillRegistry; mcp?: McpHub } = {},
+  ) {
     this.store = opts.store ?? new SessionStore();
     this.registry = opts.registry ?? new ModelRegistry();
     // Provider install progress, model-catalog changes and approval prompts.
@@ -273,6 +281,14 @@ export class SessionEngine {
     });
     this.macros = opts.macros ?? new MacroRegistry();
     this.skills = opts.skills ?? new SkillRegistry({ chatRoot: this.store.paths.chatRoot });
+    this.mcp =
+      opts.mcp ??
+      new McpHub({
+        home: teacodeHome(),
+        chatRoot: this.store.paths.chatRoot,
+        onUpdated: (servers) => this.emit({ type: "mcp.updated", servers }),
+        inert: defaultHubInert(),
+      });
     this.schedules = new Schedules(this.store.paths, (sessionId, schedule) => {
       this.bump(scheduleKey(sessionId, schedule.subagentId));
       this.emit({ type: "schedule.updated", sessionId, schedule });
@@ -2456,6 +2472,18 @@ export class SessionEngine {
       }
     }
 
+    // teacode's own loop keeps its single `bash` tool (prompt cache): it
+    // reaches MCP servers through `tc mcp`, listed once per compaction.
+    // Vendor agents get the same tools natively from the teacode MCP server.
+    const vendorAgent = transport !== undefined && (isNativeAgentTransport(transport) || transport === "agy-acp");
+    if (!subagentId && !vendorAgent && !alreadyInjected.has(MCP_INDEX_MACRO_ID)) {
+      const mcpNote = await this.mcp.indexNote(resolvedCwd).catch(() => null);
+      if (mcpNote) {
+        notes.push(mcpNote);
+        newlyInjectedIds.push(MCP_INDEX_MACRO_ID);
+      }
+    }
+
     for (const note of notes) {
       nextText = nextText ? `${nextText}\n\n${note}` : note;
     }
@@ -4170,6 +4198,7 @@ export class SessionEngine {
     this.activeTurns.clear();
     this.shells.killAll();
     this.registry.shutdown();
+    await this.mcp.shutdown().catch(() => {});
     await this.watcher.closeAll();
   }
 }

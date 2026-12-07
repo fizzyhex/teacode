@@ -13,6 +13,7 @@ You have \`bash\`. Inside \`bash\`, the \`teacode\` CLI (short alias \`tc\`) pro
 - \`tc browser <subcommand> [args...]\`: open and control interactive browser tabs (\`tc browser --help\` for subcommands)
 - \`tc tab <list|focus|close> [tab_id]\`: list, focus, or close tabs in the workspace
 - \`tc skill <name|list>\`: load a skill's instructions or list enabled skills
+- \`tc mcp <list|describe|call>\`: use the tools of the user's MCP servers (a note lists them when there are any)
 
 Guidelines:
 - Use \`tc read\` to examine files instead of \`cat\` or \`sed\`.
@@ -263,6 +264,13 @@ Manage workspace tabs:
   focus <tab_id>     Focus a tab by its Tab ID (e.g. \`<session>:browser:<id>\`).
   close <tab_id>     Close a tab by its Tab ID.
   open <path.md>     Open a markdown file beside the chat, where the user can read and edit it.`;
+
+export const MCP_HELP = `Usage: tc mcp <list|describe|call>
+Use the tools of the MCP servers the user turned on (in /mcp):
+  list                       List the tools, by server.
+  describe <tool>            Show a tool's description and JSON arguments schema.
+  call <tool> ['<json>']     Run a tool with JSON arguments (an object; read from stdin when omitted).
+Tool names look like \`mcp__<server>__<tool>\`; the \`mcp__\` prefix is optional.`;
 
 export const SKILL_HELP = `Usage: tc skill <name|list>
 Load or list agent skills:

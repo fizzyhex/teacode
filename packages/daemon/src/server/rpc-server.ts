@@ -52,6 +52,7 @@ import {
 } from "../mesh/device-identity.ts";
 import { PushService } from "../push/push-service.ts";
 import { RemoteManager, type ListenerGrant, type ListenerKind } from "../remote/remote-manager.ts";
+import type { McpAddInput } from "../mcp/mcp-config.ts";
 import { handleAgentApi } from "./agent-api.ts";
 import { isWebSocketUpgrade, notFound, PwaAssets, serveMedia, serveSessionFile, withSecurityHeaders, type PwaSource } from "./web.ts";
 
@@ -220,6 +221,7 @@ export class DaemonRpcServer implements UiCommandRouter {
     this.engine.registry.setLicensingPref(initialSettings.licensing);
     void this.engine.registry.setOpenAICompatEndpoints(initialSettings.endpoints).catch(() => {});
     this.device = loadDeviceIdentity(home);
+    this.engine.mcp.setDevice(this.device);
     this.access = new AccessStore(home, now);
     this.pairing = new PairingManager(now);
     this.handoff = new HandoffManager(now);
@@ -1526,14 +1528,35 @@ export class DaemonRpcServer implements UiCommandRouter {
       // TEACODE MESH STUB (phase 2): remote model streaming.
       case "model.stream":
       case "model.stream.cancel":
-      // TEACODE MESH STUB (phase 3): MCP servers.
-      case "mcp.list":
-      case "mcp.setEnabled":
-      case "mcp.add":
-      case "mcp.remove":
-      case "mcp.restart":
-      case "mcp.call":
         throw notImplemented(method);
+
+      // --- MCP servers (mcp/mcp-hub.ts) ------------------------------------------
+      case "mcp.list":
+        // Connects enabled servers on first look; later changes arrive as mcp.updated.
+        return this.engine.mcp.list({
+          device: params.device as string | undefined,
+          includePeers: params.includePeers as boolean | undefined,
+          refresh: params.refresh as boolean | undefined,
+          waitMs: params.refresh ? 10_000 : 2_000,
+        });
+      case "mcp.setEnabled":
+        return this.engine.mcp.setEnabled(
+          params.serverId as string,
+          params.enabled as boolean,
+          params.device as string | undefined,
+        );
+      case "mcp.add":
+        return this.engine.mcp.add(params as unknown as McpAddInput);
+      case "mcp.remove":
+        return this.engine.mcp.remove(params.serverId as string);
+      case "mcp.restart":
+        return this.engine.mcp.restart(params.serverId as string, params.device as string | undefined);
+      case "mcp.call":
+        return this.engine.mcp.callLocal(
+          params.serverId as string,
+          params.tool as string,
+          (params.arguments ?? {}) as Record<string, unknown>,
+        );
 
       // --- Web Push -----------------------------------------------------------
       case "push.key":

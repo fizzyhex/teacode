@@ -289,7 +289,7 @@ describe("RPC: hello v2, stubs, session refs, settings", () => {
 
   test("unimplemented Mesh methods answer notImplemented to the owner and forbidden to guests", async () => {
     const o = await owner();
-    expect(await rpcErrorCode(o.call("mcp.list"))).toBe(RpcErrorCodes.notImplemented);
+    expect(await rpcErrorCode(o.call("peers.list"))).toBe(RpcErrorCodes.notImplemented);
     expect(await rpcErrorCode(o.call("peer.install", { target: "coi-sim" }))).toBe(RpcErrorCodes.notImplemented);
     expect(
       await rpcErrorCode(

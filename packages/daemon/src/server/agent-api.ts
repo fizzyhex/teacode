@@ -1,5 +1,5 @@
 import type { SessionEngine } from "../engine/session-engine.ts";
-import { isSafeId } from "../storage/paths.ts";
+import { isSafeId, resolveCwd } from "../storage/paths.ts";
 
 /**
  * `/api/*` routes that spawned agents (the `tc` CLI, the MCP bash server) call
@@ -172,6 +172,42 @@ export async function handleAgentApi(
       name: typeof body.name === "string" ? body.name : undefined,
     });
     return Response.json(result);
+  }
+  if (pathname.startsWith("/api/mcp/")) return handleMcpApi(engine, pathname, body);
+  return Response.json({ error: `Unknown API route: ${pathname}` }, { status: 404 });
+}
+
+/**
+ * The MCP aggregator (`mcp-bash-server`) and `tc mcp`:
+ *  - /api/mcp/version: { version }, cheap, polled to notice toggles and tool changes
+ *  - /api/mcp/tools:   { version, tools } the session's agents get
+ *  - /api/mcp/call:    { name, arguments } -> the MCP tools/call result
+ */
+async function handleMcpApi(engine: SessionEngine, pathname: string, body: Record<string, unknown>): Promise<Response> {
+  if (pathname === "/api/mcp/version") return Response.json({ version: engine.mcp.version });
+  const sessionId = String(body.sessionId ?? "");
+  const meta = sessionId ? await engine.store.loadMeta(sessionId).catch(() => null) : null;
+  if (!meta) return Response.json({ error: `Session ${sessionId} not found` }, { status: 404 });
+  const cwd = meta.cwd ? resolveCwd(meta.cwd) : undefined;
+  if (pathname === "/api/mcp/tools") {
+    const version = engine.mcp.version;
+    const tools = await engine.mcp.agentTools(cwd);
+    return Response.json({ version, tools });
+  }
+  if (pathname === "/api/mcp/call") {
+    const name = String(body.name ?? "");
+    const args =
+      body.arguments && typeof body.arguments === "object" && !Array.isArray(body.arguments)
+        ? (body.arguments as Record<string, unknown>)
+        : {};
+    try {
+      return Response.json(await engine.mcp.callAgentTool(cwd, name, args));
+    } catch (err) {
+      return Response.json({
+        content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }],
+        isError: true,
+      });
+    }
   }
   return Response.json({ error: `Unknown API route: ${pathname}` }, { status: 404 });
 }

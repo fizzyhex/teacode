@@ -1,9 +1,15 @@
 #!/usr/bin/env bun
 /**
- * Minimal stdio MCP server exposing teacode's `bash` tool to `agy acp`.
- * Routes execution to the running teacode daemon HTTP bridge so AGY gets the exact
- * same ShellManager environment (`teacode`/`tc` on PATH, yield/backgrounding,
- * TEACODE_SESSION_ID, TEACODE_PARENT_TOOL_ID, and first-class UI tool cards).
+ * The `teacode` stdio MCP server every agent gets.
+ *
+ * - `bash` routes to the daemon's HTTP bridge, so agents get the exact same
+ *   ShellManager environment (`teacode`/`tc` on PATH, yield/backgrounding,
+ *   TEACODE_SESSION_ID, TEACODE_PARENT_TOOL_ID, and first-class UI tool cards).
+ * - Every enabled MCP server the daemon knows (its own and linked devices')
+ *   is re-exposed here as `<server>__<tool>` (vendors show it as
+ *   `mcp__teacode__<server>__<tool>`), listed from /api/mcp/tools and called
+ *   through /api/mcp/call. The daemon's MCP version is polled; when the tool
+ *   set changes this sends `notifications/tools/list_changed`.
  */
 
 export {};
@@ -15,14 +21,90 @@ interface JsonRpcReq {
   params?: Record<string, unknown>;
 }
 
+interface AgentMcpTool {
+  name: string;
+  description?: string;
+  inputSchema?: Record<string, unknown>;
+}
+
 const DAEMON_HTTP = process.env.TEACODE_DAEMON_HTTP ?? "";
 const DAEMON_TOKEN = process.env.TEACODE_DAEMON_TOKEN ?? "";
 const SESSION_ID = process.env.TEACODE_SESSION_ID ?? "";
 const SUBAGENT_ID = process.env.TEACODE_SUBAGENT_ID || undefined;
 const AGENT_ROLE = process.env.TEACODE_AGENT_ROLE === "researcher" ? "researcher" : undefined;
+/** How often to ask the daemon whether MCP servers or toggles changed. */
+const POLL_MS = Number(process.env.TEACODE_MCP_POLL_MS) || 2000;
+/** The daemon's names start with this; vendors add their own `mcp__teacode__`. */
+const DAEMON_PREFIX = "mcp__";
 
 function send(msg: Record<string, unknown>): void {
   process.stdout.write(JSON.stringify(msg) + "\n");
+}
+
+async function postDaemon(path: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const res = await fetch(`${DAEMON_HTTP}${path}`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      ...(DAEMON_TOKEN ? { authorization: `Bearer ${DAEMON_TOKEN}` } : {}),
+    },
+    body: JSON.stringify({ sessionId: SESSION_ID, subagentId: SUBAGENT_ID, ...body }),
+  });
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) throw new Error(typeof data.error === "string" ? data.error : `HTTP ${res.status}`);
+  return data;
+}
+
+/** What tools/list last returned besides `bash`, and at which daemon version. */
+let listedVersion = -1;
+let listedSignature = "";
+
+async function fetchMcpTools(): Promise<{ version: number; tools: AgentMcpTool[] }> {
+  if (!DAEMON_HTTP || !SESSION_ID) return { version: 0, tools: [] };
+  try {
+    const data = await postDaemon("/api/mcp/tools", {});
+    const tools = Array.isArray(data.tools) ? (data.tools as AgentMcpTool[]) : [];
+    return {
+      version: typeof data.version === "number" ? data.version : 0,
+      tools: tools.map((t) => ({
+        name: t.name.startsWith(DAEMON_PREFIX) ? t.name.slice(DAEMON_PREFIX.length) : t.name,
+        ...(t.description ? { description: t.description } : {}),
+        inputSchema: t.inputSchema ?? { type: "object", properties: {} },
+      })),
+    };
+  } catch {
+    // Daemon busy or older: bash alone still works.
+    return { version: -1, tools: [] };
+  }
+}
+
+let polling: ReturnType<typeof setInterval> | null = null;
+let pollBusy = false;
+
+/** Watch the daemon's MCP version; re-list and tell the client when the tool set really changed. */
+function startPolling(): void {
+  if (polling || !DAEMON_HTTP || !SESSION_ID) return;
+  polling = setInterval(async () => {
+    if (pollBusy) return;
+    pollBusy = true;
+    try {
+      const data = await postDaemon("/api/mcp/version", {});
+      const version = typeof data.version === "number" ? data.version : -1;
+      if (version === listedVersion) return;
+      const { version: v, tools } = await fetchMcpTools();
+      if (v < 0) return;
+      listedVersion = v;
+      const signature = JSON.stringify(tools);
+      if (signature === listedSignature) return;
+      listedSignature = signature;
+      send({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
+    } catch {
+      // Try again next time.
+    } finally {
+      pollBusy = false;
+    }
+  }, POLL_MS);
+  (polling as { unref?: () => void }).unref?.();
 }
 
 async function handleRequest(req: JsonRpcReq): Promise<void> {
@@ -34,7 +116,7 @@ async function handleRequest(req: JsonRpcReq): Promise<void> {
       id,
       result: {
         protocolVersion: (params?.protocolVersion as string | undefined) ?? "2024-11-05",
-        capabilities: { tools: {} },
+        capabilities: { tools: { listChanged: true } },
         serverInfo: { name: "teacode", version: "0.1.0" },
       },
     });
@@ -42,6 +124,7 @@ async function handleRequest(req: JsonRpcReq): Promise<void> {
   }
 
   if (method === "notifications/initialized" || method === "initialized") {
+    startPolling();
     return;
   }
 
@@ -51,6 +134,12 @@ async function handleRequest(req: JsonRpcReq): Promise<void> {
   }
 
   if (method === "tools/list") {
+    const mcp = await fetchMcpTools();
+    if (mcp.version >= 0) {
+      listedVersion = mcp.version;
+      listedSignature = JSON.stringify(mcp.tools);
+    }
+    startPolling();
     send({
       jsonrpc: "2.0",
       id,
@@ -80,6 +169,7 @@ async function handleRequest(req: JsonRpcReq): Promise<void> {
               required: ["command", "yield", "title"],
             },
           },
+          ...mcp.tools,
         ],
       },
     });
@@ -91,14 +181,18 @@ async function handleRequest(req: JsonRpcReq): Promise<void> {
     const args = (params?.arguments ?? {}) as Record<string, unknown>;
 
     if (toolName !== "bash") {
-      send({
-        jsonrpc: "2.0",
-        id,
-        result: {
-          content: [{ type: "text", text: `Unknown tool: ${toolName}` }],
-          isError: true,
-        },
-      });
+      // One of the aggregated MCP servers' tools.
+      let result: Record<string, unknown>;
+      if (!DAEMON_HTTP || !SESSION_ID) {
+        result = { content: [{ type: "text", text: `Unknown tool: ${toolName}` }], isError: true };
+      } else {
+        try {
+          result = await postDaemon("/api/mcp/call", { name: `${DAEMON_PREFIX}${toolName}`, arguments: args });
+        } catch (err) {
+          result = { content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }], isError: true };
+        }
+      }
+      send({ jsonrpc: "2.0", id, result });
       return;
     }
 
@@ -209,11 +303,13 @@ for await (const chunk of process.stdin) {
     const line = buffer.slice(0, nl).trim();
     buffer = buffer.slice(nl + 1);
     if (!line) continue;
+    let req: JsonRpcReq;
     try {
-      const req = JSON.parse(line) as JsonRpcReq;
-      await handleRequest(req);
+      req = JSON.parse(line) as JsonRpcReq;
     } catch {
-      // Ignore malformed lines
+      continue; // Ignore malformed lines
     }
+    // Concurrently: a long bash or MCP call mustn't hold up the others (replies carry their id).
+    void handleRequest(req).catch(() => {});
   }
 }
