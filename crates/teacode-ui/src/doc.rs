@@ -19,14 +19,15 @@ use std::time::{Duration, SystemTime};
 use gpui::{
     point, px, quad, size, App, AvailableSpace, BorderStyle, Bounds, ClipboardItem, Context,
     CursorStyle, Element, ElementId, Entity, EntityInputHandler, EventEmitter, FocusHandle,
-    Focusable, FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
+    Focusable, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
     InspectorElementId, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, PathBuilder, Pixels,
-    Point, ScrollHandle, SharedString, StrikethroughStyle, Style, TextRun, UTF16Selection,
+    Point, ScrollHandle, SharedString, Style, TextRun, UTF16Selection,
     UnderlineStyle, Window,
 };
 
 use crate::input::{clamp_boundary, next_char, next_word, prev_char, prev_word, Editor};
 use crate::live_md::{self, DispMap, LineKind, Segment, StyledLine};
+use crate::md_edit;
 use crate::selection::{word_range, Shaped, SpanStyle, TextLines};
 use crate::theme::{colors, pill_bg, tint, MONO_FONT};
 use crate::scroll::ScrollCtl;
@@ -422,93 +423,19 @@ impl DocEditor {
     }
 
     fn line_at(&self, ix: usize) -> Range<usize> {
-        self.ed.line_bounds(ix.min(self.ed.text.len()))
-    }
-
-    /// Whole lines covered by the selection.
-    fn selected_lines(&self) -> Range<usize> {
-        let s = self.ed.sel.clone();
-        let end = if s.end > s.start && self.ed.text[..s.end].ends_with('\n') { s.end - 1 } else { s.end };
-        self.line_at(s.start).start..self.line_at(end).end
-    }
-
-    /// Applies a line-local edit `(range, replacement)` to every selected line,
-    /// as one undo step, keeping the selection on the same text.
-    fn edit_lines(&mut self, f: impl Fn(&str) -> Option<(Range<usize>, String)>, cx: &mut Context<Self>) {
-        let block = self.selected_lines();
-        let mut edits: Vec<(Range<usize>, String)> = Vec::new();
-        let mut start = block.start;
-        for line in self.ed.text[block.clone()].split('\n') {
-            if let Some((r, new)) = f(line) {
-                edits.push((start + r.start..start + r.end, new));
-            }
-            start += line.len() + 1;
-        }
-        if edits.is_empty() {
-            return;
-        }
-        let mut out = String::with_capacity(block.len() + 16);
-        let mut at = block.start;
-        for (r, new) in &edits {
-            out.push_str(&self.ed.text[at..r.start]);
-            out.push_str(new);
-            at = r.end;
-        }
-        out.push_str(&self.ed.text[at..block.end]);
-        let map = |i: usize| {
-            let mut shift: isize = 0;
-            for (r, new) in &edits {
-                if i >= r.end {
-                    shift += new.len() as isize - r.len() as isize;
-                } else if i > r.start {
-                    return (r.start as isize + shift + new.len() as isize) as usize;
-                }
-            }
-            (i as isize + shift) as usize
-        };
-        let (a, h) = (map(self.ed.anchor()), map(self.ed.cursor()));
-        self.ed.replace(Some(block), &out);
-        self.ed.sel = a.min(h)..a.max(h);
-        self.ed.reversed = h < a;
-        self.changed(cx);
+        md_edit::line_at(&self.ed, ix)
     }
 
     fn newline(&mut self, plain: bool, cx: &mut Context<Self>) {
-        if !plain && self.ed.sel.is_empty() {
-            let c = self.ed.cursor();
-            let lb = self.line_at(c);
-            let line = self.ed.text[lb.clone()].to_string();
-            if let Some((prefix, empty)) = live_md::continuation(&line) {
-                let content = lb.start + live_md::line_prefix(&line, false).1.min(line.len());
-                if c >= content {
-                    if empty {
-                        // Enter on an empty item ends the list.
-                        self.ed.replace(Some(lb), "");
-                    } else {
-                        self.ed.replace(None, &format!("\n{prefix}"));
-                    }
-                    self.changed(cx);
-                    return;
-                }
-            }
-        }
-        self.ed.replace(None, "\n");
+        md_edit::newline(&mut self.ed, !plain);
         self.changed(cx);
     }
 
     fn backspace(&mut self, word: bool, cx: &mut Context<Self>) {
-        if self.ed.sel.is_empty() && !word {
-            // Right after a list/quote marker, Backspace removes the marker.
-            let c = self.ed.cursor();
-            let lb = self.line_at(c);
-            let line = &self.ed.text[lb.clone()];
-            let (kind, content) = live_md::line_prefix(line, false);
-            let marker_kind = matches!(kind, LineKind::Bullet | LineKind::Ordered | LineKind::Task(_) | LineKind::Quote);
-            if marker_kind && content > 0 && c == lb.start + content {
-                self.ed.replace(Some(lb.start..c), "");
-                self.changed(cx);
-                return;
-            }
+        // Right after a list/quote marker, Backspace removes the marker.
+        if !word && md_edit::backspace_marker(&mut self.ed) {
+            self.changed(cx);
+            return;
         }
         if self.ed.backspace(word) {
             self.changed(cx);
@@ -516,98 +443,30 @@ impl DocEditor {
     }
 
     fn indent(&mut self, outdent: bool, cx: &mut Context<Self>) {
-        let lb = self.line_at(self.ed.cursor());
-        let in_list = !matches!(
-            live_md::line_prefix(&self.ed.text[lb.clone()], false).0,
-            LineKind::Para | LineKind::Blank | LineKind::Heading(_)
-        );
         let multi = self.ed.text[self.ed.sel.clone()].contains('\n');
-        if !outdent && !in_list && !multi {
+        if !outdent && !md_edit::caret_in_list(&self.ed) && !multi {
             self.insert("    ", cx);
             return;
         }
-        self.edit_lines(
-            |line| {
-                if outdent {
-                    let n = if line.starts_with('\t') { 1 } else { line.bytes().take(2).take_while(|&b| b == b' ').count() };
-                    (n > 0).then(|| (0..n, String::new()))
-                } else {
-                    (!line.is_empty()).then(|| (0..0, "  ".to_string()))
-                }
-            },
-            cx,
-        );
+        if md_edit::indent_lines(&mut self.ed, outdent) {
+            self.changed(cx);
+        }
     }
 
     fn move_lines(&mut self, up: bool, cx: &mut Context<Self>) {
-        let block = self.selected_lines();
-        let text = self.ed.text.clone();
-        let (a, h) = (self.ed.anchor(), self.ed.cursor());
-        if up {
-            if block.start == 0 {
-                return;
-            }
-            let prev = self.line_at(block.start - 1);
-            let new = format!("{}\n{}", &text[block.clone()], &text[prev.clone()]);
-            let shift = prev.len() + 1;
-            self.ed.replace(Some(prev.start..block.end), &new);
-            self.ed.sel = a.min(h) - shift..a.max(h) - shift;
-        } else {
-            if block.end >= text.len() {
-                return;
-            }
-            let next = self.line_at(block.end + 1);
-            let new = format!("{}\n{}", &text[next.clone()], &text[block.clone()]);
-            let shift = next.len() + 1;
-            self.ed.replace(Some(block.start..next.end), &new);
-            self.ed.sel = a.min(h) + shift..a.max(h) + shift;
+        if md_edit::move_lines(&mut self.ed, up) {
+            self.changed(cx);
         }
-        self.ed.reversed = h < a;
-        self.changed(cx);
     }
 
     /// Ctrl+B / Ctrl+I / Ctrl+E / Ctrl+Shift+X: wrap or unwrap the selection.
     fn toggle_wrap(&mut self, m: &str, cx: &mut Context<Self>) {
-        let sel = self.ed.sel.clone();
-        let t = &self.ed.text;
-        let n = m.len();
-        if sel.is_empty() {
-            let c = sel.start;
-            if t[..c].ends_with(m) && t[c..].starts_with(m) {
-                self.ed.replace(Some(c - n..c + n), "");
-                self.ed.move_to(c - n);
-            } else {
-                self.ed.replace(None, &format!("{m}{m}"));
-                self.ed.move_to(c + n);
-            }
-        } else {
-            let inner = t[sel.clone()].to_string();
-            if inner.len() >= 2 * n && inner.starts_with(m) && inner.ends_with(m) {
-                let stripped = inner[n..inner.len() - n].to_string();
-                self.ed.replace(Some(sel.clone()), &stripped);
-                self.ed.select_range(sel.start..sel.start + stripped.len());
-            } else if sel.start >= n && t[..sel.start].ends_with(m) && t[sel.end..].starts_with(m) {
-                self.ed.replace(Some(sel.start - n..sel.end + n), &inner);
-                self.ed.select_range(sel.start - n..sel.end - n);
-            } else {
-                self.ed.replace(Some(sel.clone()), &format!("{m}{inner}{m}"));
-                self.ed.select_range(sel.start + n..sel.end + n);
-            }
-        }
+        md_edit::toggle_wrap(&mut self.ed, m);
         self.changed(cx);
     }
 
     fn insert_link(&mut self, cx: &mut Context<Self>) {
-        let sel = self.ed.sel.clone();
-        let inner = self.ed.text[sel.clone()].to_string();
-        if inner.starts_with("http://") || inner.starts_with("https://") {
-            self.ed.replace(None, &format!("[]({inner})"));
-            self.ed.move_to(sel.start + 1);
-        } else {
-            self.ed.replace(None, &format!("[{inner}]()"));
-            let c = if inner.is_empty() { sel.start + 1 } else { sel.start + inner.len() + 3 };
-            self.ed.move_to(c);
-        }
+        md_edit::insert_link(&mut self.ed);
         self.changed(cx);
     }
 
@@ -826,7 +685,8 @@ impl DocEditor {
                     self.save_now(cx);
                     true
                 }
-                "b" => {
+                // Ctrl+Shift+B toggles the sidebar from anywhere.
+                "b" if !m.shift => {
                     self.toggle_wrap("**", cx);
                     true
                 }
@@ -838,17 +698,21 @@ impl DocEditor {
                     self.toggle_wrap("`", cx);
                     true
                 }
-                "k" => {
+                "k" if !m.shift => {
                     self.insert_link(cx);
                     true
                 }
                 "enter" => {
-                    self.edit_lines(|line| Some(live_md::cycle_task(line)), cx);
+                    if md_edit::cycle_task(&mut self.ed) {
+                        self.changed(cx);
+                    }
                     true
                 }
                 "0" | "1" | "2" | "3" | "4" | "5" | "6" => {
                     let level = key.parse::<u8>().unwrap_or(0);
-                    self.edit_lines(|line| Some(live_md::set_heading(line, level)), cx);
+                    if md_edit::set_heading(&mut self.ed, level) {
+                        self.changed(cx);
+                    }
                     true
                 }
                 "backspace" => {
@@ -1291,32 +1155,7 @@ impl LineElement {
                 .filter(|(r, _)| r.start <= a && b <= r.end)
                 .fold(0u8, |acc, (_, f)| acc | f);
             let mut run = base.to_run(b - a);
-            if flags & live_md::BOLD != 0 {
-                run.font.weight = if self.look.weight >= FontWeight::SEMIBOLD { FontWeight::BOLD } else { FontWeight::SEMIBOLD };
-            }
-            if flags & live_md::ITALIC != 0 {
-                run.font.style = FontStyle::Italic;
-            }
-            if flags & live_md::CODE != 0 {
-                run.font.family = MONO_FONT.into();
-                run.background_color = Some(colors::BG_ACTIVE().into());
-                run.color = gpui::rgb(0xe4e4e7).into();
-            }
-            if flags & live_md::STRIKE != 0 {
-                run.strikethrough = Some(StrikethroughStyle { thickness: px(1.), color: Some(colors::TEXT_SECONDARY().into()) });
-                run.color = colors::TEXT_SECONDARY().into();
-            }
-            if flags & live_md::LINK != 0 {
-                run.color = colors::ACCENT_BLUE().into();
-            }
-            if flags & live_md::GLYPH != 0 {
-                run.color = colors::TEXT_SECONDARY().into();
-            }
-            if flags & live_md::MARKER != 0 {
-                run.color = colors::TEXT_MUTED().into();
-                run.background_color = None;
-                run.font.weight = self.look.weight;
-            }
+            md_edit::apply_flags(&mut run, flags, self.look.weight);
             for (r, st) in &self.overrides {
                 if r.start <= a && b <= r.end && flags & live_md::MARKER == 0 {
                     if let Some(c) = st.color {
