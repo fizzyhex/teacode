@@ -1203,7 +1203,7 @@ impl TeaCodeApp {
 
         deferred(
             anchored()
-                .position(point(pop.anchor.x - px(6.0), pop.anchor.y - px(8.0)))
+                .position(point(pop.anchor.x, self.above_composer(pop.anchor.y)))
                 .anchor(Corner::BottomLeft)
                 .snap_to_window_with_margin(px(10.0))
                 .child(
@@ -1213,8 +1213,8 @@ impl TeaCodeApp {
                         .top(px((1.0 - presence) * 6.0))
                         .opacity(presence)
                         .when(live, |d| d.occlude())
-                        .w(px(330.0))
-                        .rounded(px(10.0))
+                        .w(px(scale::PICKER_W))
+                        .rounded(px(scale::RADIUS_FLOAT))
                         .bg(colors::BG_POPOVER())
                         .border_1()
                         .border_color(colors::BORDER_STRONG())
@@ -1228,40 +1228,8 @@ impl TeaCodeApp {
                                 this.dismiss_schedule_popover(cx);
                             }))
                         })
-                        .child(
-                            div()
-                                .px(px(12.0))
-                                .py(px(8.0))
-                                .border_b_1()
-                                .border_color(colors::BORDER_SUBTLE())
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(colors::TEXT_PRIMARY())
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("{id_pfx}-close")))
-                                        .size(px(20.0))
-                                        .rounded(px(4.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .when(live, |d| {
-                                            d.cursor_pointer()
-                                                .hover(|s| s.bg(colors::BG_HOVER()))
-                                                .on_click(cx.listener(|this, _ev, _w, cx| {
-                                                    this.dismiss_schedule_popover(cx);
-                                                }))
-                                        })
-                                        .child(icon(Icon::X, 11.0, colors::TEXT_MUTED())),
-                                ),
-                        )
+                        // Cancel in the footer (and Esc) closes it: no second close button.
+                        .child(popover_header(title, None))
                         .child(
                             div()
                                 .p(px(10.0))

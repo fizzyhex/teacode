@@ -1027,8 +1027,10 @@ impl Render for TextInput {
             .w_full()
             .min_w_0()
             .px(px(10.0) - CHIP_PAD_X)
-            .py(px(7.0))
-            .rounded(px(6.0))
+            // Search-style fields (with a leading glyph) sit in toolbars beside
+            // 32px buttons; message fields keep a roomier line.
+            .py(px(if self.leading_icon.is_some() { 5.0 } else { 7.0 }))
+            .rounded(px(crate::theme::scale::RADIUS))
             .bg(colors::BG_SURFACE())
             .border_1()
             .border_color(if focused { colors::BORDER_STRONG() } else { colors::BORDER_SUBTLE() })
