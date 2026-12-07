@@ -16,6 +16,7 @@ import {
   oneLine,
   promptForTurn,
   reasoningFromVendor,
+  sameCwd,
   teacodeMcpServer,
 } from "./common.ts";
 import { JsonlProcess, lastLines } from "./jsonl-process.ts";
@@ -282,6 +283,8 @@ interface TurnSink {
  */
 class ClaudeCodeSession {
   readonly proc: JsonlProcess;
+  /** The folder the process runs in; Claude can't change it mid-session. */
+  readonly cwd: string;
   /** The command line Claude was started with (no secrets: see writeMcpConfigFile). */
   readonly argv: string[];
   vendorSessionId?: string;
@@ -308,6 +311,7 @@ class ClaudeCodeSession {
   ) {
     this.model = opts.model;
     this.effort = opts.effort;
+    this.cwd = opts.cwd;
     const argv = [
       opts.binaryPath,
       "-p",
@@ -384,6 +388,12 @@ class ClaudeCodeSession {
 
   interrupt(): void {
     void this.control({ subtype: "interrupt" }, 5_000);
+  }
+
+  /** Lets an idle process finish and exit (its transcript is flushed on the way out). */
+  retire(): void {
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.proc.endInput();
   }
 
   scheduleIdleExit(): void {
@@ -625,6 +635,14 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
     let session = this.sessions.get(key);
     let fresh = false;
 
+    if (session?.proc.isAlive && !session.busy && !sameCwd(session.cwd, cwd)) {
+      // The session's folder changed: a Claude process can't move, so end it
+      // and start one in the new folder.
+      this.sessions.delete(key);
+      session.retire();
+      session = undefined;
+    }
+
     if (session?.proc.isAlive && !session.busy) {
       if (session.model !== req.model.id) {
         void session.control({ subtype: "set_model", model: req.model.id === "default" ? undefined : req.model.id });
@@ -640,6 +658,10 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
       if (binding && !claudeTranscriptExists(binding.vendorSessionId)) {
         // `--resume` exits immediately for a session Claude no longer has.
         this.bindings.delete(key);
+        binding = undefined;
+      } else if (binding?.cwd && !sameCwd(binding.cwd, cwd)) {
+        // Claude keeps transcripts per project folder, so `--resume` can't find
+        // this one from the new folder: start fresh, seeded with the transcript.
         binding = undefined;
       }
       const mcp = teacodeMcpServer(this.daemonHttpUrl, req, this.daemonToken);

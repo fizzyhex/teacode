@@ -1,12 +1,12 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { DaemonEvent } from "@teacode/protocol";
 import { AcpAgent, AcpProviderAdapter, applyToolUpdate, modelsFromControls, parseSessionControls, planMarkdown } from "../models/native/acp.ts";
-import { claudeModelsFromRows, claudeSignedIn, claudeToolCard, claudeUsageLimits } from "../models/native/claude-code.ts";
+import { ClaudeCodeAdapter, claudeModelsFromRows, claudeSignedIn, claudeToolCard, claudeUsageLimits } from "../models/native/claude-code.ts";
 import { CodexAppServerAdapter, codexItemCard, codexModelsFromRows, codexUsageLimits } from "../models/native/codex.ts";
-import { ChunkQueue, NativeSessionBindings, promptForTurn, reasoningFromVendor } from "../models/native/common.ts";
+import { ChunkQueue, NativeSessionBindings, promptForTurn, reasoningFromVendor, sameCwd } from "../models/native/common.ts";
 import { autoAllowOption, PermissionBroker, standardPermissionOptions } from "../models/native/permissions.ts";
 import type { StreamChunk, StreamRequest } from "../models/types.ts";
 import { currentPlatformKey, getProviderSpec, PROVIDER_CATALOG, type ProviderSpec } from "../providers/catalog.ts";
@@ -525,6 +525,148 @@ describe("Codex adapter approvals (mock app-server)", () => {
       expect(offAgain.turn).toEqual({ approvalPolicy: "never", sandboxPolicy: { type: "dangerFullAccess" } });
     } finally {
       adapter.shutdown();
+    }
+  }, 30_000);
+});
+
+describe("a session's folder change reaches the vendor agent", () => {
+  const folderA = join(tmp, "folder-a");
+  const folderB = join(tmp, "folder-b");
+  mkdirSync(folderA, { recursive: true });
+  mkdirSync(folderB, { recursive: true });
+
+  /** Spawned as `<binary> ...args`: wrap a fixture in a launcher. */
+  function launcher(name: string, fixture: string): string {
+    if (process.platform === "win32") {
+      const path = join(tmp, `${name}.cmd`);
+      writeFileSync(path, `@"${process.execPath}" "${fixture}" %*\r\n`);
+      return path;
+    }
+    const path = join(tmp, name);
+    writeFileSync(path, `#!/bin/sh\nexec "${process.execPath}" "${fixture}" "$@"\n`);
+    chmodSync(path, 0o755);
+    return path;
+  }
+
+  function request(providerId: string, cwd: string, messages: StreamRequest["messages"] = [{ role: "user", content: "do it" }]): StreamRequest {
+    return {
+      sessionKey: "k",
+      sessionId: "sess",
+      model: { ...codexModelsFromRows(spec("codex"), [{ id: "default", displayName: "Default" }])[0]!, id: "default", provider: providerId, supportsReasoning: false },
+      systemPrompt: "",
+      messages,
+      tools: [],
+      reasoning: "medium",
+      cwd,
+    };
+  }
+
+  async function run(adapter: { stream(req: StreamRequest): AsyncIterable<StreamChunk> }, req: StreamRequest) {
+    const chunks: StreamChunk[] = [];
+    for await (const c of adapter.stream(req)) {
+      if (c.type === "error") throw new Error(c.message);
+      chunks.push(c);
+    }
+    return chunks;
+  }
+  const text = (chunks: StreamChunk[]) => chunks.flatMap((c) => (c.type === "text_delta" ? [c.delta] : [])).join("");
+  const thinking = (chunks: StreamChunk[]) => chunks.flatMap((c) => (c.type === "thinking_delta" ? [c.delta] : [])).join("");
+  const history: StreamRequest["messages"] = [
+    { role: "user", content: "first" },
+    { role: "assistant", content: "done" },
+    { role: "user", content: "again" },
+  ];
+
+  test("Claude Code: a live process is replaced by one in the new folder, seeded with the transcript", async () => {
+    const fixture = resolve(import.meta.dir, "fixtures/mock-claude-code.ts");
+    let bin: string;
+    if (process.platform === "win32") {
+      // Claude's argv carries newlines, which can't go through a .cmd launcher: build an .exe.
+      bin = join(tmp, "mock-claude.exe");
+      const built = Bun.spawnSync([process.execPath, "build", "--compile", fixture, "--outfile", bin]);
+      if (built.exitCode !== 0) throw new Error(built.stderr.toString());
+    } else {
+      bin = launcher("mock-claude", fixture);
+    }
+    const configDir = join(tmp, "claude-config");
+    const prevConfig = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = configDir;
+    const bindings = new NativeSessionBindings(join(tmp, `claude-bindings-${Math.random().toString(36).slice(2)}.json`));
+    const adapter = new ClaudeCodeAdapter(spec("claude-code"), { binaryFor: () => bin }, new PermissionBroker(), bindings);
+    type Report = { cwd: string; resume: string | null; pid: number; seeded: boolean };
+    const report = async (cwd: string, messages = history) => JSON.parse(text(await run(adapter, request("claude-code", cwd, messages)))) as Report;
+    try {
+      const first = await report(folderA, [{ role: "user", content: "first" }]);
+      expect(sameCwd(first.cwd, folderA)).toBe(true);
+      const second = await report(folderA);
+      expect(second.pid).toBe(first.pid);
+      expect(second.seeded).toBe(false);
+
+      const moved = await report(folderB);
+      expect(sameCwd(moved.cwd, folderB)).toBe(true);
+      expect(moved.pid).not.toBe(first.pid);
+      // Claude's transcript lives under the old folder's project: start fresh with ours.
+      expect(moved.resume).toBeNull();
+      expect(moved.seeded).toBe(true);
+      const vendorId = bindings.get("k:default", "claude-code")!.vendorSessionId;
+      expect(sameCwd(bindings.get("k:default", "claude-code")!.cwd!, folderB)).toBe(true);
+
+      // After a restart, the binding resumes in its own folder only.
+      mkdirSync(join(configDir, "projects", "b"), { recursive: true });
+      writeFileSync(join(configDir, "projects", "b", `${vendorId}.jsonl`), "");
+      adapter.shutdown();
+      const restarted = new ClaudeCodeAdapter(spec("claude-code"), { binaryFor: () => bin }, new PermissionBroker(), bindings);
+      try {
+        const resumed = JSON.parse(text(await run(restarted, request("claude-code", folderB, history)))) as Report;
+        expect(resumed.resume).toBe(vendorId);
+        expect(resumed.seeded).toBe(false);
+      } finally {
+        restarted.shutdown();
+      }
+      const elsewhere = new ClaudeCodeAdapter(spec("claude-code"), { binaryFor: () => bin }, new PermissionBroker(), bindings);
+      try {
+        const fresh = JSON.parse(text(await run(elsewhere, request("claude-code", folderA, history)))) as Report;
+        expect(fresh.resume).toBeNull();
+        expect(fresh.seeded).toBe(true);
+      } finally {
+        elsewhere.shutdown();
+      }
+    } finally {
+      adapter.shutdown();
+      if (prevConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = prevConfig;
+    }
+  }, 30_000);
+
+  test("Codex: turn/start carries the new folder on the same thread", async () => {
+    const bin = launcher("mock-codex-cwd", resolve(import.meta.dir, "fixtures/mock-codex-app-server.ts"));
+    const bindings = new NativeSessionBindings(join(tmp, `codex-cwd-bindings-${Math.random().toString(36).slice(2)}.json`));
+    const adapter = new CodexAppServerAdapter(spec("codex"), { binaryFor: () => bin }, new PermissionBroker(), bindings);
+    type Report = { threadId: string; threadCwd: string; turnCwd: string };
+    try {
+      const a = JSON.parse(text(await run(adapter, request("codex", folderA)))) as Report;
+      expect(sameCwd(a.turnCwd, folderA)).toBe(true);
+      const b = JSON.parse(text(await run(adapter, request("codex", folderB)))) as Report;
+      expect(b.threadId).toBe(a.threadId);
+      expect(sameCwd(b.turnCwd, folderB)).toBe(true);
+      expect(sameCwd(bindings.get("k:default", "codex")!.cwd!, folderB)).toBe(true);
+    } finally {
+      adapter.shutdown();
+    }
+  }, 30_000);
+
+  test("ACP: a new session is opened in the new folder", async () => {
+    const mockSpec: ProviderSpec = { ...spec("gemini"), id: "mock", displayName: "Mock", agentAlias: "Mock" };
+    const agent = new AcpAgent(mockSpec, { binaryPath: process.execPath, args: [resolve(import.meta.dir, "fixtures/mock-acp-agent.ts")] });
+    const bindings = new NativeSessionBindings(join(tmp, `acp-cwd-bindings-${Math.random().toString(36).slice(2)}.json`));
+    const adapter = new AcpProviderAdapter({ agentFor: () => agent }, new PermissionBroker(), bindings);
+    try {
+      const a = thinking(await run(adapter, request("mock", folderA)));
+      expect(a).toBe(`session=s1 cwd=${folderA}`);
+      expect(thinking(await run(adapter, request("mock", folderA)))).toBe(`session=s1 cwd=${folderA}`);
+      expect(thinking(await run(adapter, request("mock", folderB)))).toBe(`session=s2 cwd=${folderB}`);
+    } finally {
+      agent.stop();
     }
   }, 30_000);
 });

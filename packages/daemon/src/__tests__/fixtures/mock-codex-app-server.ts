@@ -6,6 +6,7 @@ import { createInterface } from "node:readline";
 const rl = createInterface({ input: process.stdin });
 let nextId = 1000;
 let threadPolicy: unknown = null;
+const threadCwds = new Map<string, string>();
 const pending = new Map<number, (result: unknown) => void>();
 
 function send(msg: Record<string, unknown>): void {
@@ -33,7 +34,14 @@ async function runTurn(threadId: string, params: any): Promise<void> {
     });
     decision = String(answer?.decision);
   }
-  const report = { thread: threadPolicy, turn: { approvalPolicy: params.approvalPolicy, sandboxPolicy: params.sandboxPolicy }, decision };
+  const report = {
+    thread: threadPolicy,
+    turn: { approvalPolicy: params.approvalPolicy, sandboxPolicy: params.sandboxPolicy },
+    decision,
+    threadId,
+    threadCwd: threadCwds.get(threadId) ?? null,
+    turnCwd: params.cwd ?? null,
+  };
   send({ method: "item/agentMessage/delta", params: { threadId, delta: JSON.stringify(report) } });
   send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed" } } });
 }
@@ -54,6 +62,7 @@ async function handle(msg: any): Promise<void> {
     case "thread/start":
     case "thread/resume":
       threadPolicy = { approvalPolicy: params.approvalPolicy, sandbox: params.sandbox };
+      threadCwds.set(params.threadId ?? "thread-1", params.cwd);
       send({ id, result: { thread: { id: params.threadId ?? "thread-1" } } });
       return;
     case "turn/start":

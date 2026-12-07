@@ -13,6 +13,7 @@ import {
   oneLine,
   promptForTurn,
   reasoningFromVendor,
+  sameCwd,
   teacodeMcpServer,
 } from "./common.ts";
 import { JsonRpcPeer, RpcError, lastLines } from "./jsonl-process.ts";
@@ -354,6 +355,8 @@ interface LiveSession {
   providerId: string;
   generation: number;
   acpSessionId: string;
+  /** The folder the ACP session was opened in (fixed for its lifetime). */
+  cwd: string;
   controls: AcpSessionControls;
   modelValue?: string;
   effortValue?: string;
@@ -515,11 +518,13 @@ export class AcpProviderAdapter implements ModelProviderAdapter {
     key: string,
   ): Promise<{ session: LiveSession; fresh: boolean }> {
     const existing = this.live.get(key);
+    const cwd = resolveCwd(req.cwd);
     if (existing && existing.providerId === agent.spec.id && existing.generation === agent.generation) {
-      return { session: existing, fresh: false };
+      if (sameCwd(existing.cwd, cwd)) return { session: existing, fresh: false };
+      // ACP sessions can't change folder: the session's folder changed, so open a new one there.
+      this.live.delete(key);
     }
     await agent.start();
-    const cwd = resolveCwd(req.cwd);
     const mcp = teacodeMcpServer(this.daemonHttpUrl, req, this.daemonToken);
     const mcpServers = mcp
       ? [{ name: mcp.name, command: mcp.command, args: mcp.args, env: Object.entries(mcp.env).map(([name, value]) => ({ name, value })) }]
@@ -529,7 +534,10 @@ export class AcpProviderAdapter implements ModelProviderAdapter {
     const bound = this.bindings.get(key, agent.spec.id);
     const caps = agent.capabilities;
     const sessionCaps = (caps.sessionCapabilities as Record<string, unknown>) ?? {};
-    if (bound && (caps.loadSession === true || sessionCaps.resume)) {
+    // A session is loaded in the folder it was made in; agents keep their
+    // history per folder, so after a folder change start fresh with the transcript.
+    const sameFolder = !bound?.cwd || sameCwd(bound.cwd, cwd);
+    if (bound && sameFolder && (caps.loadSession === true || sessionCaps.resume)) {
       const method = sessionCaps.resume ? "session/resume" : "session/load";
       try {
         // Replayed history arrives as session/update before we attach a listener, so it's dropped.
@@ -538,6 +546,7 @@ export class AcpProviderAdapter implements ModelProviderAdapter {
           providerId: agent.spec.id,
           generation: agent.generation,
           acpSessionId: bound.vendorSessionId,
+          cwd,
           controls: parseSessionControls(result),
         };
         this.live.set(key, session);
@@ -555,6 +564,7 @@ export class AcpProviderAdapter implements ModelProviderAdapter {
       providerId: agent.spec.id,
       generation: agent.generation,
       acpSessionId,
+      cwd,
       controls: parseSessionControls(result),
     };
     this.live.set(key, session);

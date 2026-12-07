@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { computeCompactDiff } from "../../tools/file-tools.ts";
 import type { CanonicalMessage, StreamChunk, StreamRequest } from "../types.ts";
@@ -123,6 +123,14 @@ export function promptForTurn(
   }
   parts.push(latest);
   return parts.join("\n\n");
+}
+
+/** Whether two working folders are the same (case-insensitive on Windows). */
+export function sameCwd(a: string, b: string): boolean {
+  const norm = (p: string) => normalize(resolve(p)).replace(/[\\/]+$/, "");
+  const na = norm(a);
+  const nb = norm(b);
+  return process.platform === "win32" ? na.toLowerCase() === nb.toLowerCase() : na === nb;
 }
 
 export interface NativeSessionBinding {

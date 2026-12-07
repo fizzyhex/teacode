@@ -15,6 +15,7 @@ import {
   oneLine,
   promptForTurn,
   reasoningFromVendor,
+  sameCwd,
   teacodeMcpServer,
 } from "./common.ts";
 import { JsonRpcPeer, RpcError, lastLines } from "./jsonl-process.ts";
@@ -581,9 +582,16 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
 
   private async openThread(server: CodexServer, req: StreamRequest, key: string): Promise<{ threadId: string; fresh: boolean }> {
     const known = this.threads.get(key);
-    if (known && known.generation === server.generation) return { threadId: known.threadId, fresh: false };
-    await server.start();
     const cwd = resolveCwd(req.cwd);
+    if (known && known.generation === server.generation) {
+      // turn/start carries the new folder; remember it for resumes after a restart.
+      const bound = this.bindings.get(key, this.spec.id);
+      if (bound && bound.vendorSessionId === known.threadId && !sameCwd(bound.cwd ?? cwd, cwd)) {
+        this.bindings.set(key, { providerId: this.spec.id, vendorSessionId: known.threadId, cwd });
+      }
+      return { threadId: known.threadId, fresh: false };
+    }
+    await server.start();
     const config = this.threadConfig(req);
     const bound = this.bindings.get(key, this.spec.id);
     if (bound) {
@@ -591,6 +599,7 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
         const res = await server.request("thread/resume", { threadId: bound.vendorSessionId, cwd, ...codexThreadPolicy(this.permissions.approvalsEnabled), config, excludeTurns: true }, 60_000);
         const threadId = (res.thread as { id?: string } | undefined)?.id ?? bound.vendorSessionId;
         this.threads.set(key, { threadId, generation: server.generation });
+        if (!sameCwd(bound.cwd ?? cwd, cwd)) this.bindings.set(key, { providerId: this.spec.id, vendorSessionId: threadId, cwd });
         return { threadId, fresh: false };
       } catch {
         // No rollout for that thread any more: start fresh with the transcript.
@@ -641,6 +650,9 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
           threadId,
           clientUserMessageId: randomUUID(),
           input: [{ type: "text", text: promptForTurn(req.messages, { fresh: fresh && req.messages.length > 1 }) }],
+          // The thread's folder was fixed at thread/start; a session whose folder
+          // changed since moves the thread along with it (this and later turns).
+          cwd: resolveCwd(req.cwd),
           ...(req.model.id !== "default" ? { model: req.model.id } : {}),
           ...(effort ? { effort } : {}),
           ...codexTurnPolicy(this.permissions.approvalsEnabled),

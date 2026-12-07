@@ -5,7 +5,7 @@ import { createInterface } from "node:readline";
 const rl = createInterface({ input: process.stdin });
 let nextId = 1000;
 const pending = new Map<number, (result: unknown) => void>();
-const sessions = new Map<string, { model: string; effort: string }>();
+const sessions = new Map<string, { model: string; effort: string; cwd?: string }>();
 
 function send(msg: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...msg })}\n`);
@@ -72,7 +72,7 @@ async function handle(msg: any): Promise<void> {
         return;
       }
       const sessionId = `s${sessions.size + 1}`;
-      const s = { model: "mock-large", effort: "medium" };
+      const s = { model: "mock-large", effort: "medium", cwd: params.cwd as string };
       sessions.set(sessionId, s);
       send({ id, result: { sessionId, configOptions: configOptions(s) } });
       return;
@@ -87,7 +87,7 @@ async function handle(msg: any): Promise<void> {
     case "session/prompt": {
       const sid = params.sessionId as string;
       const s = sessions.get(sid)!;
-      update(sid, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking…" } });
+      update(sid, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: `session=${sid} cwd=${s.cwd}` } });
       update(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `model=${s.model} effort=${s.effort}` } });
       update(sid, {
         sessionUpdate: "plan",
