@@ -41,15 +41,24 @@ export function PairView({ initialCode = "" }: { initialCode?: string }) {
     <div class="auth-screen">
       <div class="auth-card">
         <div class="auth-brand">
-          <Icon name="teacup-fill" class="auth-mark" />
-          <span class="auth-brand-name">TeaCode</span>
+          <Icon
+            name="teacup-fill"
+            class={`auth-mark cup-status ${
+              errorText || revokedReason.value
+                ? "cup-disconnected"
+                : busy
+                  ? "cup-connecting"
+                  : "cup-connected"
+            }`}
+          />
+          <span class="auth-brand-name">teacode</span>
         </div>
 
-        <h1 class="auth-title">{initialCode ? "Pair this device" : "Connect to TeaCode"}</h1>
+        <h1 class="auth-title">{initialCode ? "Pair this device" : "Connect to teacode"}</h1>
         <p class="auth-subtitle">
           {initialCode
             ? "Confirm a name for this device to pair it with your desktop."
-            : "Enter the pairing code shown in TeaCode on your desktop."}
+            : "Enter the pairing code shown in teacode on your desktop."}
         </p>
 
         {revokedReason.value && (
@@ -118,8 +127,17 @@ export function InviteView({ token }: { token: string }) {
     <div class="auth-screen">
       <div class="auth-card">
         <div class="auth-brand">
-          <Icon name="teacup-fill" class="auth-mark" />
-          <span class="auth-brand-name">TeaCode</span>
+          <Icon
+            name="teacup-fill"
+            class={`auth-mark cup-status ${
+              authError.value || revokedReason.value
+                ? "cup-disconnected"
+                : connecting
+                  ? "cup-connecting"
+                  : "cup-connected"
+            }`}
+          />
+          <span class="auth-brand-name">teacode</span>
         </div>
 
         <h1 class="auth-title">Join shared session</h1>

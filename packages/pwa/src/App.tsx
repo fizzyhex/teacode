@@ -1,5 +1,6 @@
 import { useEffect } from "preact/hooks";
 import { InviteView, PairView } from "./components/AuthViews.tsx";
+import { Icon } from "./components/Icon.tsx";
 import { SessionView } from "./components/SessionView.tsx";
 import { SessionsList } from "./components/SessionsList.tsx";
 import {
@@ -33,6 +34,7 @@ export function App() {
         return (
           <div class="auth-screen">
             <div class="empty-state">
+              <Icon name="teacup-fill" class="empty-mark cup-status cup-connecting" />
               <span class="shimmer-text">Connecting to session…</span>
             </div>
           </div>
@@ -46,7 +48,8 @@ export function App() {
         return (
           <div class="auth-screen">
             <div class="empty-state">
-              <span class="shimmer-text">Connecting to TeaCode…</span>
+              <Icon name="teacup-fill" class="empty-mark cup-status cup-connecting" />
+              <span class="shimmer-text">Connecting to teacode…</span>
             </div>
           </div>
         );

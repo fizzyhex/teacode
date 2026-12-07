@@ -42,8 +42,8 @@ async function handlePush(event: PushEvent): Promise<void> {
     }
   }
 
-  const title = payload.title || "TeaCode";
-  const body = payload.body || "Update from TeaCode";
+  const title = payload.title || "teacode";
+  const body = payload.body || "Update from teacode";
   const url = typeof payload.url === "string" && payload.url.startsWith("/") ? payload.url : "/";
 
   await self.registration.showNotification(title, {

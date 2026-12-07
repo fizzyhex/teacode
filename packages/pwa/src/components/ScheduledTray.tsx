@@ -25,6 +25,9 @@ export function ScheduledTray() {
   }
 
   const turnEndItems = schedule.items.filter((i) => i.trigger.kind === "turnEnd");
+  const otherItems = schedule.items.filter((i) => i.trigger.kind !== "turnEnd");
+  const hasMixed = turnEndItems.length > 0 && otherItems.length > 0;
+  const showPaused = schedule.paused && turnEndItems.length > 0;
 
   const startEdit = (item: ScheduledMessage) => {
     setEditingId(item.id);
@@ -42,11 +45,14 @@ export function ScheduledTray() {
     <section class="scheduled-tray" aria-label="Scheduled messages">
       <div class="scheduled-header">
         <span class="scheduled-title">
-          Scheduled ({schedule.items.length})
+          Scheduled · {schedule.items.length}
         </span>
-        {schedule.paused && (
+        {showPaused && !hasMixed && (
           <div class="scheduled-paused">
-            <span class="chip chip-amber">Paused</span>
+            <span class="paused-label">
+              <Icon name="pause" class="icon-xs" />
+              <span>Paused</span>
+            </span>
             {canDrive.value && (
               <button
                 type="button"
@@ -60,6 +66,30 @@ export function ScheduledTray() {
           </div>
         )}
       </div>
+
+      {showPaused && hasMixed && (
+        <div class="scheduled-turnend-paused">
+          <span class="scheduled-turnend-label">
+            After this turn{turnEndItems.length > 1 ? ` · ${turnEndItems.length}` : ""}
+          </span>
+          <div class="scheduled-paused">
+            <span class="paused-label">
+              <Icon name="pause" class="icon-xs" />
+              <span>Paused</span>
+            </span>
+            {canDrive.value && (
+              <button
+                type="button"
+                class="btn btn-secondary btn-xs"
+                onClick={() => void scheduleResume()}
+              >
+                <Icon name="play-fill" class="icon-xs" />
+                <span>Resume</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       <ul class="scheduled-list" role="list">
         {schedule.items.map((item) => {

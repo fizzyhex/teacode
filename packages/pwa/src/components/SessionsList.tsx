@@ -31,15 +31,33 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
     <aside class={compact ? "sessions-pane sessions-pane-sidebar" : "sessions-pane"}>
       <header class="pane-header">
         <div class="brand-cluster">
-          <Icon name="teacup-fill" class="brand-mark" />
+          <span
+            class="cup-wrap"
+            title={
+              status === "connected"
+                ? "Connected"
+                : status === "reconnecting"
+                  ? "Reconnecting…"
+                  : status === "connecting"
+                    ? "Connecting…"
+                    : "Disconnected"
+            }
+            aria-label={
+              status === "connected"
+                ? "Connected"
+                : status === "reconnecting"
+                  ? "Reconnecting"
+                  : status === "connecting"
+                    ? "Connecting"
+                    : "Disconnected"
+            }
+          >
+            <Icon name="teacup-fill" class={`brand-mark cup-status cup-${status}`} />
+          </span>
           <div class="brand-meta">
-            <span class="brand-title">TeaCode</span>
+            <span class="brand-title">teacode</span>
             {hostName.value && <span class="brand-host">{hostName.value}</span>}
           </div>
-          <span
-            class={`status-dot status-dot-${status}`}
-            title={status === "connected" ? "Connected" : status === "reconnecting" ? "Reconnecting" : "Connecting"}
-          />
         </div>
 
         <div class="header-actions">
@@ -110,7 +128,10 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
 
                     <div class="session-row-meta">
                       {s.activeTurn ? (
-                        <span class="session-live shimmer-text">Working…</span>
+                        <span class="session-live">
+                          <span class="pulse-dot" aria-hidden="true" />
+                          <span class="shimmer-text">Working…</span>
+                        </span>
                       ) : cwdShort ? (
                         <span class="session-cwd">
                           <Icon name="folder" class="icon-xs" />

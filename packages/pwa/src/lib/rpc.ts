@@ -114,7 +114,7 @@ export class DaemonRpcClient {
       };
 
       ws.onerror = () => {
-        finish(new Error("Could not connect to TeaCode. Check that it is running."));
+        finish(new Error("Could not connect to teacode. Check that it is running."));
       };
 
       ws.onclose = () => {
@@ -151,7 +151,7 @@ export class DaemonRpcClient {
 
   call<T = unknown>(method: RpcMethodName, params: Record<string, unknown> = {}): Promise<T> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      return Promise.reject(new Error("Not connected to TeaCode."));
+      return Promise.reject(new Error("Not connected to teacode."));
     }
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
