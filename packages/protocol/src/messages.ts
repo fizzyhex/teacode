@@ -1,4 +1,68 @@
 import { z } from "zod";
+import { PEER_SESSION_ID_RE, SAFE_ID_RE } from "./session-ref.ts";
+
+export * from "./session-ref.ts";
+
+// ---------------------------------------------------------------------------
+// Protocol version and daemon capabilities
+// ---------------------------------------------------------------------------
+
+/**
+ * The RPC protocol this package describes. 2 added teacode Mesh: daemon
+ * capabilities and identity in `auth.hello`, `ClientKind` "daemon", peers,
+ * federated sessions, `model.stream` and MCP. Version 1 clients keep
+ * working: everything new is additive and optional for them.
+ */
+export const PROTOCOL_VERSION = 2;
+
+/**
+ * Optional feature sets a daemon advertises in `auth.hello` and `/health`.
+ *  - mesh:         peers.*, peer.*, auth.peerLink, federated (`@<deviceId>/<id>`) session ids
+ *  - mcp:          mcp.* methods and the `mcp.updated` event
+ *  - model-stream: model.stream / model.stream.cancel and the `model.chunk` event
+ */
+export const DaemonCapabilitySchema = z.enum(["mesh", "mcp", "model-stream"]);
+export type DaemonCapability = z.infer<typeof DaemonCapabilitySchema>;
+
+/** A daemon's stable device id (persisted in `<TEACODE_HOME>/device.json`). Same rules as SafeId. */
+export const DeviceIdSchema = z.string().regex(SAFE_ID_RE, "Invalid device id");
+
+/** Which teacode device something belongs to (a session, a model, an MCP server). */
+export const DeviceRefSchema = z.object({
+  id: DeviceIdSchema,
+  /** Display name, e.g. the host name ("coi-sim"). */
+  name: z.string(),
+});
+export type DeviceRef = z.infer<typeof DeviceRefSchema>;
+
+/** `process.platform` of a daemon host ("win32", "linux", "darwin", ...). */
+export const DeviceOsSchema = z.string();
+
+/**
+ * Who a daemon is: served at `GET /health` (main listener, and the tailnet
+ * `serve` listener while served) and returned in `auth.hello` / `auth.peerLink`.
+ */
+export const DaemonIdentitySchema = z.object({
+  teacode: z.literal(true),
+  /** Daemon package version, e.g. "0.1.0". */
+  version: z.string(),
+  /** PROTOCOL_VERSION it speaks. */
+  protocol: z.number().int().positive(),
+  deviceId: DeviceIdSchema,
+  deviceName: z.string(),
+  os: DeviceOsSchema,
+  /** `process.arch`, e.g. "x64", "arm64". */
+  arch: z.string().optional(),
+  capabilities: z.array(DaemonCapabilitySchema).default([]),
+});
+export type DaemonIdentity = z.infer<typeof DaemonIdentitySchema>;
+
+/** `GET /health`: the legacy fields plus the identity block. Older daemons send only `{ ok, service }`. */
+export const HealthResponseSchema = DaemonIdentitySchema.partial().extend({
+  ok: z.literal(true),
+  service: z.literal("teacode-daemon"),
+});
+export type HealthResponse = z.infer<typeof HealthResponseSchema>;
 
 // ---------------------------------------------------------------------------
 // Core Domain Types
@@ -68,8 +132,22 @@ export const ModelTransportSchema = z.enum([
   "acp",
   "claude-code",
   "codex-app-server",
+  /** A model on a linked device (see `ModelInfo.device` and `runsOn`). */
+  "remote",
 ]);
 export type ModelTransport = z.infer<typeof ModelTransportSchema>;
+
+/**
+ * Where a model's work happens:
+ *  - local:          everything on this daemon (the default when absent).
+ *  - remote-stream:  an API model on a linked device; only its output streams
+ *                    through the peer (`model.stream`). Tools and files stay here.
+ *  - remote-session: a vendor agent on a linked device; choosing it opens a
+ *                    session on that device (`session.create { device }`), and it
+ *                    works on that device's files. Shown as "runs on <device>".
+ */
+export const ModelRunsOnSchema = z.enum(["local", "remote-stream", "remote-session"]);
+export type ModelRunsOn = z.infer<typeof ModelRunsOnSchema>;
 
 export const ModelInfoSchema = z.object({
   id: z.string(),
@@ -89,6 +167,13 @@ export const ModelInfoSchema = z.object({
   /** Stand-in row for a native provider that is not ready yet (not installed, signed out…). */
   placeholder: z.boolean().optional(),
   description: z.string().optional(),
+  /**
+   * The linked device the model lives on; absent for this daemon's own models.
+   * Remote rows use `provider = "remote:<deviceId>:<peerProvider>"` and transport "remote".
+   */
+  device: DeviceRefSchema.optional(),
+  /** Absent means "local". */
+  runsOn: ModelRunsOnSchema.optional(),
 });
 export type ModelInfo = z.infer<typeof ModelInfoSchema>;
 
@@ -367,6 +452,13 @@ export const SessionSummarySchema = z.object({
   hasError: z.boolean().optional(),
   /** Whether this session currently has an active guest invite / shared link. */
   shared: z.boolean().optional(),
+  /**
+   * The linked device the session lives on; absent for this daemon's own.
+   * Peer sessions carry namespaced ids (`@<deviceId>/<id>`, see session-ref.ts).
+   */
+  device: DeviceRefSchema.optional(),
+  /** Peer sessions only: the peer is unreachable right now (the summary is from the last time it was). */
+  offline: z.boolean().optional(),
 });
 export type SessionSummary = z.infer<typeof SessionSummarySchema>;
 
@@ -391,7 +483,8 @@ export type FileRef = z.infer<typeof FileRefSchema>;
 export const AccessLevelSchema = z.enum(["view", "chat", "drive"]);
 export type AccessLevel = z.infer<typeof AccessLevelSchema>;
 
-export const ClientKindSchema = z.enum(["desktop", "browser", "phone", "cli"]);
+/** "daemon": another teacode daemon linked as a peer (teacode Mesh). */
+export const ClientKindSchema = z.enum(["desktop", "browser", "phone", "cli", "daemon"]);
 export type ClientKind = z.infer<typeof ClientKindSchema>;
 
 /** Things a connected client can run for the owner. The daemon routes UI commands to one such client. */
@@ -618,7 +711,318 @@ export type RpcResponse = z.infer<typeof RpcResponseSchema>;
  * Session and subagent ids in requests. They become directory names on the
  * daemon host, so anything but letters, digits, `_` and `-` is refused.
  */
-export const SafeIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/, "Invalid id");
+export const SafeIdSchema = z.string().regex(SAFE_ID_RE, "Invalid id");
+
+/**
+ * A session id that may name a session on a linked peer: a plain SafeId, or
+ * `@<deviceId>/<sessionId>` (see session-ref.ts). Only methods listed in
+ * SESSION_REF_PARAMS take one; the daemon proxies namespaced calls to the peer.
+ */
+export const SessionRefSchema = z
+  .string()
+  .refine((v) => SAFE_ID_RE.test(v) || PEER_SESSION_ID_RE.test(v), "Invalid session id");
+
+// ---------------------------------------------------------------------------
+// teacode Mesh: peers (other teacode daemons on the user's tailnet)
+// ---------------------------------------------------------------------------
+
+/**
+ * How this daemon stands with a tailnet device:
+ *  - linked:       linked and reachable; its sessions, models and MCP servers are federated.
+ *  - linkable:     runs a compatible teacode that is served on the tailnet; one click (same
+ *                  Tailscale user) or a pairing code links it.
+ *  - installable:  online, no teacode answering, but reachable over SSH (`ssh` set).
+ *  - offline:      linked or known, but not reachable right now (see `lastSeen`).
+ *  - incompatible: runs a teacode whose protocol is too old/new; upgrade over SSH when `ssh.installable`.
+ */
+export const PeerLinkStateSchema = z.enum(["linked", "linkable", "installable", "offline", "incompatible"]);
+export type PeerLinkState = z.infer<typeof PeerLinkStateSchema>;
+
+export const PeerTailscaleSchema = z.object({
+  /** MagicDNS name without the trailing dot, e.g. "coi-sim.tail1234.ts.net". */
+  dnsName: z.string(),
+  /** Tailscale IPs (100.x and fd7a:...). */
+  ips: z.array(z.string()).default([]),
+  online: z.boolean(),
+  /** Tailscale login of the node's owner, e.g. "someone@github". */
+  user: z.string().optional(),
+});
+export type PeerTailscale = z.infer<typeof PeerTailscaleSchema>;
+
+export const PeerTeacodeSchema = z.object({
+  version: z.string(),
+  protocol: z.number().int().positive(),
+  capabilities: z.array(DaemonCapabilitySchema).default([]),
+  /** HTTPS base URL it is served at on the tailnet, e.g. "https://coi-sim.tail1234.ts.net". */
+  url: z.string().optional(),
+});
+export type PeerTeacode = z.infer<typeof PeerTeacodeSchema>;
+
+export const PeerSshSchema = z.object({
+  /** `Host` alias from ~/.ssh/config that matched (by HostName or IP), if any. */
+  alias: z.string().optional(),
+  /** What `ssh` connects to: the alias, else the DNS name or IP. */
+  host: z.string(),
+  /** Port 22 answered and BatchMode auth is expected to work: `peer.install` may be offered. */
+  installable: z.boolean(),
+});
+export type PeerSsh = z.infer<typeof PeerSshSchema>;
+
+export const PeerInfoSchema = z.object({
+  /**
+   * The peer daemon's device id once known (from its /health); before that a
+   * stable placeholder derived from the Tailscale node, e.g. "ts-<nodeId>".
+   */
+  deviceId: z.string(),
+  /** Display name: the teacode device name, else the Tailscale host name. */
+  name: z.string(),
+  os: DeviceOsSchema.optional(),
+  tailscale: PeerTailscaleSchema.nullable(),
+  /** Null when no teacode answered at its tailnet URL. */
+  teacode: PeerTeacodeSchema.nullable(),
+  /** Null when SSH wasn't found or probed. */
+  ssh: PeerSshSchema.nullable(),
+  state: PeerLinkStateSchema,
+  /** Round trip of the last health check on the link, when linked. */
+  rttMs: z.number().nonnegative().optional(),
+  /** ISO time the peer was last reachable. */
+  lastSeen: z.string().optional(),
+  /** Owned by the same Tailscale user as this daemon (linking needs no code). */
+  sameUser: z.boolean(),
+});
+export type PeerInfo = z.infer<typeof PeerInfoSchema>;
+
+export const PeerInstallStepSchema = z.enum([
+  "connect",
+  "detect",
+  "build",
+  "upload",
+  "configure",
+  "autostart",
+  "start",
+  "serve",
+  "link",
+  "done",
+]);
+export type PeerInstallStep = z.infer<typeof PeerInstallStepSchema>;
+
+export const PeerInstallStatusSchema = z.enum(["running", "done", "failed", "skipped"]);
+export type PeerInstallStatus = z.infer<typeof PeerInstallStatusSchema>;
+
+export const PeerInstallProgressSchema = z.object({
+  /** The `peer.install` target this belongs to. */
+  target: z.string(),
+  step: PeerInstallStepSchema,
+  status: PeerInstallStatusSchema,
+  message: z.string().optional(),
+});
+export type PeerInstallProgress = z.infer<typeof PeerInstallProgressSchema>;
+
+/** Result of `auth.peerLink`. */
+export const PeerLinkResultSchema = z.object({
+  /** Owner-device token the caller uses to sign in to this daemon (ClientKind "daemon"). */
+  token: z.string(),
+  /** The device record this daemon created for the caller (revocable in /devices). */
+  deviceId: z.string(),
+  /** This daemon's identity. */
+  identity: DaemonIdentitySchema,
+});
+export type PeerLinkResult = z.infer<typeof PeerLinkResultSchema>;
+
+// ---------------------------------------------------------------------------
+// Model streaming between linked daemons (`model.stream`)
+// ---------------------------------------------------------------------------
+
+/**
+ * Media in a streamed request. A peer can't read the caller's disk, so the
+ * caller inlines it as base64 (`path` is only meaningful on the caller).
+ */
+export const WireMediaSchema = z.object({
+  kind: MediaKindSchema,
+  mimeType: z.string(),
+  base64: z.string(),
+  name: z.string().optional(),
+});
+export type WireMedia = z.infer<typeof WireMediaSchema>;
+
+/** Mirrors the daemon's `CanonicalMessage` (models/types.ts) with media inlined. */
+export const WireMessageSchema = z.discriminatedUnion("role", [
+  z.object({
+    role: z.literal("user"),
+    content: z.string(),
+    media: z.array(WireMediaSchema).optional(),
+  }),
+  z.object({
+    role: z.literal("assistant"),
+    content: z.string(),
+    thinking: z.string().optional(),
+    toolCalls: z
+      .array(z.object({ id: z.string(), name: z.string(), arguments: z.record(z.string(), z.unknown()) }))
+      .optional(),
+  }),
+  z.object({
+    role: z.literal("toolResult"),
+    toolCallId: z.string(),
+    toolName: z.string(),
+    content: z.string(),
+    isError: z.boolean().optional(),
+    media: z.array(WireMediaSchema).optional(),
+  }),
+]);
+export type WireMessage = z.infer<typeof WireMessageSchema>;
+
+export const WireToolDefinitionSchema = z.object({
+  name: z.string(),
+  description: z.string(),
+  /** JSON Schema. */
+  parameters: z.record(z.string(), z.unknown()),
+});
+export type WireToolDefinition = z.infer<typeof WireToolDefinitionSchema>;
+
+/**
+ * The serialisable part of the daemon's `StreamRequest`: what a peer needs to
+ * run one model call. `model` names the model as the *peer* knows it (its own
+ * provider id, without the "remote:<deviceId>:" prefix).
+ */
+export const WireStreamRequestSchema = z.object({
+  model: z.object({ provider: z.string(), id: z.string() }),
+  systemPrompt: z.string(),
+  messages: z.array(WireMessageSchema),
+  tools: z.array(WireToolDefinitionSchema).default([]),
+  reasoning: ReasoningLevelSchema,
+  /** Stable per caller session/agent, for provider-side prompt caching. */
+  sessionKey: z.string().optional(),
+  role: AgentRoleSchema.optional(),
+});
+export type WireStreamRequest = z.infer<typeof WireStreamRequestSchema>;
+
+/** Mirrors the daemon's `StreamChunk` (models/types.ts); a type check there keeps them equal. */
+export const WireStreamChunkSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("thinking_delta"), delta: z.string() }),
+  z.object({ type: z.literal("text_delta"), delta: z.string() }),
+  z.object({ type: z.literal("tool_call_start"), id: z.string(), name: z.string() }),
+  z.object({ type: z.literal("tool_call_delta"), id: z.string(), name: z.string(), partialArgs: z.string() }),
+  z.object({
+    type: z.literal("tool_call_done"),
+    id: z.string(),
+    name: z.string(),
+    arguments: z.record(z.string(), z.unknown()),
+  }),
+  z.object({
+    type: z.literal("external_tool_update"),
+    id: z.string(),
+    name: z.string(),
+    title: z.string(),
+    status: z.enum(["running", "completed", "failed", "interrupted"]),
+    command: z.string().optional(),
+    imagePath: z.string().optional(),
+    imageData: z.object({ base64: z.string(), mimeType: z.string() }).optional(),
+    output: z.string().optional(),
+    exitCode: z.number().nullable().optional(),
+    path: z.string().optional(),
+    diff: z.string().optional(),
+    addedLines: z.number().optional(),
+    removedLines: z.number().optional(),
+    detail: z.string().optional(),
+  }),
+  z.object({ type: z.literal("usage"), cacheStats: CacheStatsSchema, usageLimits: z.array(UsageLimitSchema).optional() }),
+  z.object({ type: z.literal("done"), stopReason: z.string().optional() }),
+  z.object({ type: z.literal("error"), message: z.string() }),
+]);
+export type WireStreamChunk = z.infer<typeof WireStreamChunkSchema>;
+
+// ---------------------------------------------------------------------------
+// MCP servers (local and on linked devices)
+// ---------------------------------------------------------------------------
+
+/**
+ * Where a server's definition came from:
+ *  - teacode:        ~/.teacode/mcp.json (editable with mcp.add / mcp.remove)
+ *  - claude:         ~/.claude.json user-level `mcpServers` (read-only import)
+ *  - claude-project: ~/.claude.json per-project `mcpServers` (read-only import)
+ *  - project:        the project's `.mcp.json` (read-only import)
+ *  - codex:          ~/.codex/config.toml `[mcp_servers]` (read-only import)
+ */
+export const McpServerSourceSchema = z.enum(["teacode", "claude", "claude-project", "project", "codex"]);
+export type McpServerSource = z.infer<typeof McpServerSourceSchema>;
+
+export const McpTransportSchema = z.enum(["stdio", "http", "sse"]);
+export type McpTransport = z.infer<typeof McpTransportSchema>;
+
+export const McpServerStatusSchema = z.enum(["idle", "connecting", "ready", "error", "disabled"]);
+export type McpServerStatus = z.infer<typeof McpServerStatusSchema>;
+
+export const McpToolInfoSchema = z.object({
+  name: z.string(),
+  description: z.string().optional(),
+  /** JSON Schema of the tool's arguments. */
+  inputSchema: z.record(z.string(), z.unknown()).optional(),
+});
+export type McpToolInfo = z.infer<typeof McpToolInfoSchema>;
+
+export const McpServerInfoSchema = z.object({
+  /** Stable on its device: "<source>:<name>" (plus the project path hash for project sources). */
+  id: z.string(),
+  name: z.string(),
+  /** The device hosting it (this daemon's own identity for local servers). */
+  device: DeviceRefSchema,
+  source: McpServerSourceSchema,
+  /** For project-scoped sources: the project folder. */
+  projectPath: z.string().optional(),
+  transport: McpTransportSchema,
+  /** stdio only. */
+  command: z.string().optional(),
+  args: z.array(z.string()).optional(),
+  /** Names of the environment variables it gets; values are never sent. */
+  envKeys: z.array(z.string()).optional(),
+  /** http/sse only, with any credentials in the query string removed. */
+  url: z.string().optional(),
+  /** Names of the HTTP headers it sends; values are never sent. */
+  headerKeys: z.array(z.string()).optional(),
+  enabled: z.boolean(),
+  status: McpServerStatusSchema,
+  error: z.string().optional(),
+  tools: z.array(McpToolInfoSchema).default([]),
+});
+export type McpServerInfo = z.infer<typeof McpServerInfoSchema>;
+
+/** Result of `mcp.call`: the MCP `tools/call` result as the server returned it. */
+export const McpCallResultSchema = z.object({
+  content: z.array(z.record(z.string(), z.unknown())).default([]),
+  structuredContent: z.unknown().optional(),
+  isError: z.boolean().optional(),
+});
+export type McpCallResult = z.infer<typeof McpCallResultSchema>;
+
+// ---------------------------------------------------------------------------
+// Daemon settings (`<TEACODE_HOME>/settings.json`)
+// ---------------------------------------------------------------------------
+
+/** An OpenAI-compatible endpoint the owner added by hand (vLLM, a proxy, a remote Ollama...). */
+export const OpenAICompatEndpointSchema = z.object({
+  /** Becomes the provider id of its models; letters, digits, `.`, `_`, `-`. */
+  name: z.string().regex(/^[A-Za-z0-9._-]{1,40}$/, "Use letters, digits, '.', '_' or '-'"),
+  /** Base URL including `/v1`, e.g. "http://127.0.0.1:8000/v1" (a missing `/v1` is added). */
+  baseUrl: z.string().url(),
+  apiKey: z.string().optional(),
+});
+export type OpenAICompatEndpoint = z.infer<typeof OpenAICompatEndpointSchema>;
+
+/** An endpoint as clients see it: the key never leaves the daemon. */
+export const OpenAICompatEndpointInfoSchema = OpenAICompatEndpointSchema.omit({ apiKey: true }).extend({
+  hasApiKey: z.boolean(),
+});
+export type OpenAICompatEndpointInfo = z.infer<typeof OpenAICompatEndpointInfoSchema>;
+
+/** `settings.get` / `settings.updated`. */
+export const DaemonSettingsInfoSchema = z.object({
+  approvals: z.boolean(),
+  licensing: LicensingPreferenceSchema.nullable(),
+  /** "Available to my devices": keep `tailscale serve` on (and start it at boot) so linked devices can reach this one. Default off. */
+  availableToDevices: z.boolean(),
+  endpoints: z.array(OpenAICompatEndpointInfoSchema),
+});
+export type DaemonSettingsInfo = z.infer<typeof DaemonSettingsInfoSchema>;
 
 export const RpcMethods = {
   // --- Access. Only auth.hello and auth.pair are accepted before auth.hello succeeds. ---
@@ -631,6 +1035,8 @@ export const RpcMethods = {
       name: z.string().min(1).max(64),
       kind: ClientKindSchema,
       capabilities: z.array(ClientCapabilitySchema).default([]),
+      /** PROTOCOL_VERSION the client speaks. Omitted by version 1 clients. */
+      protocolVersion: z.number().int().positive().optional(),
     }),
   }),
   /** Redeem a pairing code shown on the owner's desktop. Result: { token, deviceId }. */
@@ -671,53 +1077,53 @@ export const RpcMethods = {
   // --- Messages. Guests at "chat" may only touch messages they wrote; "drive" and the owner may touch all. ---
   /** Deliver an unread message now: backgrounds the agent's running tasks, or interrupts vendor agents that can't. */
   "message.sendNow": z.object({
-    sessionId: SafeIdSchema,
+    sessionId: SessionRefSchema,
     subagentId: SafeIdSchema.optional(),
     messageId: z.string(),
   }),
   /** Author only, while unread. */
   "message.edit": z.object({
-    sessionId: SafeIdSchema,
+    sessionId: SessionRefSchema,
     subagentId: SafeIdSchema.optional(),
     messageId: z.string(),
     text: z.string().min(1),
   }),
   /** Author only, while unread: removes it from the transcript. */
   "message.retract": z.object({
-    sessionId: SafeIdSchema,
+    sessionId: SessionRefSchema,
     subagentId: SafeIdSchema.optional(),
     messageId: z.string(),
   }),
 
   // --- Scheduled messages. Same authorship rules; only the author may change text. ---
   "schedule.update": z.object({
-    sessionId: SafeIdSchema,
+    sessionId: SessionRefSchema,
     subagentId: SafeIdSchema.optional(),
     itemId: z.string(),
     text: z.string().min(1).optional(),
     trigger: ScheduleTriggerSchema.optional(),
   }),
   "schedule.remove": z.object({
-    sessionId: SafeIdSchema,
+    sessionId: SessionRefSchema,
     subagentId: SafeIdSchema.optional(),
     itemId: z.string(),
   }),
   /** Reorder turnEnd items: `index` among them (0 = next to fire). */
   "schedule.move": z.object({
-    sessionId: SafeIdSchema,
+    sessionId: SessionRefSchema,
     subagentId: SafeIdSchema.optional(),
     itemId: z.string(),
     index: z.number().int().nonnegative(),
   }),
   /** Fire one item now (also how a missed item is sent). */
   "schedule.sendNow": z.object({
-    sessionId: SafeIdSchema,
+    sessionId: SessionRefSchema,
     subagentId: SafeIdSchema.optional(),
     itemId: z.string(),
   }),
   /** Unpause after a stop and fire the next turnEnd item if idle. */
   "schedule.resume": z.object({
-    sessionId: SafeIdSchema,
+    sessionId: SessionRefSchema,
     subagentId: SafeIdSchema.optional(),
   }),
 
@@ -744,31 +1150,35 @@ export const RpcMethods = {
   "session.create": z.object({
     cwd: z.string().optional(),
     title: z.string().optional(),
+    /** Create it on a linked device (its device id); omitted or this daemon's own id = here. */
+    device: DeviceIdSchema.optional(),
   }),
   "session.list": z.object({
     query: z.string().optional(),
+    /** Also list linked devices' sessions (namespaced ids, `device` set). Owner only; ignored for guests. */
+    includePeers: z.boolean().optional(),
   }),
   "session.get": z.object({
-    id: SafeIdSchema,
+    id: SessionRefSchema,
   }),
   "session.delete": z.object({
-    id: SafeIdSchema,
+    id: SessionRefSchema,
   }),
   "session.resume": z.object({
-    id: SafeIdSchema,
+    id: SessionRefSchema,
   }),
   "session.subscribe": z.object({
-    id: SafeIdSchema,
+    id: SessionRefSchema,
   }),
   "session.unsubscribe": z.object({
-    id: SafeIdSchema,
+    id: SessionRefSchema,
   }),
   "session.setCwd": z.object({
-    sessionId: SafeIdSchema,
+    sessionId: SessionRefSchema,
     cwd: z.string().nullable(),
   }),
   "chat.send": z.object({
-    sessionId: SafeIdSchema,
+    sessionId: SessionRefSchema,
     text: z.string(),
     mentions: z.array(MentionSchema).default([]),
     attachments: z.array(MediaAttachmentInputSchema).optional(),
@@ -791,23 +1201,23 @@ export const RpcMethods = {
     noFollowUp: z.boolean().optional(),
   }),
   "chat.stop": z.object({
-    sessionId: SafeIdSchema,
+    sessionId: SessionRefSchema,
     subagentId: SafeIdSchema.optional(),
   }),
   "subagent.close": z.object({
-    sessionId: SafeIdSchema,
+    sessionId: SessionRefSchema,
     subagentId: SafeIdSchema,
   }),
   "section.pin": z.object({
-    sessionId: SafeIdSchema,
+    sessionId: SessionRefSchema,
     sectionPath: z.string(),
   }),
   "section.unpin": z.object({
-    sessionId: SafeIdSchema,
+    sessionId: SessionRefSchema,
     sectionPath: z.string(),
   }),
   "section.toggleCheckbox": z.object({
-    sessionId: SafeIdSchema,
+    sessionId: SessionRefSchema,
     sectionPath: z.string(),
     line: z.number().int().min(0),
     checked: z.boolean(),
@@ -888,7 +1298,7 @@ export const RpcMethods = {
    * Never looks outside that folder. Result: FileSearchResult.
    */
   "files.search": z.object({
-    sessionId: SafeIdSchema,
+    sessionId: SessionRefSchema,
     query: z.string().max(200),
     limit: z.number().int().min(1).max(50).optional(),
   }),
@@ -932,7 +1342,7 @@ export const RpcMethods = {
     force: z.boolean().optional(),
   }),
   "compaction.run": z.object({
-    sessionId: SafeIdSchema,
+    sessionId: SessionRefSchema,
     instructions: z.string().optional(),
   }),
   "browser.opened": z.object({
@@ -965,13 +1375,158 @@ export const RpcMethods = {
     result: z.unknown().optional(),
     error: z.string().optional(),
   }),
+
+  // --- Daemon settings (owner only) ---
+  /** Result: DaemonSettingsInfo. */
+  "settings.get": z.object({}),
+  /**
+   * Change some settings. Result: DaemonSettingsInfo (also broadcast as `settings.updated`).
+   * `endpoints` replaces the whole list; an entry without `apiKey` keeps the saved key of the
+   * endpoint with the same name, and `apiKey: ""` clears it.
+   */
+  "settings.set": z.object({
+    availableToDevices: z.boolean().optional(),
+    endpoints: z.array(OpenAICompatEndpointSchema).max(32).optional(),
+  }),
+
+  // --- teacode Mesh: peers (owner only, except the auth.peerLink handshake) ---
+  /** Result: PeerInfo[] from the last discovery (linked peers first). */
+  "peers.list": z.object({}),
+  /** Re-scan the tailnet (and SSH config) now. Result: PeerInfo[]. */
+  "peers.discover": z.object({}),
+  /**
+   * Link a tailnet device: calls its `auth.peerLink`. A device of the same Tailscale
+   * user links without a code; any other needs the pairing `code` shown on it.
+   * Result: PeerInfo.
+   */
+  "peer.link": z
+    .object({
+      deviceId: z.string().optional(),
+      dnsName: z.string().optional(),
+      code: z.string().optional(),
+    })
+    .refine((p) => Boolean(p.deviceId || p.dnsName), "Give deviceId or dnsName"),
+  /** Forget a linked peer (and revoke its device record here). Result: { ok }. */
+  "peer.unlink": z.object({ deviceId: z.string() }),
+  /**
+   * Install (or with `upgrade`, update) teacode on a device over SSH, start it at logon,
+   * serve it on the tailnet and link it. `target` is an SSH host or alias, or a peer's
+   * deviceId. Progress streams as `peer.install.progress`. Result: { ok, target }.
+   */
+  "peer.install": z.object({
+    target: z.string().min(1).max(255),
+    upgrade: z.boolean().optional(),
+  }),
+  /**
+   * Peer-side link handshake, sent by another daemon *before* auth.hello. Accepted only on
+   * the tailnet `serve` gateway. Linking without `code` requires the Tailscale-User-Login
+   * header (set by tailscale serve) to be this daemon's own Tailscale user; otherwise `code`
+   * must be a live pairing code. Result: PeerLinkResult.
+   */
+  "auth.peerLink": z.object({
+    identity: DaemonIdentitySchema,
+    /** Where the caller is served, so this daemon can link back. */
+    url: z.string().url().optional(),
+    /** An owner-device token the caller minted for this daemon, so the link works both ways. */
+    reciprocalToken: z.string().min(16).max(512).optional(),
+    code: z.string().optional(),
+  }),
+
+  // --- Model streaming between linked daemons (owner only; callers are linked daemons) ---
+  /**
+   * Run one model call here and stream it back to the calling connection as `model.chunk`
+   * events tagged with `requestId`, ending with a `done` or `error` chunk.
+   * Result: { accepted: true }.
+   */
+  "model.stream": z.object({
+    requestId: z.string().min(1).max(128),
+    request: WireStreamRequestSchema,
+  }),
+  /** Abort a `model.stream` started on this connection. Result: { ok }. */
+  "model.stream.cancel": z.object({ requestId: z.string().min(1).max(128) }),
+
+  // --- MCP servers (owner only) ---
+  /**
+   * Result: McpServerInfo[] for this device and (with `includePeers`, the default) every
+   * linked device. `device` limits it to one device.
+   */
+  "mcp.list": z.object({
+    device: z.string().optional(),
+    includePeers: z.boolean().optional(),
+    /** Reconnect servers in error and re-list their tools. */
+    refresh: z.boolean().optional(),
+  }),
+  /** Turn a server on or off for every agent. `device` omitted = this device. Result: McpServerInfo. */
+  "mcp.setEnabled": z.object({
+    serverId: z.string(),
+    device: z.string().optional(),
+    enabled: z.boolean(),
+  }),
+  /** Add a server to ~/.teacode/mcp.json on this device. Result: McpServerInfo. */
+  "mcp.add": z
+    .object({
+      name: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/, "Use letters, digits, '.', '_' or '-'"),
+      transport: McpTransportSchema,
+      command: z.string().optional(),
+      args: z.array(z.string()).optional(),
+      env: z.record(z.string(), z.string()).optional(),
+      url: z.string().url().optional(),
+      headers: z.record(z.string(), z.string()).optional(),
+    })
+    .refine((p) => (p.transport === "stdio" ? Boolean(p.command) : Boolean(p.url)), "stdio needs command; http/sse need url"),
+  /** Remove a server added with mcp.add (imported servers can only be disabled). Result: { ok }. */
+  "mcp.remove": z.object({ serverId: z.string() }),
+  /** Restart (reconnect) a server. Result: McpServerInfo. */
+  "mcp.restart": z.object({ serverId: z.string(), device: z.string().optional() }),
+  /** Call a tool on a server hosted here (used by linked peers). Result: McpCallResult. */
+  "mcp.call": z.object({
+    serverId: z.string(),
+    tool: z.string(),
+    arguments: z.record(z.string(), z.unknown()).default({}),
+  }),
 } as const;
 
 export type RpcMethodName = keyof typeof RpcMethods;
 
+/**
+ * Methods whose session param may be namespaced (`@<deviceId>/<id>`), and
+ * which param that is. The daemon routes a namespaced call to the owning
+ * peer; every other method only ever addresses this daemon's own sessions.
+ */
+export const SESSION_REF_PARAMS = {
+  "session.get": "id",
+  "session.delete": "id",
+  "session.resume": "id",
+  "session.subscribe": "id",
+  "session.unsubscribe": "id",
+  "session.setCwd": "sessionId",
+  "chat.send": "sessionId",
+  "chat.stop": "sessionId",
+  "subagent.close": "sessionId",
+  "message.sendNow": "sessionId",
+  "message.edit": "sessionId",
+  "message.retract": "sessionId",
+  "schedule.update": "sessionId",
+  "schedule.remove": "sessionId",
+  "schedule.move": "sessionId",
+  "schedule.sendNow": "sessionId",
+  "schedule.resume": "sessionId",
+  "section.pin": "sessionId",
+  "section.unpin": "sessionId",
+  "section.toggleCheckbox": "sessionId",
+  "files.search": "sessionId",
+  "compaction.run": "sessionId",
+} as const satisfies Partial<Record<RpcMethodName, "id" | "sessionId">>;
+export type SessionRefMethod = keyof typeof SESSION_REF_PARAMS;
+
 export const AuthHelloResultSchema = z.object({
   principal: PrincipalSchema,
-  protocolVersion: z.literal(1),
+  /** PROTOCOL_VERSION of the daemon (1 from daemons before teacode Mesh). */
+  protocolVersion: z.number().int().positive(),
+  /** Feature sets this daemon supports (absent from version 1 daemons). */
+  capabilities: z.array(DaemonCapabilitySchema).default([]),
+  /** This daemon's identity (absent from version 1 daemons). */
+  identity: DaemonIdentitySchema.optional(),
   /** The daemon host's name, for display. */
   host: z.string(),
   /**
@@ -1043,6 +1598,8 @@ export const RpcErrorCodes = {
   forbidden: -32003,
   /** Too many bad pairing codes; try again later. */
   rateLimited: -32029,
+  /** The daemon knows the method but doesn't implement it (yet), e.g. a Mesh feature it lacks. */
+  notImplemented: -32010,
 } as const;
 
 // ---------------------------------------------------------------------------
@@ -1293,6 +1850,32 @@ export const DaemonEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("access.changed"),
     principal: PrincipalSchema,
+  }),
+  /** Owner only: daemon settings changed (see `settings.set`). */
+  z.object({
+    type: z.literal("settings.updated"),
+    settings: DaemonSettingsInfoSchema,
+  }),
+  /** Owner only: the peer list or a peer's state, RTT or reachability changed. */
+  z.object({
+    type: z.literal("peers.updated"),
+    peers: z.array(PeerInfoSchema),
+  }),
+  /** Owner only: a step of a `peer.install` started, finished or failed. */
+  z.object({
+    type: z.literal("peer.install.progress"),
+    ...PeerInstallProgressSchema.shape,
+  }),
+  /** Sent only to the connection that called `model.stream`. */
+  z.object({
+    type: z.literal("model.chunk"),
+    requestId: z.string(),
+    chunk: WireStreamChunkSchema,
+  }),
+  /** Owner only: MCP servers, their status, tools or toggles changed (here or on a linked device). */
+  z.object({
+    type: z.literal("mcp.updated"),
+    servers: z.array(McpServerInfoSchema),
   }),
 ]);
 export type DaemonEvent = z.infer<typeof DaemonEventSchema>;

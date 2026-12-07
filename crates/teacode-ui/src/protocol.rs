@@ -2,6 +2,233 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The daemon protocol this build speaks (see `PROTOCOL_VERSION` in packages/protocol).
+/// Version 2 added teacode Mesh; every new field is optional so version 1 daemons still parse.
+pub const PROTOCOL_VERSION: u32 = 2;
+
+// ---- teacode Mesh: devices, identity, session refs -----------------------------
+
+/// Which teacode device something belongs to (a session, a model, an MCP server).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceRef {
+    pub id: String,
+    pub name: String,
+}
+
+/// Who a daemon is (`GET /health`, `auth.hello`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonIdentity {
+    #[serde(default)]
+    pub teacode: bool,
+    pub version: String,
+    pub protocol: u32,
+    pub device_id: String,
+    pub device_name: String,
+    pub os: String,
+    #[serde(default)]
+    pub arch: Option<String>,
+    /// "mesh", "mcp", "model-stream".
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+fn is_safe_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// A session id that may name a session on a linked device: `<id>` or `@<deviceId>/<id>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRef {
+    /// `None` for a session on the daemon we talk to.
+    pub device_id: Option<String>,
+    pub session_id: String,
+}
+
+/// Parses a plain or namespaced (`@<deviceId>/<id>`) session id; `None` if it's neither.
+pub fn parse_session_ref(s: &str) -> Option<SessionRef> {
+    if is_safe_id(s) {
+        return Some(SessionRef { device_id: None, session_id: s.to_string() });
+    }
+    let rest = s.strip_prefix('@')?;
+    let (device, id) = rest.split_once('/')?;
+    if is_safe_id(device) && is_safe_id(id) {
+        Some(SessionRef { device_id: Some(device.to_string()), session_id: id.to_string() })
+    } else {
+        None
+    }
+}
+
+/// `@<deviceId>/<id>`, or the plain id for a local session.
+pub fn format_session_ref(device_id: Option<&str>, session_id: &str) -> String {
+    match device_id {
+        Some(d) => format!("@{d}/{session_id}"),
+        None => session_id.to_string(),
+    }
+}
+
+/// How this daemon stands with a tailnet device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PeerLinkState {
+    Linked,
+    Linkable,
+    Installable,
+    Offline,
+    Incompatible,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerTailscale {
+    pub dns_name: String,
+    #[serde(default)]
+    pub ips: Vec<String>,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub user: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerTeacode {
+    pub version: String,
+    pub protocol: u32,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerSsh {
+    #[serde(default)]
+    pub alias: Option<String>,
+    pub host: String,
+    #[serde(default)]
+    pub installable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerInfo {
+    pub device_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub os: Option<String>,
+    #[serde(default)]
+    pub tailscale: Option<PeerTailscale>,
+    #[serde(default)]
+    pub teacode: Option<PeerTeacode>,
+    #[serde(default)]
+    pub ssh: Option<PeerSsh>,
+    pub state: PeerLinkState,
+    #[serde(default)]
+    pub rtt_ms: Option<f64>,
+    #[serde(default)]
+    pub last_seen: Option<String>,
+    #[serde(default)]
+    pub same_user: bool,
+}
+
+/// One step of `peer.install` (`peer.install.progress`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerInstallProgress {
+    pub target: String,
+    /// connect, detect, build, upload, configure, autostart, start, serve, link, done.
+    pub step: String,
+    /// running, done, failed, skipped.
+    pub status: String,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+// ---- MCP servers ----------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpServerStatus {
+    Idle,
+    Connecting,
+    Ready,
+    Error,
+    Disabled,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolInfo {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub input_schema: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerInfo {
+    pub id: String,
+    pub name: String,
+    pub device: DeviceRef,
+    /// teacode, claude, claude-project, project, codex.
+    pub source: String,
+    #[serde(default)]
+    pub project_path: Option<String>,
+    /// stdio, http, sse.
+    pub transport: String,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Option<Vec<String>>,
+    #[serde(default)]
+    pub env_keys: Option<Vec<String>>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub header_keys: Option<Vec<String>>,
+    pub enabled: bool,
+    pub status: McpServerStatus,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub tools: Vec<McpToolInfo>,
+}
+
+// ---- Daemon settings ------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenAICompatEndpointInfo {
+    pub name: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub has_api_key: bool,
+}
+
+/// `settings.get` / `settings.updated`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonSettingsInfo {
+    #[serde(default)]
+    pub approvals: bool,
+    #[serde(default)]
+    pub licensing: Option<LicensingPreference>,
+    /// "Available to my devices" (keep `tailscale serve` on). Off by default.
+    #[serde(default)]
+    pub available_to_devices: bool,
+    #[serde(default)]
+    pub endpoints: Vec<OpenAICompatEndpointInfo>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningLevel {
@@ -138,6 +365,13 @@ pub struct ModelInfo {
     pub placeholder: bool,
     #[serde(default)]
     pub description: Option<String>,
+    /// The linked device the model lives on; `None` for this daemon's own.
+    #[serde(default)]
+    pub device: Option<DeviceRef>,
+    /// "local" (default), "remote-stream" (output streams from the device, tools run here)
+    /// or "remote-session" (a vendor agent that runs on the device: "runs on <device>").
+    #[serde(default)]
+    pub runs_on: Option<String>,
 }
 
 impl ModelInfo {
@@ -323,6 +557,12 @@ pub struct SessionSummary {
     /// The session has a live guest invite or shared link.
     #[serde(default)]
     pub shared: bool,
+    /// The linked device it lives on (its id is then `@<deviceId>/<id>`); `None` for local sessions.
+    #[serde(default)]
+    pub device: Option<DeviceRef>,
+    /// Peer sessions only: the device is unreachable right now.
+    #[serde(default)]
+    pub offline: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -508,6 +748,8 @@ pub enum ClientKind {
     Browser,
     Phone,
     Cli,
+    /// Another teacode daemon linked as a peer.
+    Daemon,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -706,6 +948,18 @@ pub struct AuthHelloResult {
     /// Saved concrete model & reasoning preference for the Licensing subagent.
     #[serde(default)]
     pub licensing: Option<LicensingPreference>,
+    /// Feature sets the daemon supports ("mesh", "mcp", "model-stream"); empty from version 1 daemons.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    /// The daemon's identity; absent from version 1 daemons.
+    #[serde(default)]
+    pub identity: Option<DaemonIdentity>,
+}
+
+impl AuthHelloResult {
+    pub fn has_capability(&self, cap: &str) -> bool {
+        self.capabilities.iter().any(|c| c == cap)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1187,6 +1441,24 @@ pub enum DaemonEvent {
 
     #[serde(rename = "access.changed", rename_all = "camelCase")]
     AccessChanged { principal: Principal },
+
+    #[serde(rename = "settings.updated", rename_all = "camelCase")]
+    SettingsUpdated { settings: DaemonSettingsInfo },
+
+    #[serde(rename = "peers.updated", rename_all = "camelCase")]
+    PeersUpdated { peers: Vec<PeerInfo> },
+
+    #[serde(rename = "peer.install.progress", rename_all = "camelCase")]
+    PeerInstallProgress {
+        target: String,
+        step: String,
+        status: String,
+        #[serde(default)]
+        message: Option<String>,
+    },
+
+    #[serde(rename = "mcp.updated", rename_all = "camelCase")]
+    McpUpdated { servers: Vec<McpServerInfo> },
 }
 
 /// Parses a `DaemonEvent` from a JSON value, returning `None` for unknown event
@@ -1342,6 +1614,61 @@ mod tests {
         msg.delivery = Some(DeliveryState::Read);
         msg.read_at = Some("2026-12-06T18:12:00Z".into());
         assert!(msg.shows_delivery_ticks());
+    }
+
+    #[test]
+    fn parses_mesh_types_and_session_refs() {
+        // A version 1 daemon's hello still parses; a version 2 one carries capabilities and identity.
+        let v2: AuthHelloResult = serde_json::from_value(json!({
+            "principal": { "id": "owner", "kind": "owner", "name": "me" },
+            "protocolVersion": 2,
+            "host": "laptop",
+            "capabilities": ["mesh"],
+            "identity": { "teacode": true, "version": "0.1.0", "protocol": 2,
+                          "deviceId": "dev-1", "deviceName": "laptop", "os": "win32" }
+        }))
+        .expect("v2 hello");
+        assert_eq!(v2.protocol_version, PROTOCOL_VERSION);
+        assert!(v2.has_capability("mesh"));
+        assert_eq!(v2.identity.as_ref().map(|i| i.device_id.as_str()), Some("dev-1"));
+
+        assert_eq!(
+            parse_session_ref("@dev-1/abc"),
+            Some(SessionRef { device_id: Some("dev-1".into()), session_id: "abc".into() })
+        );
+        assert_eq!(parse_session_ref("abc").and_then(|r| r.device_id), None);
+        assert!(parse_session_ref("@dev-1/../x").is_none());
+        assert!(parse_session_ref("a/b").is_none());
+        assert_eq!(format_session_ref(Some("dev-1"), "abc"), "@dev-1/abc");
+
+        let ev = parse_daemon_event(json!({
+            "type": "peers.updated",
+            "peers": [{ "deviceId": "dev-2", "name": "coi-sim", "os": "win32",
+                        "tailscale": { "dnsName": "coi-sim.ts.net", "ips": ["100.1.2.3"], "online": true },
+                        "teacode": null, "ssh": { "alias": "coi-sim", "host": "coi-sim", "installable": true },
+                        "state": "installable", "sameUser": true }]
+        }));
+        match ev {
+            Some(DaemonEvent::PeersUpdated { peers }) => {
+                assert_eq!(peers[0].state, PeerLinkState::Installable);
+                assert!(peers[0].teacode.is_none());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let ev = parse_daemon_event(json!({
+            "type": "mcp.updated",
+            "servers": [{ "id": "claude:blender", "name": "blender", "device": { "id": "dev-1", "name": "pc" },
+                          "source": "claude", "transport": "stdio", "command": "uvx", "enabled": true,
+                          "status": "ready", "tools": [{ "name": "get_scene_info" }] }]
+        }));
+        assert!(matches!(ev, Some(DaemonEvent::McpUpdated { servers }) if servers[0].tools.len() == 1));
+        let summary: SessionSummary = serde_json::from_value(json!({
+            "id": "@dev-2/s1", "title": "t", "createdAt": "x", "updatedAt": "x", "pinnedSections": [],
+            "activeAgents": [], "delegateUnlocked": false, "runningTools": 0, "runningSubagents": 0,
+            "device": { "id": "dev-2", "name": "coi-sim" }
+        }))
+        .expect("peer summary");
+        assert_eq!(summary.device.map(|d| d.name), Some("coi-sim".into()));
     }
 
     #[test]

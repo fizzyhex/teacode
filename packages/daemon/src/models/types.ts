@@ -1,4 +1,12 @@
-import type { AgentRole, CacheStats, MediaKind, ModelInfo, ReasoningLevel, UsageLimit } from "@teacode/protocol";
+import type {
+  AgentRole,
+  CacheStats,
+  MediaKind,
+  ModelInfo,
+  ReasoningLevel,
+  UsageLimit,
+  WireStreamChunk,
+} from "@teacode/protocol";
 
 export interface ToolResultMedia {
   kind: MediaKind;
@@ -75,6 +83,14 @@ export type StreamChunk =
   | { type: "usage"; cacheStats: CacheStats; usageLimits?: UsageLimit[] }
   | { type: "done"; stopReason?: string }
   | { type: "error"; message: string };
+
+/**
+ * `model.stream` sends StreamChunks between daemons as WireStreamChunk
+ * (protocol). These fail to compile if the two ever drift apart.
+ */
+type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+const _streamChunkMatchesWire: Same<StreamChunk, WireStreamChunk> = true;
+void _streamChunkMatchesWire;
 
 export interface StreamRequest {
   sessionKey?: string;

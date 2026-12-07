@@ -3,14 +3,18 @@ import { randomUUID } from "node:crypto";
 import { hostname as osHostname } from "node:os";
 import { isNonLocalPath } from "@teacode/protocol/file-links";
 import {
+  PROTOCOL_VERSION,
   RpcErrorCodes,
   RpcMethods,
   RpcRequestSchema,
+  SESSION_REF_PARAMS,
+  localizeSessionRef,
   type AuthHelloResult,
   type Author,
   type ClientCapability,
   type DaemonEvent,
   type DeviceInfo,
+  type DaemonSettingsInfo,
   type FileSearchResult,
   type InviteInfo,
   type MediaAttachmentInput,
@@ -32,14 +36,20 @@ import {
 } from "../git/git.ts";
 import { FileSearchIndex } from "../storage/file-search.ts";
 import { resolveCwd } from "../storage/paths.ts";
-import { readSettings, writeSettings } from "../storage/settings.ts";
+import { mergeEndpointKeys, readSettings, settingsInfo, writeSettings } from "../storage/settings.ts";
 import { AccessStore, type StoredDevice, type StoredInvite } from "../auth/access-store.ts";
-import { authorize, levelAtLeast } from "../auth/authorization.ts";
+import { authorize, levelAtLeast, preauthAllowed, ruleFor } from "../auth/authorization.ts";
 import { HandoffManager } from "../auth/handoff.ts";
 import { HostPolicy } from "../auth/host-policy.ts";
 import { pairingAddresses, PairingManager } from "../auth/pairing.ts";
 import { ownerName } from "../auth/principal.ts";
 import { teacodeHome } from "../models/native/common.ts";
+import {
+  daemonIdentity,
+  healthResponse,
+  loadDeviceIdentity,
+  type StoredDeviceIdentity,
+} from "../mesh/device-identity.ts";
 import { PushService } from "../push/push-service.ts";
 import { RemoteManager, type ListenerGrant, type ListenerKind } from "../remote/remote-manager.ts";
 import { handleAgentApi } from "./agent-api.ts";
@@ -66,6 +76,15 @@ interface ClientState {
 }
 
 type Gateway = "main" | ListenerKind;
+
+/** Where a call on a namespaced session id (`@<deviceId>/<id>`) goes. */
+interface PeerSessionTarget {
+  deviceId: string;
+  /** The id on that peer. */
+  sessionId: string;
+  /** Which param held it. */
+  param: "id" | "sessionId";
+}
 
 /** A loopback listener Tailscale proxies to. */
 interface Listener {
@@ -124,11 +143,16 @@ const OWNER_ONLY_EVENTS = new Set<DaemonEvent["type"]>([
   "pair.completed",
   "invites.updated",
   "remote.updated",
+  "settings.updated",
+  "peers.updated",
+  "peer.install.progress",
+  "mcp.updated",
 ]);
 /** Events that are only ever sent to one connection, never broadcast. */
 const TARGETED_EVENTS = new Set<DaemonEvent["type"]>([
   "browser.command",
   "tab.command",
+  "model.chunk",
   "access.revoked",
   "access.changed",
 ]);
@@ -145,6 +169,11 @@ const OWNER_SESSION_EVENTS = new Set<DaemonEvent["type"]>(["terminal.data", "ter
 export function guestSessionView<T extends { agents?: SessionAgentSummary[] }>(s: T): T {
   if (!s.agents?.some((a) => a.kind === "terminal")) return s;
   return { ...s, agents: s.agents.map((a) => (a.kind === "terminal" ? { ...a, label: "Terminal" } : a)) };
+}
+
+/** A teacode Mesh method whose implementation hasn't landed yet. */
+function notImplemented(what: string): RpcFailure {
+  return new RpcFailure(RpcErrorCodes.notImplemented, `Not implemented yet: ${what}`);
 }
 
 class RpcFailure extends Error {
@@ -175,6 +204,8 @@ export class DaemonRpcServer implements UiCommandRouter {
   private detachPush: (() => void) | null = null;
   private readonly home: string;
   private readonly fileSearch = new FileSearchIndex();
+  /** This daemon's stable device id and name (`<home>/device.json`). */
+  readonly device: StoredDeviceIdentity;
 
   constructor(
     private readonly engine: SessionEngine,
@@ -187,6 +218,8 @@ export class DaemonRpcServer implements UiCommandRouter {
     const initialSettings = readSettings(home);
     this.engine.registry.permissions.setApprovalsEnabled(initialSettings.approvals);
     this.engine.registry.setLicensingPref(initialSettings.licensing);
+    void this.engine.registry.setOpenAICompatEndpoints(initialSettings.endpoints).catch(() => {});
+    this.device = loadDeviceIdentity(home);
     this.access = new AccessStore(home, now);
     this.pairing = new PairingManager(now);
     this.handoff = new HandoffManager(now);
@@ -360,7 +393,7 @@ export class DaemonRpcServer implements UiCommandRouter {
   private async routeHttp(req: Request, server: Server<ClientState>, gateway: Gateway): Promise<Response | undefined> {
     const url = new URL(req.url);
     if (gateway === "main" && url.pathname === "/health") {
-      return Response.json({ ok: true, service: "teacode-daemon" });
+      return Response.json(healthResponse(this.device));
     }
     let hosts = this.hosts!;
     let onlySession: string | undefined;
@@ -373,6 +406,10 @@ export class DaemonRpcServer implements UiCommandRouter {
     }
     if (!hosts.hostAllowed(req.headers.get("host")) || !hosts.originAllowed(req.headers.get("origin"))) {
       return new Response("Forbidden", { status: 403 });
+    }
+    // Linked devices find out who answers at a tailnet name (teacode Mesh discovery).
+    if (gateway === "serve" && url.pathname === "/health") {
+      return Response.json(healthResponse(this.device));
     }
 
     if (gateway === "main" && url.pathname.startsWith("/api/")) {
@@ -719,12 +756,23 @@ export class DaemonRpcServer implements UiCommandRouter {
     const method = req.method as RpcMethodName;
     const schema = RpcMethods[method];
 
-    if (ws.data.gateway === "share" && (method === "auth.pair" || method === "auth.handoff.redeem")) {
-      this.sendError(ws, req.id, RpcErrorCodes.forbidden, "Pairing isn't available on a shared link.");
+    const rule = ruleFor(method);
+    if (
+      rule?.kind === "preauth" &&
+      !preauthAllowed(method, ws.data.gateway) &&
+      (!ws.data.principal || ws.data.gateway === "share")
+    ) {
+      // A sign-in this listener doesn't take: pairing on a shared link, or a
+      // daemon link handshake anywhere but the tailnet `serve` listener.
+      const message =
+        method === "auth.pair" || method === "auth.handoff.redeem"
+          ? "Pairing isn't available on a shared link."
+          : "This sign-in is only accepted from your tailnet.";
+      this.sendError(ws, req.id, RpcErrorCodes.forbidden, message);
       ws.close(CloseCodes.unauthenticated, "Not signed in");
       return;
     }
-    if (!ws.data.principal && method !== "auth.hello" && method !== "auth.pair" && method !== "auth.handoff.redeem") {
+    if (!ws.data.principal && rule?.kind !== "preauth") {
       this.sendError(ws, req.id, RpcErrorCodes.unauthenticated, "Sign in first: the connection must start with auth.hello.");
       ws.close(CloseCodes.unauthenticated, "Not signed in");
       return;
@@ -741,6 +789,8 @@ export class DaemonRpcServer implements UiCommandRouter {
       return;
     }
     const params = paramsParsed.data as Record<string, unknown>;
+    // `@<this device>/<id>` is a plain local id; `@<peer>/<id>` goes to that peer.
+    const peerTarget = this.resolveSessionRef(method, params);
 
     if (!this.refreshGuest(ws)) return;
     const decision = authorize(ws.data.principal, method, params, (requestId) =>
@@ -764,6 +814,15 @@ export class DaemonRpcServer implements UiCommandRouter {
     }
 
     try {
+      if (peerTarget) {
+        // Peer sessions are the owner's alone: guests only ever see their one local session.
+        if (ws.data.principal?.kind !== "owner") {
+          throw new RpcFailure(RpcErrorCodes.forbidden, "You only have access to the session you were invited to.");
+        }
+        const result = await this.callPeerSession(ws, method, params, peerTarget);
+        this.send(ws, { jsonrpc: "2.0", id: req.id, result } satisfies RpcResponse);
+        return;
+      }
       if (ws.data.principal?.kind === "guest" && typeof params.subagentId === "string") {
         await this.requireGuestSubagent(params.sessionId as string, params.subagentId);
       }
@@ -781,6 +840,37 @@ export class DaemonRpcServer implements UiCommandRouter {
       }
       this.sendError(ws, req.id, -32000, err instanceof Error ? err.message : String(err));
     }
+  }
+
+  /**
+   * For methods in SESSION_REF_PARAMS: rewrites `@<this device>/<id>` to `<id>`
+   * in place, and returns where a `@<peer>/<id>` call should go (null: here).
+   */
+  private resolveSessionRef(method: RpcMethodName, params: Record<string, unknown>): PeerSessionTarget | null {
+    const param = (SESSION_REF_PARAMS as Partial<Record<RpcMethodName, "id" | "sessionId">>)[method];
+    if (!param || typeof params[param] !== "string") return null;
+    const ref = localizeSessionRef(params[param] as string, this.device.id);
+    // The schema already refused anything that isn't a plain or namespaced id.
+    if (!ref) return null;
+    if (ref.deviceId === null) {
+      params[param] = ref.sessionId;
+      return null;
+    }
+    return { deviceId: ref.deviceId, sessionId: ref.sessionId, param };
+  }
+
+  /**
+   * TEACODE MESH STUB (phase 2): proxy a session call to the linked peer that
+   * owns it, with `params[target.param]` set to `target.sessionId`, and map the
+   * peer's result (and later its events) back to namespaced ids.
+   */
+  private async callPeerSession(
+    _ws: ServerWebSocket<ClientState>,
+    method: RpcMethodName,
+    _params: Record<string, unknown>,
+    _target: PeerSessionTarget,
+  ): Promise<unknown> {
+    throw notImplemented(`${method} on a linked device's session`);
   }
 
   /** A guest may only address subagents that exist in their own session. */
@@ -832,9 +922,12 @@ export class DaemonRpcServer implements UiCommandRouter {
   }
 
   private helloResult(principal: Principal): AuthHelloResult {
+    const identity = daemonIdentity(this.device);
     return {
       principal,
-      protocolVersion: 1,
+      protocolVersion: PROTOCOL_VERSION,
+      capabilities: identity.capabilities,
+      identity,
       host: osHostname(),
       approvals: this.engine.registry.permissions.approvalsEnabled,
       licensing: this.engine.registry.getLicensingPref(),
@@ -1076,12 +1169,20 @@ export class DaemonRpcServer implements UiCommandRouter {
         return this.engine.resumeSchedule(params.sessionId as string, params.subagentId as string | undefined);
 
       // --- Sessions -----------------------------------------------------------
-      case "session.create":
-        return this.engine.createSession(params as { cwd?: string; title?: string });
+      case "session.create": {
+        const device = params.device as string | undefined;
+        if (device && device !== this.device.id) {
+          // TEACODE MESH STUB (phase 2): create it on the linked peer and return its summary with a namespaced id.
+          throw notImplemented("creating a session on a linked device");
+        }
+        return this.engine.createSession({ cwd: params.cwd as string | undefined, title: params.title as string | undefined });
+      }
       case "session.list": {
         const list = (await this.engine.listSessions(params.query as string | undefined)).map((s) =>
           this.isSessionShared(s.id) ? { ...s, shared: true } : s,
         );
+        // TEACODE MESH (phase 2): with `includePeers` (owner only), append linked devices'
+        // sessions with namespaced ids and `device` set. Until then it lists local ones only.
         return isGuest ? list.filter((s) => s.id === principal!.sessionId).map(guestSessionView) : list;
       }
       case "session.get": {
@@ -1391,6 +1492,48 @@ export class DaemonRpcServer implements UiCommandRouter {
         return this.remote.shareStart(params.sessionId as string);
       case "remote.share.stop":
         return this.remote.shareStop();
+
+      // --- Daemon settings -----------------------------------------------------
+      case "settings.get":
+        return settingsInfo(readSettings(this.home));
+      case "settings.set": {
+        const patch: { availableToDevices?: boolean; endpoints?: ReturnType<typeof mergeEndpointKeys> } = {};
+        if (typeof params.availableToDevices === "boolean") patch.availableToDevices = params.availableToDevices;
+        if (Array.isArray(params.endpoints)) {
+          patch.endpoints = mergeEndpointKeys(
+            readSettings(this.home).endpoints,
+            params.endpoints as Parameters<typeof mergeEndpointKeys>[1],
+          );
+        }
+        // Save first: a setting that can't be kept shouldn't take effect.
+        const saved = writeSettings(this.home, patch);
+        if (patch.endpoints) void this.engine.registry.setOpenAICompatEndpoints(saved.endpoints).catch(() => {});
+        // TEACODE MESH (phase 2): act on availableToDevices (keep `tailscale serve` on, start it at boot).
+        const info: DaemonSettingsInfo = settingsInfo(saved);
+        this.broadcastEvent({ type: "settings.updated", settings: info });
+        return info;
+      }
+
+      // --- teacode Mesh (stubs until each phase lands) ------------------------
+      // TEACODE MESH STUB (phase 2): peers, linking and the peer-side handshake.
+      case "peers.list":
+      case "peers.discover":
+      case "peer.link":
+      case "peer.unlink":
+      case "auth.peerLink":
+      // TEACODE MESH STUB (phase 4): SSH install / upgrade.
+      case "peer.install":
+      // TEACODE MESH STUB (phase 2): remote model streaming.
+      case "model.stream":
+      case "model.stream.cancel":
+      // TEACODE MESH STUB (phase 3): MCP servers.
+      case "mcp.list":
+      case "mcp.setEnabled":
+      case "mcp.add":
+      case "mcp.remove":
+      case "mcp.restart":
+      case "mcp.call":
+        throw notImplemented(method);
 
       // --- Web Push -----------------------------------------------------------
       case "push.key":

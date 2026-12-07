@@ -137,7 +137,8 @@ export class PiAiProviderAdapter implements ModelProviderAdapter {
           }
         }
       }
-      const supportedReasoningLevels = order.filter((lvl) => mapped.has(lvl));
+      // Only "off" (no real level) means the model doesn't reason.
+      const supportedReasoningLevels = mapped.size > 1 ? order.filter((lvl) => mapped.has(lvl)) : [];
       const supportsReasoning = supportedReasoningLevels.length > 0;
       const defaultReasoning: ReasoningLevel = !supportsReasoning
         ? "none"

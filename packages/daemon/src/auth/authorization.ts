@@ -10,9 +10,18 @@ import type { AccessLevel, Principal, RpcMethodName } from "@teacode/protocol";
  */
 export type SessionParam = "sessionId" | "id" | "optional" | "none" | "permission";
 
+/**
+ * The listener a connection came in on: "main" (the daemon itself), "serve"
+ * (the tailnet, through `tailscale serve`) or "share" (the internet, through Funnel).
+ */
+export type GatewayKind = "main" | "serve" | "share";
+
 export type MethodRule =
-  /** Accepted before auth.hello; never after. */
-  | { kind: "preauth" }
+  /**
+   * Accepted before auth.hello; never after. `gateways` limits which listeners
+   * accept it (default: all); anywhere else it is refused and the connection closed.
+   */
+  | { kind: "preauth"; gateways?: readonly GatewayKind[] }
   /** Owner only. Guests are always refused. */
   | { kind: "owner" }
   /** Owner, and guests at `min` or above, within their session. */
@@ -22,6 +31,8 @@ const view = (session: SessionParam): MethodRule => ({ kind: "guest", min: "view
 const chat = (session: SessionParam): MethodRule => ({ kind: "guest", min: "chat", session });
 const drive = (session: SessionParam): MethodRule => ({ kind: "guest", min: "drive", session });
 const owner: MethodRule = { kind: "owner" };
+/** Pairing never happens over a public shared link. */
+const preauthNotShared: MethodRule = { kind: "preauth", gateways: ["main", "serve"] };
 
 /**
  * Deny by default: every RPC method has exactly one rule here. The type makes
@@ -29,9 +40,12 @@ const owner: MethodRule = { kind: "owner" };
  */
 export const METHOD_RULES = {
   "auth.hello": { kind: "preauth" },
-  "auth.pair": { kind: "preauth" },
+  "auth.pair": preauthNotShared,
   "auth.handoff.create": owner,
-  "auth.handoff.redeem": { kind: "preauth" },
+  "auth.handoff.redeem": preauthNotShared,
+  // Daemon-to-daemon link handshake: only from the tailnet, through `tailscale serve`
+  // (which sets the Tailscale-User-Login header the server checks).
+  "auth.peerLink": { kind: "preauth", gateways: ["serve"] },
   "pair.begin": owner,
   "pair.cancel": owner,
   "devices.list": owner,
@@ -115,6 +129,25 @@ export const METHOD_RULES = {
   "browser.closed": owner,
   "browser.commandResult": owner,
   "tab.commandResult": owner,
+
+  "settings.get": owner,
+  "settings.set": owner,
+
+  // teacode Mesh. Linked daemons sign in as owner devices (ClientKind "daemon").
+  "peers.list": owner,
+  "peers.discover": owner,
+  "peer.link": owner,
+  "peer.unlink": owner,
+  "peer.install": owner,
+  "model.stream": owner,
+  "model.stream.cancel": owner,
+
+  "mcp.list": owner,
+  "mcp.setEnabled": owner,
+  "mcp.add": owner,
+  "mcp.remove": owner,
+  "mcp.restart": owner,
+  "mcp.call": owner,
 } as const satisfies Record<RpcMethodName, MethodRule>;
 
 const LEVEL_RANK: Record<AccessLevel, number> = { view: 0, chat: 1, drive: 2 };
@@ -125,6 +158,13 @@ export function levelAtLeast(level: AccessLevel, min: AccessLevel): boolean {
 
 export function ruleFor(method: string): MethodRule | undefined {
   return (METHOD_RULES as Record<string, MethodRule>)[method];
+}
+
+/** Whether `method` may be called before auth.hello on a connection from `gateway`. */
+export function preauthAllowed(method: string, gateway: GatewayKind): boolean {
+  const rule = ruleFor(method);
+  if (rule?.kind !== "preauth") return false;
+  return !rule.gateways || rule.gateways.includes(gateway);
 }
 
 export type AuthzDecision =

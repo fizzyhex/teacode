@@ -1,6 +1,12 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { LicensingPreferenceSchema, type LicensingPreference } from "@teacode/protocol";
+import {
+  LicensingPreferenceSchema,
+  OpenAICompatEndpointSchema,
+  type DaemonSettingsInfo,
+  type LicensingPreference,
+  type OpenAICompatEndpoint,
+} from "@teacode/protocol";
 import { writePrivateFileAtomic } from "../auth/tokens.ts";
 
 /** Daemon-wide settings kept in `<TEACODE_HOME>/settings.json`. */
@@ -9,6 +15,13 @@ export interface DaemonSettings {
   approvals: boolean;
   /** Preferred model & reasoning level for the Licensing subagent (null = auto default). */
   licensing: LicensingPreference | null;
+  /**
+   * "Available to my devices": keep `tailscale serve` on, and start it at boot, so
+   * linked devices can reach this daemon. Off by default.
+   */
+  availableToDevices: boolean;
+  /** OpenAI-compatible endpoints the owner added (vLLM, proxies...). Keys stay in this file (0600). */
+  endpoints: OpenAICompatEndpoint[];
 }
 
 export function settingsPath(home: string): string {
@@ -25,6 +38,20 @@ function readRaw(home: string): Record<string, unknown> {
   }
 }
 
+/** Valid entries only, first of each name. */
+function parseEndpoints(raw: unknown): OpenAICompatEndpoint[] {
+  if (!Array.isArray(raw)) return [];
+  const out: OpenAICompatEndpoint[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    const parsed = OpenAICompatEndpointSchema.safeParse(item);
+    if (!parsed.success || seen.has(parsed.data.name)) continue;
+    seen.add(parsed.data.name);
+    out.push(parsed.data);
+  }
+  return out;
+}
+
 /** Reads the settings; a missing or corrupt file gives the defaults. */
 export function readSettings(home: string): DaemonSettings {
   const raw = readRaw(home);
@@ -32,6 +59,8 @@ export function readSettings(home: string): DaemonSettings {
   return {
     approvals: raw.approvals === true,
     licensing: parsedLicensing.success ? parsedLicensing.data : null,
+    availableToDevices: raw.availableToDevices === true,
+    endpoints: parseEndpoints(raw.endpoints),
   };
 }
 
@@ -43,4 +72,31 @@ export function writeSettings(home: string, patch: Partial<DaemonSettings>): Dae
   }
   writePrivateFileAtomic(settingsPath(home), `${JSON.stringify(next, null, 2)}\n`);
   return readSettings(home);
+}
+
+/**
+ * The new endpoint list for `settings.set`: an entry without `apiKey` keeps
+ * the saved key of the endpoint with the same name; `apiKey: ""` clears it.
+ */
+export function mergeEndpointKeys(
+  saved: readonly OpenAICompatEndpoint[],
+  incoming: readonly OpenAICompatEndpoint[],
+): OpenAICompatEndpoint[] {
+  const keys = new Map(saved.map((e) => [e.name, e.apiKey]));
+  return parseEndpoints(
+    incoming.map((e) => {
+      const apiKey = e.apiKey === undefined ? keys.get(e.name) : e.apiKey || undefined;
+      return { name: e.name, baseUrl: e.baseUrl, ...(apiKey ? { apiKey } : {}) };
+    }),
+  );
+}
+
+/** What clients see: keys are never sent. */
+export function settingsInfo(s: DaemonSettings): DaemonSettingsInfo {
+  return {
+    approvals: s.approvals,
+    licensing: s.licensing,
+    availableToDevices: s.availableToDevices,
+    endpoints: s.endpoints.map((e) => ({ name: e.name, baseUrl: e.baseUrl, hasApiKey: Boolean(e.apiKey) })),
+  };
 }

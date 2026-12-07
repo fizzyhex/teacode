@@ -2,6 +2,7 @@ import type {
   DaemonEvent,
   LicensingPreference,
   Mention,
+  OpenAICompatEndpoint,
   ModelInfo,
   ModelTransport,
   ReasoningLevel,
@@ -16,6 +17,7 @@ import {
 } from "./agy-acp.ts";
 import { buildSyntheticLicensingModels } from "./licensing.ts";
 import { PermissionBroker } from "./native/permissions.ts";
+import { OpenAICompatDiscovery } from "./openai-compat.ts";
 import { PiAiProviderAdapter } from "./pi-provider.ts";
 import { buildSyntheticResearcherModels } from "./researcher.ts";
 import type { ModelProviderAdapter, SteerRequest, StreamChunk, StreamRequest } from "./types.ts";
@@ -27,6 +29,13 @@ export interface ModelRegistryOptions {
   piAdapter?: PiAiProviderAdapter;
   customAdapters?: Map<string, ModelProviderAdapter>;
   providers?: ProviderManager;
+  /**
+   * OpenAI-compatible servers (Ollama, vLLM, LM Studio, llama.cpp on their default
+   * local ports, plus settings.json `endpoints`), registered on the pi-ai adapter.
+   * Default: on when `enableAgyProbe` is and TEACODE_DISABLE_LOCAL_MODELS isn't "1".
+   * Null disables it.
+   */
+  openAICompat?: OpenAICompatDiscovery | null;
 }
 
 /** Transports where a vendor agent runs its own tool loop and context management. */
@@ -55,6 +64,7 @@ export class ModelRegistry {
   private readonly agyAdapter: AgyAcpProviderAdapter;
   private readonly customAdapters: Map<string, ModelProviderAdapter>;
   private readonly enableAgyProbe: boolean;
+  readonly openAICompat: OpenAICompatDiscovery | null;
   readonly permissions: PermissionBroker;
   readonly providers: ProviderManager | null;
   private readonly listeners = new Set<(event: DaemonEvent) => void>();
@@ -83,6 +93,12 @@ export class ModelRegistry {
     );
     this.customAdapters = opts.customAdapters ?? new Map();
     this.enableAgyProbe = opts.enableAgyProbe ?? true;
+    this.openAICompat =
+      opts.openAICompat !== undefined
+        ? opts.openAICompat
+        : this.enableAgyProbe && process.env.TEACODE_DISABLE_LOCAL_MODELS !== "1"
+          ? new OpenAICompatDiscovery(this.piAdapter.models)
+          : null;
     this.permissions = new PermissionBroker();
     const native =
       (opts.enableNativeProviders ?? this.enableAgyProbe) && process.env.TEACODE_DISABLE_NATIVE_PROVIDERS !== "1";
@@ -113,6 +129,8 @@ export class ModelRegistry {
 
   /** Concrete (pi-ai + AGY) models from the last detection. */
   private concrete: ModelInfo[] = [];
+  /** detect() has run at least once (so endpoint changes re-probe at once). */
+  private detectedOnce = false;
 
   getLicensingPref(): LicensingPreference | null {
     return this.licensingPref;
@@ -165,10 +183,12 @@ export class ModelRegistry {
 
     const found: ModelInfo[] = [];
 
-    // 1. Auto-detect all configured pi-ai models
+    // 1. Auto-detect all configured pi-ai models, including reachable
+    //    OpenAI-compatible servers (registered as pi-ai providers first).
+    await this.openAICompat?.refresh().catch(() => []);
     try {
       const piModels = await this.piAdapter.detectAvailableModels();
-      found.push(...piModels);
+      found.push(...piModels.map((m) => this.openAICompat?.decorate(m) ?? m));
     } catch {
       // Continue even if pi-ai discovery fails
     }
@@ -211,12 +231,44 @@ export class ModelRegistry {
     }
 
     this.concrete = found;
+    this.detectedOnce = true;
     // Wait briefly for native probes; slow ones report "checking" and update later via models.updated.
     let timer: ReturnType<typeof setTimeout> | undefined;
     await Promise.race([nativeReady, new Promise((r) => (timer = setTimeout(r, FIRST_DETECT_WAIT_MS)))]);
     clearTimeout(timer);
     this.rebuild();
     return this.all;
+  }
+
+  /**
+   * Use these owner-defined OpenAI-compatible endpoints (settings.json). Once
+   * models were detected, re-probes the servers and emits `models.updated`.
+   */
+  async setOpenAICompatEndpoints(endpoints: readonly OpenAICompatEndpoint[]): Promise<void> {
+    if (!this.openAICompat) return;
+    this.openAICompat.setEndpoints(endpoints);
+    if (!this.detectedOnce) return;
+    await this.refreshOpenAICompat();
+  }
+
+  /** Re-probe OpenAI-compatible servers and swap their rows, leaving every other model as it is. */
+  async refreshOpenAICompat(): Promise<void> {
+    const compat = this.openAICompat;
+    if (!compat) return;
+    const before = new Set(compat.providerIds());
+    await compat.refresh().catch(() => []);
+    const after = new Set(compat.providerIds());
+    let rows: ModelInfo[] = [];
+    try {
+      rows = (await this.piAdapter.detectAvailableModels())
+        .filter((m) => after.has(m.provider))
+        .map((m) => compat.decorate(m));
+    } catch {
+      // Keep the rest of the catalog even if pi-ai listing fails.
+    }
+    this.concrete = [...this.concrete.filter((m) => !before.has(m.provider) && !after.has(m.provider)), ...rows];
+    this.rebuild();
+    this.emit({ type: "models.updated", models: this.all });
   }
 
   /** Models that can take a turn right now (no setup placeholders). */

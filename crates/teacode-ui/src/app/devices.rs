@@ -60,6 +60,7 @@ fn device_icon(kind: ClientKind) -> Icon {
         ClientKind::Desktop => Icon::Desktop,
         ClientKind::Browser => Icon::Globe,
         ClientKind::Cli => Icon::Terminal,
+        ClientKind::Daemon => Icon::Link,
     }
 }
 

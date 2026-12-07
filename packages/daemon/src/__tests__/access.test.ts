@@ -149,7 +149,7 @@ describe("connection auth", () => {
       { token: server.access.getOwnerToken(), client: { name: "Desk", kind: "desktop", capabilities: [] } },
     );
     expect(res.principal).toMatchObject({ id: "owner", kind: "owner" });
-    expect(res.protocolVersion).toBe(1);
+    expect(res.protocolVersion).toBe(2);
     expect(typeof res.host).toBe("string");
     expect(await c.call<unknown[]>("session.list")).toEqual([]);
     expect(
@@ -220,9 +220,13 @@ describe("Host and Origin checks", () => {
     expect(res.status).toBe(403);
   });
 
-  test("/health stays open and says nothing else", async () => {
+  test("/health stays open and says only who this daemon is", async () => {
     const res = await fetch(`${httpBase}/health`, { headers: { origin: "https://evil.example" } });
-    expect(await res.json()).toEqual({ ok: true, service: "teacode-daemon" });
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(Object.keys(body).sort()).toEqual(
+      ["arch", "capabilities", "deviceId", "deviceName", "ok", "os", "protocol", "service", "teacode", "version"].sort(),
+    );
+    expect(body).toMatchObject({ ok: true, service: "teacode-daemon", teacode: true, protocol: 2 });
   });
 });
 

@@ -1591,6 +1591,8 @@ mod tests {
             usage_limits: None,
             placeholder: false,
             description: None,
+            device: None,
+            runs_on: None,
         }];
         assert_eq!(
             active_mention_query_for_models("@sonnet low", 11, &models, None),

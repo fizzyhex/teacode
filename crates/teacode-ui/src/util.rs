@@ -805,6 +805,8 @@ mod tests {
             usage_limits: None,
             placeholder: false,
             description: None,
+            device: None,
+            runs_on: None,
         }
     }
 
