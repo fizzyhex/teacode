@@ -141,4 +141,55 @@ describe("ShellManager", () => {
     expect(manager.isRunning(r2.terminalId)).toBe(false);
     manager.killAll();
   });
+
+  // Regression: on Windows, `bash -c <script>` cut multi-line scripts at ~8 KB (MSYS runtime)
+  // and failed past ~32 KB (ENAMETOOLONG), so large heredoc writes silently lost their tail.
+  for (const kb of [18, 48]) {
+    test(`a ${kb} KB heredoc reaches the file intact`, async () => {
+      const meta = await store.createSession({ cwd: root });
+      const manager = new ShellManager(store);
+      const line = `${"x".repeat(70)} $HOME \`not run\` \\n\n`;
+      const body = line.repeat(Math.ceil((kb * 1024) / line.length));
+
+      const res = await manager.runShell({
+        sessionId: meta.id,
+        command: `cat > big.txt <<'EOF'\n${body}EOF\nwc -c < big.txt`,
+        yieldSeconds: 30,
+        title: "Write a large heredoc",
+        cwd: root,
+      });
+
+      expect(res.tool.status).toBe("completed");
+      expect(await readFile(join(root, "big.txt"), "utf8")).toBe(body);
+      manager.killAll();
+    });
+  }
+
+  test("a script that ends inside an unclosed heredoc is reported as failed", async () => {
+    const meta = await store.createSession({ cwd: root });
+    const manager = new ShellManager(store);
+
+    const res = await manager.runShell({
+      sessionId: meta.id,
+      command: "cat > partial.txt <<'EOF'\nfirst line\nsecond line",
+      yieldSeconds: 10,
+      title: "Unclosed heredoc",
+      cwd: root,
+    });
+
+    expect(res.tool.status).toBe("failed");
+    expect(res.outputForAgent).toContain("before a heredoc or quote was closed");
+    manager.killAll();
+  });
+
+  test("leaves no script files behind", async () => {
+    const meta = await store.createSession({ cwd: root });
+    const manager = new ShellManager(store);
+    const res = await manager.runShell({ sessionId: meta.id, command: "echo hi", yieldSeconds: 10, title: "echo", cwd: root });
+    expect(res.tool.status).toBe("completed");
+    const { readdir } = await import("node:fs/promises");
+    const files = await readdir(join(root, "tmp", meta.id));
+    expect(files.filter((f) => f.endsWith(".sh"))).toEqual([]);
+    manager.killAll();
+  });
 });

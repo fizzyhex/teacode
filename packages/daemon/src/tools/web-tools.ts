@@ -35,6 +35,7 @@ async function runSubprocess(
   timeoutMs: number,
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   const proc = spawn(cmd, {
+    windowsHide: true,
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",

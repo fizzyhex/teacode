@@ -375,6 +375,7 @@ export class AgyAcpClient {
         stdin: "pipe",
         stdout: "pipe",
         stderr: "pipe",
+        windowsHide: true,
       },
     );
 

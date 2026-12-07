@@ -1,6 +1,6 @@
 import { spawn, type Subprocess } from "bun";
-import { existsSync } from "node:fs";
-import { appendFile, mkdir, readdir, readFile } from "node:fs/promises";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFile, mkdir, readdir, readFile, rm } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { AgentRole, ToolRunInfo } from "@teacode/protocol";
@@ -14,11 +14,13 @@ export const MAX_INLINE_TOOL_OUTPUT = 2048;
 export interface ResolvedShell {
   binary: string;
   argsPrefix: string[];
+  /** How a script file is run (see scriptArgv). */
+  kind: "bash" | "wsl" | "cmd" | "powershell";
 }
 
 export function resolveBashExecutable(): ResolvedShell {
   if (process.env.TEACODE_BASH && existsSync(process.env.TEACODE_BASH)) {
-    return { binary: process.env.TEACODE_BASH, argsPrefix: ["-c"] };
+    return { binary: process.env.TEACODE_BASH, argsPrefix: ["-c"], kind: "bash" };
   }
 
   if (process.platform === "win32") {
@@ -29,54 +31,129 @@ export function resolveBashExecutable(): ResolvedShell {
     ];
     for (const c of candidates) {
       if (existsSync(c)) {
-        return { binary: c, argsPrefix: ["-c"] };
+        return { binary: c, argsPrefix: ["-c"], kind: "bash" };
       }
     }
     const foundBash = Bun.which("bash");
     if (foundBash) {
-      return { binary: foundBash, argsPrefix: ["-c"] };
+      return { binary: foundBash, argsPrefix: ["-c"], kind: "bash" };
     }
     const foundWsl = Bun.which("wsl");
     if (foundWsl) {
-      return { binary: foundWsl, argsPrefix: ["bash", "-c"] };
+      return { binary: foundWsl, argsPrefix: ["bash", "-c"], kind: "wsl" };
     }
-    return { binary: "cmd.exe", argsPrefix: ["/c"] };
+    return { binary: "cmd.exe", argsPrefix: ["/c"], kind: "cmd" };
   }
 
-  if (existsSync("/bin/bash")) return { binary: "/bin/bash", argsPrefix: ["-c"] };
+  if (existsSync("/bin/bash")) return { binary: "/bin/bash", argsPrefix: ["-c"], kind: "bash" };
   const whichBash = Bun.which("bash");
-  if (whichBash) return { binary: whichBash, argsPrefix: ["-c"] };
-  return { binary: "/bin/sh", argsPrefix: ["-c"] };
+  if (whichBash) return { binary: whichBash, argsPrefix: ["-c"], kind: "bash" };
+  return { binary: "/bin/sh", argsPrefix: ["-c"], kind: "bash" };
 }
 
 export function resolvePowerShellExecutable(): ResolvedShell {
   if (process.env.TEACODE_POWERSHELL && existsSync(process.env.TEACODE_POWERSHELL)) {
-    return { binary: process.env.TEACODE_POWERSHELL, argsPrefix: ["-NoProfile", "-Command"] };
+    return { binary: process.env.TEACODE_POWERSHELL, argsPrefix: ["-NoProfile", "-Command"], kind: "powershell" };
   }
 
   const foundPwsh = Bun.which("pwsh");
   if (foundPwsh) {
-    return { binary: foundPwsh, argsPrefix: ["-NoProfile", "-Command"] };
+    return { binary: foundPwsh, argsPrefix: ["-NoProfile", "-Command"], kind: "powershell" };
   }
 
   if (process.platform === "win32") {
     const foundPs = Bun.which("powershell");
     if (foundPs) {
-      return { binary: foundPs, argsPrefix: ["-NoProfile", "-Command"] };
+      return { binary: foundPs, argsPrefix: ["-NoProfile", "-Command"], kind: "powershell" };
     }
     const winPs = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
     if (existsSync(winPs)) {
-      return { binary: winPs, argsPrefix: ["-NoProfile", "-Command"] };
+      return { binary: winPs, argsPrefix: ["-NoProfile", "-Command"], kind: "powershell" };
     }
   }
 
   return resolveBashExecutable();
 }
 
-function killProcessTree(proc: Subprocess<"pipe", "pipe", "pipe">): void {
+/**
+ * Writes `code` to a script file and returns the argv that runs it.
+ *
+ * Scripts are never passed as a `-c`/`-Command` argument: on Windows the MSYS
+ * runtime behind Git Bash corrupts long multi-line arguments (a heredoc is cut
+ * at ~8 KB and bash still exits 0), and any argument past ~32 KB makes the
+ * spawn fail with ENAMETOOLONG. A file has neither limit on any platform.
+ */
+export function writeScriptFile(dir: string, name: string, code: string, shell: ResolvedShell): { argv: string[]; path: string } {
+  mkdirSync(dir, { recursive: true });
+  const ext = shell.kind === "powershell" ? "ps1" : shell.kind === "cmd" ? "cmd" : "sh";
+  const path = join(dir, `${name}.${ext}`);
+  if (shell.kind === "powershell") {
+    // Windows PowerShell 5.1 reads BOM-less .ps1 files as ANSI.
+    writeFileSync(path, `\uFEFF${code}`, "utf8");
+  } else if (shell.kind === "cmd") {
+    writeFileSync(path, `@echo off\r\n${code.replace(/\r?\n/g, "\r\n")}\r\n`, "utf8");
+  } else {
+    writeFileSync(path, code.endsWith("\n") ? code : `${code}\n`, "utf8");
+  }
+  return { argv: scriptArgv(shell, path), path };
+}
+
+function scriptArgv(shell: ResolvedShell, path: string): string[] {
+  const fwd = path.replace(/\\/g, "/");
+  switch (shell.kind) {
+    case "powershell":
+      return [shell.binary, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path];
+    case "cmd":
+      return [shell.binary, "/d", "/c", path];
+    case "wsl": {
+      const m = /^([a-zA-Z]):\/(.*)$/.exec(fwd);
+      return [shell.binary, "bash", m ? `/mnt/${m[1]!.toLowerCase()}/${m[2]}` : fwd];
+    }
+    default:
+      return [shell.binary, fwd];
+  }
+}
+
+/** Bash's sign that a script ended before its own end: the heredoc or quote was never closed. */
+const TRUNCATED_SCRIPT_RE =
+  /here-document at line \d+ delimited by end-of-file|unexpected EOF while looking for matching|syntax error: unexpected end of file/;
+
+export function truncatedScriptNote(output: string): string | null {
+  if (!TRUNCATED_SCRIPT_RE.test(output)) return null;
+  return (
+    "[teacode] The shell reached the end of the script before a heredoc or quote was closed, " +
+    "so part of the command did not run as written (any file it wrote may be incomplete). " +
+    "Marked as failed. Check the files this command wrote and redo the step."
+  );
+}
+
+/**
+ * Processes forked by MSYS/Git Bash are not Windows children of bash.exe, so
+ * `taskkill /T` misses them (e.g. the dev server in `cd app && npm run dev`)
+ * and they keep the output pipes open. Kill them through MSYS: map the Windows
+ * PID to its MSYS process group and kill the whole group. A no-op for PIDs that
+ * are not MSYS processes.
+ */
+const MSYS_GROUP_KILL =
+  'pg=$(ps | awk -v w="$1" \'$4==w{print $3; exit}\'); [ -n "$pg" ] && kill -9 -- "-$pg"';
+
+function killProcessTree(proc: Subprocess<"pipe", "pipe", "pipe">, msysBash?: string): void {
   if (process.platform === "win32" && typeof proc.pid === "number" && proc.pid > 0) {
+    if (msysBash) {
+      try {
+        Bun.spawnSync([msysBash, "-c", MSYS_GROUP_KILL, "_", String(proc.pid)], {
+          windowsHide: true,
+          stdin: "ignore",
+          stdout: "ignore",
+          stderr: "ignore",
+        });
+      } catch {
+        // Fall through to taskkill
+      }
+    }
     try {
       Bun.spawnSync(["taskkill", "/PID", String(proc.pid), "/T", "/F"], {
+        windowsHide: true,
         stdin: "ignore",
         stdout: "ignore",
         stderr: "ignore",
@@ -151,6 +228,11 @@ export class ShellManager {
     private readonly callbacks: ShellManagerCallbacks = {},
   ) {
     this.binDir = ensureTeacodeBinShims(join(this.store.paths.tmpRoot, "bin"));
+  }
+
+  /** The MSYS bash used to kill forked children on Windows (see killProcessTree). */
+  private msysBash(): string | undefined {
+    return process.platform === "win32" && this.shell.kind === "bash" ? this.shell.binary : undefined;
   }
 
   setDaemonHttpUrl(url: string, token?: string): void {
@@ -271,18 +353,34 @@ export class ShellManager {
 
     const responseSnapshot = await this.snapshotResponseFiles(opts.sessionId, opts.subagentId);
 
-    const proc = spawn([this.shell.binary, ...this.shell.argsPrefix, opts.command], {
-      cwd: resolveCwd(opts.cwd),
-      stdin: "pipe",
-      stdout: "pipe",
-      stderr: "pipe",
-      env: this.buildChildEnv({
-        TEACODE_SESSION_ID: opts.sessionId,
-        TEACODE_SUBAGENT_ID: opts.subagentId,
-        TEACODE_PARENT_TOOL_ID: id,
-        TEACODE_AGENT_ROLE: opts.agentRole === "researcher" ? "researcher" : undefined,
-      }),
-    });
+    let proc: Subprocess<"pipe", "pipe", "pipe">;
+    let scriptPath: string | undefined;
+    try {
+      const script = writeScriptFile(tmpDir, id, opts.command, this.shell);
+      scriptPath = script.path;
+      proc = spawn(script.argv, {
+        cwd: resolveCwd(opts.cwd),
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+        windowsHide: true,
+        env: this.buildChildEnv({
+          TEACODE_SESSION_ID: opts.sessionId,
+          TEACODE_SUBAGENT_ID: opts.subagentId,
+          TEACODE_PARENT_TOOL_ID: id,
+          TEACODE_AGENT_ROLE: opts.agentRole === "researcher" ? "researcher" : undefined,
+        }),
+      });
+    } catch (err) {
+      // Never leave the call "running": record the failure and hand the error to the agent.
+      if (scriptPath) void rm(scriptPath, { force: true }).catch(() => {});
+      const message = `[teacode] Could not start the shell: ${err instanceof Error ? err.message : String(err)}`;
+      await appendFile(logPath, `${message}\n`, "utf8").catch(() => {});
+      const failed: ToolRunInfo = { ...info, status: "failed", exitCode: -1, finishedAt: new Date().toISOString() };
+      await this.store.appendLog(opts.sessionId, { type: "tool_state", tool: failed }, opts.subagentId);
+      this.callbacks.onFinished?.(opts.sessionId, failed, message, logDisplayPath, false, opts.subagentId);
+      return { tool: failed, backgrounded: false, outputForAgent: `[exit -1]\n${message}`, logDisplayPath };
+    }
 
     const entry: ActiveProcess = {
       id,
@@ -323,9 +421,15 @@ export class ShellManager {
     const exitPromise = proc.exited.then(async (exitCode) => {
       await pumpsDone;
       this.active.delete(id);
+      if (scriptPath) await rm(scriptPath, { force: true }).catch(() => {});
+      const truncatedNote = truncatedScriptNote(entry.outputBuffer);
+      if (truncatedNote) {
+        entry.outputBuffer += `\n${truncatedNote}\n`;
+        await appendFile(logPath, `\n${truncatedNote}\n`, "utf8").catch(() => {});
+      }
       const finished: ToolRunInfo = {
         ...entry.info,
-        status: exitCode === 0 ? "completed" : "failed",
+        status: exitCode === 0 && !truncatedNote ? "completed" : "failed",
         exitCode,
         finishedAt: new Date().toISOString(),
       };
@@ -478,6 +582,7 @@ export class ShellManager {
     const terminalId = `term-${randomUUID().slice(0, 8)}`;
     const proc = spawn([this.shell.binary], {
       cwd: resolveCwd(opts.cwd),
+      windowsHide: true,
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
@@ -563,15 +668,30 @@ export class ShellManager {
     const promptPrefix = opts.shell === "powershell" ? "PS>" : "$";
     const header = `${canReuse ? "\n" : ""}${promptPrefix} ${opts.code.trimEnd()}\n`;
 
-    const proc = spawn([resolved.binary, ...resolved.argsPrefix, opts.code], {
-      cwd: resolveCwd(opts.cwd),
-      stdin: "pipe",
-      stdout: "pipe",
-      stderr: "pipe",
-      env: this.buildChildEnv({
-        TEACODE_SESSION_ID: opts.sessionId,
-      }),
-    });
+    let proc: Subprocess<"pipe", "pipe", "pipe">;
+    let scriptPath: string | undefined;
+    try {
+      const script = writeScriptFile(getSessionTmpDir(this.store.paths, opts.sessionId), runId, opts.code, resolved);
+      scriptPath = script.path;
+      proc = spawn(script.argv, {
+        cwd: resolveCwd(opts.cwd),
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+        windowsHide: true,
+        env: this.buildChildEnv({
+          TEACODE_SESSION_ID: opts.sessionId,
+        }),
+      });
+    } catch (err) {
+      if (scriptPath) void rm(scriptPath, { force: true }).catch(() => {});
+      const message = `[teacode] Could not start the shell: ${err instanceof Error ? err.message : String(err)}\n`;
+      queueMicrotask(() => {
+        opts.onData(terminalId, message);
+        opts.onExit(terminalId, -1, runId);
+      });
+      return { terminalId, runId, reused: canReuse, title, bufferedOutput: header + message };
+    }
 
     const entry: ActiveProcess = {
       id: terminalId,
@@ -615,6 +735,7 @@ export class ShellManager {
     const pumpsDone = Promise.all([pump(proc.stdout), pump(proc.stderr)]);
     proc.exited.then(async (code) => {
       await pumpsDone.catch(() => {});
+      if (scriptPath) void rm(scriptPath, { force: true }).catch(() => {});
       if (this.active.get(terminalId)?.runId === runId) {
         this.active.delete(terminalId);
       }
@@ -650,14 +771,14 @@ export class ShellManager {
   killProcess(id: string): boolean {
     const entry = this.active.get(id);
     if (!entry) return false;
-    killProcessTree(entry.proc);
+    killProcessTree(entry.proc, this.msysBash());
     this.active.delete(id);
     return true;
   }
 
   killAll(): void {
     for (const entry of this.active.values()) {
-      killProcessTree(entry.proc);
+      killProcessTree(entry.proc, this.msysBash());
     }
     this.active.clear();
   }

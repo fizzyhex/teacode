@@ -60,6 +60,7 @@ async function git(cwd: string, args: string[]): Promise<RunResult> {
       stdout: "pipe",
       stderr: "pipe",
       stdin: "ignore",
+      windowsHide: true,
       env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
     });
     const [stdout, stderr, code] = await Promise.all([
