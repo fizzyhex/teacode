@@ -7,6 +7,7 @@ import type { SessionEngine } from "../engine/session-engine.ts";
 import { onScheduledMessageFired } from "./hooks.ts";
 import {
   encryptPayload,
+  utf8,
   generateVapidKeys,
   validSubscriptionKeys,
   vapidAuthorization,
@@ -242,7 +243,7 @@ export class PushService {
   private async deliver(sub: StoredSubscription, payload: PushPayload, kind: PushKind): Promise<void> {
     const data = this.load();
     try {
-      const body = encryptPayload(Buffer.from(JSON.stringify(payload)), sub.keys);
+      const body = encryptPayload(utf8(JSON.stringify(payload)), sub.keys);
       const res = await (this.opts.fetch ?? fetch)(sub.endpoint, {
         method: "POST",
         headers: {
@@ -252,7 +253,7 @@ export class PushService {
           "Content-Encoding": "aes128gcm",
           "Content-Type": "application/octet-stream",
         },
-        body: new Uint8Array(body),
+        body,
         redirect: "manual",
         signal: AbortSignal.timeout(15_000),
       });
