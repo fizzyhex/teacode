@@ -1,0 +1,634 @@
+import { batch, computed, signal } from "@preact/signals";
+import { detectClientKind } from "../lib/format.ts";
+import { clearMediaCache } from "../lib/media.ts";
+import type {
+  AccessLevel,
+  AuthHelloResult,
+  DaemonEvent,
+  MediaAttachmentInput,
+  ModelInfo,
+  PermissionRequest,
+  Principal,
+  ScheduleState,
+  ScheduleTrigger,
+  SessionDetail,
+  SessionSummary,
+} from "../lib/protocol.ts";
+import {
+  disableWebPush,
+  enableWebPush,
+  getPushSupportState,
+  type PushSupportState,
+} from "../lib/push.ts";
+import {
+  clearHash,
+  formatSessionHash,
+  navigateToHash,
+  parseHashRoute,
+  type HashRoute,
+} from "../lib/routing.ts";
+import { DaemonRpcClient, RpcError, type ConnectionStatus } from "../lib/rpc.ts";
+import {
+  clearStoredAuth,
+  loadGuestName,
+  loadStoredAuth,
+  saveGuestName,
+  saveStoredAuth,
+  type StoredAuth,
+} from "../lib/storage.ts";
+import { applyDaemonEvent, turnKey, type StreamingThinking } from "./reducer.ts";
+
+// ---------------------------------------------------------------------------
+// Core signals
+// ---------------------------------------------------------------------------
+
+export const route = signal<HashRoute>(
+  typeof window !== "undefined" ? parseHashRoute(window.location.hash) : { kind: "home" },
+);
+export const connectionStatus = signal<ConnectionStatus>("disconnected");
+export const storedAuth = signal<StoredAuth | null>(null);
+export const principal = signal<Principal | null>(null);
+export const hostName = signal<string>("");
+export const authError = signal<string | null>(null);
+export const revokedReason = signal<string | null>(null);
+
+export const sessions = signal<SessionSummary[]>([]);
+export const sessionsLoading = signal<boolean>(false);
+export const activeSession = signal<SessionDetail | null>(null);
+export const sessionLoading = signal<boolean>(false);
+export const activeSubagentId = signal<string | null>(null);
+
+export const models = signal<ModelInfo[]>([]);
+export const permissions = signal<PermissionRequest[]>([]);
+export const thinkingByKey = signal<Record<string, StreamingThinking>>({});
+export const toolOutputs = signal<Record<string, string>>({});
+
+export const pushState = signal<PushSupportState>("unsupported");
+export const pushBusy = signal<boolean>(false);
+export const toastMessage = signal<string | null>(null);
+
+let toastTimer: ReturnType<typeof setTimeout> | null = null;
+let subscribedSessionId: string | null = null;
+
+export function showToast(msg: string): void {
+  toastMessage.value = msg;
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    toastMessage.value = null;
+    toastTimer = null;
+  }, 4000);
+}
+
+// ---------------------------------------------------------------------------
+// Derived access helpers
+// ---------------------------------------------------------------------------
+
+export const isOwner = computed(() => principal.value?.kind === "owner");
+export const accessLevel = computed<AccessLevel | "owner" | null>(() => {
+  const p = principal.value;
+  if (!p) return null;
+  if (p.kind === "owner") return "owner";
+  return p.level ?? "view";
+});
+
+export const canChat = computed(() => {
+  const lvl = accessLevel.value;
+  return lvl === "owner" || lvl === "chat" || lvl === "drive";
+});
+
+export const canDrive = computed(() => {
+  const lvl = accessLevel.value;
+  return lvl === "owner" || lvl === "drive";
+});
+
+export const currentSchedule = computed<ScheduleState | null>(() => {
+  const s = activeSession.value;
+  if (!s) return null;
+  const subId = activeSubagentId.value ?? undefined;
+  return s.schedules.find((st) => (st.subagentId ?? undefined) === subId) ?? null;
+});
+
+export const currentThinking = computed<StreamingThinking | null>(() => {
+  const s = activeSession.value;
+  if (!s) return null;
+  const key = turnKey(s.id, activeSubagentId.value ?? undefined);
+  return thinkingByKey.value[key] ?? null;
+});
+
+export const isCurrentTurnActive = computed<boolean>(() => {
+  const s = activeSession.value;
+  if (!s) return false;
+  const subId = activeSubagentId.value;
+  if (subId) {
+    const sub = s.subagents.find((x) => x.id === subId);
+    return sub?.status === "running" || Boolean(currentThinking.value);
+  }
+  return Boolean(s.activeTurn || currentThinking.value);
+});
+
+export const currentPermissions = computed<PermissionRequest[]>(() => {
+  const s = activeSession.value;
+  if (!s || !canDrive.value) return [];
+  return permissions.value.filter((p) => p.sessionId === s.id);
+});
+
+export function isAuthorOf(authorId?: string): boolean {
+  const p = principal.value;
+  if (!p || !authorId) return false;
+  return p.id === authorId;
+}
+
+// ---------------------------------------------------------------------------
+// RPC client instance
+// ---------------------------------------------------------------------------
+
+export const rpc = new DaemonRpcClient({
+  onStatusChange(status) {
+    connectionStatus.value = status;
+  },
+  onAuthenticated(hello: AuthHelloResult) {
+    batch(() => {
+      principal.value = hello.principal;
+      hostName.value = hello.host;
+      authError.value = null;
+      revokedReason.value = null;
+    });
+    void onAfterAuthenticated(hello);
+  },
+  onEvent(event: DaemonEvent) {
+    handleDaemonEvent(event);
+  },
+  onAuthFailure(reason: string) {
+    batch(() => {
+      authError.value = reason;
+      principal.value = null;
+    });
+  },
+});
+
+async function onAfterAuthenticated(hello: AuthHelloResult): Promise<void> {
+  void refreshPushState();
+
+  // Fetch models list for usageReset agent picker
+  rpc
+    .call<ModelInfo[]>("models.list", {})
+    .then((list) => {
+      if (Array.isArray(list)) models.value = list;
+    })
+    .catch(() => {
+      // Non-fatal
+    });
+
+  if (hello.principal.kind === "guest" && hello.principal.sessionId) {
+    const targetId = hello.principal.sessionId;
+    if (route.value.kind !== "session" || route.value.sessionId !== targetId) {
+      navigateToHash(formatSessionHash(targetId), true);
+      route.value = { kind: "session", sessionId: targetId };
+    }
+    await openSession(targetId);
+    return;
+  }
+
+  // Owner: load sessions list and open routed session if any
+  await loadSessions();
+  const r = route.value;
+  if (r.kind === "session") {
+    await openSession(r.sessionId);
+  }
+}
+
+function handleDaemonEvent(event: DaemonEvent): void {
+  if (event.type === "access.revoked") {
+    const msg =
+      event.reason === "device_revoked"
+        ? "This device was removed by the owner."
+        : event.reason === "invite_expired"
+          ? "This invite link has expired."
+          : "This invite link was revoked by the owner.";
+    clearStoredAuth();
+    clearMediaCache();
+    batch(() => {
+      storedAuth.value = null;
+      principal.value = null;
+      activeSession.value = null;
+      sessions.value = [];
+      permissions.value = [];
+      revokedReason.value = msg;
+    });
+    return;
+  }
+
+  if (event.type === "access.changed") {
+    principal.value = event.principal;
+    const lvl = event.principal.level;
+    if (lvl) {
+      showToast(`Access level changed to ${lvl}`);
+    }
+    return;
+  }
+
+  if (event.type === "models.updated") {
+    models.value = event.models;
+    return;
+  }
+
+  const next = applyDaemonEvent(
+    {
+      session: activeSession.value,
+      sessions: sessions.value,
+      permissions: permissions.value,
+      thinkingByKey: thinkingByKey.value,
+      toolOutputs: toolOutputs.value,
+    },
+    event,
+  );
+
+  batch(() => {
+    activeSession.value = next.session;
+    sessions.value = next.sessions;
+    permissions.value = next.permissions;
+    thinkingByKey.value = next.thinkingByKey;
+    toolOutputs.value = next.toolOutputs;
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle & actions
+// ---------------------------------------------------------------------------
+
+export function initStore(): void {
+  const initialRoute = parseHashRoute(window.location.hash);
+  route.value = initialRoute;
+
+  const saved = loadStoredAuth();
+  storedAuth.value = saved;
+
+  window.addEventListener("hashchange", () => {
+    const nextRoute = parseHashRoute(window.location.hash);
+    route.value = nextRoute;
+    handleRouteChange(nextRoute);
+  });
+
+  if (initialRoute.kind === "pair") {
+    // Pairing view handles auth.pair
+    return;
+  }
+
+  if (initialRoute.kind === "invite") {
+    // If we already saved this exact invite token and a guest name, connect straight away.
+    if (saved && saved.mode === "guest" && saved.token === initialRoute.token) {
+      rpc.connectWithToken(saved.token, saved.name, saved.kind);
+      return;
+    }
+    const existingName = loadGuestName();
+    if (existingName && saved && saved.token === initialRoute.token) {
+      rpc.connectWithToken(saved.token, existingName, detectClientKind());
+      return;
+    }
+    // Otherwise InviteView asks for the guest's display name once.
+    return;
+  }
+
+  if (saved) {
+    rpc.connectWithToken(saved.token, saved.name, saved.kind);
+  }
+}
+
+function handleRouteChange(nextRoute: HashRoute): void {
+  if (!principal.value) return;
+  if (nextRoute.kind === "session") {
+    if (activeSession.value?.id !== nextRoute.sessionId) {
+      void openSession(nextRoute.sessionId);
+    }
+  } else if (nextRoute.kind === "home" && principal.value.kind === "owner") {
+    closeActiveSession();
+    void loadSessions();
+  }
+}
+
+export async function completePairing(code: string, deviceName: string): Promise<void> {
+  const kind = detectClientKind();
+  const cleanCode = code.trim();
+  const cleanName = deviceName.trim();
+  if (!cleanCode) throw new Error("Enter the pairing code shown on your desktop.");
+  if (!cleanName) throw new Error("Enter a name for this device.");
+
+  authError.value = null;
+  revokedReason.value = null;
+
+  const { token, deviceId } = await rpc.pairWithCode(cleanCode, cleanName, kind);
+  const auth: StoredAuth = {
+    token,
+    deviceId,
+    name: cleanName,
+    kind,
+    mode: "owner",
+  };
+  saveStoredAuth(auth);
+  storedAuth.value = auth;
+  clearHash();
+  route.value = { kind: "home" };
+  rpc.connectWithToken(auth.token, auth.name, auth.kind);
+}
+
+export function completeGuestInvite(token: string, displayName: string): void {
+  const cleanName = displayName.trim();
+  if (!cleanName) {
+    authError.value = "Enter your name to join the session.";
+    return;
+  }
+  const kind = detectClientKind();
+  saveGuestName(cleanName);
+  const auth: StoredAuth = {
+    token: token.trim(),
+    name: cleanName,
+    kind,
+    mode: "guest",
+  };
+  saveStoredAuth(auth);
+  storedAuth.value = auth;
+  authError.value = null;
+  revokedReason.value = null;
+  rpc.connectWithToken(auth.token, auth.name, auth.kind);
+}
+
+export function signOut(): void {
+  rpc.disconnect();
+  clearStoredAuth();
+  clearMediaCache();
+  subscribedSessionId = null;
+  batch(() => {
+    storedAuth.value = null;
+    principal.value = null;
+    hostName.value = "";
+    activeSession.value = null;
+    activeSubagentId.value = null;
+    sessions.value = [];
+    permissions.value = [];
+    thinkingByKey.value = {};
+    toolOutputs.value = {};
+    authError.value = null;
+    revokedReason.value = null;
+  });
+  clearHash();
+  route.value = { kind: "home" };
+}
+
+export async function loadSessions(query?: string): Promise<void> {
+  sessionsLoading.value = true;
+  try {
+    const list = await rpc.call<SessionSummary[]>(
+      "session.list",
+      query ? { query } : {},
+    );
+    sessions.value = Array.isArray(list) ? list : [];
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : "Could not load sessions.");
+  } finally {
+    sessionsLoading.value = false;
+  }
+}
+
+export async function createSession(title?: string): Promise<void> {
+  try {
+    const created = await rpc.call<SessionSummary>("session.create", title ? { title } : {});
+    if (created?.id) {
+      navigateToHash(formatSessionHash(created.id));
+    }
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : "Could not create session.");
+  }
+}
+
+export async function openSession(sessionId: string): Promise<void> {
+  if (subscribedSessionId && subscribedSessionId !== sessionId) {
+    rpc.call("session.unsubscribe", { id: subscribedSessionId }).catch(() => {});
+    subscribedSessionId = null;
+  }
+
+  sessionLoading.value = true;
+  activeSubagentId.value = null;
+  try {
+    const detail = await rpc.call<SessionDetail>("session.get", { id: sessionId });
+    activeSession.value = detail;
+    await rpc.call("session.subscribe", { id: sessionId });
+    subscribedSessionId = sessionId;
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : "Could not open session.");
+  } finally {
+    sessionLoading.value = false;
+  }
+}
+
+export function closeActiveSession(): void {
+  if (subscribedSessionId) {
+    rpc.call("session.unsubscribe", { id: subscribedSessionId }).catch(() => {});
+    subscribedSessionId = null;
+  }
+  activeSession.value = null;
+  activeSubagentId.value = null;
+}
+
+export async function sendChatMessage(opts: {
+  text: string;
+  attachments?: MediaAttachmentInput[];
+  schedule?: ScheduleTrigger;
+}): Promise<void> {
+  const session = activeSession.value;
+  if (!session) return;
+
+  const params: Record<string, unknown> = {
+    sessionId: session.id,
+    text: opts.text,
+    mentions: [],
+  };
+  if (activeSubagentId.value) {
+    params.subagentId = activeSubagentId.value;
+  }
+  if (opts.attachments && opts.attachments.length > 0) {
+    params.attachments = opts.attachments;
+  }
+  if (opts.schedule) {
+    params.schedule = opts.schedule;
+  }
+
+  try {
+    await rpc.call("chat.send", params);
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : "Could not send message.");
+    throw err;
+  }
+}
+
+export async function stopCurrentTurn(): Promise<void> {
+  const session = activeSession.value;
+  if (!session) return;
+  try {
+    await rpc.call("chat.stop", {
+      sessionId: session.id,
+      ...(activeSubagentId.value ? { subagentId: activeSubagentId.value } : {}),
+    });
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : "Could not stop turn.");
+  }
+}
+
+export async function sendUnreadNow(messageId: string): Promise<void> {
+  const session = activeSession.value;
+  if (!session) return;
+  try {
+    await rpc.call("message.sendNow", {
+      sessionId: session.id,
+      ...(activeSubagentId.value ? { subagentId: activeSubagentId.value } : {}),
+      messageId,
+    });
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : "Could not send message now.");
+  }
+}
+
+export async function editUnreadMessage(messageId: string, text: string): Promise<void> {
+  const session = activeSession.value;
+  if (!session) return;
+  try {
+    await rpc.call("message.edit", {
+      sessionId: session.id,
+      ...(activeSubagentId.value ? { subagentId: activeSubagentId.value } : {}),
+      messageId,
+      text,
+    });
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : "Could not edit message.");
+  }
+}
+
+export async function retractUnreadMessage(messageId: string): Promise<void> {
+  const session = activeSession.value;
+  if (!session) return;
+  try {
+    await rpc.call("message.retract", {
+      sessionId: session.id,
+      ...(activeSubagentId.value ? { subagentId: activeSubagentId.value } : {}),
+      messageId,
+    });
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : "Could not retract message.");
+  }
+}
+
+export async function scheduleSendNow(itemId: string): Promise<void> {
+  const session = activeSession.value;
+  if (!session) return;
+  try {
+    await rpc.call("schedule.sendNow", {
+      sessionId: session.id,
+      ...(activeSubagentId.value ? { subagentId: activeSubagentId.value } : {}),
+      itemId,
+    });
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : "Could not send scheduled message.");
+  }
+}
+
+export async function scheduleRemove(itemId: string): Promise<void> {
+  const session = activeSession.value;
+  if (!session) return;
+  try {
+    await rpc.call("schedule.remove", {
+      sessionId: session.id,
+      ...(activeSubagentId.value ? { subagentId: activeSubagentId.value } : {}),
+      itemId,
+    });
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : "Could not remove scheduled message.");
+  }
+}
+
+export async function scheduleMove(itemId: string, index: number): Promise<void> {
+  const session = activeSession.value;
+  if (!session) return;
+  try {
+    await rpc.call("schedule.move", {
+      sessionId: session.id,
+      ...(activeSubagentId.value ? { subagentId: activeSubagentId.value } : {}),
+      itemId,
+      index,
+    });
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : "Could not reorder scheduled message.");
+  }
+}
+
+export async function scheduleUpdate(
+  itemId: string,
+  patch: { text?: string; trigger?: ScheduleTrigger },
+): Promise<void> {
+  const session = activeSession.value;
+  if (!session) return;
+  try {
+    await rpc.call("schedule.update", {
+      sessionId: session.id,
+      ...(activeSubagentId.value ? { subagentId: activeSubagentId.value } : {}),
+      itemId,
+      ...patch,
+    });
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : "Could not update scheduled message.");
+  }
+}
+
+export async function scheduleResume(): Promise<void> {
+  const session = activeSession.value;
+  if (!session) return;
+  try {
+    await rpc.call("schedule.resume", {
+      sessionId: session.id,
+      ...(activeSubagentId.value ? { subagentId: activeSubagentId.value } : {}),
+    });
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : "Could not resume scheduled messages.");
+  }
+}
+
+export async function respondToPermission(
+  requestId: string,
+  optionId: string | null,
+): Promise<void> {
+  try {
+    await rpc.call("permission.respond", { requestId, optionId });
+    permissions.value = permissions.value.filter((p) => p.requestId !== requestId);
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : "Could not send response.");
+  }
+}
+
+export async function refreshPushState(): Promise<void> {
+  pushState.value = await getPushSupportState();
+}
+
+export async function toggleNotifications(): Promise<void> {
+  if (pushBusy.value) return;
+  pushBusy.value = true;
+  try {
+    if (pushState.value === "enabled") {
+      pushState.value = await disableWebPush(rpc);
+      showToast("Notifications disabled.");
+    } else {
+      const next = await enableWebPush(rpc);
+      pushState.value = next;
+      if (next === "enabled") {
+        showToast("Notifications enabled.");
+      } else if (next === "denied") {
+        showToast("Notifications are blocked in your browser settings.");
+      }
+    }
+  } catch (err) {
+    if (err instanceof RpcError && err.code === -32601) {
+      showToast("Push notifications are not enabled on this server.");
+    } else {
+      showToast(err instanceof Error ? err.message : "Could not update notifications.");
+    }
+  } finally {
+    pushBusy.value = false;
+  }
+}

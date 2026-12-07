@@ -1,0 +1,86 @@
+import { useEffect } from "preact/hooks";
+import { InviteView, PairView } from "./components/AuthViews.tsx";
+import { SessionView } from "./components/SessionView.tsx";
+import { SessionsList } from "./components/SessionsList.tsx";
+import {
+  activeSession,
+  connectionStatus,
+  initStore,
+  isOwner,
+  principal,
+  route,
+  storedAuth,
+  toastMessage,
+} from "./state/store.ts";
+
+export function App() {
+  useEffect(() => {
+    initStore();
+  }, []);
+
+  const r = route.value;
+  const p = principal.value;
+  const auth = storedAuth.value;
+  const status = connectionStatus.value;
+
+  const renderBody = () => {
+    if (r.kind === "pair") {
+      return <PairView initialCode={r.code} />;
+    }
+
+    if (r.kind === "invite" && (!p || auth?.token !== r.token)) {
+      if (auth && auth.mode === "guest" && auth.token === r.token && status === "connecting") {
+        return (
+          <div class="auth-screen">
+            <div class="empty-state">
+              <span class="shimmer-text">Connecting to session…</span>
+            </div>
+          </div>
+        );
+      }
+      return <InviteView token={r.token} />;
+    }
+
+    if (!p) {
+      if (auth && (status === "connecting" || status === "reconnecting")) {
+        return (
+          <div class="auth-screen">
+            <div class="empty-state">
+              <span class="shimmer-text">Connecting to TeaCode…</span>
+            </div>
+          </div>
+        );
+      }
+      return <PairView />;
+    }
+
+    // Guest: straight into their session
+    if (!isOwner.value) {
+      return (
+        <div class="shell shell-guest">
+          <SessionView />
+        </div>
+      );
+    }
+
+    // Owner: responsive split on desktop, single-pane navigation on phone
+    const hasOpenSession = r.kind === "session" || Boolean(activeSession.value);
+    return (
+      <div class={hasOpenSession ? "shell shell-owner shell-has-session" : "shell shell-owner"}>
+        <SessionsList compact />
+        <SessionView />
+      </div>
+    );
+  };
+
+  return (
+    <div class="app-root">
+      {renderBody()}
+      {toastMessage.value && (
+        <div class="toast" role="status" aria-live="polite">
+          {toastMessage.value}
+        </div>
+      )}
+    </div>
+  );
+}

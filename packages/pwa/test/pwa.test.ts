@@ -1,0 +1,272 @@
+import { describe, expect, test } from "bun:test";
+import { readdir, readFile } from "node:fs/promises";
+import path from "node:path";
+import { buildPwa } from "../build.ts";
+import { formatPairingCodeInput, formatScheduleTrigger, shortenCwd } from "../src/lib/format.ts";
+import { isSafeUrl, renderMarkdown } from "../src/lib/markdown.ts";
+import { extractMediaRelativePath } from "../src/lib/media.ts";
+import type { SessionDetail } from "../src/lib/protocol.ts";
+import { parseHashRoute } from "../src/lib/routing.ts";
+import { applyDaemonEvent, type SessionViewPatch } from "../src/state/reducer.ts";
+
+describe("buildPwa", () => {
+  test("builds CSP-safe dist assets with hashed JS/CSS, manifest, sw.js, icons, and no zod", async () => {
+    const distDir = await buildPwa();
+    expect(path.isAbsolute(distDir)).toBe(true);
+
+    const topEntries = await readdir(distDir);
+    expect(topEntries).toContain("index.html");
+    expect(topEntries).toContain("manifest.webmanifest");
+    expect(topEntries).toContain("sw.js");
+    expect(topEntries).toContain("assets");
+    expect(topEntries).toContain("icons");
+
+    const assets = await readdir(path.join(distDir, "assets"));
+    const jsFiles = assets.filter((f) => f.endsWith(".js"));
+    const cssFiles = assets.filter((f) => f.endsWith(".css"));
+    expect(jsFiles.length).toBeGreaterThanOrEqual(1);
+    expect(cssFiles.length).toBeGreaterThanOrEqual(1);
+
+    const html = await readFile(path.join(distDir, "index.html"), "utf8");
+    // No inline scripts or styles (strict CSP)
+    expect(html).not.toMatch(/<style[\s>]/i);
+    expect(html).not.toMatch(/\sstyle=/i);
+    expect(html).not.toMatch(/<script(?![^>]*\bsrc=)[^>]*>/i);
+    // No third-party CDN URLs
+    expect(html).not.toMatch(/https?:\/\//i);
+    // References hashed assets and manifest
+    expect(html).toContain(`/assets/${jsFiles[0]}`);
+    expect(html).toContain(`/assets/${cssFiles[0]}`);
+    expect(html).toContain("/manifest.webmanifest");
+
+    // Verify zod is not bundled into the JS output
+    const jsContent = await readFile(path.join(distDir, "assets", jsFiles[0]), "utf8");
+    expect(jsContent).not.toContain("ZodError");
+    expect(jsContent).not.toContain("invalid_type");
+
+    // Verify manifest
+    const manifest = JSON.parse(await readFile(path.join(distDir, "manifest.webmanifest"), "utf8"));
+    expect(manifest.name).toBe("TeaCode");
+    expect(manifest.background_color).toBe("#050505");
+    expect(Array.isArray(manifest.icons)).toBe(true);
+    expect(manifest.icons.length).toBeGreaterThanOrEqual(3);
+
+    // Verify service worker suppresses when focused and handles notification clicks
+    const sw = await readFile(path.join(distDir, "sw.js"), "utf8");
+    expect(sw).toContain("focused");
+    expect(sw).toContain("notificationclick");
+    expect(sw).toContain("showNotification");
+  });
+});
+
+describe("markdown rendering", () => {
+  test("escapes raw HTML and blocks unsafe links", () => {
+    const html = renderMarkdown(
+      'Hello <script>alert(1)</script> [bad](javascript:alert(1)) [ok](https://example.com)',
+    );
+    expect(html).not.toContain("<script>");
+    expect(html).not.toContain('href="javascript:');
+    expect(html).toContain('href="https://example.com"');
+    expect(html).toContain('target="_blank"');
+    expect(html).toContain('rel="noopener noreferrer"');
+  });
+
+  test("validates safe protocols only", () => {
+    expect(isSafeUrl("https://teacode.dev")).toBe(true);
+    expect(isSafeUrl("http://127.0.0.1:4789")).toBe(true);
+    expect(isSafeUrl("mailto:hi@example.com")).toBe(true);
+    expect(isSafeUrl("javascript:void(0)")).toBe(false);
+    expect(isSafeUrl("data:text/html,<h1>hi</h1>")).toBe(false);
+  });
+});
+
+describe("routing and formatting", () => {
+  test("parses hash routes", () => {
+    expect(parseHashRoute("")).toEqual({ kind: "home" });
+    expect(parseHashRoute("#pair=ABCD-EFGH")).toEqual({ kind: "pair", code: "ABCD-EFGH" });
+    expect(parseHashRoute("#invite=inv_tok_123")).toEqual({ kind: "invite", token: "inv_tok_123" });
+    expect(parseHashRoute("#session=sess_42")).toEqual({ kind: "session", sessionId: "sess_42" });
+  });
+
+  test("formats pairing codes, triggers, and cwds", () => {
+    expect(formatPairingCodeInput("abcd1234")).toBe("ABCD-1234");
+    expect(formatScheduleTrigger({ kind: "turnEnd" })).toBe("After this turn");
+    expect(formatScheduleTrigger({ kind: "delay", minutes: 25 })).toBe("In 25 min");
+    expect(formatScheduleTrigger({ kind: "usageReset", agent: "Claude" })).toBe(
+      "When Claude resets",
+    );
+    expect(shortenCwd("C:\\Users\\dev\\projects\\teacode")).toBe("…/projects/teacode");
+  });
+
+  test("extracts media relative paths", () => {
+    expect(extractMediaRelativePath("sess1", "~/.chat/sess1/media/image-1.png")).toBe(
+      "media/image-1.png",
+    );
+    expect(
+      extractMediaRelativePath("sess1", "C:\\tmp\\chat\\sess1\\screenshots\\cap.png"),
+    ).toBe("screenshots/cap.png");
+    expect(extractMediaRelativePath("sess1", "media/photo.jpg")).toBe("media/photo.jpg");
+  });
+});
+
+describe("session state reducer", () => {
+  function makeSession(): SessionDetail {
+    return {
+      id: "sess1",
+      title: "Test session",
+      createdAt: "2026-12-06T10:00:00.000Z",
+      updatedAt: "2026-12-06T10:00:00.000Z",
+      pinnedSections: [],
+      activeAgents: [],
+      delegateUnlocked: false,
+      runningTools: 0,
+      runningSubagents: 0,
+      activeTurn: false,
+      messages: [],
+      sections: [],
+      tools: [],
+      turns: [],
+      subagents: [],
+      browsers: [],
+      schedules: [],
+      queues: [],
+      hasInterruptedWork: false,
+    };
+  }
+
+  function makePatch(): SessionViewPatch {
+    return {
+      session: makeSession(),
+      sessions: [],
+      permissions: [],
+      thinkingByKey: {},
+      toolOutputs: {},
+    };
+  }
+
+  test("applies unread message, read update, and retraction", () => {
+    let state = makePatch();
+    state = applyDaemonEvent(state, {
+      type: "user.message",
+      sessionId: "sess1",
+      message: {
+        id: "m1",
+        text: "Steer me",
+        mentions: [],
+        timestamp: "2026-12-06T10:01:00.000Z",
+        delivery: "unread",
+        author: { id: "owner", kind: "owner", name: "cayde" },
+      },
+    });
+    expect(state.session?.messages.length).toBe(1);
+    expect(state.session?.messages[0].delivery).toBe("unread");
+
+    state = applyDaemonEvent(state, {
+      type: "message.updated",
+      sessionId: "sess1",
+      messageId: "m1",
+      message: {
+        id: "m1",
+        text: "Steer me edited",
+        mentions: [],
+        timestamp: "2026-12-06T10:01:00.000Z",
+        delivery: "read",
+        readAt: "2026-12-06T10:01:12.000Z",
+        author: { id: "owner", kind: "owner", name: "cayde" },
+      },
+    });
+    expect(state.session?.messages[0].text).toBe("Steer me edited");
+    expect(state.session?.messages[0].delivery).toBe("read");
+    expect(state.session?.messages[0].readAt).toBe("2026-12-06T10:01:12.000Z");
+
+    state = applyDaemonEvent(state, {
+      type: "message.updated",
+      sessionId: "sess1",
+      messageId: "m1",
+    });
+    expect(state.session?.messages.length).toBe(0);
+  });
+
+  test("applies section streaming, schedules, permissions, and subagents", () => {
+    let state = makePatch();
+    state = applyDaemonEvent(state, {
+      type: "section.delta",
+      sessionId: "sess1",
+      sectionId: "response-00001",
+      displayPath: "~/.chat/sess1/response-00001.md",
+      delta: "Hello ",
+    });
+    state = applyDaemonEvent(state, {
+      type: "section.delta",
+      sessionId: "sess1",
+      sectionId: "response-00001",
+      displayPath: "~/.chat/sess1/response-00001.md",
+      delta: "world",
+    });
+    expect(state.session?.sections[0].content).toBe("Hello world");
+
+    state = applyDaemonEvent(state, {
+      type: "schedule.updated",
+      sessionId: "sess1",
+      schedule: {
+        paused: true,
+        items: [
+          {
+            id: "sch1",
+            text: "Follow up",
+            author: { id: "owner", kind: "owner", name: "cayde" },
+            createdAt: "2026-12-06T10:02:00.000Z",
+            trigger: { kind: "turnEnd" },
+            state: "waiting",
+            attachmentCount: 0,
+            fileCount: 0,
+          },
+        ],
+      },
+    });
+    expect(state.session?.schedules.length).toBe(1);
+    expect(state.session?.schedules[0].paused).toBe(true);
+
+    state = applyDaemonEvent(state, {
+      type: "permission.requested",
+      sessionId: "sess1",
+      request: {
+        requestId: "req1",
+        sessionId: "sess1",
+        providerId: "claude-code",
+        title: "Run tests",
+        command: "bun test",
+        options: [{ optionId: "allow", name: "Allow once", kind: "allow_once" }],
+        createdAt: "2026-12-06T10:03:00.000Z",
+      },
+    });
+    expect(state.permissions.length).toBe(1);
+
+    state = applyDaemonEvent(state, {
+      type: "permission.resolved",
+      sessionId: "sess1",
+      requestId: "req1",
+      optionId: "allow",
+    });
+    expect(state.permissions.length).toBe(0);
+
+    state = applyDaemonEvent(state, {
+      type: "subagent.spawned",
+      sessionId: "sess1",
+      subagentId: "sub1",
+      title: "Researcher",
+      model: "claude-sonnet",
+      prompt: "Check docs",
+    });
+    expect(state.session?.subagents.length).toBe(1);
+    expect(state.session?.subagents[0].status).toBe("running");
+
+    state = applyDaemonEvent(state, {
+      type: "subagent.finished",
+      sessionId: "sess1",
+      subagentId: "sub1",
+      summary: "Done",
+    });
+    expect(state.session?.subagents[0].status).toBe("completed");
+  });
+});
