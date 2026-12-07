@@ -86,6 +86,7 @@ mod devices;
 mod docs;
 mod files;
 mod git_switcher;
+mod message_actions;
 mod providers;
 mod qr;
 mod remote;
@@ -393,6 +394,8 @@ struct ConvModel {
     rows: Vec<ConvRow>,
     keys: Vec<SharedString>,
     sigs: Vec<u64>,
+    /// The last message or section: it keeps its action bar in the layout.
+    latest: Option<SharedString>,
 }
 
 /// A tab that was just closed, drawn falling out of the strip.
@@ -825,6 +828,7 @@ pub struct TeaCodeApp {
     schedule_removing: Vec<String>,
     message_edit_input: Entity<TextInput>,
     editing_message: Option<EditingMessage>,
+    msg_actions: message_actions::MessageActionsState,
     pending_macros: Option<Vec<MacroInfo>>,
     confirm_delete: Option<ConfirmDelete>,
     lightbox: Option<ImageLightbox>,
@@ -1138,6 +1142,7 @@ impl TeaCodeApp {
             schedule_removing: Vec::new(),
             message_edit_input,
             editing_message: None,
+            msg_actions: Default::default(),
             pending_macros: None,
             confirm_delete: None,
             lightbox: None,
@@ -7244,10 +7249,6 @@ impl TeaCodeApp {
         color_links.sort_by_key(|(r, _)| r.start);
         let text_for_menu = msg.text.clone();
         let is_unread = msg.is_unread();
-        let read_time = (!is_unread)
-            .then(|| msg.read_at.as_deref().map(clock_utc))
-            .flatten()
-            .filter(|s| !s.is_empty());
         // Read in the last moment: the amber "unread" edge fades out once.
         let just_read = !is_unread
             && msg.read_at.as_deref().and_then(elapsed_secs_since_rfc3339).is_some_and(|s| s <= 1);
@@ -7268,27 +7269,7 @@ impl TeaCodeApp {
         let id_ctx = msg_id.clone();
         let text_ctx = msg.text.clone();
 
-        let sid_now = active_sid.clone();
-        let sub_now = active_sub.clone();
-        let id_now = msg_id.clone();
-
-        let sid_edit = active_sid.clone();
-        let sub_edit = active_sub.clone();
-        let id_edit = msg_id.clone();
-        let text_edit = msg.text.clone();
-
-        let sid_ret = active_sid.clone();
-        let sub_ret = active_sub.clone();
-        let id_ret = msg_id.clone();
-
-        div()
-            .w_full()
-            .min_w_0()
-            .flex_shrink_0()
-            .flex()
-            .justify_end()
-            .child(
-                div()
+        let bubble = div()
                     .max_w(relative_px(0.82))
                     .min_w_0()
                     .px(px(14.0))
@@ -7398,29 +7379,16 @@ impl TeaCodeApp {
                                         "You".to_string()
                                     }),
                             )
-                            .child(clock_utc(&msg.timestamp))
-                            .when(is_unread, |d| {
-                                d.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .text_color(tint(colors::ACCENT_AMBER(), 0.9))
-                                        .child(icon(
-                                            Icon::EnvelopeSimple,
-                                            scale::ICON_SM,
-                                            tint(colors::ACCENT_AMBER(), 0.9),
-                                        ))
-                                        .child("Unread"),
-                                )
-                            })
-                            .when_some(read_time, |d, t| {
-                                d.child(
-                                    div()
-                                        .text_color(colors::TEXT_MUTED())
-                                        .child(format!("· Read {t}")),
-                                )
-                            }),
+                            .child(
+                                // Time and ticks sit together; the tick button's
+                                // padding should not widen the gap to the author.
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .child(clock_utc(&msg.timestamp))
+                                    .child(self.delivery_ticks(msg, cx)),
+                            ),
                     )
                     // Editing swaps the text for a field and the action row for
                     // Cancel / Save, in the same places: no box inside the bubble.
@@ -7515,58 +7483,8 @@ impl TeaCodeApp {
                             .collect();
                         d.child(div().flex().flex_wrap().gap(px(6.)).pt(px(2.)).children(cards))
                     })
-                    .when(is_unread && !is_editing && (can_send_now || is_own_unread), |d| {
-                        d.child(
-                            div()
-                                .pt(px(2.0))
-                                .flex()
-                                .items_center()
-                                .justify_end()
-                                .gap(px(5.0))
-                                .when(is_own_unread, |d| {
-                                    d.child(
-                                        inline_action(SharedString::from(format!("msg-retract-{}", msg.id)), "Retract", ActionTone::Danger)
-                                            .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                                if let Some(sid) = sid_ret.clone() {
-                                                    this.message_retract(sid, sub_ret.clone(), id_ret.clone());
-                                                }
-                                                cx.stop_propagation();
-                                            })),
-                                    )
-                                    .child(
-                                        inline_action(SharedString::from(format!("msg-edit-{}", msg.id)), "Edit", ActionTone::Quiet)
-                                            .on_click(cx.listener(move |this, _ev, window, cx| {
-                                                if let Some(sid) = sid_edit.clone() {
-                                                    this.begin_edit_unread_message(
-                                                        sid,
-                                                        sub_edit.clone(),
-                                                        id_edit.clone(),
-                                                        text_edit.clone(),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }
-                                                cx.stop_propagation();
-                                            })),
-                                    )
-                                })
-                                // The action the row is about sits last, at the bubble's edge.
-                                .when(can_send_now, |d| {
-                                    d.child(
-                                        inline_action(SharedString::from(format!("msg-send-now-{}", msg.id)), "Send now", ActionTone::Primary)
-                                            .tooltip(tooltip("Deliver it now instead of at the next step", None))
-                                            .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                                if let Some(sid) = sid_now.clone() {
-                                                    this.message_send_now(sid, sub_now.clone(), id_now.clone());
-                                                }
-                                                cx.stop_propagation();
-                                            })),
-                                    )
-                                }),
-                        )
-                    }),
-            )
-            .into_any_element()
+;
+        self.wrap_user_message(msg, is_editing, bubble, cx)
     }
 
     fn render_sent_attachment_preview(
@@ -7775,7 +7693,12 @@ impl TeaCodeApp {
                             .text_color(colors::TEXT_MUTED())
                             .child(section.display_path.clone()),
                     )
-                    .child(
+                    // In the chat, Copy and Open in tab live in the message
+                    // bar below the card; the header only marks a pinned one.
+                    .when(!is_popout && is_pinned, |d| {
+                        d.child(icon(Icon::PushPinFill, 13.0, colors::ACCENT_AMBER()))
+                    })
+                    .when(is_popout, |d| d.child(
                         div()
                             .flex_shrink_0()
                             .flex()
@@ -7803,7 +7726,7 @@ impl TeaCodeApp {
                                     cx.notify();
                                 })),
                             ),
-                    ),
+                    )),
             )
             .child(self.render_markdown_blocks(&key_prefix, group, session_id, &section.path, &section.content, false, cx))
             .when_some(self.render_response_tray(&section.id, cx), |d, tray| d.child(tray))
@@ -8749,6 +8672,8 @@ impl TeaCodeApp {
     fn render_sidebar_panel(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.selection.borrow_mut().begin_scope("sidebar");
         let active_id = self.active_session_id.clone();
+        // A search lists matches only; the New session row returns with the list.
+        let searching = Some(self.search_input.read(cx).value().trim().to_string()).filter(|q| !q.is_empty());
         div()
             .relative()
             .w(px(SIDEBAR_W))
@@ -8768,33 +8693,7 @@ impl TeaCodeApp {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .child(div().flex_1().min_w_0().child(self.search_input.clone()))
-                    .child(
-                        div()
-                            .id("new-session-btn")
-                            .flex_shrink_0()
-                            .h(px(scale::CONTROL_LG))
-                            .px(px(10.0))
-                            .rounded(px(scale::RADIUS))
-                            .bg(colors::BG_ELEVATED())
-                            .hover(|s| {
-                                s.bg(colors::BG_HOVER())
-                                    .border_color(tint(colors::ACCENT_LEAF(), 0.32))
-                                    .shadow(vec![leaf_glow(0.10, 14.0, 0.0)])
-                            })
-                            .border_1()
-                            .border_color(colors::BORDER_SUBTLE())
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .text_size(px(12.0))
-                            .text_color(colors::TEXT_PRIMARY())
-                            .cursor_pointer()
-                            .tooltip(tooltip("New session", Some("Ctrl+N")))
-                            .on_click(cx.listener(|this, _ev, _w, cx| this.create_session(cx)))
-                            .child(icon(Icon::Plus, 12.0, colors::TEXT_SECONDARY()))
-                            .child("New"),
-                    ),
+                    .child(div().flex_1().min_w_0().child(self.search_input.clone())),
             )
             .child(
                 // Inset to the session titles (list 8 + accent 2 + row 8).
@@ -8819,6 +8718,7 @@ impl TeaCodeApp {
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
+                    .when(searching.is_none() && self.connected, |d| d.child(self.render_new_session_row(cx)))
                     .when(self.sessions.is_empty(), |d| {
                         d.child(div().px(px(8.)).py(px(12.)).text_size(px(12.)).text_color(colors::TEXT_MUTED()).child(if self.connected {
                             "No sessions".to_string()
@@ -11788,7 +11688,14 @@ impl TeaCodeApp {
         }
         let rows = self.build_conv_rows();
         let keys: Vec<SharedString> = rows.iter().map(ConvRow::key).collect();
-        let sigs: Vec<u64> = rows.iter().map(ConvRow::signature).collect();
+        let mut sigs: Vec<u64> = rows.iter().map(ConvRow::signature).collect();
+        // The latest message lays its action bar out below it: being latest
+        // changes its height.
+        let latest_ix = rows.iter().rposition(|r| matches!(r, ConvRow::User(_) | ConvRow::Section(_)));
+        if let Some(ix) = latest_ix {
+            sigs[ix] ^= 0x9e37_79b9_7f4a_7c15;
+        }
+        let latest = latest_ix.map(|ix| keys[ix].clone());
         let list = self.chat_scroll.list();
         match &old {
             Some(old) if list.item_count() == old.keys.len() => {
@@ -11832,7 +11739,7 @@ impl TeaCodeApp {
                 }
             }
         }
-        let model = Rc::new(ConvModel { stamp, rows, keys, sigs });
+        let model = Rc::new(ConvModel { stamp, rows, keys, sigs, latest });
         self.conv_models.borrow_mut().insert(pane_key.to_string(), model.clone());
         model
     }
@@ -11968,6 +11875,7 @@ impl TeaCodeApp {
             this.selection.borrow_mut().begin_item(WORKSPACE_SCOPE, &pane, key);
             // Animations inside a row ask the workspace view for their next frame.
             let outer = this.motion_live.replace(false);
+            this.msg_actions.latest = model.latest.clone();
             let el = this.render_conv_row_content(row, key, cx);
             this.selection.borrow_mut().end_item();
             if this.motion_live.get() {
@@ -12016,7 +11924,8 @@ impl TeaCodeApp {
                 self.enter_item(key, el)
             }
             ConvRow::Section(sec) => {
-                let el = self.render_section_card(&session_id, sec, false, cx);
+                let card = self.render_section_card(&session_id, sec, false, cx);
+                let el = self.wrap_section_card(sec, card, cx);
                 self.enter_item(key, el)
             }
             ConvRow::Tool { tool, children } => {
@@ -13123,8 +13032,6 @@ enum ActionTone {
     Secondary,
     /// Everything else: text until hovered.
     Quiet,
-    /// Removes something (Retract): quiet, turns red on hover.
-    Danger,
     /// Confirms a removal (Revoke): red-tinted, the counterpart of `Primary`.
     Destructive,
 }
@@ -13167,14 +13074,6 @@ fn action_button(
             colors::BG_HOVER(),
             gpui::rgba(0x00000000),
             colors::TEXT_PRIMARY(),
-        ),
-        ActionTone::Danger => (
-            colors::TEXT_MUTED(),
-            gpui::rgba(0x00000000),
-            gpui::rgba(0x00000000),
-            pill_bg(colors::ACCENT_RED()),
-            gpui::rgba(0x00000000),
-            colors::ACCENT_RED(),
         ),
         ActionTone::Destructive => (
             colors::ACCENT_RED(),
