@@ -150,40 +150,7 @@ export class McpConfigStore {
   // --- codex ----------------------------------------------------------------
 
   private readCodex(): McpServerDef[] {
-    const path = join(this.codexHome, "config.toml");
-    let parsed: Record<string, unknown> | null = null;
-    try {
-      if (!existsSync(path)) return [];
-      parsed = parseToml(readFileSync(path, "utf8"));
-    } catch {
-      return [];
-    }
-    const servers = parsed?.mcp_servers;
-    if (!servers || typeof servers !== "object") return [];
-    const out: McpServerDef[] = [];
-    for (const [name, value] of Object.entries(servers as Record<string, unknown>)) {
-      if (!value || typeof value !== "object") continue;
-      const v = value as Record<string, unknown>;
-      const envHeaders: Record<string, string> = {};
-      for (const [header, varName] of Object.entries(stringRecord(v.env_http_headers) ?? {})) {
-        envHeaders[header] = `\${${varName}}`;
-      }
-      if (typeof v.bearer_token_env_var === "string") envHeaders.Authorization = `Bearer \${${v.bearer_token_env_var}}`;
-      const def = toDef(name, "codex", {
-        type: typeof v.url === "string" ? "http" : "stdio",
-        command: v.command,
-        args: v.args,
-        env: v.env,
-        url: v.url,
-        headers: v.http_headers,
-        cwd: v.cwd,
-      });
-      if (!def) continue;
-      if (Object.keys(envHeaders).length) def.envHeaders = envHeaders;
-      if (v.enabled === false) def.defaultEnabled = false;
-      out.push(def);
-    }
-    return out;
+    return readCodexServers(this.codexHome);
   }
 
   // --- toggles ----------------------------------------------------------------
@@ -231,6 +198,61 @@ function readJson(path: string): Record<string, unknown> | null {
 }
 
 /** TOML via Bun's built-in parser. */
+function readCodexServers(codexHome: string): McpServerDef[] {
+  const path = join(codexHome, "config.toml");
+  let parsed: Record<string, unknown> | null = null;
+  try {
+    if (!existsSync(path)) return [];
+    parsed = parseToml(readFileSync(path, "utf8"));
+  } catch {
+    return [];
+  }
+  const servers = parsed?.mcp_servers;
+  if (!servers || typeof servers !== "object") return [];
+  const out: McpServerDef[] = [];
+  for (const [name, value] of Object.entries(servers as Record<string, unknown>)) {
+    if (!value || typeof value !== "object") continue;
+    const v = value as Record<string, unknown>;
+    const envHeaders: Record<string, string> = {};
+    for (const [header, varName] of Object.entries(stringRecord(v.env_http_headers) ?? {})) {
+      envHeaders[header] = `\${${varName}}`;
+    }
+    if (typeof v.bearer_token_env_var === "string") envHeaders.Authorization = `Bearer \${${v.bearer_token_env_var}}`;
+    const def = toDef(name, "codex", {
+      type: typeof v.url === "string" ? "http" : "stdio",
+      command: v.command,
+      args: v.args,
+      env: v.env,
+      url: v.url,
+      headers: v.http_headers,
+      cwd: v.cwd,
+    });
+    if (!def) continue;
+    if (Object.keys(envHeaders).length) def.envHeaders = envHeaders;
+    if (v.enabled === false) def.defaultEnabled = false;
+    out.push(def);
+  }
+  return out;
+}
+
+/** Codex's own config folder, as the codex binary finds it: $CODEX_HOME, else ~/.codex. */
+export function defaultCodexHome(): string {
+  if (process.env.CODEX_HOME) return resolve(process.env.CODEX_HOME);
+  return join(resolve(process.env.USERPROFILE || process.env.HOME || homedir()), ".codex");
+}
+
+/**
+ * Servers in Codex's config.toml that teacode imports (and so serves to Codex
+ * again through its own MCP server). Codex loads them natively too, so its
+ * threads turn these off by name. Only names Codex can address with a dotted
+ * `-c mcp_servers.<name>.…` override are returned.
+ */
+export function codexImportedServerNames(codexHome: string = defaultCodexHome()): string[] {
+  return readCodexServers(codexHome)
+    .filter((d) => !isTeacodeItself(d) && /^[A-Za-z0-9_-]+$/.test(d.name))
+    .map((d) => d.name);
+}
+
 export function parseToml(text: string): Record<string, unknown> {
   return Bun.TOML.parse(text) as Record<string, unknown>;
 }

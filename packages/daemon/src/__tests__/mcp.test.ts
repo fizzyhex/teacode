@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { DaemonEvent, McpServerInfo, McpCallResult } from "@teacode/protocol";
 import { SessionEngine } from "../engine/session-engine.ts";
-import { McpConfigStore } from "../mcp/mcp-config.ts";
+import { codexImportedServerNames, McpConfigStore } from "../mcp/mcp-config.ts";
 import { exposedToolName, MAX_EXPOSED_TOOL_NAME, McpHub } from "../mcp/mcp-hub.ts";
 import { DAEMON_CAPABILITIES } from "../mesh/device-identity.ts";
 import { ModelRegistry } from "../models/registry.ts";
@@ -117,6 +117,8 @@ describe("mcp-config: sources, dedupe, toggles", () => {
     expect(cx.command).toBe("cx-cmd");
     expect(cx.env).toEqual({ CX_KEY: "codex-secret" });
     expect(store.isEnabled(cx)).toBe(false);
+    // Codex threads turn these off natively (teacode serves them to it already).
+    expect(codexImportedServerNames(codexHome).sort()).toEqual(["cx", "remote"]);
     const remote = byId.get("codex:remote")!;
     expect(remote.transport).toBe("http");
     expect(remote.envHeaders).toEqual({ Authorization: "Bearer ${TEACODE_TEST_TOK}" });

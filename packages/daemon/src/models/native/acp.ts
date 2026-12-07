@@ -562,6 +562,11 @@ export class AcpProviderAdapter implements ModelProviderAdapter {
       this.live.delete(key);
     }
     await agent.start();
+    // ACP's `mcpServers` only adds servers: agents still load their own MCP config
+    // (Gemini/Qwen settings.json, Copilot mcp-config.json, opencode.json, Cursor
+    // mcp.json, Goose extensions…), and ACP has no way to turn those off. teacode
+    // doesn't import those files, so the aggregator only duplicates a server an
+    // agent also lists itself in a file teacode does read (e.g. a project .mcp.json).
     const mcp = teacodeMcpServer(this.daemonHttpUrl, req, this.daemonToken);
     const mcpServers = mcp
       ? [{ name: mcp.name, command: mcp.command, args: mcp.args, env: Object.entries(mcp.env).map(([name, value]) => ({ name, value })) }]

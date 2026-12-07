@@ -4,6 +4,7 @@ import type { ModelInfo, PermissionOption, ReasoningLevel, UsageLimit } from "@t
 import type { ProviderSpec } from "../../providers/catalog.ts";
 import { LICENSING_SYSTEM_PROMPT } from "../../context/system-prompt.ts";
 import { resolveCwd } from "../../storage/paths.ts";
+import { codexImportedServerNames } from "../../mcp/mcp-config.ts";
 import { inlineImagesNote, latestUserImages, prepareImageFile } from "../image-prep.ts";
 import { inferModelModalities } from "../modalities.ts";
 import type { CanonicalMessage, ModelProviderAdapter, SteerRequest, StreamChunk, StreamRequest } from "../types.ts";
@@ -598,11 +599,19 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
   private threadConfig(req: StreamRequest): Record<string, unknown> {
     const mcp = teacodeMcpServer(this.daemonHttpUrl, req, this.daemonToken);
     if (!mcp) return {};
-    return {
+    const config: Record<string, unknown> = {
       [`mcp_servers.${mcp.name}.command`]: mcp.command,
       [`mcp_servers.${mcp.name}.args`]: mcp.args,
       [`mcp_servers.${mcp.name}.env`]: mcp.env,
     };
+    // Codex would also start its own config.toml servers, which teacode already
+    // serves it through the teacode server: off here, so /mcp is the one switch.
+    // (`enabled` is a codex McpServerConfig field; only names that exist there,
+    // since an override for an unknown server is an invalid config.)
+    for (const name of codexImportedServerNames()) {
+      if (name !== mcp.name) config[`mcp_servers.${name}.enabled`] = false;
+    }
+    return config;
   }
 
   private async openThread(server: CodexServer, req: StreamRequest, key: string): Promise<{ threadId: string; fresh: boolean }> {
