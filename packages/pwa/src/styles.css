@@ -4232,3 +4232,49 @@ button.tc-chip:active {
     background: var(--provider-brand, var(--accent-leaf));
   }
 }
+
+/* ---------------------------------------------------------------------------
+   Animated terminal spritesheet (idle cursor blink + running output stream)
+   --------------------------------------------------------------------------- */
+
+.terminal-sprite {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  overflow: hidden;
+  flex-shrink: 0;
+  line-height: 0;
+}
+
+.terminal-sprite-strip {
+  display: block;
+  height: 100%;
+  max-width: none;
+  will-change: transform;
+}
+
+.terminal-sprite-idle .terminal-sprite-strip {
+  width: 200%;
+  animation: terminal-sprite-step 1250ms steps(2, end) infinite;
+}
+
+.terminal-sprite-running .terminal-sprite-strip {
+  width: 800%;
+  animation: terminal-sprite-step 1333ms steps(8, end) infinite;
+}
+
+@keyframes terminal-sprite-step {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(-100%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .terminal-sprite-strip {
+    animation: none;
+    transform: none;
+  }
+}

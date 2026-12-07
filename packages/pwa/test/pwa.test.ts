@@ -20,6 +20,17 @@ describe("buildPwa", () => {
     expect(topEntries).toContain("sw.js");
     expect(topEntries).toContain("assets");
     expect(topEntries).toContain("icons");
+    expect(topEntries).toContain("terminal");
+
+    const terminalSheets = await readdir(path.join(distDir, "terminal"));
+    expect(terminalSheets).toContain("idle-sheet.svg");
+    expect(terminalSheets).toContain("running-sheet.svg");
+    const idleSheet = await readFile(path.join(distDir, "terminal", "idle-sheet.svg"), "utf8");
+    const runningSheet = await readFile(path.join(distDir, "terminal", "running-sheet.svg"), "utf8");
+    expect(idleSheet).toContain('viewBox="0 0 48 24"');
+    expect(idleSheet).toContain("#34d399");
+    expect(runningSheet).toContain('viewBox="0 0 192 24"');
+    expect(runningSheet).toContain("#34d399");
 
     const assets = await readdir(path.join(distDir, "assets"));
     const jsFiles = assets.filter((f) => f.endsWith(".js"));
