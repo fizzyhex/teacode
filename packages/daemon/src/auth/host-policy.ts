@@ -45,6 +45,12 @@ function interfaceAddresses(): string[] {
 export class HostPolicy {
   private readonly hosts: Set<string>;
   private readonly origins: Set<string>;
+  /**
+   * Public names allowed while teacode is served or shared (e.g. the ts.net
+   * name and its https origin), keyed by who added them. They allow exactly
+   * that origin, never `http://<name>:<daemon port>`.
+   */
+  private readonly publicNames = new Map<string, { host: string; origin: string }>();
 
   /** `port`: the daemon's own port; host-derived origins must use it. */
   constructor(
@@ -74,7 +80,33 @@ export class HostPolicy {
     } else {
       host = value.split(":")[0]!;
     }
-    return this.hosts.has(host);
+    return this.hosts.has(host) || this.isPublicHost(host);
+  }
+
+  /** Accept `host` and exactly `origin` until `removePublic(key)`. */
+  addPublic(key: string, host: string, origin: string): void {
+    this.publicNames.set(key, {
+      host: normalizeHost(host),
+      origin: origin.trim().replace(/\/+$/, "").toLowerCase(),
+    });
+  }
+
+  removePublic(key: string): void {
+    this.publicNames.delete(key);
+  }
+
+  /** Is `host` (no port) one of the public names currently allowed? */
+  isPublicHost(host: string): boolean {
+    const h = normalizeHost(host);
+    for (const entry of this.publicNames.values()) if (entry.host === h) return true;
+    return false;
+  }
+
+  /** The bare host of a Host header (no port), lower-case. */
+  static headerHost(header: string | null): string {
+    const value = (header ?? "").trim().toLowerCase();
+    if (value.startsWith("[")) return value.slice(0, value.indexOf("]") + 1);
+    return value.split(":")[0]!;
   }
 
   /**
@@ -86,6 +118,7 @@ export class HostPolicy {
     if (header === null) return true;
     const value = header.trim().replace(/\/+$/, "").toLowerCase();
     if (this.origins.has(value)) return true;
+    for (const entry of this.publicNames.values()) if (entry.origin === value) return true;
     try {
       const url = new URL(value);
       if (url.protocol !== "http:" && url.protocol !== "https:") return false;
@@ -105,17 +138,5 @@ export class HostPolicy {
   /** Where local agent processes should call back: loopback when bound to every interface. */
   static callbackHost(bindHostname: string): string {
     return isWildcardHost(bindHostname) ? "127.0.0.1" : HostPolicy.urlHost(bindHostname);
-  }
-
-  /** Hosts another device could use to reach a daemon bound to `bindHostname`, best first. */
-  static reachableHosts(bindHostname: string): string[] {
-    if (isLoopbackHost(bindHostname)) return [bindHostname];
-    if (isWildcardHost(bindHostname)) {
-      const addrs = interfaceAddresses();
-      const v4 = addrs.filter((a) => !a.startsWith("["));
-      const v6 = addrs.filter((a) => a.startsWith("["));
-      return [...new Set([osHostname(), ...v4, ...v6])];
-    }
-    return [bindHostname];
   }
 }

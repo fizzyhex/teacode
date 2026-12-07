@@ -69,6 +69,7 @@ function startServer(extra: { maxUnauthenticated?: number } = {}) {
     hostname: "127.0.0.1",
     now: () => clock,
     sweepIntervalMs: 60_000,
+    pwa: null,
     ...extra,
   });
   const started = server.start();
@@ -424,11 +425,13 @@ describe("7-10. smaller tightenings", () => {
     const a = await TestClient.open(url);
     const b = await TestClient.open(url);
     clients.push(a, b);
-    expect((await fetch(httpBase)).status).toBe(503);
+    // A bare upgrade request: refused while the cap is reached, then only fails the handshake.
+    const upgrade = () => fetch(httpBase, { headers: { upgrade: "websocket", connection: "upgrade" } });
+    expect((await upgrade()).status).toBe(503);
     await a.call("auth.hello", {
       token: server.access.getOwnerToken(),
       client: { name: "Desk", kind: "desktop", capabilities: [] },
     });
-    expect((await fetch(httpBase)).status).toBe(200);
+    expect((await upgrade()).status).toBe(400);
   });
 });

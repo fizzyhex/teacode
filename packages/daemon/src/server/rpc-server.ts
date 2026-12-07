@@ -29,10 +29,13 @@ import { resolveCwd } from "../storage/paths.ts";
 import { AccessStore, type StoredDevice, type StoredInvite } from "../auth/access-store.ts";
 import { authorize } from "../auth/authorization.ts";
 import { HostPolicy } from "../auth/host-policy.ts";
-import { PairingManager } from "../auth/pairing.ts";
+import { pairingAddresses, PairingManager } from "../auth/pairing.ts";
 import { ownerName } from "../auth/principal.ts";
 import { teacodeHome } from "../models/native/common.ts";
+import { PushService } from "../push/push-service.ts";
+import { RemoteManager, type PublicHost } from "../remote/remote-manager.ts";
 import { handleAgentApi } from "./agent-api.ts";
+import { isWebSocketUpgrade, notFound, PwaAssets, serveMedia, withSecurityHeaders, type PwaSource } from "./web.ts";
 
 interface ClientState {
   connId: string;
@@ -45,7 +48,14 @@ interface ClientState {
   helloTimer: ReturnType<typeof setTimeout> | null;
   /** Peer address, for per-address pairing limits. */
   remoteAddress: string;
+  /** Which listener it came in on: the daemon itself, or the guest-only share gateway. */
+  gateway: Gateway;
+  /** Connected through the served tailnet name (dropped when serving stops). */
+  viaPublicHost: boolean;
 }
+
+/** "share": the share gateway, which accepts only invites to the shared session. */
+type Gateway = "main" | "share";
 
 export interface RpcServerOptions {
   port?: number;
@@ -60,6 +70,12 @@ export interface RpcServerOptions {
   sweepIntervalMs?: number;
   /** Most connections allowed to wait for auth.hello at once; more get 503. Default 32. */
   maxUnauthenticated?: number;
+  /** The `tailscale` CLI as an argv prefix (tests use a fake). Null: not installed. Default: discover. */
+  tailscale?: string[] | null;
+  /** The built phone app. Default: TEACODE_PWA_DIR, else packages/pwa's buildPwa(). Null: none. */
+  pwa?: PwaSource | null;
+  /** Which Web Push endpoints may be used. Default: the browsers' push services over HTTPS. */
+  pushEndpointAllowed?: (url: URL) => boolean;
 }
 
 /** WebSocket close codes the access layer uses. */
@@ -69,7 +85,12 @@ export const CloseCodes = {
 } as const;
 
 /** Events only the owner's own clients receive. */
-const OWNER_ONLY_EVENTS = new Set<DaemonEvent["type"]>(["devices.updated", "pair.completed", "invites.updated"]);
+const OWNER_ONLY_EVENTS = new Set<DaemonEvent["type"]>([
+  "devices.updated",
+  "pair.completed",
+  "invites.updated",
+  "remote.updated",
+]);
 /** Events that are only ever sent to one connection, never broadcast. */
 const TARGETED_EVENTS = new Set<DaemonEvent["type"]>([
   "browser.command",
@@ -100,14 +121,34 @@ export class DaemonRpcServer implements UiCommandRouter {
   private bound: { hostname: string; port: number } | null = null;
   readonly access: AccessStore;
   private readonly pairing: PairingManager;
+  readonly remote: RemoteManager;
+  readonly push: PushService;
+  private readonly pwa: PwaAssets;
+  private shareGateway: { server: Server<ClientState>; sessionId: string; hosts: HostPolicy } | null = null;
+  private detachPush: (() => void) | null = null;
 
   constructor(
     private readonly engine: SessionEngine,
     private readonly opts: RpcServerOptions = {},
   ) {
     const now = opts.now ?? Date.now;
-    this.access = new AccessStore(opts.home ?? teacodeHome(), now);
+    const home = opts.home ?? teacodeHome();
+    this.access = new AccessStore(home, now);
     this.pairing = new PairingManager(now);
+    this.pwa = new PwaAssets(opts.pwa);
+    this.push = new PushService({ home, access: this.access, endpointAllowed: opts.pushEndpointAllowed });
+    this.remote = new RemoteManager(
+      home,
+      {
+        daemonTarget: () => `http://${HostPolicy.callbackHost(this.bound!.hostname)}:${this.bound!.port}`,
+        sessionExists: async (id) => Boolean(await this.engine.store.loadMeta(id).catch(() => null)),
+        setServeHost: (host) => this.setServeHost(host),
+        openShareGateway: (sessionId, host) => this.openShareGateway(sessionId, host),
+        closeShareGateway: () => this.closeShareGateway(),
+        emitStatus: (status) => this.broadcastEvent({ type: "remote.updated", status }),
+      },
+      { tailscale: opts.tailscale },
+    );
   }
 
   /** The random per-process token agents send to `/api/*`. */
@@ -129,21 +170,9 @@ export class DaemonRpcServer implements UiCommandRouter {
       port,
       hostname,
       async fetch(req, server) {
-        return self.handleHttp(req, server);
+        return self.handleHttp(req, server, "main");
       },
-      websocket: {
-        open: (ws) => {
-          this.clients.add(ws);
-          ws.data.helloTimer = setTimeout(() => {
-            if (!ws.data.principal) ws.close(CloseCodes.unauthenticated, "Sign-in timed out");
-          }, this.opts.helloTimeoutMs ?? 10_000);
-        },
-        close: (ws) => this.onClose(ws),
-        message: async (ws, message) => {
-          const text = typeof message === "string" ? message : new TextDecoder().decode(message);
-          await this.handleMessage(ws, text);
-        },
-      },
+      websocket: this.websocketHandlers(),
     });
 
     const boundPort = this.server.port ?? port;
@@ -151,24 +180,119 @@ export class DaemonRpcServer implements UiCommandRouter {
     this.hosts = new HostPolicy(hostname, boundPort);
     this.engine.setDaemonHttpUrl(`http://${HostPolicy.callbackHost(hostname)}:${boundPort}`, this.access.agentToken);
     this.sweepTimer = setInterval(() => this.sweepExpired(), this.opts.sweepIntervalMs ?? 30_000);
+    this.detachPush = this.push.attach(this.engine);
+    // Undo Tailscale settings a previous daemon left behind (only ever our own).
+    void this.remote.cleanupStale().catch(() => {});
     return { port: boundPort, url: `ws://${HostPolicy.urlHost(hostname)}:${boundPort}` };
+  }
+
+  /** The same WebSocket handling for the daemon and the share gateway. */
+  private websocketHandlers() {
+    return {
+      open: (ws: ServerWebSocket<ClientState>) => {
+        this.clients.add(ws);
+        ws.data.helloTimer = setTimeout(() => {
+          if (!ws.data.principal) ws.close(CloseCodes.unauthenticated, "Sign-in timed out");
+        }, this.opts.helloTimeoutMs ?? 10_000);
+      },
+      close: (ws: ServerWebSocket<ClientState>) => this.onClose(ws),
+      message: async (ws: ServerWebSocket<ClientState>, message: string | Buffer) => {
+        const text = typeof message === "string" ? message : new TextDecoder().decode(message);
+        await this.handleMessage(ws, text);
+      },
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Remote: the served tailnet name and the share gateway
+  // ---------------------------------------------------------------------------
+
+  /** While serving, accept the tailnet name; when it stops, drop connections made through it. */
+  private setServeHost(host: PublicHost | null): void {
+    const hosts = this.hosts!;
+    if (host) {
+      hosts.addPublic("serve", host.host, host.origin);
+      return;
+    }
+    hosts.removePublic("serve");
+    for (const ws of [...this.clients]) {
+      if (ws.data.gateway === "main" && ws.data.viaPublicHost) ws.close(CloseCodes.accessRevoked, "No longer served");
+    }
+  }
+
+  /**
+   * The guest-only listener Funnel points at: same RPC handling, but only
+   * invites to `sessionId` may sign in, and there is no /api or pairing.
+   * Returns its loopback URL.
+   */
+  private openShareGateway(sessionId: string, host: PublicHost): string {
+    this.closeShareGateway();
+    const self = this;
+    const server = Bun.serve<ClientState>({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req, srv) {
+        return self.handleHttp(req, srv, "share");
+      },
+      websocket: this.websocketHandlers(),
+    });
+    const hosts = new HostPolicy("127.0.0.1", server.port);
+    hosts.addPublic("share", host.host, host.origin);
+    this.shareGateway = { server, sessionId, hosts };
+    return `http://127.0.0.1:${server.port}`;
+  }
+
+  private closeShareGateway(): void {
+    const gw = this.shareGateway;
+    if (!gw) return;
+    this.shareGateway = null;
+    for (const ws of [...this.clients]) {
+      if (ws.data.gateway === "share") ws.close(CloseCodes.accessRevoked, "Sharing stopped");
+    }
+    gw.server.stop(true);
+  }
+
+  /** Who a bearer token belongs to, for /media. On the share gateway only invites to the shared session count. */
+  private principalForToken(token: string, gateway: Gateway): Principal | null {
+    const match = this.access.match(token);
+    if (!match || match.kind === "agent") return null;
+    if (match.kind === "owner") {
+      if (gateway === "share") return null;
+      return { id: "owner", kind: "owner", name: ownerName(), deviceId: match.deviceId };
+    }
+    if (this.access.isExpired(match.invite)) return null;
+    if (gateway === "share" && match.invite.sessionId !== this.shareGateway?.sessionId) return null;
+    return {
+      id: match.invite.id,
+      kind: "guest",
+      name: "",
+      level: match.invite.level,
+      sessionId: match.invite.sessionId,
+    };
   }
 
   // ---------------------------------------------------------------------------
   // HTTP: health, agent callbacks, WebSocket upgrade
   // ---------------------------------------------------------------------------
 
-  private async handleHttp(req: Request, server: Server<ClientState>): Promise<Response | undefined> {
+  private async handleHttp(req: Request, server: Server<ClientState>, gateway: Gateway): Promise<Response | undefined> {
+    const res = await this.routeHttp(req, server, gateway);
+    return res && withSecurityHeaders(res);
+  }
+
+  private async routeHttp(req: Request, server: Server<ClientState>, gateway: Gateway): Promise<Response | undefined> {
     const url = new URL(req.url);
-    if (url.pathname === "/health") {
+    if (gateway === "main" && url.pathname === "/health") {
       return Response.json({ ok: true, service: "teacode-daemon" });
     }
-    const hosts = this.hosts!;
+    const share = this.shareGateway;
+    if (gateway === "share" && !share) return notFound();
+    const hosts = gateway === "share" ? share!.hosts : this.hosts!;
     if (!hosts.hostAllowed(req.headers.get("host")) || !hosts.originAllowed(req.headers.get("origin"))) {
       return new Response("Forbidden", { status: 403 });
     }
 
-    if (url.pathname.startsWith("/api/")) {
+    if (gateway === "main" && url.pathname.startsWith("/api/")) {
       if (!this.access.isCallbackToken(bearerToken(req))) {
         return Response.json({ error: "Missing or invalid daemon token." }, { status: 401 });
       }
@@ -183,12 +307,26 @@ export class DaemonRpcServer implements UiCommandRouter {
       }
     }
 
+    if (url.pathname.startsWith("/media/")) {
+      return serveMedia(req, url.pathname, {
+        paths: this.engine.store.paths,
+        principal: this.principalForToken(bearerToken(req), gateway),
+        onlySession: gateway === "share" ? share!.sessionId : undefined,
+      });
+    }
+
+    if (!isWebSocketUpgrade(req) || (url.pathname !== "/" && url.pathname !== "/ws")) {
+      return this.pwa.serve(req, url.pathname);
+    }
+
+    // Counted per listener: strangers on a shared link can't crowd out the owner's own clients.
     let waiting = 0;
-    for (const ws of this.clients) if (!ws.data.principal) waiting++;
+    for (const ws of this.clients) if (!ws.data.principal && ws.data.gateway === gateway) waiting++;
     if (waiting >= (this.opts.maxUnauthenticated ?? 32)) {
       return new Response("Too many connections are waiting to sign in. Try again shortly.", { status: 503 });
     }
 
+    const viaPublicHost = hosts.isPublicHost(HostPolicy.headerHost(req.headers.get("host")));
     const data: ClientState = {
       connId: randomUUID(),
       subscribedSessions: new Set<string>(),
@@ -196,12 +334,14 @@ export class DaemonRpcServer implements UiCommandRouter {
       capabilities: new Set(),
       authSeq: 0,
       helloTimer: null,
-      remoteAddress: server.requestIP(req)?.address ?? "unknown",
+      remoteAddress: peerAddress(req, server, viaPublicHost),
+      gateway,
+      viaPublicHost,
     };
     if (server.upgrade(req, { data })) {
       return undefined;
     }
-    return new Response("teacode daemon — connect via WebSocket", { status: 200 });
+    return new Response("Expected a WebSocket upgrade.", { status: 400 });
   }
 
   private onClose(ws: ServerWebSocket<ClientState>): void {
@@ -358,6 +498,7 @@ export class DaemonRpcServer implements UiCommandRouter {
         }
       }
       for (const invite of removed) this.dropGuestQueueItems(invite.sessionId, invite.id);
+      if (removed.length > 0) this.push.prune();
       if (removed.length > 0 || dropped) this.emitInvitesUpdated();
     } finally {
       this.sweeping = false;
@@ -389,7 +530,7 @@ export class DaemonRpcServer implements UiCommandRouter {
 
   private pairingAddresses(): string[] {
     const { hostname, port } = this.bound!;
-    return HostPolicy.reachableHosts(hostname).map((h) => `ws://${HostPolicy.urlHost(h)}:${port}`);
+    return pairingAddresses({ servedUrl: this.remote.serveUrl, bindHostname: hostname, port });
   }
 
   // ---------------------------------------------------------------------------
@@ -425,6 +566,11 @@ export class DaemonRpcServer implements UiCommandRouter {
     const method = req.method as RpcMethodName;
     const schema = RpcMethods[method];
 
+    if (ws.data.gateway === "share" && method === "auth.pair") {
+      this.sendError(ws, req.id, RpcErrorCodes.forbidden, "Pairing isn't available on a shared link.");
+      ws.close(CloseCodes.unauthenticated, "Not signed in");
+      return;
+    }
     if (!ws.data.principal && method !== "auth.hello" && method !== "auth.pair") {
       this.sendError(ws, req.id, RpcErrorCodes.unauthenticated, "Sign in first: the connection must start with auth.hello.");
       ws.close(CloseCodes.unauthenticated, "Not signed in");
@@ -525,6 +671,13 @@ export class DaemonRpcServer implements UiCommandRouter {
         "This token isn't valid. Pair this device again, or ask the session owner for a new invite.",
       );
     }
+    if (
+      ws.data.gateway === "share" &&
+      (match.kind !== "guest" || match.invite.sessionId !== this.shareGateway?.sessionId)
+    ) {
+      // A shared link is for guests of that session only; owner and device tokens never travel over it.
+      throw new RpcFailure(RpcErrorCodes.unauthenticated, "This link only accepts invites to the shared session.");
+    }
     let principal: Principal;
     if (match.kind === "owner") {
       principal = { id: "owner", kind: "owner", name: ownerName(), deviceId: match.deviceId };
@@ -622,6 +775,7 @@ export class DaemonRpcServer implements UiCommandRouter {
       case "devices.revoke": {
         const id = params.id as string;
         if (!this.access.removeDevice(id)) throw new Error("That device isn't paired any more.");
+        this.push.prune();
         for (const other of [...this.clients]) {
           if (other.data.principal?.deviceId === id) this.revokeConnection(other, "device_revoked");
         }
@@ -662,6 +816,7 @@ export class DaemonRpcServer implements UiCommandRouter {
         const id = params.id as string;
         const revokedInvite = this.access.getInvite(id);
         if (!this.access.removeInvite(id)) throw new Error("That invite no longer exists.");
+        this.push.prune();
         for (const other of [...this.clients]) {
           const p = other.data.principal;
           if (p?.kind === "guest" && p.id === id) this.revokeConnection(other, "invite_revoked");
@@ -696,6 +851,7 @@ export class DaemonRpcServer implements UiCommandRouter {
         return this.engine.getSession(params.id as string);
       case "session.delete":
         await this.engine.deleteSession(params.id as string);
+        await this.remote.onSessionDeleted(params.id as string);
         return { ok: true };
       case "session.resume":
         return this.engine.resumeSession(params.id as string);
@@ -939,6 +1095,27 @@ export class DaemonRpcServer implements UiCommandRouter {
             ws.data.connId,
           ),
         };
+
+      // --- Remote access ------------------------------------------------------
+      case "remote.status":
+        return this.remote.status();
+      case "remote.serve.start":
+        return this.remote.serveStart();
+      case "remote.serve.stop":
+        return this.remote.serveStop();
+      case "remote.share.start":
+        return this.remote.shareStart(params.sessionId as string);
+      case "remote.share.stop":
+        return this.remote.shareStop();
+
+      // --- Web Push -----------------------------------------------------------
+      case "push.key":
+        return { publicKey: this.push.publicKey() };
+      case "push.subscribe":
+        this.push.subscribe(principal!, params.subscription as Parameters<PushService["subscribe"]>[1]);
+        return { ok: true };
+      case "push.unsubscribe":
+        return { ok: this.push.unsubscribe(principal!, params.endpoint as string) };
     }
   }
 
@@ -949,6 +1126,11 @@ export class DaemonRpcServer implements UiCommandRouter {
   }
 
   async stop(): Promise<void> {
+    // Remove what we configured in Tailscale before the listeners go away.
+    await this.remote.shutdown().catch(() => {});
+    this.closeShareGateway();
+    this.detachPush?.();
+    this.detachPush = null;
     this.unsubscribeEngine?.();
     this.unsubscribeEngine = null;
     this.engine.setUiCommandRouter(null);
@@ -965,6 +1147,18 @@ export class DaemonRpcServer implements UiCommandRouter {
     }
     this.clients.clear();
   }
+}
+
+/**
+ * The peer, for per-address pairing limits. Through `tailscale serve` every
+ * request comes from loopback; tailscaled appends the real tailnet address to
+ * X-Forwarded-For, so the last entry identifies the device.
+ */
+function peerAddress(req: Request, server: Server<ClientState>, viaPublicHost: boolean): string {
+  const direct = server.requestIP(req)?.address ?? "unknown";
+  if (!viaPublicHost) return direct;
+  const forwarded = (req.headers.get("x-forwarded-for") ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  return forwarded.length > 0 ? `tailnet:${forwarded[forwarded.length - 1]}` : direct;
 }
 
 function bearerToken(req: Request): string {

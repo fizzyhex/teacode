@@ -46,6 +46,7 @@ function startServer(opts: { helloTimeoutMs?: number } = {}) {
     hostname: "127.0.0.1",
     now: () => clock,
     sweepIntervalMs: 60_000,
+    pwa: null,
     ...opts,
   });
   const started = server.start();
@@ -192,8 +193,9 @@ describe("Host and Origin checks", () => {
 
   test("an allowed host on the daemon's own port, and no Origin, are accepted", async () => {
     const port = new URL(httpBase).port;
-    expect((await fetch(httpBase, { headers: { origin: `http://localhost:${port}` } })).status).toBe(200);
-    expect((await fetch(httpBase)).status).toBe(200);
+    // Past the Host/Origin check (the phone app isn't built in tests, hence not 200).
+    expect((await fetch(httpBase, { headers: { origin: `http://localhost:${port}` } })).status).not.toBe(403);
+    expect((await fetch(httpBase)).status).not.toBe(403);
   });
 
   test("an allowed host on any other port is rejected (another local web server)", async () => {
@@ -206,7 +208,7 @@ describe("Host and Origin checks", () => {
     try {
       await server.stop();
       startServer();
-      expect((await fetch(httpBase, { headers: { origin: "https://app.example.com" } })).status).toBe(200);
+      expect((await fetch(httpBase, { headers: { origin: "https://app.example.com" } })).status).not.toBe(403);
       expect((await fetch(httpBase, { headers: { origin: "https://other.example.com" } })).status).toBe(403);
     } finally {
       delete process.env.TEACODE_ALLOWED_ORIGINS;
