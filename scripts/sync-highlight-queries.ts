@@ -50,9 +50,6 @@ const LANGS: Record<string, string[]> = {
   bash: ["tree-sitter-bash:queries/highlights.scm"],
   c: ["tree-sitter-c:queries/highlights.scm"],
   cpp: ["tree-sitter-c:queries/highlights.scm", "tree-sitter-cpp:queries/highlights.scm"],
-  // The desktop dropped this grammar (size); the phone app keeps it, so the
-  // query is kept as last synced unless the crate is added back.
-  c_sharp: ["tree-sitter-c-sharp:queries/highlights.scm"],
   css: ["tree-sitter-css:queries/highlights.scm"],
   diff: ["tree-sitter-diff:queries/highlights.scm"],
   go: ["tree-sitter-go:queries/highlights.scm"],
@@ -84,11 +81,6 @@ const LANGS: Record<string, string[]> = {
 };
 
 for (const [lang, pieces] of Object.entries(LANGS)) {
-  const missing = pieces.map((p) => p.split(":")[0]!).find((crate) => !versions.has(crate));
-  if (missing) {
-    console.log(`${lang}.scm kept (${missing} is not in Cargo.lock)`);
-    continue;
-  }
   const parts = pieces.map((piece) => {
     const [crate, rel] = piece.split(":") as [string, string];
     const text = readFileSync(path.join(crateDir(crate), rel), "utf8").replace(/\r\n/g, "\n").trimEnd();

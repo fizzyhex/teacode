@@ -3,10 +3,10 @@
     "The languages code blocks are highlighted in, on the desktop and the phone app alike.",
     "A fence's info string (```py title=x) is matched by its first word, lowercased, against",
     "`aliases`. `query` is queries/<query>.scm; `wasm` is the phone app's grammar",
-    "(packages/pwa/grammars.ts), null where none is published (it then uses its plain fallback).",
-    "`desktop: false`: the desktop ships no Tree-sitter grammar for it (they are large native",
-    "parsers). Both apps then colour it with `fallback`, a small keyword tokeniser: in the phone",
-    "app only until its wasm grammar loads, if it has one."
+    "(packages/pwa/grammars.ts), null where none is shipped (it then uses its plain fallback).",
+    "`desktop: false`: no Tree-sitter grammar on either app (SQL and C# parsers are 13.5 MB and",
+    "7.4 MB native, 7.3 MB as C# wasm). Both apps colour it with `fallback` instead, a small",
+    "keyword tokeniser (highlight.rs `fallback_lines`, highlight.ts `tokenize`)."
   ],
   "languages": {
     "bash": { "aliases": ["bash", "sh", "zsh", "shell", "console", "shellsession", "terminal", "ksh", "dash"], "wasm": "tree-sitter-bash.wasm" },
@@ -14,7 +14,7 @@
     "cpp": { "aliases": ["cpp", "c++", "cc", "cxx", "hpp", "hh", "hxx"], "wasm": "tree-sitter-cpp.wasm" },
     "c_sharp": {
       "aliases": ["cs", "csharp", "c#"],
-      "wasm": "tree-sitter-c_sharp.wasm",
+      "wasm": null,
       "desktop": false,
       "fallback": {
         "keywords": "abstract as async await base break case catch checked class const continue default delegate do else enum event explicit extern finally fixed for foreach get goto if implicit in init interface internal is lock nameof namespace new operator out override params partial private protected public readonly record ref required return sealed set sizeof stackalloc static struct switch this throw try typeof unchecked unsafe using var virtual void volatile when where while with yield",
