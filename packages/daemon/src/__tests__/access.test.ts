@@ -386,7 +386,7 @@ describe("guests", () => {
   test("chat guests send as themselves; drive is needed to stop", async () => {
     const { o, g, mine, other } = await setup("chat");
     await o.call("session.subscribe", { id: mine });
-    expect(await g.call("chat.send", { sessionId: mine, text: "hello from Sam" })).toEqual({ accepted: true });
+    expect(await g.call("chat.send", { sessionId: mine, text: "hello from Sam" })).toMatchObject({ accepted: true, messageId: expect.any(String) });
     const msg = await o.waitForEvent<Extract<DaemonEvent, { type: "user.message" }>>(
       (e) => e.type === "user.message",
     );
@@ -457,7 +457,7 @@ describe("guests", () => {
       (e) => e.type === "access.changed",
     );
     expect(changed.principal.level).toBe("chat");
-    expect(await g.call("chat.send", { sessionId: mine, text: "hi" })).toEqual({ accepted: true });
+    expect(await g.call("chat.send", { sessionId: mine, text: "hi" })).toMatchObject({ accepted: true });
     const invites = await o.call<Array<{ id: string; online: string[]; label?: string }>>("invite.list", {});
     expect(invites[0]).toMatchObject({ id: inviteId, online: ["Sam"], label: "For Sam" });
   });

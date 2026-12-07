@@ -28,6 +28,7 @@ import {
   toDisplayPath,
   type StoragePaths,
 } from "./paths.ts";
+import { transcriptMessages } from "./user-messages.ts";
 import { responseEditedTipNote, responseWrittenTipNote } from "../context/system-prompt.ts";
 
 // ---------------------------------------------------------------------------
@@ -49,7 +50,12 @@ export type SessionLogEntry =
       sender?: "user" | "parent";
       author?: Author;
       steered?: boolean;
+      /** Set while the message waits in the transcript for the agent to read it (see message_state). */
+      delivery?: "unread";
+      /** For unread messages: what the agent-facing text is built from when it is read. */
+      pending?: UnreadPayload;
     }
+  | MessageStateEntry
   | {
       id: string;
       parentId: string | null;
@@ -109,6 +115,49 @@ export type SessionLogEntry =
       tokensUsed?: number;
       usagePercent?: number;
       usageLabel?: string;
+    };
+
+/** What an unread message still needs when the agent reads it (attachments are already saved). */
+export interface UnreadPayload {
+  mentions?: Mention[];
+  editedFiles?: string[];
+  cwd?: string | null;
+}
+
+/**
+ * A later change to an unread user message. The log stays append-only: the
+ * transcript shows the message where it was sent; the model reads it where
+ * its `read` entry is.
+ */
+export type MessageStateEntry =
+  | {
+      id: string;
+      parentId: string | null;
+      timestamp: string;
+      type: "message_state";
+      messageId: string;
+      change: "read";
+      /** Everything the agent sees for it, notes in front included. */
+      agentText: string;
+      injectedMacros?: string[];
+    }
+  | {
+      id: string;
+      parentId: string | null;
+      timestamp: string;
+      type: "message_state";
+      messageId: string;
+      change: "edit";
+      text: string;
+      mentions: Mention[];
+    }
+  | {
+      id: string;
+      parentId: string | null;
+      timestamp: string;
+      type: "message_state";
+      messageId: string;
+      change: "retract";
     };
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
@@ -189,11 +238,9 @@ export class SessionStore {
     const injected = new Set<string>();
     for (let i = startIdx; i < entries.length; i++) {
       const e = entries[i]!;
-      if (e.type === "user" && e.injectedMacros) {
-        for (const id of e.injectedMacros) {
-          injected.add(id);
-        }
-      }
+      const ids =
+        e.type === "user" ? e.injectedMacros : e.type === "message_state" && e.change === "read" ? e.injectedMacros : undefined;
+      for (const id of ids ?? []) injected.add(id);
     }
     return injected;
   }
@@ -335,19 +382,7 @@ export class SessionStore {
       const subLog = await this.readLog(sessionId, subagentId);
       const subTools = this.reconstructTools(subLog);
       const subTurns = this.reconstructTurns(subLog, subagentId);
-      const subMessages = subLog
-        .filter((e): e is Extract<SessionLogEntry, { type: "user" }> => e.type === "user")
-        .map((e) => ({
-          id: e.id,
-          text: e.text,
-          mentions: e.mentions,
-          attachments: e.attachments,
-          files: e.files,
-          timestamp: e.timestamp,
-          sender: e.sender,
-          author: e.author,
-          steered: e.steered,
-        }));
+      const subMessages = transcriptMessages(subLog);
       const subSections = allSections.filter((s) => s.subagentId === subagentId);
       out.push({
         id: subMeta.id,
@@ -464,19 +499,7 @@ export class SessionStore {
             !(isShellRunning?.(t.id) ?? false)),
       );
 
-    const messages = entries
-      .filter((e): e is Extract<SessionLogEntry, { type: "user" }> => e.type === "user")
-      .map((e) => ({
-        id: e.id,
-        text: e.text,
-        mentions: e.mentions,
-        attachments: e.attachments,
-        files: e.files,
-        timestamp: e.timestamp,
-        sender: e.sender,
-        author: e.author,
-        steered: e.steered,
-      }));
+    const messages = transcriptMessages(entries);
 
     return {
       ...this.toSummary(meta, runningTools, runningSubagents, activeTurn),
@@ -486,8 +509,7 @@ export class SessionStore {
       turns,
       subagents,
       browsers: meta.browsers ?? [],
-      // Queues live in the engine (ChatQueues); it fills these in.
-      queues: [],
+      // Schedules live in the engine (Schedules); it fills these in.
       schedules: [],
       hasInterruptedWork,
     };

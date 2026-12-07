@@ -40,13 +40,8 @@ export const METHOD_RULES = {
   "invite.update": owner,
   "invite.revoke": owner,
 
-  // chat guests may touch only their own items (checked against the queue).
-  "queue.update": { kind: "guest", min: "chat", session: "sessionId", ownItems: true },
-  "queue.remove": { kind: "guest", min: "chat", session: "sessionId", ownItems: true },
-  "queue.move": { kind: "guest", min: "chat", session: "sessionId", ownItems: true },
-  "queue.resume": drive("sessionId"),
-
-  // Messages and schedules: chat guests touch only what they wrote.
+  // Messages and schedules: chat guests touch only what they wrote (checked
+  // against the message or item by the server).
   "message.sendNow": { kind: "guest", min: "chat", session: "sessionId", ownItems: true },
   "message.edit": { kind: "guest", min: "chat", session: "sessionId", ownItems: true },
   "message.retract": { kind: "guest", min: "chat", session: "sessionId", ownItems: true },

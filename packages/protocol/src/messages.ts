@@ -448,32 +448,6 @@ export const ScheduleStateSchema = z.object({
 });
 export type ScheduleState = z.infer<typeof ScheduleStateSchema>;
 
-// --- Deprecated: phase-1 queue. Removed by the scheduling change; do not use in new code. ---
-/** @deprecated */
-export const QueueModeSchema = z.enum(["queue", "steer"]);
-/** @deprecated */
-export type QueueMode = z.infer<typeof QueueModeSchema>;
-/** @deprecated */
-export const QueuedMessageSchema = z.object({
-  id: z.string(),
-  text: z.string(),
-  mode: QueueModeSchema,
-  author: AuthorSchema,
-  createdAt: z.string(),
-  attachmentCount: z.number().int().nonnegative().default(0),
-  fileCount: z.number().int().nonnegative().default(0),
-});
-/** @deprecated */
-export type QueuedMessage = z.infer<typeof QueuedMessageSchema>;
-/** @deprecated */
-export const QueueStateSchema = z.object({
-  subagentId: z.string().optional(),
-  items: z.array(QueuedMessageSchema),
-  paused: z.boolean().default(false),
-});
-/** @deprecated */
-export type QueueState = z.infer<typeof QueueStateSchema>;
-
 export const UserMessageSchema = z.object({
   id: z.string(),
   text: z.string(),
@@ -550,8 +524,6 @@ export const SessionDetailSchema = SessionSummarySchema.extend({
   browsers: z.array(BrowserTabInfoSchema).default([]),
   /** Scheduled messages for the session (no subagentId) and each subagent with any. */
   schedules: z.array(ScheduleStateSchema).default([]),
-  /** @deprecated phase-1 queue; removed by the scheduling change. */
-  queues: z.array(QueueStateSchema).default([]),
   hasInterruptedWork: z.boolean(),
 });
 export type SessionDetail = z.infer<typeof SessionDetailSchema>;
@@ -686,23 +658,6 @@ export const RpcMethods = {
     subagentId: SafeIdSchema.optional(),
   }),
 
-  // --- Deprecated phase-1 queue methods; removed by the scheduling change. ---
-  "queue.update": z.object({
-    sessionId: SafeIdSchema,
-    subagentId: SafeIdSchema.optional(),
-    itemId: z.string(),
-    text: z.string().optional(),
-    mode: QueueModeSchema.optional(),
-  }),
-  "queue.remove": z.object({ sessionId: SafeIdSchema, subagentId: SafeIdSchema.optional(), itemId: z.string() }),
-  "queue.move": z.object({
-    sessionId: SafeIdSchema,
-    subagentId: SafeIdSchema.optional(),
-    itemId: z.string(),
-    index: z.number().int().nonnegative(),
-  }),
-  "queue.resume": z.object({ sessionId: SafeIdSchema, subagentId: SafeIdSchema.optional() }),
-
   // --- Remote access (owner only). Results: RemoteStatus. ---
   "remote.status": z.object({}),
   /** Serve teacode on the tailnet (tailscale serve, HTTPS). */
@@ -765,8 +720,6 @@ export const RpcMethods = {
      * Result: { accepted: true, messageId } when sent, { accepted: true, scheduled: ScheduledMessage } when scheduled.
      */
     schedule: ScheduleTriggerSchema.optional(),
-    /** @deprecated phase-1 queue; removed by the scheduling change. */
-    mode: QueueModeSchema.optional(),
   }),
   "chat.stop": z.object({
     sessionId: SafeIdSchema,
@@ -1177,12 +1130,6 @@ export const DaemonEventSchema = z.discriminatedUnion("type", [
     tabId: z.string().optional(),
     /** For `open`: the absolute path of a markdown file. */
     path: z.string().optional(),
-  }),
-  /** @deprecated phase-1 queue; removed by the scheduling change. */
-  z.object({
-    type: z.literal("queue.updated"),
-    sessionId: z.string(),
-    queue: QueueStateSchema,
   }),
   z.object({
     type: z.literal("schedule.updated"),
