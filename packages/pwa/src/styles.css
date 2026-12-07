@@ -4070,10 +4070,12 @@ button.tc-chip:active {
 
 .status-ind-scheduled {
   color: var(--accent-blue);
+  transition: color var(--status-fade, 200ms) ease, filter var(--status-fade, 200ms) ease;
 }
 
 .status-ind-shared {
   color: var(--accent-purple);
+  transition: color var(--status-fade, 200ms) ease, filter var(--status-fade, 200ms) ease;
 }
 
 .agent-stack {
@@ -4095,6 +4097,10 @@ button.tc-chip:active {
   background: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
   box-shadow: 0 0 0 1.5px var(--row-bg);
+  transition:
+    background-color var(--status-fade, 200ms) ease,
+    border-color var(--status-fade, 200ms) ease,
+    box-shadow var(--status-fade, 200ms) ease;
 }
 
 .agent-tile + .agent-tile {
@@ -4110,6 +4116,14 @@ button.tc-chip:active {
   height: 13px;
   border-radius: 3px;
   font-size: 8.5px;
+}
+
+.agent-tile-logo,
+.agent-tile-fallback,
+.agent-tile-term-sprite {
+  transition:
+    filter var(--status-fade, 200ms) ease,
+    opacity var(--status-fade, 200ms) ease;
 }
 
 .agent-tile-fallback {
@@ -4177,6 +4191,100 @@ button.tc-chip:active {
   background: var(--bg-active);
   border: 1px solid var(--border-subtle);
   box-shadow: 0 0 0 1.5px var(--row-bg);
+  transition:
+    color var(--status-fade, 200ms) ease,
+    background-color var(--status-fade, 200ms) ease,
+    border-color var(--status-fade, 200ms) ease,
+    box-shadow var(--status-fade, 200ms) ease;
+}
+
+/* ---------------------------------------------------------------------------
+   Quiet ("out of focus") rows: nothing is working and the row is not selected.
+   Tiles lose their background, border and row-colour cutout and the glyphs go
+   greyscale at about half strength, so idle sessions recede. Sizes, spacing and
+   overlap are untouched (colours only), so rows never shift when a session turns
+   active. Indicators that need the user (approval, error, unread) stay coloured.
+   --------------------------------------------------------------------------- */
+
+.session-status-quiet .agent-tile {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: 0 0 0 1.5px transparent;
+}
+
+.session-status-quiet .agent-tile-logo,
+.session-status-quiet .agent-tile-fallback,
+.session-status-quiet .agent-tile-term-sprite {
+  filter: grayscale(1);
+  opacity: 0.5;
+}
+
+.session-status-quiet .agent-stack-more {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: 0 0 0 1.5px transparent;
+  color: var(--text-muted);
+}
+
+.session-status-quiet .status-ind-scheduled,
+.session-status-quiet .status-ind-shared {
+  color: var(--text-muted);
+  filter: grayscale(1);
+}
+
+/* Terminals sit on their still idle frame instead of blinking. */
+.session-status-quiet .terminal-sprite-frame {
+  animation: none !important;
+}
+
+.session-status-quiet .terminal-sprite-idle .terminal-sprite-frame:nth-child(1) {
+  opacity: 1;
+}
+
+.session-status-quiet .terminal-sprite-idle .terminal-sprite-frame:nth-child(2) {
+  opacity: 0;
+}
+
+/* A mouse hovering a quiet row restores its colour (touch has no hover). */
+@media (hover: hover) {
+  .session-row:hover .session-status-quiet .agent-tile {
+    background: var(--bg-elevated);
+    border-color: var(--border-subtle);
+    box-shadow: 0 0 0 1.5px var(--row-bg);
+  }
+
+  .session-row:hover .session-status-quiet .agent-tile-terminal {
+    background: color-mix(in srgb, var(--accent-green) 14%, var(--bg-elevated));
+    border-color: color-mix(in srgb, var(--accent-green) 32%, transparent);
+  }
+
+  .session-row:hover .session-status-quiet .agent-tile-logo,
+  .session-row:hover .session-status-quiet .agent-tile-fallback,
+  .session-row:hover .session-status-quiet .agent-tile-term-sprite {
+    filter: none;
+    opacity: 1;
+  }
+
+  .session-row:hover .session-status-quiet .agent-stack-more {
+    background: var(--bg-active);
+    border-color: var(--border-subtle);
+    box-shadow: 0 0 0 1.5px var(--row-bg);
+    color: var(--text-secondary);
+  }
+
+  .session-row:hover .session-status-quiet .status-ind-scheduled {
+    color: var(--accent-blue);
+    filter: none;
+  }
+
+  .session-row:hover .session-status-quiet .status-ind-shared {
+    color: var(--accent-purple);
+    filter: none;
+  }
+
+  .session-row:hover .session-status-quiet .terminal-sprite-idle .terminal-sprite-frame:nth-child(2) {
+    animation: terminal-sprite-idle-fade 2400ms ease-in-out infinite !important;
+  }
 }
 
 /* Sits inside its own row (over the cwd line, growing up from the row's bottom edge) so

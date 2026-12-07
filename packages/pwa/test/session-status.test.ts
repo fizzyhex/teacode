@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { PermissionRequest, SessionSummary } from "../src/lib/protocol.ts";
-import { deriveSessionStatus, MAX_VISIBLE_AGENTS } from "../src/lib/session-status.ts";
+import { deriveSessionStatus, indicatorKeepsColour, MAX_VISIBLE_AGENTS } from "../src/lib/session-status.ts";
 
 function baseSummary(overrides: Partial<SessionSummary> = {}): SessionSummary {
   return {
@@ -165,5 +165,44 @@ describe("deriveSessionStatus", () => {
       "Claude & 2 subagents are working • 2 terminals running • Needs your approval • 1 message scheduled",
     );
     expect(tooltip([{ kind: "main", provider: "claude-code", label: "Claude", working: false }])).toBe("Idle");
+  });
+
+  test("a row is quiet only when nothing is working and it is not selected", () => {
+    const idleAgents: SessionSummary["agents"] = [
+      { kind: "main", provider: "claude-code", label: "Claude", working: false },
+      { id: "t1", kind: "terminal", label: "Shell", working: false },
+    ];
+    const quiet = deriveSessionStatus(baseSummary({ agents: idleAgents }));
+    expect(quiet.isActive).toBe(false);
+    expect(quiet.quiet).toBe(true);
+
+    // Selected rows show colour even when idle.
+    const selected = deriveSessionStatus(baseSummary({ agents: idleAgents }), { isSelected: true });
+    expect(selected.quiet).toBe(false);
+
+    // Anything working (main agent, subagent or terminal) makes the row active.
+    const workingKinds: SessionSummary["agents"][] = [
+      [{ kind: "main", provider: "claude-code", label: "Claude", working: true }],
+      [...idleAgents, { id: "s1", kind: "subagent", label: "Sub", working: true }],
+      [{ kind: "main", provider: "claude-code", label: "Claude", working: false }, { id: "t1", kind: "terminal", label: "Shell", working: true }],
+    ];
+    for (const agents of workingKinds) {
+      const view = deriveSessionStatus(baseSummary({ agents }));
+      expect(view.isActive).toBe(true);
+      expect(view.quiet).toBe(false);
+    }
+
+    // Legacy summaries without `agents`: an active turn or running subagents count as working.
+    expect(deriveSessionStatus(baseSummary({ activeTurn: true })).quiet).toBe(false);
+    expect(deriveSessionStatus(baseSummary({ runningSubagents: 1 })).quiet).toBe(false);
+    expect(deriveSessionStatus(baseSummary()).quiet).toBe(true);
+  });
+
+  test("only indicators that need the user keep colour on quiet rows", () => {
+    expect(indicatorKeepsColour("approval")).toBe(true);
+    expect(indicatorKeepsColour("error")).toBe(true);
+    expect(indicatorKeepsColour("unread")).toBe(true);
+    expect(indicatorKeepsColour("scheduled")).toBe(false);
+    expect(indicatorKeepsColour("shared")).toBe(false);
   });
 });

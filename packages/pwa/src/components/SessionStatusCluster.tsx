@@ -99,7 +99,8 @@ interface SessionStatusClusterProps {
 /**
  * Compact session-list status cluster: contextual indicators (only when relevant)
  * beside a tight overlapping stack of provider/terminal icons with corner throbbers
- * on working agents.
+ * on working agents. Rows with nothing working (and not selected) render "quiet":
+ * greyscale, backgroundless tiles; see `.session-status-quiet` in styles.css.
  */
 export function SessionStatusCluster({ status }: SessionStatusClusterProps) {
   const hasIcons = status.visibleAgents.length > 0;
@@ -108,7 +109,7 @@ export function SessionStatusCluster({ status }: SessionStatusClusterProps) {
 
   return (
     <span
-      class="session-status-cluster"
+      class={status.quiet ? "session-status-cluster session-status-quiet" : "session-status-cluster"}
       title={status.tooltip || undefined}
       role="status"
       aria-label={status.tooltip || undefined}

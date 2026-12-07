@@ -27,6 +27,14 @@ export interface StatusIndicator {
   count?: number;
 }
 
+/**
+ * Indicators that need the user keep their colour on a quiet row; the purely
+ * informational ones (scheduled, shared) go greyscale there.
+ */
+export function indicatorKeepsColour(kind: StatusIndicatorKind): boolean {
+  return kind === "approval" || kind === "error" || kind === "unread";
+}
+
 export interface SessionStatusView {
   /** Visible icon slots (up to MAX_VISIBLE_AGENTS), ordered main -> working subagents -> terminals -> idle. */
   visibleAgents: SessionAgentSlot[];
@@ -38,6 +46,13 @@ export interface SessionStatusView {
   indicators: StatusIndicator[];
   /** True when any agent or terminal in the session is actively working. */
   anyWorking: boolean;
+  /** Something in the session is working (main agent, subagent or terminal). */
+  isActive: boolean;
+  /**
+   * The row should render "out of focus": nothing is working and it is not the selected
+   * session. Quiet rows grey out their tiles and informational indicators.
+   */
+  quiet: boolean;
   /** Concise human-readable detail for tooltip / long-press. */
   tooltip: string;
 }
@@ -236,6 +251,8 @@ export function deriveSessionStatus(
     allAgents,
     indicators,
     anyWorking,
+    isActive: anyWorking,
+    quiet: !anyWorking && !opts.isSelected,
     tooltip,
   };
 }
