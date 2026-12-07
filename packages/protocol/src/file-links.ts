@@ -29,7 +29,7 @@ export function fileLinkPath(rawTarget: string): string | null {
 
   t = t.replaceAll("\\", "/");
   // UNC / protocol-relative: a network share, never fetched on anyone's behalf.
-  if (!t || t.startsWith("//")) return null;
+  if (!t || isNonLocalPath(t)) return null;
   if (/[\0\r\n]/.test(t)) return null;
   return t;
 }
@@ -40,6 +40,18 @@ function safeDecode(s: string): string {
   } catch {
     return s;
   }
+}
+
+/**
+ * Whether a path names something that isn't a plain file on this machine: a
+ * network share (`\\host\s`, `//host/s`, and `/\host\s`, which Windows
+ * also reads as a share), a device or verbatim path (`\\.\pipe\x`,
+ * `\\?\…`) or an NT object path (`\??\…`). Nothing should ever touch
+ * one on anyone's behalf: even asking whether it exists connects to the host.
+ */
+export function isNonLocalPath(path: string): boolean {
+  const t = path.trim().replaceAll("\\", "/");
+  return t.startsWith("//") || t.startsWith("/??/");
 }
 
 /** Whether a normalised path is absolute (`/x`, `C:/x`) or home-relative (`~/x`). */

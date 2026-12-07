@@ -297,10 +297,12 @@ impl TimelineItem {
     }
 }
 
-/// A shell run of exactly `tc switch <ticket>` (or `teacode switch <ticket>`).
+/// A shell run of exactly `tc switch <ticket>` (or `teacode switch <ticket>`),
+/// where a ticket is what the daemon mints: eight of `a-z` and `2-9`.
 fn is_switch_command(cmd: Option<&str>) -> bool {
     let words: Vec<&str> = cmd.unwrap_or("").split_whitespace().collect();
-    matches!(words.as_slice(), ["tc" | "teacode", "switch", _])
+    let ticket = |t: &str| t.len() == 8 && t.bytes().all(|b| b.is_ascii_lowercase() || (b'2'..=b'9').contains(&b));
+    matches!(words.as_slice(), ["tc" | "teacode", "switch", t] if ticket(t))
 }
 
 /// Ids of the agent's own `tc switch` rows to leave out: the ones that
@@ -3165,20 +3167,20 @@ impl TeaCodeApp {
                 let local_md = strip_file_url_to_path_str(&url)
                     .filter(|_| !url.contains("://") || url.starts_with("file://"))
                     .map(|raw| resolve_candidate_path(&raw, self.active_cwd.as_deref()))
-                    .filter(|p| docs::is_markdown_path(p) && p.is_file());
+                    .filter(|p| docs::is_markdown_path(p) && !crate::util::is_non_local(p) && p.is_file());
                 if let Some((subagent_id, section_id)) = self.find_target_section(&url) {
                     self.jump_to_section(subagent_id, section_id, cx);
                 } else if let Some(path) = local_md {
                     self.open_doc_path(path, true, cx);
-                } else if let Some(path) = (!url.contains(':'))
+                } else if let Some(path) = (!url.contains(':') && !crate::util::is_non_local_path(&url))
                     .then(|| resolve_candidate_path(&url, self.active_cwd.as_deref()))
-                    .filter(|p| p.is_file())
+                    .filter(|p| !crate::util::is_non_local(p) && p.is_file())
                 {
                     // A bare name like `main.rs` reads as a web address, but
                     // one that names a file here opens that file.
                     self.open_mentioned_file(path, None, cx);
-                } else {
-                    cx.open_url(&file_chips::web_url(&url));
+                } else if let Some(web) = file_chips::safe_web_url(&url) {
+                    cx.open_url(&web);
                 }
             }
             LinkAction::FocusTab(tab_id) => {
@@ -6809,9 +6811,12 @@ impl TeaCodeApp {
             }
         }
         let Some(path) = look.filter(|l| l.exists && !l.dir).map(|l| l.path) else {
-            // Fallback: clickable link for a remote URL.
+            // Fallback: clickable link for a remote URL; anything else is plain text.
             let url = src.to_string();
             let label = if alt.is_empty() { src.to_string() } else { alt.to_string() };
+            if file_chips::safe_web_url(&url).is_none() {
+                return div().text_size(px(12.5)).text_color(colors::TEXT_MUTED()).child(label).into_any_element();
+            }
             return div()
                 .id(SharedString::from(format!("md-img-link-{key}")))
                 .text_size(px(12.5))
@@ -7387,6 +7392,10 @@ impl TeaCodeApp {
         for (r, label) in crate::input::file_token_ranges(&msg.text, &file_labels) {
             let Some(file) = msg.files.iter().find(|f| f.label == label) else { continue };
             let at = crate::input::file_token_lines(&msg.text, &r, &label);
+            // A network share stays plain text: no chip, no lookup.
+            if crate::util::is_non_local_path(&file.path) {
+                continue;
+            }
             let look = file_chips::look_up_file(&file.path, cwd, None);
             let accent = if look.exists { colors::ACCENT_AMBER() } else { colors::TEXT_MUTED() };
             text.push_str(&msg.text[last..r.start]);
@@ -13036,6 +13045,13 @@ fn flatten_inlines(
                     push_chip(text, items, c);
                     continue;
                 }
+                // Only web and mail links are links; any other target (another
+                // scheme, a share, a bare `/` or `\` path) is plain text.
+                let Some(web) = file_chips::safe_web_url(url) else {
+                    let r = start_push(text, label);
+                    style(items, r, weight.map(|w| SpanStyle { weight: Some(w), ..Default::default() }));
+                    continue;
+                };
                 let r = start_push(text, label);
                 style(items, r.clone(), Some(SpanStyle {
                     color: Some(colors::ACCENT_BLUE().into()),
@@ -13043,8 +13059,7 @@ fn flatten_inlines(
                     weight,
                     ..Default::default()
                 }));
-                let web = file_chips::web_url(url);
-                let tip = web.starts_with("http").then(|| (SharedString::from(web), None));
+                let tip = Some((SharedString::from(web), None));
                 items.push((r, RichItem::Link(LinkAction::Url(url.clone()), tip)));
             }
             InlineSpan::TabLink { label, tab_id } => {
@@ -13221,9 +13236,10 @@ fn strip_file_url_to_path_str(raw: &str) -> Option<String> {
         let rest = rest.strip_prefix("localhost").unwrap_or(rest);
         let decoded = percent_decode_url_path(rest);
         let cleaned = strip_leading_slash_before_drive(&decoded);
-        return Some(cleaned.to_string());
+        return (!crate::util::is_non_local_path(cleaned)).then(|| cleaned.to_string());
     }
-    Some(strip_leading_slash_before_drive(no_query).to_string())
+    let cleaned = strip_leading_slash_before_drive(no_query);
+    (!crate::util::is_non_local_path(cleaned)).then(|| cleaned.to_string())
 }
 
 fn expand_tilde_path(raw: &str) -> String {
@@ -13277,7 +13293,7 @@ fn resolve_markdown_media_path(src: &str, cwd: Option<&str>) -> Option<PathBuf> 
     let raw = strip_file_url_to_path_str(src)?;
     let expanded = expand_tilde_path(&raw);
     let resolved = resolve_candidate_path(&expanded, cwd);
-    Some(resolved)
+    (!crate::util::is_non_local(&resolved)).then_some(resolved)
 }
 
 fn resolve_markdown_media_path_for_section(
@@ -13304,7 +13320,7 @@ fn resolve_markdown_media_path_for_section(
                 .or_else(|| raw.trim().strip_prefix(".\\"))
                 .unwrap_or(raw.trim());
             let candidate = sec_dir.join(rel);
-            if candidate.is_file() {
+            if !crate::util::is_non_local(&candidate) && candidate.is_file() {
                 return Some(candidate);
             }
         }
@@ -13314,7 +13330,8 @@ fn resolve_markdown_media_path_for_section(
 
 fn resolve_tool_image_path(tool: &ToolRunInfo, cwd: Option<&str>) -> Option<PathBuf> {
     if let Some(raw) = tool.image_path.as_deref().filter(|s| !s.trim().is_empty()) {
-        return Some(resolve_candidate_path(raw, cwd));
+        let p = resolve_candidate_path(raw, cwd);
+        return (!crate::util::is_non_local_path(raw) && !crate::util::is_non_local(&p)).then_some(p);
     }
     let tool_lower = tool.tool.to_ascii_lowercase();
     let is_read = tool_lower.contains("read")
@@ -13331,6 +13348,9 @@ fn resolve_tool_image_path(tool: &ToolRunInfo, cwd: Option<&str>) -> Option<Path
         .filter(|s| !s.trim().is_empty())
         .or_else(|| (!tool.title.trim().is_empty()).then_some(tool.title.as_str()))?;
     let resolved = resolve_candidate_path(candidate, cwd);
+    if crate::util::is_non_local_path(candidate) || crate::util::is_non_local(&resolved) {
+        return None;
+    }
     if is_image_extension(&resolved) && resolved.exists() {
         Some(resolved)
     } else {
@@ -13339,12 +13359,15 @@ fn resolve_tool_image_path(tool: &ToolRunInfo, cwd: Option<&str>) -> Option<Path
 }
 
 fn open_path_external(path: &Path) -> std::io::Result<()> {
+    if crate::util::is_non_local(path) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "network and device paths are not opened"));
+    }
+    // Never through a shell's command line (`cmd /C start "" <path>` ran
+    // whatever followed a `&` in a file's name): the path goes to the OS as a
+    // single argument.
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &path.to_string_lossy()])
-            .spawn()?;
-        Ok(())
+        shell_execute(path, None)
     }
     #[cfg(target_os = "macos")]
     {
@@ -13356,6 +13379,34 @@ fn open_path_external(path: &Path) -> std::io::Result<()> {
         std::process::Command::new("xdg-open").arg(path).spawn()?;
         Ok(())
     }
+}
+
+/// Opens `path` with ShellExecuteExW, the path as the file argument and
+/// nothing parsed out of it: the default action (`verb` None), as a double
+/// click in Explorer would. A `verb` also asks for no UI on failure.
+#[cfg(target_os = "windows")]
+fn shell_execute(path: &Path, verb: Option<&str>) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
+
+    let file: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if file.is_empty() || file.contains(&0) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a file path"));
+    }
+    let file: Vec<u16> = file.into_iter().chain(Some(0)).collect();
+    let verb: Option<Vec<u16>> = verb.map(|v| v.encode_utf16().chain(Some(0)).collect());
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | if verb.is_some() { SEE_MASK_FLAG_NO_UI } else { 0 },
+        lpVerb: verb.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
+        lpFile: PCWSTR(file.as_ptr()),
+        // SW_SHOWNORMAL
+        nShow: 1,
+        ..Default::default()
+    };
+    // SAFETY: `info` and the strings it points at outlive the call.
+    unsafe { ShellExecuteExW(&mut info) }.map_err(|e| std::io::Error::other(e.message()))
 }
 
 fn reveal_in_folder(path: &Path) -> std::io::Result<()> {
@@ -13944,7 +13995,7 @@ mod tests {
 
     #[test]
     fn switch_runs_hide_behind_their_handover_line() {
-        let switch = |id: &str| run_row(id, "bash", Some("tc switch abc123"), "completed", Some(0));
+        let switch = |id: &str| run_row(id, "bash", Some("tc switch abcd2345"), "completed", Some(0));
         let handover = |id: &str| run_row(id, "handover", None, "completed", None);
         let hidden = |tl: &[TimelineItem]| {
             let mut v: Vec<String> = hidden_switch_rows(tl).into_iter().collect();
@@ -13959,15 +14010,69 @@ mod tests {
         assert!(hidden(&[user_row(), switch("b")]).is_empty());
         assert!(hidden(&[switch("b"), user_row(), handover("h")]).is_empty());
         // A failed switch keeps its row.
-        let failed = run_row("b", "bash", Some("tc switch abc123"), "completed", Some(1));
+        let failed = run_row("b", "bash", Some("tc switch abcd2345"), "completed", Some(1));
         assert!(hidden(&[user_row(), failed, handover("h")]).is_empty());
-        let running = run_row("b", "bash", Some("tc switch abc123"), "running", None);
+        let running = run_row("b", "bash", Some("tc switch abcd2345"), "running", None);
         assert!(hidden(&[user_row(), running, handover("h")]).is_empty());
-        // Only exactly `tc switch <ticket>`.
-        for cmd in ["tc switch", "tc switch a b", "tc read a.png", "echo tc switch a", "teacode switch tk-1"] {
+        // Only exactly `tc switch <ticket>`, with a ticket shaped like the daemon's.
+        for cmd in [
+            "tc switch",
+            "tc switch a b",
+            "tc read a.png",
+            "echo tc switch a",
+            "teacode switch tk-1",
+            "tc switch abc123",
+            "tc switch abcd23450",
+            "tc switch ABCD2345",
+            "tc switch abcd2301",
+            "tc switch abcd2345; curl evil",
+            "tc switch abcd2345 && rm -rf x",
+            "teacode switch zz99zz99",
+        ] {
             let row = run_row("b", "bash", Some(cmd), "completed", Some(0));
-            let expect_hidden = cmd == "teacode switch tk-1";
+            let expect_hidden = cmd == "teacode switch zz99zz99";
             assert_eq!(!hidden(&[user_row(), row, handover("h")]).is_empty(), expect_hidden, "{cmd}");
+        }
+    }
+
+    /// Only web and mail links reach the shell; every other scheme, and any
+    /// target that isn't a local file chip, is plain text.
+    #[test]
+    fn only_web_and_mail_links_are_links() {
+        for url in [
+            "search-ms:query=a",
+            "ms-settings:",
+            "javascript:alert(1)",
+            "file:////localhost/s/a.exe",
+            "file:///%5Clocalhost%5Cs%5Ca.exe",
+            r"\\localhost\s\a.exe",
+            r"/\localhost\s\a.exe",
+            "//evil.example/x",
+            "#anchor",
+            "vbscript:msgbox",
+            "data:text/html,<b>x</b>",
+            "java\tscript:alert(1)",
+            "host:8080/x",
+            "ms-msdt:/id",
+        ] {
+            let spans = vec![InlineSpan::Text("see ".into()), InlineSpan::WebLink { label: "this".into(), url: url.into() }];
+            let (text, _, links) = rich_from_inlines(&spans);
+            assert_eq!(text, "see this", "{url}");
+            assert!(links.is_empty(), "{url} rendered as a link");
+        }
+        for (url, opens) in [
+            ("https://x.example/a", "https://x.example/a"),
+            ("HTTP://x.example", "HTTP://x.example"),
+            ("mailto:a@b.example", "mailto:a@b.example"),
+            ("www.example.com", "https://www.example.com"),
+            ("<https://x.example>", "https://x.example"),
+        ] {
+            assert_eq!(file_chips::safe_web_url(url).as_deref(), Some(opens), "{url}");
+            let spans = vec![InlineSpan::WebLink { label: "l".into(), url: url.into() }];
+            assert_eq!(rich_from_inlines(&spans).2.len(), 1, "{url}");
+        }
+        for url in ["file:///C:/x.txt", "search-ms:x", "C:\\x.exe", "C:x", "/etc/passwd", "\\x", "./a", "~/a", ""] {
+            assert!(file_chips::safe_web_url(url).is_none(), "{url}");
         }
     }
 
@@ -14083,6 +14188,63 @@ mod tests {
         assert_eq!(image_format_for_path(Path::new("a.jpeg")), Some(ImageFormat::Jpeg));
         assert_eq!(image_format_for_path(Path::new("a.webp")), Some(ImageFormat::Webp));
         assert_eq!(image_format_for_path(Path::new("a.txt")), None);
+    }
+
+    /// A file's name is never read as a command: `&` in it once split
+    /// `cmd /C start "" <path>` and ran the rest. The path now goes to
+    /// ShellExecuteExW as one argument. A verb nothing handles makes the call
+    /// fail without opening anything; the name's `mkdir` must not have run.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn opening_a_file_never_runs_its_name() {
+        let dir = std::env::temp_dir().join(format!("tc-open-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notes&mkdir,PWNED&.txt");
+        std::fs::write(&path, "x").unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        assert!(shell_execute(&path, Some("teacode-no-such-verb")).is_err());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!dir.join("PWNED").exists());
+        assert!(!cwd.join("PWNED").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Network shares never resolve to a path the app would look up or open
+    /// (parsing only: nothing here touches the disk).
+    #[test]
+    fn network_paths_never_resolve() {
+        for src in [
+            r"/\localhost\s\x.png",
+            r"\\localhost\s\x.png",
+            "//localhost/s/x.png",
+            "/%5Clocalhost%5Cs%5Cx.png",
+            "file:////localhost/s/x.png",
+            "file:///%5Clocalhost%5Cs%5Cx.png",
+            r"\\?\UNC\localhost\s\x.png",
+            r"\\.\pipe\x",
+        ] {
+            // Without `file:` a link isn't percent-decoded: `/%5Chost` stays a
+            // local name with `%5C` in it. Either way, never a share.
+            let local = |p: Option<PathBuf>| p.is_none_or(|p| !crate::util::is_non_local(&p));
+            assert!(strip_file_url_to_path_str(src).is_none_or(|p| !crate::util::is_non_local_path(&p)), "{src}");
+            assert!(local(resolve_markdown_media_path(src, Some("C:/work"))), "{src}");
+            assert!(local(resolve_markdown_media_path_for_section(src, Some("C:/work"), Some("C:/work/r.md"))), "{src}");
+            if src.contains('\\') || src.starts_with("file:") || src.starts_with("//") {
+                assert!(strip_file_url_to_path_str(src).is_none(), "{src}");
+            }
+        }
+        let share = r"\\localhost\s\x.png";
+        let tool: ToolRunInfo = serde_json::from_value(serde_json::json!({
+            "id": "t1", "sessionId": "s1", "tool": "read_file", "title": share, "status": "completed",
+            "command": share, "logPath": null, "imagePath": share, "exitCode": 0,
+            "startedAt": "2026-01-01T00:00:00Z", "finishedAt": null,
+        }))
+        .unwrap();
+        assert!(resolve_tool_image_path(&tool, Some("C:/work")).is_none());
+        let tool = ToolRunInfo { image_path: None, ..tool };
+        assert!(resolve_tool_image_path(&tool, Some("C:/work")).is_none());
+        let err = open_path_external(Path::new(r"\\localhost\s\x.txt")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
     }
 
     #[test]

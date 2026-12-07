@@ -1,6 +1,7 @@
 import type { Server, ServerWebSocket } from "bun";
 import { randomUUID } from "node:crypto";
 import { hostname as osHostname } from "node:os";
+import { isNonLocalPath } from "@teacode/protocol/file-links";
 import {
   RpcErrorCodes,
   RpcMethods,
@@ -19,6 +20,7 @@ import {
   type RpcMethodName,
   type RpcResponse,
   type ScheduleTrigger,
+  type SessionAgentSummary,
 } from "@teacode/protocol";
 import type { SessionEngine, UiCommandEvent, UiCommandRouter } from "../engine/session-engine.ts";
 import {
@@ -134,6 +136,16 @@ const TARGETED_EVENTS = new Set<DaemonEvent["type"]>([
 const EVERYONE_EVENTS = new Set<DaemonEvent["type"]>(["approvals.updated", "licensing.updated"]);
 /** Session events guests never see: terminals belong to the owner's machine. */
 const OWNER_SESSION_EVENTS = new Set<DaemonEvent["type"]>(["terminal.data", "terminal.exit"]);
+
+/**
+ * A session summary (or detail) as a share-link guest sees it: a terminal
+ * keeps its tile, so its status still shows, but is called "Terminal"
+ * rather than by the command it runs.
+ */
+export function guestSessionView<T extends { agents?: SessionAgentSummary[] }>(s: T): T {
+  if (!s.agents?.some((a) => a.kind === "terminal")) return s;
+  return { ...s, agents: s.agents.map((a) => (a.kind === "terminal" ? { ...a, label: "Terminal" } : a)) };
+}
 
 class RpcFailure extends Error {
   constructor(
@@ -507,6 +519,17 @@ export class DaemonRpcServer implements UiCommandRouter {
         ? { ...event, session: { ...event.session, shared: true } }
         : event;
     const payload = JSON.stringify({ jsonrpc: "2.0", method: "event", params: outEvent });
+    // Guests get the same event with terminals unnamed (built once, if needed).
+    let guestPayload: string | undefined;
+    const forGuest = () =>
+      (guestPayload ??=
+        outEvent.type === "session.updated"
+          ? JSON.stringify({
+              jsonrpc: "2.0",
+              method: "event",
+              params: { ...outEvent, session: guestSessionView(outEvent.session) },
+            })
+          : payload);
     let lapsed = false;
     for (const ws of this.clients) {
       if (!this.eventVisibleTo(outEvent, ws)) continue;
@@ -515,7 +538,7 @@ export class DaemonRpcServer implements UiCommandRouter {
         lapsed = true;
         continue;
       }
-      ws.send(payload);
+      ws.send(ws.data.principal?.kind === "guest" ? forGuest() : payload);
     }
     if (lapsed && !this.sweeping) this.sweepExpired();
   }
@@ -1059,10 +1082,12 @@ export class DaemonRpcServer implements UiCommandRouter {
         const list = (await this.engine.listSessions(params.query as string | undefined)).map((s) =>
           this.isSessionShared(s.id) ? { ...s, shared: true } : s,
         );
-        return isGuest ? list.filter((s) => s.id === principal!.sessionId) : list;
+        return isGuest ? list.filter((s) => s.id === principal!.sessionId).map(guestSessionView) : list;
       }
-      case "session.get":
-        return this.engine.getSession(params.id as string);
+      case "session.get": {
+        const detail = await this.engine.getSession(params.id as string);
+        return isGuest && detail ? guestSessionView(detail) : detail;
+      }
       case "session.delete":
         await this.engine.deleteSession(params.id as string);
         await this.remote.onSessionDeleted(params.id as string);
@@ -1081,6 +1106,12 @@ export class DaemonRpcServer implements UiCommandRouter {
           (params.cwd as string | null) ?? null,
         );
       case "chat.send": {
+        // A mention names a file on this machine; a network share or device
+        // path never is one, and clients would otherwise look it up.
+        const files = params.files as { path: string }[] | undefined;
+        if (files?.some((f) => isNonLocalPath(f.path))) {
+          throw new Error("Mentioned files must be on this machine.");
+        }
         const sendParams = isGuest ? this.guestSendParams(params) : params;
         const { result, done } = await this.engine.submitChat({
           ...(sendParams as unknown as Parameters<SessionEngine["submitChat"]>[0]),

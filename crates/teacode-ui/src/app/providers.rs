@@ -757,7 +757,11 @@ impl TeaCodeApp {
                                                 .text_color(colors::TEXT_PRIMARY())
                                                 .hover(|s| s.underline())
                                                 .tooltip(tooltip("Open website", None))
-                                                .on_click(cx.listener(move |_this, _e, _w, cx| cx.open_url(&url)))
+                                                .on_click(cx.listener(move |_this, _e, _w, cx| {
+                                                    if let Some(url) = super::file_chips::safe_web_url(&url) {
+                                                        cx.open_url(&url);
+                                                    }
+                                                }))
                                                 .child(headline)
                                                 .child(icon(Icon::ArrowSquareOut, scale::ICON_SM, colors::TEXT_MUTED()))
                                                 .into_any_element(),

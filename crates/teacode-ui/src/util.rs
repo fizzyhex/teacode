@@ -436,6 +436,37 @@ pub fn tilde_path(path: &Path) -> String {
     s
 }
 
+/// Whether a path names something that isn't a plain file on this machine: a
+/// network share (`\\host\share`, `//host/share`, `/\host\share`, which
+/// Windows reads as a share too), a device or verbatim path (`\\.\pipe\x`,
+/// `\\?\…`) or an NT object path (`\??\…`). Such a path is never looked up on
+/// disk or handed to the shell: merely asking whether `\\host\share\x`
+/// exists makes Windows connect to `host` and offer it the user's
+/// credentials. Backslashes count as slashes, as in the protocol's
+/// `fileLinkPath`.
+pub fn is_non_local_path(raw: &str) -> bool {
+    let t = raw.trim();
+    let n = t.replace('\\', "/");
+    if n.starts_with("//") || n.starts_with("/??/") {
+        return true;
+    }
+    is_non_local(Path::new(t)) || is_non_local(Path::new(&n))
+}
+
+/// `is_non_local_path` for a parsed path: one whose prefix is anything but
+/// a plain drive letter (UNC, verbatim, device), or whose text starts `//`.
+pub fn is_non_local(p: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    if let Some(Component::Prefix(pre)) = p.components().next() {
+        // UNC, VerbatimUNC, DeviceNS, Verbatim and VerbatimDisk all count.
+        if !matches!(pre.kind(), Prefix::Disk(_)) {
+            return true;
+        }
+    }
+    let s = p.to_string_lossy().replace('\\', "/");
+    s.starts_with("//") || s.starts_with("/??/")
+}
+
 pub fn expand_tilde(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
     if trimmed == "~" {
@@ -715,6 +746,30 @@ pub fn sanitize_branch_name(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    // Parsing only: none of these is ever looked up on disk.
+    #[test]
+    fn network_and_device_paths_are_not_local() {
+        use super::is_non_local_path as nl;
+        for p in [
+            "/\\localhost\\s\\x",
+            "\\\\localhost\\s",
+            "//localhost/s",
+            "\\/localhost/s",
+            "\\\\?\\UNC\\localhost\\s",
+            "\\\\?\\C:\\x",
+            "\\\\.\\pipe\\x",
+            "//./pipe/x",
+            "\\??\\C:\\x",
+            "/??/C:/x",
+            "  \\\\localhost\\s  ",
+        ] {
+            assert!(nl(p), "{p}");
+        }
+        for p in ["C:\\x\\a.txt", "C:/x", "/etc/hosts", "./a", "../b", "src/lib.rs", "~/notes", "a\\b.txt", "\\temp\\a"] {
+            assert!(!nl(p), "{p}");
+        }
+    }
+
     #[test]
     fn sanitize_branch_name_cases() {
         use super::sanitize_branch_name as b;

@@ -96,20 +96,41 @@ pub(super) fn image_src_target(url: &str) -> Option<FileTarget> {
         }
     }
     let p = path.trim();
-    if p.is_empty() || p.starts_with("//") || p.starts_with("\\\\") || p.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
+    // A network share or device path (`\\host\s`, `/\host\s`, `//host/s`,
+    // `\\?\UNC\…`, `\\.\pipe\…`) is never this machine's file: it reads as
+    // plain text and is never looked up.
+    if p.is_empty() || crate::util::is_non_local_path(p) || p.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
         return None;
     }
     Some(FileTarget { path: p.to_string(), lines })
 }
 
-/// What a web link opens: `www.example.com` (no scheme) as `https://…`.
-pub(super) fn web_url(url: &str) -> String {
-    let t = url.trim();
-    if has_scheme(t) || t.starts_with(['#', '/', '.', '\\']) {
-        t.to_string()
-    } else {
-        format!("https://{t}")
+/// What a web link opens, or `None` when it isn't one the shell may be
+/// handed: only `http:`, `https:` and `mailto:` (the PWA's `isSafeUrl`), and
+/// `www.example.com` (no scheme) as `https://…`. Anything else (`file:`,
+/// `search-ms:`, `ms-settings:`, `javascript:`, a leading `/`, `\`, `.`, `~`
+/// or `#`, a drive path, control characters) is never opened: it reads as
+/// plain text. Local files go through the file chips instead.
+pub(super) fn safe_web_url(url: &str) -> Option<String> {
+    let mut t = url.trim();
+    if t.starts_with('<') && t.ends_with('>') {
+        t = t[1..t.len() - 1].trim();
     }
+    if t.is_empty() || t.chars().any(|c| c.is_control()) || t.starts_with(['#', '/', '.', '\\', '~']) {
+        return None;
+    }
+    let b = t.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        // A drive path (`C:\x`, `C:x`), or a one-letter scheme.
+        return None;
+    }
+    if let Some(colon) = t.find(':').filter(|_| has_scheme(t)) {
+        let scheme = t[..colon].to_ascii_lowercase();
+        return matches!(scheme.as_str(), "http" | "https" | "mailto").then(|| t.to_string());
+    }
+    // No scheme: a bare host such as `www.example.com`. A `:` here (`host:8080`)
+    // can't be a scheme, which has_scheme would have taken.
+    Some(format!("https://{t}"))
 }
 
 /// `https:`, `mailto:`, `tab:` … but not a drive letter (`C:\`, `C:/`).
@@ -241,6 +262,11 @@ pub(super) fn forget_file(raw: &str) {
 
 fn look_on_disk(raw: &str, cwd: Option<&str>, section_path: Option<&str>) -> FileLook {
     let primary = resolve_candidate_path(&expand_tilde_path(raw), cwd);
+    let missing = |path: PathBuf| FileLook { path, exists: false, dir: false, real_image: false };
+    // Never ask the disk about a share: that alone connects to the host.
+    if crate::util::is_non_local_path(raw) || crate::util::is_non_local(&primary) {
+        return missing(primary);
+    }
     let mut found = primary.exists().then(|| primary.clone());
     if found.is_none() && !crate::util::expand_tilde(raw).is_absolute() {
         let rel = raw.strip_prefix("./").or_else(|| raw.strip_prefix(".\\")).unwrap_or(raw);
@@ -248,7 +274,7 @@ fn look_on_disk(raw: &str, cwd: Option<&str>, section_path: Option<&str>) -> Fil
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .and_then(|s| crate::util::expand_tilde(s).parent().map(|d| d.join(rel)))
-            .filter(|p| p.exists());
+            .filter(|p| !crate::util::is_non_local(p) && p.exists());
     }
     match found {
         Some(path) => {
@@ -256,7 +282,7 @@ fn look_on_disk(raw: &str, cwd: Option<&str>, section_path: Option<&str>) -> Fil
             let real_image = !dir && is_image_extension(&path) && sniff_image(&path);
             FileLook { path, exists: true, dir, real_image }
         }
-        None => FileLook { path: primary, exists: false, dir: false, real_image: false },
+        None => missing(primary),
     }
 }
 
@@ -441,6 +467,30 @@ mod tests {
         assert!(file_link_target("#section").is_none());
         assert!(file_link_target("//server/share/a.txt").is_none());
         assert!(file_link_target("file:////server/share/a.txt").is_none());
+    }
+
+    /// Network shares and device paths, in every spelling a reply might use,
+    /// are never file chips (parsing only: nothing here touches the disk).
+    #[test]
+    fn network_paths_are_never_file_targets() {
+        for url in [
+            r"/\localhost\s\x.txt",
+            r"\\localhost\s\x.txt",
+            "//localhost/s/x.txt",
+            "/%5Clocalhost%5Cs%5Cx.txt",
+            "/%5C%5Clocalhost/s/x.txt",
+            "file:////localhost/s/x.txt",
+            "file:///%5Clocalhost%5Cs%5Cx.txt",
+            "file://localhost//localhost/s/x.txt",
+            "<file:////localhost/s/x.txt>",
+            r"\\?\UNC\localhost\s\x.txt",
+            r"\\.\pipe\x",
+            "file:///%5C%5C.%5Cpipe%5Cx",
+        ] {
+            assert!(file_link_target(url).is_none(), "{url}");
+            assert!(image_src_target(url).is_none(), "{url}");
+        }
+        assert!(image_src_target(r"/\localhost\s\pic.png").is_none());
     }
 
     #[test]

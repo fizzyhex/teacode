@@ -595,7 +595,7 @@ impl TeaCodeApp {
                 _ => p,
             }
         };
-        if path.is_file() {
+        if !crate::util::is_non_local(&path) && path.is_file() {
             if is_markdown_path(&path) {
                 self.open_doc_path(path, false, cx);
             } else if is_image_extension(&path) {
