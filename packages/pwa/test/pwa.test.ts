@@ -129,7 +129,6 @@ describe("session state reducer", () => {
       subagents: [],
       browsers: [],
       schedules: [],
-      queues: [],
       hasInterruptedWork: false,
     };
   }
