@@ -488,8 +488,10 @@ button:disabled {
   color: var(--bg-void);
 }
 
-.btn-primary:hover:not(:disabled) {
-  background: #ffffff;
+@media (hover: hover) {
+  .btn-primary:hover:not(:disabled) {
+    background: #ffffff;
+  }
 }
 
 .btn-secondary {
@@ -498,9 +500,11 @@ button:disabled {
   color: var(--text-primary);
 }
 
-.btn-secondary:hover:not(:disabled) {
-  background: var(--bg-hover);
-  border-color: var(--border-strong);
+@media (hover: hover) {
+  .btn-secondary:hover:not(:disabled) {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+  }
 }
 
 .btn-approve {
@@ -509,8 +513,10 @@ button:disabled {
   color: var(--accent-green);
 }
 
-.btn-approve:hover:not(:disabled) {
-  background: rgba(52, 211, 153, 0.22);
+@media (hover: hover) {
+  .btn-approve:hover:not(:disabled) {
+    background: rgba(52, 211, 153, 0.22);
+  }
 }
 
 .icon-btn {
@@ -532,9 +538,11 @@ button:disabled {
     transform var(--dur-fast) var(--ease-out);
 }
 
-.icon-btn:hover:not(:disabled) {
-  background: var(--bg-hover);
-  color: var(--text-primary);
+@media (hover: hover) {
+  .icon-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
 }
 
 .icon-btn-lit {
@@ -551,9 +559,11 @@ button:disabled {
   height: 16px;
 }
 
-.icon-btn-danger:hover:not(:disabled) {
-  color: var(--accent-red);
-  background: rgba(248, 113, 113, 0.12);
+@media (hover: hover) {
+  .icon-btn-danger:hover:not(:disabled) {
+    color: var(--accent-red);
+    background: rgba(248, 113, 113, 0.12);
+  }
 }
 
 .text-btn {
@@ -575,9 +585,11 @@ button:disabled {
     transform var(--dur-fast) var(--ease-out);
 }
 
-.text-btn:hover:not(:disabled) {
-  background: var(--bg-hover);
-  color: var(--text-primary);
+@media (hover: hover) {
+  .text-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
 }
 
 .text-btn-xs {
@@ -948,18 +960,25 @@ button:disabled {
     transform var(--dur-fast) var(--ease-out);
 }
 
-.session-row:hover {
-  --row-bg: var(--bg-hover);
-  background: var(--bg-hover);
+@media (hover: hover) {
+  .session-row:hover {
+    --row-bg: var(--bg-hover);
+    background: var(--bg-hover);
+  }
 }
 
 .session-row:active {
   transform: scale(0.99);
 }
 
-.session-row-active,
-.session-row-active:hover {
+.session-row-active {
   --row-bg: var(--bg-active);
+}
+
+@media (hover: hover) {
+  .session-row-active:hover {
+    --row-bg: var(--bg-active);
+  }
 }
 
 .session-row-active {
@@ -1116,8 +1135,10 @@ button:disabled {
     color var(--dur) var(--ease-out);
 }
 
-.subagent-pill:hover {
-  color: var(--text-primary);
+@media (hover: hover) {
+  .subagent-pill:hover {
+    color: var(--text-primary);
+  }
 }
 
 @media (pointer: coarse) {
@@ -1493,8 +1514,10 @@ button:disabled {
   opacity: 1;
 }
 
-.tool-summary:hover:not(:disabled) {
-  background: var(--bg-hover);
+@media (hover: hover) {
+  .tool-summary:hover:not(:disabled) {
+    background: var(--bg-hover);
+  }
 }
 
 .tool-status-icon {
@@ -1679,8 +1702,10 @@ button:disabled {
   transition: background var(--dur) var(--ease-out), transform var(--dur-fast) var(--ease-out);
 }
 
-.jump-bottom-btn:hover {
-  background: var(--bg-active);
+@media (hover: hover) {
+  .jump-bottom-btn:hover {
+    background: var(--bg-active);
+  }
 }
 
 .jump-bottom-btn:active {
@@ -1821,8 +1846,10 @@ button:disabled {
   transition: color var(--dur) var(--ease-out);
 }
 
-.scheduled-toggle:hover {
-  color: var(--text-primary);
+@media (hover: hover) {
+  .scheduled-toggle:hover {
+    color: var(--text-primary);
+  }
 }
 
 .scheduled-toggle-icon {
@@ -1890,8 +1917,10 @@ button:disabled {
   transition: background var(--dur-fast) var(--ease-out);
 }
 
-.scheduled-row:hover:not(:disabled) {
-  background: var(--bg-hover);
+@media (hover: hover) {
+  .scheduled-row:hover:not(:disabled) {
+    background: var(--bg-hover);
+  }
 }
 
 .scheduled-row:disabled {
@@ -2087,8 +2116,10 @@ button:disabled {
     transform var(--dur-fast) var(--ease-out);
 }
 
-.model-chip:hover {
-  background: var(--bg-hover);
+@media (hover: hover) {
+  .model-chip:hover {
+    background: var(--bg-hover);
+  }
 }
 
 .model-chip:active {
@@ -2342,8 +2373,10 @@ button:disabled {
   color: var(--bg-void);
 }
 
-.btn-circle-send:hover:not(:disabled) {
-  background: #ffffff;
+@media (hover: hover) {
+  .btn-circle-send:hover:not(:disabled) {
+    background: #ffffff;
+  }
 }
 
 /* Send button: long-press / right-click opens its menu, so no OS callout or text selection. */
@@ -2382,8 +2415,10 @@ button:disabled {
   animation: pop-in var(--dur) var(--ease-out);
 }
 
-.btn-circle-stop:hover:not(:disabled) {
-  background: rgba(248, 113, 113, 0.25);
+@media (hover: hover) {
+  .btn-circle-stop:hover:not(:disabled) {
+    background: rgba(248, 113, 113, 0.25);
+  }
 }
 
 /* ---------------------------------------------------------------------------
@@ -2431,8 +2466,10 @@ button:disabled {
   color: var(--text-secondary);
 }
 
-.menu-item:hover {
-  background: var(--bg-hover);
+@media (hover: hover) {
+  .menu-item:hover {
+    background: var(--bg-hover);
+  }
 }
 
 @media (pointer: coarse) {
@@ -2492,9 +2529,14 @@ button:disabled {
   min-width: 0;
 }
 
-.picker-row:hover,
 .picker-row-active {
   background: var(--bg-active);
+}
+
+@media (hover: hover) {
+  .picker-row:hover {
+    background: var(--bg-active);
+  }
 }
 
 .picker-name {
@@ -2675,8 +2717,10 @@ button:disabled {
   text-align: left;
 }
 
-.model-row:hover {
-  background: var(--bg-hover);
+@media (hover: hover) {
+  .model-row:hover {
+    background: var(--bg-hover);
+  }
 }
 
 .model-row-active {
@@ -2873,14 +2917,22 @@ button:disabled {
   color: var(--accent-leaf);
 }
 
-.trigger-opt:hover {
-  background: var(--bg-hover);
+@media (hover: hover) {
+  .trigger-opt:hover {
+    background: var(--bg-hover);
+  }
 }
 
-.trigger-opt-active,
-.trigger-opt-active:hover {
+.trigger-opt-active {
   border-color: rgba(168, 255, 187, 0.4);
   background: rgba(168, 255, 187, 0.06);
+}
+
+@media (hover: hover) {
+  .trigger-opt-active:hover {
+    border-color: rgba(168, 255, 187, 0.4);
+    background: rgba(168, 255, 187, 0.06);
+  }
 }
 
 .trigger-opt-title {
@@ -2927,8 +2979,10 @@ button:disabled {
     transform var(--dur-fast) var(--ease-out);
 }
 
-.preset-chip:hover {
-  color: var(--text-primary);
+@media (hover: hover) {
+  .preset-chip:hover {
+    color: var(--text-primary);
+  }
 }
 
 .preset-chip:active {
@@ -3611,9 +3665,14 @@ button.tc-chip:active {
   transition: filter var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
 }
 
-.effort-pill-btn:hover,
 .effort-pill-open {
   filter: brightness(1.18);
+}
+
+@media (hover: hover) {
+  .effort-pill-btn:hover {
+    filter: brightness(1.18);
+  }
 }
 
 .effort-pill-btn:active {
@@ -3642,9 +3701,11 @@ button.tc-chip:active {
     color var(--dur-fast) var(--ease-out);
 }
 
-.effort-chip:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
+@media (hover: hover) {
+  .effort-chip:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
 }
 
 .effort-chip-active.effort-chip-none {
@@ -3824,8 +3885,10 @@ button.tc-chip:active {
   color: var(--text-muted);
 }
 
-.session-row-new:hover {
-  color: var(--text-secondary);
+@media (hover: hover) {
+  .session-row-new:hover {
+    color: var(--text-secondary);
+  }
 }
 
 .session-row-new-icon {
@@ -3945,9 +4008,11 @@ button.tc-chip:active {
     transform var(--dur-fast) var(--ease-out);
 }
 
-.msg-action-btn:hover:not(:disabled) {
-  background: var(--bg-hover);
-  color: var(--text-primary);
+@media (hover: hover) {
+  .msg-action-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
 }
 
 .msg-action-btn:active:not(:disabled) {
@@ -3958,26 +4023,37 @@ button.tc-chip:active {
   color: var(--accent-leaf);
 }
 
-.msg-action-btn-leaf:hover:not(:disabled) {
-  background: rgba(168, 255, 187, 0.14);
-  color: var(--accent-leaf);
+@media (hover: hover) {
+  .msg-action-btn-leaf:hover:not(:disabled) {
+    background: rgba(168, 255, 187, 0.14);
+    color: var(--accent-leaf);
+  }
 }
 
 .msg-action-btn-danger {
   color: rgba(248, 113, 113, 0.82);
 }
 
-.msg-action-btn-danger:hover:not(:disabled) {
-  background: rgba(248, 113, 113, 0.14);
-  color: var(--accent-red);
+@media (hover: hover) {
+  .msg-action-btn-danger:hover:not(:disabled) {
+    background: rgba(248, 113, 113, 0.14);
+    color: var(--accent-red);
+  }
 }
 
 /* First tap of a two-tap confirm: solid red until the window lapses. */
-.msg-action-btn-armed,
-.msg-action-btn-armed:hover:not(:disabled) {
+.msg-action-btn-armed {
   background: rgba(248, 113, 113, 0.26);
   color: var(--accent-red);
   box-shadow: inset 0 0 0 1px var(--accent-red);
+}
+
+@media (hover: hover) {
+  .msg-action-btn-armed:hover:not(:disabled) {
+    background: rgba(248, 113, 113, 0.26);
+    color: var(--accent-red);
+    box-shadow: inset 0 0 0 1px var(--accent-red);
+  }
 }
 
 @media (pointer: coarse) {
@@ -4100,8 +4176,10 @@ button.tc-chip:active {
     transform var(--dur-fast) var(--ease-out);
 }
 
-.delivery-ticks:hover {
-  background: rgba(255, 255, 255, 0.06);
+@media (hover: hover) {
+  .delivery-ticks:hover {
+    background: rgba(255, 255, 255, 0.06);
+  }
 }
 
 .delivery-ticks:active {
@@ -4112,16 +4190,20 @@ button.tc-chip:active {
   color: var(--text-muted);
 }
 
-.delivery-ticks-unread:hover {
-  color: var(--text-secondary);
+@media (hover: hover) {
+  .delivery-ticks-unread:hover {
+    color: var(--text-secondary);
+  }
 }
 
 .delivery-ticks-read {
   color: rgba(168, 255, 187, 0.85);
 }
 
-.delivery-ticks-read:hover {
-  color: var(--accent-leaf);
+@media (hover: hover) {
+  .delivery-ticks-read:hover {
+    color: var(--accent-leaf);
+  }
 }
 
 @media (pointer: coarse) {
@@ -4553,5 +4635,20 @@ button.tc-chip:active {
   .terminal-sprite-idle .terminal-sprite-frame:nth-child(1),
   .terminal-sprite-running .terminal-sprite-frame:nth-child(3) {
     opacity: 1 !important;
+  }
+}
+
+/* Touch has no hover, so list rows and buttons that only had a hover tint get a press tint instead. */
+@media (hover: none) {
+  .menu-item:active,
+  .model-row:active,
+  .scheduled-row:active:not(:disabled),
+  .tool-summary:active:not(:disabled),
+  .effort-chip:active {
+    background: var(--bg-hover);
+  }
+
+  .picker-row:active {
+    background: var(--bg-active);
   }
 }

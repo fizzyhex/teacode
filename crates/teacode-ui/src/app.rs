@@ -31,7 +31,7 @@ use crate::highlight::{color_for_highlight, highlight_code, HighlightSpan};
 use crate::icons::{broadcast_live_icon, flipbook_book_icon, icon, Icon};
 use crate::input::{
     active_macro_query, active_mention_query_for_models, active_slash_query, macro_ranges,
-    media_token_ranges, mention_ranges, TextInput, TextInputEvent,
+    leading_mention_ranges, media_token_ranges, mention_ranges, TextInput, TextInputEvent,
 };
 use crate::markdown::{parse_markdown, InlineSpan, MdBlock};
 use crate::media::{
@@ -295,6 +295,47 @@ impl TimelineItem {
             Self::TurnFinished(_) => 3,
         }
     }
+}
+
+/// A shell run of exactly `tc switch <ticket>` (or `teacode switch <ticket>`).
+fn is_switch_command(cmd: Option<&str>) -> bool {
+    let words: Vec<&str> = cmd.unwrap_or("").split_whitespace().collect();
+    matches!(words.as_slice(), ["tc" | "teacode", "switch", _])
+}
+
+/// Ids of the agent's own `tc switch` rows to leave out: the ones that
+/// succeeded, with the "handed over to" row (tool `handover`) beside them in
+/// the same unbroken run of tool rows, which says the same thing. A switch
+/// that failed has no such row and keeps its row with the error.
+fn hidden_switch_rows(timeline: &[TimelineItem]) -> std::collections::HashSet<String> {
+    let succeeded_switch = |item: &TimelineItem| match item {
+        TimelineItem::Tool(t) => {
+            matches!(t.tool.as_str(), "bash" | "shell")
+                && t.status == ToolRunStatus::Completed
+                && t.exit_code.unwrap_or(0) == 0
+                && is_switch_command(t.command.as_deref())
+        }
+        _ => false,
+    };
+    // Whether a handover row follows (or, going back, precedes) `ix` before any other kind of row.
+    let handover_beside = |ix: usize, forward: bool| {
+        let mut rest: Box<dyn Iterator<Item = &TimelineItem>> =
+            if forward { Box::new(timeline[ix + 1..].iter()) } else { Box::new(timeline[..ix].iter().rev()) };
+        rest.find_map(|it| match it {
+            TimelineItem::Tool(t) => (t.tool == "handover").then_some(true),
+            _ => Some(false),
+        })
+        .unwrap_or(false)
+    };
+    let mut hidden = std::collections::HashSet::new();
+    for (ix, item) in timeline.iter().enumerate() {
+        if let TimelineItem::Tool(t) = item {
+            if succeeded_switch(item) && (handover_beside(ix, true) || handover_beside(ix, false)) {
+                hidden.insert(t.id.clone());
+            }
+        }
+    }
+    hidden
 }
 
 /// A chip in a sent message: a file, an agent, a macro or an attachment.
@@ -820,6 +861,9 @@ pub struct TeaCodeApp {
     focus_handle: FocusHandle,
     selection: SharedSelection,
     chat_scroll: ChatScroll,
+    /// Set when a message is sent without a follow-up turn (nothing streams
+    /// to keep the view pinned): the next row to land scrolls into view.
+    follow_sent_until: std::cell::Cell<Option<Instant>>,
     chat_scrollbar: ScrollbarState,
     pending_scroll_section: Rc<RefCell<Option<String>>>,
     highlighted_section: Option<String>,
@@ -1139,6 +1183,7 @@ impl TeaCodeApp {
             focus_handle,
             selection,
             chat_scroll: ChatScroll::default(),
+            follow_sent_until: std::cell::Cell::new(None),
             chat_scrollbar: ScrollbarState::default(),
             pending_scroll_section: Rc::new(RefCell::new(None)),
             highlighted_section: None,
@@ -2745,8 +2790,19 @@ impl TeaCodeApp {
 
     fn extract_mentions_from_input(&self, text: &str) -> Vec<Mention> {
         let aliases = unique_aliases(&self.models);
+        self.mentions_for(mention_ranges(text, &aliases))
+    }
+
+    /// Only the mentions `text` starts with: they pick who answers; one
+    /// further in is just named.
+    fn leading_mentions_from_input(&self, text: &str) -> Vec<Mention> {
+        let aliases = unique_aliases(&self.models);
+        self.mentions_for(leading_mention_ranges(text, &aliases))
+    }
+
+    fn mentions_for(&self, found: Vec<(Range<usize>, String)>) -> Vec<Mention> {
         let mut out: Vec<Mention> = Vec::new();
-        for (_, alias) in mention_ranges(text, &aliases) {
+        for (_, alias) in found {
             let (model, reasoning) = self.mention_for(&alias);
             out.push(Mention {
                 agent: model.map(|m| m.agent_alias.clone()).unwrap_or(alias),
@@ -2868,7 +2924,7 @@ impl TeaCodeApp {
     }
 
     fn target_model_for_composer(&self, draft: &str) -> Option<&ModelInfo> {
-        let mentions = self.extract_mentions_from_input(draft);
+        let mentions = self.leading_mentions_from_input(draft);
         let candidate = mentions
             .first()
             .cloned()
@@ -3009,6 +3065,9 @@ impl TeaCodeApp {
         }
         self.client.call(format!("chat.send:{live_key}"), "chat.send", params);
         self.chat_scroll.scroll_to_bottom();
+        if no_follow_up && !is_scheduled {
+            self.follow_sent_until.set(Some(Instant::now() + Duration::from_secs(10)));
+        }
         self.picker = None;
         self.macro_picker = None;
         self.command_picker = None;
@@ -9824,6 +9883,7 @@ impl TeaCodeApp {
         let lit = self.composer_glow_level(!draft.is_empty());
         let draft_colors = find_colors(&draft);
         let mentions = self.extract_mentions_from_input(&draft);
+        let answering_mention = !self.leading_mentions_from_input(&draft).is_empty();
         let can_send = !draft.trim().is_empty() || !self.pending_attachments.is_empty();
         let active_cwd = self.active_cwd.clone();
         let default_model = self.active_default_model_label();
@@ -10334,7 +10394,7 @@ impl TeaCodeApp {
                                     })
                             })
                             .children(self.render_git_chip(cx))
-                            .when(mentions.is_empty(), |d| {
+                            .when(!answering_mention, |d| {
                                 d.children(default_model.map(|name| {
                                     div()
                                         .min_w_0()
@@ -11854,8 +11914,20 @@ impl TeaCodeApp {
         let at_bottom = max <= px(1.) || -effective_y >= max - px(32.);
         let streaming_active = self.is_active_streaming();
         let streaming = streaming_active || !self.active_streaming_sections().is_empty();
-        if at_bottom && self.pending_scroll_section.borrow().is_none() && (streaming || grew) {
+        let no_pending_jump = self.pending_scroll_section.borrow().is_none();
+        if at_bottom && no_pending_jump && (streaming || grew) {
             self.chat_scroll.scroll_to_bottom();
+        }
+        // A message sent without follow-up starts no turn, so nothing keeps
+        // the view pinned while its row arrives: follow it as a normal send
+        // does, wherever the reader was scrolled.
+        if let Some(until) = self.follow_sent_until.get() {
+            if until <= Instant::now() {
+                self.follow_sent_until.set(None);
+            } else if grew && no_pending_jump {
+                self.chat_scroll.scroll_to_bottom();
+                self.follow_sent_until.set(None);
+            }
         }
 
         // A jump to a section waits until the section's row exists.
@@ -12108,7 +12180,8 @@ impl TeaCodeApp {
         if empty {
             rows.push(ConvRow::Empty);
         }
-        let mut items = timeline.into_iter().peekable();
+        let hidden_switches = hidden_switch_rows(&timeline);
+        let mut items = timeline.into_iter().filter(|it| !matches!(it, TimelineItem::Tool(t) if hidden_switches.contains(&t.id))).peekable();
         while let Some(item) = items.next() {
             match item {
                 TimelineItem::Tool(tool) => {
@@ -13843,6 +13916,50 @@ fn tab_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run_row(id: &str, tool: &str, command: Option<&str>, status: &str, exit: Option<i32>) -> TimelineItem {
+        TimelineItem::Tool(
+            serde_json::from_value(serde_json::json!({
+                "id": id, "sessionId": "s", "tool": tool, "title": "t", "status": status,
+                "command": command, "logPath": null, "exitCode": exit,
+                "startedAt": "2026-01-01T00:00:00Z", "finishedAt": null,
+            }))
+            .unwrap(),
+        )
+    }
+
+    fn user_row() -> TimelineItem {
+        TimelineItem::TurnActive { id: "t".into(), started_at: "2026-01-01T00:00:00Z".into() }
+    }
+
+    #[test]
+    fn switch_runs_hide_behind_their_handover_line() {
+        let switch = |id: &str| run_row(id, "bash", Some("tc switch abc123"), "completed", Some(0));
+        let handover = |id: &str| run_row(id, "handover", None, "completed", None);
+        let hidden = |tl: &[TimelineItem]| {
+            let mut v: Vec<String> = hidden_switch_rows(tl).into_iter().collect();
+            v.sort();
+            v
+        };
+        assert_eq!(hidden(&[user_row(), switch("b"), handover("h")]), ["b"]);
+        assert_eq!(hidden(&[user_row(), handover("h"), switch("b")]), ["b"]);
+        let ls = run_row("x", "bash", Some("ls"), "completed", Some(0));
+        assert_eq!(hidden(&[user_row(), switch("b"), ls, handover("h")]), ["b"]);
+        // No handover row, or a message between: kept.
+        assert!(hidden(&[user_row(), switch("b")]).is_empty());
+        assert!(hidden(&[switch("b"), user_row(), handover("h")]).is_empty());
+        // A failed switch keeps its row.
+        let failed = run_row("b", "bash", Some("tc switch abc123"), "completed", Some(1));
+        assert!(hidden(&[user_row(), failed, handover("h")]).is_empty());
+        let running = run_row("b", "bash", Some("tc switch abc123"), "running", None);
+        assert!(hidden(&[user_row(), running, handover("h")]).is_empty());
+        // Only exactly `tc switch <ticket>`.
+        for cmd in ["tc switch", "tc switch a b", "tc read a.png", "echo tc switch a", "teacode switch tk-1"] {
+            let row = run_row("b", "bash", Some(cmd), "completed", Some(0));
+            let expect_hidden = cmd == "teacode switch tk-1";
+            assert_eq!(!hidden(&[user_row(), row, handover("h")]).is_empty(), expect_hidden, "{cmd}");
+        }
+    }
 
     #[test]
     fn rich_inlines_track_style_and_link_ranges() {
