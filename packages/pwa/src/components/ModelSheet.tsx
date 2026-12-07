@@ -1,14 +1,17 @@
+import { useLayoutEffect, useRef } from "preact/hooks";
 import {
   clampReasoning,
+  formatContextWindow,
+  groupModelsByProvider,
   reasoningLabel,
   reasoningLevels,
-  usableModels,
   type ReasoningLevel,
 } from "../lib/composer.ts";
 import type { ModelInfo } from "../lib/protocol.ts";
+import { providerBrandKey, providerLabel } from "../lib/providers.ts";
 import { models } from "../state/store.ts";
 import { Icon } from "./Icon.tsx";
-import { useLayoutEffect, useRef } from "preact/hooks";
+import { ProviderLogo } from "./ProviderLogo.tsx";
 import { useEscape } from "./useDismiss.ts";
 
 interface ModelSheetProps {
@@ -19,7 +22,14 @@ interface ModelSheetProps {
   onClose: () => void;
 }
 
-/** Pick the agent and model for the next message, grouped by agent. */
+function modelSubtitle(m: ModelInfo): string {
+  if (m.role === "licensing" || m.contextWindow <= 0) {
+    return m.description ? `@${m.agentAlias} · ${m.description}` : `@${m.agentAlias}`;
+  }
+  return `@${m.agentAlias} · ${formatContextWindow(m.contextWindow)} ctx · ${m.id}`;
+}
+
+/** Pick the model and reasoning effort for the next message, grouped by provider. */
 export function ModelSheet({ current, currentReasoning, onPick, onClose }: ModelSheetProps) {
   useEscape(true, onClose);
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -27,13 +37,8 @@ export function ModelSheet({ current, currentReasoning, onPick, onClose }: Model
   useLayoutEffect(() => {
     listRef.current?.querySelector(".model-row-active")?.scrollIntoView({ block: "center" });
   }, []);
-  const list = usableModels(models.value);
-  const groups: Array<{ alias: string; items: ModelInfo[] }> = [];
-  for (const m of list) {
-    const g = groups.find((x) => x.alias.toLowerCase() === m.agentAlias.toLowerCase());
-    if (g) g.items.push(m);
-    else groups.push({ alias: m.agentAlias, items: [m] });
-  }
+
+  const groups = groupModelsByProvider(models.value);
   const levels = current ? reasoningLevels(current) : [];
   const effort = current ? clampReasoning(current, currentReasoning) : undefined;
 
@@ -48,50 +53,73 @@ export function ModelSheet({ current, currentReasoning, onPick, onClose }: Model
         </div>
 
         {current && levels.length > 1 && (
-          <div class="effort-row" role="radiogroup" aria-label="Effort">
-            <span class="effort-label">Effort</span>
+          <div class="effort-row" role="radiogroup" aria-label="Reasoning effort">
+            <span class="effort-label">Reasoning</span>
             <div class="effort-options">
-              {levels.map((lvl) => (
-                <button
-                  key={lvl}
-                  type="button"
-                  role="radio"
-                  aria-checked={lvl === effort}
-                  class={lvl === effort ? "preset-chip preset-chip-active" : "preset-chip"}
-                  onClick={() => onPick(current, lvl, false)}
-                >
-                  {reasoningLabel(lvl)}
-                </button>
-              ))}
+              {levels.map((lvl) => {
+                const active = lvl === effort;
+                return (
+                  <button
+                    key={lvl}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    class={active ? `effort-chip effort-chip-${lvl} effort-chip-active` : `effort-chip effort-chip-${lvl}`}
+                    onClick={() => onPick(current, lvl, false)}
+                  >
+                    {reasoningLabel(lvl)}
+                  </button>
+                );
+              })}
             </div>
           </div>
         )}
 
         <div class="model-list" ref={listRef}>
-          {list.length === 0 && <p class="model-empty">No models are available on this computer yet.</p>}
-          {groups.map((g) => (
-            <div key={g.alias} class="model-group">
-              <div class="model-group-title">{g.alias}</div>
-              {g.items.map((m) => {
-                const selected = current?.id === m.id && current.provider === m.provider;
-                return (
-                  <button
-                    key={`${m.provider}:${m.id}`}
-                    type="button"
-                    class={selected ? "model-row model-row-active" : "model-row"}
-                    aria-pressed={selected}
-                    onClick={() => onPick(m, selected ? effort : undefined, true)}
-                  >
-                    <span class="model-row-copy">
-                      <span class="model-row-name">{m.displayName}</span>
-                      {m.description && <span class="model-row-desc">{m.description}</span>}
-                    </span>
-                    {selected && <Icon name="check" class="icon-sm model-row-check" />}
-                  </button>
-                );
-              })}
-            </div>
-          ))}
+          {groups.length === 0 && <p class="model-empty">No models are available on this computer yet.</p>}
+          {groups.map((g) => {
+            const brand = providerBrandKey(g.provider);
+            return (
+              <div key={g.provider} class="model-group" data-provider-brand={brand}>
+                <div class="model-group-header">
+                  <span class="model-group-dot" data-provider-brand={brand} aria-hidden="true" />
+                  <ProviderLogo provider={g.provider} size="xs" />
+                  <span class="model-group-title">{providerLabel(g.provider)}</span>
+                </div>
+                {g.items.map((m) => {
+                  const selected = current?.id === m.id && current.provider === m.provider;
+                  const badgeLevel = m.supportsReasoning
+                    ? selected && effort
+                      ? effort
+                      : m.defaultReasoning
+                    : null;
+                  return (
+                    <button
+                      key={`${m.provider}:${m.id}`}
+                      type="button"
+                      class={selected ? "model-row model-row-active" : "model-row"}
+                      aria-pressed={selected}
+                      onClick={() => onPick(m, selected ? effort : undefined, true)}
+                    >
+                      <ProviderLogo provider={m.provider} size="sm" />
+                      <span class="model-row-copy">
+                        <span class="model-row-name">{m.displayName}</span>
+                        <span class="model-row-desc">{modelSubtitle(m)}</span>
+                      </span>
+                      <span class="model-row-meta">
+                        {badgeLevel && (
+                          <span class={`effort-pill effort-pill-${badgeLevel}`}>
+                            {reasoningLabel(badgeLevel)}
+                          </span>
+                        )}
+                        {selected && <Icon name="check" class="icon-sm model-row-check" />}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            );
+          })}
         </div>
       </div>
     </div>

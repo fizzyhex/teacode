@@ -2,22 +2,31 @@ import { Fragment } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
   activeMacroQuery,
-  activeMentionQuery,
+  activeMentionQueryForModels,
+  activeSlashQuery,
+  baseAlias,
   clampReasoning,
   fileLabel,
+  filterSlashCommands,
+  formatContextWindow,
   insertToken,
   mentionFor,
   mentionsFromText,
   mentionTokens,
   modelForMention,
+  nextMentionLabel,
   presentFiles,
   reasoningLabel,
-  searchModels,
+  reasoningLevels,
+  searchPickerEntries,
+  stripSlashQuery,
   uniqueAliases,
   usableModels,
   type ActiveQuery,
   type MentionOverrides,
+  type PickerEntry,
   type ReasoningLevel,
+  type SlashCommand,
 } from "../lib/composer.ts";
 import type {
   FileRef,
@@ -29,6 +38,7 @@ import type {
   ModelInfo,
   ScheduleTrigger,
 } from "../lib/protocol.ts";
+import { providerBrandKey, providerLabel } from "../lib/providers.ts";
 import {
   activeSession,
   canChat,
@@ -46,6 +56,7 @@ import {
 } from "../state/store.ts";
 import { Icon } from "./Icon.tsx";
 import { ModelSheet } from "./ModelSheet.tsx";
+import { ProviderLogo } from "./ProviderLogo.tsx";
 import { ScheduleModal } from "./ScheduleModal.tsx";
 import { useDismiss } from "./useDismiss.ts";
 
@@ -60,7 +71,8 @@ interface PendingAttachment {
 }
 
 type PickerRow =
-  | { kind: "agent"; model: ModelInfo }
+  | { kind: "slash"; command: SlashCommand }
+  | { kind: "model"; entry: PickerEntry; isSubRow: boolean }
   | { kind: "file"; hit: FileSearchHit }
   | { kind: "macro"; macro: MacroInfo };
 
@@ -94,16 +106,15 @@ function macroMatches(list: MacroInfo[], query: string): MacroInfo[] {
   );
 }
 
-/** One model per agent for an empty `@`, every match once something is typed. */
-function agentMatches(all: ModelInfo[], query: string): ModelInfo[] {
-  if (query.trim()) return searchModels(all, query).slice(0, 8);
-  const seen = new Set<string>();
-  return usableModels(all).filter((m) => {
-    const k = m.agentAlias.toLowerCase();
-    if (seen.has(k)) return false;
-    seen.add(k);
-    return true;
-  });
+function modelRowSubtitle(m: ModelInfo): string {
+  if (m.role === "licensing" || m.contextWindow <= 0) {
+    return m.description ? `@${m.agentAlias} · ${m.description}` : `@${m.agentAlias}`;
+  }
+  return `@${m.agentAlias} · ${formatContextWindow(m.contextWindow)} ctx · ${m.id}`;
+}
+
+function modelKey(m: ModelInfo): string {
+  return `${m.provider}:${m.id}`;
 }
 
 const isCoarsePointer = () => window.matchMedia?.("(pointer: coarse)")?.matches ?? false;
@@ -116,51 +127,97 @@ export function Composer() {
   const [modelSheetOpen, setModelSheetOpen] = useState(false);
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [sending, setSending] = useState(false);
-  // Who the message goes to: per-`@alias` picks, or one pick from the model chip.
+  // Who the message goes to: per-`@alias` (or `@alias #2`) picks, or one pick from the model chip.
   const [overrides, setOverrides] = useState<MentionOverrides>({});
   const [choice, setChoice] = useState<Mention | null>(null);
   const [fileRefs, setFileRefs] = useState<FileRef[]>([]);
   const [fileHits, setFileHits] = useState<FileSearchHit[]>([]);
   const [highlighted, setHighlighted] = useState(0);
   const [dismissedAt, setDismissedAt] = useState<number | null>(null);
+  // Optional inline expansion when `@` query is empty (touch-friendly effort picking).
+  const [expandedModelKey, setExpandedModelKey] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const plusRef = useRef<HTMLDivElement | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const pickerListRef = useRef<HTMLDivElement | null>(null);
   const pendingCaret = useRef<number | null>(null);
+  const activeAtStartRef = useRef<number | null>(null);
   const searchSeq = useRef(0);
 
   const allModels = models.value;
   const sessionCwd = activeSession.value?.cwd;
 
-  // What the caret is in the middle of typing: `@…` or `$…`.
-  const mentionQ = activeMentionQuery(draft, cursor);
-  const macroQ = mentionQ ? null : activeMacroQuery(draft, cursor);
-  const active: (ActiveQuery & { kind: "mention" | "macro" }) | null =
-    mentionQ && mentionQ.start !== dismissedAt
-      ? { ...mentionQ, kind: "mention" }
-      : macroQ && macroQ.start !== dismissedAt
-        ? { ...macroQ, kind: "macro" }
-        : null;
+  // What the caret is in the middle of typing: `/…` (at start), `@…`, or `$…`.
+  const slashQ = activeSlashQuery(draft, cursor);
+  const mentionQ = slashQ
+    ? null
+    : activeMentionQueryForModels(draft, cursor, allModels, activeAtStartRef.current);
+  const macroQ = slashQ || mentionQ ? null : activeMacroQuery(draft, cursor);
 
-  const rows: PickerRow[] = !active
-    ? []
-    : active.kind === "macro"
-      ? macroMatches(macros.value, active.query).map((macro) => ({ kind: "macro", macro }))
-      : [
-          ...agentMatches(allModels, active.query).map((model): PickerRow => ({ kind: "agent", model })),
-          ...fileHits.map((hit): PickerRow => ({ kind: "file", hit })),
-        ];
+  const active: (ActiveQuery & { kind: "slash" | "mention" | "macro" }) | null =
+    slashQ && slashQ.start !== dismissedAt
+      ? { ...slashQ, kind: "slash" }
+      : mentionQ && mentionQ.start !== dismissedAt
+        ? { ...mentionQ, kind: "mention" }
+        : macroQ && macroQ.start !== dismissedAt
+          ? { ...macroQ, kind: "macro" }
+          : null;
+
+  activeAtStartRef.current = active?.kind === "mention" ? active.start : null;
+
+  // Build rows for the active picker.
+  let rows: PickerRow[] = [];
+  if (active?.kind === "slash") {
+    rows = filterSlashCommands(active.query, isOwner.value, canChat.value).map(
+      (command): PickerRow => ({ kind: "slash", command }),
+    );
+  } else if (active?.kind === "macro") {
+    rows = macroMatches(macros.value, active.query).map((macro): PickerRow => ({ kind: "macro", macro }));
+  } else if (active?.kind === "mention") {
+    const entries = searchPickerEntries(allModels, active.query, true);
+    const seenBase = new Set<string>();
+    const modelRows: PickerRow[] = [];
+    for (const entry of entries) {
+      const k = modelKey(entry.model);
+      const isSubRow = entry.reasoning !== null && seenBase.has(k);
+      if (entry.reasoning === null) seenBase.add(k);
+      modelRows.push({ kind: "model", entry, isSubRow });
+
+      // When query is empty, allow expanding a single model's effort levels inline on tap.
+      if (
+        active.query.trim() === "" &&
+        entry.reasoning === null &&
+        expandedModelKey === k
+      ) {
+        const lvls = reasoningLevels(entry.model);
+        if (lvls.length >= 2) {
+          for (const lvl of lvls) {
+            modelRows.push({
+              kind: "model",
+              entry: { model: entry.model, reasoning: lvl },
+              isSubRow: true,
+            });
+          }
+        }
+      }
+    }
+    rows = [
+      ...modelRows,
+      ...fileHits.map((hit): PickerRow => ({ kind: "file", hit })),
+    ];
+  }
+
   const pickerOpen = rows.length > 0;
   const mentionQuery = active?.kind === "mention" ? active.query : null;
 
   useDismiss(plusRef, menuOpen, () => setMenuOpen(false));
   useDismiss(wrapRef, pickerOpen, () => setDismissedAt(active?.start ?? null));
 
-  // Files for `@`, from the session's working folder.
+  // Files for `@`, from the session's working folder (skip when query contains spaces, which are model+tier searches).
   useEffect(() => {
-    if (mentionQuery === null || !sessionCwd) {
+    if (mentionQuery === null || !sessionCwd || mentionQuery.includes(" ")) {
       setFileHits([]);
       return;
     }
@@ -173,7 +230,19 @@ export function Composer() {
     return () => clearTimeout(timer);
   }, [mentionQuery, sessionCwd]);
 
-  useEffect(() => setHighlighted(0), [active?.kind, active?.query]);
+  useEffect(() => {
+    setHighlighted(0);
+    setExpandedModelKey(null);
+  }, [active?.kind, active?.query]);
+
+  // Keep the keyboard-highlighted picker row visible when scrolling.
+  useEffect(() => {
+    if (!pickerOpen) return;
+    const activeEl = pickerListRef.current?.querySelector(".picker-row-active");
+    if (activeEl && "scrollIntoView" in activeEl) {
+      activeEl.scrollIntoView({ block: "nearest" });
+    }
+  }, [highlighted, pickerOpen]);
 
   // Grow with the text up to the CSS max-height, then scroll; shrink back after sending.
   useLayoutEffect(() => {
@@ -224,15 +293,37 @@ export function Composer() {
 
   const choose = (row: PickerRow) => {
     if (!active) return;
+    if (row.kind === "slash") {
+      const stripped = stripSlashQuery(draft, active.start, active.end);
+      setDismissedAt(null);
+      setDraftAndCaret(stripped.text, stripped.cursor);
+      if (row.command.action === "schedule") {
+        setScheduleOpen(true);
+      }
+      return;
+    }
     if (row.kind === "macro") {
       const next = insertToken(draft, active.start, active.end, `$${row.macro.name}`);
       setDraftAndCaret(next.text, next.cursor);
       return;
     }
-    if (row.kind === "agent") {
-      const m = row.model;
-      setOverrides((o) => ({ ...o, [m.agentAlias.toLowerCase()]: mentionFor(m) }));
-      const next = insertToken(draft, active.start, active.end, `@${m.agentAlias}`);
+    if (row.kind === "model") {
+      const { model: m, reasoning: pickedReasoning } = row.entry;
+      const label = nextMentionLabel(draft, active.start, active.end, allModels, m.agentAlias);
+      const key = label.toLowerCase();
+      const existing = overrides[key];
+      const effectiveReasoning = m.supportsReasoning
+        ? clampReasoning(
+            m,
+            pickedReasoning ??
+              (existing?.model === m.id ? existing.reasoning : undefined) ??
+              m.defaultReasoning,
+          )
+        : undefined;
+      setOverrides((o) => ({ ...o, [key]: mentionFor(m, effectiveReasoning) }));
+      setExpandedModelKey(null);
+      activeAtStartRef.current = null;
+      const next = insertToken(draft, active.start, active.end, `@${label}`);
       setDraftAndCaret(next.text, next.cursor);
       return;
     }
@@ -240,6 +331,7 @@ export function Composer() {
     const existing = fileRefs.find((f) => f.path === hit.absolutePath);
     const label = existing?.label ?? fileLabel(hit.path, hit.absolutePath, fileRefs);
     if (!existing) setFileRefs((refs) => [...refs, { label, path: hit.absolutePath }]);
+    activeAtStartRef.current = null;
     const next = insertToken(draft, active.start, active.end, `@${label}`);
     setDraftAndCaret(next.text, next.cursor);
   };
@@ -248,10 +340,16 @@ export function Composer() {
     const mention = mentionFor(model, reasoning);
     const first = mentionTokens(draft, uniqueAliases(usableModels(allModels)))[0];
     if (first) {
-      // The text already names an agent: change who that is.
-      setOverrides((o) => ({ ...o, [model.agentAlias.toLowerCase()]: mention }));
-      if (first.alias.toLowerCase() !== model.agentAlias.toLowerCase()) {
-        const text = `${draft.slice(0, first.start)}@${model.agentAlias}${draft.slice(first.end)}`;
+      // The text already names an agent: change who that is (preserving any ` #N` suffix).
+      const base = baseAlias(first.alias);
+      const suffix = first.alias.slice(base.length);
+      const newLabel =
+        base.toLowerCase() === model.agentAlias.toLowerCase()
+          ? first.alias
+          : `${model.agentAlias}${suffix}`;
+      setOverrides((o) => ({ ...o, [newLabel.toLowerCase()]: mention }));
+      if (newLabel.toLowerCase() !== first.alias.toLowerCase()) {
+        const text = `${draft.slice(0, first.start)}@${newLabel}${draft.slice(first.end)}`;
         setDraft(text);
       }
     } else {
@@ -285,6 +383,7 @@ export function Composer() {
     setChoice(null);
     setFileRefs([]);
     setDismissedAt(null);
+    setExpandedModelKey(null);
   };
 
   const handleSend = async () => {
@@ -350,14 +449,19 @@ export function Composer() {
 
   const removeAttachment = (id: string) => {
     setAttachments((prev) => {
-      const target = prev.find((a) => a.id === id);
-      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      const found = prev.find((a) => a.id === id);
+      if (found?.previewUrl) URL.revokeObjectURL(found.previewUrl);
       return prev.filter((a) => a.id !== id);
     });
   };
 
   const handleKeyDown = (e: KeyboardEvent) => {
     if (pickerOpen && !e.isComposing) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setDismissedAt(active?.start ?? null);
+        return;
+      }
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
         const step = e.key === "ArrowDown" ? 1 : -1;
@@ -383,25 +487,103 @@ export function Composer() {
   // Tapping a row must not take focus from the text box (that would drop the keyboard).
   const keepFocus = (e: Event) => e.preventDefault();
 
+  const groupMentionByProvider = active?.kind === "mention" && active.query.trim() === "";
+
   const renderRow = (row: PickerRow, ix: number) => {
-    const cls = ix === highlighted ? "picker-row picker-row-active" : "picker-row";
-    if (row.kind === "agent") {
-      const m = row.model;
+    const isActive = ix === highlighted;
+    const cls = isActive ? "picker-row picker-row-active" : "picker-row";
+
+    if (row.kind === "slash") {
+      const cmd = row.command;
       return (
         <button
-          key={`a-${m.provider}-${m.id}`}
+          key={`cmd-${cmd.name}`}
           type="button"
           role="option"
-          aria-selected={ix === highlighted}
-          class={cls}
+          aria-selected={isActive}
+          class={`${cls} picker-cmd-row`}
           onPointerDown={keepFocus}
           onClick={() => choose(row)}
         >
-          <span class="picker-agent">@{m.agentAlias}</span>
-          <span class="picker-sub">{m.displayName}</span>
+          <Icon
+            name={cmd.icon}
+            class={isActive ? "icon-sm picker-cmd-icon picker-cmd-icon-active" : "icon-sm picker-cmd-icon"}
+          />
+          <span class="picker-cmd-copy">
+            <span class="picker-cmd-name">/{cmd.name}</span>
+            <span class="picker-sub">{cmd.description}</span>
+          </span>
         </button>
       );
     }
+
+    if (row.kind === "model") {
+      const { model: m, reasoning } = row.entry;
+      if (row.isSubRow && reasoning) {
+        const isDefault = reasoning === m.defaultReasoning;
+        return (
+          <button
+            key={`m-${m.provider}-${m.id}-${reasoning}`}
+            type="button"
+            role="option"
+            aria-selected={isActive}
+            class={`${cls} picker-effort-subrow`}
+            onPointerDown={keepFocus}
+            onClick={() => choose(row)}
+          >
+            <span class="picker-effort-branch" aria-hidden="true">↳</span>
+            <span class={`effort-pill effort-pill-${reasoning}`}>{reasoningLabel(reasoning)}</span>
+            {isDefault && <span class="picker-effort-default">default</span>}
+          </button>
+        );
+      }
+
+      const badgeLevel = reasoning ?? (m.supportsReasoning ? m.defaultReasoning : null);
+      const canExpandInline =
+        groupMentionByProvider && reasoning === null && reasoningLevels(m).length >= 2;
+      const k = modelKey(m);
+      const isExpanded = expandedModelKey === k;
+
+      return (
+        <div
+          key={`m-${m.provider}-${m.id}-${reasoning ?? "base"}`}
+          role="option"
+          aria-selected={isActive}
+          class={`${cls} picker-model-row`}
+          onPointerDown={keepFocus}
+          onClick={() => choose(row)}
+        >
+          <ProviderLogo provider={m.provider} size="sm" />
+          <span class="picker-model-copy">
+            <span class="picker-model-name">{m.displayName}</span>
+            <span class="picker-sub">{modelRowSubtitle(m)}</span>
+          </span>
+          {badgeLevel && (
+            canExpandInline ? (
+              <button
+                type="button"
+                class={`effort-pill effort-pill-${badgeLevel} effort-pill-btn${isExpanded ? " effort-pill-open" : ""}`}
+                aria-expanded={isExpanded}
+                aria-label={`Choose reasoning effort for ${m.displayName}`}
+                title="Pick reasoning effort"
+                onPointerDown={keepFocus}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setExpandedModelKey((cur) => (cur === k ? null : k));
+                }}
+              >
+                {reasoningLabel(badgeLevel)}
+              </button>
+            ) : (
+              <span class={`effort-pill effort-pill-${badgeLevel}`}>
+                {reasoningLabel(badgeLevel)}
+              </span>
+            )
+          )}
+        </div>
+      );
+    }
+
     if (row.kind === "file") {
       const { hit } = row;
       const slash = hit.path.lastIndexOf("/");
@@ -412,7 +594,7 @@ export function Composer() {
           key={`f-${hit.path}`}
           type="button"
           role="option"
-          aria-selected={ix === highlighted}
+          aria-selected={isActive}
           class={cls}
           onPointerDown={keepFocus}
           onClick={() => choose(row)}
@@ -423,14 +605,15 @@ export function Composer() {
         </button>
       );
     }
+
     const m = row.macro;
     const isSkill = m.kind === "skill";
     const enabled = m.enabled ?? true;
     return (
       <div
-        key={`m-${m.id}`}
+        key={`macro-${m.id}`}
         role="option"
-        aria-selected={ix === highlighted}
+        aria-selected={isActive}
         class={isSkill && !enabled ? `${cls} picker-macro-off` : cls}
         onPointerDown={keepFocus}
         onClick={() => choose(row)}
@@ -464,7 +647,19 @@ export function Composer() {
     );
   };
 
-  const agentCount = rows.filter((r) => r.kind === "agent").length;
+  const modelRowCount = rows.filter((r) => r.kind === "model").length;
+  const pickerTitle =
+    active?.kind === "slash" ? "Commands" : active?.kind === "macro" ? "Macros" : "Mention";
+  const pickerQueryBadge =
+    active?.kind === "slash"
+      ? `/${active.query}`
+      : active?.kind === "macro"
+        ? `$${active.query}`
+        : active?.kind === "mention"
+          ? `@${active.query}`
+          : null;
+
+  let lastProvider: string | null = null;
 
   return (
     <div class="composer-wrap" ref={wrapRef}>
@@ -493,16 +688,47 @@ export function Composer() {
 
       <div class="composer-box">
         {pickerOpen && active && (
-          <div class="popover composer-picker" role="listbox" aria-label={active.kind === "macro" ? "Macros" : "Mention"}>
-            <div class="picker-list">
-              {active.kind === "macro" && <div class="picker-heading">Macros</div>}
-              {active.kind === "mention" && agentCount > 0 && <div class="picker-heading">Agents</div>}
-              {rows.map((row, ix) => (
-                <Fragment key={ix}>
-                  {row.kind === "file" && ix === agentCount && <div class="picker-heading">Files</div>}
-                  {renderRow(row, ix)}
-                </Fragment>
-              ))}
+          <div class="popover composer-picker" role="listbox" aria-label={pickerTitle}>
+            <div class="picker-header">
+              <span class="picker-header-title">{pickerTitle}</span>
+              {pickerQueryBadge && (
+                <span class={`picker-header-query picker-header-query-${active.kind}`}>
+                  {pickerQueryBadge}
+                </span>
+              )}
+            </div>
+            <div class="picker-list" ref={pickerListRef}>
+              {rows.map((row, ix) => {
+                let providerHeading: string | null = null;
+                if (groupMentionByProvider && row.kind === "model" && !row.isSubRow) {
+                  const p = row.entry.model.provider;
+                  if (lastProvider !== p) {
+                    lastProvider = p;
+                    providerHeading = p;
+                  }
+                }
+                return (
+                  <Fragment key={ix}>
+                    {providerHeading && (
+                      <div
+                        class="picker-heading picker-provider-heading"
+                        data-provider-brand={providerBrandKey(providerHeading)}
+                      >
+                        <span
+                          class="model-group-dot"
+                          data-provider-brand={providerBrandKey(providerHeading)}
+                          aria-hidden="true"
+                        />
+                        {providerLabel(providerHeading)}
+                      </div>
+                    )}
+                    {row.kind === "file" && ix === modelRowCount && (
+                      <div class="picker-heading">Files</div>
+                    )}
+                    {renderRow(row, ix)}
+                  </Fragment>
+                );
+              })}
             </div>
           </div>
         )}
@@ -516,7 +742,14 @@ export function Composer() {
             const el = e.target as HTMLTextAreaElement;
             setDraft(el.value);
             setCursor(el.selectionStart ?? el.value.length);
-            if (dismissedAt !== null && !el.value.includes("@") && !el.value.includes("$")) setDismissedAt(null);
+            if (
+              dismissedAt !== null &&
+              !el.value.startsWith("/") &&
+              !el.value.includes("@") &&
+              !el.value.includes("$")
+            ) {
+              setDismissedAt(null);
+            }
           }}
           onKeyDown={handleKeyDown}
           onKeyUp={syncCaret}
@@ -576,9 +809,12 @@ export function Composer() {
               onClick={() => setModelSheetOpen(true)}
               aria-label={`Model: ${chipName}. Change`}
             >
+              {targetModel && <ProviderLogo provider={targetModel.provider} size="xs" />}
               <span class="model-chip-name">{chipName}</span>
               {targetReasoning && targetReasoning !== "none" && (
-                <span class="model-chip-effort">{reasoningLabel(targetReasoning)}</span>
+                <span class={`model-chip-effort effort-text-${targetReasoning}`}>
+                  {reasoningLabel(targetReasoning)}
+                </span>
               )}
               <Icon name="caret-down" class="icon-xs" />
             </button>

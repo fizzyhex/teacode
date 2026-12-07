@@ -1,14 +1,14 @@
-// Pure helpers for the composer: `@` mentions (agents and files), `$` macros,
-// and the model a message goes to. They mirror the desktop composer
-// (crates/teacode-ui/src/input.rs, app.rs, app/files.rs) so the daemon reads
-// a phone message exactly like a desktop one.
+// Pure helpers for the composer: `@` mentions (agents, models, reasoning tiers,
+// and files), `$` macros, `/` slash commands, and the model a message goes to.
+// They mirror the desktop composer (crates/teacode-ui/src/input.rs, util.rs,
+// app.rs, app/commands.rs) so the daemon reads a phone message like a desktop one.
 
 import type { FileRef, Mention, ModelInfo } from "./protocol.ts";
 
 export type ReasoningLevel = NonNullable<Mention["reasoning"]>;
 
 export interface ActiveQuery {
-  /** Where the trigger character (`@` or `$`) sits. */
+  /** Where the trigger character (`@`, `$`, or `/`) sits. */
   start: number;
   /** The caret. */
   end: number;
@@ -26,6 +26,42 @@ export function activeMentionQuery(text: string, cursor: number): ActiveQuery | 
   return { start: at, end: cursor, query };
 }
 
+/**
+ * Mention query detector that also supports multi-word model/tier searches like
+ * `@sonnet low` or `@claude sonnet high` without reopening the picker when typing
+ * normal prose after an already-accepted `@Agent ` mention.
+ * Mirrors `active_mention_query_for_models` in `crates/teacode-ui/src/input.rs`.
+ */
+export function activeMentionQueryForModels(
+  text: string,
+  cursor: number,
+  models: ModelInfo[],
+  activeAtStart: number | null = null,
+): ActiveQuery | null {
+  const clamped = Math.min(cursor, text.length);
+  const before = text.slice(0, clamped);
+  const at = before.lastIndexOf("@");
+  if (at < 0) return null;
+  if (at > 0 && !/\s/.test(before[at - 1]!)) return null;
+  const query = before.slice(at + 1);
+  if (!/^[\p{L}\p{N}._\-:/ ]*$/u.test(query)) return null;
+  if (!query.includes(" ")) {
+    return { start: at, end: clamped, query };
+  }
+  if (query.startsWith(" ") || query.includes("  ")) return null;
+  const words = query.trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0 || words.length > 3) return null;
+
+  const firstWord = words[0]!.toLowerCase();
+  const firstIsExactAlias = usableModels(models).some(
+    (m) => m.agentAlias.toLowerCase() === firstWord,
+  );
+  if (firstIsExactAlias && activeAtStart !== at) return null;
+
+  if (searchPickerEntries(models, query.trim(), true).length === 0) return null;
+  return { start: at, end: clamped, query };
+}
+
 /** The `$query` being typed at `cursor`, if any. */
 export function activeMacroQuery(text: string, cursor: number): ActiveQuery | null {
   const before = text.slice(0, cursor);
@@ -36,6 +72,29 @@ export function activeMacroQuery(text: string, cursor: number): ActiveQuery | nu
   const query = before.slice(dollar + 1);
   if (query && !/^[A-Za-z][A-Za-z0-9_:-]*$/.test(query)) return null;
   return { start: dollar, end: cursor, query };
+}
+
+/**
+ * The `/command` being typed at the very start of the composer, if any.
+ * Mirrors `active_slash_query` in `crates/teacode-ui/src/input.rs`.
+ */
+export function activeSlashQuery(text: string, cursor: number): ActiveQuery | null {
+  const clamped = Math.min(cursor, text.length);
+  if (clamped === 0 || !text.startsWith("/")) return null;
+  const query = text.slice(1, clamped);
+  if (!/^[A-Za-z0-9_-]*$/.test(query)) return null;
+  return { start: 0, end: clamped, query };
+}
+
+/** Strip `/query` (and a single following space if present) from the composer. */
+export function stripSlashQuery(
+  text: string,
+  start: number,
+  end: number,
+): { text: string; cursor: number } {
+  const stripEnd = text[end] === " " ? end + 1 : end;
+  const next = text.slice(0, start) + text.slice(stripEnd);
+  return { text: next, cursor: start };
 }
 
 /** Replace `[start, end)` with `token` plus a trailing space; returns the new text and caret. */
@@ -51,6 +110,76 @@ export function insertToken(
   return { text: next, cursor: start + insert.length + (after.startsWith(" ") ? 1 : 0) };
 }
 
+// ---------------------------------------------------------------------------
+// Slash commands (mirrors crates/teacode-ui/src/app/commands.rs)
+// ---------------------------------------------------------------------------
+
+export type SlashCommandAction = "schedule";
+export type SlashCommandIcon = "clock";
+
+export interface SlashCommand {
+  name: string;
+  description: string;
+  icon: SlashCommandIcon;
+  ownerOnly: boolean;
+  requiresChat?: boolean;
+  action: SlashCommandAction;
+}
+
+/**
+ * Client-side slash commands available in the PWA composer.
+ * Desktop-only remote/device/approvals sheets are omitted until the PWA has equivalents.
+ */
+export const SLASH_COMMANDS: readonly SlashCommand[] = [
+  {
+    name: "schedule",
+    description: "Schedule the current draft for later",
+    icon: "clock",
+    ownerOnly: false,
+    requiresChat: true,
+    action: "schedule",
+  },
+];
+
+/**
+ * Filters slash commands by `query` and principal permissions.
+ * Prefix matches on `name` sort ahead of substring matches on `name` or `description`.
+ * Mirrors `filter_slash_commands` in `crates/teacode-ui/src/app/commands.rs`.
+ */
+export function filterSlashCommands<
+  T extends Pick<SlashCommand, "name" | "description" | "ownerOnly" | "requiresChat"> = SlashCommand,
+>(
+  query: string,
+  isOwner: boolean,
+  canChat: boolean,
+  commands: readonly T[] = SLASH_COMMANDS as unknown as readonly T[],
+): T[] {
+  const q = query.trim().toLowerCase();
+  const scored: Array<[number, number, T]> = [];
+  commands.forEach((cmd, ix) => {
+    if (cmd.ownerOnly && !isOwner) return;
+    if (cmd.requiresChat && !canChat) return;
+    if (!q) {
+      scored.push([0, ix, cmd]);
+      return;
+    }
+    const name = cmd.name.toLowerCase();
+    const desc = cmd.description.toLowerCase();
+    let rank: number;
+    if (name.startsWith(q)) rank = 0;
+    else if (name.includes(q)) rank = 1;
+    else if (desc.includes(q)) rank = 2;
+    else return;
+    scored.push([rank, ix, cmd]);
+  });
+  scored.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  return scored.map((s) => s[2]);
+}
+
+// ---------------------------------------------------------------------------
+// Models, providers, and reasoning picker entries
+// ---------------------------------------------------------------------------
+
 export function usableModels(models: ModelInfo[]): ModelInfo[] {
   return models.filter((m) => !m.placeholder);
 }
@@ -62,6 +191,32 @@ export function uniqueAliases(models: ModelInfo[]): string[] {
     if (!out.some((a) => a.toLowerCase() === m.agentAlias.toLowerCase())) out.push(m.agentAlias);
   }
   return out;
+}
+
+/** Formats a token count like desktop `format_tokens` (`200000` -> `"200K"`, `1000000` -> `"1M"`). */
+export function formatContextWindow(n: number): string {
+  if (n >= 1_000_000) {
+    const v = n / 1_000_000;
+    return Number.isInteger(v) ? `${v}M` : `${v.toFixed(1)}M`;
+  }
+  if (n >= 1_000) {
+    return `${Math.floor(n / 1_000)}K`;
+  }
+  return String(n);
+}
+
+/** Groups usable models by provider id, preserving first-seen provider order. */
+export function groupModelsByProvider(
+  models: ModelInfo[],
+): Array<{ provider: string; items: ModelInfo[] }> {
+  const groups: Array<{ provider: string; items: ModelInfo[] }> = [];
+  for (const m of usableModels(models)) {
+    const key = m.provider.toLowerCase();
+    const existing = groups.find((g) => g.provider.toLowerCase() === key);
+    if (existing) existing.items.push(m);
+    else groups.push({ provider: m.provider, items: [m] });
+  }
+  return groups;
 }
 
 /** Models matching `query`, best first (same ranking as the desktop picker). */
@@ -85,7 +240,143 @@ export function searchModels(models: ModelInfo[], query: string): ModelInfo[] {
   return scored.map((s) => s[2]);
 }
 
-/** `@alias` tokens for known aliases, in text order. */
+export interface PickerEntry {
+  model: ModelInfo;
+  /** `ReasoningLevel` for a reasoning-variant row, `null` for the base model row. */
+  reasoning: ReasoningLevel | null;
+}
+
+/** Parses a reasoning tier token (exact, or prefix when `allowPrefix` is true). */
+export function matchReasoningToken(token: string, allowPrefix: boolean): ReasoningLevel[] {
+  const t = token.trim().toLowerCase();
+  if (!t) return [];
+  const exact: Record<string, ReasoningLevel> = {
+    none: "none",
+    off: "none",
+    low: "low",
+    lo: "low",
+    med: "medium",
+    medium: "medium",
+    high: "high",
+    hi: "high",
+    xhigh: "xhigh",
+    xh: "xhigh",
+    max: "xhigh",
+  };
+  if (exact[t]) return [exact[t]!];
+  if (!allowPrefix) return [];
+
+  const candidates: Array<[ReasoningLevel, string[]]> = [
+    ["none", ["off", "none"]],
+    ["low", ["low"]],
+    ["medium", ["medium", "med"]],
+    ["high", ["high"]],
+    ["xhigh", ["xhigh", "max"]],
+  ];
+  return candidates.filter(([, aliases]) => aliases.some((a) => a.startsWith(t))).map(([lvl]) => lvl);
+}
+
+/**
+ * Builds `@` autofill entries for `query`, mirroring `search_picker_entries`
+ * in `crates/teacode-ui/src/util.rs`:
+ * - Empty query (or `!expandVariants`): 1 base row per matching model.
+ * - Model + reasoning filter (e.g. `sonnet low`, `sonnet-h`): direct variant rows.
+ * - Model query only (e.g. `sonnet`): base model row followed by compact variant
+ *   sub-rows for each supported reasoning level.
+ */
+export function searchPickerEntries(
+  models: ModelInfo[],
+  query: string,
+  expandVariants: boolean,
+): PickerEntry[] {
+  const usable = usableModels(models);
+  const trimmed = query.trim();
+  if (!trimmed || !expandVariants) {
+    return searchModels(usable, trimmed).map((model) => ({ model, reasoning: null }));
+  }
+
+  const rawTokens = trimmed.split(/[\s\-:/]+/).filter(Boolean);
+  let modelTokens: string[] = [];
+  let tierFilter: ReasoningLevel[] = [];
+
+  if (rawTokens.length >= 2) {
+    const last = rawTokens[rawTokens.length - 1]!;
+    const matched = matchReasoningToken(last, true);
+    if (matched.length > 0) {
+      modelTokens = rawTokens.slice(0, -1);
+      tierFilter = matched;
+    } else {
+      modelTokens = rawTokens;
+    }
+  } else if (rawTokens.length === 1) {
+    const exact = matchReasoningToken(rawTokens[0]!, false);
+    if (exact.length > 0) {
+      tierFilter = exact;
+    } else {
+      modelTokens = rawTokens;
+    }
+  }
+
+  let matchingModels: ModelInfo[];
+  if (modelTokens.length === 0) {
+    matchingModels = usable;
+  } else if (modelTokens.length === 1) {
+    matchingModels = searchModels(usable, modelTokens[0]!);
+  } else {
+    const toks = modelTokens.map((t) => t.toLowerCase());
+    const first = toks[0]!;
+    const scored: Array<[number, number, ModelInfo]> = [];
+    usable.forEach((m, i) => {
+      const alias = m.agentAlias.toLowerCase();
+      const name = m.displayName.toLowerCase();
+      const id = m.id.toLowerCase();
+      const hay = `${alias} ${name} ${id} ${m.provider.toLowerCase()}`;
+      if (!toks.every((t) => hay.includes(t))) return;
+      const score = alias.startsWith(first)
+        ? 0
+        : name.startsWith(first) || id.startsWith(first)
+          ? 1
+          : 2;
+      scored.push([score, i, m]);
+    });
+    scored.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    matchingModels = scored.map((s) => s[2]);
+  }
+
+  const out: PickerEntry[] = [];
+  if (tierFilter.length > 0) {
+    for (const model of matchingModels) {
+      for (const lvl of reasoningLevels(model)) {
+        if (tierFilter.includes(lvl)) {
+          out.push({ model, reasoning: lvl });
+        }
+      }
+    }
+    return out;
+  }
+
+  for (const model of matchingModels) {
+    out.push({ model, reasoning: null });
+    const levels = reasoningLevels(model);
+    if (levels.length >= 2) {
+      for (const lvl of levels) {
+        out.push({ model, reasoning: lvl });
+      }
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Mention tokens & overrides
+// ---------------------------------------------------------------------------
+
+export function baseAlias(alias: string): string {
+  const idx = alias.indexOf(" #");
+  return idx >= 0 ? alias.slice(0, idx) : alias;
+}
+
+/** `@alias` (and `@alias #2`) tokens for known aliases, in text order. */
 export function mentionTokens(
   text: string,
   aliases: string[],
@@ -96,14 +387,43 @@ export function mentionTokens(
   const lower = text.toLowerCase();
   for (let i = text.indexOf("@"); i >= 0; i = text.indexOf("@", i + 1)) {
     if (i > 0 && !/\s/.test(text[i - 1]!)) continue;
-    const alias = byLength.find((a) => {
+    const matched = byLength.find((a) => {
       if (!lower.startsWith(a.toLowerCase(), i + 1)) return false;
       const next = text[i + 1 + a.length];
       return next === undefined || !/[\p{L}\p{N}._-]/u.test(next);
     });
-    if (alias) out.push({ start: i, end: i + 1 + alias.length, alias });
+    if (!matched) continue;
+    let end = i + 1 + matched.length;
+    let label = matched;
+    const after = text.slice(end);
+    const hashMatch = /^ #(\d+)/.exec(after);
+    if (hashMatch) {
+      end += hashMatch[0].length;
+      label = `${matched} #${hashMatch[1]}`;
+    }
+    out.push({ start: i, end, alias: label });
   }
   return out;
+}
+
+/**
+ * Label to insert for a new `@` mention of `agentAlias` at `[start, end)`:
+ * returns `agentAlias` when it's the first mention of that alias in `text`,
+ * or `agentAlias #2`, `agentAlias #3`, etc. when earlier mentions exist.
+ */
+export function nextMentionLabel(
+  text: string,
+  start: number,
+  end: number,
+  models: ModelInfo[],
+  agentAlias: string,
+): string {
+  const aliases = uniqueAliases(usableModels(models));
+  const target = agentAlias.toLowerCase();
+  const existingCount = mentionTokens(text, aliases).filter(
+    (t) => !(t.start < end && start < t.end) && baseAlias(t.alias).toLowerCase() === target,
+  ).length;
+  return existingCount === 0 ? agentAlias : `${agentAlias} #${existingCount + 1}`;
 }
 
 export type TextPart = { text: string; kind: "text" | "agent" | "file" };
@@ -181,28 +501,33 @@ export function modelForMention(models: ModelInfo[], m: Mention | null | undefin
     const found = models.find((x) => x.id.toLowerCase() === id && (!m.provider || x.provider === m.provider));
     if (found) return found;
   }
-  return models.find((x) => x.agentAlias.toLowerCase() === m.agent.toLowerCase() && !x.placeholder) ?? null;
+  return models.find((x) => x.agentAlias.toLowerCase() === baseAlias(m.agent).toLowerCase() && !x.placeholder) ?? null;
 }
 
-/** Per-alias model choices made in the `@` picker or the model sheet. */
+/** Per-alias (or `alias #2`) model + reasoning choices made in the `@` picker or model sheet. */
 export type MentionOverrides = Record<string, Mention>;
 
 /**
- * The mentions to send for `text`: one per `@alias` token, with the model
- * picked for it (or that alias's first model).
+ * The mentions to send for `text`: one per unique `@alias` (or `@alias #N`) token,
+ * with the model & reasoning picked for it (or that alias's first model).
  */
 export function mentionsFromText(text: string, models: ModelInfo[], overrides: MentionOverrides): Mention[] {
   const usable = usableModels(models);
   const out: Mention[] = [];
+  const seen = new Set<string>();
   for (const t of mentionTokens(text, uniqueAliases(usable))) {
-    if (out.some((m) => m.agent.toLowerCase() === t.alias.toLowerCase())) continue;
-    const picked = overrides[t.alias.toLowerCase()];
+    const key = t.alias.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    const baseKey = baseAlias(t.alias).toLowerCase();
+    const picked = overrides[key] ?? (baseKey !== key ? overrides[baseKey] : undefined);
     if (picked) {
       out.push(picked);
       continue;
     }
-    const model = usable.find((m) => m.agentAlias.toLowerCase() === t.alias.toLowerCase());
-    out.push(model ? mentionFor(model) : { agent: t.alias });
+    const model = usable.find((m) => m.agentAlias.toLowerCase() === baseKey);
+    out.push(model ? mentionFor(model) : { agent: baseAlias(t.alias) });
   }
   return out;
 }
