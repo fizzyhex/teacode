@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    anchored, deferred, img, point, pulsating_between, px, rgba, Anchor as Corner,
+    anchored, canvas, deferred, img, point, pulsating_between, px, rgba, Anchor as Corner,
     Animation, AnimationExt, AnyElement, AppContext, Bounds, ClickEvent, ClipboardItem, Context,
     Entity, FocusHandle, FontWeight, Image, ImageFormat, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
@@ -58,8 +58,7 @@ use crate::svg_anim::{
 };
 use crate::theme::{
     chat_bottom_fade, colors, dither_overlay, ease_out, float_shadow, Fade, leaf_glow, mix, pill_bg, rim_light,
-    shimmer_text,
-    sidebar_grain, tint, BackdropGrid, GridLight, PointerGlow, MONO_FONT,
+    scale, shimmer_text, sidebar_grain, tint, BackdropGrid, GridLight, PointerGlow, MONO_FONT,
 };
 use crate::util::{
     clock_utc, complete_directories, cwd_folder_label, elapsed_secs_since_rfc3339,
@@ -827,6 +826,9 @@ pub struct TeaCodeApp {
     entrance_seen: RefCell<HashMap<String, Instant>>,
     /// Set during render when anything is mid-transition and needs another frame.
     pub(crate) motion_live: std::cell::Cell<bool>,
+    /// Where the composer sat on the last frame, so the menus and pickers it
+    /// opens can float just above it instead of over its edge.
+    composer_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     tab_order: RefCell<Vec<String>>,
     ghost_tabs: Vec<GhostTab>,
     /// Files dragged in from outside: the teabag overlay's state.
@@ -1113,6 +1115,7 @@ impl TeaCodeApp {
             chat_smooth: SmoothScroll::default(),
             entrance_seen: RefCell::new(HashMap::new()),
             motion_live: std::cell::Cell::new(false),
+            composer_bounds: Rc::default(),
             tab_order: RefCell::new(Vec::new()),
             ghost_tabs: Vec::new(),
             file_drop: None,
@@ -3543,6 +3546,13 @@ impl TeaCodeApp {
     // -----------------------------------------------------------------------
     // Context menus
     // -----------------------------------------------------------------------
+
+    /// Bottom edge for a surface the composer opens: a small gap above the
+    /// composer (or above `y`, when `y` is higher), never over its border.
+    pub(crate) fn above_composer(&self, y: Pixels) -> Pixels {
+        let top = self.composer_bounds.get().map(|b| b.top()).unwrap_or(y);
+        y.min(top) - px(scale::FLOAT_GAP)
+    }
 
     fn open_menu(&mut self, position: Point<Pixels>, entries: Vec<MenuEntry>, input: Option<Entity<TextInput>>, cx: &mut Context<Self>) {
         self.picker = None;
@@ -7044,6 +7054,9 @@ impl TeaCodeApp {
             .then(|| msg.read_at.as_deref().map(clock_utc))
             .flatten()
             .filter(|s| !s.is_empty());
+        // Read in the last moment: the amber "unread" edge fades out once.
+        let just_read = !is_unread
+            && msg.read_at.as_deref().and_then(elapsed_secs_since_rfc3339).is_some_and(|s| s <= 1);
         let can_send_now = self.can_manage_unread_message(msg);
         let is_own_unread = self.is_own_unread_message(msg);
         let active_sid = self.active_session_id.clone();
@@ -7093,6 +7106,22 @@ impl TeaCodeApp {
                         tint(colors::ACCENT_AMBER(), 0.34)
                     } else {
                         tint(colors::ACCENT_BLUE(), 0.22)
+                    })
+                    .relative()
+                    .when(just_read, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded(px(10.0))
+                                .border_1()
+                                .border_color(tint(colors::ACCENT_AMBER(), 0.5))
+                                .with_animation(
+                                    SharedString::from(format!("msg-read-{}", msg.id)),
+                                    Animation::new(Duration::from_millis(220)).with_easing(ease_out),
+                                    |d, t| d.opacity(1.0 - t),
+                                ),
+                        )
                     })
                     .flex()
                     .flex_col()
@@ -7185,7 +7214,7 @@ impl TeaCodeApp {
                                         .text_color(tint(colors::ACCENT_AMBER(), 0.9))
                                         .child(icon(
                                             Icon::EnvelopeSimple,
-                                            11.5,
+                                            scale::ICON_SM,
                                             tint(colors::ACCENT_AMBER(), 0.9),
                                         ))
                                         .child("Unread"),
@@ -7199,60 +7228,29 @@ impl TeaCodeApp {
                                 )
                             }),
                     )
+                    // Editing swaps the text for a field and the action row for
+                    // Cancel / Save, in the same places: no box inside the bubble.
                     .when(is_editing, |d| {
-                        d.child(
+                        d.child(div().w_full().min_w(px(240.0)).child(self.message_edit_input.clone())).child(
                             div()
-                                .w_full()
-                                .min_w(px(220.0))
-                                .p(px(6.0))
-                                .rounded(px(6.0))
-                                .bg(colors::BG_ELEVATED())
-                                .border_1()
-                                .border_color(tint(colors::ACCENT_LEAF(), 0.45))
+                                .pt(px(2.0))
                                 .flex()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .child(self.message_edit_input.clone())
+                                .items_center()
+                                .justify_end()
+                                .gap(px(4.0))
                                 .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_end()
-                                        .gap(px(5.0))
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!("msg-edit-cancel-{}", msg.id)))
-                                                .px(px(7.0))
-                                                .py(px(2.5))
-                                                .rounded(px(4.5))
-                                                .text_size(px(11.0))
-                                                .text_color(colors::TEXT_MUTED())
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(colors::BG_HOVER()).text_color(colors::TEXT_PRIMARY()))
-                                                .on_click(cx.listener(|this, _ev, _w, cx| {
-                                                    this.cancel_edit_unread_message(cx);
-                                                }))
-                                                .child("Cancel"),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!("msg-edit-save-{}", msg.id)))
-                                                .px(px(8.0))
-                                                .py(px(2.5))
-                                                .rounded(px(4.5))
-                                                .bg(tint(colors::ACCENT_LEAF(), 0.16))
-                                                .border_1()
-                                                .border_color(tint(colors::ACCENT_LEAF(), 0.4))
-                                                .text_size(px(11.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(colors::ACCENT_LEAF())
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(tint(colors::ACCENT_LEAF(), 0.26)))
-                                                .on_click(cx.listener(|this, _ev, _w, cx| {
-                                                    this.commit_edit_unread_message(cx);
-                                                }))
-                                                .child("Save"),
-                                        ),
+                                    inline_action(SharedString::from(format!("msg-edit-cancel-{}", msg.id)), "Cancel", ActionTone::Quiet)
+                                        .tooltip(tooltip("Cancel", Some("Esc")))
+                                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                                            this.cancel_edit_unread_message(cx);
+                                        })),
+                                )
+                                .child(
+                                    inline_action(SharedString::from(format!("msg-edit-save-{}", msg.id)), "Save", ActionTone::Primary)
+                                        .tooltip(tooltip("Save", Some("Enter")))
+                                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                                            this.commit_edit_unread_message(cx);
+                                        })),
                                 ),
                         )
                     })
@@ -7328,41 +7326,18 @@ impl TeaCodeApp {
                                 .items_center()
                                 .justify_end()
                                 .gap(px(5.0))
-                                .when(can_send_now, |d| {
-                                    d.child(
-                                        div()
-                                            .id(SharedString::from(format!("msg-send-now-{}", msg.id)))
-                                            .px(px(7.5))
-                                            .py(px(2.0))
-                                            .rounded(px(5.0))
-                                            .bg(tint(colors::ACCENT_LEAF(), 0.14))
-                                            .border_1()
-                                            .border_color(tint(colors::ACCENT_LEAF(), 0.36))
-                                            .text_size(px(11.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(colors::ACCENT_LEAF())
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(tint(colors::ACCENT_LEAF(), 0.24)))
-                                            .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                                if let Some(sid) = sid_now.clone() {
-                                                    this.message_send_now(sid, sub_now.clone(), id_now.clone());
-                                                }
-                                                cx.stop_propagation();
-                                            }))
-                                            .child("Send now"),
-                                    )
-                                })
                                 .when(is_own_unread, |d| {
                                     d.child(
-                                        div()
-                                            .id(SharedString::from(format!("msg-edit-{}", msg.id)))
-                                            .px(px(6.5))
-                                            .py(px(2.0))
-                                            .rounded(px(5.0))
-                                            .text_size(px(11.0))
-                                            .text_color(colors::TEXT_SECONDARY())
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(colors::BG_HOVER()).text_color(colors::TEXT_PRIMARY()))
+                                        inline_action(SharedString::from(format!("msg-retract-{}", msg.id)), "Retract", ActionTone::Danger)
+                                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                                if let Some(sid) = sid_ret.clone() {
+                                                    this.message_retract(sid, sub_ret.clone(), id_ret.clone());
+                                                }
+                                                cx.stop_propagation();
+                                            })),
+                                    )
+                                    .child(
+                                        inline_action(SharedString::from(format!("msg-edit-{}", msg.id)), "Edit", ActionTone::Quiet)
                                             .on_click(cx.listener(move |this, _ev, window, cx| {
                                                 if let Some(sid) = sid_edit.clone() {
                                                     this.begin_edit_unread_message(
@@ -7375,26 +7350,20 @@ impl TeaCodeApp {
                                                     );
                                                 }
                                                 cx.stop_propagation();
-                                            }))
-                                            .child("Edit"),
+                                            })),
                                     )
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("msg-retract-{}", msg.id)))
-                                            .px(px(6.5))
-                                            .py(px(2.0))
-                                            .rounded(px(5.0))
-                                            .text_size(px(11.0))
-                                            .text_color(colors::TEXT_MUTED())
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(colors::BG_HOVER()).text_color(colors::ACCENT_RED()))
+                                })
+                                // The action the row is about sits last, at the bubble's edge.
+                                .when(can_send_now, |d| {
+                                    d.child(
+                                        inline_action(SharedString::from(format!("msg-send-now-{}", msg.id)), "Send now", ActionTone::Primary)
+                                            .tooltip(tooltip("Deliver it now instead of at the next step", None))
                                             .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                                if let Some(sid) = sid_ret.clone() {
-                                                    this.message_retract(sid, sub_ret.clone(), id_ret.clone());
+                                                if let Some(sid) = sid_now.clone() {
+                                                    this.message_send_now(sid, sub_now.clone(), id_now.clone());
                                                 }
                                                 cx.stop_propagation();
-                                            }))
-                                            .child("Retract"),
+                                            })),
                                     )
                                 }),
                         )
@@ -7923,7 +7892,7 @@ impl TeaCodeApp {
         };
         let is_skill = Self::is_skill_tool(t);
         let kind_icon = if is_skill { Icon::BookOpen } else { Self::tool_icon(&t.tool) };
-        let status_label = tool_status_label(t);
+        let status_badge = tool_status_badge(t);
         let live_output = if t.diff.is_some()
             || !children.is_empty()
             || matches!(t.status, ToolRunStatus::Interrupted | ToolRunStatus::Backgrounded)
@@ -7941,12 +7910,16 @@ impl TeaCodeApp {
                 .filter(|s| !s.trim().is_empty())
         };
 
+        let session_cwd = self.sessions.iter().find(|s| s.id == session_id).and_then(|s| s.cwd.clone());
         let show_cmd = t
             .path
             .as_deref()
-            .or(t.command.as_deref())
-            .filter(|c| !c.trim().is_empty() && c.trim() != t.title.trim())
+            .map(|p| display_path(p, session_cwd.as_deref()))
+            .or(t.command.clone())
+            // A path the title already names ("Read src/cart.ts") is not worth a second line.
+            .filter(|c| !c.trim().is_empty() && !t.title.trim().ends_with(c.trim()))
             .map(|c| {
+                let c = c.as_str();
                 let first_line = c.lines().next().unwrap_or(c).trim();
                 if first_line.chars().count() > 110 {
                     format!("{}…", first_line.chars().take(108).collect::<String>())
@@ -7971,9 +7944,9 @@ impl TeaCodeApp {
             .w_full()
             .min_w_0()
             .flex_shrink_0()
-            .px(px(13.0))
+            .px(px(12.0))
             .py(px(9.0))
-            .rounded(px(9.0))
+            .rounded(px(scale::RADIUS_CARD))
             .bg(colors::BG_SURFACE())
             .border_1()
             .border_color(border_color)
@@ -8035,24 +8008,25 @@ impl TeaCodeApp {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(match t.status {
+                    // One fixed glyph slot, so titles line up whatever the status.
+                    .child(div().flex_shrink_0().size(px(scale::ICON)).flex().items_center().justify_center().child(match t.status {
                         ToolRunStatus::Running if is_skill => flipbook_book_icon(
                             SharedString::from(format!("tc-book-{}", t.id)),
-                            14.0,
+                            scale::ICON,
                             accent,
                         ),
                         ToolRunStatus::Running => {
                             pulse_dot(SharedString::from(format!("tc-p-{}", t.id)), accent).into_any_element()
                         }
                         ToolRunStatus::Backgrounded => {
-                            icon(Icon::Stack, 12.5, colors::ACCENT_BLUE()).into_any_element()
+                            icon(Icon::Stack, scale::ICON, colors::ACCENT_BLUE()).into_any_element()
                         }
                         ToolRunStatus::Interrupted => {
-                            icon(Icon::Pause, 12.0, colors::TEXT_MUTED()).into_any_element()
+                            icon(Icon::Pause, scale::ICON, colors::TEXT_MUTED()).into_any_element()
                         }
-                        ToolRunStatus::Failed => icon(Icon::X, 12.0, accent).into_any_element(),
-                        ToolRunStatus::Completed => icon(kind_icon, 13.0, accent).into_any_element(),
-                    })
+                        ToolRunStatus::Failed => icon(Icon::X, scale::ICON, accent).into_any_element(),
+                        ToolRunStatus::Completed => icon(kind_icon, scale::ICON, accent).into_any_element(),
+                    }))
                     .child(pill(t.tool.clone(), colors::ACCENT_BLUE()))
                     .child(
                         div()
@@ -8074,8 +8048,7 @@ impl TeaCodeApp {
                                 .child(pill(format!("-{removed}"), colors::ACCENT_RED())),
                         )
                     })
-                    .when(diff_counts.is_none(), |d| d.child(pill(status_label, accent)))
-                    .child(icon(kind_icon, 13.0, colors::TEXT_MUTED())),
+                    .when_some(status_badge.filter(|_| diff_counts.is_none()), |d, label| d.child(pill(label, accent))),
             )
             .when_some(show_cmd, |d, cmd| {
                 d.child(
@@ -8177,7 +8150,7 @@ impl TeaCodeApp {
                                 .when(c_diff_counts.is_none(), |r| {
                                     let meta = match child.status {
                                         ToolRunStatus::Interrupted => "Stopped".to_string(),
-                                        ToolRunStatus::Backgrounded => "Background".to_string(),
+                                        ToolRunStatus::Backgrounded => "In background".to_string(),
                                         _ => child
                                             .line_range
                                             .clone()
@@ -8603,9 +8576,9 @@ impl TeaCodeApp {
                         div()
                             .id("new-session-btn")
                             .flex_shrink_0()
-                            .h(px(30.0))
-                            .px(px(9.0))
-                            .rounded(px(6.0))
+                            .h(px(scale::CONTROL_LG))
+                            .px(px(10.0))
+                            .rounded(px(scale::RADIUS))
                             .bg(colors::BG_ELEVATED())
                             .hover(|s| {
                                 s.bg(colors::BG_HOVER())
@@ -8675,7 +8648,7 @@ impl TeaCodeApp {
                             .min_w_0()
                             .px(px(10.0))
                             .py(px(7.0))
-                            .rounded(px(7.0))
+                            .rounded(px(scale::RADIUS))
                             .cursor_pointer()
                             .when_some(enter, |d, e| d.left(px((1.0 - e) * -10.0)).opacity(e))
                             .when(is_active, |d| {
@@ -8748,11 +8721,11 @@ impl TeaCodeApp {
                                 div()
                                     .id(SharedString::from(format!("del-{}", s.id)))
                                     .flex_shrink_0()
-                                    .size(px(22.))
+                                    .size(px(scale::CONTROL_SM))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .rounded(px(4.0))
+                                    .rounded(px(scale::RADIUS))
                                     .text_color(colors::TEXT_MUTED())
                                     .opacity(0.0)
                                     .group_hover(group_name, |st| st.opacity(1.0))
@@ -8861,9 +8834,10 @@ impl TeaCodeApp {
     }
 
     fn render_top_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let streaming = self.is_active_streaming();
         let new_tab_open = self.context_menu.as_ref().is_some_and(|m| m.owner == Some(MenuOwner::NewTab));
-        let has_status_pills = streaming || self.last_cache_stats.is_some() || self.status_error.is_some();
+        // "Working" is already said by the tab's pulse and the transcript's
+        // "Working for…" row; the bar only carries cache use and errors.
+        let has_status_pills = self.last_cache_stats.is_some() || self.status_error.is_some();
         let active_sid = self.active_session_id.clone().unwrap_or_default();
         let session_busy = !active_sid.is_empty() && self.session_is_busy(&active_sid);
         let chat_title = if active_sid.is_empty() {
@@ -8925,9 +8899,8 @@ impl TeaCodeApp {
                     .overflow_hidden()
                     .children(self.strip_fold_glow())
                     .child({
-                        let icon_color = if session_busy {
-                            colors::ACCENT_AMBER()
-                        } else if chat_active {
+                        // The pulse beside the title says "working"; the glyph stays calm.
+                        let icon_color = if chat_active {
                             colors::TEXT_PRIMARY()
                         } else {
                             colors::TEXT_MUTED()
@@ -8981,9 +8954,7 @@ impl TeaCodeApp {
                         let running = sub.status == "running"
                             || self.live_sessions.get(&live_key).map(|l| l.streaming_active).unwrap_or(false);
                         let group_name = SharedString::from(format!("subtab-g-{}", sub.id));
-                        let icon_color = if running {
-                            colors::ACCENT_AMBER()
-                        } else if sub.status == "failed" {
+                        let icon_color = if sub.status == "failed" {
                             colors::ACCENT_RED()
                         } else if is_active {
                             colors::ACCENT_BLUE()
@@ -9348,26 +9319,20 @@ impl TeaCodeApp {
                         .flex()
                         .items_center()
                         .gap(px(6.0))
-                        .when(streaming, |d| {
-                            d.child(
-                                div()
-                                    .px(px(8.0))
-                                    .py(px(2.0))
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(shimmer_text("working-shimmer", "Working", colors::TEXT_MUTED())),
-                            )
-                        })
+                        // Cache use is information, not a status: quiet text
+                        // that reads on hover, never a coloured light.
                         .when_some(self.last_cache_stats.clone(), |d, stats| {
                             d.child(
                                 div()
                                     .id("cache-pill")
+                                    .h(px(scale::CONTROL_SM))
                                     .px(px(8.0))
-                                    .py(px(2.0))
-                                    .rounded(px(5.0))
-                                    .bg(pill_bg(colors::ACCENT_GREEN()))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(scale::RADIUS))
                                     .text_size(px(11.0))
-                                    .text_color(colors::ACCENT_GREEN())
+                                    .text_color(colors::TEXT_MUTED())
+                                    .hover(|s| s.bg(colors::BG_HOVER()).text_color(colors::TEXT_SECONDARY()))
                                     .tooltip(tooltip(
                                         format!(
                                             "in {} · out {} · cache read {} · write {}",
@@ -9378,7 +9343,7 @@ impl TeaCodeApp {
                                         ),
                                         None,
                                     ))
-                                    .child(format!("cache {}%", (stats.cache_hit_rate * 100.0).round() as i32)),
+                                    .child(format!("{}% cached", (stats.cache_hit_rate * 100.0).round() as i32)),
                             )
                         })
                         .when_some(self.status_error.clone(), |d, err| {
@@ -9532,6 +9497,10 @@ impl TeaCodeApp {
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
+                    .child({
+                        let cell = self.composer_bounds.clone();
+                        canvas(move |b, _, _| cell.set(Some(b)), |_, _, _, _| {}).absolute().inset_0()
+                    })
                     .child(rim_light(0.07 + 0.05 * lit))
                     .when(!draft_colors.is_empty(), |d| {
                         let chips: Vec<AnyElement> = draft_colors
@@ -9837,7 +9806,12 @@ impl TeaCodeApp {
                                 toolbar_icon_button("composer-plus-btn", Icon::Plus, None)
                                     .when(!plus_open, |d| d.tooltip(tooltip("Attach or schedule", None)))
                                     .on_click(cx.listener(|this, ev: &ClickEvent, _w, cx| {
-                                        let pos = ev.position();
+                                        // Opens upward from the button's left edge, clear of the
+                                        // composer, like the pickers.
+                                        let pos = match this.composer_bounds.get() {
+                                            Some(b) => point(b.left() + px(1.), b.top()),
+                                            None => ev.position(),
+                                        };
                                         let entries = vec![
                                             icon_item(
                                                 Icon::Paperclip,
@@ -9846,7 +9820,7 @@ impl TeaCodeApp {
                                                 MenuAction::AttachFile,
                                             ),
                                             icon_item(
-                                                Icon::Bell,
+                                                Icon::Clock,
                                                 "Schedule message",
                                                 None,
                                                 MenuAction::OpenSchedulePopover(pos),
@@ -9868,15 +9842,17 @@ impl TeaCodeApp {
                                     .map(cwd_folder_label)
                                     .unwrap_or_else(|| "~".to_string());
                                 let cwd_tooltip = match &active_cwd {
-                                    Some(full) => format!("{full} — Click to change"),
-                                    None => "Working directory (~ default)".to_string(),
+                                    Some(full) => full.clone(),
+                                    None => "Working folder: home".to_string(),
                                 };
                                 let picker_open = self.cwd_picker.is_some();
                                 div()
                                     .flex_shrink_0()
+                                    .h(px(scale::CONTROL))
+                                    .overflow_hidden()
                                     .flex()
                                     .items_center()
-                                    .rounded(px(6.0))
+                                    .rounded(px(scale::RADIUS))
                                     .bg(if picker_open { colors::BG_ACTIVE() } else { colors::BG_SURFACE() })
                                     .border_1()
                                     .border_color(if picker_open || has_cwd {
@@ -9887,7 +9863,7 @@ impl TeaCodeApp {
                                     .child(
                                         div()
                                             .id("toggle-cwd")
-                                            .h(px(26.0))
+                                            .h_full()
                                             .max_w(px(220.0))
                                             .px(px(8.0))
                                             .flex()
@@ -9908,9 +9884,10 @@ impl TeaCodeApp {
                                                     this.open_cwd_picker(point(p.x, p.y - px(16.)), window, cx);
                                                 }
                                             }))
+                                            .hover(|s| s.bg(colors::BG_HOVER()))
                                             .child(icon(
                                                 Icon::Folder,
-                                                13.0,
+                                                scale::ICON,
                                                 if has_cwd { colors::ACCENT_BLUE() } else { colors::TEXT_SECONDARY() },
                                             ))
                                             .child(div().min_w_0().truncate().child(cwd_label)),
@@ -9919,8 +9896,8 @@ impl TeaCodeApp {
                                         d.child(
                                             div()
                                                 .id("clear-cwd-btn")
-                                                .h(px(26.0))
-                                                .px(px(5.0))
+                                                .h_full()
+                                                .px(px(6.0))
                                                 .border_l_1()
                                                 .border_color(colors::BORDER_SUBTLE())
                                                 .flex()
@@ -9928,7 +9905,7 @@ impl TeaCodeApp {
                                                 .justify_center()
                                                 .cursor_pointer()
                                                 .hover(|s| s.bg(colors::BG_HOVER()))
-                                                .tooltip(tooltip("Clear working directory (default to ~)", None))
+                                                .tooltip(tooltip("Use your home folder", None))
                                                 .on_click(cx.listener(|this, _ev, _w, cx| {
                                                     this.apply_cwd(None, cx);
                                                 }))
@@ -9959,8 +9936,9 @@ impl TeaCodeApp {
                                         d.child(
                                             div()
                                                 .id("steer-send-btn")
-                                                .size(px(30.0))
-                                                .rounded(px(7.0))
+                                                .size(px(scale::CONTROL))
+                                                .rounded(px(scale::RADIUS))
+                                                .active(|s| s.opacity(0.8))
                                                 .bg(colors::TEXT_PRIMARY())
                                                 .shadow(vec![leaf_glow(0.16, 12.0, 0.0)])
                                                 .flex()
@@ -9968,7 +9946,7 @@ impl TeaCodeApp {
                                                 .justify_center()
                                                 .cursor_pointer()
                                                 .hover(|s| s.bg(colors::ACCENT_LEAF()).shadow(vec![leaf_glow(0.35, 16.0, 0.0)]))
-                                                .tooltip(tooltip("Send", Some("Enter")))
+                                                .tooltip(tooltip("Send — read at the agent's next step", Some("Enter")))
                                                 .on_click(cx.listener(|this, _ev, _w, cx| {
                                                     let text = this.chat_input.read(cx).value().trim().to_string();
                                                     if !text.is_empty() || !this.pending_attachments.is_empty() {
@@ -9977,15 +9955,16 @@ impl TeaCodeApp {
                                                         }
                                                     }
                                                 }))
-                                                .child(icon(Icon::PaperPlaneRightFill, 14.0, colors::BG_VOID())),
+                                                .child(icon(Icon::PaperPlaneRightFill, scale::ICON, colors::BG_VOID())),
                                         )
                                     })
                                     .child(
                                         div()
                                             .id("send-stop-btn")
                                             .flex_shrink_0()
-                                            .size(px(30.0))
-                                            .rounded(px(7.0))
+                                            .size(px(scale::CONTROL))
+                                            .rounded(px(scale::RADIUS))
+                                            .when(streaming || can_send, |d| d.active(|s| s.opacity(0.8)))
                                             .flex()
                                             .items_center()
                                             .justify_center()
@@ -10417,11 +10396,11 @@ impl TeaCodeApp {
                     .mx(px(4.))
                     .px(px(8.))
                     .py(px(6.))
-                    .rounded(px(6.))
+                    .rounded(px(scale::RADIUS))
                     .when(highlighted, |d| d.bg(colors::BG_ACTIVE()))
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(9.))
                     .when(live, |d| {
                         d.cursor_pointer()
                             .hover(|s| s.bg(colors::BG_HOVER()))
@@ -10429,6 +10408,7 @@ impl TeaCodeApp {
                                 this.choose_macro(&chosen, window, cx);
                             }))
                     })
+                    .child(icon(if is_skill { Icon::BookOpen } else { Icon::Sparkle }, scale::ICON, icon_color))
                     .child(
                         div()
                             .flex_1()
@@ -10441,7 +10421,6 @@ impl TeaCodeApp {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
-                                    .when(is_skill, |d| d.child(icon(Icon::BookOpen, 13.0, icon_color)))
                                     .child(
                                         div()
                                             .truncate()
@@ -10475,9 +10454,9 @@ impl TeaCodeApp {
                     )
                     .when(is_skill, |d| {
                         let tip = if is_enabled {
-                            "Auto-discovery ON (click to hide from agent; still callable via $skill)"
+                            "Agents can find this skill. Turn off to hide it; $skill still works"
                         } else {
-                            "Auto-discovery OFF (click to enable for agent discovery)"
+                            "Hidden from agents. Turn on so they can find it"
                         };
                         d.child(toggle_switch(
                             SharedString::from(format!("{id_pfx}-skill-toggle-{}", m.id)),
@@ -10496,7 +10475,7 @@ impl TeaCodeApp {
         let query_label = format!("${}", picker.query);
         deferred(
             anchored()
-                .position(point(picker.anchor.x - px(6.), picker.anchor.y - px(6.)))
+                .position(point(picker.anchor.x - px(6.), self.above_composer(picker.anchor.y)))
                 .anchor(Corner::BottomLeft)
                 .snap_to_window_with_margin(px(8.))
                 .child(
@@ -10506,8 +10485,8 @@ impl TeaCodeApp {
                         .top(px((1.0 - presence) * 6.0))
                         .opacity(presence)
                         .when(live, |d| d.occlude())
-                        .w(px(360.))
-                        .rounded(px(10.))
+                        .w(px(scale::PICKER_W))
+                        .rounded(px(scale::RADIUS_FLOAT))
                         .bg(colors::BG_POPOVER())
                         .border_1()
                         .border_color(colors::BORDER_STRONG())
@@ -10522,30 +10501,7 @@ impl TeaCodeApp {
                                 cx.notify();
                             }))
                         })
-                        .child(
-                            div()
-                                .px(px(12.))
-                                .py(px(8.))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .border_b_1()
-                                .border_color(colors::BORDER_SUBTLE())
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(colors::TEXT_PRIMARY())
-                                        .child("Macros"),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(MONO_FONT)
-                                        .text_size(px(11.5))
-                                        .text_color(colors::ACCENT_PURPLE())
-                                        .child(query_label),
-                                ),
-                        )
+                        .child(popover_header("Macros", Some((query_label, colors::ACCENT_PURPLE()))))
                         .child(
                             div()
                                 .id(SharedString::from(format!("{id_pfx}-picker-list")))
@@ -10657,17 +10613,17 @@ impl TeaCodeApp {
                     .mx(px(4.))
                     .px(px(8.))
                     .py(px(6.))
-                    .rounded(px(6.))
+                    .rounded(px(scale::RADIUS))
                     .when(highlighted, |d| d.bg(colors::BG_ACTIVE()))
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(9.))
                     .when(live, |d| {
                         d.cursor_pointer()
                             .hover(|s| s.bg(colors::BG_HOVER()))
                             .on_click(cx.listener(move |this, _ev, window, cx| this.choose_model(entry, window, cx)))
                     })
-                    .child(self.provider_logo(&m.provider, 15.0))
+                    .child(self.provider_logo(&m.provider, scale::ICON))
                     .child(
                         div()
                             .flex_1()
@@ -10768,13 +10724,13 @@ impl TeaCodeApp {
         };
 
         let query_label = match &picker.mode {
-            PickerMode::Insert { .. } => format!("@{}", picker.query),
-            PickerMode::Edit { .. } => String::new(),
+            PickerMode::Insert { .. } => Some(format!("@{}", picker.query)),
+            PickerMode::Edit { .. } => None,
         };
 
         deferred(
             anchored()
-                .position(point(picker.anchor.x - px(6.), picker.anchor.y - px(6.)))
+                .position(point(picker.anchor.x - px(6.), self.above_composer(picker.anchor.y)))
                 .anchor(Corner::BottomLeft)
                 .snap_to_window_with_margin(px(8.))
                 .child(
@@ -10784,8 +10740,8 @@ impl TeaCodeApp {
                         .top(px((1.0 - presence) * 6.0))
                         .opacity(presence)
                         .when(live, |d| d.occlude())
-                        .w(px(360.))
-                        .rounded(px(10.))
+                        .w(px(scale::PICKER_W))
+                        .rounded(px(scale::RADIUS_FLOAT))
                         .bg(colors::BG_POPOVER())
                         .border_1()
                         .border_color(colors::BORDER_STRONG())
@@ -10800,18 +10756,7 @@ impl TeaCodeApp {
                                 cx.notify();
                             }))
                         })
-                        .child(
-                            div()
-                                .px(px(12.))
-                                .py(px(8.))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .border_b_1()
-                                .border_color(colors::BORDER_SUBTLE())
-                                .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(colors::TEXT_PRIMARY()).child(title))
-                                .child(div().font_family(MONO_FONT).text_size(px(11.5)).text_color(colors::ACCENT_BLUE()).child(query_label)),
-                        )
+                        .child(popover_header(title, query_label.map(|q| (q, colors::ACCENT_BLUE()))))
                         .child(
                             div()
                                 .id(SharedString::from(format!("{id_pfx}-model-picker-list")))
@@ -10845,6 +10790,7 @@ impl TeaCodeApp {
     /// `presence` 0→1: how far the panel has materialised (opacity, a short
     /// drop into place, and its shadow growing beneath it).
     fn render_menu_panel(&self, menu: &ContextMenu, live: bool, presence: f32, cx: &mut Context<Self>) -> AnyElement {
+        let any_icon = menu.entries.iter().any(|e| matches!(e, MenuEntry::Item { icon: Some(_), .. }));
         let rows: Vec<AnyElement> = menu
             .entries
             .iter()
@@ -10875,9 +10821,9 @@ impl TeaCodeApp {
                             format!("menu-closing-{i}")
                         }))
                         .mx(px(4.))
-                        .px(px(9.))
-                        .py(px(5.))
-                        .rounded(px(5.))
+                        .h(px(scale::CONTROL))
+                        .px(px(8.))
+                        .rounded(px(scale::RADIUS))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -10895,7 +10841,10 @@ impl TeaCodeApp {
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
-                                .children(entry_icon.map(|ic| icon(ic, 13.5, icon_fg)))
+                                .children(entry_icon.map(|ic| icon(ic, scale::ICON, icon_fg).into_any_element()).or_else(|| {
+                                    // Keep labels on one line when only some rows have glyphs.
+                                    any_icon.then(|| div().flex_shrink_0().size(px(scale::ICON)).into_any_element())
+                                }))
                                 .child(label.clone()),
                         )
                         .children(hint.map(|h| div().text_size(px(11.)).text_color(colors::TEXT_MUTED()).child(h)))
@@ -10904,21 +10853,28 @@ impl TeaCodeApp {
             })
             .collect();
         let shadow = popover_shadow(presence);
+        // The composer's menu grows upward out of it; every other menu drops down.
+        let upward = menu.owner == Some(MenuOwner::ComposerPlus);
+        let (position, corner, drift) = if upward {
+            (point(menu.position.x, self.above_composer(menu.position.y)), Corner::BottomLeft, 6.0)
+        } else {
+            (menu.position, Corner::TopLeft, -6.0)
+        };
         deferred(
                 anchored()
-                    .position(menu.position)
-                    .anchor(Corner::TopLeft)
+                    .position(position)
+                    .anchor(corner)
                     .snap_to_window_with_margin(px(8.))
                     .child(
                         div()
                             .id(if live { "context-menu" } else { "context-menu-closing" })
                             .relative()
-                            .top(px((1.0 - presence) * -6.0))
+                            .top(px((1.0 - presence) * drift))
                             .opacity(presence)
                             .when(live, |d| d.occlude())
                             .min_w(px(200.))
                             .py(px(4.))
-                            .rounded(px(8.))
+                            .rounded(px(scale::RADIUS_FLOAT))
                             .bg(colors::BG_POPOVER())
                             .border_1()
                             .border_color(colors::BORDER_STRONG())
@@ -12804,15 +12760,15 @@ fn agent_avatar(agent: &str) -> impl IntoElement {
 
 fn tool_status_label(t: &ToolRunInfo) -> String {
     match t.status {
-        ToolRunStatus::Running => "running".to_string(),
-        ToolRunStatus::Backgrounded => "Background".to_string(),
+        ToolRunStatus::Running => "Running".to_string(),
+        ToolRunStatus::Backgrounded => "In background".to_string(),
         ToolRunStatus::Interrupted => "Stopped".to_string(),
         ToolRunStatus::Failed => match t.exit_code {
-            Some(c) if c != 0 => format!("exit {c}"),
-            _ => "failed".to_string(),
+            Some(c) if c != 0 => format!("Exit {c}"),
+            _ => "Failed".to_string(),
         },
         ToolRunStatus::Completed => match t.exit_code {
-            Some(c) if c != 0 => format!("exit {c}"),
+            Some(c) if c != 0 => format!("Exit {c}"),
             Some(0)
                 if matches!(
                     t.tool.as_str(),
@@ -12822,12 +12778,102 @@ fn tool_status_label(t: &ToolRunInfo) -> String {
                 t.line_range
                     .clone()
                     .or_else(|| t.detail.clone())
-                    .unwrap_or_else(|| "done".to_string())
+                    .unwrap_or_else(|| "Done".to_string())
             }
-            Some(c) => format!("exit {c}"),
-            None => "completed".to_string(),
+            Some(_) | None => "Done".to_string(),
         },
     }
+}
+
+/// The badge a tool card shows, if any. A tool that simply finished is the
+/// normal case and gets none; detail worth reading (a line range, a non-zero
+/// exit, "Stopped") still shows.
+fn tool_status_badge(t: &ToolRunInfo) -> Option<String> {
+    let label = tool_status_label(t);
+    (!(t.status == ToolRunStatus::Completed && label == "Done")).then_some(label)
+}
+
+/// `path` relative to the session's working folder when it lies inside it
+/// (tool cards show `src/cart.ts`, not the full path the agent passed).
+fn display_path(path: &str, cwd: Option<&str>) -> String {
+    let Some(cwd) = cwd.filter(|c| !c.is_empty()) else { return path.to_string() };
+    let norm = |s: &str| s.replace('\\', "/");
+    let (p, c) = (norm(path), norm(cwd.trim_end_matches(['/', '\\'])));
+    let prefix = format!("{c}/");
+    match (p.get(..prefix.len()), p.get(prefix.len()..)) {
+        (Some(head), Some(rest)) if !rest.is_empty() && head.eq_ignore_ascii_case(&prefix) => rest.to_string(),
+        _ => path.to_string(),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActionTone {
+    /// The one action the row is about (Send now, Save): leaf-tinted.
+    Primary,
+    /// Everything else: text until hovered.
+    Quiet,
+    /// Removes something (Retract): quiet, turns red on hover.
+    Danger,
+}
+
+/// A small text button for actions inside cards and bubbles. Every inline
+/// action row (unread messages, the edit box, scheduled items) uses this, so
+/// they share one height, padding and press feel.
+fn inline_action(id: impl Into<gpui::ElementId>, label: &'static str, tone: ActionTone) -> StatefulHoverDiv {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .h(px(scale::CONTROL_SM))
+        .px(px(8.))
+        .flex()
+        .items_center()
+        .rounded(px(scale::RADIUS))
+        .border_1()
+        .text_size(px(11.5))
+        .cursor_pointer()
+        .active(|s| s.opacity(0.75))
+        .map(|d| match tone {
+            ActionTone::Primary => d
+                .bg(tint(colors::ACCENT_LEAF(), 0.14))
+                .border_color(tint(colors::ACCENT_LEAF(), 0.36))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(colors::ACCENT_LEAF())
+                .hover(|s| s.bg(tint(colors::ACCENT_LEAF(), 0.24)).border_color(tint(colors::ACCENT_LEAF(), 0.55))),
+            ActionTone::Quiet => d
+                .border_color(gpui::transparent_black())
+                .text_color(colors::TEXT_SECONDARY())
+                .hover(|s| s.bg(colors::BG_HOVER()).text_color(colors::TEXT_PRIMARY())),
+            ActionTone::Danger => d
+                .border_color(gpui::transparent_black())
+                .text_color(colors::TEXT_MUTED())
+                .hover(|s| s.bg(pill_bg(colors::ACCENT_RED())).text_color(colors::ACCENT_RED())),
+        })
+        .child(label)
+}
+
+/// The header every composer picker and popover shares: a title on the left
+/// and, optionally, what was typed (`@que`, `$que`, `/que`) on the right.
+fn popover_header(title: impl Into<SharedString>, query: Option<(String, Rgba)>) -> impl IntoElement {
+    div()
+        .flex_shrink_0()
+        .h(px(34.))
+        .px(px(12.))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .border_b_1()
+        .border_color(colors::BORDER_SUBTLE())
+        .child(
+            div()
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(colors::TEXT_PRIMARY())
+                .child(title.into()),
+        )
+        .children(query.map(|(q, color)| {
+            div().min_w_0().truncate().font_family(MONO_FONT).text_size(px(11.5)).text_color(color).child(q)
+        }))
 }
 
 fn pill(text: String, color: Rgba) -> impl IntoElement {
@@ -12835,7 +12881,7 @@ fn pill(text: String, color: Rgba) -> impl IntoElement {
         .flex_shrink_0()
         .px(px(6.0))
         .py(px(1.0))
-        .rounded(px(4.0))
+        .rounded(px(scale::RADIUS_SM))
         .bg(pill_bg(color))
         .text_size(px(10.5))
         .text_color(color)
@@ -12917,9 +12963,10 @@ fn toolbar_icon_button(
     div()
         .id(id)
         .flex_shrink_0()
-        .h(px(26.0))
-        .px(px(if has_label { 8.0 } else { 6.0 }))
-        .rounded(px(6.0))
+        .h(px(scale::CONTROL))
+        .when(has_label, |d| d.px(px(8.0)))
+        .when(!has_label, |d| d.w(px(scale::CONTROL)).justify_center())
+        .rounded(px(scale::RADIUS))
         .bg(colors::BG_SURFACE())
         .border_1()
         .border_color(colors::BORDER_SUBTLE())
@@ -12930,7 +12977,7 @@ fn toolbar_icon_button(
         .text_size(px(11.5))
         .text_color(colors::TEXT_SECONDARY())
         .cursor_pointer()
-        .child(icon(which, 13.0, colors::TEXT_SECONDARY()))
+        .child(icon(which, scale::ICON, colors::TEXT_SECONDARY()))
         .children(label.map(|l| div().min_w_0().truncate().child(l)))
 }
 
@@ -13124,20 +13171,38 @@ mod tests {
             exit_code: None,
             ..interrupted.clone()
         };
-        assert_eq!(tool_status_label(&backgrounded), "Background");
+        assert_eq!(tool_status_label(&backgrounded), "In background");
 
         let failed = ToolRunInfo {
             status: ToolRunStatus::Failed,
             exit_code: Some(1),
             ..interrupted.clone()
         };
-        assert_eq!(tool_status_label(&failed), "exit 1");
+        assert_eq!(tool_status_label(&failed), "Exit 1");
+        assert_eq!(tool_status_badge(&failed).as_deref(), Some("Exit 1"));
+
+        let done = ToolRunInfo {
+            status: ToolRunStatus::Completed,
+            exit_code: Some(0),
+            ..interrupted.clone()
+        };
+        assert_eq!(tool_status_label(&done), "Done");
+        assert_eq!(tool_status_badge(&done), None);
 
         let running = ToolRunInfo {
             status: ToolRunStatus::Running,
             exit_code: None,
             ..interrupted
         };
-        assert_eq!(tool_status_label(&running), "running");
+        assert_eq!(tool_status_label(&running), "Running");
+    }
+
+    #[test]
+    fn display_path_is_relative_to_the_working_folder() {
+        assert_eq!(display_path("C:\\Users\\me\\proj\\src\\cart.ts", Some("C:\\Users\\me\\proj")), "src/cart.ts");
+        assert_eq!(display_path("/home/me/proj/src/a.rs", Some("/home/me/proj/")), "src/a.rs");
+        assert_eq!(display_path("/etc/hosts", Some("/home/me/proj")), "/etc/hosts");
+        assert_eq!(display_path("/home/me/project2/x", Some("/home/me/proj")), "/home/me/project2/x");
+        assert_eq!(display_path("ls src", None), "ls src");
     }
 }

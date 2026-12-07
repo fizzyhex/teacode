@@ -41,7 +41,7 @@ pub(super) const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "devices",
         description: "Manage paired devices",
-        icon: Icon::DeviceMobile,
+        icon: Icon::Laptop,
         owner_only: true,
         action: SlashCommandAction::Devices,
     },
@@ -55,7 +55,7 @@ pub(super) const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "schedule",
         description: "Schedule the current draft for later",
-        icon: Icon::Bell,
+        icon: Icon::Clock,
         owner_only: false,
         action: SlashCommandAction::Schedule,
     },
@@ -226,7 +226,7 @@ impl TeaCodeApp {
                     .mx(px(4.))
                     .px(px(8.))
                     .py(px(6.))
-                    .rounded(px(6.))
+                    .rounded(px(scale::RADIUS))
                     .when(highlighted, |d| d.bg(colors::BG_ACTIVE()))
                     .flex()
                     .items_center()
@@ -240,7 +240,7 @@ impl TeaCodeApp {
                     })
                     .child(icon(
                         cmd.icon,
-                        14.0,
+                        scale::ICON,
                         if highlighted {
                             colors::ACCENT_LEAF()
                         } else {
@@ -290,7 +290,7 @@ impl TeaCodeApp {
         let query_label = format!("/{}", picker.query);
         deferred(
             anchored()
-                .position(point(picker.anchor.x - px(6.), picker.anchor.y - px(6.)))
+                .position(point(picker.anchor.x - px(6.), self.above_composer(picker.anchor.y)))
                 .anchor(Corner::BottomLeft)
                 .snap_to_window_with_margin(px(8.))
                 .child(
@@ -300,8 +300,8 @@ impl TeaCodeApp {
                         .top(px((1.0 - presence) * 6.0))
                         .opacity(presence)
                         .when(live, |d| d.occlude())
-                        .w(px(340.))
-                        .rounded(px(10.))
+                        .w(px(scale::PICKER_W))
+                        .rounded(px(scale::RADIUS_FLOAT))
                         .bg(colors::BG_POPOVER())
                         .border_1()
                         .border_color(colors::BORDER_STRONG())
@@ -316,40 +316,19 @@ impl TeaCodeApp {
                                 cx.notify();
                             }))
                         })
-                        .child(
-                            div()
-                                .px(px(10.))
-                                .py(px(6.))
-                                .border_b_1()
-                                .border_color(colors::BORDER_SUBTLE())
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .font_family(MONO_FONT)
-                                        .text_size(px(11.))
-                                        .text_color(colors::TEXT_SECONDARY())
-                                        .child(query_label),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.))
-                                        .text_color(colors::TEXT_MUTED())
-                                        .child("↑↓ Enter · Esc"),
-                                ),
-                        )
+                        .child(popover_header("Commands", Some((query_label, colors::ACCENT_LEAF()))))
                         .child(
                             div()
                                 .py(px(4.))
                                 .max_h(px(320.))
                                 .flex()
                                 .flex_col()
-                                .gap(px(2.))
+                                .gap(px(1.))
                                 .children(rows),
                         ),
                 ),
         )
+        .with_priority(2)
         .into_any_element()
     }
 }
