@@ -56,7 +56,7 @@ function markChipUnavailable(chip: HTMLElement, reason: FileUnavailable): void {
   chip.classList.add("is-unavailable");
   chip.dataset.unavailable = reason;
   const name = (chip.querySelector(".md-chip-label") ?? chip.querySelector("span:not(.md-ico)"))?.textContent ?? "";
-  chip.title = `${label}. Tap for why.`;
+  chip.title = label;
   chip.setAttribute("aria-label", `${name}: ${label}`);
 }
 
@@ -119,7 +119,7 @@ export function FileUnavailableCard({ path, reason, alt }: { path: string; reaso
       <Icon name={blocked ? "shield-check" : "warning"} class="icon-xs" />
       <span class="file-unavailable-text">
         <span class="file-unavailable-name">{name}</span>
-        <span class="file-unavailable-reason">{open ? label : `${label} · Tap for why`}</span>
+        <span class="file-unavailable-reason">{label}</span>
         {open && <span class="file-unavailable-detail">{detail}</span>}
       </span>
     </button>
@@ -343,7 +343,7 @@ export function FileChip({ sessionId, file, suffix }: { sessionId: string; file:
       type="button"
       class={unavailable ? "tc-chip tc-chip-file is-unavailable" : "tc-chip tc-chip-file"}
       data-unavailable={unavailable ?? undefined}
-      title={unavailable ? `${fileUnavailableCopy(unavailable).label}. Tap for why.` : file.path}
+      title={unavailable ? fileUnavailableCopy(unavailable).label : file.path}
       aria-label={unavailable ? `${label}: ${fileUnavailableCopy(unavailable).label}` : undefined}
       onClick={(e) =>
         void openSessionFile(sessionId, file.path, e.currentTarget as HTMLElement).then((reason) => setUnavailable(reason))
