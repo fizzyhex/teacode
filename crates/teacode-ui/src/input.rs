@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
     div, fill, point, px, size, App, AvailableSpace, Bounds, ClipboardItem, Context, CursorStyle,
     Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
@@ -536,6 +537,8 @@ pub struct TextInput {
     /// Sized like the other 32px fields (search, sheet fields) instead of a
     /// roomier message line.
     field: bool,
+    /// No box of its own (it sits inside one, as in the find pill).
+    bare: bool,
     /// Live inline markdown: styled as typed (markup dimmed, never hidden),
     /// with the doc editor's formatting shortcuts while focused.
     markdown: bool,
@@ -567,6 +570,7 @@ impl TextInput {
             max_height: if multiline { px(220.) } else { px(22.) },
             leading_icon: None,
             field: false,
+            bare: false,
             markdown: false,
             id: SharedString::from(format!("text-input-{n}")),
         }
@@ -578,6 +582,12 @@ impl TextInput {
     }
 
     /// A 32px field, to sit in a row beside 32px buttons.
+    /// Drops the field's own background and border.
+    pub fn bare(mut self) -> Self {
+        self.bare = true;
+        self
+    }
+
     pub fn with_field_height(mut self) -> Self {
         self.field = true;
         self
@@ -1130,11 +1140,14 @@ impl Render for TextInput {
             .px(px(10.0) - CHIP_PAD_X)
             // Search-style fields (with a leading glyph) sit in toolbars beside
             // 32px buttons; message fields keep a roomier line.
-            .py(px(if self.leading_icon.is_some() || self.field { 5.0 } else { 7.0 }))
-            .rounded(px(crate::theme::scale::RADIUS))
-            .bg(colors::BG_SURFACE())
-            .border_1()
-            .border_color(if focused { colors::BORDER_STRONG() } else { colors::BORDER_SUBTLE() })
+            .py(px(if self.bare { 2.0 } else if self.leading_icon.is_some() || self.field { 5.0 } else { 7.0 }))
+            .when(!self.bare, |d| {
+                d.rounded(px(crate::theme::scale::RADIUS))
+                    .bg(colors::BG_SURFACE())
+                    .border_1()
+                    .border_color(if focused { colors::BORDER_STRONG() } else { colors::BORDER_SUBTLE() })
+            })
+            .when(self.bare, |d| d.px(px(0.)))
             .text_size(px(13.0))
             .line_height(px(20.0))
             .text_color(colors::TEXT_PRIMARY())

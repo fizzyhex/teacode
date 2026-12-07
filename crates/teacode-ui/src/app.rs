@@ -27,7 +27,7 @@ use crate::browser::{build_raw_browser_webview, create_browser_pane_from_webview
 #[cfg(not(target_os = "windows"))]
 use crate::browser::create_browser_pane;
 use crate::browser::{capture_webview_png, encode_frames_to_video, BrowserIpcEvent, BrowserPane};
-use crate::highlight::{color_for_highlight, highlight_code, HighlightSpan};
+use crate::highlight::{color_for_highlight, highlight_code};
 use crate::icons::{broadcast_live_icon, flipbook_book_icon, icon, Icon};
 use crate::input::{
     active_macro_query, active_mention_query_for_models, active_slash_query, macro_ranges,
@@ -86,6 +86,7 @@ mod devices;
 mod docs;
 mod file_chips;
 mod files;
+mod finder;
 mod git_switcher;
 mod mcp;
 mod mesh_demo;
@@ -93,6 +94,7 @@ mod message_actions;
 mod providers;
 mod qr;
 mod remote;
+mod rich_code;
 mod run_on;
 mod schedules;
 mod session_status;
@@ -905,6 +907,8 @@ pub struct TeaCodeApp {
     highlight_seq: u64,
     md_cache: RefCell<HashMap<u64, Rc<Vec<MdBlock>>>>,
     hl_cache: RefCell<HashMap<u64, Rc<(String, Vec<(Range<usize>, SpanStyle)>)>>>,
+    code_render: rich_code::CodeRender,
+    finder: finder::FinderUi,
     svg_cache: RefCell<HashMap<u64, SvgCacheEntry>>,
     svg_last_image: RefCell<HashMap<PathBuf, Arc<RenderImage>>>,
     svg_cancel_tokens: RefCell<HashMap<PathBuf, Arc<AtomicBool>>>,
@@ -1267,6 +1271,8 @@ impl TeaCodeApp {
             highlight_seq: 0,
             md_cache: RefCell::new(HashMap::new()),
             hl_cache: RefCell::new(HashMap::new()),
+            code_render: Default::default(),
+            finder: Default::default(),
             svg_cache: RefCell::new(HashMap::new()),
             svg_last_image: RefCell::new(HashMap::new()),
             svg_cancel_tokens: RefCell::new(HashMap::new()),
@@ -1380,6 +1386,11 @@ impl TeaCodeApp {
         let key = ev.keystroke.key.as_str();
 
         if key == "escape" && crate::scroll::cancel_autoscroll(cx) {
+            cx.stop_propagation();
+            return;
+        }
+
+        if matches!(key, "escape" | "enter") && self.finder_key(key, ev.keystroke.modifiers.shift, window, cx) {
             cx.stop_propagation();
             return;
         }
@@ -1736,6 +1747,10 @@ impl TeaCodeApp {
                 }
                 "a" => {
                     self.selection.borrow_mut().select_all(GROUP_CHAT);
+                    true
+                }
+                "f" if !m.shift => {
+                    self.open_finder(window, cx);
                     true
                 }
                 "w" => match self.active_tab.clone() {
@@ -5828,44 +5843,6 @@ impl TeaCodeApp {
         cache.entry(key).or_insert_with(|| Rc::new(parse_markdown(content, streaming))).clone()
     }
 
-    fn highlighted(&self, lang: &str, code: &str) -> Rc<(String, Vec<(Range<usize>, SpanStyle)>)> {
-        let mut h = DefaultHasher::new();
-        lang.hash(&mut h);
-        code.hash(&mut h);
-        let key = h.finish();
-        let mut cache = self.hl_cache.borrow_mut();
-        if cache.len() > 256 {
-            cache.clear();
-        }
-        cache
-            .entry(key)
-            .or_insert_with(|| {
-                let lines: Vec<Vec<HighlightSpan>> = highlight_code(lang, code);
-                let mut text = String::with_capacity(code.len());
-                let mut spans = Vec::new();
-                for (i, line) in lines.iter().enumerate() {
-                    if i > 0 {
-                        text.push('\n');
-                    }
-                    for sp in line {
-                        let s = text.len();
-                        text.push_str(&sp.text);
-                        if sp.highlight_idx.is_some() && !sp.text.is_empty() {
-                            spans.push((s..text.len(), SpanStyle {
-                                color: Some(color_for_highlight(sp.highlight_idx).into()),
-                                ..Default::default()
-                            }));
-                        }
-                    }
-                }
-                if text != code.replace('\r', "") {
-                    return Rc::new((code.to_string(), Vec::new()));
-                }
-                Rc::new((text, spans))
-            })
-            .clone()
-    }
-
     // -----------------------------------------------------------------------
     // Rendering: content
     // -----------------------------------------------------------------------
@@ -6031,6 +6008,7 @@ impl TeaCodeApp {
                         .into_any_element()
                 }
                 MdBlock::CodeBlock { lang, code } => self.render_code_block(session_id, key.clone(), group, lang, code, cx),
+                MdBlock::Mermaid { code } => self.render_mermaid_block(session_id, key.clone(), group, code, cx),
                 MdBlock::Visual { spec } => self.render_visual_block(session_id, section_path, key.clone(), group, spec, cx),
                 MdBlock::Image { alt, src } => self.render_markdown_image(session_id, section_path, &key, alt, src, None, cx),
                 MdBlock::Svg { code } => self.render_inline_svg(&key, code, cx),
@@ -7302,7 +7280,7 @@ impl TeaCodeApp {
     }
 
     fn render_code_block(&self, session_id: &str, key: String, group: u8, lang: &str, code: &str, cx: &mut Context<Self>) -> AnyElement {
-        let hl = self.highlighted(lang, code);
+        let hl = self.highlighted(lang, code, cx);
         let code_for_copy = code.to_string();
         let code_for_menu = code.to_string();
         let code_for_run = code.to_string();
@@ -8483,6 +8461,7 @@ impl TeaCodeApp {
         let is_skill = Self::is_skill_tool(t);
         let kind_icon = if is_skill { Icon::BookOpen } else { Self::tool_icon(&t.tool) };
         let status_badge = tool_status_badge(t);
+        let live_full = self.live_sessions.get(session_id).and_then(|l| l.tool_outputs.get(&t.id)).cloned();
         let live_output = if t.diff.is_some()
             || !children.is_empty()
             || matches!(t.status, ToolRunStatus::Interrupted | ToolRunStatus::Backgrounded)
@@ -8641,7 +8620,10 @@ impl TeaCodeApp {
                     .when_some(status_badge.filter(|_| diff_counts.is_none()), |d, label| d.child(pill(label, accent))),
             )
             .when_some(show_cmd, |d, cmd| {
-                d.child(
+                let shell = t.path.is_none() && matches!(t.tool.as_str(), "bash" | "shell");
+                d.child(if shell {
+                    self.render_command_line(cmd, cx)
+                } else {
                     div()
                         .w_full()
                         .min_w_0()
@@ -8649,8 +8631,9 @@ impl TeaCodeApp {
                         .font_family(MONO_FONT)
                         .text_size(px(11.5))
                         .text_color(colors::TEXT_MUTED())
-                        .child(cmd),
-                )
+                        .child(cmd)
+                        .into_any_element()
+                })
             })
             .when_some(
                 t.diff.as_deref().filter(|d| !d.trim().is_empty()),
@@ -8758,22 +8741,7 @@ impl TeaCodeApp {
                 d.child(list)
             })
             .when_some(live_output, |d, out| {
-                d.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .rounded(px(6.0))
-                        .bg(colors::BG_VOID())
-                        .border_1()
-                        .border_color(colors::BORDER_SUBTLE())
-                        .font_family(MONO_FONT)
-                        .text_size(px(11.5))
-                        .line_height(px(17.0))
-                        .text_color(colors::TEXT_SECONDARY())
-                        .child(out),
-                )
+                d.child(self.render_tool_output(t.command.as_deref(), live_full.as_deref().unwrap_or(""), out, cx))
             })
             .into_any_element()
     }
@@ -12364,6 +12332,8 @@ impl TeaCodeApp {
 
         let pane = SharedString::from(pane_key);
         self.selection.borrow_mut().set_pane_items(&pane, model.keys.iter().cloned());
+        self.sync_finder(&pane, &model, cx);
+        let find_bar = self.render_find_bar(&pane, cx);
 
         let render_row = cx.processor(move |this: &mut Self, ix: usize, window: &mut Window, cx: &mut Context<Self>| {
             this.render_conv_row(&tab, ix, window, cx)
@@ -12399,6 +12369,7 @@ impl TeaCodeApp {
             )
             .child(chat_bottom_fade())
             .child(scrollbar(self.chat_scroll.clone(), self.chat_scrollbar.clone()))
+            .children(find_bar)
             .when(!at_bottom, |d| {
                 d.child(
                     div().absolute().bottom(px(12.)).left_0().right_0().flex().justify_center().child(

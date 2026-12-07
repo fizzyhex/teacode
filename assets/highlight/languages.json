@@ -1,0 +1,32 @@
+{
+  "//": [
+    "The languages code blocks are highlighted in, on the desktop and the phone app alike.",
+    "A fence's info string (```py title=x) is matched by its first word, lowercased, against",
+    "`aliases`. `query` is queries/<query>.scm; `wasm` is the phone app's grammar",
+    "(packages/pwa/grammars.ts), null where none is published (it then uses its plain fallback)."
+  ],
+  "languages": {
+    "bash": { "aliases": ["bash", "sh", "zsh", "shell", "console", "shellsession", "terminal", "ksh", "dash"], "wasm": "tree-sitter-bash.wasm" },
+    "c": { "aliases": ["c", "h"], "wasm": "tree-sitter-c.wasm" },
+    "cpp": { "aliases": ["cpp", "c++", "cc", "cxx", "hpp", "hh", "hxx"], "wasm": "tree-sitter-cpp.wasm" },
+    "c_sharp": { "aliases": ["cs", "csharp", "c#"], "wasm": "tree-sitter-c_sharp.wasm" },
+    "css": { "aliases": ["css"], "wasm": "tree-sitter-css.wasm" },
+    "diff": { "aliases": ["diff", "patch", "udiff"], "wasm": "tree-sitter-diff.wasm" },
+    "go": { "aliases": ["go", "golang"], "wasm": "tree-sitter-go.wasm" },
+    "html": { "aliases": ["html", "htm", "xhtml", "xml", "svg"], "wasm": "tree-sitter-html.wasm" },
+    "java": { "aliases": ["java"], "wasm": "tree-sitter-java.wasm" },
+    "javascript": { "aliases": ["js", "javascript", "jsx", "mjs", "cjs", "node"], "wasm": "tree-sitter-javascript.wasm" },
+    "json": { "aliases": ["json", "jsonc", "json5", "jsonl", "geojson"], "wasm": "tree-sitter-json.wasm" },
+    "lua": { "aliases": ["lua"], "wasm": "tree-sitter-lua.wasm" },
+    "luau": { "aliases": ["luau"], "wasm": "tree-sitter-luau.wasm" },
+    "markdown": { "aliases": ["md", "markdown"], "wasm": "tree-sitter-markdown.wasm" },
+    "powershell": { "aliases": ["powershell", "ps1", "pwsh", "ps", "psm1", "psd1"], "wasm": "tree-sitter-powershell.wasm" },
+    "python": { "aliases": ["python", "py", "python3", "py3", "pyi"], "wasm": "tree-sitter-python.wasm" },
+    "rust": { "aliases": ["rust", "rs"], "wasm": "tree-sitter-rust.wasm" },
+    "sql": { "aliases": ["sql", "postgres", "postgresql", "psql", "mysql", "sqlite", "plpgsql"], "wasm": null },
+    "toml": { "aliases": ["toml"], "wasm": "tree-sitter-toml.wasm" },
+    "tsx": { "aliases": ["tsx"], "wasm": "tree-sitter-tsx.wasm" },
+    "typescript": { "aliases": ["typescript", "ts", "mts", "cts"], "wasm": "tree-sitter-typescript.wasm" },
+    "yaml": { "aliases": ["yaml", "yml"], "wasm": "tree-sitter-yaml.wasm" }
+  }
+}
