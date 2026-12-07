@@ -49,28 +49,22 @@ export function isImagePath(path: string): boolean {
 
 type LinkKind = "web" | "file" | "dead";
 
-/** File types agents name bare (`[README.md](README.md)`): a file, never a site. */
-const BARE_FILE_EXT =
-  /\.(?:md|mdx|txt|log|csv|json|jsonc|ya?ml|toml|ini|cfg|conf|env|lock|xml|html?|css|scss|less|[cm]?[jt]sx?|rs|py|rb|go|java|kt|swift|c|cc|cpp|h|hpp|cs|php|lua|sh|ps1|bat|sql|svg|png|jpe?g|gif|webp|bmp|ico|pdf|zip|wasm)$/i;
-
-/** `www.example.com` or `example.com/docs`: a web address missing its scheme. */
+/** `www.example.com`, `README.md` or `example.com/docs`: a web address missing its scheme. */
 const SCHEMELESS_HOST = /^(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?::\d+)?(?:[/?#]|$)/;
 
 /**
- * Whether a link without a web scheme names a local file: `file://`, a drive
- * letter, `/` `./` `../` `~`, a path that doesn't start with a host, or a bare
- * file name of a common type. `www.example.com` and `example.com/docs` are not.
+ * Whether a link without a web scheme names a local file (the desktop's rule):
+ * `file:`, a drive letter, a start of `/` `\` `./` `../` or `~`, or a path
+ * separator and a name with an extension. Anything else (`www.example.com`,
+ * `example.com/docs`, a bare `README.md`) is not a file.
  */
 export function looksLikeFileTarget(raw: string): boolean {
   let t = raw.trim();
   if (t.startsWith("<") && t.endsWith(">")) t = t.slice(1, -1).trim();
-  if (/^file:/i.test(t) || /^[A-Za-z]:[\\/]/.test(t) || /^(?:\/|\.{1,2}[\\/]|~(?:[\\/]|$))/.test(t)) return true;
-  if (/^www\./i.test(t)) return false;
+  if (/^file:/i.test(t) || /^[A-Za-z]:[\\/]/.test(t) || /^(?:[\\/]|\.{1,2}[\\/]|~(?:[\\/]|$))/.test(t)) return true;
   const bare = t.replace(/#L\d+(?:-L?\d+)?$/i, "").replace(/[?#].*$/, "");
   const segments = bare.split(/[\\/]/);
-  // `example.com/docs`: a host, then a path on it.
-  if (segments.length > 1) return !(SCHEMELESS_HOST.test(bare) && !BARE_FILE_EXT.test(segments[0]!));
-  return BARE_FILE_EXT.test(bare);
+  return segments.length > 1 && /\.[A-Za-z0-9]{1,8}$/.test(segments[segments.length - 1]!);
 }
 
 /** Where a web link goes: the link itself, or `https://` + a bare host; null when it isn't one. */
@@ -324,8 +318,9 @@ function createMarkdownRenderer(): MarkdownIt {
     typographer: false,
   });
 
-  // Web links and local files parse as links; everything else (javascript:, data:, …) stays text.
-  md.validateLink = (url: string) => linkKind(url) !== "dead";
+  // Web links and local files parse as links; other schemes (javascript:, data:, …) stay text.
+  // A scheme-less target that is neither (`[dir](src/lib)`) shows as its plain label.
+  md.validateLink = (url: string) => linkKind(url) !== "dead" || !/^[A-Za-z][A-Za-z0-9+.-]*:/.test(url.trim());
 
   md.block.ruler.before("paragraph", "tc_svg", svgBlock, { alt: ["paragraph"] });
   md.inline.ruler.before("link", "tc_special_link", specialLink);
