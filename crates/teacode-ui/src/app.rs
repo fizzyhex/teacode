@@ -397,8 +397,11 @@ struct ConvModel {
     rows: Vec<ConvRow>,
     keys: Vec<SharedString>,
     sigs: Vec<u64>,
-    /// The last message or section: it keeps its action bar in the layout.
+    /// The last message or section, when only turn summaries follow it: its
+    /// action bar is docked in the bottom pad.
     latest: Option<SharedString>,
+    /// Row index of `latest`.
+    latest_ix: Option<usize>,
 }
 
 /// A tab that was just closed, drawn falling out of the strip.
@@ -11795,13 +11798,15 @@ impl TeaCodeApp {
         }
         let rows = self.build_conv_rows();
         let keys: Vec<SharedString> = rows.iter().map(ConvRow::key).collect();
-        let mut sigs: Vec<u64> = rows.iter().map(ConvRow::signature).collect();
-        // The latest message lays its action bar out below it: being latest
-        // changes its height.
-        let latest_ix = rows.iter().rposition(|r| matches!(r, ConvRow::User(_) | ConvRow::Section(_)));
-        if let Some(ix) = latest_ix {
-            sigs[ix] ^= 0x9e37_79b9_7f4a_7c15;
-        }
+        let sigs: Vec<u64> = rows.iter().map(ConvRow::signature).collect();
+        // The latest message docks its action bar in the bottom pad, which
+        // keeps room for it either way: no row changes height when the bar
+        // moves on to a new reply. While anything but a turn summary follows
+        // that message (a turn is running), its bar shows on hover only.
+        let latest_ix = rows
+            .iter()
+            .rposition(|r| matches!(r, ConvRow::User(_) | ConvRow::Section(_)))
+            .filter(|&ix| rows[ix + 1..].iter().all(|r| matches!(r, ConvRow::TurnFinished(_) | ConvRow::BottomPad)));
         let latest = latest_ix.map(|ix| keys[ix].clone());
         let list = self.chat_scroll.list();
         match &old {
@@ -11846,7 +11851,7 @@ impl TeaCodeApp {
                 }
             }
         }
-        let model = Rc::new(ConvModel { stamp, rows, keys, sigs, latest });
+        let model = Rc::new(ConvModel { stamp, rows, keys, sigs, latest, latest_ix });
         self.conv_models.borrow_mut().insert(pane_key.to_string(), model.clone());
         model
     }
@@ -11983,7 +11988,10 @@ impl TeaCodeApp {
             // Animations inside a row ask the workspace view for their next frame.
             let outer = this.motion_live.replace(false);
             this.msg_actions.latest = model.latest.clone();
-            let el = this.render_conv_row_content(row, key, cx);
+            let el = match row {
+                ConvRow::BottomPad => this.render_bottom_pad(model.latest_ix.and_then(|i| model.rows.get(i)), cx),
+                _ => this.render_conv_row_content(row, key, cx),
+            };
             this.selection.borrow_mut().end_item();
             if this.motion_live.get() {
                 window.request_animation_frame();
@@ -11997,7 +12005,7 @@ impl TeaCodeApp {
         let session_id = self.active_session_id.clone().unwrap_or_default();
         let content: AnyElement = match row {
             ConvRow::TopPad => return div().w_full().h(px(CHAT_TOP_PAD - CHAT_ROW_GAP)).into_any_element(),
-            ConvRow::BottomPad => return div().w_full().h(px(CHAT_BOTTOM_PAD)).into_any_element(),
+            ConvRow::BottomPad => return self.render_bottom_pad(None, cx),
             ConvRow::Interrupted => {
                 let sid_resume = session_id.clone();
                 div()
@@ -12100,6 +12108,21 @@ impl TeaCodeApp {
             .px(px(20.0))
             .pt(px(CHAT_ROW_GAP))
             .child(div().flex_1().min_w_0().max_w(px(CHAT_MAX_W)).flex().flex_col().child(content))
+            .into_any_element()
+    }
+
+    /// The room below the last row: the latest message's docked action bar
+    /// (`latest`'s), then `CHAT_BOTTOM_PAD`. Always the same height.
+    fn render_bottom_pad(&self, latest: Option<&ConvRow>, cx: &mut Context<Self>) -> AnyElement {
+        let bar = latest.and_then(|row| self.render_docked_bar(row, cx));
+        div()
+            .w_full()
+            .h(px(message_actions::BAR_SLOT + CHAT_BOTTOM_PAD))
+            .flex()
+            .flex_row()
+            .justify_center()
+            .px(px(20.0))
+            .child(div().flex_1().min_w_0().max_w(px(CHAT_MAX_W)).children(bar))
             .into_any_element()
     }
 
