@@ -65,7 +65,7 @@ use crate::util::{
     clock_utc, complete_directories, cwd_folder_label, elapsed_secs_since_rfc3339,
     ensure_trailing_sep, format_tokens, format_turn_subtext, is_existing_dir, normalize_cwd_key,
     parse_rfc3339, relative_time, search_picker_entries, strip_ansi, unique_aliases, CwdHistory,
-    PickerEntry,
+    agent_group_key, base_provider, group_agent_entries, PickerEntry, PickerRowKind,
 };
 use crate::visual::{format_chart_value, resolve_visual_spec, InlineVisual};
 use crate::scroll::{ScrollAreaExt, ScrollCtl};
@@ -561,6 +561,8 @@ enum MenuAction {
     CloseSubagentTab(String),
     DeleteSession(String),
     NewSession,
+    /// Show the sessions of one device: `None` all, `"__local__"` this one.
+    FilterSessions(Option<String>),
     NewTerminalTab,
     NewBrowserTab,
     CloseBrowserTab(String),
@@ -657,16 +659,18 @@ enum MenuEntry {
         action: MenuAction,
         disabled: bool,
         danger: bool,
+        /// The current choice in a menu of options: a check at the right.
+        checked: bool,
     },
     Separator,
 }
 
 fn item(label: impl Into<SharedString>, hint: Option<&'static str>, action: MenuAction) -> MenuEntry {
-    MenuEntry::Item { icon: None, label: label.into(), hint, action, disabled: false, danger: false }
+    MenuEntry::Item { icon: None, label: label.into(), hint, action, disabled: false, danger: false, checked: false }
 }
 
 fn icon_item(icon: Icon, label: impl Into<SharedString>, hint: Option<&'static str>, action: MenuAction) -> MenuEntry {
-    MenuEntry::Item { icon: Some(icon), label: label.into(), hint, action, disabled: false, danger: false }
+    MenuEntry::Item { icon: Some(icon), label: label.into(), hint, action, disabled: false, danger: false, checked: false }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -705,6 +709,8 @@ struct ModelPicker {
     query: String,
     highlighted: usize,
     anchor: Point<Pixels>,
+    /// The vendor-agent group (see `agent_group_key`) listing its models.
+    expanded_group: Option<String>,
 }
 
 #[derive(Clone)]
@@ -903,6 +909,8 @@ pub struct TeaCodeApp {
     pending_scroll_section: Rc<RefCell<Option<String>>>,
     highlighted_section: Option<String>,
     highlight_seq: u64,
+    /// Failed subagents whose tab the user has opened since: their red rests.
+    seen_failed_subagents: RefCell<std::collections::HashSet<String>>,
     md_cache: RefCell<HashMap<u64, Rc<Vec<MdBlock>>>>,
     hl_cache: RefCell<HashMap<u64, Rc<(String, Vec<(Range<usize>, SpanStyle)>)>>>,
     svg_cache: RefCell<HashMap<u64, SvgCacheEntry>>,
@@ -1080,6 +1088,7 @@ impl TeaCodeApp {
                         query: String::new(),
                         highlighted: this.current_model_index(alias).unwrap_or(0),
                         anchor: *anchor,
+                        expanded_group: None,
                     });
                     cx.notify();
                 }
@@ -1176,7 +1185,7 @@ impl TeaCodeApp {
             let ident = mesh_demo::demo_identity();
             devices_ui.peers = mesh_demo::demo_peers();
             devices_ui.settings = mesh_demo::demo_settings();
-            mcp_ui.servers = mesh_demo::demo_mcp_servers(&ident.device_name);
+            mcp_ui.servers = mesh_demo::demo_mcp_servers(&ident.device_id, &ident.device_name);
             initial_models = mesh_demo::demo_remote_models();
             initial_sessions = mesh_demo::demo_peer_sessions();
             daemon_identity = Some(ident);
@@ -1265,6 +1274,7 @@ impl TeaCodeApp {
             pending_scroll_section: Rc::new(RefCell::new(None)),
             highlighted_section: None,
             highlight_seq: 0,
+            seen_failed_subagents: RefCell::default(),
             md_cache: RefCell::new(HashMap::new()),
             hl_cache: RefCell::new(HashMap::new()),
             svg_cache: RefCell::new(HashMap::new()),
@@ -1667,9 +1677,24 @@ impl TeaCodeApp {
                 return;
             }
             let picker = self.picker.as_mut().expect("checked above");
+            let current = items.get(picker.highlighted).copied();
             match key {
                 "up" => picker.highlighted = (picker.highlighted + count - 1) % count,
                 "down" => picker.highlighted = (picker.highlighted + 1) % count,
+                // Right opens an agent's models; Left closes them again. Elsewhere
+                // the arrows move the caret as usual.
+                "right" => match current {
+                    Some(PickerEntry { kind: PickerRowKind::Group { expanded: false, .. }, model_ix, .. }) => {
+                        self.set_picker_group(model_ix, true);
+                    }
+                    _ => return,
+                },
+                "left" => match current {
+                    Some(PickerEntry { kind: PickerRowKind::Group { expanded: true, .. } | PickerRowKind::Child, model_ix, .. }) => {
+                        self.set_picker_group(model_ix, false);
+                    }
+                    _ => return,
+                },
                 "enter" | "tab" => {
                     let hi = self.picker.as_ref().map(|p| p.highlighted).unwrap_or(0);
                     if let Some(&entry) = items.get(hi) {
@@ -2928,7 +2953,7 @@ impl TeaCodeApp {
     fn current_model_index(&self, alias: &str) -> Option<usize> {
         let (m, _) = self.mention_for(alias);
         let id = m?.id.clone();
-        self.picker_items_for(&PickerMode::Edit { range: None, alias: alias.into() }, "")
+        self.picker_items_for(&PickerMode::Edit { range: None, alias: alias.into() }, "", None)
             .iter()
             .position(|e| e.reasoning.is_none() && self.models[e.model_ix].id == id)
     }
@@ -3400,9 +3425,28 @@ impl TeaCodeApp {
     // Model picker
     // -----------------------------------------------------------------------
 
-    fn picker_items_for(&self, mode: &PickerMode, query: &str) -> Vec<PickerEntry> {
+    fn picker_items_for(&self, mode: &PickerMode, query: &str, expanded_group: Option<&str>) -> Vec<PickerEntry> {
         let expand_variants = matches!(mode, PickerMode::Insert { .. }) && !query.trim().is_empty();
         let mut items = search_picker_entries(&self.models, query, expand_variants);
+        if matches!(mode, PickerMode::Insert { .. }) && query.trim().is_empty() {
+            // Listed under one heading per device: this one first, then linked
+            // devices in the order their models first appear.
+            let mut devices: Vec<Option<&str>> = vec![None];
+            for e in &items {
+                let dev = self.models[e.model_ix].device.as_ref().map(|d| d.id.as_str());
+                if !devices.contains(&dev) {
+                    devices.push(dev);
+                }
+            }
+            items.sort_by_key(|e| {
+                let dev = self.models[e.model_ix].device.as_ref().map(|d| d.id.as_str());
+                devices.iter().position(|d| *d == dev).unwrap_or(usize::MAX)
+            });
+        }
+        if matches!(mode, PickerMode::Insert { .. }) {
+            // One row per vendor agent per device; its models open beneath it.
+            items = group_agent_entries(&self.models, items, expanded_group, !query.trim().is_empty());
+        }
         match mode {
             PickerMode::Edit { alias, .. } => {
                 // Same-alias models first so swapping variants is one keystroke away.
@@ -3423,8 +3467,28 @@ impl TeaCodeApp {
 
     fn picker_items(&self) -> Vec<PickerEntry> {
         match &self.picker {
-            Some(p) => self.picker_items_for(&p.mode, &p.query),
+            Some(p) => self.picker_items_for(&p.mode, &p.query, p.expanded_group.as_deref()),
             None => Vec::new(),
+        }
+    }
+
+    /// Opens or closes the agent group of `model_ix` in the model picker and
+    /// keeps the highlight on the group's row.
+    fn set_picker_group(&mut self, model_ix: usize, open: bool) {
+        let Some(key) = self.models.get(model_ix).and_then(agent_group_key) else { return };
+        let Some(p) = self.picker.as_mut() else { return };
+        p.expanded_group = open.then(|| key.clone());
+        let items = self.picker_items();
+        if let Some(pos) = items.iter().position(|e| {
+            matches!(e.kind, PickerRowKind::Group { .. }) && agent_group_key(&self.models[e.model_ix]).as_deref() == Some(key.as_str())
+        }) {
+            if let Some(p) = self.picker.as_mut() {
+                p.highlighted = pos;
+                // A search can open the only group by itself; closing it stays closed.
+                if !open && items.get(pos).is_some_and(|e| matches!(e.kind, PickerRowKind::Group { expanded: true, .. })) {
+                    p.expanded_group = Some(String::new());
+                }
+            }
         }
     }
 
@@ -3585,7 +3649,7 @@ impl TeaCodeApp {
         let cur_id = current.map(|m| m.id.clone());
         let cur_provider = current.map(|m| m.provider.clone());
         let highlighted = self
-            .picker_items_for(&PickerMode::LicensingPref, "")
+            .picker_items_for(&PickerMode::LicensingPref, "", None)
             .iter()
             .position(|e| {
                 let m = &self.models[e.model_ix];
@@ -3599,6 +3663,7 @@ impl TeaCodeApp {
             query: String::new(),
             highlighted,
             anchor,
+            expanded_group: None,
         });
         cx.notify();
     }
@@ -3734,6 +3799,8 @@ impl TeaCodeApp {
                     .or(self.picker.as_ref().map(|p| p.anchor))
                     .unwrap_or(point(px(280.), px(780.)));
                 let keep = self.picker.as_ref().filter(|p| p.query == query).map(|p| p.highlighted);
+                // A group opened by hand stays open while the query is unchanged.
+                let expanded_group = self.picker.as_ref().filter(|p| p.query == query).and_then(|p| p.expanded_group.clone());
                 let opened_at = self
                     .picker
                     .as_ref()
@@ -3746,6 +3813,7 @@ impl TeaCodeApp {
                     query,
                     highlighted: keep.unwrap_or(0),
                     anchor,
+                    expanded_group,
                 });
             }
             Some(_) => {}
@@ -3913,6 +3981,7 @@ impl TeaCodeApp {
             mode: PickerMode::Edit { range, alias },
             query: String::new(),
             anchor,
+            expanded_group: None,
         });
         cx.notify();
     }
@@ -4263,6 +4332,7 @@ impl TeaCodeApp {
             MenuAction::CloseSubagentTab(sub_id) => self.close_subagent_tab(sub_id, cx),
             MenuAction::DeleteSession(id) => self.open_confirm_delete(id),
             MenuAction::NewSession => self.create_session(cx),
+            MenuAction::FilterSessions(filter) => self.session_device_filter = filter,
             MenuAction::NewTerminalTab => self.open_new_terminal_tab(cx),
             MenuAction::NewBrowserTab => self.queue_new_browser_tab(None, None, None, false, true, cx),
             MenuAction::CloseBrowserTab(id) => self.close_browser_tab(id, cx),
@@ -7339,6 +7409,7 @@ impl TeaCodeApp {
                                     action: MenuAction::StopCodeBlock(run_key_for_menu.clone()),
                                     disabled: false,
                                     danger: true,
+                                    checked: false,
                                 }
                             } else {
                                 icon_item(
@@ -7759,6 +7830,7 @@ impl TeaCodeApp {
                                             },
                                             disabled: false,
                                             danger: true,
+                                            checked: false,
                                         });
                                     }
                                     entries.push(MenuEntry::Separator);
@@ -8921,7 +8993,7 @@ impl TeaCodeApp {
                         disabled_if(item("Copy", Some("Ctrl+C"), MenuAction::CopySelection), !has_sel),
                         MenuEntry::Separator,
                         item("Clear output", None, MenuAction::ClearTerminal(tid_menu.clone())),
-                        MenuEntry::Item { icon: None, label: "Close terminal".into(), hint: None, action: MenuAction::CloseTerminal(tid_menu.clone()), disabled: false, danger: true },
+                        MenuEntry::Item { icon: None, label: "Close terminal".into(), hint: None, action: MenuAction::CloseTerminal(tid_menu.clone()), disabled: false, danger: true, checked: false },
                     ];
                     this.open_menu(ev.position, entries, None, cx);
                     cx.stop_propagation();
@@ -9194,113 +9266,66 @@ impl TeaCodeApp {
                     .gap(px(6.0))
                     .child(div().flex_1().min_w_0().child(self.search_input.clone())),
             )
-            .when(show_device_filter, |d| {
-                let is_all = active_filter.is_none();
-                let is_local = active_filter == Some("__local__");
-                d.child(
-                    div()
-                        .px(px(10.0))
-                        .pb(px(6.0))
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .id("sess-filter-all")
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(999.0))
-                                .text_size(px(10.5))
-                                .cursor_pointer()
-                                .when(is_all, |el| {
-                                    el.bg(tint(colors::ACCENT_LEAF(), 0.14))
-                                        .text_color(colors::ACCENT_LEAF())
-                                })
-                                .when(!is_all, |el| {
-                                    el.bg(colors::BG_ELEVATED())
-                                        .text_color(colors::TEXT_MUTED())
-                                        .hover(|s| s.text_color(colors::TEXT_SECONDARY()))
-                                })
-                                .on_click(cx.listener(|this, _ev, _w, cx| {
-                                    this.session_device_filter = None;
-                                    cx.notify();
-                                }))
-                                .child("All"),
-                        )
-                        .child(
-                            div()
-                                .id("sess-filter-local")
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(999.0))
-                                .text_size(px(10.5))
-                                .cursor_pointer()
-                                .when(is_local, |el| {
-                                    el.bg(tint(colors::ACCENT_LEAF(), 0.14))
-                                        .text_color(colors::ACCENT_LEAF())
-                                })
-                                .when(!is_local, |el| {
-                                    el.bg(colors::BG_ELEVATED())
-                                        .text_color(colors::TEXT_MUTED())
-                                        .hover(|s| s.text_color(colors::TEXT_SECONDARY()))
-                                })
-                                .on_click(cx.listener(|this, _ev, _w, cx| {
-                                    this.session_device_filter = Some("__local__".into());
-                                    cx.notify();
-                                }))
-                                .child("Local"),
-                        )
-                        .children(filter_devices.iter().map(|(dev_id, dev_name)| {
-                            let selected = active_filter == Some(dev_id.as_str());
-                            let id_click = dev_id.clone();
-                            div()
-                                .id(SharedString::from(format!("sess-filter-{dev_id}")))
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(999.0))
-                                .text_size(px(10.5))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap(px(3.0))
-                                .when(selected, |el| {
-                                    el.bg(tint(colors::ACCENT_LEAF(), 0.14))
-                                        .text_color(colors::ACCENT_LEAF())
-                                })
-                                .when(!selected, |el| {
-                                    el.bg(colors::BG_ELEVATED())
-                                        .text_color(colors::TEXT_MUTED())
-                                        .hover(|s| s.text_color(colors::TEXT_SECONDARY()))
-                                })
-                                .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                    this.session_device_filter = Some(id_click.clone());
-                                    cx.notify();
-                                }))
-                                .child(icon(
-                                    Icon::Link,
-                                    9.5,
-                                    if selected {
-                                        colors::ACCENT_LEAF()
-                                    } else {
-                                        colors::TEXT_MUTED()
-                                    },
-                                ))
-                                .child(dev_name.clone())
-                        })),
-                )
-            })
-            .child(
-                // Inset to the session titles (list 8 + accent 2 + row 8).
+            .child({
+                // Inset to the session titles (list 8 + accent 2 + row 8). With
+                // sessions from more than one device the heading picks which.
+                let label = match active_filter {
+                    None => "Sessions".to_string(),
+                    Some("__local__") => "Local".to_string(),
+                    Some(id) => filter_devices
+                        .iter()
+                        .find(|(dev, _)| dev == id)
+                        .map(|(_, name)| name.clone())
+                        .unwrap_or_else(|| "Sessions".into()),
+                };
+                let count = (!visible_sessions.is_empty()).then(|| section_label(visible_sessions.len().to_string()));
+                let heading = div()
+                    .id("sessions-heading")
+                    .flex()
+                    .items_center()
+                    .gap(px(3.))
+                    .child(section_label(label));
                 div()
                     .px(px(18.))
                     .pb(px(4.))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(section_label("Sessions"))
-                    .when(!visible_sessions.is_empty(), |d| d.child(section_label(visible_sessions.len().to_string()))),
-            )
+                    .child(if show_device_filter {
+                        let menu_filter = active_filter.map(str::to_string);
+                        let devices = filter_devices.clone();
+                        heading
+                            .cursor_pointer()
+                            .text_color(colors::TEXT_MUTED())
+                            .hover(|s| s.text_color(colors::TEXT_SECONDARY()))
+                            .child(icon(Icon::CaretDown, 10.0, colors::TEXT_MUTED()))
+                            .on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
+                                let pick = |icon: Option<Icon>, label: String, filter: Option<String>| MenuEntry::Item {
+                                    icon,
+                                    checked: menu_filter == filter,
+                                    label: label.into(),
+                                    hint: None,
+                                    action: MenuAction::FilterSessions(filter),
+                                    disabled: false,
+                                    danger: false,
+                                };
+                                let mut entries = vec![
+                                    pick(None, "All".into(), None),
+                                    pick(None, "Local".into(), Some("__local__".into())),
+                                ];
+                                entries.extend(
+                                    devices.iter().map(|(id, name)| pick(Some(Icon::Link), name.clone(), Some(id.clone()))),
+                                );
+                                let at = point(px(10.), ev.position().y + px(10.));
+                                this.open_menu(at, entries, None, cx);
+                                cx.stop_propagation();
+                            }))
+                            .into_any_element()
+                    } else {
+                        heading.into_any_element()
+                    })
+                    .children(count)
+            })
             .child(
                 div()
                     .id("session-list")
@@ -9325,9 +9350,8 @@ impl TeaCodeApp {
                         let cwd_menu = s.cwd.clone();
                         let is_active = active_id.as_deref() == Some(s.id.as_str());
                         let is_offline = s.offline;
-                        let peer_dev_name = s.device.as_ref().map(|d| d.name.clone()).or_else(|| {
-                            crate::protocol::parse_session_ref(&s.id).and_then(|r| r.device_id)
-                        });
+                        let is_peer = s.device.is_some()
+                            || crate::protocol::parse_session_ref(&s.id).is_some_and(|r| r.device_id.is_some());
                         let group_name = SharedString::from(format!("sess-g-{}", s.id));
                         let status = self.session_status_view(s, is_active);
                         let cluster = if is_offline {
@@ -9392,7 +9416,7 @@ impl TeaCodeApp {
                                         entries.push(item("Copy working directory", None, MenuAction::CopyText(c.clone(), "path")));
                                     }
                                     entries.push(MenuEntry::Separator);
-                                    entries.push(MenuEntry::Item { icon: None, label: "Delete session…".into(), hint: None, action: MenuAction::DeleteSession(sid_menu.clone()), disabled: false, danger: true });
+                                    entries.push(MenuEntry::Item { icon: None, label: "Delete session…".into(), hint: None, action: MenuAction::DeleteSession(sid_menu.clone()), disabled: false, danger: true, checked: false });
                                     this.open_menu(ev.position, entries, None, cx);
                                     cx.stop_propagation();
                                 }),
@@ -9437,7 +9461,7 @@ impl TeaCodeApp {
                                     ),
                             )
                             .child(
-                                // Folder + device chip on the left, status cluster on the right.
+                                // Folder on the left, status cluster on the right.
                                 div()
                                     .w_full()
                                     .min_w_0()
@@ -9445,39 +9469,6 @@ impl TeaCodeApp {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
-                                    .when_some(peer_dev_name, |d, dev_name| {
-                                        d.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .px(px(5.0))
-                                                .py(px(1.0))
-                                                .rounded(px(scale::RADIUS_SM))
-                                                .bg(if is_offline {
-                                                    colors::BG_ELEVATED()
-                                                } else {
-                                                    tint(colors::ACCENT_LEAF(), 0.12)
-                                                })
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(3.0))
-                                                .text_size(px(9.5))
-                                                .text_color(if is_offline {
-                                                    colors::TEXT_MUTED()
-                                                } else {
-                                                    colors::ACCENT_LEAF()
-                                                })
-                                                .child(icon(
-                                                    Icon::Link,
-                                                    9.0,
-                                                    if is_offline {
-                                                        colors::TEXT_MUTED()
-                                                    } else {
-                                                        colors::ACCENT_LEAF()
-                                                    },
-                                                ))
-                                                .child(dev_name),
-                                        )
-                                    })
                                     .child(
                                         div()
                                             .flex_1()
@@ -9487,7 +9478,10 @@ impl TeaCodeApp {
                                             .gap(px(4.))
                                             .text_size(px(10.5))
                                             .text_color(colors::TEXT_MUTED())
-                                            .when(folder.is_some(), |d| d.child(icon(Icon::Folder, 11.0, colors::TEXT_MUTED())))
+                                            // A session on a linked device: the link glyph, no chip.
+                                            .when(is_peer || folder.is_some(), |d| {
+                                                d.child(icon(if is_peer { Icon::Link } else { Icon::Folder }, 11.0, colors::TEXT_MUTED()))
+                                            })
                                             .child(div().min_w_0().truncate().child(folder.unwrap_or_else(|| "No folder".into()))),
                                     )
                                     .children(cluster),
@@ -9733,7 +9727,14 @@ impl TeaCodeApp {
                         let running = sub.status == "running"
                             || self.live_sessions.get(&live_key).map(|l| l.streaming_active).unwrap_or(false);
                         let group_name = SharedString::from(format!("subtab-g-{}", sub.id));
-                        let icon_color = if sub.status == "failed" {
+                        let failed = sub.status == "failed";
+                        if failed && is_active {
+                            self.seen_failed_subagents.borrow_mut().insert(sub.id.clone());
+                        }
+                        let icon_color = if failed && !is_active && self.seen_failed_subagents.borrow().contains(&sub.id) {
+                            // Acknowledged: muted like an idle tab, with a trace of red.
+                            mix(colors::TEXT_MUTED(), colors::ACCENT_RED(), 0.35)
+                        } else if failed {
                             colors::ACCENT_RED()
                         } else if is_active {
                             colors::ACCENT_BLUE()
@@ -9792,6 +9793,7 @@ impl TeaCodeApp {
                                         action: MenuAction::CloseSubagentTab(sub_menu.clone()),
                                         disabled: false,
                                         danger: running,
+                                        checked: false,
                                     },
                                 ]);
                                 this.open_menu(ev.position, entries, None, cx);
@@ -9889,6 +9891,7 @@ impl TeaCodeApp {
                                         action: MenuAction::CloseTerminal(tid_menu.clone()),
                                         disabled: false,
                                         danger: true,
+                                        checked: false,
                                     },
                                 ]);
                                 this.open_menu(ev.position, entries, None, cx);
@@ -9984,6 +9987,7 @@ impl TeaCodeApp {
                                         action: MenuAction::CloseBrowserTab(bid_menu.clone()),
                                         disabled: false,
                                         danger: true,
+                                        checked: false,
                                     },
                                 ]);
                                 this.open_menu(ev.position, entries, None, cx);
@@ -11362,7 +11366,7 @@ impl TeaCodeApp {
         presence: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let items = self.picker_items_for(&picker.mode, &picker.query);
+        let items = self.picker_items_for(&picker.mode, &picker.query, picker.expanded_group.as_deref());
         let files = self.picker_files(&picker.mode, &picker.query, cx);
         let id_pfx = if live { "pick" } else { "pick-closing" };
         let (title, edit_alias, is_licensing_pref) = match &picker.mode {
@@ -11446,8 +11450,15 @@ impl TeaCodeApp {
                 );
             }
             let highlighted = pos == picker.highlighted;
+            if let PickerRowKind::Group { count, expanded } = entry.kind {
+                rows.push(self.render_picker_group_row(m, entry.model_ix, count, expanded, highlighted, id_pfx, live, cx));
+                continue;
+            }
+            let is_child = entry.kind == PickerRowKind::Child;
             let is_sub_row = entry.reasoning.is_some()
-                && items[..pos].iter().any(|prev| prev.model_ix == entry.model_ix && prev.reasoning.is_none());
+                && items[..pos]
+                    .iter()
+                    .any(|prev| prev.model_ix == entry.model_ix && prev.reasoning.is_none() && !matches!(prev.kind, PickerRowKind::Group { .. }));
 
             if is_sub_row {
                 let lvl = entry.reasoning.unwrap();
@@ -11469,6 +11480,7 @@ impl TeaCodeApp {
                                 .hover(|s| s.bg(colors::BG_HOVER()))
                                 .on_click(cx.listener(move |this, _ev, window, cx| this.choose_model(entry, window, cx)))
                         })
+                        .when(is_child, |d| d.pl(px(40.)))
                         .child(div().text_size(px(10.5)).text_color(colors::TEXT_MUTED()).child("↳"))
                         .child(pill(lvl.label().to_string(), colors::ACCENT_AMBER()))
                         .when(is_default, |d| {
@@ -11485,9 +11497,43 @@ impl TeaCodeApp {
             let picker_anchor = picker.anchor;
             let badge_level = entry.reasoning.or_else(|| m.supports_reasoning.then_some(m.default_reasoning));
             let row_id = match entry.reasoning {
-                Some(lvl) => format!("{id_pfx}-{}-{}", m.id, lvl.label()),
-                None => format!("{id_pfx}-{}", m.id),
+                Some(lvl) => format!("{id_pfx}-{}-{}-{}", m.provider, m.id, lvl.label()),
+                None => format!("{id_pfx}-{}-{}", m.provider, m.id),
             };
+            if is_child {
+                // One of an agent's models, under its row: the name and the id, indented.
+                rows.push(
+                    div()
+                        .id(SharedString::from(row_id))
+                        .mx(px(4.))
+                        .pl(px(34.))
+                        .pr(px(8.))
+                        .py(px(4.))
+                        .rounded(px(scale::RADIUS))
+                        .when(highlighted, |d| d.bg(colors::BG_ACTIVE()))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .when(live, |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.bg(colors::BG_HOVER()))
+                                .on_click(cx.listener(move |this, _ev, window, cx| this.choose_model(entry, window, cx)))
+                        })
+                        .child(div().flex_shrink_0().text_size(px(12.)).text_color(colors::TEXT_PRIMARY()).child(m.display_name.clone()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(10.5))
+                                .text_color(colors::TEXT_MUTED())
+                                .when(m.display_name != m.id, |d| d.child(m.id.clone())),
+                        )
+                        .when_some(badge_level, |d, lvl| d.child(pill(lvl.label().to_string(), colors::ACCENT_AMBER())))
+                        .into_any_element(),
+                );
+                continue;
+            }
             rows.push(
                 div()
                     .id(SharedString::from(row_id))
@@ -11546,7 +11592,12 @@ impl TeaCodeApp {
                     .when(m.placeholder, |d| d.opacity(0.85).children(self.setup_pill(&m.provider)))
                     .when_some(m.device.as_ref().filter(|_| !m.placeholder), |d, dev| {
                         let is_remote_session = m.runs_on.as_deref() == Some("remote-session");
-                        if is_remote_session {
+                        if is_remote_session && group_by_provider {
+                            // Under the device's heading: only that it runs there.
+                            d.child(pill("runs there".into(), colors::ACCENT_PURPLE()))
+                        } else if group_by_provider {
+                            d
+                        } else if is_remote_session {
                             d.child(pill(format!("runs on {}", dev.name), colors::ACCENT_PURPLE()))
                         } else {
                             d.child(
@@ -11565,9 +11616,6 @@ impl TeaCodeApp {
                                     .child(dev.name.clone()),
                             )
                         }
-                    })
-                    .when(has_remote_models && m.device.is_none() && !m.placeholder, |d| {
-                        d.child(pill(local_dev_name.clone(), colors::TEXT_MUTED()))
                     })
                     .when_some(badge_level.filter(|_| !m.placeholder), |d, lvl| d.child(pill(lvl.label().to_string(), colors::ACCENT_AMBER())))
                     .when(is_current && entry.reasoning.is_none(), |d| d.child(icon(Icon::Check, 13.0, colors::ACCENT_GREEN())))
@@ -11745,6 +11793,65 @@ impl TeaCodeApp {
         .into_any_element()
     }
 
+    /// A vendor agent's row in the model picker, standing for all its models on
+    /// one device ("OpenCode · coi-sim"). Click or Right opens them beneath it;
+    /// Enter picks the agent's default.
+    #[allow(clippy::too_many_arguments)]
+    fn render_picker_group_row(
+        &self,
+        m: &ModelInfo,
+        model_ix: usize,
+        count: usize,
+        expanded: bool,
+        highlighted: bool,
+        id_pfx: &str,
+        live: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let agent = self.provider_label(base_provider(&m.provider));
+        let title = match &m.device {
+            Some(dev) => format!("{agent} · {}", dev.name),
+            None => agent,
+        };
+        let detail = if m.runs_on.as_deref() == Some("remote-session") {
+            format!("{count} models · runs there")
+        } else {
+            format!("@{} · {count} models", m.agent_alias)
+        };
+        div()
+            .id(SharedString::from(format!("{id_pfx}-group-{}", m.provider)))
+            .mx(px(4.))
+            .px(px(8.))
+            .py(px(6.))
+            .rounded(px(scale::RADIUS))
+            .when(highlighted, |d| d.bg(colors::BG_ACTIVE()))
+            .flex()
+            .items_center()
+            .gap(px(9.))
+            .when(live, |d| {
+                d.cursor_pointer().hover(|s| s.bg(colors::BG_HOVER())).on_click(cx.listener(move |this, _ev, _w, cx| {
+                    this.set_picker_group(model_ix, !expanded);
+                    cx.notify();
+                }))
+            })
+            .child(self.provider_logo(&m.provider, scale::ICON))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().truncate().text_size(px(12.5)).text_color(colors::TEXT_PRIMARY()).child(title))
+                    .child(div().truncate().text_size(px(10.5)).text_color(colors::TEXT_MUTED()).child(detail)),
+            )
+            .child(icon(
+                if expanded { Icon::CaretDown } else { Icon::CaretRight },
+                12.0,
+                if highlighted { colors::TEXT_SECONDARY() } else { colors::TEXT_MUTED() },
+            ))
+            .into_any_element()
+    }
+
     fn render_context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.context_menu.as_ref()?;
         let presence = popover_open_presence(menu.opened_at, &self.motion_live);
@@ -11767,8 +11874,8 @@ impl TeaCodeApp {
             .enumerate()
             .map(|(i, e)| match e {
                 MenuEntry::Separator => div().my(px(4.)).h(px(1.)).bg(colors::BORDER_SUBTLE()).into_any_element(),
-                MenuEntry::Item { icon: entry_icon, label, hint, disabled, danger, .. } => {
-                    let (disabled, danger) = (*disabled, *danger);
+                MenuEntry::Item { icon: entry_icon, label, hint, disabled, danger, checked, .. } => {
+                    let (disabled, danger, checked) = (*disabled, *danger, *checked);
                     let highlighted = menu.highlighted == Some(i);
                     let fg = if disabled {
                         colors::TEXT_MUTED()
@@ -11818,6 +11925,7 @@ impl TeaCodeApp {
                                 .child(label.clone()),
                         )
                         .children(hint.map(|h| div().text_size(px(11.)).text_color(colors::TEXT_MUTED()).child(h)))
+                        .when(checked, |d| d.child(icon(Icon::Check, scale::ICON_SM, colors::ACCENT_LEAF())))
                         .into_any_element()
                 }
             })
@@ -13575,7 +13683,7 @@ fn relative_px(fraction: f32) -> gpui::DefiniteLength {
 
 fn disabled_if(entry: MenuEntry, cond: bool) -> MenuEntry {
     match entry {
-        MenuEntry::Item { icon, label, hint, action, danger, .. } => MenuEntry::Item { icon, label, hint, action, disabled: cond, danger },
+        MenuEntry::Item { icon, label, hint, action, danger, .. } => MenuEntry::Item { icon, label, hint, action, disabled: cond, danger, checked: false },
         s => s,
     }
 }
@@ -14176,11 +14284,25 @@ fn sheet_header(
     live: bool,
     on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    sheet_header_with(id_pfx, glyph, title, Vec::new(), live, on_close)
+}
+
+/// [`sheet_header`] with the sheet's own actions just left of the close button.
+fn sheet_header_with(
+    id_pfx: &str,
+    glyph: AnyElement,
+    title: &'static str,
+    actions: Vec<AnyElement>,
+    live: bool,
+    on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
     div()
         .flex_shrink_0()
+        .h(px(scale::CONTROL))
         .flex()
         .items_center()
         .justify_between()
+        .gap(px(10.))
         .child(
             div()
                 .flex()
@@ -14189,22 +14311,29 @@ fn sheet_header(
                 .child(glyph)
                 .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(colors::TEXT_PRIMARY()).child(title)),
         )
-        .child(
-            div()
-                .id(SharedString::from(format!("{id_pfx}-close")))
-                .size(px(scale::CONTROL))
-                .rounded(px(scale::RADIUS))
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(live, |d| {
-                    d.cursor_pointer()
-                        .hover(|s| s.bg(colors::BG_HOVER()))
-                        .tooltip(tooltip("Close", Some("Esc")))
-                        .on_click(on_close)
-                })
-                .child(icon(Icon::X, scale::ICON, colors::TEXT_MUTED())),
-        )
+        .child(div().flex().items_center().gap(px(6.)).children(actions).child(sheet_close_button(id_pfx, live, on_close)))
+        .into_any_element()
+}
+
+fn sheet_close_button(
+    id_pfx: &str,
+    live: bool,
+    on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(SharedString::from(format!("{id_pfx}-close")))
+        .size(px(scale::CONTROL))
+        .rounded(px(scale::RADIUS))
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(live, |d| {
+            d.cursor_pointer()
+                .hover(|s| s.bg(colors::BG_HOVER()))
+                .tooltip(tooltip("Close", Some("Esc")))
+                .on_click(on_close)
+        })
+        .child(icon(Icon::X, scale::ICON, colors::TEXT_MUTED()))
         .into_any_element()
 }
 

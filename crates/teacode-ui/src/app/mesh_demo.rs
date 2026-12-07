@@ -262,30 +262,6 @@ pub fn demo_remote_models() -> Vec<ModelInfo> {
             runs_on: Some("remote-stream".into()),
         },
         ModelInfo {
-            id: "claude-sonnet-4-5".into(),
-            provider: "remote:dev-coi-sim:claude-code".into(),
-            transport: "remote".into(),
-            display_name: "Claude Code".into(),
-            agent_alias: "Claude@coi-sim".into(),
-            context_window: 200_000,
-            max_output_tokens: Some(16384),
-            supports_reasoning: true,
-            default_reasoning: ReasoningLevel::Medium,
-            supported_reasoning_levels: vec![
-                ReasoningLevel::Low,
-                ReasoningLevel::Medium,
-                ReasoningLevel::High,
-            ],
-            supports_prompt_cache: true,
-            input_modalities: vec![],
-            usage_limits: None,
-            role: None,
-            placeholder: false,
-            description: None,
-            device: Some(coi_sim),
-            runs_on: Some("remote-session".into()),
-        },
-        ModelInfo {
             id: "codex-1".into(),
             provider: "remote:dev-macbook:codex-app-server".into(),
             transport: "remote".into(),
@@ -310,6 +286,59 @@ pub fn demo_remote_models() -> Vec<ModelInfo> {
             runs_on: Some("remote-session".into()),
         },
     ]
+    .into_iter()
+    .chain(demo_peer_agent_models())
+    .collect()
+}
+
+/// A vendor agent on a peer that exposes many models (OpenCode lists ~60,
+/// Claude Code ~15): the picker should show one row per agent per device.
+fn demo_agent_models(device: &DeviceRef, provider: &str, alias: &str, ids: &[&str]) -> Vec<ModelInfo> {
+    ids.iter()
+        .map(|id| ModelInfo {
+            id: (*id).into(),
+            provider: format!("remote:{}:{provider}", device.id),
+            transport: "remote".into(),
+            display_name: (*id).into(),
+            agent_alias: alias.into(),
+            context_window: 200_000,
+            max_output_tokens: Some(16384),
+            supports_reasoning: false,
+            default_reasoning: ReasoningLevel::None,
+            supported_reasoning_levels: vec![],
+            supports_prompt_cache: true,
+            input_modalities: vec![],
+            usage_limits: None,
+            role: None,
+            placeholder: false,
+            description: None,
+            device: Some(device.clone()),
+            runs_on: Some("remote-session".into()),
+        })
+        .collect()
+}
+
+pub fn demo_peer_agent_models() -> Vec<ModelInfo> {
+    let coi_sim = DeviceRef { id: "dev-coi-sim".into(), name: "coi-sim".into() };
+    let mut opencode: Vec<String> = vec!["default".into()];
+    for vendor in ["anthropic", "openai", "google", "openrouter", "groq", "deepseek"] {
+        for n in 1..=10 {
+            opencode.push(format!("{vendor}/model-{n:02}"));
+        }
+    }
+    let opencode: Vec<&str> = opencode.iter().map(|s| s.as_str()).take(60).collect();
+    let mut out = demo_agent_models(&coi_sim, "opencode", "OpenCode@coi-sim", &opencode);
+    out.extend(demo_agent_models(
+        &coi_sim,
+        "claude-code",
+        "Claude@coi-sim",
+        &[
+            "default", "opus", "opus[1m]", "sonnet", "sonnet[1m]", "haiku", "claude-opus-4-5",
+            "claude-opus-4-1", "claude-sonnet-4-5", "claude-sonnet-4", "claude-haiku-4-5",
+            "claude-3-7-sonnet", "claude-3-5-haiku", "opusplan", "claude-opus-4",
+        ],
+    ));
+    out
 }
 
 pub fn demo_peer_sessions() -> Vec<SessionSummary> {
@@ -354,7 +383,7 @@ pub fn demo_peer_sessions() -> Vec<SessionSummary> {
             agents: vec![],
             pending_approvals: 0,
             scheduled_count: 0,
-            has_error: false,
+            has_error: true,
             shared: false,
             device: Some(DeviceRef {
                 id: "dev-macbook".into(),
@@ -389,9 +418,9 @@ pub fn demo_peer_sessions() -> Vec<SessionSummary> {
     ]
 }
 
-pub fn demo_mcp_servers(local_name: &str) -> Vec<McpServerInfo> {
+pub fn demo_mcp_servers(local_id: &str, local_name: &str) -> Vec<McpServerInfo> {
     let local = DeviceRef {
-        id: "dev-workstation".into(),
+        id: local_id.to_string(),
         name: local_name.to_string(),
     };
     let coi_sim = DeviceRef {

@@ -76,6 +76,11 @@ pub enum Icon {
     ShieldCheck,
     SignIn,
     Warning,
+    AndroidLogo,
+    AppleLogo,
+    CaretRight,
+    LinuxLogo,
+    WindowsLogo,
     X,
 }
 
@@ -147,6 +152,11 @@ impl Icon {
             Self::ShieldCheck => "icons/shield-check.svg",
             Self::SignIn => "icons/sign-in.svg",
             Self::Warning => "icons/warning.svg",
+            Self::AndroidLogo => "icons/android-logo.svg",
+            Self::AppleLogo => "icons/apple-logo.svg",
+            Self::CaretRight => "icons/caret-right.svg",
+            Self::LinuxLogo => "icons/linux-logo.svg",
+            Self::WindowsLogo => "icons/windows-logo.svg",
             Self::X => "icons/x.svg",
         }
     }
@@ -221,6 +231,11 @@ const ALL_ICONS: &[(&str, &[u8])] = &[
     ("icons/shield-check.svg", include_bytes!("../assets/icons/shield-check.svg")),
     ("icons/sign-in.svg", include_bytes!("../assets/icons/sign-in.svg")),
     ("icons/warning.svg", include_bytes!("../assets/icons/warning.svg")),
+    ("icons/android-logo.svg", include_bytes!("../assets/icons/android-logo.svg")),
+    ("icons/apple-logo.svg", include_bytes!("../assets/icons/apple-logo.svg")),
+    ("icons/caret-right.svg", include_bytes!("../assets/icons/caret-right.svg")),
+    ("icons/linux-logo.svg", include_bytes!("../assets/icons/linux-logo.svg")),
+    ("icons/windows-logo.svg", include_bytes!("../assets/icons/windows-logo.svg")),
     ("icons/x.svg", include_bytes!("../assets/icons/x.svg")),
     ("status/ring-arc.svg", include_bytes!("../assets/status/ring-arc.svg")),
     ("status/ring-track.svg", include_bytes!("../assets/status/ring-track.svg")),

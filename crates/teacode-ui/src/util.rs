@@ -12,6 +12,103 @@ pub struct PickerEntry {
     pub model_ix: usize,
     /// `Some(lvl)` for a compact reasoning-variant row, `None` for the base model row.
     pub reasoning: Option<ReasoningLevel>,
+    pub kind: PickerRowKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PickerRowKind {
+    #[default]
+    Model,
+    /// One row for a vendor agent's models on one device; `model_ix` is the
+    /// model Enter picks (the agent's default).
+    Group { count: usize, expanded: bool },
+    /// A model listed under its expanded group.
+    Child,
+}
+
+/// Transports of vendor agents (Claude Code, Codex, ACP agents such as
+/// OpenCode, Antigravity), which list many models behind one agent.
+const AGENT_TRANSPORTS: [&str; 4] = ["acp", "claude-code", "codex-app-server", "agy-acp"];
+
+/// `remote:<deviceId>:<provider>` -> `<provider>`; anything else unchanged.
+pub fn base_provider(provider: &str) -> &str {
+    match provider.strip_prefix("remote:") {
+        Some(rest) => rest.split_once(':').map(|(_, p)| p).unwrap_or(rest),
+        None => provider,
+    }
+}
+
+/// The picker group a model folds into: one per vendor agent per device.
+/// Plain API models (pi-ai, OpenAI-compatible, remote-stream) have none.
+pub fn agent_group_key(m: &ModelInfo) -> Option<String> {
+    let agent = m.runs_on.as_deref() == Some("remote-session") || AGENT_TRANSPORTS.contains(&m.transport.as_str());
+    if !agent || m.placeholder || m.role.is_some() {
+        return None;
+    }
+    let device = m.device.as_ref().map(|d| d.id.as_str()).unwrap_or("local");
+    Some(format!("{device}|{}", m.provider))
+}
+
+/// Folds each vendor agent with two or more listed models into one group row,
+/// placed where its first model was. The `expanded` group (or, when
+/// `auto_expand_single`, the only group there is) lists its models beneath it.
+pub fn group_agent_entries(
+    models: &[ModelInfo],
+    entries: Vec<PickerEntry>,
+    expanded: Option<&str>,
+    auto_expand_single: bool,
+) -> Vec<PickerEntry> {
+    let keys: Vec<Option<String>> = entries.iter().map(|e| agent_group_key(&models[e.model_ix])).collect();
+    let mut members: Vec<(String, Vec<usize>)> = Vec::new();
+    for (e, key) in entries.iter().zip(&keys) {
+        let Some(key) = key else { continue };
+        match members.iter_mut().find(|(k, _)| k == key) {
+            Some((_, ixs)) => {
+                if !ixs.contains(&e.model_ix) {
+                    ixs.push(e.model_ix);
+                }
+            }
+            None => members.push((key.clone(), vec![e.model_ix])),
+        }
+    }
+    members.retain(|(_, ixs)| ixs.len() >= 2);
+    let expanded: Option<String> = expanded
+        .map(str::to_string)
+        .or_else(|| (auto_expand_single && members.len() == 1).then(|| members[0].0.clone()));
+
+    let mut out = Vec::with_capacity(entries.len());
+    let mut placed: Vec<&str> = Vec::new();
+    for (i, key) in keys.iter().enumerate() {
+        let Some((key, ixs)) = key.as_deref().and_then(|k| members.iter().find(|(m, _)| m == k)) else {
+            out.push(entries[i]);
+            continue;
+        };
+        if placed.contains(&key.as_str()) {
+            continue;
+        }
+        placed.push(key);
+        let default_ix = ixs
+            .iter()
+            .copied()
+            .find(|&ix| models[ix].id.eq_ignore_ascii_case("default"))
+            .unwrap_or(ixs[0]);
+        let open = expanded.as_deref() == Some(key.as_str());
+        out.push(PickerEntry {
+            model_ix: default_ix,
+            reasoning: None,
+            kind: PickerRowKind::Group { count: ixs.len(), expanded: open },
+        });
+        if open {
+            out.extend(
+                entries
+                    .iter()
+                    .zip(&keys)
+                    .filter(|(_, k)| k.as_deref() == Some(key.as_str()))
+                    .map(|(e, _)| PickerEntry { kind: PickerRowKind::Child, ..*e }),
+            );
+        }
+    }
+    out
 }
 
 /// Parses a reasoning tier token (exact or unambiguous prefix when `allow_prefix` is true).
@@ -64,7 +161,7 @@ pub fn search_picker_entries(
     if trimmed.is_empty() || !expand_variants {
         return filter_models(models, trimmed)
             .into_iter()
-            .map(|model_ix| PickerEntry { model_ix, reasoning: None })
+            .map(|model_ix| PickerEntry { model_ix, reasoning: None, kind: PickerRowKind::Model })
             .collect();
     }
 
@@ -137,7 +234,7 @@ pub fn search_picker_entries(
             let levels = models[model_ix].reasoning_levels();
             for lvl in levels {
                 if tier_filter.contains(&lvl) {
-                    out.push(PickerEntry { model_ix, reasoning: Some(lvl) });
+                    out.push(PickerEntry { model_ix, reasoning: Some(lvl), kind: PickerRowKind::Model });
                 }
             }
         }
@@ -145,11 +242,11 @@ pub fn search_picker_entries(
     }
 
     for model_ix in matching_models {
-        out.push(PickerEntry { model_ix, reasoning: None });
+        out.push(PickerEntry { model_ix, reasoning: None, kind: PickerRowKind::Model });
         let levels = models[model_ix].reasoning_levels();
         if levels.len() >= 2 {
             for lvl in levels {
-                out.push(PickerEntry { model_ix, reasoning: Some(lvl) });
+                out.push(PickerEntry { model_ix, reasoning: Some(lvl), kind: PickerRowKind::Model });
             }
         }
     }
@@ -854,34 +951,98 @@ mod tests {
         assert_eq!(
             by_model,
             vec![
-                PickerEntry { model_ix: 0, reasoning: None },
-                PickerEntry { model_ix: 0, reasoning: Some(ReasoningLevel::Low) },
-                PickerEntry { model_ix: 0, reasoning: Some(ReasoningLevel::Medium) },
-                PickerEntry { model_ix: 0, reasoning: Some(ReasoningLevel::High) },
+                PickerEntry { model_ix: 0, reasoning: None, kind: PickerRowKind::Model },
+                PickerEntry { model_ix: 0, reasoning: Some(ReasoningLevel::Low), kind: PickerRowKind::Model },
+                PickerEntry { model_ix: 0, reasoning: Some(ReasoningLevel::Medium), kind: PickerRowKind::Model },
+                PickerEntry { model_ix: 0, reasoning: Some(ReasoningLevel::High), kind: PickerRowKind::Model },
             ]
         );
 
         // Model + tier query narrows straight to the matching variant at index 0
         assert_eq!(
             search_picker_entries(&models, "sonnet low", true),
-            vec![PickerEntry { model_ix: 0, reasoning: Some(ReasoningLevel::Low) }]
+            vec![PickerEntry { model_ix: 0, reasoning: Some(ReasoningLevel::Low), kind: PickerRowKind::Model }]
         );
         assert_eq!(
             search_picker_entries(&models, "sonnet-h", true),
-            vec![PickerEntry { model_ix: 0, reasoning: Some(ReasoningLevel::High) }]
+            vec![PickerEntry { model_ix: 0, reasoning: Some(ReasoningLevel::High), kind: PickerRowKind::Model }]
         );
 
         // Tier-only query matches only models supporting that tier
         assert_eq!(
             search_picker_entries(&models, "xhigh", true),
-            vec![PickerEntry { model_ix: 1, reasoning: Some(ReasoningLevel::Xhigh) }]
+            vec![PickerEntry { model_ix: 1, reasoning: Some(ReasoningLevel::Xhigh), kind: PickerRowKind::Model }]
         );
 
         // Non-reasoning model has no sub-rows
         assert_eq!(
             search_picker_entries(&models, "orchestrator", true),
-            vec![PickerEntry { model_ix: 2, reasoning: None }]
+            vec![PickerEntry { model_ix: 2, reasoning: None, kind: PickerRowKind::Model }]
         );
+    }
+
+    #[test]
+    fn folds_each_vendor_agent_into_one_row_per_device() {
+        let agent = |id: &str, provider: &str, device: Option<&str>| {
+            let mut x = m(id, "Agent", id);
+            x.supports_reasoning = false;
+            x.provider = provider.into();
+            match device {
+                Some(dev) => {
+                    x.transport = "remote".into();
+                    x.runs_on = Some("remote-session".into());
+                    x.device = Some(crate::protocol::DeviceRef { id: dev.into(), name: dev.into() });
+                }
+                None => x.transport = "claude-code".into(),
+            }
+            x
+        };
+        let mut ollama = m("qwen", "Qwen", "Qwen");
+        ollama.runs_on = Some("remote-stream".into());
+        let models = vec![
+            agent("sonnet", "claude-code", None),
+            agent("default", "claude-code", None),
+            ollama,
+            agent("default", "remote:sim:opencode", Some("sim")),
+            agent("gpt", "remote:sim:opencode", Some("sim")),
+            agent("solo", "remote:sim:codex", Some("sim")),
+        ];
+        let flat = search_picker_entries(&models, "", false);
+        let kinds = |v: &[PickerEntry]| v.iter().map(|e| (e.model_ix, e.kind)).collect::<Vec<_>>();
+        use PickerRowKind::*;
+
+        // Collapsed: the agent's "default" model stands for its group; API models and
+        // one-model agents stay plain rows.
+        let grouped = group_agent_entries(&models, flat.clone(), None, false);
+        assert_eq!(
+            kinds(&grouped),
+            vec![(1, Group { count: 2, expanded: false }), (2, Model), (3, Group { count: 2, expanded: false }), (5, Model)]
+        );
+
+        // Expanded: its models follow it in list order.
+        let open = group_agent_entries(&models, flat.clone(), Some("sim|remote:sim:opencode"), false);
+        assert_eq!(
+            kinds(&open),
+            vec![
+                (1, Group { count: 2, expanded: false }),
+                (2, Model),
+                (3, Group { count: 2, expanded: true }),
+                (3, Child),
+                (4, Child),
+                (5, Model),
+            ]
+        );
+
+        // A search that finds one agent's models opens it.
+        let found = search_picker_entries(&models, "gpt", false);
+        assert_eq!(kinds(&group_agent_entries(&models, found, None, true)), vec![(4, Model)]);
+        let sim = search_picker_entries(&models, "remote:sim:opencode", false);
+        assert_eq!(
+            kinds(&group_agent_entries(&models, sim, None, true)),
+            vec![(3, Group { count: 2, expanded: true }), (3, Child), (4, Child)]
+        );
+        assert_eq!(base_provider("remote:sim:claude-code"), "claude-code");
+        assert_eq!(base_provider("anthropic"), "anthropic");
     }
 
     #[test]
