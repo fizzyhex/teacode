@@ -3,7 +3,8 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { extname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { parseStreamingJson } from "@earendil-works/pi-ai";
+// Subpath, not the root: the root's `export *` skips this module's init in `bun build --compile`.
+import { parseStreamingJson } from "@earendil-works/pi-ai/utils/json-parse";
 import type {
   AgentRole,
   Author,

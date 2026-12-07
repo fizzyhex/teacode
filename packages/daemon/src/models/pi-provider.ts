@@ -1,6 +1,9 @@
+// Runtime values come from the `models` subpath, not the package root: `bun build --compile`
+// wraps models.js in a lazy init (it is also reached through pi-ai's dynamic provider
+// imports) and the root's `export *` never runs that init, so module state such as
+// telemetry's instrumentCache stayed undefined in the compiled daemon.
+import { createModels, getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
 import {
-  createModels,
-  getSupportedThinkingLevels,
   type Api,
   type AssistantMessage,
   type Context,

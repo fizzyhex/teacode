@@ -75,3 +75,49 @@ describe("subcommands (from source)", () => {
     expect(run(["serve-url"], home).exitCode).toBe(1);
   });
 });
+
+/**
+ * `bun build --compile` wraps a module in a lazy `init_x()` when it is also reached
+ * through a dynamic import (pi-ai's lazy providers do that), and only static imports
+ * of that module itself run the init: a re-export through pi-ai's root `export *`
+ * doesn't. models.js then ran without its module state (telemetry's instrumentCache),
+ * and every OpenAI-compatible stream on a compiled daemon failed with
+ * "undefined is not an object (evaluating 'instrumentCache.get')".
+ */
+describe("compiled daemon: bundled module init", () => {
+  test("pi-ai modules the daemon calls at runtime are initialised at startup", async () => {
+    const out = await Bun.build({ entrypoints: [INDEX], target: "bun", minify: { syntax: true } });
+    expect(out.success).toBe(true);
+    const src = await out.outputs.find((o) => o.kind === "entry-point")!.text();
+    const lines = src.split("\n");
+    // init_x → the init_y()s it runs, and the file each wrapped module came from.
+    const deps = new Map<string, string[]>();
+    const file = new Map<string, string>();
+    let cur: string | null = null;
+    let lastFile = "";
+    for (const l of lines) {
+      if (l.startsWith("// ")) lastFile = l.slice(3).replace(/\\/g, "/");
+      const m = /^var (init_\w+) = __esm\(/.exec(l);
+      if (m) {
+        cur = m[1];
+        deps.set(cur, []);
+        file.set(cur, lastFile);
+        continue;
+      }
+      if (cur && l.startsWith("});")) cur = null;
+      else if (cur) for (const c of l.matchAll(/\b(init_\w+)\(\)/g)) deps.get(cur)!.push(c[1]);
+    }
+    const seen = new Set<string>();
+    const stack = lines.map((l) => /^(init_\w+)\(\);/.exec(l)?.[1]).filter((x): x is string => Boolean(x));
+    while (stack.length) {
+      const x = stack.pop()!;
+      if (seen.has(x)) continue;
+      seen.add(x);
+      stack.push(...(deps.get(x) ?? []));
+    }
+    const notInitialised = [...deps.keys()].filter((k) => !seen.has(k)).map((k) => file.get(k)!);
+    for (const mod of ["pi-ai/dist/models.js", "pi-ai/dist/telemetry.js", "pi-ai/dist/utils/json-parse.js"]) {
+      expect(notInitialised.filter((f) => f.endsWith(mod))).toEqual([]);
+    }
+  }, 60_000);
+});

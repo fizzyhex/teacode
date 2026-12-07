@@ -1,5 +1,6 @@
+// From the `models` subpath, not the root: see pi-provider.ts (compiled-daemon init order).
+import { createProvider } from "@earendil-works/pi-ai/models";
 import {
-  createProvider,
   type Model,
   type MutableModels,
   type OpenAICompletionsCompat,
