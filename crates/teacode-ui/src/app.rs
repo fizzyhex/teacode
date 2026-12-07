@@ -4333,12 +4333,16 @@ impl TeaCodeApp {
             self.active_streaming_sections().iter().find(|s| s.0 == sec_id).map(|s| s.2.clone())
         })?;
         let text = self.selection.borrow().block_text(&key)?;
+        // Flattened as drawn: a path chip's label depends on what the disk says.
+        let (cwd, section_path) = self.link_base(Some(sec_id));
+        let look = |t: &file_chips::FileTarget| Some(file_chips::look_up_file(&t.path, cwd.as_deref(), section_path.as_deref()));
         // Find the block whose flattened text matches, then index its links.
         for block in parse_markdown(&content, false) {
             for spans in block.span_runs() {
-                let (t, _, links) = rich_from_inlines(spans);
+                let rich = rich_from_inlines_with(spans, &look);
+                let (t, links) = (rich.text, rich.links);
                 if t == text.as_ref() {
-                    return links.into_iter().nth(link_ix).map(|(_, a)| a);
+                    return links.into_iter().nth(link_ix).map(|(_, a, _)| a);
                 }
             }
         }
