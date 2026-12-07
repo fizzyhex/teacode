@@ -699,6 +699,7 @@ impl TeaCodeApp {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .scroll_area(format!("{id_pfx}-scroll"))
             .flex()
             .flex_col()
             .gap(px(6.0))

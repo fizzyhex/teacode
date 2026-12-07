@@ -734,6 +734,7 @@ mod tests {
 
     fn m(id: &str, alias: &str, name: &str) -> ModelInfo {
         ModelInfo {
+            role: None,
             id: id.into(),
             provider: "p".into(),
             transport: "pi-ai".into(),

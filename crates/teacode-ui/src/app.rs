@@ -68,7 +68,8 @@ use crate::util::{
     PickerEntry,
 };
 use crate::visual::{format_chart_value, resolve_visual_spec, InlineVisual};
-use crate::widgets::{div, drag_anchored, scrollbar, smooth_scroll, toggle_switch, tooltip, ChatScroll, ScrollbarState, SmoothScroll, StatefulHoverDiv};
+use crate::scroll::{ScrollAreaExt, ScrollCtl};
+use crate::widgets::{div, drag_anchored, scrollbar, toggle_switch, tooltip, ChatScroll, ScrollbarState, StatefulHoverDiv};
 
 /// `session_details`, for writing. Every change bumps `details_rev`, which
 /// tells the conversation models (see `conv_model`) to rebuild. A macro, not
@@ -837,7 +838,7 @@ pub struct TeaCodeApp {
     lit_from: Rc<std::cell::Cell<Point<Pixels>>>,
     /// Parts of the window drawn as their own cached views, made on first render.
     views: Option<AppViews>,
-    chat_smooth: SmoothScroll,
+    chat_smooth: ScrollCtl,
     /// When each piece of content (timeline item, tab, session row) was first
     /// drawn, so it eases in once and stays put afterwards.
     entrance_seen: RefCell<HashMap<String, Instant>>,
@@ -1144,7 +1145,7 @@ impl TeaCodeApp {
             grid_light: GridLight::default(),
             lit_from: Rc::new(std::cell::Cell::new(point(px(SIDEBAR_W), px(TITLE_BAR_H)))),
             views: None,
-            chat_smooth: SmoothScroll::default(),
+            chat_smooth: ScrollCtl::default(),
             entrance_seen: RefCell::new(HashMap::new()),
             motion_live: std::cell::Cell::new(false),
             viewport_h: std::cell::Cell::new(860.0),
@@ -1219,6 +1220,11 @@ impl TeaCodeApp {
     /// before the focused input sees them.
     fn on_capture_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = ev.keystroke.key.as_str();
+
+        if key == "escape" && crate::scroll::cancel_autoscroll(cx) {
+            cx.stop_propagation();
+            return;
+        }
 
         if self.remote_ui.open && key == "escape" {
             if self.remote_ui.session_picker_open {
@@ -1505,6 +1511,13 @@ impl TeaCodeApp {
     }
 
     fn on_global_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // PgUp/PgDn/Home/End (and arrows when nothing else has focus) scroll
+        // the hovered list or the conversation; inputs keep the ones they use.
+        let lines = self.focus_handle.is_focused(window);
+        if crate::scroll::handle_key(ev, Some(&self.chat_smooth), lines, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         let ks = &ev.keystroke;
         let key = ks.key.as_str();
         let m = ks.modifiers;
@@ -8577,7 +8590,7 @@ impl TeaCodeApp {
                     .flex_1()
                     .min_w_0()
                     .overflow_y_scroll()
-                    .track_scroll(&self.term_scroll_for(&term.id))
+                    .scroll_with(&self.term_scroll_for(&term.id), &crate::scroll::area(format!("term-{}", term.id)).ctl)
                     .p(px(12.0))
                     .font_family(MONO_FONT)
                     .text_size(px(12.0))
@@ -8800,6 +8813,7 @@ impl TeaCodeApp {
                     .flex_1()
                     .min_w_0()
                     .overflow_y_scroll()
+                    .scroll_area("session-list")
                     .px(px(8.0))
                     .py(px(2.0))
                     .flex()
@@ -10513,6 +10527,7 @@ impl TeaCodeApp {
                                 .id(SharedString::from(format!("{id_pfx}-picker-list")))
                                 .max_h(px(260.))
                                 .overflow_y_scroll()
+                                .scroll_area(format!("{id_pfx}-picker-list"))
                                 .py(px(4.))
                                 .flex()
                                 .flex_col()
@@ -10726,6 +10741,7 @@ impl TeaCodeApp {
                                 .id(SharedString::from(format!("{id_pfx}-picker-list")))
                                 .max_h(px(260.))
                                 .overflow_y_scroll()
+                                .scroll_area(format!("{id_pfx}-picker-list"))
                                 .py(px(4.))
                                 .flex()
                                 .flex_col()
@@ -11053,6 +11069,7 @@ impl TeaCodeApp {
                                 .id(SharedString::from(format!("{id_pfx}-model-picker-list")))
                                 .max_h(px(300.))
                                 .overflow_y_scroll()
+                                .scroll_area(format!("{id_pfx}-model-picker-list"))
                                 .py(px(4.))
                                 .flex()
                                 .flex_col()
@@ -11679,8 +11696,6 @@ impl TeaCodeApp {
             .flex_1()
             .min_w_0()
             .h_full()
-            // Comes before the list so it sees each wheel event after it.
-            .child(smooth_scroll(self.chat_scroll.clone(), self.chat_smooth.clone()))
             .child(
                 div()
                     .id("chat-scroll")
@@ -11699,7 +11714,9 @@ impl TeaCodeApp {
                             this.open_menu(ev.position, entries, None, cx);
                         }),
                     )
-                    .child(rows),
+                    .child(rows)
+                    // After the list, so it sees each wheel event before it.
+                    .child(crate::scroll::hook(self.chat_scroll.clone(), &self.chat_smooth)),
             )
             .child(chat_bottom_fade())
             .child(scrollbar(self.chat_scroll.clone(), self.chat_scrollbar.clone()))

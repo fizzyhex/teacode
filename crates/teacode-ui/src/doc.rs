@@ -29,7 +29,8 @@ use crate::input::{clamp_boundary, next_char, next_word, prev_char, prev_word, E
 use crate::live_md::{self, DispMap, LineKind, Segment, StyledLine};
 use crate::selection::{word_range, Shaped, SpanStyle, TextLines};
 use crate::theme::{colors, pill_bg, tint, MONO_FONT};
-use crate::widgets::{ScrollbarState, SmoothScroll};
+use crate::scroll::ScrollCtl;
+use crate::widgets::ScrollbarState;
 
 /// Quiet time after the last keystroke before a document is written to disk.
 pub const AUTOSAVE: Duration = Duration::from_millis(450);
@@ -71,7 +72,7 @@ pub struct DocEditor {
     pub focus_handle: FocusHandle,
     pub scroll: ScrollHandle,
     pub bar: ScrollbarState,
-    pub smooth: SmoothScroll,
+    pub smooth: ScrollCtl,
     saved: String,
     crlf: bool,
     disk_mtime: Option<SystemTime>,
@@ -115,7 +116,7 @@ impl DocEditor {
             focus_handle: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             bar: ScrollbarState::default(),
-            smooth: SmoothScroll::default(),
+            smooth: ScrollCtl::default(),
             saved: String::new(),
             crlf: false,
             disk_mtime: None,
