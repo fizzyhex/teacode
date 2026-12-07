@@ -42,6 +42,38 @@ pub mod colors {
     pub const BG_POPOVER: fn() -> Rgba = || rgb(0x141416);
 }
 
+/// The one set of sizes every control, surface and glyph picks from, so the
+/// same component looks the same wherever it appears.
+pub mod scale {
+    /// Control heights: inline actions in cards and bubbles, toolbar controls
+    /// (composer row, title bar, chips), and field-sized controls (search, New).
+    pub const CONTROL_SM: f32 = 24.0;
+    pub const CONTROL: f32 = 28.0;
+    pub const CONTROL_LG: f32 = 32.0;
+
+    /// Corner radii: pills and badges, controls and list rows, cards,
+    /// floating surfaces (menus, pickers, popovers), and the composer and sheets.
+    pub const RADIUS_SM: f32 = 4.0;
+    pub const RADIUS: f32 = 6.0;
+    pub const RADIUS_CARD: f32 = 8.0;
+    pub const RADIUS_FLOAT: f32 = 10.0;
+    pub const RADIUS_LG: f32 = 12.0;
+
+    /// Glyph sizes: inside small controls and pills, in toolbar controls and
+    /// rows, and for headings and the brand mark.
+    pub const ICON_SM: f32 = 12.0;
+    pub const ICON: f32 = 14.0;
+    pub const ICON_LG: f32 = 16.0;
+
+    /// Gap between a control and the floating surface it opens.
+    pub const FLOAT_GAP: f32 = 6.0;
+    /// Width shared by the composer's pickers (@, $ and /) and its popovers.
+    pub const PICKER_W: f32 = 360.0;
+    /// Width and height cap shared by the modal sheets (Remote, Devices).
+    pub const SHEET_W: f32 = 500.0;
+    pub const SHEET_MAX_H: f32 = 640.0;
+}
+
 #[cfg(target_os = "windows")]
 pub const MONO_FONT: &str = "Consolas";
 #[cfg(target_os = "macos")]

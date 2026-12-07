@@ -103,7 +103,7 @@ impl TeaCodeApp {
                                     })
                                     .child(icon(
                                         Icon::TeacupFill,
-                                        16.0,
+                                        scale::ICON_LG,
                                         if self.connected { colors::ACCENT_LEAF() } else { colors::ACCENT_RED() },
                                     )),
                             )
@@ -119,7 +119,7 @@ impl TeaCodeApp {
                         div()
                             .id("sidebar-toggle")
                             .mr(px(8.0))
-                            .size(px(28.0))
+                            .size(px(scale::CONTROL))
                             .flex_shrink_0()
                             .rounded(px(6.0))
                             .flex()
@@ -134,7 +134,7 @@ impl TeaCodeApp {
                             }))
                             .child(icon(
                                 Icon::SidebarSimple,
-                                15.0,
+                                scale::ICON_LG,
                                 if open { colors::TEXT_SECONDARY() } else { colors::TEXT_MUTED() },
                             )),
                     ),
@@ -160,8 +160,8 @@ impl TeaCodeApp {
             div()
                 .id("remote-btn")
                 .relative()
-                .h(px(28.0))
-                .px(px(7.0))
+                .h(px(scale::CONTROL))
+                .w(px(scale::CONTROL))
                 .flex_shrink_0()
                 .rounded(px(6.0))
                 .flex()
@@ -188,13 +188,13 @@ impl TeaCodeApp {
                 .child(if live {
                     broadcast_live_icon(
                         "remote-live-waves",
-                        15.0,
+                        scale::ICON_LG,
                         colors::ACCENT_LEAF(),
                     )
                 } else {
                     icon(
                         Icon::Broadcast,
-                        15.0,
+                        scale::ICON_LG,
                         if active {
                             colors::TEXT_PRIMARY()
                         } else {
@@ -225,8 +225,8 @@ impl TeaCodeApp {
             div()
                 .id("devices-btn")
                 .relative()
-                .h(px(28.0))
-                .px(px(7.0))
+                .h(px(scale::CONTROL))
+                .w(px(scale::CONTROL))
                 .flex_shrink_0()
                 .rounded(px(6.0))
                 .flex()
@@ -245,7 +245,7 @@ impl TeaCodeApp {
                 }))
                 .child(icon(
                     Icon::Laptop,
-                    15.0,
+                    scale::ICON_LG,
                     if online > 0 {
                         colors::ACCENT_LEAF()
                     } else if active {
@@ -268,7 +268,7 @@ impl TeaCodeApp {
             .is_some_and(|m| m.owner == Some(MenuOwner::Layout));
         div()
             .id("layout-btn")
-            .h(px(28.0))
+            .h(px(scale::CONTROL))
             .px(px(7.0))
             .flex_shrink_0()
             .rounded(px(6.0))
