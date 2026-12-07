@@ -13,6 +13,7 @@ import { autoCompactPolicy } from "../context/auto-compact.ts";
 import { planCompaction } from "../context/compaction.ts";
 import { activeContext, compactionInfos } from "../context/active-context.ts";
 import { buildMessagesFromLog } from "../context/prompt-builder.ts";
+import { computeContextUsage } from "../context/context-usage.ts";
 import { ClaudeCodeAdapter } from "../models/native/claude-code.ts";
 import { NativeSessionBindings } from "../models/native/common.ts";
 import { PermissionBroker } from "../models/native/permissions.ts";
@@ -100,6 +101,53 @@ describe("planner", () => {
   });
 });
 
+describe("context breakdown scaling", () => {
+  const m = model({ contextWindow: 200_000 });
+  const tokensOf = (u: ContextUsage, k: string) => u.categories.find((c) => c.key === k)?.tokens ?? 0;
+  const systemPrompt = "s".repeat(40_000); // 10k tokens
+  const tools = [{ name: "bash", description: "d".repeat(7_960), parameters: {} }] as never; // ~2k tokens
+  const base = () => {
+    const u = entry("user", { text: "u".repeat(4_000), agentText: "u".repeat(4_000) + "k".repeat(2_000), mentions: [] }); // 1k user, 500 skills
+    const r = reply("r".repeat(8_000)); // 2k replies
+    return [u, r];
+  };
+
+  test("real usage above the estimate grows only the conversation, proportionally", () => {
+    const log = base();
+    const est = computeContextUsage({ sessionId: "s", entries: log, model: m, vendor: false, systemPrompt, tools });
+    expect(est.source).toBe("estimate");
+    const fixed = { system: tokensOf(est, "system"), tools: tokensOf(est, "tools"), skills: tokensOf(est, "skills") };
+    expect(fixed.system).toBe(10_000);
+    expect(fixed.skills).toBe(500);
+
+    // The provider measures 6k more than the estimate.
+    const measuredTotal = est.usedTokens + 6_000;
+    (log[1] as { context?: unknown }).context = { tokens: measuredTotal };
+    const real = computeContextUsage({ sessionId: "s", entries: log, model: m, vendor: false, systemPrompt, tools });
+    expect(real.source).toBe("provider");
+    expect(real.usedTokens).toBe(measuredTotal);
+    // Fixed parts keep their measured size.
+    expect(tokensOf(real, "system")).toBe(fixed.system);
+    expect(tokensOf(real, "tools")).toBe(fixed.tools);
+    expect(tokensOf(real, "skills")).toBe(fixed.skills);
+    // User (1k) and replies (2k) take the 6k extra in proportion: 3k and 6k.
+    expect(tokensOf(real, "user")).toBe(3_000);
+    expect(tokensOf(real, "assistant")).toBe(6_000);
+    const sum = real.categories.reduce((n, c) => n + c.tokens, 0);
+    expect(Math.abs(sum - real.usedTokens)).toBeLessThanOrEqual(real.categories.length);
+  });
+
+  test("a measurement below the fixed parts scales everything down", () => {
+    const log = base();
+    (log[1] as { context?: unknown }).context = { tokens: 5_000 };
+    const real = computeContextUsage({ sessionId: "s", entries: log, model: m, vendor: false, systemPrompt, tools });
+    expect(real.usedTokens).toBe(5_000);
+    expect(tokensOf(real, "system")).toBeLessThan(10_000);
+    const sum = real.categories.reduce((n, c) => n + c.tokens, 0);
+    expect(Math.abs(sum - 5_000)).toBeLessThanOrEqual(real.categories.length);
+  });
+});
+
 /** Replays scripted replies; `compact` is offered when given (as a vendor agent would). */
 class FakeAdapter implements ModelProviderAdapter {
   calls: StreamRequest[] = [];
@@ -177,9 +225,11 @@ describe("engine: compaction and context usage", () => {
     expect(Math.abs(sum - usage.usedTokens)).toBeLessThanOrEqual(usage.categories.length);
     const keys = usage.categories.map((c) => c.key);
     expect(keys).toEqual(expect.arrayContaining(["system", "tools", "user", "assistant"]));
-    // The static system prompt outweighs two short messages.
+    // The fake total is far above the estimate: the conversation absorbs it and
+    // the system prompt keeps its measured size instead of being stretched.
     const tokens = (k: string) => usage.categories.find((c) => c.key === k)?.tokens ?? 0;
-    expect(tokens("system")).toBeGreaterThan(tokens("user"));
+    expect(tokens("system")).toBeLessThan(2_000);
+    expect(tokens("user") + tokens("assistant")).toBeGreaterThan(tokens("system"));
     // Pushed after each turn.
     expect(events.some((e) => e.type === "context.updated" && e.usage.usedTokens === 6_300)).toBe(true);
     await engine.shutdown();
