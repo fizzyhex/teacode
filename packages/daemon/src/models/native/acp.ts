@@ -1,9 +1,11 @@
 import { isAbsolute, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import type { ModelInfo, PermissionOption, ProviderAuthMethod, ReasoningLevel } from "@teacode/protocol";
 import type { ProviderSpec } from "../../providers/catalog.ts";
 import { resolveCwd } from "../../storage/paths.ts";
+import { inlineImagesNote, latestUserImages, prepareImageForModel } from "../image-prep.ts";
 import { inferModelModalities } from "../modalities.ts";
-import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "../types.ts";
+import type { CanonicalMessage, ModelProviderAdapter, StreamChunk, StreamRequest } from "../types.ts";
 import {
   buildDiff,
   ChunkQueue,
@@ -199,6 +201,12 @@ export class AcpAgent {
 
   get capabilities(): Record<string, unknown> {
     return (this.initResult.agentCapabilities as Record<string, unknown>) ?? {};
+  }
+
+  /** Whether `session/prompt` takes `image` content blocks (`promptCapabilities.image`). */
+  get acceptsImages(): boolean {
+    const prompt = this.capabilities.promptCapabilities as Record<string, unknown> | undefined;
+    return prompt?.image === true;
   }
 
   get agentVersion(): string | undefined {
@@ -475,6 +483,32 @@ export function planMarkdown(entries: Array<{ content?: unknown; status?: unknow
   return { text: lines.join("\n"), done, total: entries.length };
 }
 
+/**
+ * `session/prompt` content: the turn's text, then the user's attached images
+ * as ACP `image` blocks when the agent accepts them. Agents that don't keep
+ * the text-only prompt (whose attachment list points at `tc read`).
+ */
+export async function acpPromptBlocks(
+  text: string,
+  messages: CanonicalMessage[],
+  acceptsImages: boolean,
+): Promise<Array<Record<string, unknown>>> {
+  const images = acceptsImages ? latestUserImages(messages) : [];
+  const blocks: Array<Record<string, unknown>> = [];
+  for (const media of images) {
+    const prepared = await prepareImageForModel(media.path, media.mimeType);
+    if (!prepared) continue;
+    blocks.push({
+      type: "image",
+      data: Buffer.from(prepared.bytes).toString("base64"),
+      mimeType: prepared.mimeType,
+      uri: pathToFileURL(media.path).href,
+    });
+  }
+  const fullText = blocks.length > 0 ? `${text}\n\n${inlineImagesNote(blocks.length)}` : text;
+  return [{ type: "text", text: fullText }, ...blocks];
+}
+
 export interface AcpAgentSource {
   /** Running agent for a provider, or an error explaining why it isn't usable. */
   agentFor(providerId: string): AcpAgent;
@@ -745,7 +779,7 @@ export class AcpProviderAdapter implements ModelProviderAdapter {
       });
       const result = await agent.request(
         "session/prompt",
-        { sessionId: session.acpSessionId, prompt: [{ type: "text", text }] },
+        { sessionId: session.acpSessionId, prompt: await acpPromptBlocks(text, req.messages, agent.acceptsImages) },
         0,
       );
       for (const [id, state] of tools) {

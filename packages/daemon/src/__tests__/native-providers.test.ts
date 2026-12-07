@@ -1,8 +1,9 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { DaemonEvent } from "@teacode/protocol";
+import { AgyAcpClient, AgyAcpProviderAdapter } from "../models/agy-acp.ts";
 import { AcpAgent, AcpProviderAdapter, applyToolUpdate, modelsFromControls, parseSessionControls, planMarkdown } from "../models/native/acp.ts";
 import { ClaudeCodeAdapter, claudeModelsFromRows, claudeSignedIn, claudeToolCard, claudeUsageLimits } from "../models/native/claude-code.ts";
 import { CodexAppServerAdapter, codexItemCard, codexModelsFromRows, codexUsageLimits } from "../models/native/codex.ts";
@@ -760,6 +761,140 @@ describe("a tool cut short by an interrupt is interrupted, not failed", () => {
       expect(last.output).toBeUndefined();
     } finally {
       agent.stop();
+    }
+  }, 30_000);
+});
+
+describe("attached images reach vendor agents as images", () => {
+  // 1×1 PNG, scaled up to a phone-photo-sized JPEG and a small screenshot-like PNG.
+  const PIXEL = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64");
+  const bigJpeg = join(tmp, "photo.jpeg");
+  const smallPng = join(tmp, "shot.png");
+  const prevTmp = process.env.TEACODE_TMP_DIR;
+  beforeAll(async () => {
+    process.env.TEACODE_TMP_DIR = join(tmp, "teacode-tmp");
+    writeFileSync(bigJpeg, await new Bun.Image(PIXEL).resize(6000, 4000).jpeg({ quality: 95 }).bytes());
+    writeFileSync(smallPng, await new Bun.Image(PIXEL).resize(320, 200).png().bytes());
+  });
+  afterAll(() => {
+    if (prevTmp === undefined) delete process.env.TEACODE_TMP_DIR;
+    else process.env.TEACODE_TMP_DIR = prevTmp;
+  });
+
+  type Summary = { type: string; text?: string; mimeType?: string; width?: number; height?: number; path?: string };
+  const messages = (): StreamRequest["messages"] => [
+    {
+      role: "user",
+      content: "REPORT_INPUT what's this?\n\n<attachments>\n- image #1 ...\n</attachments>",
+      media: [
+        { kind: "image", path: bigJpeg, mimeType: "image/jpeg" },
+        { kind: "image", path: smallPng, mimeType: "image/png" },
+        { kind: "audio", path: join(tmp, "a.mp3"), mimeType: "audio/mpeg" },
+      ],
+    },
+  ];
+  function request(providerId: string, transport: StreamRequest["model"]["transport"]): StreamRequest {
+    return {
+      sessionKey: `img-${providerId}`,
+      sessionId: "sess",
+      model: {
+        ...codexModelsFromRows(spec("codex"), [{ id: "default", displayName: "Default" }])[0]!,
+        id: "default",
+        provider: providerId,
+        transport,
+        supportsReasoning: false,
+      },
+      systemPrompt: "",
+      messages: messages(),
+      tools: [],
+      reasoning: "medium",
+      cwd: tmp,
+    };
+  }
+  async function report(adapter: { stream(req: StreamRequest): AsyncIterable<StreamChunk> }, req: StreamRequest): Promise<Summary[]> {
+    let text = "";
+    for await (const c of adapter.stream(req)) {
+      if (c.type === "error") throw new Error(c.message);
+      if (c.type === "text_delta") text += c.delta;
+    }
+    return JSON.parse(text) as Summary[];
+  }
+  function expectImages(got: Summary[], type: string) {
+    expect(got.map((b) => b.type)).toEqual(["text", type, type]);
+    expect(got[0]!.text).toContain("<attachments>");
+    expect(got[0]!.text).toContain("included in this message");
+    // The 6000×4000 photo is downscaled to ≤ 2048 px; the small PNG goes as-is.
+    expect(got[1]).toMatchObject({ mimeType: "image/jpeg", width: 2048, height: 1365 });
+    expect(got[2]).toMatchObject({ mimeType: "image/png", width: 320, height: 200 });
+  }
+  const mockSpec = (): ProviderSpec => ({ ...spec("gemini"), id: "mock", displayName: "Mock", agentAlias: "Mock" });
+  const bindings = (name: string) => new NativeSessionBindings(join(tmp, `${name}-${Math.random().toString(36).slice(2)}.json`));
+
+  test("ACP: image blocks when the agent advertises promptCapabilities.image", async () => {
+    const fixture = resolve(import.meta.dir, "fixtures/mock-acp-agent.ts");
+    const agent = new AcpAgent(mockSpec(), { binaryPath: process.execPath, args: [fixture], env: { MOCK_ACP_IMAGES: "1" } });
+    const adapter = new AcpProviderAdapter({ agentFor: () => agent }, new PermissionBroker(), bindings("acp-img"));
+    try {
+      expectImages(await report(adapter, request("mock", "acp")), "image");
+    } finally {
+      agent.stop();
+    }
+  }, 30_000);
+
+  test("Antigravity (agy acp): image blocks, since it offloads MCP tool images", async () => {
+    // AgyAcpClient spawns with the daemon's own environment: the launcher sets the mock's flag.
+    const fixture = resolve(import.meta.dir, "fixtures/mock-acp-agent.ts");
+    let bin: string;
+    if (process.platform === "win32") {
+      bin = join(tmp, "mock-agy-img.cmd");
+      writeFileSync(bin, `@set MOCK_ACP_IMAGES=1\r\n@"${process.execPath}" "${fixture}" %*\r\n`);
+    } else {
+      bin = join(tmp, "mock-agy-img");
+      writeFileSync(bin, `#!/bin/sh\nMOCK_ACP_IMAGES=1 exec "${process.execPath}" "${fixture}" "$@"\n`);
+      chmodSync(bin, 0o755);
+    }
+    const client = new AgyAcpClient(bin, "teacode", () => "");
+    try {
+      const adapter = new AgyAcpProviderAdapter(client);
+      expectImages(await report(adapter, request("agy", "agy-acp")), "image");
+    } finally {
+      client.stop();
+    }
+  }, 30_000);
+
+  test("ACP: text only (the tc read path) when the agent doesn't take images", async () => {
+    const fixture = resolve(import.meta.dir, "fixtures/mock-acp-agent.ts");
+    const agent = new AcpAgent(mockSpec(), { binaryPath: process.execPath, args: [fixture] });
+    const adapter = new AcpProviderAdapter({ agentFor: () => agent }, new PermissionBroker(), bindings("acp-noimg"));
+    try {
+      const got = await report(adapter, request("mock", "acp"));
+      expect(got.map((b) => b.type)).toEqual(["text"]);
+      expect(got[0]!.text).not.toContain("included in this message");
+    } finally {
+      agent.stop();
+    }
+  }, 30_000);
+
+  test("Claude Code: Anthropic image blocks in the stream-json user message", async () => {
+    const bin = mockClaudeBinary();
+    const adapter = new ClaudeCodeAdapter(spec("claude-code"), { binaryFor: () => bin }, new PermissionBroker(), bindings("cc-img"));
+    try {
+      expectImages(await report(adapter, request("claude-code", "claude-code")), "image");
+    } finally {
+      adapter.shutdown();
+    }
+  }, 60_000);
+
+  test("Codex: localImage items, with a downscaled copy of the big photo", async () => {
+    const bin = scriptLauncher("mock-codex-img", resolve(import.meta.dir, "fixtures/mock-codex-app-server.ts"));
+    const adapter = new CodexAppServerAdapter(spec("codex"), { binaryFor: () => bin }, new PermissionBroker(), bindings("codex-img"));
+    try {
+      const got = await report(adapter, request("codex", "codex-app-server"));
+      expectImages(got, "localImage");
+      expect(got[1]!.path!.startsWith(join(tmp, "teacode-tmp"))).toBe(true);
+      expect(got[2]!.path).toBe(smallPng);
+    } finally {
+      adapter.shutdown();
     }
   }, 30_000);
 });

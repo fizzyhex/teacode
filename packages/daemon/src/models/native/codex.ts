@@ -3,8 +3,9 @@ import { isAbsolute, resolve } from "node:path";
 import type { ModelInfo, PermissionOption, ReasoningLevel, UsageLimit } from "@teacode/protocol";
 import type { ProviderSpec } from "../../providers/catalog.ts";
 import { resolveCwd } from "../../storage/paths.ts";
+import { inlineImagesNote, latestUserImages, prepareImageFile } from "../image-prep.ts";
 import { inferModelModalities } from "../modalities.ts";
-import type { ModelProviderAdapter, SteerRequest, StreamChunk, StreamRequest } from "../types.ts";
+import type { CanonicalMessage, ModelProviderAdapter, SteerRequest, StreamChunk, StreamRequest } from "../types.ts";
 import {
   buildDiff,
   ChunkQueue,
@@ -22,6 +23,20 @@ import { JsonRpcPeer, RpcError, lastLines } from "./jsonl-process.ts";
 import type { PermissionBroker } from "./permissions.ts";
 
 const REASONING_ORDER: ReasoningLevel[] = ["none", "low", "medium", "high", "xhigh"];
+
+/**
+ * `turn/start` input: the prompt text plus the newest user message's attached
+ * images as `localImage` items (a downscaled copy when the original is too big).
+ */
+export async function codexTurnInput(text: string, messages: CanonicalMessage[]): Promise<Array<Record<string, unknown>>> {
+  const images: Array<Record<string, unknown>> = [];
+  for (const media of latestUserImages(messages)) {
+    const file = await prepareImageFile(media.path, media.mimeType);
+    if (file) images.push({ type: "localImage", path: file.path });
+  }
+  const fullText = images.length > 0 ? `${text}\n\n${inlineImagesNote(images.length)}` : text;
+  return [{ type: "text", text: fullText }, ...images];
+}
 
 /**
  * With approvals on (`/approvals`), Codex's own "Auto" preset: edits inside the
@@ -629,6 +644,7 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
     const server = this.srv;
     const key = `${req.sessionKey ?? "default"}:${req.role ?? "default"}`;
     const { threadId, fresh } = await this.openThread(server, req, key);
+    const input = await codexTurnInput(promptForTurn(req.messages, { fresh: fresh && req.messages.length > 1 }), req.messages);
     if (server.turns.has(threadId)) throw new Error("Codex is still finishing the previous turn.");
 
     const turn: CodexTurn = {
@@ -658,7 +674,7 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
         {
           threadId,
           clientUserMessageId: randomUUID(),
-          input: [{ type: "text", text: promptForTurn(req.messages, { fresh: fresh && req.messages.length > 1 }) }],
+          input,
           // The thread's folder was fixed at thread/start; a session whose folder
           // changed since moves the thread along with it (this and later turns).
           cwd: resolveCwd(req.cwd),

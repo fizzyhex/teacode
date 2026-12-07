@@ -53,6 +53,7 @@ import {
 } from "../models/modalities.ts";
 import { isResearcherModelRef, resolveResearcherTarget } from "../models/researcher.ts";
 import type { ResearchBackendKind, ToolResultMedia } from "../models/types.ts";
+import { describePreparedImage, prepareImageForModel } from "../models/image-prep.ts";
 import { buildMessagesFromLog, buildToolDefinitions } from "../context/prompt-builder.ts";
 import { MacroRegistry, type MacroDefinition } from "../context/macros.ts";
 import { SKILL_INDEX_MACRO_ID, SkillRegistry } from "../context/skills.ts";
@@ -600,10 +601,25 @@ export class SessionEngine {
     let encodedMedia:
       | Array<{ kind: MediaKind; mimeType: string; base64: string; uri: string }>
       | undefined;
+    const notes: string[] = [];
     if (collected && collected.length > 0) {
       encodedMedia = [];
       for (const item of collected) {
         try {
+          if (item.kind === "image") {
+            // Downscale big images so the agent gets a model-sized image, not a multi-MB photo.
+            const prepared = await prepareImageForModel(item.path, item.mimeType);
+            if (prepared) {
+              encodedMedia.push({
+                kind: "image",
+                mimeType: prepared.mimeType,
+                base64: Buffer.from(prepared.bytes).toString("base64"),
+                uri: pathToFileURL(item.path).href,
+              });
+              if (!prepared.original) notes.push(`[Image sent as ${describePreparedImage(prepared)}]`);
+            }
+            continue;
+          }
           const buf = await readFile(item.path);
           if (buf.length > 0 && buf.length <= MAX_INLINE_MEDIA_BYTES) {
             encodedMedia.push({
@@ -621,7 +637,7 @@ export class SessionEngine {
     }
 
     return {
-      outputForAgent: res.outputForAgent,
+      outputForAgent: notes.length > 0 ? `${res.outputForAgent}\n${notes.join("\n")}` : res.outputForAgent,
       isError: res.tool.status === "failed",
       media: encodedMedia,
     };

@@ -7,6 +7,7 @@ import type { ModelInfo, ReasoningLevel, UsageLimit } from "@teacode/protocol";
 import { AGY_STATIC_SYSTEM_PROMPT, RESEARCHER_SYSTEM_PROMPT } from "../context/system-prompt.ts";
 import { resolveCwd } from "../storage/paths.ts";
 import { inferModelModalities } from "./modalities.ts";
+import { acpPromptBlocks } from "./native/acp.ts";
 import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "./types.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -315,6 +316,7 @@ export class AgyAcpClient {
   private notificationHandlers = new Set<(method: string, params: Record<string, unknown>) => void>();
   private readLoopStarted = false;
   private initialized = false;
+  private initResult: Record<string, unknown> = {};
   private lastUsageLimits: UsageLimit[] = [];
   private variantMap = new Map<string, Map<ReasoningLevel, string>>();
   private vendorToBase = new Map<string, { baseId: string; level: ReasoningLevel }>();
@@ -348,7 +350,7 @@ export class AgyAcpClient {
     this.startReadLoop();
 
     if (!this.initialized) {
-      await this.request("initialize", {
+      this.initResult = await this.request("initialize", {
         protocolVersion: 1,
         clientCapabilities: {
           fs: { readTextFile: false, writeTextFile: false },
@@ -555,6 +557,12 @@ export class AgyAcpClient {
     if (!variants || variants.size === 0) return modelId;
     const matched = resolveClosestReasoningLevel(variants.keys(), reasoning);
     return (matched ? variants.get(matched) : undefined) ?? modelId;
+  }
+
+  /** Whether `session/prompt` takes `image` blocks (`promptCapabilities.image` from `initialize`). */
+  get acceptsImages(): boolean {
+    const caps = this.initResult.agentCapabilities as { promptCapabilities?: { image?: unknown } } | undefined;
+    return caps?.promptCapabilities?.image === true;
   }
 
   resolveBaseModel(vendorModelId: string): { baseId: string; level: ReasoningLevel } | null {
@@ -825,7 +833,9 @@ export class AgyAcpProviderAdapter implements ModelProviderAdapter {
         "session/prompt",
         {
           sessionId: acpSessionId,
-          prompt: [{ type: "text", text: promptText }],
+          // Attached images go inline: AGY offloads image results of MCP tools
+          // (`tc read`) to disk, so the model never sees them that way.
+          prompt: await acpPromptBlocks(promptText, req.messages, activeClient.acceptsImages),
         },
         300_000,
       )

@@ -1,4 +1,3 @@
-import { readFile } from "node:fs/promises";
 import {
   createModels,
   getSupportedThinkingLevels,
@@ -14,10 +13,10 @@ import {
   type Tool,
 } from "@earendil-works/pi-ai";
 import type { ModelInfo, ReasoningLevel } from "@teacode/protocol";
+import { prepareImageForModel } from "./image-prep.ts";
 import { inferModelModalities } from "./modalities.ts";
 import type { CanonicalMessage, ModelProviderAdapter, StreamChunk, StreamRequest } from "./types.ts";
 
-const MAX_INLINE_MEDIA_BYTES = 20 * 1024 * 1024; // 20MB safety cap
 
 function inferAgentAlias(provider: string, modelId: string): string {
   const lower = `${provider}/${modelId}`.toLowerCase();
@@ -89,17 +88,15 @@ async function toPiMessages(messages: CanonicalMessage[], model: Model<Api>): Pr
       if (msg.media && msg.media.length > 0 && supportsImage) {
         for (const m of msg.media) {
           if (m.kind !== "image") continue;
-          try {
-            const buf = await readFile(m.path);
-            if (buf.length > 0 && buf.length <= MAX_INLINE_MEDIA_BYTES) {
-              blocks.push({
-                type: "image",
-                data: buf.toString("base64"),
-                mimeType: m.mimeType,
-              });
-            }
-          } catch {
-            // File may have been moved or removed after the turn; keep text result intact.
+          // Downscaled when needed: providers reject huge photos (e.g. Anthropic over 8000 px / 5 MB).
+          // Null when the file is gone or unusable; the text result stays intact.
+          const prepared = await prepareImageForModel(m.path, m.mimeType);
+          if (prepared) {
+            blocks.push({
+              type: "image",
+              data: Buffer.from(prepared.bytes).toString("base64"),
+              mimeType: prepared.mimeType,
+            });
           }
         }
       }

@@ -58,6 +58,10 @@ export const AGY_STATIC_SYSTEM_PROMPT = `${STATIC_SYSTEM_PROMPT_BASE}
 - carousel: \`{"kind":"carousel","title":"...","slides":[{"label":"...","src":"/path/to/a.png","caption":"..."}]}\`
 - chart / metrics / table: \`{"kind":"chart","title":"...","unit":"KB","bars":[{"label":"...","value":12,"tone":"green|blue|amber|purple|red"}]}\` · \`{"kind":"metrics","items":[{"label":"...","value":"...","delta":"...","tone":"green"}]}\` · \`{"kind":"table","columns":[...],"rows":[[...]]}\`
 \`\`\`
+
+## Images
+
+Images the user attaches are included in their message itself: look at them there. Don't \`tc read\` an image to see it: this environment saves images in tool results to disk instead of showing them to you.
 `;
 
 /**
