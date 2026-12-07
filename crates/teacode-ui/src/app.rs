@@ -84,6 +84,7 @@ macro_rules! details_mut {
 mod commands;
 mod devices;
 mod docs;
+mod file_chips;
 mod files;
 mod git_switcher;
 mod message_actions;
@@ -470,6 +471,8 @@ enum LinkAction {
     FocusTab(String),
     /// A file mentioned as `@name`, or `@name:12-40` with lines.
     OpenFile(PathBuf, Option<(u32, u32)>),
+    /// A reply's link to a local file (its target as written), drawn as a file chip.
+    LinkedFile(String),
 }
 
 #[derive(Clone)]
@@ -1649,7 +1652,8 @@ impl TeaCodeApp {
             self.toasts.remove(0);
         }
         cx.notify();
-        let ms = if error { 5000 } else { 1800 };
+        // A sentence of explanation gets time to be read.
+        let ms = if error { 5000 } else if self.toasts.last().is_some_and(|t| t.text.len() > 60) { 4500 } else { 1800 };
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(ms)).await;
             let _ = this.update(cx, |app, cx| {
@@ -3035,6 +3039,7 @@ impl TeaCodeApp {
                 self.focus_tab_by_id(&tab_id, cx);
             }
             LinkAction::OpenFile(path, lines) => self.open_mentioned_file(path, lines, cx),
+            LinkAction::LinkedFile(url) => self.open_linked_file(url, section_id, cx),
         }
         cx.notify();
     }
@@ -3864,6 +3869,11 @@ impl TeaCodeApp {
                     LinkAction::OpenFile(p, _) => {
                         entries.push(item("Open file", None, MenuAction::Link(link.clone())));
                         entries.push(item("Copy path", None, MenuAction::CopyText(p.to_string_lossy().into_owned(), "path")));
+                    }
+                    LinkAction::LinkedFile(url) => {
+                        let path = file_chips::file_link_target(url).map(|t| t.path).unwrap_or_else(|| url.clone());
+                        entries.push(item("Open file", None, MenuAction::Link(link.clone())));
+                        entries.push(item("Copy path", None, MenuAction::CopyText(path, "path")));
                     }
                 }
             }
@@ -5565,14 +5575,40 @@ impl TeaCodeApp {
 
     fn rich_text(&self, key: String, group: u8, spans: &[InlineSpan], cx: &mut Context<Self>) -> AnyElement {
         let section_id = section_id_from_key(&key);
-        let (text, styles, links) = rich_from_inlines(spans);
-        let st = SelectableText::new(&self.selection, key, group, text).spans(styles);
+        let (cwd, section_path) = self.link_base(section_id.as_deref());
+        let look = |t: &file_chips::FileTarget| Some(file_chips::look_up_file(&t.path, cwd.as_deref(), section_path.as_deref()));
+        let rich = rich_from_inlines_with(spans, &look);
+        let (chips, dashed): (Vec<_>, Vec<_>) = rich.chips.into_iter().map(|(r, c, d)| ((r, c), d)).unzip();
+        let icons = rich
+            .icons
+            .into_iter()
+            .map(|(at, ic, color)| crate::selection::InlineIcon {
+                at,
+                path: ic.path().into(),
+                color,
+                size: px(file_chips::CHIP_ICON),
+                inset: px(0.5),
+            })
+            .collect();
+        let st = SelectableText::new(&self.selection, key, group, rich.text)
+            .spans(rich.styles)
+            .chips(chips)
+            .dashed_chips(dashed)
+            .icons(icons);
+        let links = rich.links;
         let el = if links.is_empty() {
             st
         } else {
             let weak = cx.entity().downgrade();
-            let (ranges, actions): (Vec<_>, Vec<_>) = links.into_iter().unzip();
-            st.links(ranges, move |ix, anchor, _window, cx| {
+            let mut ranges = Vec::with_capacity(links.len());
+            let mut actions = Vec::with_capacity(links.len());
+            let mut tips = Vec::with_capacity(links.len());
+            for (r, a, t) in links {
+                ranges.push(r);
+                actions.push(a);
+                tips.push(t);
+            }
+            st.link_tips(tips).links(ranges, move |ix, anchor, _window, cx| {
                 if let Some(a) = actions.get(ix).cloned() {
                     let sec_id = section_id.clone();
                     let _ = weak.update(cx, |this, cx| this.run_link(a, sec_id, Some(anchor), cx));
@@ -5604,10 +5640,9 @@ impl TeaCodeApp {
         let mut seen_image_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
         for block in blocks.iter() {
             if let MdBlock::Image { src, .. } = block {
-                if let Some(p) = resolve_markdown_media_path_for_section(src, cwd, Some(section_path)) {
-                    if p.is_file() {
-                        seen_image_paths.insert(normalize_path_cmp(&p.to_string_lossy()));
-                    }
+                if let Some(t) = file_chips::file_link_target(src) {
+                    let look = file_chips::look_up_file(&t.path, cwd, Some(section_path));
+                    seen_image_paths.insert(normalize_path_cmp(&look.path.to_string_lossy()));
                 }
             }
         }
@@ -5716,12 +5751,13 @@ impl TeaCodeApp {
                 let mut linked = Vec::new();
                 collect_linked_image_urls(spans, &mut linked);
                 for (lidx, (label, url)) in linked.into_iter().enumerate() {
-                    let Some(path) = resolve_markdown_media_path_for_section(&url, cwd, Some(section_path)) else {
-                        continue;
-                    };
-                    if !is_image_extension(&path) || !path.is_file() {
+                    // Missing files say so on their chip; no preview for them.
+                    let Some(target) = file_chips::file_link_target(&url) else { continue };
+                    let look = file_chips::look_up_file(&target.path, cwd, Some(section_path));
+                    if !look.exists || look.dir || !is_image_extension(&look.path) {
                         continue;
                     }
+                    let path = look.path;
                     let norm = normalize_path_cmp(&path.to_string_lossy());
                     if !seen_image_paths.insert(norm.clone()) {
                         continue;
@@ -6605,9 +6641,34 @@ impl TeaCodeApp {
             .get(session_id)
             .and_then(|d| d.cwd.as_deref())
             .or_else(|| self.active_detail().and_then(|d| d.cwd.as_deref()));
-        let resolved = resolve_markdown_media_path_for_section(src, cwd, Some(section_path));
-        let Some(path) = resolved.filter(|p| p.is_file()) else {
-            // Fallback: clickable link if it's a remote URL or missing file.
+        let target = file_chips::file_link_target(src);
+        let look = target.as_ref().map(|t| file_chips::look_up_file(&t.path, cwd, Some(section_path)));
+        let card_name = || {
+            if !alt.is_empty() {
+                alt.to_string()
+            } else {
+                target.as_ref().map(|t| file_chips::file_base_name(&t.path)).unwrap_or_else(|| src.to_string())
+            }
+        };
+        // A local picture that isn't there, or isn't a picture: a quiet card that says so.
+        if let Some(look) = look.as_ref().filter(|l| !l.dir) {
+            let reason = if !look.exists {
+                Some(file_chips::FileUnavailable::Missing)
+            } else if !look.real_image && is_image_extension(&look.path) {
+                Some(file_chips::FileUnavailable::NotImage)
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                return file_chips::file_unavailable_card(
+                    SharedString::from(format!("md-img-missing-{key}")),
+                    card_name(),
+                    reason,
+                );
+            }
+        }
+        let Some(path) = look.filter(|l| l.exists && !l.dir).map(|l| l.path) else {
+            // Fallback: clickable link for a remote URL.
             let url = src.to_string();
             let label = if alt.is_empty() { src.to_string() } else { alt.to_string() };
             return div()
@@ -6657,14 +6718,10 @@ impl TeaCodeApp {
                 .max_w_full()
                 .max_h(px(360.0))
                 .object_fit(ObjectFit::Contain)
-                .with_fallback(|| {
-                    div()
-                        .px(px(12.0))
-                        .py(px(8.0))
-                        .text_size(px(11.5))
-                        .text_color(colors::TEXT_MUTED())
-                        .child("Image unavailable")
-                        .into_any_element()
+                .with_fallback({
+                    // Looked like a picture but wouldn't decode.
+                    let (id, name) = (SharedString::from(format!("md-img-bad-{key}")), title.clone());
+                    move || file_chips::file_unavailable_card(id.clone(), name.clone(), file_chips::FileUnavailable::NotImage)
                 })
                 .into_any_element()
         };
@@ -12449,82 +12506,151 @@ fn section_id_from_key(key: &str) -> Option<String> {
 }
 
 fn rich_from_inlines(spans: &[InlineSpan]) -> (String, Vec<(Range<usize>, SpanStyle)>, Vec<(Range<usize>, LinkAction)>) {
+    let rich = rich_from_inlines_with(spans, &|_| None);
+    let links = rich.links.into_iter().map(|(r, l, _)| (r, l)).collect();
+    (rich.text, rich.styles, links)
+}
+
+/// Hover text for a link: the text and an optional hint beside it.
+type LinkTip = Option<(SharedString, Option<&'static str>)>;
+
+/// Inline spans flattened for a [`SelectableText`]: text, styles, links (with
+/// their hover text), chips (accent, dashed) and the icons inside chips.
+#[derive(Default)]
+struct RichText {
+    text: String,
+    styles: Vec<(Range<usize>, SpanStyle)>,
+    links: Vec<(Range<usize>, LinkAction, LinkTip)>,
+    chips: Vec<(Range<usize>, gpui::Hsla, bool)>,
+    icons: Vec<(Range<usize>, Icon, gpui::Hsla)>,
+}
+
+/// What a flattened piece of text carries, before swatches shift it.
+#[derive(Clone)]
+enum RichItem {
+    Style(SpanStyle),
+    Link(LinkAction, LinkTip),
+    Chip(gpui::Hsla, bool),
+    Icon(Icon, gpui::Hsla),
+}
+
+/// What the disk says about a file a reply links to (`None`: don't know, draw it as there).
+type FileLookFn<'a> = &'a dyn Fn(&file_chips::FileTarget) -> Option<file_chips::FileLook>;
+
+/// Flattens inline markdown spans into one string with style, link and chip
+/// ranges, inserting colour swatches (`■`) next to hex/rgba literals in
+/// non-link text/code.
+fn rich_from_inlines_with(spans: &[InlineSpan], files: FileLookFn) -> RichText {
     let mut text = String::new();
-    let mut styles = Vec::new();
-    let mut links = Vec::new();
-    flatten_inlines(spans, false, &mut text, &mut styles, &mut links);
+    let mut items: Vec<(Range<usize>, RichItem)> = Vec::new();
+    flatten_inlines(spans, false, files, &mut text, &mut items);
 
-    #[derive(Clone)]
-    enum RichItem {
-        Style(SpanStyle),
-        Link(LinkAction),
-    }
-
-    let link_ranges: Vec<Range<usize>> = links.iter().map(|(r, _)| r.clone()).collect();
-    let mut combined: Vec<(Range<usize>, RichItem)> = Vec::with_capacity(styles.len() + links.len());
-    for (r, s) in styles {
-        combined.push((r, RichItem::Style(s)));
-    }
-    for (r, l) in links {
-        combined.push((r, RichItem::Link(l)));
-    }
-
-    let (text, remapped, swatches) = insert_swatches(&text, &combined, &link_ranges);
-    let mut styles = Vec::new();
-    let mut links = Vec::new();
+    let link_ranges: Vec<Range<usize>> =
+        items.iter().filter(|(_, i)| matches!(i, RichItem::Link(..))).map(|(r, _)| r.clone()).collect();
+    let (text, remapped, swatches) = insert_swatches(&text, &items, &link_ranges);
+    let mut out = RichText { text, ..Default::default() };
     for (r, item) in remapped {
         match item {
-            RichItem::Style(s) => styles.push((r, s)),
-            RichItem::Link(l) => links.push((r, l)),
+            RichItem::Style(s) => out.styles.push((r, s)),
+            RichItem::Link(l, tip) => out.links.push((r, l, tip)),
+            RichItem::Chip(c, dashed) => out.chips.push((r, c, dashed)),
+            RichItem::Icon(i, c) => out.icons.push((r, i, c)),
         }
     }
     for (full_r, sw_len, c) in swatches {
         let sw_r = full_r.start..full_r.start + sw_len;
-        let raw = text[full_r.start + sw_len..full_r.end].to_string();
-        styles.push((sw_r, SpanStyle { color: Some(rgba(c.to_u32()).into()), ..Default::default() }));
-        links.push((full_r, LinkAction::Color { color: c, raw }));
+        let raw = out.text[full_r.start + sw_len..full_r.end].to_string();
+        out.styles.push((sw_r, SpanStyle { color: Some(rgba(c.to_u32()).into()), ..Default::default() }));
+        out.links.push((full_r, LinkAction::Color { color: c, raw }, None));
     }
-    styles.sort_by_key(|(r, _)| r.start);
-    links.sort_by_key(|(r, _)| r.start);
-    (text, styles, links)
+    out.styles.sort_by_key(|(r, _)| r.start);
+    out.links.sort_by_key(|(r, ..)| r.start);
+    out
 }
 
-fn push_span(
-    text: &mut String,
-    styles: &mut Vec<(Range<usize>, SpanStyle)>,
-    s: &str,
-    style: Option<SpanStyle>,
-) -> Range<usize> {
+/// One chip in a reply, PWA style: padding, an icon, the label (no line
+/// breaks inside), a dimmed line suffix or a caret, padding. `muted` is a
+/// file that isn't there: grey, struck through, dashed.
+struct ChipSpec<'a> {
+    icon: Icon,
+    accent: Rgba,
+    label: &'a str,
+    suffix: Option<&'a str>,
+    caret: bool,
+    bold: bool,
+    muted: bool,
+    link: LinkAction,
+    tip: LinkTip,
+}
+
+fn push_chip(text: &mut String, items: &mut Vec<(Range<usize>, RichItem)>, c: ChipSpec) {
+    let accent = if c.muted { colors::TEXT_MUTED() } else { c.accent };
+    let start = text.len();
+    text.push_str(file_chips::CHIP_PAD);
+    let icon_at = text.len();
+    text.push_str(file_chips::CHIP_ICON_ROOM);
+    let icon_r = icon_at..text.len();
+    let mut label_style = chip_text(accent);
+    if c.bold {
+        label_style.weight = Some(FontWeight::BOLD);
+    }
+    label_style.strikethrough = c.muted;
+    let label = c.label.trim().replace(' ', "\u{a0}");
+    let r = start_push(text, &label);
+    items.push((r, RichItem::Style(label_style)));
+    if let Some(sfx) = c.suffix {
+        let mut st = chip_suffix_text(accent);
+        st.strikethrough = c.muted;
+        let r = start_push(text, sfx);
+        items.push((r, RichItem::Style(st)));
+    }
+    if c.caret {
+        let r = start_push(text, "\u{a0}▾");
+        items.push((r, RichItem::Style(SpanStyle { color: Some(gpui::Hsla::from(accent).alpha(0.7)), ..Default::default() })));
+    }
+    text.push_str(file_chips::CHIP_PAD);
+    let r = start..text.len();
+    items.push((icon_r, RichItem::Icon(c.icon, accent.into())));
+    items.push((r.clone(), RichItem::Chip(accent.into(), c.muted)));
+    items.push((r, RichItem::Link(c.link, c.tip)));
+}
+
+fn start_push(text: &mut String, s: &str) -> Range<usize> {
     let start = text.len();
     text.push_str(s);
-    let r = start..text.len();
-    if let Some(st) = style {
-        if !r.is_empty() {
-            styles.push((r.clone(), st));
-        }
-    }
-    r
+    start..text.len()
 }
+
 
 fn flatten_inlines(
     spans: &[InlineSpan],
     bold: bool,
+    files: FileLookFn,
     text: &mut String,
-    styles: &mut Vec<(Range<usize>, SpanStyle)>,
-    links: &mut Vec<(Range<usize>, LinkAction)>,
+    items: &mut Vec<(Range<usize>, RichItem)>,
 ) {
     let weight = if bold { Some(FontWeight::SEMIBOLD) } else { None };
+    let style = |items: &mut Vec<(Range<usize>, RichItem)>, r: Range<usize>, st: Option<SpanStyle>| {
+        if let Some(st) = st.filter(|_| !r.is_empty()) {
+            items.push((r, RichItem::Style(st)));
+        }
+    };
+    // Every chip reads like the PWA's: icon, label, accent (same colours as before).
+    fn chip<'a>(icon: Icon, accent: Rgba, label: &'a str, caret: bool, bold: bool, link: LinkAction) -> ChipSpec<'a> {
+        ChipSpec { icon, accent, label, suffix: None, caret, bold, muted: false, link, tip: None }
+    }
     for span in spans {
         match span {
             InlineSpan::Text(t) => {
-                let st = weight.map(|w| SpanStyle { weight: Some(w), ..Default::default() });
-                push_span(text, styles, t, st);
+                let r = start_push(text, t);
+                style(items, r, weight.map(|w| SpanStyle { weight: Some(w), ..Default::default() }));
             }
             InlineSpan::Bold(inner) => {
-                flatten_inlines(inner, true, text, styles, links);
+                flatten_inlines(inner, true, files, text, items);
             }
             InlineSpan::Code(c) => {
-                push_span(text, styles, c, Some(SpanStyle {
+                let r = start_push(text, c);
+                style(items, r, Some(SpanStyle {
                     mono: true,
                     background: Some(colors::BG_ACTIVE().into()),
                     color: Some(rgb_hsla(0xe4e4e7)),
@@ -12533,95 +12659,80 @@ fn flatten_inlines(
                 }));
             }
             InlineSpan::ScriptLink { label, script_path, args } => {
-                let r = push_span(text, styles, &format!("\u{a0}▶ {label}\u{a0}"), Some(SpanStyle {
-                    color: Some(colors::ACCENT_AMBER().into()),
-                    background: Some(pill_bg(colors::ACCENT_AMBER()).into()),
-                    weight: Some(if bold { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }),
-                    ..Default::default()
-                }));
-                links.push((
-                    r,
-                    LinkAction::RunScript {
-                        script_path: script_path.clone(),
-                        args: args.clone(),
-                    },
-                ));
+                let link = LinkAction::RunScript { script_path: script_path.clone(), args: args.clone() };
+                let mut c = chip(Icon::PlayFill, colors::ACCENT_AMBER(), label, false, bold, link);
+                let command = if args.is_empty() { script_path.clone() } else { format!("{script_path} {}", args.join(" ")) };
+                c.tip = Some((command.into(), None));
+                push_chip(text, items, c);
             }
             InlineSpan::PromptScriptLink { label, script_path, args_template } => {
-                let r = push_span(text, styles, &format!("\u{a0}▶ {label} ▾\u{a0}"), Some(SpanStyle {
-                    color: Some(colors::ACCENT_GREEN().into()),
-                    background: Some(pill_bg(colors::ACCENT_GREEN()).into()),
-                    weight: Some(if bold { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }),
-                    ..Default::default()
-                }));
-                links.push((
-                    r,
-                    LinkAction::PromptScript {
-                        label: label.clone(),
-                        script_path: script_path.clone(),
-                        args_template: args_template.clone(),
-                    },
-                ));
+                let link = LinkAction::PromptScript {
+                    label: label.clone(),
+                    script_path: script_path.clone(),
+                    args_template: args_template.clone(),
+                };
+                let mut c = chip(Icon::PlayFill, colors::ACCENT_GREEN(), label, true, bold, link);
+                c.tip = Some((format!("{script_path} {args_template}").into(), None));
+                push_chip(text, items, c);
             }
             InlineSpan::QuotedReplyLink { label, reply_text } => {
-                let r = push_span(text, styles, &format!("\u{a0}↩ {label}\u{a0}"), Some(SpanStyle {
-                    color: Some(colors::ACCENT_BLUE().into()),
-                    background: Some(pill_bg(colors::ACCENT_BLUE()).into()),
-                    weight: Some(if bold { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }),
-                    ..Default::default()
-                }));
-                links.push((r, LinkAction::Reply(reply_text.clone())));
+                let mut c = chip(Icon::ArrowBendUpLeft, colors::ACCENT_BLUE(), label, false, bold, LinkAction::Reply(reply_text.clone()));
+                c.tip = Some((format!("Reply: {reply_text}").into(), None));
+                push_chip(text, items, c);
             }
             InlineSpan::PromptLink { label, template } => {
-                let r = push_span(text, styles, &format!("\u{a0}✦ {label} ▾\u{a0}"), Some(SpanStyle {
-                    color: Some(colors::ACCENT_PURPLE().into()),
-                    background: Some(pill_bg(colors::ACCENT_PURPLE()).into()),
-                    weight: Some(if bold { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }),
-                    ..Default::default()
-                }));
-                links.push((r, LinkAction::Prompt { label: label.clone(), template: template.clone() }));
+                let link = LinkAction::Prompt { label: label.clone(), template: template.clone() };
+                let mut c = chip(Icon::Sparkle, colors::ACCENT_PURPLE(), label, true, bold, link);
+                c.tip = Some((template.clone().into(), None));
+                push_chip(text, items, c);
             }
             InlineSpan::WebLink { label, url } => {
-                let r = push_span(text, styles, label, Some(SpanStyle {
+                if let Some(target) = file_chips::file_link_target(url) {
+                    let look = files(&target);
+                    let muted = look.as_ref().is_some_and(|l| !l.exists);
+                    let (name, suffix) = file_chips::chip_label(label, &target);
+                    let icon = if look.as_ref().is_some_and(|l| l.dir) {
+                        Icon::Folder
+                    } else if file_chips::is_image_name(&target.path) {
+                        Icon::Image
+                    } else {
+                        Icon::File
+                    };
+                    let full = look.map(|l| l.path.to_string_lossy().into_owned()).unwrap_or_else(|| target.path.clone());
+                    let mut c = chip(icon, colors::ACCENT_AMBER(), &name, false, bold, LinkAction::LinkedFile(url.clone()));
+                    c.suffix = suffix.as_deref();
+                    c.muted = muted;
+                    c.tip = Some((full.into(), muted.then_some(file_chips::FileUnavailable::Missing.label())));
+                    push_chip(text, items, c);
+                    continue;
+                }
+                let r = start_push(text, label);
+                style(items, r.clone(), Some(SpanStyle {
                     color: Some(colors::ACCENT_BLUE().into()),
                     underline: true,
                     weight,
                     ..Default::default()
                 }));
-                links.push((r, LinkAction::Url(url.clone())));
+                let tip = url.starts_with("http").then(|| (SharedString::from(url.clone()), None));
+                items.push((r, RichItem::Link(LinkAction::Url(url.clone()), tip)));
             }
             InlineSpan::TabLink { label, tab_id } => {
-                let glyph = if tab_id.contains(":browser:") {
-                    "🌐"
+                let (icon, accent) = if tab_id.contains(":browser:") {
+                    (Icon::Globe, colors::ACCENT_BLUE())
                 } else if tab_id.contains(":term:") {
-                    "⌘"
+                    (Icon::Terminal, colors::ACCENT_GREEN())
                 } else if tab_id.contains(":sub:") {
-                    "✦"
+                    (Icon::Sparkle, colors::ACCENT_AMBER())
                 } else {
-                    "💬"
+                    (Icon::ChatCircle, colors::ACCENT_AMBER())
                 };
-                let accent = if tab_id.contains(":browser:") {
-                    colors::ACCENT_BLUE()
-                } else if tab_id.contains(":term:") {
-                    colors::ACCENT_GREEN()
-                } else {
-                    colors::ACCENT_AMBER()
-                };
-                let r = push_span(
-                    text,
-                    styles,
-                    &format!("\u{a0}{glyph} {label}\u{a0}"),
-                    Some(SpanStyle {
-                        color: Some(accent.into()),
-                        background: Some(pill_bg(accent).into()),
-                        weight: Some(if bold { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }),
-                        ..Default::default()
-                    }),
-                );
-                links.push((r, LinkAction::FocusTab(tab_id.clone())));
+                let mut c = chip(icon, accent, label, false, bold, LinkAction::FocusTab(tab_id.clone()));
+                c.tip = Some((tab_id.clone().into(), None));
+                push_chip(text, items, c);
             }
             InlineSpan::StreamingPending => {
-                push_span(text, styles, "…", Some(SpanStyle { color: Some(colors::TEXT_MUTED().into()), ..Default::default() }));
+                let r = start_push(text, "…");
+                style(items, r, Some(SpanStyle { color: Some(colors::TEXT_MUTED().into()), ..Default::default() }));
             }
         }
     }
