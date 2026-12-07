@@ -130,3 +130,31 @@ describe("network shares are never local files", () => {
     ).toMatchObject({ accepted: true });
   });
 });
+
+describe("terminals are unnamed for guests", () => {
+  const COMMAND = "curl -H 'Authorization: Bearer s3cret' https://api.example";
+  type Summary = { id: string; agents?: Array<{ id: string; kind: string; label: string }> };
+  const terminalOf = (x: Summary | undefined) => x?.agents?.find((a) => a.kind === "terminal");
+
+  test("session.list, session.get and session.updated show a guest 'Terminal', the owner the command", async () => {
+    const o = await owner();
+    const s = await o.call<{ id: string }>("session.create", { title: "Shared", cwd: root });
+    // A terminal the owner has open in the session (no real shell needed).
+    engine.shells.getInteractiveTerminals = (sid: string) => (sid === s.id ? [{ id: "term-1", title: COMMAND }] : []);
+    const g = await guest(o, s.id, "view");
+
+    const guestList = await g.call<Summary[]>("session.list");
+    expect(terminalOf(guestList.find((x) => x.id === s.id))).toMatchObject({ id: "term-1", label: "Terminal" });
+    const ownerList = await o.call<Summary[]>("session.list");
+    expect(terminalOf(ownerList.find((x) => x.id === s.id))?.label).toBe(COMMAND);
+
+    expect(JSON.stringify(await g.call("session.get", { id: s.id }))).not.toContain("s3cret");
+
+    await engine.emitSessionUpdated(s.id);
+    const update = (c: TestClient) =>
+      c.waitForEvent((e) => e.type === "session.updated" && !!terminalOf(e.session as Summary)) as Promise<{ session: Summary }>;
+    expect(terminalOf((await update(g)).session)?.label).toBe("Terminal");
+    expect(terminalOf((await update(o)).session)?.label).toBe(COMMAND);
+    expect(JSON.stringify(g.events)).not.toContain("s3cret");
+  });
+});
