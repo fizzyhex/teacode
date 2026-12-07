@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { realpathSync, symlinkSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, parse } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { ModelInfo } from "@teacode/protocol";
 import { fileLinkPath, fileRefId } from "@teacode/protocol/file-links";
@@ -351,7 +351,7 @@ describe("files a transcript links to", () => {
   test("linked secrets, directories, the daemon's own files and symlinks are refused", async () => {
     const { a, work, ref } = await setup();
     const owner = server.access.getOwnerToken();
-    expect((await get(`/files/${a.id}/${ref(join(work, ".ssh", "id_rsa"))}`, owner)).status).toBe(404);
+    expect((await get(`/files/${a.id}/${ref(join(work, ".ssh", "id_rsa"))}`, owner)).status).toBe(403);
     expect((await get(`/files/${a.id}/${ref(join(work, "folder.png"))}`, owner)).status).toBe(404);
 
     const daemonHome = join(root, "home");
@@ -369,8 +369,8 @@ describe("files a transcript links to", () => {
       `[home](${pathToFileURL(join(daemonHome, "token.png")).href}) [link](${pathToFileURL(link).href})`,
     );
     expect(s.content).toContain("token.png");
-    expect((await get(`/files/${a.id}/${ref(join(daemonHome, "token.png"))}`, owner)).status).toBe(404);
-    if (linked) expect((await get(`/files/${a.id}/${ref(link)}`, owner)).status).toBe(404);
+    expect((await get(`/files/${a.id}/${ref(join(daemonHome, "token.png"))}`, owner)).status).toBe(403);
+    if (linked) expect((await get(`/files/${a.id}/${ref(link)}`, owner)).status).toBe(403);
   });
 
   test("a guest reaches only their own session's files; no token, no file", async () => {
@@ -387,6 +387,166 @@ describe("files a transcript links to", () => {
     expect(cross.status).toBe(403);
     expect((await get(`/files/${a.id}/${ref(art)}`, guestA).then((r) => r.status))).toBe(200);
     expect((await fetch(`${base}/files/${a.id}/${ref(art)}`, { method: "POST", headers: { Authorization: `Bearer ${guestA}` } })).status).toBe(405);
+  });
+
+  describe("share-link guests", () => {
+    const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d]);
+
+    async function guestSetup() {
+      const s = await setup();
+      const realRoot = realpathSync(root);
+      const outside = join(realRoot, "elsewhere");
+      const evil = join(realRoot, "work-evil"); // Shares the folder's name as a prefix.
+      await mkdir(outside, { recursive: true });
+      await mkdir(evil, { recursive: true });
+      const files = {
+        outPic: join(outside, "pic.png"),
+        outFake: join(outside, "secret.png"), // Text, renamed.
+        outNotes: join(outside, "notes.txt"),
+        outGone: join(outside, "gone.txt"),
+        outGonePic: join(outside, "gone.png"),
+        outSvg: join(outside, "chart.svg"),
+        evilNotes: join(evil, "notes.txt"),
+        inPlan: join(s.work, "plan.md"),
+        dirLink: join(s.work, "linked"),
+        fileLink: join(s.work, "out-link.txt"),
+      };
+      await writeFile(files.outPic, PNG);
+      await writeFile(files.outFake, "API_KEY=hunter2");
+      await writeFile(files.outNotes, "outside notes");
+      await writeFile(files.outSvg, '<?xml version="1.0"?>\n<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+      await writeFile(files.evilNotes, "evil notes");
+      await writeFile(files.inPlan, "the plan");
+      let dirLinked = true;
+      let fileLinked = true;
+      try {
+        // A junction on Windows (no special rights needed), a symlink elsewhere.
+        symlinkSync(outside, files.dirLink, "junction");
+      } catch {
+        dirLinked = false;
+      }
+      try {
+        symlinkSync(files.outNotes, files.fileLink);
+      } catch {
+        fileLinked = false;
+      }
+      const link = (p: string) => `[${p}](${pathToFileURL(p).href})`;
+      await store.writeSection(
+        s.a.id,
+        [
+          ...Object.values(files).map(link),
+          link(join(files.dirLink, "notes.txt")),
+          link(join(files.dirLink, "pic.png")),
+          "[rel](../elsewhere/notes.txt)",
+        ].join("\n\n"),
+      );
+      return { ...s, ...files, outside, dirLinked, fileLinked };
+    }
+
+    const reason = async (res: Response) => ((await res.json()) as { reason: string }).reason;
+
+    test("media from anywhere, checked by its bytes", async () => {
+      const { a, outPic, outFake, outSvg, outGonePic, guestA, ref } = await guestSetup();
+      const pic = await get(`/files/${a.id}/${ref(outPic)}`, guestA);
+      expect(pic.status).toBe(200);
+      expect(pic.headers.get("content-type")).toBe("image/png");
+      const svg = await get(`/files/${a.id}/${ref(outSvg)}`, guestA);
+      expect(svg.status).toBe(200);
+      expect(svg.headers.get("content-type")).toStartWith("text/plain");
+      // Named like a picture, but text: not media.
+      const fake = await get(`/files/${a.id}/${ref(outFake)}`, guestA);
+      expect(fake.status).toBe(403);
+      expect(await reason(fake)).toBe("not-media");
+      const gone = await get(`/files/${a.id}/${ref(outGonePic)}`, guestA);
+      expect(gone.status).toBe(404);
+      expect(await reason(gone)).toBe("missing");
+    });
+
+    test("other files only from inside the session's folder", async () => {
+      const { a, notes, inPlan, outNotes, outGone, evilNotes, guestA, ref } = await guestSetup();
+      expect((await get(`/files/${a.id}/${ref(notes)}`, guestA)).status).toBe(200);
+      const plan = await get(`/files/${a.id}/${ref(inPlan)}`, guestA);
+      expect(plan.status).toBe(200);
+      expect(await plan.text()).toBe("the plan");
+
+      for (const path of [outNotes, evilNotes, outGone]) {
+        const res = await get(`/files/${a.id}/${ref(path)}`, guestA);
+        expect(res.status).toBe(403);
+        expect(res.headers.get("content-type")).toStartWith("application/json");
+        // Same answer whether or not the file exists; never the path.
+        const body = await res.text();
+        expect(JSON.parse(body)).toEqual({ reason: "outside-workspace" });
+        expect(body).not.toContain("elsewhere");
+      }
+      // A HEAD (how the app checks a chip before it's tapped) gets the reason as a header.
+      const head = await fetch(`${base}/files/${a.id}/${ref(outNotes)}`, {
+        method: "HEAD",
+        headers: { Authorization: `Bearer ${guestA}` },
+      });
+      expect(head.status).toBe(403);
+      expect(head.headers.get("x-teacode-file-refusal")).toBe("outside-workspace");
+      // A relative link that climbs out of the folder.
+      const rel = await get(`/files/${a.id}/${fileRefId("../elsewhere/notes.txt")}`, guestA);
+      expect(await reason(rel)).toBe("outside-workspace");
+      // Secrets still say so, for guests and owners alike.
+      const key = await get(`/files/${a.id}/${ref(join(realpathSync(root), "work", ".ssh", "id_rsa"))}`, guestA);
+      expect(key.status).toBe(403);
+      expect(await reason(key)).toBe("denied-name");
+    });
+
+    test("a link inside the folder that points out is refused", async () => {
+      const { a, dirLink, fileLink, dirLinked, fileLinked, guestA, ref } = await guestSetup();
+      const owner = server.access.getOwnerToken();
+      if (dirLinked) {
+        for (const token of [guestA, owner]) {
+          const res = await get(`/files/${a.id}/${ref(join(dirLink, "notes.txt"))}`, token);
+          expect(res.status).toBe(403);
+          expect(await reason(res)).toBe("denied-link");
+        }
+        expect((await get(`/files/${a.id}/${ref(join(dirLink, "pic.png"))}`, guestA)).status).toBe(403);
+      }
+      if (fileLinked) {
+        const res = await get(`/files/${a.id}/${ref(fileLink)}`, guestA);
+        expect(res.status).toBe(403);
+        expect(await reason(res)).toBe("denied-link");
+      }
+    });
+
+    test("a folder as broad as a drive root or the home folder counts as none: media only", async () => {
+      const owner = server.access.getOwnerToken();
+      const home = homedir();
+      // Never written: a guest's refusal for a non-media file outside a real
+      // folder comes before the disk is touched, so these must be 403, not 404.
+      for (const cwd of [parse(home).root, home, dirname(home)]) {
+        const s = await engine.createSession({ title: `broad ${cwd}`, cwd });
+        const plain = join(cwd, `teacode-test-${Date.now()}-absent.txt`);
+        const pic = join(realpathSync(root), "pic.png");
+        await writeFile(pic, PNG);
+        await store.writeSection(s.id, `[t](${pathToFileURL(plain).href}) [p](${pathToFileURL(pic).href})`);
+        const { token: guest } = server.access.addInvite({ sessionId: s.id, level: "view" });
+        const ref = (p: string) => fileRefId(fileLinkPath(p)!);
+        const res = await get(`/files/${s.id}/${ref(plain)}`, guest);
+        expect(res.status).toBe(403);
+        expect(await reason(res)).toBe("outside-workspace");
+        // The owner is looked up as before: the file simply isn't there.
+        expect((await get(`/files/${s.id}/${ref(plain)}`, owner)).status).toBe(404);
+        // Media still works for the guest.
+        expect((await get(`/files/${s.id}/${ref(pic)}`, guest)).status).toBe(200);
+      }
+    });
+
+    test("owners are unaffected", async () => {
+      const { a, outNotes, outFake, evilNotes, outGone, ref } = await guestSetup();
+      const owner = server.access.getOwnerToken();
+      const out = await get(`/files/${a.id}/${ref(outNotes)}`, owner);
+      expect(out.status).toBe(200);
+      expect(await out.text()).toBe("outside notes");
+      expect((await get(`/files/${a.id}/${ref(outFake)}`, owner)).status).toBe(200);
+      expect((await get(`/files/${a.id}/${ref(evilNotes)}`, owner)).status).toBe(200);
+      const gone = await get(`/files/${a.id}/${ref(outGone)}`, owner);
+      expect(gone.status).toBe(404);
+      expect(await reason(gone)).toBe("missing");
+    });
   });
 
   test("the transcript's file list", () => {

@@ -2819,12 +2819,16 @@ button:disabled {
   border: 1px solid var(--border-strong);
   color: var(--text-primary);
   padding: 8px 14px;
-  border-radius: var(--radius-pill);
+  /* A pill for one line; a rounded box (not a blob) when a longer message wraps. */
+  border-radius: 18px;
   font-size: 13px;
+  line-height: 1.4;
   box-shadow: var(--shadow-float);
   z-index: 60;
-  max-width: calc(100vw - 32px);
+  width: max-content;
+  max-width: min(calc(100vw - 32px), 440px);
   text-align: center;
+  text-wrap: balance;
   animation: toast-in var(--dur-slow) var(--ease-out);
 }
 
@@ -2935,6 +2939,83 @@ button.tc-chip:active {
 .tc-chip.is-busy {
   opacity: 0.55;
   pointer-events: none;
+}
+
+/* A linked file the daemon won't hand out (lib/files.ts FileUnavailable): still tappable, to say why. */
+.md-chip.is-unavailable,
+.tc-chip.is-unavailable {
+  --chip: var(--text-muted);
+  text-decoration: line-through;
+  text-decoration-color: color-mix(in srgb, var(--chip) 70%, transparent);
+  outline: 1px dashed color-mix(in srgb, var(--chip) 60%, transparent);
+  outline-offset: -1px;
+}
+
+.file-unavailable {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: 100%;
+  min-height: 56px;
+  padding: 10px 14px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font: inherit;
+  text-align: left;
+  cursor: help;
+}
+
+.file-unavailable .icon {
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  color: var(--text-muted);
+}
+
+.file-unavailable[data-reason="outside-workspace"] .icon,
+.file-unavailable[data-reason="not-media"] .icon,
+.file-unavailable[data-reason="sensitive"] .icon,
+.file-unavailable[data-reason="link"] .icon {
+  color: var(--accent-amber);
+}
+
+.file-unavailable-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.file-unavailable-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.file-unavailable-reason {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.file-unavailable.is-open {
+  align-items: flex-start;
+  max-width: min(100%, 360px);
+}
+
+.file-unavailable-detail {
+  margin-top: 6px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.file-unavailable:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: 1px;
 }
 
 .md-chip-file,
