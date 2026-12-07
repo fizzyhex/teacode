@@ -19,16 +19,25 @@ import type {
   Mention,
   ModelInfo,
   ModelTransport,
-  QueueMode,
-  QueuedMessage,
   ReasoningLevel,
+  ScheduledMessage,
+  ScheduleTrigger,
   SessionDetail,
   SessionSummary,
   ToolRunInfo,
   TurnInfo,
   UsageLimit,
+  UserMessage,
 } from "@teacode/protocol";
-import { SessionStore } from "../storage/session-store.ts";
+import { SessionStore, type SessionLogEntry, type UnreadPayload } from "../storage/session-store.ts";
+import {
+  activitySince,
+  resolveUserMessages,
+  sinceThenNote,
+  toUserMessage,
+  unreadMessages,
+  type ResolvedUserMessage,
+} from "../storage/user-messages.ts";
 import {
   getSessionTmpDir,
   resolveCwd,
@@ -49,10 +58,12 @@ import { MacroRegistry, type MacroDefinition } from "../context/macros.ts";
 import { SKILL_INDEX_MACRO_ID, SkillRegistry } from "../context/skills.ts";
 import { planCompaction, summarizeEntries } from "../context/compaction.ts";
 import {
+  backgroundedTaskLine,
   browserHelpNote,
   browserUserNavigatedNote,
   delegateHelpNote,
   formatNote,
+  interruptedStepLine,
   interruptedToolsNote,
   sectionEditedNote,
   sectionPinnedNote,
@@ -69,12 +80,12 @@ import { resolveFilePath } from "../tools/file-tools.ts";
 import { executeWebFetch, executeWebSearch } from "../tools/web-tools.ts";
 import { executeWriteTool } from "../tools/write.ts";
 import {
-  ChatQueues,
-  queueKey,
-  toQueuedMessage,
+  Schedules,
+  scheduleKey,
+  toScheduledMessage,
   type ChatSendPayload,
-  type QueuedSend,
-} from "./chat-queue.ts";
+  type ScheduledSend,
+} from "./schedules.ts";
 import { ownerAuthor } from "../auth/principal.ts";
 
 const MAX_INLINE_MEDIA_BYTES = 20 * 1024 * 1024; // 20MB safety cap
@@ -95,15 +106,30 @@ export interface UiCommandRouter {
 export interface ChatSendOptions extends ChatSendPayload {
   sessionId: string;
   subagentId?: string;
-  /** Only matters while busy or the queue is non-empty/paused. Default "queue". */
-  mode?: QueueMode;
+  /** Schedule it instead of sending now. */
+  schedule?: ScheduleTrigger;
   /** Defaults to the owner. */
   author?: Author;
 }
 
 export interface ChatSendResult {
   accepted: true;
-  queued?: QueuedMessage;
+  /** The transcript message, when sent (now or as an unread steer). */
+  messageId?: string;
+  scheduled?: ScheduledMessage;
+}
+
+/**
+ * A scheduled message fired on its own (time trigger or turn end), not by
+ * someone pressing Send now. Internal; the push notifier subscribes with
+ * `SessionEngine.onScheduleFired`.
+ */
+export interface ScheduleFiredEvent {
+  sessionId: string;
+  subagentId?: string;
+  item: ScheduledMessage;
+  /** The transcript message it became. */
+  messageId?: string;
 }
 
 interface AgentLoopOptions {
@@ -115,7 +141,15 @@ interface AgentLoopOptions {
   researchBackend?: ResearchBackendKind;
 }
 
-const QUEUE_ITEM_GONE = "That message has already been sent or removed.";
+const SCHEDULE_ITEM_GONE = "That scheduled message has already been sent or removed.";
+const MESSAGE_GONE = "That message no longer exists.";
+const MESSAGE_READ = "The agent has already read that message.";
+/** How often to look for a usage reset time that isn't known yet. */
+const USAGE_POLL_MS = 60_000;
+/** setTimeout's ceiling (about 24.8 days); later times are re-armed on the way. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+/** How long an interrupted vendor turn gets to wind down before the next one starts. */
+const INTERRUPT_GRACE_MS = 15_000;
 const NOT_A_SECTION = "That isn't a section of this session.";
 
 function sendPayload(opts: ChatSendPayload): ChatSendPayload {
@@ -146,6 +180,8 @@ export class SessionEngine {
   private readonly activeTurns = new Map<string, AbortController>();
   private readonly activeTurnInfo = new Map<string, TurnInfo>();
   private lastKnownUsageLimits: UsageLimit[] = [];
+  /** Usage limits each model last reported in a turn (`provider/id`), for usageReset schedules. */
+  private readonly reportedUsageLimits = new Map<string, UsageLimit[]>();
   private readonly activeSubagents = new Map<string, Set<string>>();
   private readonly activeModels = new Map<
     string,
@@ -164,8 +200,24 @@ export class SessionEngine {
     }
   >();
   private uiRouter: UiCommandRouter | null = null;
-  /** Waiting messages per session/subagent (see chat-queue.ts). */
-  readonly queues: ChatQueues;
+  /** Scheduled messages per session/subagent (see schedules.ts). */
+  readonly schedules: Schedules;
+  /** Resolves once every session's schedules are loaded and the timer is armed. */
+  readonly schedulesReady: Promise<void>;
+  private schedulerTimer: ReturnType<typeof setTimeout> | null = null;
+  private schedulerAt = Infinity;
+  private readonly scheduleFiredListeners = new Set<(event: ScheduleFiredEvent) => void>();
+  /** Keys whose turn the user stopped: unread messages wait until they send, send now or resume. */
+  private readonly stoppedKeys = new Set<string>();
+  /** Keys whose vendor turn is being interrupted to deliver unread messages. */
+  private readonly interrupting = new Set<string>();
+  /** Lines (send-now notes) to put in front of the next message the key's agent reads. */
+  private readonly pendingReadNotes = new Map<string, string[]>();
+  private readonly messageLocks = new Map<string, Promise<void>>();
+  /** Bumped when something may be waiting for a key, so a turn ending in a race still picks it up. */
+  private readonly keyGenerations = new Map<string, number>();
+  /** Vendor tool runs of each running turn, for the interrupt note. */
+  private readonly turnTools = new Map<string, Map<string, { info: ToolRunInfo; finished: boolean }>>();
   /**
    * Turn keys reserved from the moment a turn is decided until it (and its
    * bookkeeping) finishes. With activeTurns this is what "busy" means; it
@@ -180,12 +232,19 @@ export class SessionEngine {
     this.store = opts.store ?? new SessionStore();
     this.registry = opts.registry ?? new ModelRegistry();
     // Provider install progress, model-catalog changes and approval prompts.
-    this.registry.onEvent((event) => this.emit(event));
+    this.registry.onEvent((event) => {
+      this.emit(event);
+      // Usage limits may have changed: a usageReset time may be known now.
+      if (event.type === "provider.updated" || event.type === "models.updated") this.refreshUsageResets();
+    });
     this.macros = opts.macros ?? new MacroRegistry();
     this.skills = opts.skills ?? new SkillRegistry({ chatRoot: this.store.paths.chatRoot });
-    this.queues = new ChatQueues(this.store.paths, (sessionId, queue) => {
-      this.emit({ type: "queue.updated", sessionId, queue });
+    this.schedules = new Schedules(this.store.paths, (sessionId, schedule) => {
+      this.bump(scheduleKey(sessionId, schedule.subagentId));
+      this.emit({ type: "schedule.updated", sessionId, schedule });
+      this.armScheduler();
     });
+    this.schedulesReady = this.schedules.loadAll().then(() => this.armScheduler());
 
     this.shells = new ShellManager(this.store, {
       onStarted: (sessionId, tool, subagentId) => {
@@ -610,8 +669,8 @@ export class SessionEngine {
       (shellId) => this.shells.isRunning(shellId),
     );
     if (!detail) return null;
-    await this.queues.ensureLoaded(id);
-    detail.queues = this.queues.states(id);
+    await this.schedules.ensureLoaded(id);
+    detail.schedules = this.schedules.states(id);
     const activeTurn = this.activeTurnInfo.get(id);
     if (activeTurn && !detail.turns.some((t) => t.id === activeTurn.id)) {
       detail.turns.push({ ...activeTurn });
@@ -626,7 +685,8 @@ export class SessionEngine {
   }
 
   async deleteSession(id: string): Promise<void> {
-    this.queues.dropSession(id);
+    this.schedules.dropSession(id);
+    this.armScheduler();
     this.stopSession(id);
     await this.watcher.unwatchSession(id);
     await this.store.deleteSession(id);
@@ -898,12 +958,19 @@ export class SessionEngine {
   }
 
   // -------------------------------------------------------------------------
-  // Sending, queueing and steering
+  // Sending, steering and scheduled messages
   // -------------------------------------------------------------------------
+  //
+  // A send while the key is idle starts a turn. A send while it is busy is a
+  // steer: it lands in the transcript unread and the agent reads it at its next
+  // step (the built-in loop), at once (Codex `turn/steer`), or when the turn
+  // ends (other vendor agents: unread messages then start the next turn
+  // together). The log keeps both orders: the user entry sits where it was
+  // sent, its `read` entry where the agent read it.
 
   /**
    * Send a user message and wait for the turn it starts (if any) to finish.
-   * While a turn is running, or messages are waiting, it is queued instead.
+   * While a turn is running it lands unread instead.
    */
   async sendMessage(opts: ChatSendOptions): Promise<ChatSendResult> {
     const { result, done } = await this.submitChat(opts);
@@ -912,183 +979,377 @@ export class SessionEngine {
   }
 
   /**
-   * Decide what a `chat.send` does: run now when idle with an empty, unpaused
-   * queue; otherwise steer into the running turn (where the transport can) or
-   * queue. Returns once decided; `done` settles when the turn it started ends.
+   * Decide what a `chat.send` does: schedule it, run it now when the key is
+   * idle, or record it as an unread steer. Returns once decided; `done`
+   * settles when the turn it started ends.
+   *
+   * `fired`: sent by a schedule rather than by someone just now, so it doesn't
+   * count as the user taking over after a stop.
    */
-  async submitChat(opts: ChatSendOptions): Promise<{ result: ChatSendResult; done: Promise<void> }> {
+  async submitChat(
+    opts: ChatSendOptions,
+    fired = false,
+  ): Promise<{ result: ChatSendResult; done: Promise<void> }> {
     const { sessionId, subagentId } = opts;
     const meta = await this.store.loadMeta(sessionId);
     if (!meta) throw new Error(`Session ${sessionId} not found`);
-    await this.queues.ensureLoaded(sessionId);
+    if (subagentId && !(await this.store.loadSubagentMeta(sessionId, subagentId))) {
+      throw new Error("That subagent isn't part of this session.");
+    }
+    await this.schedules.ensureLoaded(sessionId);
     const author = opts.author ?? ownerAuthor();
     const payload = sendPayload(opts);
-    const key = queueKey(sessionId, subagentId);
 
-    // Synchronous from here until the turn is reserved or the message queued,
-    // so two sends can never both start a loop. A new message lifts a pause.
-    this.queues.setPaused(sessionId, subagentId, false);
-    if (!this.isBusy(key) && this.queues.size(sessionId, subagentId) === 0) {
-      const done = this.holdTurn(sessionId, subagentId, () =>
-        this.runUserMessages(sessionId, subagentId, [{ author, payload }]),
-      );
-      return { result: { accepted: true }, done };
+    if (opts.schedule) {
+      const scheduled = await this.scheduleMessage(sessionId, subagentId, author, payload, opts.schedule);
+      return { result: { accepted: true, scheduled }, done: Promise.resolve() };
     }
 
-    const mode = opts.mode ?? "queue";
-    if (mode === "steer" && (await this.tryNativeSteer(sessionId, subagentId, author, payload))) {
-      return { result: { accepted: true }, done: Promise.resolve() };
+    const key = scheduleKey(sessionId, subagentId);
+    if (!fired) this.userTookOver(sessionId, subagentId);
+
+    // Synchronous from the busy check until the key is reserved, so two sends
+    // can never both start a loop.
+    if (!this.isBusy(key)) {
+      let gotId!: (id: string) => void;
+      let failed!: (err: unknown) => void;
+      const messageId = new Promise<string>((resolve, reject) => {
+        gotId = resolve;
+        failed = reject;
+      });
+      const done = this.holdTurn(sessionId, subagentId, async () => {
+        try {
+          await this.startTurn(sessionId, subagentId, { author, payload }, gotId);
+        } catch (err) {
+          failed(err);
+          throw err;
+        }
+        return true;
+      });
+      const turn = done.then(() => {});
+      turn.catch(() => {});
+      return { result: { accepted: true, messageId: await messageId }, done: turn };
     }
-    const item = this.queues.enqueue(sessionId, subagentId, mode, author, payload);
-    // Idle behind a paused queue: sending resumes it, oldest first.
-    void this.drainQueue(sessionId, subagentId);
-    return { result: { accepted: true, queued: toQueuedMessage(item) }, done: Promise.resolve() };
+
+    const { entry } = await this.prepareUserMessage(sessionId, subagentId, payload, author, "unread");
+    await this.tryNativeSteer(sessionId, subagentId);
+    // The turn may have ended while it was being recorded.
+    this.drain(sessionId, subagentId);
+    return { result: { accepted: true, messageId: entry.id }, done: Promise.resolve() };
   }
 
-  /** chat.stop: abort the turn and hold back anything still waiting. */
+  /** chat.stop: abort the turn and hold back turnEnd messages and unread steers. */
   stopChat(sessionId: string, subagentId?: string): boolean {
-    if (this.queues.size(sessionId, subagentId) > 0) this.queues.setPaused(sessionId, subagentId, true);
+    const key = scheduleKey(sessionId, subagentId);
+    if (this.isBusy(key)) this.stoppedKeys.add(key);
+    this.interrupting.delete(key);
+    this.pendingReadNotes.delete(key);
+    this.schedules.setPaused(sessionId, subagentId, true);
     return this.stopSession(sessionId, subagentId);
   }
 
-  async resumeQueue(sessionId: string, subagentId?: string): Promise<{ ok: true }> {
-    await this.queues.ensureLoaded(sessionId);
-    this.queues.setPaused(sessionId, subagentId, false);
-    void this.drainQueue(sessionId, subagentId);
-    return { ok: true };
+  /** Someone sent a message, sent one now or resumed: whatever a stop held back may go again. */
+  private userTookOver(sessionId: string, subagentId?: string): void {
+    this.stoppedKeys.delete(scheduleKey(sessionId, subagentId));
+    this.schedules.setPaused(sessionId, subagentId, false);
   }
 
-  /** Drop everything a (former) guest queued in this session. */
-  async removeQueuedFromAuthor(sessionId: string, authorId: string): Promise<number> {
-    await this.queues.ensureLoaded(sessionId);
-    return this.queues.removeByAuthor(sessionId, authorId);
+  /** Register for scheduled messages that fire on their own (push notifications). */
+  onScheduleFired(listener: (event: ScheduleFiredEvent) => void): () => void {
+    this.scheduleFiredListeners.add(listener);
+    return () => this.scheduleFiredListeners.delete(listener);
   }
 
-  async getQueuedItem(sessionId: string, subagentId: string | undefined, itemId: string): Promise<QueuedSend | undefined> {
-    await this.queues.ensureLoaded(sessionId);
-    return this.queues.get(sessionId, subagentId, itemId);
-  }
-
-  async updateQueueItem(opts: {
-    sessionId: string;
-    subagentId?: string;
-    itemId: string;
-    text?: string;
-    mode?: QueueMode;
-  }): Promise<QueuedMessage> {
-    await this.queues.ensureLoaded(opts.sessionId);
-    const item = this.queues.update(opts.sessionId, opts.subagentId, opts.itemId, {
-      text: opts.text,
-      mode: opts.mode,
-    });
-    if (!item) throw new Error(QUEUE_ITEM_GONE);
-    return toQueuedMessage(item);
-  }
-
-  async removeQueueItem(opts: { sessionId: string; subagentId?: string; itemId: string }): Promise<{ ok: true }> {
-    await this.queues.ensureLoaded(opts.sessionId);
-    if (!this.queues.remove(opts.sessionId, opts.subagentId, opts.itemId)) throw new Error(QUEUE_ITEM_GONE);
-    return { ok: true };
-  }
-
-  async moveQueueItem(opts: {
-    sessionId: string;
-    subagentId?: string;
-    itemId: string;
-    index: number;
-  }): Promise<{ ok: true }> {
-    await this.queues.ensureLoaded(opts.sessionId);
-    if (!this.queues.move(opts.sessionId, opts.subagentId, opts.itemId, opts.index)) {
-      throw new Error(QUEUE_ITEM_GONE);
+  private emitScheduleFired(event: ScheduleFiredEvent): void {
+    for (const listener of this.scheduleFiredListeners) {
+      try {
+        listener(event);
+      } catch {
+        // A subscriber must not break sending.
+      }
     }
+  }
+
+  // --- Unread messages -------------------------------------------------------
+
+  async findUserMessage(
+    sessionId: string,
+    subagentId: string | undefined,
+    messageId: string,
+  ): Promise<ResolvedUserMessage | undefined> {
+    const msg = resolveUserMessages(await this.store.readLog(sessionId, subagentId)).get(messageId);
+    return msg && !msg.retracted ? msg : undefined;
+  }
+
+  private async requireUnread(sessionId: string, subagentId: string | undefined, messageId: string) {
+    const msg = await this.findUserMessage(sessionId, subagentId, messageId);
+    if (!msg) throw new Error(MESSAGE_GONE);
+    if (msg.delivery !== "unread") throw new Error(MESSAGE_READ);
+    return msg;
+  }
+
+  /** message.edit: change an unread message's words in place. */
+  async editMessage(opts: { sessionId: string; subagentId?: string; messageId: string; text: string }): Promise<UserMessage> {
+    const { sessionId, subagentId, messageId, text } = opts;
+    return this.withMessageLock(scheduleKey(sessionId, subagentId), async () => {
+      const msg = await this.requireUnread(sessionId, subagentId, messageId);
+      const mentions = this.mergeMentions(withFilePaths(text, msg.entry.files ?? []), msg.entry.pending?.mentions ?? []);
+      await this.store.appendLog(sessionId, { type: "message_state", messageId, change: "edit", text, mentions }, subagentId);
+      const message = toUserMessage({ ...msg, text, mentions });
+      this.emit({ type: "message.updated", sessionId, subagentId, messageId, message });
+      return message;
+    });
+  }
+
+  /** message.retract: take an unread message back out of the transcript. */
+  async retractMessage(opts: { sessionId: string; subagentId?: string; messageId: string }): Promise<{ ok: true }> {
+    const { sessionId, subagentId, messageId } = opts;
+    return this.withMessageLock(scheduleKey(sessionId, subagentId), async () => {
+      await this.requireUnread(sessionId, subagentId, messageId);
+      await this.store.appendLog(sessionId, { type: "message_state", messageId, change: "retract" }, subagentId);
+      this.emit({ type: "message.updated", sessionId, subagentId, messageId });
+      return { ok: true as const };
+    });
+  }
+
+  /**
+   * message.sendNow: get unread messages to the agent without waiting for its
+   * next step. The built-in loop moves running shells to the background; Codex
+   * takes a steer; other vendor agents are interrupted and continue with it.
+   */
+  async sendMessageNow(opts: { sessionId: string; subagentId?: string; messageId: string }): Promise<{ ok: true }> {
+    const { sessionId, subagentId, messageId } = opts;
+    const key = scheduleKey(sessionId, subagentId);
+    await this.requireUnread(sessionId, subagentId, messageId);
+    this.stoppedKeys.delete(key);
+    const active = this.activeModels.get(key);
+    const ctrl = this.activeTurns.get(key);
+    if (!this.isBusy(key) || !ctrl || !active) {
+      // Idle (or between turns): the next turn starts with it.
+      this.drain(sessionId, subagentId);
+      return { ok: true };
+    }
+    if (active.model.transport === "pi-ai") {
+      const moved = this.shells.moveToBackground(sessionId, subagentId);
+      this.addReadNotes(key, moved.map((s) => backgroundedTaskLine(s.id, s.title, s.logDisplayPath)));
+      // The loop reads it at the start of its next step.
+      return { ok: true };
+    }
+    if (await this.tryNativeSteer(sessionId, subagentId)) return { ok: true };
+    this.addReadNotes(key, [interruptedStepLine(this.describeRunning(key))]);
+    this.interrupting.add(key);
+    ctrl.abort();
     return { ok: true };
   }
+
+  private addReadNotes(key: string, lines: string[]): void {
+    if (lines.length === 0) return;
+    this.pendingReadNotes.set(key, [...(this.pendingReadNotes.get(key) ?? []), ...lines]);
+  }
+
+  /** What a vendor agent was doing, for the interrupt note: running tool titles, or its reply. */
+  private describeRunning(key: string): string {
+    const running = [...(this.turnTools.get(key)?.values() ?? [])].filter((t) => !t.finished).map((t) => t.info.title);
+    return running.length > 0 ? running.join(", ") : "writing a reply";
+  }
+
+  /** Serialize reads, edits and retractions of a key's unread messages. */
+  private async withMessageLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.messageLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const mine = new Promise<void>((resolve) => (release = resolve));
+    const chained = prev.then(() => mine);
+    this.messageLocks.set(key, chained);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.messageLocks.get(key) === chained) this.messageLocks.delete(key);
+    }
+  }
+
+  /**
+   * Deliver every unread message of the key into the agent's context, oldest
+   * first: a short note in front when the agent did things since it was
+   * written (and any send-now notes), a `read` entry, `message.updated`.
+   * With `deliver`, each is handed to a running vendor turn first and stays
+   * unread if that fails. Returns how to run a turn for the last one read.
+   */
+  private async readUnread(
+    sessionId: string,
+    subagentId: string | undefined,
+    deliver?: (agentText: string) => Promise<boolean>,
+  ): Promise<AgentLoopOptions | null> {
+    const key = scheduleKey(sessionId, subagentId);
+    return this.withMessageLock(key, async () => {
+      const entries = await this.store.readLog(sessionId, subagentId);
+      const unread = unreadMessages(entries);
+      if (unread.length === 0) {
+        this.pendingReadNotes.delete(key);
+        return null;
+      }
+      let runOpts: AgentLoopOptions | null = null;
+      for (const msg of unread) {
+        const pending = msg.entry.pending ?? {};
+        const composed = await this.composeForAgent(
+          sessionId,
+          subagentId,
+          {
+            text: msg.text,
+            mentions: pending.mentions ?? [],
+            files: msg.entry.files,
+            attachments: msg.entry.attachments,
+            editedFiles: pending.editedFiles,
+            cwd: pending.cwd,
+          },
+          { startsTurn: false },
+        );
+        const lines = [...(this.pendingReadNotes.get(key) ?? [])];
+        const since = sinceThenNote(activitySince(entries, msg.index));
+        if (since) lines.push(since);
+        const agentText = [lines.length > 0 ? formatNote(lines.join("\n")) : "", ...composed.notes, composed.agentText]
+          .filter(Boolean)
+          .join("\n\n");
+        if (deliver && !(await deliver(agentText))) break;
+        this.pendingReadNotes.delete(key);
+        const read = await this.store.appendLog(
+          sessionId,
+          {
+            type: "message_state",
+            messageId: msg.entry.id,
+            change: "read",
+            agentText,
+            injectedMacros: composed.injectedMacros,
+          },
+          subagentId,
+        );
+        this.emit({
+          type: "message.updated",
+          sessionId,
+          subagentId,
+          messageId: msg.entry.id,
+          message: toUserMessage({ ...msg, delivery: "read", readAt: read.timestamp }),
+        });
+        runOpts = composed.runOpts;
+      }
+      return runOpts;
+    });
+  }
+
+  /**
+   * Vendor agents run a whole turn in one long step, so the loop never reaches
+   * its next step mid-turn. Where the transport takes input mid-turn (Codex
+   * `turn/steer`), deliver unread messages there now. True when none are left.
+   */
+  private async tryNativeSteer(sessionId: string, subagentId: string | undefined): Promise<boolean> {
+    const key = scheduleKey(sessionId, subagentId);
+    const active = this.activeModels.get(key);
+    if (!active || !this.activeTurns.has(key) || active.model.transport === "pi-ai") return false;
+    if (this.stoppedKeys.has(key) || !this.registry.canSteer(active.model)) return false;
+    let delivered = true;
+    await this.readUnread(sessionId, subagentId, async (text) => {
+      if (!this.activeTurns.has(key)) return (delivered = false);
+      delivered = await this.registry
+        .steer(active.model, { sessionKey: key, role: active.role, text })
+        .catch(() => false);
+      return delivered;
+    });
+    return delivered;
+  }
+
+  // --- Turns -----------------------------------------------------------------
 
   private isBusy(key: string): boolean {
     return this.busyKeys.has(key) || this.activeTurns.has(key);
   }
 
+  /** Something new may be waiting for the key (an unread message, a schedule change). */
+  private bump(key: string): void {
+    this.keyGenerations.set(key, (this.keyGenerations.get(key) ?? 0) + 1);
+  }
+
   /**
    * Reserve the turn key for `fn` (call only after checking `isBusy`, with no
-   * await in between). When `fn` settles the key is released and the queue drains.
+   * await in between). When `fn` settles the key is released and, if it ran
+   * something or something arrived meanwhile, whatever waits comes next.
    */
-  private holdTurn<T>(sessionId: string, subagentId: string | undefined, fn: () => Promise<T>): Promise<T> {
-    const key = queueKey(sessionId, subagentId);
+  private holdTurn<T>(
+    sessionId: string,
+    subagentId: string | undefined,
+    fn: () => Promise<T>,
+    ranSomething: (result: T) => boolean = () => true,
+  ): Promise<T> {
+    const key = scheduleKey(sessionId, subagentId);
     this.busyKeys.add(key);
+    const generation = this.keyGenerations.get(key) ?? 0;
     return (async () => {
+      let ran = false;
       try {
-        return await fn();
+        const result = await fn();
+        ran = ranSomething(result);
+        return result;
       } finally {
         this.busyKeys.delete(key);
-        void this.drainQueue(sessionId, subagentId);
+        if (ran || (this.keyGenerations.get(key) ?? 0) !== generation) this.drain(sessionId, subagentId);
       }
     })();
   }
 
   /** Let an idle agent react to something new in its log (a note, a finished job). */
   private wakeAgent(sessionId: string, subagentId?: string): void {
-    if (this.isBusy(queueKey(sessionId, subagentId))) return;
+    if (this.isBusy(scheduleKey(sessionId, subagentId))) return;
     void this.holdTurn(sessionId, subagentId, () => this.runAgentLoop(sessionId, { subagentId })).catch(() => {});
   }
 
-  /** Run what's next in the queue if the key is idle and the queue isn't paused. */
-  private async drainQueue(sessionId: string, subagentId?: string): Promise<void> {
-    if (this.shuttingDown || this.isBusy(queueKey(sessionId, subagentId))) return;
-    const next = this.queues.takeNext(sessionId, subagentId);
-    if (next.length === 0) return;
-    await this.holdTurn(sessionId, subagentId, () => this.runUserMessages(sessionId, subagentId, next)).catch(
-      () => {},
-    );
-  }
-
-  /** Move waiting steer items into the log of the running turn, as steered user messages. */
-  private async deliverSteers(sessionId: string, subagentId?: string): Promise<void> {
-    if (this.queues.isPaused(sessionId, subagentId)) return;
-    for (const item of this.queues.takeSteers(sessionId, subagentId)) {
-      try {
-        await this.prepareUserMessage(sessionId, subagentId, item.payload, item.author, true);
-      } catch (err) {
-        console.warn(`[teacode-daemon] could not deliver a steered message: ${err instanceof Error ? err.message : String(err)}`);
-      }
-    }
+  /**
+   * When the key is idle: unread messages start the next turn together (unless
+   * a stop holds them back); otherwise the next turnEnd message fires.
+   */
+  private drain(sessionId: string, subagentId?: string): void {
+    const key = scheduleKey(sessionId, subagentId);
+    if (this.shuttingDown || this.isBusy(key)) return;
+    void this.holdTurn(
+      sessionId,
+      subagentId,
+      async () => {
+        if (await this.startTurn(sessionId, subagentId)) return true;
+        const item = this.schedules.takeNextTurnEnd(sessionId, subagentId);
+        if (!item) return false;
+        await this.startTurn(sessionId, subagentId, { author: item.author, payload: item.payload }, (messageId) =>
+          this.emitScheduleFired({ sessionId, subagentId, item: toScheduledMessage(item), messageId }),
+        );
+        return true;
+      },
+      (ran) => ran,
+    ).catch(() => {});
   }
 
   /**
-   * Vendor agents run a whole turn in one long step, so the loop never reaches
-   * its next iteration mid-turn. Where the transport takes input mid-turn
-   * (Codex `turn/steer`), deliver there; otherwise the caller queues it.
+   * Start a turn (the key must be held): unread messages first, in send order
+   * (unless a stop holds them back), then `first` if given. False when there
+   * was nothing to run.
    */
-  private async tryNativeSteer(
+  private async startTurn(
     sessionId: string,
     subagentId: string | undefined,
-    author: Author,
-    payload: ChatSendPayload,
+    first?: { author: Author; payload: ChatSendPayload },
+    onMessageId?: (id: string) => void,
   ): Promise<boolean> {
-    const key = queueKey(sessionId, subagentId);
-    const active = this.activeModels.get(key);
-    if (!active || !this.activeTurns.has(key) || !isNativeAgentTransport(active.model.transport)) return false;
-    // Attachments and edit notes need the full send path; they wait for the next turn.
-    if (payload.attachments?.length || payload.editedFiles?.length) return false;
-    const text = withFilePaths(payload.text, payload.files ?? []);
-    const delivered = await this.registry
-      .steer(active.model, { sessionKey: key, role: active.role, text })
-      .catch(() => false);
-    if (!delivered) return false;
-    await this.prepareUserMessage(sessionId, subagentId, payload, author, true);
+    const key = scheduleKey(sessionId, subagentId);
+    let runOpts = this.stoppedKeys.has(key) ? null : await this.readUnread(sessionId, subagentId);
+    if (first) {
+      const prepared = await this.prepareUserMessage(sessionId, subagentId, first.payload, first.author, "start");
+      onMessageId?.(prepared.entry.id);
+      runOpts = prepared.runOpts;
+    }
+    if (!runOpts) return false;
+    await this.runTurn(sessionId, subagentId, runOpts);
     return true;
   }
 
-  /** Append each message to the log, then run one turn for them all. */
-  private async runUserMessages(
-    sessionId: string,
-    subagentId: string | undefined,
-    items: Array<{ author: Author; payload: ChatSendPayload }>,
-  ): Promise<void> {
-    let runOpts: AgentLoopOptions | null = null;
-    for (const item of items) {
-      runOpts = await this.prepareUserMessage(sessionId, subagentId, item.payload, item.author, false);
-    }
-    if (!runOpts) return;
+  /** Run one turn, keeping a subagent's status in step. */
+  private async runTurn(sessionId: string, subagentId: string | undefined, runOpts: AgentLoopOptions): Promise<void> {
     if (!subagentId) {
       await this.runAgentLoop(sessionId, runOpts);
       return;
@@ -1110,41 +1371,381 @@ export class SessionEngine {
     }
   }
 
+  // --- Scheduled messages ------------------------------------------------------
+
+  private async scheduleMessage(
+    sessionId: string,
+    subagentId: string | undefined,
+    author: Author,
+    payload: ChatSendPayload,
+    trigger: ScheduleTrigger,
+  ): Promise<ScheduledMessage> {
+    const timing = await this.timingFor(sessionId, subagentId, trigger);
+    const item = this.schedules.add(sessionId, subagentId, { author, trigger, payload, ...timing });
+    // turnEnd while idle: there is no turn to wait for.
+    if (trigger.kind === "turnEnd") this.drain(sessionId, subagentId);
+    return toScheduledMessage(item);
+  }
+
+  /** fireAt (and, for usageReset, whose limits to watch) for a trigger set now. */
+  private async timingFor(
+    sessionId: string,
+    subagentId: string | undefined,
+    trigger: ScheduleTrigger,
+  ): Promise<{ fireAt?: string; usageAgent?: Mention }> {
+    const now = Date.now();
+    if (trigger.kind === "turnEnd") return {};
+    if (trigger.kind === "delay") return { fireAt: new Date(now + trigger.minutes * 60_000).toISOString() };
+    if (trigger.kind === "at") {
+      const at = Date.parse(trigger.at);
+      if (!Number.isFinite(at)) throw new Error("That time isn't a valid date and time.");
+      return { fireAt: new Date(Math.max(at, now)).toISOString() };
+    }
+    const usageAgent = await this.usageAgentFor(sessionId, subagentId, trigger.agent);
+    return { usageAgent, fireAt: this.usageResetAt(usageAgent, now) };
+  }
+
+  /** The agent a usageReset trigger watches: the one named, or the key's active agent. */
+  private async usageAgentFor(sessionId: string, subagentId: string | undefined, agent?: string): Promise<Mention> {
+    if (agent) return { agent };
+    if (subagentId) {
+      const sub = await this.store.loadSubagentMeta(sessionId, subagentId);
+      const [provider, ...rest] = (sub?.model ?? "").split("/");
+      const model = this.registry.list().find((m) => m.provider === provider && m.id === rest.join("/"));
+      if (model) return { agent: model.agentAlias, provider: model.provider, model: model.id };
+    }
+    const meta = await this.store.loadMeta(sessionId);
+    const active = meta?.activeAgents[0] ?? this.registry.resolveMention()?.model;
+    if (active && "agent" in active) return active;
+    return { agent: active?.agentAlias ?? "Agent" };
+  }
+
   /**
-   * Record a user message: notes for edited files, attachments, macros, the
-   * log entry and the `user.message` event. Returns how to run a turn for it.
+   * When a usageReset item should fire: the latest reset among exhausted
+   * limits, or (nothing exhausted) the next reset. Undefined while unknown.
+   */
+  private usageResetAt(agent: Mention | undefined, now: number): string | undefined {
+    const resolved = agent ? this.registry.resolveMention(agent) : null;
+    if (!resolved) return undefined;
+    const model = resolved.model;
+    // pi-ai models without their own limits would get another provider's from the registry.
+    const known = model.transport === "pi-ai" ? (model.usageLimits ?? []) : this.registry.getUsageLimits(model);
+    const limits = known.length > 0 ? known : (this.reportedUsageLimits.get(`${model.provider}/${model.id}`) ?? []);
+    const exhausted = limits.filter(
+      (l) =>
+        (l.remainingPercent !== undefined && l.remainingPercent <= 0) ||
+        (l.used !== undefined && l.limit !== undefined && l.limit > 0 && l.used >= l.limit),
+    );
+    if (exhausted.length > 0) {
+      const times = exhausted.map((l) => (l.resetsAt ? Date.parse(l.resetsAt) : NaN));
+      if (times.some((t) => !Number.isFinite(t))) return undefined;
+      return new Date(Math.max(...times)).toISOString();
+    }
+    const upcoming = limits
+      .map((l) => (l.resetsAt ? Date.parse(l.resetsAt) : NaN))
+      .filter((t) => Number.isFinite(t) && t > now);
+    return upcoming.length > 0 ? new Date(Math.min(...upcoming)).toISOString() : undefined;
+  }
+
+  /** Fill in fireAt for usageReset items whose reset time just became known. */
+  private refreshUsageResets(): void {
+    const now = Date.now();
+    for (const { sessionId, subagentId, item } of [...this.schedules.all()]) {
+      if (item.trigger.kind !== "usageReset" || item.fireAt || item.state !== "waiting") continue;
+      const fireAt = this.usageResetAt(item.usageAgent, now);
+      if (fireAt) this.schedules.setFireAt(sessionId, subagentId, item.id, fireAt);
+    }
+  }
+
+  /**
+   * The one scheduler timer: set for the earliest waiting time trigger (and a
+   * slow poll while a usageReset time is unknown). Re-armed on every change.
+   */
+  private armScheduler(): void {
+    if (this.shuttingDown) return;
+    const now = Date.now();
+    let next = Infinity;
+    for (const { item } of this.schedules.all()) {
+      if (item.state !== "waiting" || item.trigger.kind === "turnEnd") continue;
+      if (item.fireAt) next = Math.min(next, Date.parse(item.fireAt));
+      else if (item.trigger.kind === "usageReset") next = Math.min(next, now + USAGE_POLL_MS);
+    }
+    if (next === this.schedulerAt && this.schedulerTimer) return;
+    if (this.schedulerTimer) clearTimeout(this.schedulerTimer);
+    this.schedulerTimer = null;
+    this.schedulerAt = next;
+    if (next === Infinity) return;
+    this.schedulerTimer = setTimeout(
+      () => {
+        this.schedulerTimer = null;
+        this.schedulerAt = Infinity;
+        void this.runScheduler();
+      },
+      Math.min(Math.max(0, next - now), MAX_TIMER_MS),
+    );
+    (this.schedulerTimer as { unref?: () => void }).unref?.();
+  }
+
+  /** Fire every waiting time trigger that is due, each like a plain send. */
+  private async runScheduler(): Promise<void> {
+    if (this.shuttingDown) return;
+    this.refreshUsageResets();
+    const now = Date.now();
+    const due = [...this.schedules.all()].filter(
+      ({ item }) =>
+        item.state === "waiting" && item.trigger.kind !== "turnEnd" && item.fireAt && Date.parse(item.fireAt) <= now,
+    );
+    for (const { sessionId, subagentId, item } of due) {
+      // Taken out first, so nothing else can send it too.
+      if (!this.schedules.take(sessionId, subagentId, item.id)) continue;
+      await this.fireScheduled(sessionId, subagentId, item);
+    }
+    this.armScheduler();
+  }
+
+  private async fireScheduled(sessionId: string, subagentId: string | undefined, item: ScheduledSend): Promise<void> {
+    try {
+      const { result } = await this.submitChat({ sessionId, subagentId, ...item.payload, author: item.author }, true);
+      this.emitScheduleFired({ sessionId, subagentId, item: toScheduledMessage(item), messageId: result.messageId });
+    } catch (err) {
+      console.warn(
+        `[teacode-daemon] a scheduled message could not be sent: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  async getScheduledItem(sessionId: string, subagentId: string | undefined, itemId: string): Promise<ScheduledSend | undefined> {
+    await this.schedules.ensureLoaded(sessionId);
+    return this.schedules.get(sessionId, subagentId, itemId);
+  }
+
+  /** schedule.update: new words (author only, checked by the caller) and/or a new trigger. */
+  async updateSchedule(opts: {
+    sessionId: string;
+    subagentId?: string;
+    itemId: string;
+    text?: string;
+    trigger?: ScheduleTrigger;
+  }): Promise<ScheduledMessage> {
+    await this.schedules.ensureLoaded(opts.sessionId);
+    if (!this.schedules.get(opts.sessionId, opts.subagentId, opts.itemId)) throw new Error(SCHEDULE_ITEM_GONE);
+    const timing = opts.trigger ? await this.timingFor(opts.sessionId, opts.subagentId, opts.trigger) : {};
+    const item = this.schedules.update(opts.sessionId, opts.subagentId, opts.itemId, {
+      text: opts.text,
+      trigger: opts.trigger,
+      ...timing,
+    });
+    if (!item) throw new Error(SCHEDULE_ITEM_GONE);
+    if (opts.trigger?.kind === "turnEnd") this.drain(opts.sessionId, opts.subagentId);
+    return toScheduledMessage(item);
+  }
+
+  async removeSchedule(opts: { sessionId: string; subagentId?: string; itemId: string }): Promise<{ ok: true }> {
+    await this.schedules.ensureLoaded(opts.sessionId);
+    if (!this.schedules.remove(opts.sessionId, opts.subagentId, opts.itemId)) throw new Error(SCHEDULE_ITEM_GONE);
+    return { ok: true };
+  }
+
+  async moveSchedule(opts: { sessionId: string; subagentId?: string; itemId: string; index: number }): Promise<{ ok: true }> {
+    await this.schedules.ensureLoaded(opts.sessionId);
+    if (!this.schedules.move(opts.sessionId, opts.subagentId, opts.itemId, opts.index)) {
+      throw new Error(SCHEDULE_ITEM_GONE);
+    }
+    return { ok: true };
+  }
+
+  /** schedule.sendNow: send one item now, like a plain send (also how a missed item goes out). */
+  async sendScheduleNow(opts: { sessionId: string; subagentId?: string; itemId: string }): Promise<ChatSendResult> {
+    await this.schedules.ensureLoaded(opts.sessionId);
+    const item = this.schedules.take(opts.sessionId, opts.subagentId, opts.itemId);
+    if (!item) throw new Error(SCHEDULE_ITEM_GONE);
+    const { result, done } = await this.submitChat({
+      sessionId: opts.sessionId,
+      subagentId: opts.subagentId,
+      ...item.payload,
+      author: item.author,
+    });
+    done.catch(() => {});
+    return result;
+  }
+
+  /** schedule.resume: lift a stop's pause and carry on if idle. */
+  async resumeSchedule(sessionId: string, subagentId?: string): Promise<{ ok: true }> {
+    await this.schedules.ensureLoaded(sessionId);
+    this.userTookOver(sessionId, subagentId);
+    this.drain(sessionId, subagentId);
+    return { ok: true };
+  }
+
+  /** Drop everything a (former) guest scheduled in this session. */
+  async removeScheduledFromAuthor(sessionId: string, authorId: string): Promise<number> {
+    await this.schedules.ensureLoaded(sessionId);
+    return this.schedules.removeByAuthor(sessionId, authorId);
+  }
+
+  // --- Recording messages ------------------------------------------------------
+
+  /**
+   * Record a user message (attachments saved, log entry, `user.message`).
+   * "start": it starts a turn now, so the agent-facing text is built at once
+   * and the result says how to run that turn. "unread": a steer; the text for
+   * the agent is built when it is read (see readUnread).
    */
   private async prepareUserMessage(
     sessionId: string,
     subagentId: string | undefined,
     opts: ChatSendPayload,
     author: Author,
-    steered: boolean,
-  ): Promise<AgentLoopOptions> {
+    mode: "start" | "unread",
+  ): Promise<{ entry: SessionLogEntry; runOpts: AgentLoopOptions | null }> {
     const meta = await this.store.loadMeta(sessionId);
     if (!meta) throw new Error(`Session ${sessionId} not found`);
     this.watcher.watchSession(sessionId);
     await this.registry.detect();
-    const steeredFlag = steered ? true : undefined;
 
     // `@plan.md` names a file, not an agent: the agent reads its path.
     const files = opts.files && opts.files.length > 0 ? opts.files : undefined;
-    const textForAgent = withFilePaths(opts.text, files ?? []);
-    for (const edited of opts.editedFiles ?? []) {
-      await this.injectNote(sessionId, sectionEditedNote(edited), subagentId);
+    const savedAttachments: MediaAttachment[] = [];
+    for (const att of opts.attachments ?? []) {
+      savedAttachments.push(await this.store.saveMediaAttachment(sessionId, att, subagentId));
+    }
+    const attachments = savedAttachments.length > 0 ? savedAttachments : undefined;
+
+    if (mode === "unread") {
+      const mentions = this.mergeMentions(withFilePaths(opts.text, files ?? []), opts.mentions ?? []);
+      const pending: UnreadPayload = {};
+      if (opts.mentions?.length) pending.mentions = opts.mentions;
+      if (opts.editedFiles?.length) pending.editedFiles = opts.editedFiles;
+      if (opts.cwd !== undefined) pending.cwd = opts.cwd;
+      const entry = await this.store.appendLog(
+        sessionId,
+        {
+          type: "user",
+          text: opts.text,
+          mentions,
+          attachments,
+          files,
+          sender: "user",
+          author,
+          steered: true,
+          delivery: "unread",
+          pending: Object.keys(pending).length > 0 ? pending : undefined,
+        },
+        subagentId,
+      );
+      this.bump(scheduleKey(sessionId, subagentId));
+      this.emit({
+        type: "user.message",
+        sessionId,
+        subagentId,
+        message: {
+          id: entry.id,
+          text: opts.text,
+          mentions,
+          attachments,
+          files,
+          timestamp: entry.timestamp,
+          sender: "user",
+          author,
+          delivery: "unread",
+          steered: true,
+        },
+      });
+      return { entry, runOpts: null };
     }
 
-    const savedAttachments: MediaAttachment[] = [];
-    if (opts.attachments && opts.attachments.length > 0) {
-      for (const att of opts.attachments) {
-        savedAttachments.push(await this.store.saveMediaAttachment(sessionId, att, subagentId));
-      }
+    const composed = await this.composeForAgent(
+      sessionId,
+      subagentId,
+      {
+        text: opts.text,
+        mentions: opts.mentions ?? [],
+        files,
+        attachments,
+        editedFiles: opts.editedFiles,
+        cwd: opts.cwd,
+      },
+      { startsTurn: true },
+    );
+    for (const note of composed.notes) await this.injectNote(sessionId, note, subagentId);
+    const entry = await this.store.appendLog(
+      sessionId,
+      {
+        type: "user",
+        text: opts.text,
+        agentText: composed.agentText,
+        mentions: composed.mentions,
+        attachments,
+        files,
+        injectedMacros: composed.injectedMacros,
+        sender: "user",
+        author,
+      },
+      subagentId,
+    );
+    this.emit({
+      type: "user.message",
+      sessionId,
+      subagentId,
+      message: {
+        id: entry.id,
+        text: opts.text,
+        mentions: composed.mentions,
+        attachments,
+        files,
+        timestamp: entry.timestamp,
+        sender: "user",
+        author,
+      },
+    });
+    if (!subagentId) {
+      const latest = (await this.store.loadMeta(sessionId)) ?? meta;
+      this.emit({
+        type: "session.updated",
+        session: this.store.toSummary(
+          latest,
+          this.shells.getRunningCount(sessionId),
+          this.activeSubagents.get(sessionId)?.size ?? 0,
+          this.isBusy(sessionId),
+        ),
+      });
     }
-    const attachmentsBlock = this.formatAttachmentsSection(savedAttachments);
+    return { entry, runOpts: composed.runOpts };
+  }
+
+  /**
+   * Build what the agent sees for a user message and apply its effects on the
+   * session (cwd, title, active agents, one-time tips, macros). `notes` are
+   * the edited-file notes that go in front of it.
+   */
+  private async composeForAgent(
+    sessionId: string,
+    subagentId: string | undefined,
+    msg: {
+      text: string;
+      mentions: Mention[];
+      files?: FileRef[];
+      attachments?: MediaAttachment[];
+      editedFiles?: string[];
+      cwd?: string | null;
+    },
+    opts: { startsTurn: boolean },
+  ): Promise<{
+    agentText: string;
+    injectedMacros?: string[];
+    mentions: Mention[];
+    notes: string[];
+    runOpts: AgentLoopOptions;
+  }> {
+    const meta = await this.store.loadMeta(sessionId);
+    if (!meta) throw new Error(`Session ${sessionId} not found`);
+    const textForAgent = withFilePaths(msg.text, msg.files ?? []);
+    const notes = (msg.editedFiles ?? []).map((edited) => sectionEditedNote(edited));
+    const attachmentsBlock = this.formatAttachmentsSection(msg.attachments ?? []);
 
     if (subagentId) {
       const subMeta = await this.store.loadSubagentMeta(sessionId, subagentId);
-      const mergedMentions = this.mergeMentions(textForAgent, opts.mentions ?? []);
+      const mergedMentions = this.mergeMentions(textForAgent, msg.mentions);
       const resolvedSub =
         (mergedMentions[0] ? this.registry.resolveMention(mergedMentions[0]) : null) ??
         (subMeta
@@ -1158,102 +1759,61 @@ export class SessionEngine {
             : this.resolveDelegateTarget(sessionId, subMeta.model, subMeta.effort)
           : null);
       const subUnavailable = resolvedSub ? this.registry.unavailableReason(resolvedSub.model) : null;
-      if (subUnavailable) throw new Error(subUnavailable);
-      let agentText = this.formatAgentFacingText(textForAgent, opts.mentions ?? [], mergedMentions);
+      if (subUnavailable && opts.startsTurn) throw new Error(subUnavailable);
+      let agentText = this.formatAgentFacingText(textForAgent, msg.mentions, mergedMentions);
       if (attachmentsBlock) {
         agentText = agentText ? `${agentText}\n\n${attachmentsBlock}` : attachmentsBlock;
       }
       const macroApplied = await this.applyMacros(
         sessionId,
-        opts.text,
+        msg.text,
         agentText,
         resolvedSub?.model.transport,
         subagentId,
         meta.cwd,
       );
-      agentText = macroApplied.agentText;
-      const userEntry = await this.store.appendLog(
-        sessionId,
-        {
-          type: "user",
-          text: opts.text,
-          agentText,
-          mentions: mergedMentions,
-          attachments: savedAttachments.length > 0 ? savedAttachments : undefined,
-          files,
-          injectedMacros: macroApplied.injectedMacros,
-          sender: "user",
-          author,
-          steered: steeredFlag,
-        },
-        subagentId,
-      );
-
-      this.emit({
-        type: "user.message",
-        sessionId,
-        subagentId,
-        message: {
-          id: userEntry.id,
-          text: opts.text,
-          mentions: mergedMentions,
-          attachments: savedAttachments.length > 0 ? savedAttachments : undefined,
-          files,
-          timestamp: userEntry.timestamp,
-          sender: "user",
-          author,
-          steered: steeredFlag,
-        },
-      });
-
       const subRole: AgentRole =
-        subMeta?.role === "researcher" || resolvedSub?.model.role === "researcher"
-          ? "researcher"
-          : "default";
-
+        subMeta?.role === "researcher" || resolvedSub?.model.role === "researcher" ? "researcher" : "default";
       return {
-        subagentId,
-        overrideModel: resolvedSub?.model,
-        overrideReasoning: resolvedSub?.reasoning,
-        role: subRole,
-        researchBackend:
-          resolvedSub && "backend" in resolvedSub
-            ? (resolvedSub.backend as ResearchBackendKind)
-            : undefined,
+        agentText: macroApplied.agentText,
+        injectedMacros: macroApplied.injectedMacros,
+        mentions: mergedMentions,
+        notes,
+        runOpts: {
+          subagentId,
+          overrideModel: resolvedSub?.model,
+          overrideReasoning: resolvedSub?.reasoning,
+          role: subRole,
+          researchBackend:
+            resolvedSub && "backend" in resolvedSub ? (resolvedSub.backend as ResearchBackendKind) : undefined,
+        },
       };
     }
 
-    if (opts.cwd !== undefined) {
-      const trimmed = opts.cwd?.trim();
+    if (msg.cwd !== undefined) {
+      const trimmed = msg.cwd?.trim();
       meta.cwd = trimmed ? trimmed : undefined;
     }
-    if (meta.title === "New Session" && opts.text.trim().length > 0) {
-      meta.title = opts.text.trim().slice(0, 60);
+    if (meta.title === "New Session" && msg.text.trim().length > 0) {
+      meta.title = msg.text.trim().slice(0, 60);
     }
 
     // Merge explicit mentions + any `@Word` mentions in the text
-    const mergedMentions = this.mergeMentions(textForAgent, opts.mentions ?? []);
+    const mergedMentions = this.mergeMentions(textForAgent, msg.mentions);
     if (mergedMentions.length > 0) {
       const seen = new Set<string>();
-      const ordered: Mention[] = [];
-      for (const m of mergedMentions) {
-        const key = m.agent.toLowerCase();
-        if (!seen.has(key)) {
-          seen.add(key);
-          ordered.push(m);
+      const orderedAgents: Mention[] = [];
+      for (const m of [...mergedMentions, ...meta.activeAgents]) {
+        const k = m.agent.toLowerCase();
+        if (!seen.has(k)) {
+          seen.add(k);
+          orderedAgents.push(m);
         }
       }
-      for (const a of meta.activeAgents) {
-        const key = a.agent.toLowerCase();
-        if (!seen.has(key)) {
-          seen.add(key);
-          ordered.push(a);
-        }
-      }
-      meta.activeAgents = ordered;
+      meta.activeAgents = orderedAgents;
     }
 
-    let agentText = this.formatAgentFacingText(textForAgent, opts.mentions ?? [], mergedMentions);
+    let agentText = this.formatAgentFacingText(textForAgent, msg.mentions, mergedMentions);
     if (attachmentsBlock) {
       agentText = agentText ? `${agentText}\n\n${attachmentsBlock}` : attachmentsBlock;
     }
@@ -1263,7 +1823,7 @@ export class SessionEngine {
     }
 
     // Inline tab/browser CLI help on first linked Tab ID (and surface linked browser URL/title)
-    const linkedTabs = extractLinkedTabIds(opts.text);
+    const linkedTabs = extractLinkedTabIds(msg.text);
     if (linkedTabs.length > 0) {
       if (!meta.tabTipSent) {
         meta.tabTipSent = true;
@@ -1293,58 +1853,23 @@ export class SessionEngine {
       ? this.registry.resolveMention(primaryMention)
       : this.registry.resolveMention();
     const unavailable = resolvedPrimary ? this.registry.unavailableReason(resolvedPrimary.model) : null;
-    if (unavailable) throw new Error(unavailable);
+    if (unavailable && opts.startsTurn) throw new Error(unavailable);
     const macroApplied = await this.applyMacros(
       sessionId,
-      opts.text,
+      msg.text,
       agentText,
       resolvedPrimary?.model.transport,
       undefined,
       meta.cwd,
     );
-    agentText = macroApplied.agentText;
-
     await this.store.saveMeta(meta);
-    const userEntry = await this.store.appendLog(sessionId, {
-      type: "user",
-      text: opts.text,
-      agentText,
-      mentions: mergedMentions,
-      attachments: savedAttachments.length > 0 ? savedAttachments : undefined,
-      files,
+    return {
+      agentText: macroApplied.agentText,
       injectedMacros: macroApplied.injectedMacros,
-      sender: "user",
-      author,
-      steered: steeredFlag,
-    });
-
-    this.emit({
-      type: "user.message",
-      sessionId,
-      message: {
-        id: userEntry.id,
-        text: opts.text,
-        mentions: mergedMentions,
-        attachments: savedAttachments.length > 0 ? savedAttachments : undefined,
-        files,
-        timestamp: userEntry.timestamp,
-        sender: "user",
-        author,
-        steered: steeredFlag,
-      },
-    });
-
-    this.emit({
-      type: "session.updated",
-      session: this.store.toSummary(
-        meta,
-        this.shells.getRunningCount(sessionId),
-        this.activeSubagents.get(sessionId)?.size ?? 0,
-        this.isBusy(sessionId),
-      ),
-    });
-
-    return { primaryMention };
+      mentions: mergedMentions,
+      notes,
+      runOpts: { primaryMention },
+    };
   }
 
   async listMacros(opts: { sessionId?: string; cwd?: string } = {}): Promise<MacroInfo[]> {
@@ -1640,8 +2165,8 @@ export class SessionEngine {
       for (let iter = 0; iter < MAX_TOOL_ITERATIONS; iter++) {
         if (abortController.signal.aborted) break;
 
-        // Steered messages join the turn here, before the log is read for this step.
-        await this.deliverSteers(sessionId, opts.subagentId);
+        // Unread messages join the turn here, before the log is read for this step.
+        if (!this.stoppedKeys.has(turnKey)) await this.readUnread(sessionId, opts.subagentId);
 
         // Auto-compact if approaching context window (parent session only).
         // Vendor agents manage their own context, so TeaCode leaves theirs alone.
@@ -1702,8 +2227,9 @@ export class SessionEngine {
           string,
           { info: ToolRunInfo; logPath: string; emittedOutputLen: number; finished: boolean }
         >();
+        this.turnTools.set(turnKey, externalTools);
 
-        for await (const chunk of this.registry.stream({
+        const stream = this.registry.stream({
           sessionKey: turnKey,
           sessionId,
           subagentId: opts.subagentId,
@@ -1716,8 +2242,13 @@ export class SessionEngine {
           reasoning: resolved.reasoning,
           cwd: freshMeta.cwd,
           signal: abortController.signal,
-        })) {
-          if (abortController.signal.aborted) break;
+        });
+        // An interrupt (send now) lets a vendor agent wind down, so it is idle
+        // before the next turn starts; a stop ends the stream at once.
+        for await (const chunk of untilAborted(stream, abortController.signal, () =>
+          this.interrupting.has(turnKey) ? INTERRUPT_GRACE_MS : 0,
+        )) {
+          if (abortController.signal.aborted && !this.interrupting.has(turnKey)) break;
 
           if (chunk.type === "thinking_delta") {
             assistantThinking += chunk.delta;
@@ -1887,6 +2418,7 @@ export class SessionEngine {
                 turnUsageLabel = delta.label;
               }
               this.lastKnownUsageLimits = [...chunk.usageLimits];
+              this.reportedUsageLimits.set(`${resolved.model.provider}/${resolved.model.id}`, [...chunk.usageLimits]);
             }
             const activeInfo = this.activeTurnInfo.get(turnKey);
             if (activeInfo) {
@@ -2047,6 +2579,11 @@ export class SessionEngine {
     } finally {
       if (this.activeTurns.get(turnKey) === abortController) this.activeTurns.delete(turnKey);
       this.activeTurnInfo.delete(turnKey);
+      this.turnTools.delete(turnKey);
+      // Interrupted to deliver a message: not a stop, and not an error either.
+      const interrupted = this.interrupting.delete(turnKey);
+      if (interrupted) turnError = undefined;
+      if (lastUsageLimits) this.refreshUsageResets();
       const finishedAtMs = Date.now();
       const finishedAt = new Date(finishedAtMs).toISOString();
       const durationMs = Math.max(0, finishedAtMs - startedAtMs);
@@ -2099,7 +2636,7 @@ export class SessionEngine {
         usageLabel: turnUsageLabel,
         cacheStats: lastCacheStats,
         usageLimits: lastUsageLimits,
-        stopped: abortController.signal.aborted,
+        stopped: abortController.signal.aborted && !interrupted,
         error: turnError,
         subagentId: opts.subagentId,
       });
@@ -2984,6 +3521,8 @@ export class SessionEngine {
 
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
+    if (this.schedulerTimer) clearTimeout(this.schedulerTimer);
+    this.schedulerTimer = null;
     for (const pending of this.pendingUiCommands.values()) {
       clearTimeout(pending.timer);
       pending.resolve({ ok: false, error: "Daemon shutting down" });
@@ -2994,6 +3533,42 @@ export class SessionEngine {
     this.shells.killAll();
     this.registry.shutdown();
     await this.watcher.closeAll();
+  }
+}
+
+/**
+ * Iterate `src` until it ends, or until `signal` aborts and the grace period
+ * (`graceMs()` read at abort time; 0 = none) runs out. Never waits on a
+ * stream that has stopped answering.
+ */
+async function* untilAborted<T>(src: AsyncIterable<T>, signal: AbortSignal, graceMs: () => number): AsyncIterable<T> {
+  const it = src[Symbol.asyncIterator]();
+  let deadline: Promise<"deadline"> | null = null;
+  const pastDeadline = (): Promise<"deadline"> => {
+    if (!deadline) {
+      const ms = graceMs();
+      deadline = new Promise((resolve) => {
+        const timer = setTimeout(() => resolve("deadline"), ms);
+        (timer as { unref?: () => void }).unref?.();
+      });
+    }
+    return deadline;
+  };
+  const aborted = new Promise<"aborted">((resolve) => {
+    if (signal.aborted) resolve("aborted");
+    else signal.addEventListener("abort", () => resolve("aborted"), { once: true });
+  });
+  try {
+    while (true) {
+      const next = it.next();
+      next.catch(() => {});
+      let r = await Promise.race([next, signal.aborted ? pastDeadline() : aborted]);
+      if (r === "aborted") r = await Promise.race([next, pastDeadline()]);
+      if (typeof r === "string" || r.done) return;
+      yield r.value;
+    }
+  } finally {
+    void Promise.resolve(it.return?.()).catch(() => {});
   }
 }
 

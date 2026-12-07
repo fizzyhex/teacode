@@ -263,3 +263,18 @@ export function interruptedToolsNote(
     `Previous session was interrupted while these tools were running. Inspect partial outputs if needed and decide how to continue:\n${lines.join("\n")}`,
   );
 }
+
+/** Tool result for a shell the user moved to the background to send a message. */
+export function movedToBackgroundNote(): string {
+  return formatNote("The user moved this to the background to send you a message. It is still running; you'll be notified when it is done.");
+}
+
+/** In front of a message the user sent now: one line per task they moved to the background. */
+export function backgroundedTaskLine(id: string, title: string, logDisplayPath: string): string {
+  return `The user moved task ${id} (${title}) to the background to send this. It is still running; you'll be notified when it finishes, and its output so far is in \`${logDisplayPath}\`.`;
+}
+
+/** In front of a message that interrupted a vendor agent's turn. */
+export function interruptedStepLine(whatWasRunning: string): string {
+  return `The user interrupted your previous step (${whatWasRunning}) to send this.`;
+}

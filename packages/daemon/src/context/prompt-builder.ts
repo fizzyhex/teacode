@@ -70,10 +70,20 @@ export function buildMessagesFromLog(
 
   for (let i = startIdx; i < entries.length; i++) {
     const e = entries[i]!;
-    if (e.type === "user") {
+    // A message sent while the agent was busy enters the context where it was
+    // read (its `read` entry), not where it was sent; unread ones not at all.
+    const userText =
+      e.type === "user"
+        ? e.delivery === "unread"
+          ? null
+          : (e.agentText ?? e.text)
+        : e.type === "message_state" && e.change === "read"
+          ? e.agentText
+          : null;
+    if (userText !== null) {
       // Merge with any preceding pending <note> user turn to preserve strict alternation
       // and ensure single-turn transports (like ACP) receive both notes and the prompt.
-      const text = e.agentText ?? e.text;
+      const text = userText;
       const prev = messages[messages.length - 1];
       if (prev && prev.role === "user") {
         prev.content = `${prev.content}\n\n${text}`;

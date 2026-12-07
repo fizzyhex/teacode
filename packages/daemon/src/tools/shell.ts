@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import type { AgentRole, ToolRunInfo } from "@teacode/protocol";
 import { getSessionChatDir, getSessionTmpDir, resolveCwd, toDisplayPath } from "../storage/paths.ts";
 import type { SessionStore } from "../storage/session-store.ts";
-import { longToolResultNote, shellYieldNote } from "../context/system-prompt.ts";
+import { longToolResultNote, movedToBackgroundNote, shellYieldNote } from "../context/system-prompt.ts";
 import { ensureTeacodeBinShims } from "./bin-shims.ts";
 
 export const MAX_INLINE_TOOL_OUTPUT = 2048;
@@ -110,6 +110,18 @@ interface ActiveProcess {
   outputBuffer: string;
   listeners: Set<(chunk: string) => void>;
   isInteractive?: boolean;
+  subagentId?: string;
+  /** Set while an agent waits for this shell: ends the wait early, leaving it running in the background. */
+  stopWaiting?: () => void;
+  /** The user moved it to the background (message.sendNow) rather than the yield running out. */
+  movedByUser?: boolean;
+}
+
+/** A shell the user moved to the background so the agent could read a message. */
+export interface BackgroundedShell {
+  id: string;
+  title: string;
+  logDisplayPath: string;
 }
 
 export interface ShellManagerCallbacks {
@@ -281,6 +293,7 @@ export class ShellManager {
       logDisplayPath,
       outputBuffer: "",
       listeners: new Set(),
+      subagentId: opts.subagentId,
     };
     this.active.set(id, entry);
 
@@ -362,12 +375,16 @@ export class ShellManager {
 
     // Race completion against yield timeout
     const yieldMs = Math.max(50, opts.yieldSeconds * 1000);
+    let yieldTimer: ReturnType<typeof setTimeout> | undefined;
     const raceResult = await Promise.race([
       exitPromise.then((res) => ({ done: true as const, tool: res.tool, editTip: res.editTip })),
-      new Promise<{ done: false }>((resolve) =>
-        setTimeout(() => resolve({ done: false }), yieldMs),
-      ),
+      new Promise<{ done: false }>((resolve) => {
+        yieldTimer = setTimeout(() => resolve({ done: false }), yieldMs);
+        entry.stopWaiting = () => resolve({ done: false });
+      }),
     ]);
+    clearTimeout(yieldTimer);
+    entry.stopWaiting = undefined;
 
     if (raceResult.done) {
       let outputForAgent = this.formatOutputForAgent(
@@ -397,10 +414,11 @@ export class ShellManager {
     this.callbacks.onBackgrounded?.(opts.sessionId, id, logDisplayPath, opts.subagentId);
 
     const partial = this.formatOutputForAgent(entry.outputBuffer, logDisplayPath);
+    const note = entry.movedByUser ? movedToBackgroundNote() : shellYieldNote();
     return {
       tool: entry.info,
       backgrounded: true,
-      outputForAgent: `${partial}\n\n${shellYieldNote()}`.trim(),
+      outputForAgent: `${partial}\n\n${note}`.trim(),
       logDisplayPath,
     };
   }
@@ -611,6 +629,22 @@ export class ShellManager {
     if (!entry) return false;
     entry.proc.stdin.write(data);
     return true;
+  }
+
+  /**
+   * End every wait an agent has on a running shell of this session (or
+   * subagent): each keeps running in the background and the agent's tool call
+   * returns at once. Returns the shells moved.
+   */
+  moveToBackground(sessionId: string, subagentId?: string): BackgroundedShell[] {
+    const moved: BackgroundedShell[] = [];
+    for (const entry of this.active.values()) {
+      if (entry.sessionId !== sessionId || entry.subagentId !== subagentId || !entry.stopWaiting) continue;
+      entry.movedByUser = true;
+      entry.stopWaiting();
+      moved.push({ id: entry.id, title: entry.info.title, logDisplayPath: entry.logDisplayPath });
+    }
+    return moved;
   }
 
   killProcess(id: string): boolean {

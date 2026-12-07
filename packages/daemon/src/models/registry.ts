@@ -313,10 +313,19 @@ export class ModelRegistry {
     return this.piAdapter.stream(req);
   }
 
+  private steerAdapter(model: ModelInfo): ModelProviderAdapter | null | undefined {
+    const custom = this.customAdapters.get(model.provider) ?? this.customAdapters.get("*");
+    return custom ?? (isNativeAgentTransport(model.transport) ? this.providers?.adapterFor(model.transport) : null);
+  }
+
+  /** Whether `model`'s transport can take input mid-turn at all. */
+  canSteer(model: ModelInfo): boolean {
+    return typeof this.steerAdapter(model)?.steer === "function";
+  }
+
   /** Deliver input into a running turn where the transport supports it (see ModelProviderAdapter.steer). */
   async steer(model: ModelInfo, req: SteerRequest): Promise<boolean> {
-    const custom = this.customAdapters.get(model.provider) ?? this.customAdapters.get("*");
-    const adapter = custom ?? (isNativeAgentTransport(model.transport) ? this.providers?.adapterFor(model.transport) : null);
+    const adapter = this.steerAdapter(model);
     if (!adapter?.steer) return false;
     return adapter.steer(req);
   }

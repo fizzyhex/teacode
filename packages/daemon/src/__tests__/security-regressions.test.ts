@@ -173,7 +173,7 @@ describe("1. ids can't escape the session folder", () => {
     expect(await rpcErrorCode(g.call("chat.send", { sessionId: shared.id, subagentId: "s1", text: "x" }))).toBe(
       RpcErrorCodes.forbidden,
     );
-    expect(await g.call("chat.send", { sessionId: shared.id, subagentId: "s2", text: "x" })).toEqual({ accepted: true });
+    expect(await g.call("chat.send", { sessionId: shared.id, subagentId: "s2", text: "x" })).toMatchObject({ accepted: true });
   });
 
   test("/api bodies with unsafe ids get 400", async () => {
@@ -291,65 +291,95 @@ describe("3. pairing can't be locked out", () => {
   });
 });
 
-describe("4, 6. queue: only authors edit text; ex-guests leave nothing behind", () => {
+describe("4, 6. messages: only authors edit text; ex-guests leave nothing behind", () => {
   async function busySession(o: TestClient) {
     const s = await o.call<{ id: string }>("session.create", { cwd: root });
     await o.call("chat.send", { sessionId: s.id, text: "A" });
     while (adapter.calls < 1) await sleep(5);
     return s.id;
   }
+  const turnEnd = { kind: "turnEnd" } as const;
 
-  test("a drive guest can move, remove and re-mode the owner's message but not rewrite it, and vice versa", async () => {
+  test("a drive guest can reschedule, move and remove the owner's scheduled message but not rewrite it, and vice versa", async () => {
     const o = await owner();
     const sid = await busySession(o);
     const { g } = await invite(o, sid, "drive");
-    const ownerItem = (await o.call<{ queued: { id: string } }>("chat.send", { sessionId: sid, text: "owner words" })).queued;
-    const guestItem = (await g.call<{ queued: { id: string } }>("chat.send", { sessionId: sid, text: "guest words" })).queued;
+    type Scheduled = { scheduled: { id: string } };
+    const ownerItem = (await o.call<Scheduled>("chat.send", { sessionId: sid, text: "owner words", schedule: turnEnd })).scheduled;
+    const guestItem = (await g.call<Scheduled>("chat.send", { sessionId: sid, text: "guest words", schedule: turnEnd })).scheduled;
 
-    expect(await rpcErrorCode(g.call("queue.update", { sessionId: sid, itemId: ownerItem.id, text: "pwned" }))).toBe(
+    expect(await rpcErrorCode(g.call("schedule.update", { sessionId: sid, itemId: ownerItem.id, text: "pwned" }))).toBe(
       RpcErrorCodes.forbidden,
     );
-    expect(await rpcErrorCode(o.call("queue.update", { sessionId: sid, itemId: guestItem.id, text: "x" }))).toBe(
+    expect(await rpcErrorCode(o.call("schedule.update", { sessionId: sid, itemId: guestItem.id, text: "x" }))).toBe(
       RpcErrorCodes.forbidden,
     );
-    expect(await g.call("queue.update", { sessionId: sid, itemId: ownerItem.id, mode: "steer" })).toMatchObject({
-      mode: "steer",
-      text: "owner words",
-    });
-    expect(await g.call("queue.update", { sessionId: sid, itemId: guestItem.id, text: "guest, edited" })).toMatchObject({
+    expect(
+      await g.call("schedule.update", { sessionId: sid, itemId: ownerItem.id, trigger: { kind: "delay", minutes: 30 } }),
+    ).toMatchObject({ trigger: { kind: "delay", minutes: 30 }, text: "owner words", fireAt: expect.any(String) });
+    expect(await g.call("schedule.update", { sessionId: sid, itemId: guestItem.id, text: "guest, edited" })).toMatchObject({
       text: "guest, edited",
     });
-    await g.call("queue.move", { sessionId: sid, itemId: guestItem.id, index: 0 });
-    expect(await g.call("queue.remove", { sessionId: sid, itemId: ownerItem.id })).toEqual({ ok: true });
+    await g.call("schedule.move", { sessionId: sid, itemId: guestItem.id, index: 0 });
+    expect(await g.call("schedule.remove", { sessionId: sid, itemId: ownerItem.id })).toEqual({ ok: true });
   });
 
-  test("revoking an invite removes that guest's queued messages", async () => {
+  test("only the author edits or retracts an unread message; chat guests send now only their own", async () => {
+    const o = await owner();
+    const sid = await busySession(o);
+    const { g: driver } = await invite(o, sid, "drive");
+    const { g: chatter } = await invite(o, sid, "chat");
+    type Sent = { messageId: string };
+    const ownerMsg = (await o.call<Sent>("chat.send", { sessionId: sid, text: "owner steer" })).messageId;
+    const guestMsg = (await chatter.call<Sent>("chat.send", { sessionId: sid, text: "guest steer" })).messageId;
+
+    for (const method of ["message.edit", "message.retract"]) {
+      const params = { sessionId: sid, messageId: ownerMsg, text: "pwned" };
+      expect(await rpcErrorCode(driver.call(method, params))).toBe(RpcErrorCodes.forbidden);
+      expect(await rpcErrorCode(o.call(method, { ...params, messageId: guestMsg }))).toBe(RpcErrorCodes.forbidden);
+    }
+    expect(await rpcErrorCode(chatter.call("message.sendNow", { sessionId: sid, messageId: ownerMsg }))).toBe(
+      RpcErrorCodes.forbidden,
+    );
+    expect(
+      await chatter.call("message.edit", { sessionId: sid, messageId: guestMsg, text: "guest steer, edited" }),
+    ).toMatchObject({ text: "guest steer, edited", delivery: "unread", author: { kind: "guest" } });
+    expect(await driver.call("message.sendNow", { sessionId: sid, messageId: ownerMsg })).toEqual({ ok: true });
+    expect(await chatter.call("message.retract", { sessionId: sid, messageId: guestMsg })).toEqual({ ok: true });
+    const detail = await o.call<{ messages: Array<{ text: string }> }>("session.get", { id: sid });
+    expect(detail.messages.map((m) => m.text)).toEqual(["A", "owner steer"]);
+  });
+
+  test("revoking an invite removes that guest's scheduled messages", async () => {
     const o = await owner();
     const sid = await busySession(o);
     const { g, inviteId } = await invite(o, sid, "chat");
-    await g.call("chat.send", { sessionId: sid, text: "guest queued" });
-    await g.call("chat.send", { sessionId: sid, text: "guest steer", mode: "steer" });
-    await o.call("chat.send", { sessionId: sid, text: "owner queued" });
+    await g.call("chat.send", { sessionId: sid, text: "guest scheduled", schedule: turnEnd });
+    await g.call("chat.send", { sessionId: sid, text: "guest later", schedule: { kind: "delay", minutes: 5 } });
+    await o.call("chat.send", { sessionId: sid, text: "owner scheduled", schedule: turnEnd });
     await o.call("session.subscribe", { id: sid });
 
     await o.call("invite.revoke", { id: inviteId });
     await o.waitForEvent(
-      (e) => e.type === "queue.updated" && e.queue.items.length === 1 && e.queue.items[0]!.text === "owner queued",
+      (e) =>
+        e.type === "schedule.updated" &&
+        e.schedule.items.length === 1 &&
+        e.schedule.items[0]!.text === "owner scheduled",
     );
-    const detail = await o.call<{ queues: Array<{ items: Array<{ text: string }> }> }>("session.get", { id: sid });
-    expect(detail.queues[0]!.items.map((i) => i.text)).toEqual(["owner queued"]);
+    const detail = await o.call<{ schedules: Array<{ items: Array<{ text: string }> }> }>("session.get", { id: sid });
+    expect(detail.schedules[0]!.items.map((i) => i.text)).toEqual(["owner scheduled"]);
   });
 
-  test("an expired invite's queued messages are removed too", async () => {
+  test("an expired invite's scheduled messages are removed too", async () => {
     const o = await owner();
     const sid = await busySession(o);
     const { g } = await invite(o, sid, "chat", 1);
-    await g.call("chat.send", { sessionId: sid, text: "guest queued" });
+    await g.call("chat.send", { sessionId: sid, text: "guest scheduled", schedule: turnEnd });
     clock += 2 * 60_000;
     server.sweepExpired();
     await sleep(30);
-    const detail = await o.call<{ queues: unknown[] }>("session.get", { id: sid });
-    expect(detail.queues).toEqual([]);
+    const detail = await o.call<{ schedules: unknown[] }>("session.get", { id: sid });
+    expect(detail.schedules).toEqual([]);
   });
 });
 

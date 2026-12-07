@@ -16,6 +16,7 @@ import {
   type Principal,
   type RpcMethodName,
   type RpcResponse,
+  type ScheduleTrigger,
 } from "@teacode/protocol";
 import type { SessionEngine, UiCommandEvent, UiCommandRouter } from "../engine/session-engine.ts";
 import {
@@ -357,7 +358,7 @@ export class DaemonRpcServer implements UiCommandRouter {
           dropped = true;
         }
       }
-      for (const invite of removed) this.dropGuestQueueItems(invite.sessionId, invite.id);
+      for (const invite of removed) this.dropGuestSchedules(invite.sessionId, invite.id);
       if (removed.length > 0 || dropped) this.emitInvitesUpdated();
     } finally {
       this.sweeping = false;
@@ -365,8 +366,8 @@ export class DaemonRpcServer implements UiCommandRouter {
   }
 
   /** A guest who lost access leaves nothing behind to run in their name. */
-  private dropGuestQueueItems(sessionId: string, inviteId: string): void {
-    void this.engine.removeQueuedFromAuthor(sessionId, inviteId).catch(() => {});
+  private dropGuestSchedules(sessionId: string, inviteId: string): void {
+    void this.engine.removeScheduledFromAuthor(sessionId, inviteId).catch(() => {});
   }
 
   /** Re-read a guest's invite so level changes and revocations apply to the very next call. */
@@ -457,8 +458,7 @@ export class DaemonRpcServer implements UiCommandRouter {
       if (ws.data.principal?.kind === "guest" && typeof params.subagentId === "string") {
         await this.requireGuestSubagent(params.sessionId as string, params.subagentId);
       }
-      if (decision.ownItemsOnly) await this.requireOwnQueueItem(ws, params);
-      if (method === "queue.update" && params.text !== undefined) await this.requireAuthorForText(ws, params);
+      await this.requireAuthorship(ws, method, params, decision.ownItemsOnly);
       const result = await this.dispatchRpc(ws, method, params);
       this.send(ws, { jsonrpc: "2.0", id: req.id, result } satisfies RpcResponse);
     } catch (err: unknown) {
@@ -480,30 +480,37 @@ export class DaemonRpcServer implements UiCommandRouter {
   }
 
   /**
-   * Only a message's author may change its words: anyone else's edit would run
-   * under the author's name. Moving, removing and switching mode stay open to
-   * whoever may manage the queue.
+   * Only a message's author may change its words (anyone else's edit would go
+   * out under the author's name): message.edit/retract and schedule text.
+   * Guests at "chat" (`ownItemsOnly`) may act only on what they wrote.
    */
-  private async requireAuthorForText(ws: ServerWebSocket<ClientState>, params: Record<string, unknown>): Promise<void> {
-    const item = await this.engine.getQueuedItem(
-      params.sessionId as string,
-      params.subagentId as string | undefined,
-      params.itemId as string,
-    );
-    if (item && item.author.id !== ws.data.principal?.id) {
-      throw new RpcFailure(RpcErrorCodes.forbidden, "Only the person who wrote a queued message can change its text.");
+  private async requireAuthorship(
+    ws: ServerWebSocket<ClientState>,
+    method: RpcMethodName,
+    params: Record<string, unknown>,
+    ownItemsOnly: boolean,
+  ): Promise<void> {
+    const me = ws.data.principal?.id;
+    const sessionId = params.sessionId as string;
+    const subagentId = params.subagentId as string | undefined;
+    if (method.startsWith("message.")) {
+      const msg = await this.engine.findUserMessage(sessionId, subagentId, params.messageId as string);
+      if (!msg) return; // The engine says it's gone.
+      const authorOnly = method === "message.edit" || method === "message.retract";
+      if ((authorOnly || ownItemsOnly) && msg.entry.author?.id !== me) {
+        throw new RpcFailure(RpcErrorCodes.forbidden, "Only the person who wrote that message can do that.");
+      }
+      return;
     }
-  }
-
-  /** Guests at "chat" may edit, move or remove only the queue items they wrote. */
-  private async requireOwnQueueItem(ws: ServerWebSocket<ClientState>, params: Record<string, unknown>): Promise<void> {
-    const item = await this.engine.getQueuedItem(
-      params.sessionId as string,
-      params.subagentId as string | undefined,
-      params.itemId as string,
-    );
-    if (item && item.author.id !== ws.data.principal?.id) {
-      throw new RpcFailure(RpcErrorCodes.forbidden, "You can only change messages you queued yourself.");
+    if (method.startsWith("schedule.") && typeof params.itemId === "string") {
+      const item = await this.engine.getScheduledItem(sessionId, subagentId, params.itemId);
+      if (!item || item.author.id === me) return;
+      if (ownItemsOnly) {
+        throw new RpcFailure(RpcErrorCodes.forbidden, "You can only change messages you scheduled yourself.");
+      }
+      if (method === "schedule.update" && params.text !== undefined) {
+        throw new RpcFailure(RpcErrorCodes.forbidden, "Only the person who wrote a scheduled message can change its text.");
+      }
     }
   }
 
@@ -666,24 +673,34 @@ export class DaemonRpcServer implements UiCommandRouter {
           const p = other.data.principal;
           if (p?.kind === "guest" && p.id === id) this.revokeConnection(other, "invite_revoked");
         }
-        if (revokedInvite) this.dropGuestQueueItems(revokedInvite.sessionId, id);
+        if (revokedInvite) this.dropGuestSchedules(revokedInvite.sessionId, id);
         this.emitInvitesUpdated();
         return { ok: true };
       }
 
-      // --- Queue --------------------------------------------------------------
-      case "queue.update":
-        return this.engine.updateQueueItem(
-          params as { sessionId: string; subagentId?: string; itemId: string; text?: string; mode?: "queue" | "steer" },
+      // --- Messages and schedules -----------------------------------------------
+      case "message.sendNow":
+        return this.engine.sendMessageNow(params as { sessionId: string; subagentId?: string; messageId: string });
+      case "message.edit":
+        return this.engine.editMessage(
+          params as { sessionId: string; subagentId?: string; messageId: string; text: string },
         );
-      case "queue.remove":
-        return this.engine.removeQueueItem(params as { sessionId: string; subagentId?: string; itemId: string });
-      case "queue.move":
-        return this.engine.moveQueueItem(
+      case "message.retract":
+        return this.engine.retractMessage(params as { sessionId: string; subagentId?: string; messageId: string });
+      case "schedule.update":
+        return this.engine.updateSchedule(
+          params as { sessionId: string; subagentId?: string; itemId: string; text?: string; trigger?: ScheduleTrigger },
+        );
+      case "schedule.remove":
+        return this.engine.removeSchedule(params as { sessionId: string; subagentId?: string; itemId: string });
+      case "schedule.move":
+        return this.engine.moveSchedule(
           params as { sessionId: string; subagentId?: string; itemId: string; index: number },
         );
-      case "queue.resume":
-        return this.engine.resumeQueue(params.sessionId as string, params.subagentId as string | undefined);
+      case "schedule.sendNow":
+        return this.engine.sendScheduleNow(params as { sessionId: string; subagentId?: string; itemId: string });
+      case "schedule.resume":
+        return this.engine.resumeSchedule(params.sessionId as string, params.subagentId as string | undefined);
 
       // --- Sessions -----------------------------------------------------------
       case "session.create":

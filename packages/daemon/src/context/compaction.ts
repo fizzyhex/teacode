@@ -21,7 +21,8 @@ export interface CompactionPlan {
 
 export function estimateEntryTokens(entry: SessionLogEntry): number {
   let chars = 0;
-  if (entry.type === "user") chars = entry.text.length;
+  if (entry.type === "user") chars = entry.delivery === "unread" ? 0 : entry.text.length;
+  else if (entry.type === "message_state" && entry.change === "read") chars = entry.agentText.length;
   else if (entry.type === "note") chars = entry.note.length;
   else if (entry.type === "assistant") {
     chars =
