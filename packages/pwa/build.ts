@@ -73,9 +73,9 @@ export async function buildPwa(): Promise<string> {
   }
 
   const manifest = {
-    name: "TeaCode",
-    short_name: "TeaCode",
-    description: "TeaCode remote and guest client",
+    name: "teacode",
+    short_name: "teacode",
+    description: "teacode remote and guest client",
     start_url: "/",
     scope: "/",
     display: "standalone",
@@ -103,8 +103,8 @@ export async function buildPwa(): Promise<string> {
     <meta name="theme-color" content="#050505" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-    <meta name="apple-mobile-web-app-title" content="TeaCode" />
-    <title>TeaCode</title>
+    <meta name="apple-mobile-web-app-title" content="teacode" />
+    <title>teacode</title>
     <link rel="icon" type="image/png" sizes="32x32" href="/icons/icon-32.png" />
     <link rel="apple-touch-icon" sizes="256x256" href="/icons/icon-256.png" />
     <link rel="manifest" href="/manifest.webmanifest" />${cssLink}

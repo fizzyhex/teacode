@@ -28,7 +28,7 @@ use crate::browser::{build_raw_browser_webview, create_browser_pane_from_webview
 use crate::browser::create_browser_pane;
 use crate::browser::{capture_webview_png, encode_frames_to_video, BrowserIpcEvent, BrowserPane};
 use crate::highlight::{color_for_highlight, highlight_code, HighlightSpan};
-use crate::icons::{flipbook_book_icon, icon, Icon};
+use crate::icons::{broadcast_live_icon, flipbook_book_icon, icon, Icon};
 use crate::input::{
     active_macro_query, active_mention_query_for_models, active_slash_query, macro_ranges,
     media_token_ranges, mention_ranges, TextInput, TextInputEvent,
@@ -7153,12 +7153,11 @@ impl TeaCodeApp {
                                         .items_center()
                                         .gap(px(4.0))
                                         .text_color(tint(colors::ACCENT_AMBER(), 0.9))
-                                        .child(
-                                            div()
-                                                .size(px(5.0))
-                                                .rounded_full()
-                                                .bg(colors::ACCENT_AMBER()),
-                                        )
+                                        .child(icon(
+                                            Icon::EnvelopeSimple,
+                                            11.5,
+                                            tint(colors::ACCENT_AMBER(), 0.9),
+                                        ))
                                         .child("Unread"),
                                 )
                             })

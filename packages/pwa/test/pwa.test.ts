@@ -46,7 +46,7 @@ describe("buildPwa", () => {
 
     // Verify manifest
     const manifest = JSON.parse(await readFile(path.join(distDir, "manifest.webmanifest"), "utf8"));
-    expect(manifest.name).toBe("TeaCode");
+    expect(manifest.name).toBe("teacode");
     expect(manifest.background_color).toBe("#050505");
     expect(Array.isArray(manifest.icons)).toBe(true);
     expect(manifest.icons.length).toBeGreaterThanOrEqual(3);

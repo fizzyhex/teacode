@@ -104,6 +104,29 @@ export function SessionView() {
               <Icon name="arrow-left" />
             </button>
           )}
+          <span
+            class={isOwner.value ? "cup-wrap mobile-only" : "cup-wrap"}
+            title={
+              status === "connected"
+                ? "Connected"
+                : status === "reconnecting"
+                  ? "Reconnecting…"
+                  : status === "connecting"
+                    ? "Connecting…"
+                    : "Offline"
+            }
+            aria-label={
+              status === "connected"
+                ? "Connected"
+                : status === "reconnecting"
+                  ? "Reconnecting"
+                  : status === "connecting"
+                    ? "Connecting"
+                    : "Offline"
+            }
+          >
+            <Icon name="teacup-fill" class={`brand-mark cup-status cup-${status}`} />
+          </span>
           <div class="session-title-wrap">
             <h1 class="session-title">{session.title || "Untitled session"}</h1>
             {!isOwner.value && lvl && (
@@ -114,8 +137,12 @@ export function SessionView() {
 
         <div class="header-actions">
           {status !== "connected" && (
-            <span class="chip chip-amber">
-              {status === "reconnecting" ? "Reconnecting…" : "Offline"}
+            <span class="conn-label">
+              {status === "reconnecting"
+                ? "Reconnecting…"
+                : status === "connecting"
+                  ? "Connecting…"
+                  : "Offline"}
             </span>
           )}
           <NotificationButton />
@@ -147,7 +174,9 @@ export function SessionView() {
                 activeSubagentId.value = sub.id;
               }}
             >
-              <span class={`sub-dot sub-dot-${sub.status}`} aria-hidden="true" />
+              {sub.status === "running" && <span class="pulse-dot" aria-hidden="true" />}
+              {sub.status === "failed" && <Icon name="warning" class="icon-xs sub-icon-failed" />}
+              {sub.status === "stopped" && <Icon name="pause" class="icon-xs sub-icon-stopped" />}
               <span>{sub.title || sub.displayName || sub.model}</span>
             </button>
           ))}

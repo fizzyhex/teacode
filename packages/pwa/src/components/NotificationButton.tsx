@@ -33,15 +33,14 @@ export function NotificationButton() {
         title={label}
         aria-label={label}
       >
-        <Icon name="bell" />
-        {state === "enabled" && <span class="notif-dot" aria-hidden="true" />}
+        <Icon name={state === "enabled" ? "bell-ringing" : "bell"} />
       </button>
 
       {iosTipOpen && (
         <div class="popover notif-popover" role="dialog" aria-label="iOS notifications">
           <div class="popover-title">Notifications on iOS</div>
           <p class="popover-copy">
-            Add TeaCode to your Home Screen using the Share menu, then open it from there to turn
+            Add teacode to your Home Screen using the Share menu, then open it from there to turn
             on notifications.
           </p>
           <button type="button" class="btn btn-secondary btn-sm" onClick={() => setIosTipOpen(false)}>

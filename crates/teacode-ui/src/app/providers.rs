@@ -734,7 +734,7 @@ impl TeaCodeApp {
                                                 .into_any_element(),
                                         })
                                         .when(ready, |d| d.child(icon(Icon::Check, 13.0, colors::ACCENT_GREEN())))
-                                        .when(checking, |d| d.child(pulse_dot(SharedString::from(format!("prov-chk-{id}")), brand))),
+                                        .when(checking, |d| d.child(icon(Icon::ArrowClockwise, 12.0, brand))),
                                 )
                                 .when_some(detail, |d, text| {
                                     d.child(

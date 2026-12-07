@@ -185,25 +185,23 @@ impl TeaCodeApp {
                         this.open_remote_sheet(focus, cx);
                     }
                 }))
-                .child(icon(
-                    Icon::Globe,
-                    15.0,
-                    if active || live {
-                        colors::TEXT_PRIMARY()
-                    } else {
-                        colors::TEXT_SECONDARY()
-                    },
-                ))
-                .when(live, |d| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .top(px(5.0))
-                            .right(px(5.0))
-                            .size(px(5.5))
-                            .rounded_full()
-                            .bg(colors::ACCENT_GREEN()),
+                .child(if live {
+                    broadcast_live_icon(
+                        "remote-live-waves",
+                        15.0,
+                        colors::ACCENT_LEAF(),
                     )
+                } else {
+                    icon(
+                        Icon::Broadcast,
+                        15.0,
+                        if active {
+                            colors::TEXT_PRIMARY()
+                        } else {
+                            colors::TEXT_SECONDARY()
+                        },
+                    )
+                    .into_any_element()
                 })
                 .into_any_element(),
         )
@@ -248,23 +246,14 @@ impl TeaCodeApp {
                 .child(icon(
                     Icon::Laptop,
                     15.0,
-                    if active || online > 0 {
+                    if online > 0 {
+                        colors::ACCENT_LEAF()
+                    } else if active {
                         colors::TEXT_PRIMARY()
                     } else {
                         colors::TEXT_SECONDARY()
                     },
                 ))
-                .when(online > 0, |d| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .top(px(5.0))
-                            .right(px(5.0))
-                            .size(px(5.5))
-                            .rounded_full()
-                            .bg(colors::ACCENT_GREEN()),
-                    )
-                })
                 .into_any_element(),
         )
     }

@@ -131,8 +131,11 @@ export function ScheduleModal({
               class={kind === "turnEnd" ? "trigger-opt trigger-opt-active" : "trigger-opt"}
               onClick={() => setKind("turnEnd")}
             >
-              <span class="trigger-opt-title">When this turn ends</span>
-              <span class="trigger-opt-desc">Waits in order until the agent finishes</span>
+              <Icon name="arrow-bend-down-right" class="trigger-opt-icon icon-sm" />
+              <span class="trigger-opt-copy">
+                <span class="trigger-opt-title">When this turn ends</span>
+                <span class="trigger-opt-desc">Waits in order until the agent finishes</span>
+              </span>
             </button>
 
             <button
@@ -140,8 +143,11 @@ export function ScheduleModal({
               class={kind === "delay" ? "trigger-opt trigger-opt-active" : "trigger-opt"}
               onClick={() => setKind("delay")}
             >
-              <span class="trigger-opt-title">After a delay</span>
-              <span class="trigger-opt-desc">Send after a set number of minutes</span>
+              <Icon name="timer" class="trigger-opt-icon icon-sm" />
+              <span class="trigger-opt-copy">
+                <span class="trigger-opt-title">After a delay</span>
+                <span class="trigger-opt-desc">Send after a set number of minutes</span>
+              </span>
             </button>
 
             <button
@@ -149,8 +155,11 @@ export function ScheduleModal({
               class={kind === "at" ? "trigger-opt trigger-opt-active" : "trigger-opt"}
               onClick={() => setKind("at")}
             >
-              <span class="trigger-opt-title">At a time</span>
-              <span class="trigger-opt-desc">Pick a specific date and time</span>
+              <Icon name="calendar-blank" class="trigger-opt-icon icon-sm" />
+              <span class="trigger-opt-copy">
+                <span class="trigger-opt-title">At a time</span>
+                <span class="trigger-opt-desc">Pick a specific date and time</span>
+              </span>
             </button>
 
             <button
@@ -158,8 +167,11 @@ export function ScheduleModal({
               class={kind === "usageReset" ? "trigger-opt trigger-opt-active" : "trigger-opt"}
               onClick={() => setKind("usageReset")}
             >
-              <span class="trigger-opt-title">When usage resets</span>
-              <span class="trigger-opt-desc">Send when the agent limit resets</span>
+              <Icon name="battery-charging" class="trigger-opt-icon icon-sm" />
+              <span class="trigger-opt-copy">
+                <span class="trigger-opt-title">When usage resets</span>
+                <span class="trigger-opt-desc">Send when the agent limit resets</span>
+              </span>
             </button>
           </div>
 

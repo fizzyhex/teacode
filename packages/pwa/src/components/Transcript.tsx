@@ -161,7 +161,12 @@ function UserMessageBubble({
                 {message.author.kind === "guest" ? " · Guest" : ""}
               </span>
             )}
-            {isUnread && <span class="unread-badge">Unread</span>}
+            {isUnread && (
+              <span class="unread-badge">
+                <Icon name="envelope-simple" class="icon-xs" />
+                <span>Unread</span>
+              </span>
+            )}
           </div>
         )}
 
