@@ -4179,11 +4179,15 @@ button.tc-chip:active {
   box-shadow: 0 0 0 1.5px var(--row-bg);
 }
 
+/* Sits inside its own row (over the cwd line, growing up from the row's bottom edge) so
+   it never covers a neighbouring row's title. */
 .session-status-popover {
   position: absolute;
-  right: 10px;
-  bottom: calc(100% - 4px);
-  max-width: calc(100% - 20px);
+  right: 8px;
+  bottom: 6px;
+  max-width: calc(100% - 16px);
+  max-height: calc(100% - 12px);
+  overflow: hidden;
   padding: 5px 9px;
   border-radius: var(--radius-xs);
   background: var(--bg-popover);
