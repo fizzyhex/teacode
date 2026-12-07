@@ -627,11 +627,50 @@ impl TeaCodeApp {
                     .px(px(10.0))
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .text_size(px(12.5))
-                    .text_color(fg)
-                    .child(icon(Icon::Plus, 13.0, fg))
-                    .child("New session"),
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .text_size(px(12.5))
+                            .text_color(fg)
+                            .child(icon(Icon::Plus, 13.0, fg))
+                            .child("New session"),
+                    )
+                    .when(!self.linked_peers().is_empty(), |d| {
+                        d.child(
+                            div()
+                                .id("new-session-run-on")
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(scale::RADIUS_SM))
+                                .bg(colors::BG_ELEVATED())
+                                .border_1()
+                                .border_color(colors::BORDER_SUBTLE())
+                                .hover(|s| {
+                                    s.bg(colors::BG_ACTIVE())
+                                        .border_color(colors::BORDER_STRONG())
+                                        .text_color(colors::TEXT_PRIMARY())
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .text_size(px(10.5))
+                                .text_color(colors::TEXT_SECONDARY())
+                                .tooltip(tooltip("Choose device & folder", None))
+                                .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(|this, _ev, window, cx| {
+                                    cx.stop_propagation();
+                                    this.open_run_on_picker(None, window, cx);
+                                }))
+                                .child(icon(Icon::Link, 10.0, colors::ACCENT_LEAF()))
+                                .child("Run on…"),
+                        )
+                    }),
             )
             .into_any_element()
     }

@@ -205,7 +205,14 @@ impl TeaCodeApp {
     }
 
     /// The model rows the picker and mention matching use, after an update.
-    pub(super) fn apply_models(&mut self, models: Vec<ModelInfo>, cx: &mut Context<Self>) {
+    pub(super) fn apply_models(&mut self, mut models: Vec<ModelInfo>, cx: &mut Context<Self>) {
+        if super::mesh_demo::is_demo_mesh() {
+            for rm in super::mesh_demo::demo_remote_models() {
+                if !models.iter().any(|m| m.provider == rm.provider && m.id == rm.id) {
+                    models.push(rm);
+                }
+            }
+        }
         let mut limits: Vec<UsageLimit> = Vec::new();
         for l in models.iter().filter_map(|m| m.usage_limits.as_ref()).flatten() {
             if !limits.iter().any(|x| x.label == l.label) {
@@ -224,10 +231,15 @@ impl TeaCodeApp {
     // ---- Logos -------------------------------------------------------------
 
     fn logo_key(&self, provider: &str) -> Option<String> {
-        if let Some(p) = self.provider_info(provider) {
+        let effective = if let Some(rest) = provider.strip_prefix("remote:") {
+            rest.split_once(':').map(|(_, p)| p).unwrap_or(provider)
+        } else {
+            provider
+        };
+        if let Some(p) = self.provider_info(effective) {
             return Some(p.logo.clone());
         }
-        fallback_logo_key(provider).map(str::to_string)
+        fallback_logo_key(effective).map(str::to_string)
     }
 
     fn logo_image(&self, key: &str) -> Option<Arc<RenderImage>> {

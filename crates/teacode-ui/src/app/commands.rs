@@ -1,4 +1,4 @@
-//! Client-side slash commands (`/ts-serve`, `/ts-share`, `/devices`, `/approvals`, `/schedule`)
+//! Client-side slash commands (`/ts-serve`, `/ts-share`, `/devices`, `/mcp`, `/approvals`, `/schedule`)
 //! and the command picker popover anchored to the composer.
 
 use super::*;
@@ -10,6 +10,7 @@ pub(super) enum SlashCommandAction {
     TsServe,
     TsShare,
     Devices,
+    Mcp,
     Approvals,
     Schedule,
 }
@@ -40,10 +41,17 @@ pub(super) const SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "devices",
-        description: "Manage paired devices",
+        description: "Manage mesh and paired devices",
         icon: Icon::Laptop,
         owner_only: true,
         action: SlashCommandAction::Devices,
+    },
+    SlashCommand {
+        name: "mcp",
+        description: "Toggle MCP servers across devices",
+        icon: Icon::Stack,
+        owner_only: true,
+        action: SlashCommandAction::Mcp,
     },
     SlashCommand {
         name: "approvals",
@@ -176,6 +184,9 @@ impl TeaCodeApp {
             }
             SlashCommandAction::Devices => {
                 self.open_devices_sheet(cx);
+            }
+            SlashCommandAction::Mcp => {
+                self.open_mcp_sheet(cx);
             }
             SlashCommandAction::Approvals => {
                 let next = !self.approvals_enabled;
@@ -341,7 +352,7 @@ mod tests {
     fn owner_sees_all_commands_and_guest_sees_only_non_owner() {
         let owner_all = filter_slash_commands("", true, true);
         let names: Vec<&str> = owner_all.iter().map(|c| c.name).collect();
-        assert_eq!(names, vec!["ts-serve", "ts-share", "devices", "approvals", "schedule"]);
+        assert_eq!(names, vec!["ts-serve", "ts-share", "devices", "mcp", "approvals", "schedule"]);
 
         let guest_chat = filter_slash_commands("", false, true);
         let guest_names: Vec<&str> = guest_chat.iter().map(|c| c.name).collect();
@@ -373,8 +384,14 @@ mod tests {
         assert_eq!(names, vec!["ts-serve", "ts-share", "approvals"]);
 
         let dev = filter_slash_commands("dev", true, true);
-        assert_eq!(dev.len(), 1);
+        assert_eq!(dev.len(), 2);
         assert_eq!(dev[0].action, SlashCommandAction::Devices);
+        assert_eq!(dev[1].action, SlashCommandAction::Mcp);
+
+        let mcp = filter_slash_commands("mcp", true, true);
+        assert_eq!(mcp.len(), 1);
+        assert_eq!(mcp[0].action, SlashCommandAction::Mcp);
+        assert!(mcp[0].owner_only);
 
         assert!(filter_slash_commands("foo", true, true).is_empty());
     }
