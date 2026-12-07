@@ -3539,20 +3539,13 @@ button.tc-chip:active {
   display: flex;
   align-items: center;
   gap: 7px;
-  padding: 10px 8px 4px;
+  /* The group's logo centred over its rows' larger logos. */
+  padding: 10px 8px 4px 12px;
 }
 
 .model-group-header .model-group-title {
   padding: 0;
   color: color-mix(in srgb, var(--provider-brand, var(--text-muted)) 55%, var(--text-secondary));
-}
-
-.model-group-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  flex-shrink: 0;
-  background: var(--provider-brand, var(--text-muted));
 }
 
 .model-row-meta {
