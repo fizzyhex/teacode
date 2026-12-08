@@ -10,6 +10,8 @@ import { SessionEngine } from "../engine/session-engine.ts";
 import { DaemonRpcServer } from "../server/rpc-server.ts";
 import { askReadyNote, claudeAnswers, formatAskResult } from "../engine/asks.ts";
 import { rpcErrorCode, sleep, TestClient } from "./support/rpc-client.ts";
+import { ASK_HELP, STATIC_SYSTEM_PROMPT } from "../context/system-prompt.ts";
+import { NATIVE_AGENT_INSTRUCTIONS } from "../models/native/common.ts";
 
 setDefaultTimeout(30_000);
 
@@ -122,6 +124,22 @@ afterEach(async () => {
   if (server) await server.stop();
   await engine?.shutdown();
   await rm(root, { recursive: true, force: true }).catch(() => {});
+});
+
+describe("tc ask: how it is taught", () => {
+  test("blocking is the plain default; the flag is only the exception", () => {
+    const [usage] = ASK_HELP.split("\n");
+    expect(usage).toStartWith("Usage: tc ask '<json>'");
+    expect(usage).not.toContain("--needed-to-continue");
+    const flagAt = ASK_HELP.indexOf("--needed-to-continue=false");
+    expect(flagAt).toBeGreaterThan(ASK_HELP.indexOf("wait for the answers"));
+    expect(ASK_HELP).toContain("Only when you have other work to do meanwhile and don't need the answers yet");
+    // The prompts that list tc show it without the flag.
+    for (const doc of [STATIC_SYSTEM_PROMPT, NATIVE_AGENT_INSTRUCTIONS]) {
+      expect(doc).toContain("`tc ask '<json>'`");
+      expect(doc).not.toContain("--needed-to-continue");
+    }
+  });
 });
 
 describe("tc ask: validation", () => {

@@ -11,7 +11,7 @@ You have \`bash\`. Inside \`bash\`, the \`teacode\` CLI (short alias \`tc\`) pro
 - \`tc edit <path>\`: make precise file edits (stdin \`<<<OLD\` / \`===\` / \`>>>NEW\` blocks, \`--old\`/\`--new\`, or \`--json\`)
 - \`tc write <path>\`: create or overwrite a file (stdin or \`-c\`)
 - \`tc user_send [message]\`: send a markdown message to the user (also accepts stdin)
-- \`tc ask '<json>' [--needed-to-continue=false]\`: ask the user 1-4 multiple-choice questions in a card (\`tc ask --help\`)
+- \`tc ask '<json>'\`: ask the user 1-4 multiple-choice questions in a card and wait for the answers (\`tc ask --help\`)
 - \`tc notify [message]\`: wake the agent with a message (useful from background jobs/scripts)
 - \`tc delegate [--type <default|researcher>] [--model <id>] [--effort <level>] [--title <title>] [prompt]\`: spawn a subagent in a tab (use \`--type researcher\` for web research; defaults to parent model and medium effort)
 - \`tc browser <subcommand> [args...]\`: open and control interactive browser tabs (\`tc browser --help\` for subcommands)
@@ -422,18 +422,19 @@ export const WAIT_HELP = `Usage: tc wait <sh-id> [--timeout <seconds>]
 Wait for a background shell (\`sh-…\`) to finish and print its result, as if it had run in the foreground.
 --timeout: give up after this many seconds (it keeps running). Default: wait however long it takes.`;
 
-export const ASK_HELP =`Usage: tc ask ['<json>' | --file <path>] [--needed-to-continue=false]   (JSON from stdin when neither is given)
+export const ASK_HELP =`Usage: tc ask '<json>'            (or --file <path>, or the JSON on stdin)
        tc ask --wait <id> | --status <id>
-Ask the user 1-4 multiple-choice questions in a card. They can always answer "Other" with their own text, add notes, or dismiss.
+Ask the user 1-4 multiple-choice questions in a card, wait for the answers, and print each answer keyed by question text.
+The shell waits however long the user takes: this is the normal way to ask. They can always answer "Other" with their own text, add notes, or dismiss.
 {"questions":[{"question":"Which database should we use?","header":"Database","multiSelect":false,"options":[
   {"label":"Postgres (Recommended)","description":"Relational, scales well","preview":"optional: code, mockup or diagram"},
   {"label":"SQLite","description":"One file, no server"}]}]}
 - header: 12 chars max. options: 2-4, each a label and a description. "Other" is added for you.
 - Put the recommended option first, with "(Recommended)" in its label.
 - preview (optional, monospace/markdown) shows beside the options: use it to compare mockups, snippets or layouts.
-Blocks until answered and prints each answer keyed by question text (the shell waits for the answer however long it takes).
---needed-to-continue=false: you can keep working without the answers. Returns at once with the id; a note arrives when they're answered.
-  If you later need them before you can continue, run \`tc ask --wait <id>\`.`;
+- Put every question you need answered now in the same card.
+Only when you have other work to do meanwhile and don't need the answers yet, add --needed-to-continue=false:
+  it returns at once with the id, and a note arrives when they're answered.`;
 
 export const PS_HELP = `Usage: tc ps
 List your running shells (\`sh-…\`): id, title, how long each has run, and its command.`;

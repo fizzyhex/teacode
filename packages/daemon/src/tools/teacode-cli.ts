@@ -49,8 +49,8 @@ Tools:
       Create or overwrite a file (auto-creates parent dirs). Reads stdin if -c omitted.
   user_send [message]
       Send a markdown message to the user (accepts positional text or stdin).
-  ask ['<json>'] [--needed-to-continue=false] | --wait <id> | --status <id>
-      Ask the user 1-4 multiple-choice questions in a card (tc ask --help).
+  ask ['<json>'] | --wait <id> | --status <id>
+      Ask the user 1-4 multiple-choice questions in a card and wait for the answers (tc ask --help).
   notify [message]
       Trigger/wake the agent with a message (accepts positional text or stdin).
   wait <sh-id> [--timeout <seconds>]
