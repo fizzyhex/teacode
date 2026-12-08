@@ -409,7 +409,7 @@ Control native interactive Browser tabs (all subcommands accept \`-t|--tab <tab_
   snapshot [--selector <css>] [-t <tab_id>]
       Outline the page as text (roles, names, values, states), each element with a ref such as [e12] for input and move. Refs last until the page navigates.
   exec [code] [--timeout <s>] [-t <tab_id>]
-      Run JavaScript in the page (stdin if code omitted); prints console output and the return value (Promises are awaited). Stopped after 10 s (--timeout up to 60). Use it for quick reads and single actions; for a sequence of moves call input once per step. \`exec --stop\` stops timers an earlier exec left running.
+      Run JavaScript in the page (stdin if code omitted), as the DevTools console does; prints console output and the last statement's value (top-level await works). Stopped after 10 s (--timeout up to 60). Use it for quick reads and single actions; for a sequence of moves call input once per step. \`exec --stop\` stops timers an earlier exec left running.
   move <x> <y> | move --ref <eN> | move --selector <css> [-t <tab_id>]
       Move the agent's cursor (a real mouse move) to a viewport point or an element's center.
   input [options] [-t <tab_id>]

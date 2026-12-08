@@ -55,7 +55,10 @@ impl TeaCodeApp {
     /// from now (`sync_browser_visibility` shows it off screen meanwhile).
     pub(super) fn keep_agent_tab_live(&mut self, idx: usize, cx: &mut Context<Self>) {
         let b = &mut self.browsers[idx];
-        b.live_until = Some(Instant::now() + AGENT_LIVE_FOR);
+        let until = Instant::now() + AGENT_LIVE_FOR;
+        b.live_until = Some(until);
+        // Page dialogs are answered for the agent as long (browser_agent.rs).
+        b.agent.borrow().agent_until.set(Some(until));
         // Replacing the task cancels the previous one.
         b.live_timer = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(AGENT_LIVE_FOR + Duration::from_millis(250)).await;
@@ -88,7 +91,8 @@ impl TeaCodeApp {
             let state = self.browsers[idx].agent.clone();
             let actions = actions.clone();
             self.run_native_browser_input(idx, request_id, true, cx, async move |wv, cx| {
-                agent::ensure_focus_emulation(wv, &state, cx).await;
+                agent::ensure_agent_setup(wv, &state, cx).await;
+                let _ = agent::take_dialog_notes(&state);
                 let mut before = agent::probe(wv, cx).await;
                 let mut notes = Vec::new();
                 if agent::keys_before_click(&actions) {
@@ -114,6 +118,7 @@ impl TeaCodeApp {
                 }
                 pointer.set(p);
                 let (after, changing) = agent::settle(wv, cx).await;
+                notes.extend(agent::take_dialog_notes(&state));
                 agent::note_frame_focus(&state, agent::has_click(&actions), after.as_ref());
                 let digest = agent::digest(before.as_ref(), after.as_ref(), changing, &notes);
                 Ok(json!({ "output": format!("{}\n{digest}", input_summary(count, p)) }))
@@ -146,7 +151,8 @@ impl TeaCodeApp {
             let selector = params.get("selector").and_then(|v| v.as_str()).map(str::to_string);
             let ref_name = params.get("ref").and_then(|v| v.as_str()).map(str::to_string);
             self.run_native_browser_input(idx, request_id, true, cx, async move |wv, cx| {
-                agent::ensure_focus_emulation(wv, &state, cx).await;
+                agent::ensure_agent_setup(wv, &state, cx).await;
+                let _ = agent::take_dialog_notes(&state);
                 let before = agent::probe(wv, cx).await;
                 let mut notes = Vec::new();
                 let mut selector = selector;
@@ -159,6 +165,7 @@ impl TeaCodeApp {
                 let p = crate::browser_input::move_pointer(wv, pointer.get(), x, y, selector.as_deref(), cx).await?;
                 pointer.set(p);
                 let (after, changing) = agent::settle(wv, cx).await;
+                notes.extend(agent::take_dialog_notes(&state));
                 let digest = agent::digest(before.as_ref(), after.as_ref(), changing, &notes);
                 Ok(json!({ "x": p.x, "y": p.y, "output": format!("Moved agent cursor to ({:.0}, {:.0})\n{digest}", p.x, p.y) }))
             });
