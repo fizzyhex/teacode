@@ -28,7 +28,15 @@ export interface DaemonSettings {
   nicknames: Record<string, string>;
   /** Phone notifications wait until this machine has had no input for this many minutes. */
   pushIdleMinutes: number;
+  /**
+   * Where a new session without a folder gets its own (`<sessionsRoot>/<name>`, made at the
+   * first message). `~` starts at the home folder. Edit settings.json to change it.
+   */
+  sessionsRoot: string;
 }
+
+/** The sessions root when settings.json has none (kept here so settings has no dependency on session folders). */
+const DEFAULT_SESSIONS_ROOT = "~/teacode";
 
 export function settingsPath(home: string): string {
   return join(home, "settings.json");
@@ -91,6 +99,7 @@ export function readSettings(home: string): DaemonSettings {
     endpoints: parseEndpoints(raw.endpoints),
     nicknames: parseNicknames(raw.nicknames),
     pushIdleMinutes: cleanIdleMinutes(raw.pushIdleMinutes),
+    sessionsRoot: typeof raw.sessionsRoot === "string" && raw.sessionsRoot.trim() ? raw.sessionsRoot.trim() : DEFAULT_SESSIONS_ROOT,
   };
 }
 

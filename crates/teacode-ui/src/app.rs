@@ -46,7 +46,7 @@ use crate::protocol::{
     AuthorKind, BrowserTabInfo, CacheStats, ChatSection, DaemonEvent, GitStatus,
     LicensingPreference, MacroInfo,
     MediaAttachment, MediaKind, Mention, ModelInfo, Principal, ReasoningLevel, ScheduleTrigger,
-    ScheduledMessage, SessionDetail, SessionSummary, SubagentDetail, ToolRunInfo, ToolRunStatus,
+    ScheduledMessage, session_folder, SessionDetail, SessionSummary, SubagentDetail, ToolRunInfo, ToolRunStatus,
     TurnInfo,
     UsageLimit, UserMessage,
 };
@@ -65,7 +65,7 @@ use crate::theme::{
     scale, sent_bubble_bg, sent_bubble_border, shimmer_text, sidebar_grain, tint, BackdropGrid, GridLight, PointerGlow, MONO_FONT,
 };
 use crate::util::{
-    clock_utc, complete_directories, cwd_folder_label, elapsed_secs_since_rfc3339,
+    clock_utc, complete_directories, cwd_folder_label, elapsed_secs_since_rfc3339, pending_folder_label,
     ensure_trailing_sep, format_tokens, format_turn_subtext, is_existing_dir, normalize_cwd_key,
     parse_rfc3339, relative_time, search_picker_entries, strip_ansi, unique_aliases, CwdHistory,
     agent_group_key, base_provider, group_agent_entries, PickerEntry, PickerRowKind,
@@ -985,6 +985,9 @@ pub struct TeaCodeApp {
     cwd_picker: Option<CwdPicker>,
     cwd_history: CwdHistory,
     active_cwd: Option<String>,
+    /// A new session's default folder (`~/teacode/<name>`), shown until the first message
+    /// makes it; `None` once the session has a folder or the user chose home.
+    pending_cwd: Option<String>,
     /// Repo status of `active_cwd` (branch switcher); `None` until the daemon answers.
     git_status: Option<GitStatus>,
     /// Normalized cwd of the last `git.status` request, to skip repeats.
@@ -1376,6 +1379,7 @@ impl TeaCodeApp {
             cwd_picker: None,
             cwd_history: CwdHistory::load(),
             active_cwd: None,
+            pending_cwd: None,
             git_status: None,
             git_status_key: None,
             git_input,
@@ -2232,7 +2236,7 @@ impl TeaCodeApp {
                             }
                             if self.is_active(&id) {
                                 self.last_cache_stats = detail.cache_stats.clone();
-                                self.sync_cwd_from_session(detail.cwd.as_deref(), cx);
+                                self.sync_cwd_from_session(detail.cwd.as_deref(), detail.pending_cwd.as_deref(), cx);
                                 self.chat_scroll.scroll_to_bottom();
                             }
                             details_mut!(self).insert(id.clone(), detail);
@@ -2469,9 +2473,12 @@ impl TeaCodeApp {
                 let is_active = self.is_active(&session.id);
                 self.session_status.on_session_updated(&session, was_working, is_active);
                 let updated_cwd = session.cwd.clone();
+                let updated_pending = session.pending_cwd.clone();
                 if let Some(detail) = details_mut!(self).get_mut(&session.id) {
                     detail.title = session.title;
                     detail.cwd = session.cwd;
+                    detail.pending_cwd = session.pending_cwd;
+                    detail.cwd_auto = session.cwd_auto;
                     detail.pinned_sections = session.pinned_sections;
                     detail.active_agents = session.active_agents;
                     detail.running_tools = session.running_tools;
@@ -2479,7 +2486,7 @@ impl TeaCodeApp {
                     detail.active_turn = session.active_turn;
                 }
                 if is_active {
-                    self.sync_cwd_from_session(updated_cwd.as_deref(), cx);
+                    self.sync_cwd_from_session(updated_cwd.as_deref(), updated_pending.as_deref(), cx);
                 }
             }
             DaemonEvent::UserMessage { session_id, message, subagent_id } => {
@@ -3031,12 +3038,17 @@ impl TeaCodeApp {
         self.selection.borrow_mut().clear();
         if let Some(detail) = self.session_details.get(&id).cloned() {
             self.last_cache_stats = detail.cache_stats.clone();
-            self.sync_cwd_from_session(detail.cwd.as_deref(), cx);
+            self.sync_cwd_from_session(detail.cwd.as_deref(), detail.pending_cwd.as_deref(), cx);
             self.sync_session_docs(&id, cx);
         } else {
             self.last_cache_stats = None;
-            let summary_cwd = self.sessions.iter().find(|s| s.id == id).and_then(|s| s.cwd.clone());
-            self.sync_cwd_from_session(summary_cwd.as_deref(), cx);
+            let (summary_cwd, summary_pending) = self
+                .sessions
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| (s.cwd.clone(), s.pending_cwd.clone()))
+                .unwrap_or_default();
+            self.sync_cwd_from_session(summary_cwd.as_deref(), summary_pending.as_deref(), cx);
         }
         self.client.call("session.get", "session.get", json!({ "id": id }));
         self.request_context_usage(&id);
@@ -3059,8 +3071,14 @@ impl TeaCodeApp {
     }
 
     fn create_session(&mut self, _cx: &mut Context<Self>) {
+        // A new session carries on in the folder in use, unless that is only the default one
+        // teacode made for this session: the new one gets a default folder of its own.
+        let default_folder = self
+            .active_session_id
+            .as_ref()
+            .is_some_and(|id| self.sessions.iter().any(|s| s.id == *id && s.cwd_auto));
         let params = match &self.active_cwd {
-            Some(cwd) if !cwd.is_empty() => json!({ "cwd": cwd }),
+            Some(cwd) if !cwd.is_empty() && !default_folder => json!({ "cwd": cwd }),
             _ => json!({}),
         };
         self.client.call("session.create", "session.create", params);
@@ -4228,14 +4246,18 @@ impl TeaCodeApp {
     // Working directory picker
     // -----------------------------------------------------------------------
 
-    fn sync_cwd_from_session(&mut self, cwd: Option<&str>, cx: &mut Context<Self>) {
-        let next = cwd
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && s != "~");
+    fn sync_cwd_from_session(&mut self, cwd: Option<&str>, pending: Option<&str>, cx: &mut Context<Self>) {
+        let next = session_folder(cwd).map(str::to_string);
         if let Some(ref p) = next {
             self.cwd_history.record(p);
         }
         self.active_cwd = next.clone();
+        // Only while the session has no folder yet.
+        self.pending_cwd = if next.is_none() && cwd.map(str::trim) != Some("~") {
+            pending.map(str::trim).filter(|p| !p.is_empty()).map(str::to_string)
+        } else {
+            None
+        };
         self.refresh_git_status(false);
         if self.cwd_picker.is_none() {
             let val = next.as_deref().unwrap_or("");
@@ -4250,6 +4272,8 @@ impl TeaCodeApp {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty() && s != "~");
         self.active_cwd = next.clone();
+        // A folder picked, or home chosen: either way the default folder isn't coming.
+        self.pending_cwd = None;
         let val = next.as_deref().unwrap_or("");
         self.cwd_input.update(cx, |i, cx| i.set_value(val, cx));
         if let Some(ref p) = next {
@@ -4257,11 +4281,17 @@ impl TeaCodeApp {
             self.cwd_history.save();
         }
         if let Some(sid) = self.active_session_id.clone() {
+            // The daemon keeps "home" as `~`, apart from a session that has no folder yet.
+            let kept = Some(next.clone().unwrap_or_else(|| "~".to_string()));
             if let Some(detail) = details_mut!(self).get_mut(&sid) {
-                detail.cwd = next.clone();
+                detail.cwd = kept.clone();
+                detail.pending_cwd = None;
+                detail.cwd_auto = false;
             }
             if let Some(summary) = self.sessions.iter_mut().find(|s| s.id == sid) {
-                summary.cwd = next.clone();
+                summary.cwd = kept;
+                summary.pending_cwd = None;
+                summary.cwd_auto = false;
             }
             self.client.call(
                 "session.setCwd",
@@ -4321,7 +4351,7 @@ impl TeaCodeApp {
         let session_cwds: Vec<String> = self
             .sessions
             .iter()
-            .filter_map(|s| s.cwd.clone())
+            .filter_map(|s| s.folder().map(String::from))
             .collect();
 
         let recent = self.cwd_history.suggestions(&session_cwds, &query);
@@ -6284,8 +6314,8 @@ impl TeaCodeApp {
         let cwd = self
             .session_details
             .get(session_id)
-            .and_then(|d| d.cwd.as_deref())
-            .or_else(|| self.active_detail().and_then(|d| d.cwd.as_deref()));
+            .and_then(|d| d.folder())
+            .or_else(|| self.active_detail().and_then(|d| d.folder()));
 
         // Pre-collect explicit `![alt](src)` image paths so we never duplicate them
         // when the same file is also linked inline in a text block.
@@ -6657,8 +6687,8 @@ impl TeaCodeApp {
         let cwd = self
             .session_details
             .get(session_id)
-            .and_then(|d| d.cwd.as_deref())
-            .or_else(|| self.active_detail().and_then(|d| d.cwd.as_deref()));
+            .and_then(|d| d.folder())
+            .or_else(|| self.active_detail().and_then(|d| d.folder()));
 
         let Some(visual) = resolve_visual_spec(spec_raw, |rel| {
             resolve_markdown_media_path_for_section(rel, cwd, Some(section_path))
@@ -7285,8 +7315,8 @@ impl TeaCodeApp {
         let cwd = self
             .session_details
             .get(session_id)
-            .and_then(|d| d.cwd.as_deref())
-            .or_else(|| self.active_detail().and_then(|d| d.cwd.as_deref()));
+            .and_then(|d| d.folder())
+            .or_else(|| self.active_detail().and_then(|d| d.folder()));
         let target = file_chips::image_src_target(src);
         let look = target.as_ref().map(|t| file_chips::look_up_file(&t.path, cwd, Some(section_path)));
         let card_name = || {
@@ -7898,7 +7928,7 @@ impl TeaCodeApp {
         // through when the file is gone.
         let file_labels: Vec<String> =
             if md.is_some() { Vec::new() } else { msg.files.iter().map(|f| f.label.clone()).collect() };
-        let cwd = self.active_detail().and_then(|d| d.cwd.as_deref());
+        let cwd = self.active_detail().and_then(|d| d.folder());
         // Model handles read as their pills' labels.
         let shown = self.message_display(&msg.text);
         let src = shown.text.as_str();
@@ -8934,7 +8964,7 @@ impl TeaCodeApp {
                 .filter(|s| !s.trim().is_empty())
         };
 
-        let session_cwd = self.sessions.iter().find(|s| s.id == session_id).and_then(|s| s.cwd.clone());
+        let session_cwd = self.sessions.iter().find(|s| s.id == session_id).and_then(|s| s.folder().map(String::from));
         let show_cmd = t
             .path
             .as_deref()
@@ -9712,7 +9742,13 @@ impl TeaCodeApp {
                         } else {
                             self.render_session_status(s, status, RowBg::new(is_active, group_name.clone()), cx)
                         };
-                        let folder = s.cwd.as_deref().filter(|c| !c.trim().is_empty()).map(cwd_folder_label);
+                        let folder = match (s.folder(), s.pending_cwd.as_deref()) {
+                            (Some(c), _) => Some(cwd_folder_label(c)),
+                            (None, Some(p)) => Some(pending_folder_label(p)),
+                            // The home folder, chosen.
+                            (None, None) if s.cwd.as_deref().map(str::trim) == Some("~") => Some("~".to_string()),
+                            _ => None,
+                        };
                         let enter = self.entrance(&format!("sess:{}", s.id), Duration::from_millis(420));
                         div()
                             .id(SharedString::from(format!("sess-{}", s.id)))
@@ -10657,6 +10693,7 @@ impl TeaCodeApp {
         let answering_mention = !self.leading_mentions_from_input(&canonical_draft).is_empty();
         let can_send = !draft.trim().is_empty() || !self.pending_attachments.is_empty();
         let active_cwd = self.active_cwd.clone();
+        let pending_cwd = self.pending_cwd.clone();
         let default_model = self.active_default_model_label();
         let target_model = self.target_model_for_composer(&canonical_draft);
         let setup_card = self.render_provider_setup_card(&canonical_draft, cx);
@@ -11090,15 +11127,20 @@ impl TeaCodeApp {
                                     .on_click(cx.listener(|this, _ev, window, cx| this.begin_mention(window, cx))),
                             )
                             .child({
-                                let has_cwd = active_cwd.is_some();
-                                let cwd_label = active_cwd
-                                    .as_deref()
-                                    .map(cwd_folder_label)
-                                    .unwrap_or_else(|| "~".to_string());
-                                let cwd_tooltip = match &active_cwd {
-                                    Some(full) => full.clone(),
-                                    None => "Working folder: home".to_string(),
+                                // A new session's default folder, not made until the first message.
+                                let pending = pending_cwd.clone();
+                                let has_cwd = active_cwd.is_some() || pending.is_some();
+                                let cwd_label = match (&pending, &active_cwd) {
+                                    (Some(p), _) => pending_folder_label(p),
+                                    (None, Some(c)) => cwd_folder_label(c),
+                                    (None, None) => "~".to_string(),
                                 };
+                                let cwd_tooltip = match (&pending, &active_cwd) {
+                                    (Some(p), _) => format!("Created when you send your first message ({p})"),
+                                    (None, Some(full)) => full.clone(),
+                                    (None, None) => "Working folder: home".to_string(),
+                                };
+                                let is_pending = pending.is_some();
                                 let picker_open = self.cwd_picker.is_some();
                                 div()
                                     .flex_shrink_0()
@@ -11126,7 +11168,8 @@ impl TeaCodeApp {
                                             .cursor_pointer()
                                             .hover(|s| s.text_color(colors::TEXT_PRIMARY()))
                                             .text_size(px(12.0))
-                                            .text_color(if has_cwd { colors::TEXT_PRIMARY() } else { colors::TEXT_SECONDARY() })
+                                            .text_color(if has_cwd && !is_pending { colors::TEXT_PRIMARY() } else { colors::TEXT_SECONDARY() })
+                                            .when(is_pending, |d| d.italic())
                                             .when(!picker_open, |d| d.tooltip(tooltip(cwd_tooltip, None)))
                                             .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
                                                 if this.cwd_picker.is_some() {
@@ -11142,7 +11185,7 @@ impl TeaCodeApp {
                                             .child(icon(
                                                 Icon::Folder,
                                                 scale::ICON,
-                                                if has_cwd { colors::ACCENT_BLUE() } else { colors::TEXT_SECONDARY() },
+                                                if has_cwd && !is_pending { colors::ACCENT_BLUE() } else { colors::TEXT_SECONDARY() },
                                             ))
                                             .child(div().min_w_0().truncate().child(cwd_label)),
                                     )
@@ -13193,7 +13236,7 @@ impl TeaCodeApp {
         }
         TimelineItem::sort(&mut timeline);
 
-        let session_cwd = detail.and_then(|d| d.cwd.as_deref());
+        let session_cwd = detail.and_then(|d| d.folder());
         let empty = timeline.is_empty() && streaming_sections.is_empty();
         let mut rows = vec![ConvRow::TopPad];
         if has_interrupted {

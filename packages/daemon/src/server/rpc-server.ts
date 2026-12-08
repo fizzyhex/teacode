@@ -1430,7 +1430,8 @@ export class DaemonRpcServer implements UiCommandRouter {
         return { ok: true };
       case "terminal.open": {
         const sessionId = params.sessionId as string;
-        const meta = await this.engine.store.loadMeta(sessionId);
+        // A terminal needs a real folder to start in, so it makes a new session's default one.
+        const meta = await this.engine.store.loadMeta(sessionId).then((m) => (m?.cwdPending && !params.cwd ? this.engine.ensureSessionFolder(sessionId) : m));
         const cwd = (params.cwd as string | undefined) || meta?.cwd;
         const opened = await this.engine.shells.openTerminal({
           sessionId,
@@ -1470,7 +1471,8 @@ export class DaemonRpcServer implements UiCommandRouter {
         return { ok: this.engine.shells.killProcess(params.terminalId as string) };
       case "terminal.run": {
         const sessionId = params.sessionId as string;
-        const meta = await this.engine.store.loadMeta(sessionId);
+        // A terminal needs a real folder to start in, so it makes a new session's default one.
+        const meta = await this.engine.store.loadMeta(sessionId).then((m) => (m?.cwdPending && !params.cwd ? this.engine.ensureSessionFolder(sessionId) : m));
         const cwd = (params.cwd as string | undefined) || meta?.cwd;
         return this.engine.shells.runCodeBlockInTerminal({
           sessionId,
@@ -1588,7 +1590,8 @@ export class DaemonRpcServer implements UiCommandRouter {
         const meta = await this.engine.store.loadMeta(params.sessionId as string);
         if (!meta) throw new Error("Session not found.");
         const cwd = meta.cwd?.trim();
-        if (!cwd) return { files: [] } satisfies FileSearchResult;
+        // `~` is the user's choice to work in home: as with none, nothing to offer (not a walk of home).
+        if (!cwd || cwd === "~") return { files: [] } satisfies FileSearchResult;
         const files = await this.fileSearch.search(
           resolveCwd(cwd),
           params.query as string,

@@ -31,6 +31,7 @@ import {
   toDisplayPath,
   type StoragePaths,
 } from "./paths.ts";
+import { defaultSessionsRoot, displayFolder, pendingFolderPath } from "./session-folder.ts";
 import { transcriptMessages } from "./user-messages.ts";
 import { keptOutput } from "../tools/kept-output.ts";
 import { compactionInfos, isContextBoundary } from "../context/active-context.ts";
@@ -214,7 +215,16 @@ export interface SessionMeta {
   userTitle?: boolean;
   /** Bumped by every rename, so a stale copy of the meta can't write an older title back. */
   titleRev?: number;
+  /** The working folder; `~` is the home folder, chosen by the user. Unset: see `cwdPending`. */
   cwd?: string;
+  /**
+   * A new session that hasn't got a folder yet: its default (`<sessionsRoot>/<id>`) is made on
+   * disk, and set as `cwd`, when the first message is sent. Only new sessions carry it; an
+   * older session without a `cwd` keeps working in the home folder.
+   */
+  cwdPending?: boolean;
+  /** The folder the daemon made for this session; removed with the session if it is still empty. */
+  autoCwd?: string;
   createdAt: string;
   updatedAt: string;
   pinnedSections: string[];
@@ -252,9 +262,12 @@ export interface SubagentMeta {
 export class SessionStore {
   readonly paths: StoragePaths;
   private readonly lastCheckboxWrites = new Map<string, string>();
+  /** Where a session's lazy folder goes (settings.json's `sessionsRoot` unless a test says otherwise). */
+  readonly sessionsRoot: () => string;
 
-  constructor(paths: StoragePaths = getDefaultStoragePaths()) {
+  constructor(paths: StoragePaths = getDefaultStoragePaths(), opts: { sessionsRoot?: () => string } = {}) {
     this.paths = paths;
+    this.sessionsRoot = opts.sessionsRoot ?? defaultSessionsRoot;
   }
 
   private pathKey(filePath: string): string {
@@ -378,6 +391,8 @@ export class SessionStore {
       id,
       title: opts.title?.trim() || "New Session",
       cwd: opts.cwd,
+      // No folder given: it gets its default one, made at the first message.
+      ...(opts.cwd?.trim() ? {} : { cwd: undefined, cwdPending: true }),
       createdAt: now,
       updatedAt: now,
       pinnedSections: [],
@@ -570,6 +585,8 @@ export class SessionStore {
       id: meta.id,
       title: meta.title,
       cwd: meta.cwd,
+      pendingCwd: meta.cwdPending ? displayFolder(pendingFolderPath(this.sessionsRoot(), meta.id)) : undefined,
+      cwdAuto: meta.autoCwd && meta.cwd === meta.autoCwd ? true : undefined,
       createdAt: meta.createdAt,
       updatedAt: meta.updatedAt,
       pinnedSections: [...meta.pinnedSections],

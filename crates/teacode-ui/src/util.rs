@@ -645,6 +645,18 @@ pub fn cwd_folder_label(raw: &str) -> String {
         .to_string()
 }
 
+/// Label for a session's pending default folder: its last two segments
+/// (`~/teacode/ab12cd34` -> `teacode/ab12cd34`), so it reads as a place under the sessions root.
+pub fn pending_folder_label(raw: &str) -> String {
+    let normalized = raw.trim().replace('\\', "/");
+    let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty() && *s != "~").collect();
+    match segments.len() {
+        0 => "~".to_string(),
+        1 => segments[0].to_string(),
+        n => format!("{}/{}", segments[n - 2], segments[n - 1]),
+    }
+}
+
 /// Lists matching subdirectories on disk for path autocomplete.
 pub fn complete_directories(query: &str, limit: usize) -> Vec<String> {
     let trimmed = query.trim();
@@ -1091,6 +1103,16 @@ mod tests {
         assert_eq!(cwd_folder_label(r"E:\Dev\GitHub\teacode\"), "teacode");
         assert_eq!(cwd_folder_label("/home/alice/projects/app/"), "app");
         assert_eq!(cwd_folder_label("/"), "/");
+    }
+
+    #[test]
+    fn formats_pending_folder_labels() {
+        assert_eq!(pending_folder_label("~/teacode/ab12cd34"), "teacode/ab12cd34");
+        assert_eq!(pending_folder_label(r"C:\Users\me\teacode\ab12cd34"), "teacode/ab12cd34");
+        assert_eq!(pending_folder_label("/srv/sessions/x/"), "sessions/x");
+        assert_eq!(pending_folder_label("~/ab12cd34"), "ab12cd34");
+        assert_eq!(pending_folder_label("~"), "~");
+        assert_eq!(pending_folder_label(""), "~");
     }
 
     #[test]

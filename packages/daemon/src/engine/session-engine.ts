@@ -34,7 +34,8 @@ import type {
   UserMessage,
 } from "@teacode/protocol";
 import { instanceLabel, parseModelHandle, pillLabel, scanAgentHandles } from "@teacode/protocol";
-import { SessionStore, type SessionLogEntry, type UnreadPayload } from "../storage/session-store.ts";
+import { SessionStore, type SessionLogEntry, type SessionMeta, type UnreadPayload } from "../storage/session-store.ts";
+import { createLazyFolder, removeEmptyFolder } from "../storage/session-folder.ts";
 import {
   activitySince,
   resolveUserMessages,
@@ -1251,7 +1252,10 @@ export class SessionEngine {
     this.armScheduler();
     this.stopSession(id);
     await this.watcher.unwatchSession(id);
+    const autoCwd = (await this.store.loadMeta(id))?.autoCwd;
     await this.store.deleteSession(id);
+    // The folder made for the session goes too, but only when nothing was put in it.
+    if (autoCwd) await removeEmptyFolder(autoCwd);
     this.asks.drop(id);
     this.emit({ type: "session.deleted", sessionId: id });
   }
@@ -1494,12 +1498,33 @@ export class SessionEngine {
   async setSessionCwd(sessionId: string, cwd: string | null): Promise<SessionSummary> {
     const meta = await this.store.loadMeta(sessionId);
     if (!meta) throw new Error(`Session ${sessionId} not found`);
-    const trimmed = cwd?.trim();
-    meta.cwd = trimmed ? trimmed : undefined;
+    // No folder means the home folder, written `~` so it stays apart from a session that has
+    // not got its default folder yet.
+    meta.cwd = cwd?.trim() || "~";
+    meta.cwdPending = false;
     await this.store.saveMeta(meta);
     const summary = this.enrichSummary(this.store.toSummary(meta, 0, 0));
     this.emit({ type: "session.updated", session: summary });
     return summary;
+  }
+
+  /**
+   * A new session's default folder, made now: `<sessionsRoot>/<date>-<words of the
+   * first message>-<id>` (just `<id>` without words), set as the session's cwd. No-op
+   * for a session that has a folder, or didn't start out lazy. Returns the meta.
+   */
+  async ensureSessionFolder(sessionId: string, firstMessage = ""): Promise<SessionMeta> {
+    const meta = await this.store.loadMeta(sessionId);
+    if (!meta) throw new Error(`Session ${sessionId} not found`);
+    if (!meta.cwdPending) return meta;
+    const made = await createLazyFolder(this.store.sessionsRoot(), sessionId, firstMessage);
+    meta.cwd = made.path;
+    meta.cwdPending = false;
+    // Only a folder we made is ours to take away again.
+    if (made.created) meta.autoCwd = made.path;
+    await this.store.saveMeta(meta);
+    this.emit({ type: "session.updated", session: this.enrichSummary(this.store.toSummary(meta, 0, 0), this.isBusy(sessionId)) });
+    return meta;
   }
 
   /**
@@ -2417,8 +2442,20 @@ export class SessionEngine {
     notes: string[];
     runOpts: AgentLoopOptions;
   }> {
-    const meta = await this.store.loadMeta(sessionId);
+    let meta = await this.store.loadMeta(sessionId);
     if (!meta) throw new Error(`Session ${sessionId} not found`);
+    // The first message of a session without a folder makes its default one, before
+    // anything (shells, tools, vendor agents, file paths) looks at the cwd. A client that
+    // sends the folder itself keeps it; one that sends none (or a blank, as clients did when
+    // "no folder" meant home) leaves it to the default.
+    if (meta.cwdPending) {
+      if (msg.cwd?.trim()) {
+        meta.cwdPending = false;
+      } else {
+        meta = await this.ensureSessionFolder(sessionId, msg.text);
+        msg = { ...msg, cwd: undefined };
+      }
+    }
     // `@model:"provider/id"` handles route like `@Alias` (with the exact model
     // as an explicit mention) and read as `@<label>` (see model-handles.ts).
     const rawText = msg.text;
@@ -2429,7 +2466,7 @@ export class SessionEngine {
       (p, id) => this.registry.findModel(p, id),
       (id) => instanceLabel(subMetas, id),
     );
-    const fileCwd = msg.cwd !== undefined ? (msg.cwd ?? undefined) : meta.cwd;
+    const fileCwd = msg.cwd?.trim() || meta.cwd;
     const handleAgentText = handles.any
       ? withFilePaths(msg.asNote ? handles.labelText : handles.agentText, msg.files ?? [], fileCwd)
       : null;
@@ -2525,10 +2562,9 @@ export class SessionEngine {
       };
     }
 
-    if (msg.cwd !== undefined) {
-      const trimmed = msg.cwd?.trim();
-      meta.cwd = trimmed ? trimmed : undefined;
-    }
+    // A folder sent along sets it. Null or blank leaves it as it is: unsetting the folder is
+    // `session.setCwd` (to `~`), and an older client sends null for a session that has one.
+    if (msg.cwd?.trim()) meta.cwd = msg.cwd.trim();
     if (meta.title === "New Session" && !meta.userTitle && msg.text.trim().length > 0) {
       meta.title = sessionTitleFrom(rawText, (p, id) => this.registry.findModel(p, id));
     }

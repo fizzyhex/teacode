@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { sessionRowMenu } from "../lib/context-menus.ts";
-import { formatRelativeTime, shortenCwd } from "../lib/format.ts";
+import { formatRelativeTime, sessionRowFolder } from "../lib/format.ts";
 import { cancelLongPresses } from "../lib/long-press.ts";
 import { keepMenuOpen } from "../lib/pills.ts";
 import { formatSessionHash, navigateToHash } from "../lib/routing.ts";
@@ -302,7 +302,7 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
               {filtered.map((s) => {
                 const isSelected = s.id === currentId;
                 const isOffline = Boolean(s.offline);
-                const cwdShort = shortenCwd(s.cwd);
+                const cwdShort = sessionRowFolder(s);
                 const status = deriveSessionStatus(s, {
                   models: modelList,
                   permissions: permList,

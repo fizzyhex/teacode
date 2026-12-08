@@ -2802,6 +2802,85 @@ button:disabled {
   color: var(--text-muted);
 }
 
+/* The working folder. A new session's default folder is only named so far: dimmed italic until the first message makes it. */
+.folder-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0.35 auto;
+  min-width: 6rem;
+  max-width: 40%;
+  height: var(--h-sm);
+  padding: 0 10px 0 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  font-size: 13px;
+  line-height: 1;
+}
+
+.folder-chip .icon {
+  flex-shrink: 0;
+  color: var(--accent-blue);
+}
+
+.folder-chip-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.folder-chip-pending,
+.folder-chip-home {
+  color: var(--text-secondary);
+}
+
+.folder-chip-pending {
+  font-style: italic;
+  border-style: dashed;
+}
+
+.folder-chip-pending .icon,
+.folder-chip-home .icon {
+  color: var(--text-muted);
+}
+
+.folder-chip-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  position: relative;
+  width: 16px;
+  height: 16px;
+  margin-right: -4px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.folder-chip-clear .icon {
+  color: inherit;
+}
+
+@media (hover: hover) {
+  .folder-chip-clear:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+}
+
+@media (pointer: coarse) {
+  .folder-chip-clear::after {
+    content: "";
+    position: absolute;
+    inset: -10px;
+  }
+}
+
 .composer-input::placeholder {
   color: var(--text-muted);
 }
