@@ -146,11 +146,13 @@ impl TeaCodeApp {
         div()
             .w_full()
             .min_w_0()
-            .truncate()
+            .flex()
+            .items_baseline()
+            .gap(px(5.0))
             .font_family(MONO_FONT)
             .text_size(px(11.5))
-            .text_color(colors::TEXT_MUTED())
-            .child(self.styled_code("bash", &cmd, cx))
+            .child(div().flex_shrink_0().text_color(colors::TEXT_MUTED()).child("$"))
+            .child(div().flex_1().min_w_0().truncate().text_color(colors::TEXT_SECONDARY()).child(self.styled_code("bash", &cmd, cx)))
             .into_any_element()
     }
 
@@ -165,15 +167,15 @@ impl TeaCodeApp {
         div()
             .w_full()
             .min_w_0()
-            .px(px(10.0))
-            .py(px(6.0))
-            .rounded(px(6.0))
+            .px(px(12.0))
+            .py(px(8.0))
+            .rounded(px(scale::RADIUS_CARD))
             .bg(colors::BG_VOID())
             .border_1()
             .border_color(colors::BORDER_SUBTLE())
             .font_family(MONO_FONT)
             .text_size(px(11.5))
-            .line_height(px(17.0))
+            .line_height(px(17.5))
             .text_color(colors::TEXT_SECONDARY())
             .child(body)
             .into_any_element()
@@ -269,37 +271,64 @@ impl TeaCodeApp {
         };
 
         let showing_source = self.code_render.showing_source.contains(&key);
-        let toggle_key = key.clone();
+        let key_diag = key.clone();
+        let key_src = key.clone();
+        let seg = |id: String, label: &'static str, active: bool, to_source: bool, k: String| {
+            div()
+                .id(SharedString::from(id))
+                .h(px(20.0))
+                .px(px(8.0))
+                .rounded(px(scale::RADIUS_SM))
+                .flex()
+                .items_center()
+                .text_size(px(10.5))
+                .font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                .when(active, |d| {
+                    d.bg(colors::BG_ELEVATED())
+                        .border_1()
+                        .border_color(colors::BORDER_STRONG())
+                        .text_color(colors::TEXT_PRIMARY())
+                })
+                .when(!active, |d| {
+                    d.text_color(colors::TEXT_MUTED())
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(colors::TEXT_SECONDARY()))
+                })
+                .child(label)
+                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                    if to_source {
+                        this.code_render.showing_source.insert(k.clone());
+                    } else {
+                        this.code_render.showing_source.remove(&k);
+                    }
+                    cx.notify();
+                }))
+        };
         let toggle = div()
-            .id(SharedString::from(format!("mmd-toggle-{key}")))
-            .px(px(7.0))
-            .py(px(2.0))
-            .rounded(px(scale::RADIUS_SM))
-            .text_size(px(11.0))
-            .text_color(colors::TEXT_SECONDARY())
-            .cursor_pointer()
-            .hover(|s| s.bg(colors::BG_HOVER()).text_color(colors::TEXT_PRIMARY()))
-            .child(if showing_source { "Diagram" } else { "Source" })
-            .on_click(cx.listener(move |this, _ev, _w, cx| {
-                if !this.code_render.showing_source.remove(&toggle_key) {
-                    this.code_render.showing_source.insert(toggle_key.clone());
-                }
-                cx.notify();
-            }));
+            .p(px(2.0))
+            .rounded(px(scale::RADIUS))
+            .bg(colors::BG_VOID())
+            .border_1()
+            .border_color(colors::BORDER_SUBTLE())
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .child(seg(format!("mmd-diag-{key}"), "Diagram", !showing_source, false, key_diag))
+            .child(seg(format!("mmd-src-btn-{key}"), "Source", showing_source, true, key_src));
         let code_for_copy = code.to_string();
         let header = div()
             .w_full()
             .px(px(12.0))
-            .py(px(4.0))
+            .py(px(5.0))
             .flex()
             .items_center()
             .justify_between()
             .bg(colors::BG_SURFACE())
             .border_b_1()
             .border_color(colors::BORDER_SUBTLE())
-            .child(div().text_size(px(11.0)).text_color(colors::TEXT_MUTED()).child("mermaid"))
+            .child(div().font_family(MONO_FONT).text_size(px(10.5)).text_color(colors::TEXT_MUTED()).child("mermaid"))
             .child(
-                div().flex().items_center().gap(px(4.0)).child(toggle).child(
+                div().flex().items_center().gap(px(6.0)).child(toggle).child(
                     icon_button(SharedString::from(format!("mmd-copy-{key}")), Icon::Copy, 13.0)
                         .tooltip(tooltip("Copy source", None))
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
@@ -313,11 +342,11 @@ impl TeaCodeApp {
                 .id(SharedString::from(format!("mmd-src-{key}")))
                 .w_full()
                 .overflow_x_scroll()
-                .px(px(12.0))
-                .py(px(10.0))
+                .px(px(13.0))
+                .py(px(11.0))
                 .font_family(MONO_FONT)
                 .text_size(px(12.5))
-                .line_height(px(19.0))
+                .line_height(px(19.5))
                 .text_color(colors::TEXT_PRIMARY())
                 .whitespace_nowrap()
                 .child(div().flex().child(div().flex_none().child(st)))
@@ -326,7 +355,7 @@ impl TeaCodeApp {
             // Natural size, shrunk to the chat's width (never stretched).
             div()
                 .w_full()
-                .p(px(12.0))
+                .p(px(14.0))
                 .flex()
                 .justify_center()
                 .child(
@@ -339,13 +368,15 @@ impl TeaCodeApp {
                 .into_any_element()
         };
         div()
+            .relative()
             .w_full()
             .min_w_0()
-            .rounded(px(7.0))
+            .rounded(px(scale::RADIUS_CARD))
             .bg(colors::BG_VOID())
             .border_1()
             .border_color(colors::BORDER_SUBTLE())
             .overflow_hidden()
+            .child(rim_light(0.05))
             .child(header)
             .child(body)
             .into_any_element()

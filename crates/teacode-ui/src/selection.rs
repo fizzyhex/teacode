@@ -195,13 +195,16 @@ impl TextLines {
                 point(r.left() - left, r.top() + px(1.)),
                 point(r.right() + right, r.bottom() - px(1.)),
             );
-            let (bg, edge) = match (*dashed, *hot) {
-                (true, false) => (Hsla { a: 0.08, ..*accent }, Hsla { a: 0.55, ..*accent }),
-                (true, true) => (Hsla { a: 0.14, ..*accent }, Hsla { a: 0.7, ..*accent }),
-                (false, false) => (Hsla { a: 0.13, ..*accent }, Hsla { a: 0.28, ..*accent }),
-                (false, true) => (Hsla { a: 0.22, ..*accent }, Hsla { a: 0.4, ..*accent }),
+            let neutral = accent.s < 0.05 && accent.l > 0.9;
+            let (bg, edge) = match (*dashed, *hot, neutral) {
+                (true, false, _) => (Hsla { a: 0.06, ..*accent }, Hsla { a: 0.36, ..*accent }),
+                (true, true, _) => (Hsla { a: 0.12, ..*accent }, Hsla { a: 0.55, ..*accent }),
+                (false, false, true) => (Hsla { a: 0.055, ..*accent }, Hsla { a: 0.12, ..*accent }),
+                (false, true, true) => (Hsla { a: 0.105, ..*accent }, Hsla { a: 0.24, ..*accent }),
+                (false, false, false) => (Hsla { a: 0.105, ..*accent }, Hsla { a: 0.26, ..*accent }),
+                (false, true, false) => (Hsla { a: 0.18, ..*accent }, Hsla { a: 0.42, ..*accent }),
             };
-            let mut quad = fill(b, bg).corner_radii(px(4.)).border_widths(px(1.)).border_color(edge);
+            let mut quad = fill(b, bg).corner_radii(px(4.5)).border_widths(px(1.)).border_color(edge);
             if *dashed {
                 quad.border_style = BorderStyle::Dashed;
             }
@@ -725,7 +728,22 @@ pub const CHIP_GAP: Pixels = px(2.);
 
 /// Text style for a token drawn as a chip in `accent`.
 pub fn chip_text(accent: gpui::Rgba) -> SpanStyle {
-    SpanStyle { color: Some(accent.into()), weight: Some(FontWeight::SEMIBOLD), ..Default::default() }
+    let color = if accent == colors::ACCENT_BLUE() {
+        crate::theme::mix(accent, colors::TEXT_PRIMARY(), 0.18)
+    } else {
+        accent
+    };
+    SpanStyle { color: Some(color.into()), weight: Some(FontWeight::SEMIBOLD), ..Default::default() }
+}
+
+/// Text style for a subtle neutral path/file chip.
+pub fn subtle_chip_text() -> SpanStyle {
+    SpanStyle { color: Some(gpui::rgb(0xe4e4e7).into()), weight: Some(FontWeight::MEDIUM), ..Default::default() }
+}
+
+/// Line-number suffix inside a subtle path/file chip.
+pub fn subtle_chip_suffix_text() -> SpanStyle {
+    SpanStyle { color: Some(colors::TEXT_MUTED().into()), weight: Some(FontWeight::NORMAL), ..Default::default() }
 }
 
 /// A file chip's `:12-40` line suffix: lighter, so the file name reads first.

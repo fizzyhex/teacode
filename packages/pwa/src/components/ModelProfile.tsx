@@ -175,7 +175,10 @@ function ProfileBody({ handle, model }: { handle: ModelHandle; model: ModelInfo 
         </div>
         <div class="mp-facts">
           <Fact label="Model">
-            {providerLabel(provider)} <code class="mp-id">{handle.model}</code>
+            <span class="mp-id-pill">
+              <span class="mp-id-provider">{providerLabel(provider)}</span>
+              <code class="mp-id">{handle.model}</code>
+            </span>
           </Fact>
           <Fact label="Device">
             {model?.device ? (
@@ -194,10 +197,12 @@ function ProfileBody({ handle, model }: { handle: ModelHandle; model: ModelInfo 
           </Fact>
           {model && model.contextWindow > 0 && (
             <Fact label="Context">
-              {formatContextWindow(model.contextWindow)}
-              {model.maxOutputTokens ? (
-                <span class="mp-muted">{` · ${formatContextWindow(model.maxOutputTokens)} out`}</span>
-              ) : null}
+              <span class="mp-mono">
+                {formatContextWindow(model.contextWindow)}
+                {model.maxOutputTokens ? (
+                  <span class="mp-muted">{` · ${formatContextWindow(model.maxOutputTokens)} out`}</span>
+                ) : null}
+              </span>
             </Fact>
           )}
           {levels.length > 0 && model && (

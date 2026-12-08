@@ -18,7 +18,7 @@ const CATEGORY_COLOR: Record<ContextCategoryKey, string> = {
   attachments: "#fda4af",
 };
 
-const R = 8;
+const R = 9.5;
 const CIRC = 2 * Math.PI * R;
 
 /**
@@ -61,16 +61,26 @@ export function ContextRing() {
         aria-expanded={open}
         onClick={() => setOpen((o) => !o)}
       >
-        <svg viewBox="0 0 20 20" aria-hidden="true">
-          <circle class="context-ring-track" cx="10" cy="10" r={R} />
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <circle class="context-ring-disc" cx="12" cy="12" r={R - 1.5} />
+          <circle class="context-ring-track" cx="12" cy="12" r={R} />
           <circle
             class="context-ring-arc"
-            cx="10"
-            cy="10"
+            cx="12"
+            cy="12"
             r={R}
-            stroke-dasharray={`${CIRC * fill} ${CIRC}`}
-            transform="rotate(-90 10 10)"
+            stroke-dasharray={`${CIRC * Math.max(fill, 0.02)} ${CIRC}`}
+            transform="rotate(-90 12 12)"
           />
+          <text
+            x="12"
+            y="12.5"
+            text-anchor="middle"
+            dominant-baseline="central"
+            class={pct >= 100 ? "context-ring-num context-ring-num-wide" : "context-ring-num"}
+          >
+            {pct}
+          </text>
         </svg>
       </button>
       {open && <ContextCard usage={usage} />}
@@ -81,6 +91,8 @@ export function ContextRing() {
 function ContextCard({ usage }: { usage: ContextUsage }) {
   const total = usage.contextWindow;
   const free = Math.max(0, total - usage.usedTokens);
+  const pct = Math.round((usage.usedTokens / total) * 100);
+  const tone = ringTone(usage);
   const pctOf = (n: number) => `${Math.max(0, Math.min(100, (n / total) * 100))}%`;
   const compacting = compactionInProgress.value !== null;
   const share = (n: number) => {
@@ -93,9 +105,11 @@ function ContextCard({ usage }: { usage: ContextUsage }) {
     <div class="popover context-card" role="dialog" aria-label="Context usage">
       <div class="context-card-head">
         <span class="context-card-title">Context</span>
-        <span class="context-card-total">
-          {formatTokens(usage.usedTokens)} / {formatTokens(total)}
-          <span class="context-card-pct"> · {Math.round((usage.usedTokens / total) * 100)}%</span>
+        <span class="context-card-right">
+          <span class="context-card-total">
+            {formatTokens(usage.usedTokens)} / {formatTokens(total)}
+          </span>
+          <span class={`context-card-pct context-card-pct-${tone}`}>{pct}%</span>
         </span>
       </div>
 

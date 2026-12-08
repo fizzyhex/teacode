@@ -86,9 +86,24 @@ export function MermaidBlock({ code }: { code: string }) {
         <span class="md-code-lang">mermaid</span>
         <span class="md-code-actions">
           {ok && (
-            <button type="button" class="md-code-toggle" onClick={() => setSource(!source)}>
-              {source ? "Diagram" : "Source"}
-            </button>
+            <span class="md-code-seg" role="group" aria-label="View">
+              <button
+                type="button"
+                class={!source ? "md-code-seg-btn is-active" : "md-code-seg-btn"}
+                aria-pressed={!source}
+                onClick={() => setSource(false)}
+              >
+                Diagram
+              </button>
+              <button
+                type="button"
+                class={source ? "md-code-seg-btn is-active" : "md-code-seg-btn"}
+                aria-pressed={source}
+                onClick={() => setSource(true)}
+              >
+                Source
+              </button>
+            </span>
           )}
           <button type="button" class="md-code-copy" data-tc-copy aria-label="Copy code">
             <Icon name="copy" class="icon-xs" />

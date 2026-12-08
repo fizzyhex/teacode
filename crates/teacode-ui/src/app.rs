@@ -51,7 +51,10 @@ use crate::protocol::{
     UsageLimit, UserMessage,
 };
 use crate::rpc::{DaemonClient, RpcInbox};
-use crate::selection::{chip_suffix_text, chip_text, CHIP_PAD_X, drag_tracker, SelectableText, SelectionModel, SharedSelection, SpanStyle};
+use crate::selection::{
+    chip_suffix_text, chip_text, subtle_chip_suffix_text, subtle_chip_text, CHIP_PAD_X, drag_tracker, SelectableText,
+    SelectionModel, SharedSelection, SpanStyle,
+};
 use crate::teabag::{teabag_overlay, TeabagPhase};
 use crate::svg_anim::{
     has_smil_animation, rasterize_smil_first_frame, rasterize_smil_svg,
@@ -4337,6 +4340,37 @@ impl TeaCodeApp {
     fn open_text_menu(&mut self, position: Point<Pixels>, section: Option<&ChatSection>, copy_label: &'static str, copy_text: String, cx: &mut Context<Self>) {
         let has_sel = self.selection.borrow().has_selection();
         let hit = self.selection.borrow_mut().context_hit.take();
+        // Right-clicking a file/path chip shows only the chip's own actions
+        // (plus Copy if text is selected), avoiding duplicate Copy path / Open in tab rows.
+        if let Some(h) = &hit {
+            if let (Some(_), Some(link)) = (h.link, self.link_at_hit(h)) {
+                match &link {
+                    LinkAction::LinkedFile(url) => {
+                        let mut entries = self.linked_file_menu(&link, url, section.map(|s| s.id.as_str()));
+                        if has_sel {
+                            entries.push(MenuEntry::Separator);
+                            entries.push(item("Copy selection", Some("Ctrl+C"), MenuAction::CopySelection));
+                        }
+                        self.open_menu(position, entries, None, cx);
+                        return;
+                    }
+                    LinkAction::OpenFile(p, _) => {
+                        let mut entries = vec![
+                            item("Open file", None, MenuAction::Link(link.clone())),
+                            item("Copy path", None, MenuAction::CopyText(p.to_string_lossy().into_owned(), "path")),
+                            item("Reveal in file explorer", None, MenuAction::RevealInFolder(p.clone())),
+                        ];
+                        if has_sel {
+                            entries.push(MenuEntry::Separator);
+                            entries.push(item("Copy selection", Some("Ctrl+C"), MenuAction::CopySelection));
+                        }
+                        self.open_menu(position, entries, None, cx);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
         let mut entries = vec![
             disabled_if(item("Copy", Some("Ctrl+C"), MenuAction::CopySelection), !has_sel),
             item("Select All", Some("Ctrl+A"), MenuAction::SelectAllChat),
@@ -4377,13 +4411,7 @@ impl TeaCodeApp {
                         entries.push(item("Focus tab", None, MenuAction::Link(link.clone())));
                         entries.push(item("Copy Tab ID", None, MenuAction::CopyText(tid.clone(), "Tab ID")));
                     }
-                    LinkAction::OpenFile(p, _) => {
-                        entries.push(item("Open file", None, MenuAction::Link(link.clone())));
-                        entries.push(item("Copy path", None, MenuAction::CopyText(p.to_string_lossy().into_owned(), "path")));
-                    }
-                    LinkAction::LinkedFile(url) => {
-                        entries.extend(self.linked_file_menu(&link, url, section.map(|s| s.id.as_str())));
-                    }
+                    LinkAction::OpenFile(_, _) | LinkAction::LinkedFile(_) => {}
                     LinkAction::ModelProfile(handle) => {
                         entries.push(item("Show model", None, MenuAction::Link(link.clone())));
                         entries.push(item("Copy handle", None, MenuAction::CopyText(handle.clone(), "handle")));
@@ -7501,13 +7529,15 @@ impl TeaCodeApp {
         let code_for_menu_run = code.to_string();
         let st = SelectableText::new(&self.selection, key.clone(), group, hl.0.clone()).spans(hl.1.clone());
         div()
+            .relative()
             .w_full()
             .min_w_0()
-            .rounded(px(7.0))
+            .rounded(px(scale::RADIUS_CARD))
             .bg(colors::BG_VOID())
             .border_1()
             .border_color(if is_running { tint(colors::ACCENT_AMBER(), 0.45) } else { colors::BORDER_SUBTLE() })
             .overflow_hidden()
+            .child(rim_light(0.05))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
@@ -7568,7 +7598,8 @@ impl TeaCodeApp {
                             .gap(px(8.0))
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(10.5))
                                     .text_color(colors::TEXT_MUTED())
                                     .child(if lang.is_empty() { "text".to_string() } else { lang.to_string() }),
                             )
@@ -7655,11 +7686,11 @@ impl TeaCodeApp {
                     .id(SharedString::from(format!("code-scroll-{key}")))
                     .w_full()
                     .overflow_x_scroll()
-                    .px(px(12.0))
-                    .py(px(10.0))
+                    .px(px(13.0))
+                    .py(px(11.0))
                     .font_family(MONO_FONT)
                     .text_size(px(12.5))
-                    .line_height(px(19.0))
+                    .line_height(px(19.5))
                     .text_color(rgb_hsla(0xe4e4e7))
                     .whitespace_nowrap()
                     .child(div().flex().child(div().flex_none().child(st))),
@@ -7744,7 +7775,7 @@ impl TeaCodeApp {
                 continue;
             }
             let look = file_chips::look_up_file(&file.path, cwd, None);
-            let accent = if look.exists { colors::ACCENT_AMBER() } else { colors::TEXT_MUTED() };
+            let accent = if look.exists { gpui::rgb(0xffffff) } else { colors::TEXT_MUTED() };
             text.push_str(&src[last..r.start]);
             last = r.end;
             let start = text.len();
@@ -7848,7 +7879,8 @@ impl TeaCodeApp {
         let mut tagged: Vec<(Range<usize>, Tag)> = Vec::new();
         for t in &tokens {
             let (r, accent) = (&t.range, t.accent);
-            let mut label = chip_text(accent);
+            let is_subtle_file = !t.missing && matches!(t.link, Some(LinkAction::OpenFile(_, _)));
+            let mut label = if is_subtle_file { subtle_chip_text() } else { chip_text(accent) };
             label.strikethrough = t.missing;
             match &t.suffix {
                 Some(sfx) if matches!(t.link, Some(LinkAction::ModelProfile(_))) => {
@@ -7857,7 +7889,7 @@ impl TeaCodeApp {
                 }
                 Some(sfx) => {
                     tagged.push((r.start..sfx.start, Tag::Style(label)));
-                    let mut st = chip_suffix_text(accent);
+                    let mut st = if is_subtle_file { subtle_chip_suffix_text() } else { chip_suffix_text(accent) };
                     st.strikethrough = t.missing;
                     tagged.push((sfx.clone(), Tag::Style(st)));
                 }
@@ -7865,7 +7897,12 @@ impl TeaCodeApp {
             }
             tagged.push((r.clone(), Tag::Chip(accent.into(), t.missing)));
             if let Some((icon_r, glyph)) = &t.icon {
-                tagged.push((icon_r.clone(), Tag::Icon(*glyph, accent.into())));
+                let icon_color = if is_subtle_file {
+                    mix(colors::ACCENT_AMBER(), colors::TEXT_SECONDARY(), 0.35)
+                } else {
+                    accent
+                };
+                tagged.push((icon_r.clone(), Tag::Icon(*glyph, icon_color.into())));
             }
             if let Some(l) = &t.link {
                 tagged.push((r.clone(), Tag::Link(l.clone(), t.tip.clone())));
@@ -13714,6 +13751,8 @@ fn rich_from_inlines_with(spans: &[InlineSpan], files: FileLookFn) -> RichText {
 struct ChipSpec<'a> {
     icon: Icon,
     accent: Rgba,
+    /// Subtle neutral surface with a warm-tinted icon (used for file/folder path chips).
+    subtle: bool,
     label: &'a str,
     suffix: Option<&'a str>,
     caret: bool,
@@ -13724,13 +13763,30 @@ struct ChipSpec<'a> {
 }
 
 fn push_chip(text: &mut String, items: &mut Vec<(Range<usize>, RichItem)>, c: ChipSpec) {
-    let accent = if c.muted { colors::TEXT_MUTED() } else { c.accent };
+    let chip_color = if c.muted {
+        colors::TEXT_MUTED()
+    } else if c.subtle {
+        gpui::rgb(0xffffff)
+    } else {
+        c.accent
+    };
+    let icon_color = if c.muted {
+        colors::TEXT_MUTED()
+    } else if c.subtle {
+        mix(colors::ACCENT_AMBER(), colors::TEXT_SECONDARY(), 0.35)
+    } else {
+        c.accent
+    };
     let start = text.len();
     text.push_str(file_chips::CHIP_PAD);
     let icon_at = text.len();
     text.push_str(file_chips::CHIP_ICON_ROOM);
     let icon_r = icon_at..text.len();
-    let mut label_style = chip_text(accent);
+    let mut label_style = if c.subtle && !c.muted {
+        subtle_chip_text()
+    } else {
+        chip_text(chip_color)
+    };
     if c.bold {
         label_style.weight = Some(FontWeight::BOLD);
     }
@@ -13739,19 +13795,23 @@ fn push_chip(text: &mut String, items: &mut Vec<(Range<usize>, RichItem)>, c: Ch
     let r = start_push(text, &label);
     items.push((r, RichItem::Style(label_style)));
     if let Some(sfx) = c.suffix {
-        let mut st = chip_suffix_text(accent);
+        let mut st = if c.subtle && !c.muted {
+            subtle_chip_suffix_text()
+        } else {
+            chip_suffix_text(chip_color)
+        };
         st.strikethrough = c.muted;
         let r = start_push(text, sfx);
         items.push((r, RichItem::Style(st)));
     }
     if c.caret {
         let r = start_push(text, "\u{a0}▾");
-        items.push((r, RichItem::Style(SpanStyle { color: Some(gpui::Hsla::from(accent).alpha(0.7)), ..Default::default() })));
+        items.push((r, RichItem::Style(SpanStyle { color: Some(gpui::Hsla::from(chip_color).alpha(0.7)), ..Default::default() })));
     }
     text.push_str(file_chips::CHIP_PAD);
     let r = start..text.len();
-    items.push((icon_r, RichItem::Icon(c.icon, accent.into())));
-    items.push((r.clone(), RichItem::Chip(accent.into(), c.muted)));
+    items.push((icon_r, RichItem::Icon(c.icon, icon_color.into())));
+    items.push((r.clone(), RichItem::Chip(chip_color.into(), c.muted)));
     items.push((r, RichItem::Link(c.link, c.tip)));
 }
 
@@ -13777,7 +13837,7 @@ fn flatten_inlines(
     };
     // Every chip reads like the PWA's: icon, label, accent (same colours as before).
     fn chip<'a>(icon: Icon, accent: Rgba, label: &'a str, caret: bool, bold: bool, link: LinkAction) -> ChipSpec<'a> {
-        ChipSpec { icon, accent, label, suffix: None, caret, bold, muted: false, link, tip: None }
+        ChipSpec { icon, accent, subtle: false, label, suffix: None, caret, bold, muted: false, link, tip: None }
     }
     for span in spans {
         match span {
@@ -13840,6 +13900,7 @@ fn flatten_inlines(
                     };
                     let full = look.map(|l| l.full).unwrap_or_else(|| target.path.clone());
                     let mut c = chip(icon, colors::ACCENT_AMBER(), &name, false, bold, LinkAction::LinkedFile(url.clone()));
+                    c.subtle = true;
                     c.suffix = suffix.as_deref();
                     c.muted = muted;
                     c.tip = Some((full.into(), muted.then_some(file_chips::FileUnavailable::Missing.label())));
