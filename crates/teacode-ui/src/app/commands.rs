@@ -1,5 +1,7 @@
-//! Client-side slash commands (`/ts-serve`, `/ts-share`, `/devices`, `/mcp`, `/approvals`, `/schedule`, `/compact`, `/clear`)
-//! and the command picker popover anchored to the composer.
+//! Client-side slash commands (`/ts-serve`, `/ts-share`, `/devices`, `/mcp`, `/approvals`, `/schedule`, `/compact`, `/clear`),
+//! the command picker popover anchored to the composer, and the card over it
+//! while a command is typed out. Choosing a command that acts on the session
+//! (`runs_on_send`) only types it; Enter runs it.
 
 use super::*;
 use crate::app::remote::RemoteFocus;
@@ -17,15 +19,40 @@ pub(super) enum SlashCommandAction {
     Clear,
 }
 
+/// What follows a command's name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SlashArgs {
+    /// Nothing.
+    None,
+    /// One of these words, or nothing.
+    Keywords(&'static [&'static str]),
+    /// Free text, or nothing.
+    Text,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SlashCommand {
     pub name: &'static str,
     /// Its optional argument, shown after the name (`[keep]`); "" for none.
     pub hint: &'static str,
     pub description: &'static str,
+    /// What the card above the composer says (falls back to `description`).
+    pub detail: &'static str,
     pub icon: Icon,
     pub owner_only: bool,
+    /// Acts on the session, so choosing it from the menu only types it into the
+    /// composer and Enter then runs it. The rest (a sheet, a toggle, a popover)
+    /// run the moment they're chosen. The single place this is decided.
+    pub runs_on_send: bool,
+    pub args: SlashArgs,
     pub action: SlashCommandAction,
+}
+
+impl SlashCommand {
+    /// The card's description.
+    pub fn info(&self) -> &'static str {
+        if self.detail.is_empty() { self.description } else { self.detail }
+    }
 }
 
 pub(super) const SLASH_COMMANDS: &[SlashCommand] = &[
@@ -33,67 +60,156 @@ pub(super) const SLASH_COMMANDS: &[SlashCommand] = &[
         name: "ts-serve",
         hint: "",
         description: "Serve teacode on your tailnet",
+        detail: "",
         icon: Icon::Broadcast,
         owner_only: true,
+        runs_on_send: false,
+        args: SlashArgs::None,
         action: SlashCommandAction::TsServe,
     },
     SlashCommand {
         name: "ts-share",
         hint: "",
         description: "Share this session with an invite link",
+        detail: "",
         icon: Icon::Link,
         owner_only: true,
+        runs_on_send: false,
+        args: SlashArgs::None,
         action: SlashCommandAction::TsShare,
     },
     SlashCommand {
         name: "devices",
         hint: "",
         description: "Manage mesh and paired devices",
+        detail: "",
         icon: Icon::Laptop,
         owner_only: true,
+        runs_on_send: false,
+        args: SlashArgs::None,
         action: SlashCommandAction::Devices,
     },
     SlashCommand {
         name: "mcp",
         hint: "",
         description: "Toggle MCP servers across devices",
+        detail: "",
         icon: Icon::Stack,
         owner_only: true,
+        runs_on_send: false,
+        args: SlashArgs::None,
         action: SlashCommandAction::Mcp,
     },
     SlashCommand {
         name: "approvals",
         hint: "",
         description: "Ask before agents run tools",
+        detail: "",
         icon: Icon::ShieldCheck,
         owner_only: true,
+        runs_on_send: false,
+        args: SlashArgs::None,
         action: SlashCommandAction::Approvals,
     },
     SlashCommand {
         name: "schedule",
-        hint: "",
+        hint: "[message]",
         description: "Schedule the current draft for later",
+        detail: "Schedule the current draft for later. Whatever follows /schedule is the message.",
         icon: Icon::Clock,
         owner_only: false,
+        runs_on_send: false,
+        args: SlashArgs::Text,
         action: SlashCommandAction::Schedule,
     },
     SlashCommand {
         name: "compact",
-        hint: "",
+        hint: "[instructions]",
         description: "Summarise the context to free up space",
+        detail: "Summarise the context to free up space. Instructions steer the summary, e.g. /compact keep the API decisions.",
         icon: Icon::ArrowsInSimple,
         owner_only: false,
+        runs_on_send: true,
+        args: SlashArgs::Text,
         action: SlashCommandAction::Compact,
     },
     SlashCommand {
         name: "clear",
         hint: "[keep]",
         description: "Start the conversation fresh; keep leaves the transcript visible",
+        detail: "Start the conversation fresh: the transcript is archived (Undo is available). keep: clear the model's context but leave the transcript.",
         icon: Icon::Eraser,
         owner_only: false,
+        runs_on_send: true,
+        args: SlashArgs::Keywords(&["keep", "--keep"]),
         action: SlashCommandAction::Clear,
     },
 ];
+
+/// Whether the principal may use `cmd`.
+fn slash_available(cmd: &SlashCommand, is_owner: bool, can_chat: bool, can_drive: bool) -> bool {
+    if cmd.owner_only && !is_owner {
+        return false;
+    }
+    if cmd.action == SlashCommandAction::Schedule && !can_chat {
+        return false;
+    }
+    if matches!(cmd.action, SlashCommandAction::Compact | SlashCommandAction::Clear) && !can_drive {
+        return false;
+    }
+    true
+}
+
+/// The typed `/query` in `text` (and the single space after it), which a picked command replaces.
+fn slash_strip_range(text: &str, range: Range<usize>) -> Range<usize> {
+    let end = if text.as_bytes().get(range.end) == Some(&b' ') { range.end + 1 } else { range.end };
+    range.start..end.min(text.len())
+}
+
+/// What picking a session command types into the composer.
+fn slash_token(cmd: &SlashCommand) -> String {
+    format!("/{} ", cmd.name)
+}
+
+/// The composer after picking `cmd` from the menu while `range` of `text` was
+/// the typed `/query`, and whether the pick only typed the command out (false:
+/// it ran on the spot and the `/query` just went). Mirrors the choose path.
+#[cfg(test)]
+fn picked_text(text: &str, range: Range<usize>, cmd: &SlashCommand) -> (String, bool) {
+    let strip = slash_strip_range(text, range);
+    let insert = if cmd.runs_on_send { slash_token(cmd) } else { String::new() };
+    (format!("{}{}{}", &text[..strip.start], insert, &text[strip.end..]), cmd.runs_on_send)
+}
+
+/// A composer draft that starts with one of teacode's commands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SlashInput {
+    pub cmd: &'static SlashCommand,
+    /// What follows the name, trimmed.
+    pub args: String,
+    /// Whether `args` is something the command takes; if not, Enter sends the
+    /// draft as text instead of running it.
+    pub valid: bool,
+}
+
+/// `/clear keep` → (clear, "keep"). The name must be the whole first word.
+/// Mirrors `parseSlashInput` in the PWA.
+pub(super) fn parse_slash_input(text: &str) -> Option<SlashInput> {
+    let rest = text.trim_start().strip_prefix('/')?;
+    let name_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let name = &rest[..name_end];
+    if name.is_empty() {
+        return None;
+    }
+    let cmd = SLASH_COMMANDS.iter().find(|c| c.name.eq_ignore_ascii_case(name))?;
+    let args = rest[name_end..].trim().to_string();
+    let valid = match cmd.args {
+        SlashArgs::None => args.is_empty(),
+        SlashArgs::Text => true,
+        SlashArgs::Keywords(words) => args.is_empty() || words.iter().any(|w| w.eq_ignore_ascii_case(&args)),
+    };
+    Some(SlashInput { cmd, args, valid })
+}
 
 /// Filters `SLASH_COMMANDS` by `query` and the principal's permissions.
 /// Prefix matches on `name` sort ahead of substring matches on `name` or `description`.
@@ -107,18 +223,7 @@ pub(super) fn filter_slash_commands(
     let mut scored: Vec<(u8, usize, &'static SlashCommand)> = SLASH_COMMANDS
         .iter()
         .enumerate()
-        .filter(|(_, cmd)| {
-            if cmd.owner_only && !is_owner {
-                return false;
-            }
-            if cmd.action == SlashCommandAction::Schedule && !can_chat {
-                return false;
-            }
-            if matches!(cmd.action, SlashCommandAction::Compact | SlashCommandAction::Clear) && !can_drive {
-                return false;
-            }
-            true
-        })
+        .filter(|(_, cmd)| slash_available(cmd, is_owner, can_chat, can_drive))
         .filter_map(|(ix, cmd)| {
             if q.is_empty() {
                 return Some((0, ix, cmd));
@@ -244,49 +349,215 @@ impl TeaCodeApp {
             }
         };
 
-        // Strip `/query` (and a single following space if present) from the composer.
-        let mut strip_end = picker.range.end;
+        // `/query` (and a single following space if present) leaves the composer.
         let current_text = self.chat_input.read(cx).value().to_string();
-        if current_text.as_bytes().get(strip_end) == Some(&b' ') {
-            strip_end += 1;
+        let strip_range = slash_strip_range(&current_text, picker.range.clone());
+        if cmd.runs_on_send {
+            // A command that acts on the session is typed out for Enter to run,
+            // with the caret after it (a typed argument stays).
+            let token = slash_token(cmd);
+            self.chat_input.update(cx, |i, cx| i.replace_range(strip_range, &token, cx));
+            self.focus_composer(window, cx);
+            cx.notify();
+            return;
         }
-        let strip_range = picker.range.start..strip_end.min(current_text.len());
         self.chat_input.update(cx, |i, cx| i.replace_range(strip_range, "", cx));
+        self.run_slash_action(cmd, "", Some(picker.anchor), cx);
+        cx.notify();
+    }
 
+    /// Does `cmd`; `args` is what followed its name.
+    fn run_slash_action(&mut self, cmd: &'static SlashCommand, args: &str, anchor: Option<Point<Pixels>>, cx: &mut Context<Self>) {
         match cmd.action {
-            SlashCommandAction::TsServe => {
-                self.open_remote_sheet(RemoteFocus::Serve, cx);
-            }
-            SlashCommandAction::TsShare => {
-                self.open_remote_sheet(RemoteFocus::Share, cx);
-            }
-            SlashCommandAction::Devices => {
-                self.open_devices_sheet(cx);
-            }
-            SlashCommandAction::Mcp => {
-                self.open_mcp_sheet(cx);
-            }
+            SlashCommandAction::TsServe => self.open_remote_sheet(RemoteFocus::Serve, cx),
+            SlashCommandAction::TsShare => self.open_remote_sheet(RemoteFocus::Share, cx),
+            SlashCommandAction::Devices => self.open_devices_sheet(cx),
+            SlashCommandAction::Mcp => self.open_mcp_sheet(cx),
             SlashCommandAction::Approvals => {
                 let next = !self.approvals_enabled;
                 self.set_approvals_enabled(next, cx);
             }
-            SlashCommandAction::Schedule => {
-                self.open_schedule_popover_for_draft(Some(picker.anchor), window, cx);
-            }
-            SlashCommandAction::Compact => {
-                // Whatever else is in the composer is the instructions.
-                let instructions = self.chat_input.read(cx).value().trim().to_string();
-                self.chat_input.update(cx, |i, cx| i.clear(cx));
-                self.run_compaction(instructions, cx);
-            }
-            SlashCommandAction::Clear => {
-                // `keep` after it keeps the transcript.
-                let keep = context_ring::clear_keep_arg(self.chat_input.read(cx).value());
-                self.chat_input.update(cx, |i, cx| i.clear(cx));
-                self.run_clear(keep, cx);
-            }
+            SlashCommandAction::Schedule => self.open_schedule_popover_for_draft(anchor, cx),
+            // The words after it are the instructions.
+            SlashCommandAction::Compact => self.run_compaction(args.to_string(), cx),
+            // `keep` keeps the transcript.
+            SlashCommandAction::Clear => self.run_clear(context_ring::clear_keep_arg(args), cx),
         }
+    }
+
+    /// The draft's command, when the principal may use it.
+    pub(super) fn recognised_slash(&self, text: &str) -> Option<SlashInput> {
+        let input = parse_slash_input(text)?;
+        slash_available(input.cmd, self.is_owner_principal(), self.can_chat_principal(), self.can_drive_principal()).then_some(input)
+    }
+
+    /// Enter on a draft that is a command: runs it with its arguments and
+    /// clears the composer (a `/schedule`'s message stays for it). False when
+    /// the draft isn't a command, or its arguments aren't ones it takes.
+    pub(super) fn run_slash_draft(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        let Some(input) = self.recognised_slash(text).filter(|i| i.valid) else {
+            return false;
+        };
+        if input.cmd.action == SlashCommandAction::Schedule {
+            // Only `/schedule ` goes; the rest is the draft to schedule.
+            let value = self.chat_input.read(cx).value().to_string();
+            let lead = value.len() - value.trim_start().len();
+            let name_end = lead + value[lead..].find(char::is_whitespace).unwrap_or(value.len() - lead);
+            let end = name_end + value[name_end..].len() - value[name_end..].trim_start().len();
+            self.chat_input.update(cx, |i, cx| i.replace_range(0..end, "", cx));
+        } else {
+            self.chat_input.update(cx, |i, cx| i.clear(cx));
+        }
+        let anchor = self.composer_bounds.get().map(|b| point(b.left() + px(12.), b.top()));
+        self.run_slash_action(input.cmd, &input.args, anchor, cx);
         cx.notify();
+        true
+    }
+
+    /// Enter in the open menu on a session command typed out in full: the
+    /// second Enter would only repeat it, so this one runs it.
+    pub(super) fn enter_runs_typed_command(&self, item: Option<&PickerCommand>, cx: &Context<Self>) -> bool {
+        let (Some(PickerCommand::Teacode(cmd)), Some(picker)) = (item, &self.command_picker) else {
+            return false;
+        };
+        cmd.runs_on_send
+            && picker.query.eq_ignore_ascii_case(cmd.name)
+            && self.chat_input.read(cx).value().eq_ignore_ascii_case(&format!("/{}", cmd.name))
+    }
+
+    /// Esc with a command's card showing: the command leaves the composer.
+    pub(super) fn cancel_slash_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.command_picker.is_some() || !self.pending_attachments.is_empty() || !self.chat_input.read(cx).focus_handle.is_focused(window) {
+            return false;
+        }
+        let text = self.chat_input.read(cx).value().to_string();
+        if self.recognised_slash(&text).is_none() {
+            return false;
+        }
+        self.chat_input.update(cx, |i, cx| i.clear(cx));
+        cx.notify();
+        true
+    }
+
+    /// The card above the composer while the draft starts with one of
+    /// teacode's commands (the menu is closed): what it does, the argument it
+    /// takes, the one typed. Sits directly over the composer, so
+    /// the pills stack above it.
+    pub(super) fn render_command_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let text = self.chat_input.read(cx).value().to_string();
+        // Not while the menu is open (it says it), nor with attachments (Enter sends those as text).
+        let hidden = self.command_picker.is_some() || !self.pending_attachments.is_empty();
+        let input = if hidden { None } else { self.recognised_slash(&text) };
+        let Some(input) = input else {
+            self.command_card_since.set(None);
+            return None;
+        };
+        let since = match self.command_card_since.get() {
+            Some(t) => t,
+            None => {
+                let now = Instant::now();
+                self.command_card_since.set(Some(now));
+                now
+            }
+        };
+        let presence = popover_open_presence(since, &self.motion_live);
+        let cmd = input.cmd;
+        let accent = colors::ACCENT_LEAF();
+        let warn = colors::ACCENT_AMBER();
+        let arg_tone = if input.valid { accent } else { warn };
+        Some(
+            div()
+                .id("command-card")
+                .w_full()
+                .max_w(px(CHAT_MAX_W + 40.))
+                .relative()
+                .top(px((1.0 - presence) * 4.0))
+                .opacity(presence)
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(colors::BORDER_SUBTLE())
+                        .bg(colors::BG_SURFACE())
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(icon(cmd.icon, scale::ICON, accent))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_baseline()
+                                        .gap(px(6.))
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .font_family(MONO_FONT)
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(colors::TEXT_PRIMARY())
+                                                .child(format!("/{}", cmd.name)),
+                                        )
+                                        .when(!cmd.hint.is_empty(), |d| {
+                                            d.child(
+                                                div()
+                                                    .font_family(MONO_FONT)
+                                                    .text_size(px(11.))
+                                                    .text_color(colors::TEXT_MUTED())
+                                                    .child(cmd.hint),
+                                            )
+                                        }),
+                                )
+                                .when(!input.args.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .min_w_0()
+                                            .max_w(px(360.))
+                                            .truncate()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded(px(5.))
+                                            .bg(tint(arg_tone, 0.14))
+                                            .border_1()
+                                            .border_color(tint(arg_tone, 0.32))
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(11.))
+                                            .text_color(arg_tone)
+                                            .child(input.args.clone()),
+                                    )
+                                })
+                                .child(div().flex_1())
+                                .child(
+                                    div()
+                                        .id("command-card-close")
+                                        .flex_shrink_0()
+                                        .size(px(18.))
+                                        .rounded(px(5.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(colors::BG_HOVER()))
+                                        .child(icon(Icon::X, 10.0, colors::TEXT_MUTED()))
+                                        .on_click(cx.listener(|this, _ev, window, cx| {
+                                            this.chat_input.update(cx, |i, cx| i.clear(cx));
+                                            this.focus_composer(window, cx);
+                                        })),
+                                ),
+                        )
+                        .child(div().text_size(px(11.5)).text_color(colors::TEXT_SECONDARY()).child(cmd.info())),
+                )
+                .into_any_element(),
+        )
     }
 
     pub(super) fn render_command_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -554,6 +825,72 @@ mod tests {
         let comp = filter_slash_commands("comp", true, true, true);
         assert_eq!(comp.len(), 1);
         assert_eq!(comp[0].action, SlashCommandAction::Compact);
+    }
+
+    fn cmd(name: &str) -> &'static SlashCommand {
+        SLASH_COMMANDS.iter().find(|c| c.name == name).expect("a command")
+    }
+
+    #[test]
+    fn parses_a_command_and_its_arguments() {
+        let clear = parse_slash_input("/clear").unwrap();
+        assert_eq!((clear.cmd.name, clear.args.as_str(), clear.valid), ("clear", "", true));
+        let keep = parse_slash_input("/clear keep").unwrap();
+        assert_eq!((keep.args.as_str(), keep.valid), ("keep", true));
+        assert!(parse_slash_input("  /clear --keep ").unwrap().valid);
+        assert!(parse_slash_input("/CLEAR Keep").unwrap().valid);
+        // An argument it doesn't take: still its command (the card says so), but not runnable.
+        let bad = parse_slash_input("/clear the cache").unwrap();
+        assert_eq!((bad.args.as_str(), bad.valid), ("the cache", false));
+        assert!(!parse_slash_input("/devices now").unwrap().valid);
+        // Free text is the instructions.
+        let compact = parse_slash_input("/compact focus on the API design ").unwrap();
+        assert_eq!((compact.cmd.name, compact.args.as_str(), compact.valid), ("compact", "focus on the API design", true));
+        assert_eq!(parse_slash_input("/compact\nkeep the TODOs").unwrap().args, "keep the TODOs");
+        // Not a command: a longer word, a word mid-message, an unknown one, a bare slash.
+        assert!(parse_slash_input("/clearing").is_none());
+        assert!(parse_slash_input("please /compact").is_none());
+        assert!(parse_slash_input("/foo").is_none());
+        assert!(parse_slash_input("/").is_none());
+        assert!(parse_slash_input("").is_none());
+    }
+
+    #[test]
+    fn only_commands_that_act_on_the_session_wait_for_enter() {
+        // The single classification; the PWA's table says the same.
+        let waits: Vec<&str> = SLASH_COMMANDS.iter().filter(|c| c.runs_on_send).map(|c| c.name).collect();
+        assert_eq!(waits, vec!["compact", "clear"]);
+        let at_once: Vec<&str> = SLASH_COMMANDS.iter().filter(|c| !c.runs_on_send).map(|c| c.name).collect();
+        assert_eq!(at_once, vec!["ts-serve", "ts-share", "devices", "mcp", "approvals", "schedule"]);
+    }
+
+    #[test]
+    fn every_command_has_its_card_text() {
+        for c in SLASH_COMMANDS {
+            assert!(!c.info().is_empty(), "{} has no card text", c.name);
+            // A hint and the argument it takes go together.
+            assert_eq!(c.hint.is_empty(), c.args == SlashArgs::None, "{}", c.name);
+        }
+        assert_eq!(
+            cmd("clear").info(),
+            "Start the conversation fresh: the transcript is archived (Undo is available). keep: clear the model's context but leave the transcript."
+        );
+        // The menu keeps its short line.
+        assert_eq!(cmd("clear").description, "Start the conversation fresh; keep leaves the transcript visible");
+    }
+
+    #[test]
+    fn picking_a_session_command_types_it_out_and_the_rest_run_at_once() {
+        // `/cl` + pick: `/clear ` with nothing run.
+        assert_eq!(picked_text("/cl", 0..3, cmd("clear")), ("/clear ".to_string(), true));
+        // A typed argument after the query stays, and no double space.
+        assert_eq!(picked_text("/cl keep", 0..3, cmd("clear")), ("/clear keep".to_string(), true));
+        assert_eq!(picked_text("/comp", 0..5, cmd("compact")), ("/compact ".to_string(), true));
+        // A sheet command: the `/query` just goes, and it runs.
+        assert_eq!(picked_text("/dev", 0..4, cmd("devices")), (String::new(), false));
+        // Typed out, the draft is the command: Enter would run it.
+        let typed = parse_slash_input(&picked_text("/cl", 0..3, cmd("clear")).0).unwrap();
+        assert_eq!((typed.cmd.name, typed.valid), ("clear", true));
     }
 
     #[test]

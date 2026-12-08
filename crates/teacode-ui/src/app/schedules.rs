@@ -733,7 +733,6 @@ impl TeaCodeApp {
     pub(super) fn open_schedule_popover_for_draft(
         &mut self,
         anchor: Option<Point<Pixels>>,
-        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let now = now_unix_secs();
