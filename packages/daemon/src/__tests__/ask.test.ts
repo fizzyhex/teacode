@@ -215,7 +215,8 @@ describe("tc ask: flows", () => {
       notes: { [DB_Q]: "Keep it local for now" },
     });
     expect(answered.status).toBe("answered");
-    expect(answered.resolvedBy).toBeTruthy();
+    // Only its owner has used this session, so no "Answered by" name.
+    expect(answered.resolvedBy).toBeUndefined();
     await o.waitForEvent((e) => e.type === "ask.answered");
 
     await until(() => adapter.calls.length >= 2, "the agent's next step");

@@ -749,6 +749,15 @@ export class DaemonRpcServer implements UiCommandRouter {
     });
   }
 
+  /**
+   * Who answered an ask, named only when the session has had guests: in a
+   * session only its owner has ever used, "Answered by <owner>" says nothing.
+   */
+  private answererName(sessionId: string, name: string | undefined): string | undefined {
+    if (!name || typeof sessionId !== "string") return undefined;
+    return this.access.listInvites(sessionId).length > 0 ? name : undefined;
+  }
+
   private inviteStillValid(inviteId: string): boolean {
     const invite = this.access.getInvite(inviteId);
     return Boolean(invite && !this.access.isExpired(invite));
@@ -1569,7 +1578,7 @@ export class DaemonRpcServer implements UiCommandRouter {
       case "ask.answer":
       case "ask.dismiss":
       case "ask.list":
-        return this.askRpc(method, params, principal?.name);
+        return this.askRpc(method, params, this.answererName(params.sessionId as string, principal?.name));
       case "permission.respond":
         return {
           ok: this.engine.registry.permissions.respond(
