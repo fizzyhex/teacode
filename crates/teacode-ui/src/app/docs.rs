@@ -11,10 +11,6 @@ use gpui::{canvas, DispatchPhase, ElementInputHandler, MouseMoveEvent as MoveEv,
 
 /// Widest a document's text column grows.
 const DOC_MAX_W: f32 = 720.0;
-/// Least height of a note's page, so a blank note still reads as a page.
-const NOTE_MIN_H: f32 = 160.0;
-/// What a note's page adds around its text column: the bubble's padding and edge.
-const NOTE_CHROME_W: f32 = 14.0 * 2.0 + 2.0;
 /// Space above a document's first line.
 const DOC_PAD_TOP: f32 = 44.0;
 
@@ -891,33 +887,19 @@ impl TeaCodeApp {
         let column = div()
             .relative()
             .when_some(col_w, |d, w| d.w(w))
-            .when(col_w.is_none() && !is_note, |d| d.w_full().max_w(px(DOC_MAX_W)).px(px(48.)))
-            .when(col_w.is_none() && is_note, |d| d.w_full())
+            .when(col_w.is_none(), |d| d.w_full().max_w(px(DOC_MAX_W)).px(px(48.)))
             .min_w_0()
             .flex()
             .flex_col()
             .children(children)
             .child(reveal);
-        // A note is a page of its own: a solid card with a sent message's radius and padding.
-        let page = if is_note {
-            div()
-                .min_w_0()
-                .min_h(px(NOTE_MIN_H))
-                .px(px(14.))
-                .py(px(10.))
-                .rounded(px(10.))
-                .bg(colors::BG_ELEVATED())
-                .when_some(col_w, |d, w| d.w(w + px(NOTE_CHROME_W)))
-                .when(col_w.is_none(), |d| d.w_full().max_w(px(DOC_MAX_W + NOTE_CHROME_W)))
-                .child(column)
-        } else {
-            column
-        };
 
         div()
             .id(SharedString::from(format!("doc-pane-{id}")))
             .relative()
             .size_full()
+            // A note is a page of its own: the whole tab is opaque, with no backdrop grid behind it.
+            .when(is_note, |d| d.bg(colors::BG_ELEVATED()))
             .min_w_0()
             .track_focus(&focus)
             .key_context("Doc")
@@ -954,7 +936,7 @@ impl TeaCodeApp {
                             .items_center()
                             .pt(px(DOC_PAD_TOP))
                             .pb(px(160.))
-                            .child(page),
+                            .child(column),
                     ),
             )
             .child(plumbing)
