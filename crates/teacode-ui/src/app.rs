@@ -848,9 +848,11 @@ pub enum Sheet {
 }
 
 /// Commands the desktop shell (`tray.rs`, `main.rs`) sends into the app.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppCommand {
     OpenSheet(Sheet),
+    /// A notification was clicked: show that session.
+    OpenSession(String),
 }
 
 impl TeaCodeApp {
@@ -859,9 +861,15 @@ impl TeaCodeApp {
         match command {
             AppCommand::OpenSheet(Sheet::Devices) => self.open_devices_sheet(cx),
             AppCommand::OpenSheet(Sheet::Mcp) => self.open_mcp_sheet(cx),
+            AppCommand::OpenSession(id) => {
+                self.select_session(id, cx);
+                cx.notify();
+            }
         }
     }
 }
+
+pub(crate) use providers::provider_logo_svg;
 
 pub struct TeaCodeApp {
     pub(crate) client: DaemonClient,
@@ -2429,6 +2437,7 @@ impl TeaCodeApp {
     }
 
     fn handle_daemon_event(&mut self, ev: DaemonEvent, cx: &mut Context<Self>) {
+        crate::notify::observe(cx, &ev);
         match ev {
             DaemonEvent::SessionUpdated { session } => {
                 let was_working = self.sessions.iter().find(|s| s.id == session.id).is_some_and(|s| s.active_turn);
@@ -2994,6 +3003,7 @@ impl TeaCodeApp {
         }
         let updated_at = self.sessions.iter().find(|s| s.id == id).map(|s| s.updated_at.clone());
         self.session_status.mark_viewed(&id, updated_at.as_deref());
+        crate::notify::session_opened(cx, &id);
         // Keep background sessions running and subscribed — never unsubscribe or clear their live state.
         self.active_session_id = Some(id.clone());
         // Come back to whichever pane had focus in that session.

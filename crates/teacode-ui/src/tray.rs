@@ -30,6 +30,27 @@ pub fn set_launch_at_startup(cx: &mut App, on: bool) {
     sync(cx);
 }
 
+/// Turns notifications on or off (the sound follows: it can't play without them).
+pub fn set_notifications(cx: &mut App, on: bool) {
+    crate::update_prefs(cx, |p| p.notifications = on);
+    sync(cx);
+}
+
+/// Turns the notification sound on or off.
+pub fn set_notification_sound(cx: &mut App, on: bool) {
+    crate::update_prefs(cx, |p| p.notification_sound = on);
+    sync(cx);
+}
+
+/// Turns the "agent finished" flash on or off.
+pub fn set_flash_on_done(cx: &mut App, on: bool) {
+    crate::update_prefs(cx, |p| p.flash_on_done = on);
+    if !on {
+        crate::notify::user_returned(cx);
+    }
+    sync(cx);
+}
+
 /// The status line for the menu and tooltip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonState {
@@ -54,10 +75,18 @@ pub fn status_line(state: &DaemonState, linked: Option<usize>) -> String {
 }
 
 #[cfg(target_os = "windows")]
-pub use imp::{is_active, sync};
+pub use imp::{call_daemon, is_active, set_badge, sync};
 
 #[cfg(not(target_os = "windows"))]
 pub fn sync(_cx: &mut App) {}
+
+#[cfg(not(target_os = "windows"))]
+pub fn set_badge(_cx: &mut App, _on: bool) {}
+
+#[cfg(not(target_os = "windows"))]
+pub fn call_daemon(_cx: &mut App, _tag: &str, _method: &str, _params: serde_json::Value) -> bool {
+    false
+}
 
 /// No tray on this platform yet, so `--background` falls back to a window.
 #[cfg(not(target_os = "windows"))]
@@ -89,6 +118,9 @@ mod imp {
         status: MenuItem,
         run_in_background: CheckMenuItem,
         launch_at_startup: CheckMenuItem,
+        notifications: CheckMenuItem,
+        sound: CheckMenuItem,
+        flash: CheckMenuItem,
         available: CheckMenuItem,
         devices: MenuItem,
         mcp: MenuItem,
@@ -98,6 +130,9 @@ mod imp {
     struct Live {
         icon: TrayIcon,
         items: Items,
+        /// The badged variant ("an agent is done"), and whether it's showing.
+        badge: Option<Icon>,
+        badged: bool,
     }
 
     /// The tray's own connection to the daemon, so it works with no window open.
@@ -156,6 +191,9 @@ mod imp {
             status: MenuItem::new("Daemon starting…", false, None),
             run_in_background: CheckMenuItem::new("Run in background", true, prefs.run_in_background, None),
             launch_at_startup: CheckMenuItem::new("Launch at startup", true, prefs.launch_at_startup, None),
+            notifications: CheckMenuItem::new("Notifications", true, prefs.notifications, None),
+            sound: CheckMenuItem::new("Notification sound", prefs.notifications, prefs.notification_sound, None),
+            flash: CheckMenuItem::new("Flash when an agent finishes", true, prefs.flash_on_done, None),
             available: CheckMenuItem::new("Available to my devices", false, false, None),
             devices: MenuItem::new("Devices…", true, None),
             mcp: MenuItem::new("MCP servers…", true, None),
@@ -169,6 +207,10 @@ mod imp {
             &items.run_in_background,
             &items.launch_at_startup,
             &items.available,
+            &PredefinedMenuItem::separator(),
+            &items.notifications,
+            &items.sound,
+            &items.flash,
             &PredefinedMenuItem::separator(),
             &items.devices,
             &items.mcp,
@@ -184,7 +226,48 @@ mod imp {
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
             .build()?;
-        Ok(Live { icon, items })
+        Ok(Live { icon, items, badge: badge_icon(), badged: false })
+    }
+
+    /// The tray icon with the amber "done" dot, drawn on the 32px teacode icon.
+    fn badge_icon() -> Option<Icon> {
+        let img = image::load_from_memory(crate::notify::TRAY_PNG).ok()?.to_rgba8();
+        let (w, h) = img.dimensions();
+        if w != h {
+            return None;
+        }
+        let rgba = crate::notify::flash::badge_rgba(img.as_raw(), w, crate::notify::BADGE_DOT);
+        Icon::from_rgba(rgba, w, h).ok()
+    }
+
+    /// Shows the badged icon or the normal one.
+    pub fn set_badge(cx: &mut App, on: bool) {
+        if !cx.has_global::<TrayGlobal>() {
+            return;
+        }
+        let Some(live) = cx.global_mut::<TrayGlobal>().live.as_mut() else {
+            return;
+        };
+        if live.badged == on {
+            return;
+        }
+        let icon = if on { live.badge.clone() } else { Icon::from_resource(1, None).ok() };
+        if let Some(icon) = icon {
+            if live.icon.set_icon(Some(icon)).is_ok() {
+                live.badged = on;
+            }
+        }
+    }
+
+    /// Sends an RPC on the tray's own daemon connection; false when there is none.
+    pub fn call_daemon(cx: &mut App, tag: &str, method: &str, params: serde_json::Value) -> bool {
+        match cx.try_global::<TrayGlobal>().and_then(|t| t.link.as_ref()) {
+            Some(link) => {
+                link.client.call(tag, method, params);
+                true
+            }
+            None => false,
+        }
     }
 
     fn ensure_link(cx: &mut App) {
@@ -215,7 +298,12 @@ mod imp {
             match event {
                 TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }
                 | TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } => {
+                    crate::notify::user_returned(cx);
                     crate::show_main_window(cx);
+                }
+                // The context menu opens: the user has seen the badge.
+                TrayIconEvent::Click { button: MouseButton::Right, button_state: MouseButtonState::Up, .. } => {
+                    crate::notify::user_returned(cx);
                 }
                 _ => {}
             }
@@ -232,6 +320,9 @@ mod imp {
         Quit,
         RunInBackground(bool),
         LaunchAtStartup(bool),
+        Notifications(bool),
+        Sound(bool),
+        Flash(bool),
         Available(bool),
     }
 
@@ -255,6 +346,12 @@ mod imp {
                 Pick::RunInBackground(items.run_in_background.is_checked())
             } else if id == items.launch_at_startup.id() {
                 Pick::LaunchAtStartup(items.launch_at_startup.is_checked())
+            } else if id == items.notifications.id() {
+                Pick::Notifications(items.notifications.is_checked())
+            } else if id == items.sound.id() {
+                Pick::Sound(items.sound.is_checked())
+            } else if id == items.flash.id() {
+                Pick::Flash(items.flash.is_checked())
             } else if id == items.available.id() {
                 Pick::Available(items.available.is_checked())
             } else {
@@ -269,6 +366,9 @@ mod imp {
             Pick::Quit => cx.quit(),
             Pick::RunInBackground(on) => super::set_run_in_background(cx, on),
             Pick::LaunchAtStartup(on) => super::set_launch_at_startup(cx, on),
+            Pick::Notifications(on) => super::set_notifications(cx, on),
+            Pick::Sound(on) => super::set_notification_sound(cx, on),
+            Pick::Flash(on) => super::set_flash_on_done(cx, on),
             Pick::Available(on) => {
                 if let Some(link) = cx.global::<TrayGlobal>().link.as_ref() {
                     link.client.call("tray.settings.set", "settings.set", json!({ "availableToDevices": on }));
@@ -281,6 +381,9 @@ mod imp {
 
     fn poll_link(cx: &mut App) {
         let mut changed = false;
+        // With no window, the tray's connection is the one notifications listen to.
+        let feed_notify = !cx.global::<Shell>().has_window();
+        let mut for_notify: Vec<DaemonEvent> = Vec::new();
         {
             let tray = cx.global_mut::<TrayGlobal>();
             let Some(link) = tray.link.as_mut() else {
@@ -317,7 +420,11 @@ mod imp {
                     RpcInbox::Event(DaemonEvent::PeersUpdated { peers }) => {
                         link.linked = Some(count_linked(&peers));
                     }
-                    RpcInbox::Event(_) => {}
+                    RpcInbox::Event(ev) => {
+                        if feed_notify {
+                            for_notify.push(ev);
+                        }
+                    }
                     RpcInbox::Response { tag, result } => match tag.as_str() {
                         "tray.settings.get" | "tray.settings.set" => match result {
                             Ok(val) => {
@@ -346,6 +453,9 @@ mod imp {
                 link.peers_asked_at = Some(Instant::now());
             }
         }
+        for ev in &for_notify {
+            crate::notify::observe(cx, ev);
+        }
         if cx.global_mut::<Shell>().daemon_exited() {
             if let Some(link) = cx.global_mut::<TrayGlobal>().link.as_mut() {
                 if !matches!(link.state, DaemonState::Down(_)) {
@@ -373,6 +483,10 @@ mod imp {
         let items = &live.items;
         items.run_in_background.set_checked(prefs.run_in_background);
         items.launch_at_startup.set_checked(prefs.launch_at_startup);
+        items.notifications.set_checked(prefs.notifications);
+        items.sound.set_checked(prefs.notification_sound);
+        items.sound.set_enabled(prefs.notifications);
+        items.flash.set_checked(prefs.flash_on_done);
         let (line, available, can_toggle) = match tray.link.as_ref() {
             Some(link) => (
                 status_line(&link.state, link.linked),

@@ -1211,6 +1211,24 @@ impl TeaCodeApp {
                 };
                 let prefs = cx.global::<crate::Shell>().prefs;
                 let (background, startup) = (prefs.run_in_background, prefs.launch_at_startup);
+                let (notifs, sound, flash) = (prefs.notifications, prefs.notification_sound, prefs.flash_on_done);
+                // A shell pref toggle: saved at once, the tray menu follows.
+                let pref_toggle = |id: &str, on: bool, enabled: bool, tip: &'static str, set: fn(&mut App, bool), cx: &mut Context<Self>| {
+                    toggle_switch(
+                        SharedString::from(format!("{id_pfx}-{id}")),
+                        on,
+                        enabled,
+                        Some(tip),
+                        cx.listener(move |_this, _ev, _w, cx| {
+                            let me = cx.entity();
+                            cx.defer(move |cx| {
+                                set(cx, !on);
+                                me.update(cx, |_, cx| cx.notify());
+                            });
+                        }),
+                    )
+                    .into_any_element()
+                };
                 div()
                     .pt(px(6.0))
                     .border_t_1()
@@ -1266,6 +1284,18 @@ impl TeaCodeApp {
                                 }),
                             )
                             .into_any_element(),
+                        ))
+                        .child(setting(
+                            "Notifications",
+                            pref_toggle("notify-toggle", notifs, true, "Agent replies, questions and failures while teacode is in the background", crate::tray::set_notifications, cx),
+                        ))
+                        .child(setting(
+                            "Notification sound",
+                            pref_toggle("notify-sound-toggle", sound, notifs, "A short chime with each notification", crate::tray::set_notification_sound, cx),
+                        ))
+                        .child(setting(
+                            "Flash when an agent finishes",
+                            pref_toggle("notify-flash-toggle", flash, true, "The tray icon and taskbar button light up", crate::tray::set_flash_on_done, cx),
                         ))
                     })
             });
