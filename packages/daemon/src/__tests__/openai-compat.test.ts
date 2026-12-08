@@ -6,8 +6,12 @@ import {
   displayNameForModelId,
   listServerModels,
   normalizeBaseUrl,
+  OLLAMA_DEFAULT_NUM_CTX,
+  maxTokensFor,
   ollamaReasoning,
+  ollamaRuntimeContext,
   parseEffortTemplate,
+  parseNumCtx,
   type OpenAICompatSource,
 } from "../models/openai-compat.ts";
 import { PiAiProviderAdapter } from "../models/pi-provider.ts";
@@ -27,10 +31,12 @@ interface FakeShow {
   id: string;
   capabilities: string[];
   template?: string;
+  /** The Modelfile `parameters` text of /api/show. */
+  parameters?: string;
 }
 
 /** A fake Ollama: /v1/models, /api/show and a streamed /v1/chat/completions. */
-function fakeServer(opts: { requireKey?: string; shows?: FakeShow[] } = {}) {
+function fakeServer(opts: { requireKey?: string; shows?: FakeShow[]; loaded?: Array<{ name: string; context_length?: number }> } = {}) {
   const seen: Seen[] = [];
   const server: Server<undefined> = Bun.serve({
     port: 0,
@@ -41,6 +47,7 @@ function fakeServer(opts: { requireKey?: string; shows?: FakeShow[] } = {}) {
       const body = req.method === "POST" ? ((await req.json()) as Record<string, unknown>) : undefined;
       seen.push({ path: url.pathname, auth, body });
       if (opts.requireKey && auth !== `Bearer ${opts.requireKey}`) return new Response("no", { status: 401 });
+      if (url.pathname === "/api/ps") return Response.json({ models: opts.loaded ?? [] });
       if (opts.shows && url.pathname === "/v1/models") {
         return Response.json({
           object: "list",
@@ -53,6 +60,7 @@ function fakeServer(opts: { requireKey?: string; shows?: FakeShow[] } = {}) {
         return Response.json({
           capabilities: m.capabilities,
           template: m.template,
+          parameters: m.parameters,
           model_info: { "qwen35.context_length": 262_144 },
         });
       }
@@ -71,6 +79,8 @@ function fakeServer(opts: { requireKey?: string; shows?: FakeShow[] } = {}) {
         if (model.includes("embed")) return Response.json({ capabilities: ["embedding"], model_info: {} });
         return Response.json({
           capabilities: model.startsWith("llava") ? ["completion", "vision"] : ["completion", "tools"],
+          // The Modelfile of the Qwen model pins a smaller runtime context than it was trained for.
+          parameters: model === HF_ID ? "temperature                    0.7\nnum_ctx                        16384" : undefined,
           model_info: { "qwen35.context_length": 262_144 },
         });
       }
@@ -135,7 +145,8 @@ describe("probing", () => {
     const models = await listServerModels(fake.source());
     expect(models?.map((m) => m.id)).toEqual([HF_ID, "llava:7b"]);
     const qwen = models!.find((m) => m.id === HF_ID)!;
-    expect(qwen.contextWindow).toBe(32_768); // capped: Ollama's runtime context is smaller than the trained one
+    expect(qwen.contextWindow).toBe(16_384); // the Modelfile's num_ctx, not the trained 262144
+    expect(qwen.maxTokens).toBe(4_096);
     expect(qwen.input).toEqual(["text"]);
     expect(models!.find((m) => m.id === "llava:7b")!.input).toEqual(["text", "image"]);
   });
@@ -183,7 +194,7 @@ describe("registry integration", () => {
       displayName: "Qwen3.5-9B-heretic:Q4_K_M",
       supportsReasoning: false,
       supportsPromptCache: false,
-      contextWindow: 32_768,
+      contextWindow: 16_384,
     });
     expect(qwen.description).toContain("Ollama at 127.0.0.1:");
 
@@ -399,5 +410,78 @@ describe("reasoning effort requests", () => {
     expect(rows?.map((m) => m.id)).toContain("ghost:1b");
     expect(rows!.find((m) => m.id === "ghost:1b")!.reasoning).toBeUndefined();
     expect(rows!.find((m) => m.id === QWEN)!.reasoning?.defaultLevel).toBe("xhigh");
+  });
+});
+
+describe("Ollama runtime context", () => {
+  const mk = (id: string, parameters?: string): FakeShow => ({ id, capabilities: ["completion"], parameters });
+  // A developer's own OLLAMA_CONTEXT_LENGTH must not leak into these.
+  const savedEnv = process.env.OLLAMA_CONTEXT_LENGTH;
+  beforeEach(() => {
+    delete process.env.OLLAMA_CONTEXT_LENGTH;
+  });
+  afterEach(() => {
+    if (savedEnv === undefined) delete process.env.OLLAMA_CONTEXT_LENGTH;
+    else process.env.OLLAMA_CONTEXT_LENGTH = savedEnv;
+  });
+
+  test("parseNumCtx reads the Modelfile parameter", () => {
+    expect(parseNumCtx("num_ctx                        16384")).toBe(16_384);
+    expect(parseNumCtx('stop   "<|im_end|>"\ntemperature  0.7\nnum_ctx  8192\ntop_k 20')).toBe(8_192);
+    expect(parseNumCtx("temperature 0.7")).toBeUndefined();
+    expect(parseNumCtx("num_ctx_other 5")).toBeUndefined();
+    expect(parseNumCtx(undefined)).toBeUndefined();
+  });
+
+  test("order: num_ctx, loaded context, server default, Ollama default; never above the trained context", () => {
+    expect(ollamaRuntimeContext({ contextLength: 262_144, numCtx: 16_384 }, 8_192, 32_768)).toBe(16_384);
+    expect(ollamaRuntimeContext({ contextLength: 262_144 }, 8_192, 32_768)).toBe(8_192);
+    expect(ollamaRuntimeContext({ contextLength: 262_144 }, undefined, 32_768)).toBe(32_768);
+    expect(ollamaRuntimeContext({ contextLength: 262_144 })).toBe(OLLAMA_DEFAULT_NUM_CTX);
+    expect(ollamaRuntimeContext(null)).toBe(OLLAMA_DEFAULT_NUM_CTX);
+    expect(ollamaRuntimeContext({ contextLength: 2_048 }, undefined, 32_768)).toBe(2_048);
+    expect(ollamaRuntimeContext({ contextLength: 40_960, numCtx: 131_072 })).toBe(40_960);
+  });
+
+  test("reply budget is a quarter of the window, at most half of a tiny one", () => {
+    expect(maxTokensFor(16_384)).toBe(4_096);
+    expect(maxTokensFor(131_072)).toBe(16_384);
+    expect(maxTokensFor(4_096)).toBe(1_024);
+    expect(maxTokensFor(1_024)).toBe(512);
+  });
+
+  test("a model with num_ctx lists it; one without falls back to /api/ps, then the default", async () => {
+    fake.server.stop(true);
+    fake = fakeServer({
+      shows: [mk("pinned:8b", "num_ctx 16384"), mk("loaded:8b"), mk("cold:8b")],
+      loaded: [
+        { name: "loaded:8b", context_length: 32_768 },
+        // A loaded model that pins its own context keeps it; /api/ps is not consulted for it.
+        { name: "pinned:8b", context_length: 65_536 },
+      ],
+    });
+    const rows = await listServerModels(fake.source(), { timeoutMs: 1_000 });
+    const window = (id: string) => rows!.find((m) => m.id === id)!.contextWindow;
+    expect(window("pinned:8b")).toBe(16_384);
+    expect(window("loaded:8b")).toBe(32_768);
+    expect(window("cold:8b")).toBe(OLLAMA_DEFAULT_NUM_CTX);
+    expect(rows!.find((m) => m.id === "cold:8b")!.maxTokens).toBe(1_024);
+    // One /api/ps for all the models that needed it.
+    expect(fake.seen.filter((s) => s.path === "/api/ps").length).toBe(1);
+  });
+
+  test("no model needs /api/ps when every model pins num_ctx", async () => {
+    fake.server.stop(true);
+    fake = fakeServer({ shows: [mk("a:1b", "num_ctx 8192"), mk("b:1b", "num_ctx 16384")] });
+    await listServerModels(fake.source(), { timeoutMs: 1_000 });
+    expect(fake.seen.some((s) => s.path === "/api/ps")).toBe(false);
+  });
+
+  test("OLLAMA_CONTEXT_LENGTH counts for a server on this machine", async () => {
+    fake.server.stop(true);
+    fake = fakeServer({ shows: [mk("cold:8b")] });
+    process.env.OLLAMA_CONTEXT_LENGTH = "24576";
+    const rows = await listServerModels(fake.source(), { timeoutMs: 1_000 });
+    expect(rows![0]!.contextWindow).toBe(24_576);
   });
 });

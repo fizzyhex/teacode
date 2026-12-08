@@ -16,6 +16,7 @@ import {
   type Tool,
 } from "@earendil-works/pi-ai";
 import type { ModelInfo, ReasoningLevel } from "@teacode/protocol";
+import { withPlainUserTurn } from "../context/context-overflow.ts";
 import { prepareImageForModel } from "./image-prep.ts";
 import { inferModelModalities } from "./modalities.ts";
 import type { CanonicalMessage, ModelProviderAdapter, StreamChunk, StreamRequest } from "./types.ts";
@@ -198,7 +199,7 @@ export class PiAiProviderAdapter implements ModelProviderAdapter {
 
     const context: Context = {
       systemPrompt: req.systemPrompt,
-      messages: await toPiMessages(req.messages, piModel),
+      messages: await toPiMessages(withPlainUserTurn(req.messages), piModel),
       tools: piTools,
     };
 
