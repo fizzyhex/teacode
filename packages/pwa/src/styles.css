@@ -6665,6 +6665,7 @@ button.tc-chip:active {
   left: 0;
   flex-shrink: 0;
   box-sizing: content-box;
+  min-width: var(--fv-num-w, 3ch);
   padding: 0 12px 0 14px;
   text-align: right;
   color: var(--text-muted);

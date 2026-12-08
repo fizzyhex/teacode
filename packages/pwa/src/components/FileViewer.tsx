@@ -64,14 +64,14 @@ export function FileViewer() {
   const html = useMemo(() => {
     if (!lines) return "";
     const coloured = highlightLines(lang, lines);
-    const width = String(lines.length).length;
     return coloured
       .map((code, i) => {
         const n = i + 1;
         const inRange = range !== null && n >= range[0] && n <= range[1];
+        // No inline styles (the page's CSP refuses them): the gutter width is a variable on .fv-lines.
         return (
           `<div class="fv-row${inRange ? " is-range" : ""}" data-n="${n}">` +
-          `<span class="fv-num" style="min-width:${width}ch">${n}</span>` +
+          `<span class="fv-num">${n}</span>` +
           `<span class="fv-code">${code || " "}</span></div>`
         );
       })
@@ -130,7 +130,11 @@ export function FileViewer() {
         )}
         <div ref={bodyRef} class="file-viewer-body tc-code">
           {lines ? (
-            <div class="fv-lines" dangerouslySetInnerHTML={{ __html: html }} />
+            <div
+              class="fv-lines"
+              style={{ "--fv-num-w": `${String(lines.length).length}ch` }}
+              dangerouslySetInnerHTML={{ __html: html }}
+            />
           ) : (
             <div class="file-viewer-loading shimmer-text">Opening…</div>
           )}
