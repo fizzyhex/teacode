@@ -110,6 +110,7 @@ mod rich_code;
 mod run_on;
 mod schedules;
 mod session_removal;
+mod session_rename;
 mod session_status;
 mod titlebar;
 mod turn_tools;
@@ -123,6 +124,7 @@ use mcp::{McpSheetSnapshot, McpUiState};
 use providers::ProviderUiState;
 use remote::{RemoteFocus, RemoteSheetSnapshot, RemoteUiState};
 use run_on::{RunOnSnapshot, RunOnUiState};
+use session_rename::{RenameSite, SessionRename};
 use session_status::{RowBg, SessionStatusState};
 use schedules::{EditingMessage, EditingScheduleItem, SchedulePopover};
 
@@ -707,6 +709,8 @@ enum MenuAction {
     },
     /// The send button's menu: send the draft without asking for a reply.
     SendWithoutFollowUp,
+    /// Rename a session in place, in the sidebar row or on its tab.
+    RenameSession(String, RenameSite),
 }
 
 #[derive(Clone)]
@@ -887,6 +891,8 @@ pub struct TeaCodeApp {
     asks_ui: asks::AsksUi,
     /// Sidebar status clusters: unread tracking and the hovered tooltip.
     session_status: SessionStatusState,
+    /// The session title being edited in place (sidebar row or chat tab).
+    session_rename: SessionRename,
     macros: Vec<MacroInfo>,
     usage_limits: Vec<UsageLimit>,
 
@@ -1089,6 +1095,13 @@ impl TeaCodeApp {
         let message_edit_input = cx.new(|cx| TextInput::new("Edit message…", true, cx));
         let invite_label_input = cx.new(|cx| TextInput::new("Label (optional)", false, cx).with_field_height());
 
+        let session_rename_input = cx.new(|cx| TextInput::new("Automatic title", false, cx).bare());
+        cx.subscribe(&session_rename_input, |this, input, ev, cx| match ev {
+            TextInputEvent::ContextMenu(pos) => this.open_input_menu(input, *pos, cx),
+            _ => {}
+        })
+        .detach();
+
         cx.subscribe(&rename_device_input, |this, _input, ev, cx| match ev {
             TextInputEvent::Submit(_) => this.commit_rename_device(cx),
             _ => {}
@@ -1287,6 +1300,7 @@ impl TeaCodeApp {
             provider_ui: ProviderUiState::default(),
             asks_ui: asks::AsksUi::default(),
             session_status: SessionStatusState::load(),
+            session_rename: SessionRename::new(session_rename_input),
             macros: Vec::new(),
             usage_limits: Vec::new(),
             sessions: initial_sessions,
@@ -1469,6 +1483,11 @@ impl TeaCodeApp {
     /// before the focused input sees them.
     fn on_capture_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = ev.keystroke.key.as_str();
+
+        if matches!(key, "escape" | "enter") && self.session_rename_key(key, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
 
         if key == "escape" && crate::scroll::cancel_autoscroll(cx) {
             cx.stop_propagation();
@@ -1907,6 +1926,8 @@ impl TeaCodeApp {
             };
             self.focus_neighbour(dx, dy, cx);
             true
+        } else if key == "f2" && !m.alt && !m.shift && !ctrl {
+            self.rename_active_session(window, cx)
         } else if key == "escape" {
             if self.is_active_streaming() {
                 self.stop_turn();
@@ -2042,6 +2063,11 @@ impl TeaCodeApp {
                     || tag.starts_with("settings.") =>
             {
                 self.handle_devices_response(&tag, result, cx);
+            }
+            RpcInbox::Response { tag, result } if tag == "session.rename" => {
+                if let Err(err) = result {
+                    self.on_rename_failed(&err.to_string(), cx);
+                }
             }
             RpcInbox::Response { tag, result } if tag.starts_with("ask.") => {
                 self.handle_ask_response(&tag, result, cx);
@@ -4549,6 +4575,7 @@ impl TeaCodeApp {
             MenuAction::InsertMention => self.begin_mention(window, cx),
             MenuAction::OpenSession(id) => self.select_session(id, cx),
             MenuAction::CloseSubagentTab(sub_id) => self.close_subagent_tab(sub_id, cx),
+            MenuAction::RenameSession(id, site) => self.begin_rename_session(id, site, window, cx),
             MenuAction::DeleteSession(id) => self.open_confirm_delete(id),
             MenuAction::NewSession => self.create_session(cx),
             MenuAction::FilterSessions(filter) => self.session_device_filter = filter,
@@ -9598,6 +9625,8 @@ impl TeaCodeApp {
                         let cwd_menu = s.cwd.clone();
                         let is_active = active_id.as_deref() == Some(s.id.as_str());
                         let is_offline = s.offline;
+                        let renaming_here = self.session_rename.editing(&s.id, RenameSite::Sidebar);
+                        let sid_title = s.id.clone();
                         let is_peer = s.device.is_some()
                             || crate::protocol::parse_session_ref(&s.id).is_some_and(|r| r.device_id.is_some());
                         let group_name = SharedString::from(format!("sess-g-{}", s.id));
@@ -9648,18 +9677,39 @@ impl TeaCodeApp {
                                     this.toast("This device is offline", false, cx);
                                     return;
                                 }
+                                // A click in the rename field is the field's.
+                                if renaming_here {
+                                    return;
+                                }
                                 this.select_session(sid.clone(), cx);
                                 cx.notify();
                             }))
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                    // The field has its own menu (cut, copy, paste).
+                                    if renaming_here {
+                                        return;
+                                    }
                                     let mut entries = vec![
                                         item("Open", None, MenuAction::OpenSession(sid_menu.clone())),
+                                    ];
+                                    if this.is_owner() {
+                                        entries.push(MenuEntry::Item {
+                                            icon: None,
+                                            label: "Rename".into(),
+                                            hint: is_active.then_some("F2"),
+                                            action: MenuAction::RenameSession(sid_menu.clone(), RenameSite::Sidebar),
+                                            disabled: is_offline,
+                                            danger: false,
+                                            checked: false,
+                                        });
+                                    }
+                                    entries.extend([
                                         item("New session", Some("Ctrl+N"), MenuAction::NewSession),
                                         MenuEntry::Separator,
                                         item("Copy session ID", None, MenuAction::CopyText(sid_menu.clone(), "session ID")),
-                                    ];
+                                    ]);
                                     if let Some(c) = &cwd_menu {
                                         entries.push(item("Copy working directory", None, MenuAction::CopyText(c.clone(), "path")));
                                     }
@@ -9679,8 +9729,11 @@ impl TeaCodeApp {
                                     .flex()
                                     .items_center()
                                     .gap(px(8.))
-                                    .child(
+                                    .child(if renaming_here {
+                                        self.render_rename_field(SharedString::from(format!("sess-rename-{}", s.id)))
+                                    } else {
                                         div()
+                                            .id(SharedString::from(format!("sess-title-{}", s.id)))
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
@@ -9692,9 +9745,17 @@ impl TeaCodeApp {
                                             } else {
                                                 colors::TEXT_SECONDARY()
                                             })
-                                            .child(s.title.clone()),
-                                    )
-                                    .child(
+                                            // Double-click the title to rename it.
+                                            .on_click(cx.listener(move |this, ev: &ClickEvent, w, cx| {
+                                                if ev.click_count() >= 2 && !is_offline {
+                                                    this.begin_rename_session(sid_title.clone(), RenameSite::Sidebar, w, cx);
+                                                    cx.stop_propagation();
+                                                }
+                                            }))
+                                            .child(s.title.clone())
+                                            .into_any_element()
+                                    })
+                                    .when(!renaming_here, |d| d.child(
                                         div()
                                             .flex_shrink_0()
                                             .text_size(px(10.5))
@@ -9706,7 +9767,7 @@ impl TeaCodeApp {
                                             } else {
                                                 relative_time(&s.updated_at)
                                             }),
-                                    ),
+                                    )),
                             )
                             .child(
                                 // Folder on the left, status cluster on the right.
@@ -9749,6 +9810,7 @@ impl TeaCodeApp {
                                     .bg(colors::BG_HOVER())
                                     .text_color(colors::TEXT_MUTED())
                                     .opacity(0.0)
+                                    .when(renaming_here, |d| d.hidden())
                                     .group_hover(group_name, |st| st.opacity(1.0))
                                     .hover(|st| st.text_color(colors::ACCENT_RED()).bg(mix(colors::BG_HOVER(), colors::ACCENT_RED(), 0.16)))
                                     .tooltip(tooltip("Delete", None))
@@ -9931,23 +9993,51 @@ impl TeaCodeApp {
                         let chat_tab_id_menu = chat_tab_id.clone();
                         let chat_tooltip = format!("{} [{}]", chat_title, chat_tab_id);
                         let chat_tile_menu = self.tile_menu_entries(&ActiveTab::Chat);
-                        self.draggable(self.raise_tab("chat", tab_item(
+                        let renaming_tab = self.session_rename.editing(&active_sid, RenameSite::Tab);
+                        let rename_sid = active_sid.clone();
+                        let rename_sid_menu = active_sid.clone();
+                        let can_rename = !active_sid.is_empty() && self.is_owner();
+                        let chat_label: AnyElement = if renaming_tab {
+                            self.render_rename_field(SharedString::from("stab-main-chat-rename"))
+                        } else {
+                            div().flex_1().min_w_0().truncate().child(chat_title).into_any_element()
+                        };
+                        self.draggable(self.raise_tab("chat", tab_item_el(
                             SharedString::from("stab-main-chat"),
                             Icon::ChatCircle,
                             icon_color,
-                            chat_title,
+                            chat_label,
                             chat_active,
                         )), &ActiveTab::Chat, cx)
                         .children(self.tiled_mark(&ActiveTab::Chat, chat_active))
-                        .tooltip(tooltip(chat_tooltip, None))
-                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                        .when(!renaming_tab, |d| d.tooltip(tooltip(chat_tooltip, None)))
+                        .on_click(cx.listener(move |this, ev: &ClickEvent, w, cx| {
+                            if this.session_rename.editing(&rename_sid, RenameSite::Tab) {
+                                return;
+                            }
+                            // Double-click the tab to rename its session.
+                            if ev.click_count() >= 2 && can_rename {
+                                this.begin_rename_session(rename_sid.clone(), RenameSite::Tab, w, cx);
+                                return;
+                            }
                             this.active_tab = Some(ActiveTab::Chat);
                             cx.notify();
                         }))
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                if this.session_rename.editing(&rename_sid_menu, RenameSite::Tab) {
+                                    return;
+                                }
                                 let mut entries = chat_tile_menu.clone();
+                                if can_rename {
+                                    entries.push(icon_item(
+                                        Icon::PencilSimple,
+                                        "Rename session",
+                                        Some("F2"),
+                                        MenuAction::RenameSession(rename_sid_menu.clone(), RenameSite::Tab),
+                                    ));
+                                }
                                 entries.extend([
                                     icon_item(
                                         Icon::Copy,
@@ -14892,6 +14982,17 @@ fn tab_item(
     label: impl Into<SharedString>,
     active: bool,
 ) -> StatefulHoverDiv {
+    tab_item_el(id, which, icon_color, div().flex_1().min_w_0().truncate().child(label.into()).into_any_element(), active)
+}
+
+/// A tab whose label is any element (the chat tab swaps in its rename field).
+fn tab_item_el(
+    id: impl Into<gpui::ElementId>,
+    which: Icon,
+    icon_color: Rgba,
+    label: AnyElement,
+    active: bool,
+) -> StatefulHoverDiv {
     let fg = if active { colors::TEXT_PRIMARY() } else { colors::TEXT_SECONDARY() };
     div()
         .id(id)
@@ -14930,7 +15031,7 @@ fn tab_item(
                 .hover(|s| s.bg(colors::BG_HOVER()).text_color(colors::TEXT_PRIMARY()))
         })
         .child(icon(which, 13.5, icon_color))
-        .child(div().flex_1().min_w_0().truncate().child(label.into()))
+        .child(label)
 }
 
 #[cfg(test)]
