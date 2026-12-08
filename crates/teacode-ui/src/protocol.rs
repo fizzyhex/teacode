@@ -372,7 +372,7 @@ pub struct ModelInfo {
     /// The linked device the model lives on; `None` for this daemon's own.
     #[serde(default)]
     pub device: Option<DeviceRef>,
-    /// "local" (default), "remote-stream" (output streams from the device, tools run here)
+    /// "local" (default), "remote-stream" (output streams from the device, tools run locally)
     /// or "remote-session" (a vendor agent that runs on the device: "runs on <device>").
     #[serde(default)]
     pub runs_on: Option<String>,

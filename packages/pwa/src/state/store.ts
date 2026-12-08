@@ -234,13 +234,33 @@ async function refreshReachability(): Promise<void> {
   }
 }
 
-export function showToast(msg: string): void {
-  toastMessage.value = msg;
+/** A button on the toast (Undo), shown for as long as the toast is. */
+export const toastAction = signal<{ label: string; run: () => void } | null>(null);
+
+export function showToast(msg: string, opts: { action?: { label: string; run: () => void }; ms?: number } = {}): void {
+  batch(() => {
+    toastMessage.value = msg;
+    toastAction.value = opts.action ?? null;
+  });
   if (toastTimer) clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => {
+  toastTimer = setTimeout(dismissToast, opts.ms ?? 4000);
+}
+
+export function dismissToast(): void {
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = null;
+  batch(() => {
     toastMessage.value = null;
-    toastTimer = null;
-  }, 4000);
+    toastAction.value = null;
+  });
+}
+
+/** Read out by a screen reader (a polite, visually hidden live region in App). */
+export const announcement = signal("");
+export function announce(msg: string): void {
+  // Cleared first so the same words twice are still read twice.
+  announcement.value = "";
+  setTimeout(() => (announcement.value = msg), 30);
 }
 
 // ---------------------------------------------------------------------------
@@ -897,6 +917,136 @@ export async function createSession(opts?: string | { title?: string; cwd?: stri
     }
   } catch (err) {
     showToast(err instanceof Error ? err.message : "Could not create session.");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Rename, and delete with Undo (the sessions list's swipe actions)
+// ---------------------------------------------------------------------------
+
+/** How long a deleted session can be brought back before `session.delete` goes. */
+export const UNDO_DELETE_MS = 5000;
+/** Sessions deleted from the list whose `session.delete` waits out the Undo toast. */
+export const deferredDeletes = signal<ReadonlySet<string>>(new Set());
+/** The session an Undo just brought back: its row plays its way back in, once. */
+export const restoredSessionId = signal<string | null>(null);
+const deferredTimers = new Map<string, ReturnType<typeof setTimeout>>();
+let flushOnHideBound = false;
+
+/** Whether this page may rename and delete `s` from the list: the owner, and its device online. */
+export function canEditSession(s: SessionSummary): boolean {
+  return isOwner.value && !s.offline;
+}
+
+/**
+ * Delete a session, with a few seconds to take it back: it leaves the list at
+ * once and the daemon is told when the Undo toast runs out (or straight away
+ * if the page is hidden or closed first, so the intent is never dropped).
+ */
+export function deleteSessionWithUndo(id: string): void {
+  // One Undo at a time: one still waiting goes now.
+  flushDeferredDeletes();
+  bindFlushOnHide();
+  pendingDeletes.add(id);
+  deferredDeletes.value = new Set([...deferredDeletes.value, id]);
+  if (openedSessionId === id || activeSession.value?.id === id) {
+    // Never discarded as empty on the way out: this delete is the one that goes.
+    openedSessionId = null;
+    closeActiveSession();
+    navigateToHash("#", true);
+    route.value = { kind: "home" };
+  }
+  deferredTimers.set(
+    id,
+    setTimeout(() => commitDeferredDelete(id), UNDO_DELETE_MS),
+  );
+  showToast("Session deleted", { action: { label: "Undo", run: () => undoSessionDelete(id) }, ms: UNDO_DELETE_MS });
+  announce(`Session deleted. Undo is available for ${UNDO_DELETE_MS / 1000} seconds.`);
+}
+
+export function undoSessionDelete(id: string): void {
+  const timer = deferredTimers.get(id);
+  if (!timer) return;
+  clearTimeout(timer);
+  deferredTimers.delete(id);
+  pendingDeletes.delete(id);
+  const next = new Set(deferredDeletes.value);
+  next.delete(id);
+  batch(() => {
+    deferredDeletes.value = next;
+    restoredSessionId.value = id;
+  });
+  dismissToast();
+  announce("Session restored");
+  // A reconnect while it waited listed sessions without it: ask again.
+  if (!sessions.value.some((s) => s.id === id)) void loadSessions();
+}
+
+/** Send every delete still waiting on its Undo, now. */
+export function flushDeferredDeletes(): void {
+  for (const id of [...deferredTimers.keys()]) commitDeferredDelete(id);
+}
+
+function commitDeferredDelete(id: string): void {
+  const timer = deferredTimers.get(id);
+  if (!timer) return;
+  clearTimeout(timer);
+  deferredTimers.delete(id);
+  const settle = () => {
+    pendingDeletes.delete(id);
+    const next = new Set(deferredDeletes.value);
+    next.delete(id);
+    deferredDeletes.value = next;
+  };
+  if (isDemoMesh()) {
+    batch(() => {
+      sessions.value = sessions.value.filter((s) => s.id !== id);
+      settle();
+    });
+    return;
+  }
+  rpc
+    .call("session.delete", { id })
+    .then(() => {
+      onSessionDeleted(id);
+      settle();
+    })
+    .catch((err: unknown) => {
+      // Not deleted after all: it comes back, and the user is told.
+      batch(() => {
+        settle();
+        restoredSessionId.value = id;
+      });
+      showToast(err instanceof Error && err.message ? `Could not delete: ${err.message}` : "Could not delete that session.");
+    });
+}
+
+function bindFlushOnHide(): void {
+  if (flushOnHideBound) return;
+  flushOnHideBound = true;
+  window.addEventListener("pagehide", flushDeferredDeletes);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") flushDeferredDeletes();
+  });
+}
+
+/** Give a session a new title (shown at once; put back if the daemon refuses). */
+export async function renameSession(id: string, title: string): Promise<void> {
+  const next = title.trim().slice(0, 200);
+  const before = sessions.value.find((s) => s.id === id)?.title;
+  if (!next || next === before) return;
+  const retitle = (t: string) =>
+    batch(() => {
+      sessions.value = sessions.value.map((s) => (s.id === id ? { ...s, title: t } : s));
+      if (activeSession.value?.id === id) activeSession.value = { ...activeSession.value, title: t };
+    });
+  retitle(next);
+  if (isDemoMesh()) return;
+  try {
+    await rpc.call("session.rename", { id, title: next });
+  } catch (err) {
+    if (before !== undefined) retitle(before);
+    showToast(err instanceof Error && err.message ? err.message : "Could not rename that session.");
   }
 }
 

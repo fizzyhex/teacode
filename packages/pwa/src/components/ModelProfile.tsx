@@ -205,7 +205,7 @@ function ProfileBody({ handle, model }: { handle: ModelHandle; model: ModelInfo 
               <>
                 {model.device.name}
                 <span class="mp-muted">
-                  {model.runsOn === "remote-session" ? " · runs there" : " · tools run here"}
+                  {model.runsOn === "remote-session" ? " · runs there" : " · tools run locally"}
                 </span>
               </>
             ) : (

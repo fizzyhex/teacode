@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from "preact/hooks";
+import { subagentTabMenu, transcriptMenu } from "../lib/context-menus.ts";
+import { followSuspended, lineHoldActive, resumeFollow } from "../lib/line-hold.ts";
 import { navigateToHash } from "../lib/routing.ts";
 import {
   activeSession,
@@ -6,6 +8,7 @@ import {
   currentAsks,
   isOwner,
   sessionLoading,
+  sessions,
   signOut,
 } from "../state/store.ts";
 import { ApprovalStack } from "./ApprovalCard.tsx";
@@ -13,6 +16,7 @@ import { AskPendingPill } from "./AskCard.tsx";
 import { Composer } from "./Composer.tsx";
 import { ModelProfileHost } from "./ModelProfile.tsx";
 import { ConnectionCup, connectionProblem } from "./ConnectionCup.tsx";
+import { hasTextSelection, useContextMenu } from "./ContextMenu.tsx";
 import { Icon } from "./Icon.tsx";
 import { NotificationButton } from "./NotificationButton.tsx";
 import { ScheduledTray } from "./ScheduledTray.tsx";
@@ -43,8 +47,11 @@ export function SessionView() {
     asks.length +
     sections.reduce((acc, s) => acc + s.content.length, 0);
 
+  // A new session or subagent view follows the bottom again.
+  useEffect(() => resumeFollow(), [subId, session?.id]);
+
   useEffect(() => {
-    if (!atBottom) return;
+    if (!atBottom || lineHoldActive() || followSuspended()) return;
     const el = scrollRef.current;
     if (el) {
       el.scrollTop = el.scrollHeight;
@@ -60,7 +67,8 @@ export function SessionView() {
     const el = scrollRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(() => {
-      if (atBottomRef.current) el.scrollTop = el.scrollHeight;
+      // Not while a toggled "Worked for …" line is held in place (lib/line-hold.ts).
+      if (atBottomRef.current && !lineHoldActive() && !followSuspended()) el.scrollTop = el.scrollHeight;
     });
     observer.observe(el);
     if (el.firstElementChild) observer.observe(el.firstElementChild);
@@ -71,15 +79,50 @@ export function SessionView() {
     const el = scrollRef.current;
     if (!el) return;
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-    setAtBottom(dist < 80);
+    if (dist < 2) resumeFollow();
+    setAtBottom(dist < 80 && !followSuspended());
   };
 
   const scrollToBottom = () => {
     const el = scrollRef.current;
     if (!el) return;
+    resumeFollow();
     el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
     setAtBottom(true);
   };
+
+  // Desktop: the chat background's menu (empty space and the quiet lines between messages).
+  useContextMenu(scrollRef, (origin) =>
+    origin === scrollRef.current || origin.matches(".transcript-inner, .transcript-items") || origin.closest(".thinking-row, .turn-end, .handover-line")
+      ? {
+          label: "Chat",
+          sessionId: activeSession.value?.id,
+          selectRoot: scrollRef.current?.querySelector<HTMLElement>(".transcript-items") ?? null,
+          entries: transcriptMenu({ hasSelection: hasTextSelection(), owner: isOwner.value }),
+        }
+      : null,
+  );
+
+  // The Main and subagent pills stand for the desktop's tabs: their menu (Copy Tab ID).
+  const tabsRef = useRef<HTMLElement | null>(null);
+  useContextMenu(
+    tabsRef,
+    (origin) => {
+      const pill = origin.closest<HTMLElement>("[data-sub-id]");
+      const sid = activeSession.value?.id;
+      if (!pill || !sid) return null;
+      return {
+        label: "Tab",
+        entries: subagentTabMenu({
+          sessionId: sid,
+          subagentId: pill.dataset.subId || null,
+          owner: isOwner.value,
+          title: sessions.value.find((x) => x.id === sid)?.title ?? activeSession.value?.title ?? "",
+        }),
+      };
+    },
+    { longPress: "[data-sub-id]" },
+  );
 
   if (sessionLoading.value && !session) {
     return (
@@ -143,9 +186,10 @@ export function SessionView() {
       </header>
 
       {session.subagents.length > 0 && (
-        <nav class="subagent-bar" aria-label="Subagents">
+        <nav ref={tabsRef} class="subagent-bar" aria-label="Subagents">
           <button
             type="button"
+            data-sub-id=""
             class={!subId ? "subagent-pill subagent-pill-active" : "subagent-pill"}
             onClick={() => {
               activeSubagentId.value = null;
@@ -157,6 +201,7 @@ export function SessionView() {
             <button
               key={sub.id}
               type="button"
+              data-sub-id={sub.id}
               class={subId === sub.id ? "subagent-pill subagent-pill-active" : "subagent-pill"}
               onClick={() => {
                 activeSubagentId.value = sub.id;

@@ -1736,31 +1736,57 @@ button:disabled {
   color: var(--text-muted);
 }
 
-/* An ended turn's tool calls, folded into its "Worked for …" line. Opened,
-   the run lays its rows out as if it weren't there. Folded, it stays in the
-   page (hidden until found) with no height, and takes back the gap before it. */
+/* An ended turn's tool calls, folded into its "Worked for …" line. A run
+   opens and folds by easing its height (a grid row, 0fr to 1fr), opacity and
+   the gap before it. Folded, it stays in the page (hidden until found, which
+   Transcript.tsx sets once the fold has finished) with no height, and takes
+   back the gap before it. `.open` and `.instant` are set by FoldedTools. */
 .turn-tools {
-  display: contents;
-}
-
-.turn-tools[hidden] {
-  display: block;
+  display: grid;
+  grid-template-rows: 0fr;
   margin-top: -12px;
+  opacity: 0;
+  transition:
+    grid-template-rows var(--dur-slow) var(--ease-out),
+    margin-top var(--dur-slow) var(--ease-out),
+    opacity var(--dur-slow) var(--ease-out);
 }
 
-.turn-end {
+.turn-tools.open {
+  grid-template-rows: 1fr;
+  margin-top: 0;
+  opacity: 1;
+}
+
+.turn-tools.instant,
+.turn-tools.instant .turn-tools-rows {
+  transition: none;
+}
+
+/* The run clips its rows; they slide down from under the line above as it
+   grows, and back up under it as it folds. The line itself never moves. */
+.turn-tools-rows {
+  min-height: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  margin: -4px 0;
+  gap: 12px;
+  transform: translateY(-16px);
+  transition: transform var(--dur-slow) var(--ease-out);
 }
 
+.turn-tools.open .turn-tools-rows {
+  transform: none;
+}
+
+/* The line opens its turn, so it belongs to the reply below it more than to
+   the message above. */
 .turn-line {
   align-self: flex-start;
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  margin: 0;
+  margin: -2px 0 -4px;
   padding: 0 2px;
   background: none;
   border: none;
@@ -1777,7 +1803,7 @@ button:disabled {
 
 .turn-line-caret {
   flex-shrink: 0;
-  transition: transform var(--dur-fast) var(--ease-out);
+  transition: transform var(--dur-slow) var(--ease-out);
 }
 
 .turn-line-toggle[aria-expanded="true"] .turn-line-caret {
@@ -3012,16 +3038,8 @@ button:disabled {
   touch-action: manipulation;
 }
 
-/* A file chip's menu (right-click or long-press), where it was opened. */
 .md-body-wrap {
   position: relative;
-}
-
-.path-menu {
-  min-width: 200px;
-  padding: 4px;
-  transform-origin: top left;
-  z-index: 40;
 }
 
 .send-menu {
@@ -3108,6 +3126,138 @@ button:disabled {
   .menu-item {
     min-height: var(--hit);
   }
+}
+
+/* Context menus (components/ContextMenu.tsx): at the pointer, kept on screen,
+   above sheets and the viewer; on a phone, opened by a finger, a sheet instead. */
+.ctx-menu {
+  position: fixed;
+  z-index: 70;
+  min-width: 200px;
+  max-width: min(320px, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  transform-origin: top left;
+  outline: none;
+}
+
+.ctx-item {
+  flex-shrink: 0;
+}
+
+.ctx-item:focus-visible,
+.ctx-item:focus {
+  outline: none;
+  background: var(--bg-hover);
+}
+
+.ctx-item:disabled {
+  color: var(--text-muted);
+  opacity: 0.55;
+  cursor: default;
+}
+
+.ctx-item:disabled:hover {
+  background: transparent;
+}
+
+.ctx-item-danger,
+.ctx-item-danger .icon {
+  color: var(--accent-red);
+}
+
+.ctx-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ctx-hint {
+  margin-left: 12px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.ctx-icon-gap {
+  width: 16px;
+  flex-shrink: 0;
+}
+
+.ctx-sep {
+  height: 1px;
+  margin: 3px 6px;
+  background: var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.ctx-sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.5);
+  overscroll-behavior: contain;
+  animation: fade-in var(--dur) var(--ease-out);
+}
+
+.ctx-sheet {
+  width: 100%;
+  max-height: 80vh;
+  overflow-y: auto;
+  padding: 6px 8px calc(8px + env(safe-area-inset-bottom));
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  background: var(--bg-popover);
+  border-top: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+  box-shadow: var(--shadow-float);
+  outline: none;
+  animation: sheet-up var(--dur-slow) var(--ease-out);
+}
+
+.ctx-sheet .menu-item {
+  min-height: var(--hit);
+  font-size: 15px;
+}
+
+.ctx-sheet-title {
+  padding: 8px 10px 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A finger held on something with a menu (lib/long-press.ts): the menu answers, not the
+   system's word selection or callout. Only while pressed, so text stays selectable. */
+.is-pressing,
+.is-pressing * {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* Things that are only ever pressed (rows, pills, pictures) never get the system callout. */
+.session-row,
+.scheduled-row,
+.tool-summary,
+.subagent-pill,
+.cup-wrap,
+.tc-chip-model,
+.media-img,
+.md-embed-frame,
+.file-viewer-head {
+  -webkit-touch-callout: none;
 }
 
 /* `@` and `$` pickers, above the composer */
@@ -3671,6 +3821,29 @@ button:disabled {
   text-align: center;
   text-wrap: balance;
   animation: toast-in var(--dur-slow) var(--ease-out);
+}
+
+/* Message plus one action (Undo): the button sits at the pill's end. */
+.toast-with-action {
+  padding: 4px 4px 4px 14px;
+  gap: 10px;
+}
+
+.toast-action {
+  min-height: var(--h-xs);
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: rgba(168, 255, 187, 0.1);
+  color: var(--accent-leaf);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+@media (hover: hover) {
+  .toast-action:hover {
+    background: rgba(168, 255, 187, 0.18);
+  }
 }
 
 @keyframes toast-in {
@@ -5430,26 +5603,187 @@ button.tc-chip:active {
   }
 }
 
-/* Sits inside its own row (over the cwd line, growing up from the row's bottom edge) so
-   it never covers a neighbouring row's title. */
-.session-status-popover {
+/* Swipe a row left for Rename and Delete (components/swipe-rows.ts moves them).
+   The row slides over its actions inside a clip; only transform and opacity change. */
+.swipe-clip {
+  position: relative;
+  overflow: hidden;
+  border-radius: var(--radius-sm);
+  isolation: isolate;
+}
+
+.swipe-surface {
+  position: relative;
+  z-index: 1;
+  /* Opaque, so the actions behind never show through. */
+  background: var(--row-bg);
+  /* Vertical pans stay the list's; sideways is ours. */
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+/* Inside the clip the ring would be cut off: draw it inside. */
+.swipe-surface:focus-visible {
+  outline-offset: -2px;
+}
+
+/* Dragging or springing: the row follows script, never a CSS transition. */
+.swipe-item[data-swipe-live] .swipe-surface {
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
+  will-change: transform;
+}
+
+.swipe-actions {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.swipe-item:not([data-swipe-live]):not([data-swipe-open]) .swipe-actions {
+  visibility: hidden;
+}
+
+.swipe-action {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 100%;
+  /* Wide enough to stay filled past a full-width pull. */
+  width: 200%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  color: #fff;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  will-change: transform;
+}
+
+.swipe-item[data-swipe-open] .swipe-action {
+  pointer-events: auto;
+}
+
+.swipe-action:focus-visible {
+  outline-offset: -3px;
+  outline-color: rgba(255, 255, 255, 0.7);
+}
+
+.swipe-action-label {
+  width: 76px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  will-change: transform, opacity;
+}
+
+.swipe-action-icon {
+  width: 18px;
+  height: 18px;
+  transition: transform var(--dur) cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.swipe-action-rename {
+  background: #3a3a41;
+}
+
+.swipe-action-delete {
+  background: #c9353b;
+  transition: background var(--dur) var(--ease-out);
+}
+
+/* Past the line, letting go deletes: Delete takes the whole width, brighter, its glyph swells. */
+.swipe-item[data-swipe-committed] .swipe-action-delete {
+  background: #e5484d;
+}
+
+.swipe-item[data-swipe-committed] .swipe-action-delete .swipe-action-icon {
+  transform: scale(1.2);
+}
+
+.swipe-item[data-swipe-committed] .swipe-action-delete .swipe-action-text {
+  opacity: 0;
+  transform: translateY(-2px);
+}
+
+.swipe-action-text {
+  transition:
+    opacity var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+
+/* Keyboard (and a hovering mouse): a way to the same actions without dragging. */
+.session-row-more {
   position: absolute;
   right: 8px;
-  bottom: 6px;
-  max-width: calc(100% - 16px);
-  max-height: calc(100% - 12px);
-  overflow: hidden;
-  padding: 5px 9px;
-  border-radius: var(--radius-xs);
-  background: var(--bg-popover);
+  top: 50%;
+  z-index: 2;
+  width: var(--h-xs);
+  height: var(--h-xs);
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border-radius: var(--radius-pill);
   border: 1px solid var(--border-strong);
-  box-shadow: var(--shadow-float);
-  font-size: 11.5px;
+  background: var(--bg-popover);
+  color: var(--text-secondary);
+  transform: translateY(-50%);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-fast) var(--ease-out);
+}
+
+.session-row-more:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .swipe-item:hover .session-row-more {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .session-row-more:hover {
+    color: var(--text-primary);
+  }
+}
+
+.swipe-item[data-swipe-open] .session-row-more,
+.swipe-item[data-swipe-live] .session-row-more {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.session-rename-input {
+  flex: 1;
+  min-width: 0;
+  /* The field's box grows outwards so the text stays where the title was. */
+  margin: -3px -6px;
+  padding: 2px 5px;
+  line-height: 1.25;
+  font-family: inherit;
+  font-size: 14px;
   font-weight: 500;
-  line-height: 1.35;
   color: var(--text-primary);
-  z-index: 25;
-  animation: pop-in var(--dur-fast) var(--ease-out);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xs);
+  outline: none;
+}
+
+.session-rename-input:focus {
+  border-color: rgba(168, 255, 187, 0.45);
 }
 
 @keyframes agent-spin {

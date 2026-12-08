@@ -43,6 +43,7 @@ export type IconName =
   | "terminal"
   | "timer"
   | "trash"
+  | "dots-three"
   | "warning"
   | "x"
   | "arrow-bend-up-left"
@@ -384,6 +385,14 @@ export function Icon({ name, class: className }: IconProps): JSX.Element {
           <circle cx="128" cy="136" r="88" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
           <line x1="128" y1="136" x2="168" y2="96" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
           <line x1="104" y1="16" x2="152" y2="16" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+        </svg>
+      );
+    case "dots-three":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">
+          <circle cx="60" cy="128" r="16" />
+          <circle cx="128" cy="128" r="16" />
+          <circle cx="196" cy="128" r="16" />
         </svg>
       );
     case "trash":
