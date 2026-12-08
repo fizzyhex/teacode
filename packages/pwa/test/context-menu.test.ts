@@ -75,9 +75,12 @@ describe("menu model", () => {
 });
 
 describe("menus match the desktop's", () => {
-  test("session row: open, new, copy ids, then a red delete that asks twice", () => {
-    const m = sessionRowMenu({ id: "s-1", cwd: "C:/work", owner: true });
-    expect(shape(m)).toEqual(["Open", "New session", "—", "Copy session ID", "Copy working directory", "—", "!Delete session…"]);
+  test("session row: open, rename, new, copy ids, then a red delete that asks twice", () => {
+    const m = sessionRowMenu({ id: "s-1", cwd: "C:/work", owner: true, title: "Fix it" });
+    expect(shape(m)).toEqual(["Open", "Rename", "New session", "—", "Copy session ID", "Copy working directory", "—", "!Delete session…"]);
+    expect(find(m, "Rename").action).toEqual({ type: "renameSession", id: "s-1", title: "Fix it" });
+    // A session on a device that's offline can't be renamed now.
+    expect(find(sessionRowMenu({ id: "s-1", owner: true, offline: true }), "Rename").disabled).toBe(true);
     expect(find(m, "Delete session…").confirm).toBe("Tap again to delete");
     expect(find(m, "Delete session…").action).toEqual({ type: "deleteSession", id: "s-1" });
     expect(find(m, "Copy working directory").action).toEqual({ type: "copy", text: "C:/work", what: "Path" });
@@ -173,7 +176,8 @@ describe("menus match the desktop's", () => {
     expect(tabId("s-1", null)).toBe("s-1:chat");
     expect(tabId("s-1", "sub-2")).toBe("s-1:sub:sub-2");
     expect(shape(subagentTabMenu({ sessionId: "s-1", subagentId: "sub-2", owner: true }))).toEqual(["Copy Tab ID"]);
-    expect(shape(subagentTabMenu({ sessionId: "s-1", subagentId: null, owner: true }))).toEqual(["Copy Tab ID", "—", "New session"]);
+    expect(shape(subagentTabMenu({ sessionId: "s-1", subagentId: null, owner: true }))).toEqual(["Rename session", "Copy Tab ID", "—", "New session"]);
+    expect(shape(subagentTabMenu({ sessionId: "s-1", subagentId: null, owner: false }))).toEqual(["Copy Tab ID"]);
     expect(shape(connectionMenu({ owner: true }))).toEqual(["Devices…"]);
     expect(connectionMenu({ owner: false })).toEqual([]);
   });
@@ -224,6 +228,23 @@ describe("long-press binding", () => {
     root.dispatchEvent(click);
     expect(click.defaultPrevented).toBe(true);
     expect(root.classes.has(PRESSING_CLASS)).toBe(false);
+    off();
+  });
+
+  test("a finger held on long after the menu opened still doesn't click as it lifts", async () => {
+    const root = new FakeEl();
+    const off = bindLongPress(root as unknown as HTMLElement, ".x", () => true);
+    root.dispatchEvent(pointer("pointerdown"));
+    await wait(1500);
+    root.dispatchEvent(pointer("pointerup"));
+    const click = pointer("click");
+    root.dispatchEvent(click);
+    expect(click.defaultPrevented).toBe(true);
+    // The next tap is a tap.
+    await wait(450);
+    const later = pointer("click");
+    root.dispatchEvent(later);
+    expect(later.defaultPrevented).toBe(false);
     off();
   });
 

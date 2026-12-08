@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import { subagentTabMenu } from "../lib/context-menus.ts";
+import { subagentTabMenu, transcriptMenu } from "../lib/context-menus.ts";
 import { navigateToHash } from "../lib/routing.ts";
 import {
   activeSession,
@@ -7,6 +7,7 @@ import {
   currentAsks,
   isOwner,
   sessionLoading,
+  sessions,
   signOut,
 } from "../state/store.ts";
 import { ApprovalStack } from "./ApprovalCard.tsx";
@@ -14,7 +15,7 @@ import { AskPendingPill } from "./AskCard.tsx";
 import { Composer } from "./Composer.tsx";
 import { ModelProfileHost } from "./ModelProfile.tsx";
 import { ConnectionCup, connectionProblem } from "./ConnectionCup.tsx";
-import { useContextMenu } from "./ContextMenu.tsx";
+import { hasTextSelection, useContextMenu } from "./ContextMenu.tsx";
 import { Icon } from "./Icon.tsx";
 import { NotificationButton } from "./NotificationButton.tsx";
 import { ScheduledTray } from "./ScheduledTray.tsx";
@@ -83,6 +84,18 @@ export function SessionView() {
     setAtBottom(true);
   };
 
+  // Desktop: the chat background's menu (empty space and the quiet lines between messages).
+  useContextMenu(scrollRef, (origin) =>
+    origin === scrollRef.current || origin.matches(".transcript-inner, .transcript-items") || origin.closest(".thinking-row, .turn-end, .handover-line")
+      ? {
+          label: "Chat",
+          sessionId: activeSession.value?.id,
+          selectRoot: scrollRef.current?.querySelector<HTMLElement>(".transcript-items") ?? null,
+          entries: transcriptMenu({ hasSelection: hasTextSelection(), owner: isOwner.value }),
+        }
+      : null,
+  );
+
   // The Main and subagent pills stand for the desktop's tabs: their menu (Copy Tab ID).
   const tabsRef = useRef<HTMLElement | null>(null);
   useContextMenu(
@@ -93,7 +106,12 @@ export function SessionView() {
       if (!pill || !sid) return null;
       return {
         label: "Tab",
-        entries: subagentTabMenu({ sessionId: sid, subagentId: pill.dataset.subId || null, owner: isOwner.value }),
+        entries: subagentTabMenu({
+          sessionId: sid,
+          subagentId: pill.dataset.subId || null,
+          owner: isOwner.value,
+          title: sessions.value.find((x) => x.id === sid)?.title ?? activeSession.value?.title ?? "",
+        }),
       };
     },
     { longPress: "[data-sub-id]" },

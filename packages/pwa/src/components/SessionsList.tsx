@@ -60,7 +60,7 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
       return {
         label: "Session",
         title: [s.title || "Untitled session", status.tooltip].filter(Boolean).join(" · "),
-        entries: sessionRowMenu({ id: s.id, cwd: s.cwd, owner: isOwner.value }),
+        entries: sessionRowMenu({ id: s.id, cwd: s.cwd, owner: isOwner.value, offline: Boolean(s.offline), title: s.title }),
       };
     },
     { longPress: "[data-session-id]" },

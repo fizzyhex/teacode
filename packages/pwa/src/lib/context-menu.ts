@@ -19,6 +19,7 @@ export type MenuAction =
   // Sessions
   | { type: "openSession"; id: string }
   | { type: "newSession" }
+  | { type: "renameSession"; id: string; title: string }
   | { type: "deleteSession"; id: string }
   // Sent messages waiting to be read
   | { type: "sendUnreadNow"; messageId: string }

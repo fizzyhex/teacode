@@ -77,6 +77,9 @@ export class LongPress {
   }
 }
 
+/** How long after a long-pressed finger lifts its click is still part of the press. */
+const LIFT_CLICK_MS = 400;
+
 /** Set on a pointerdown an inner long-press took, so an outer one (a message around a chip) leaves it. */
 const CLAIMED = "tcLongPressClaimed";
 
@@ -102,7 +105,11 @@ export function bindLongPress(
   let target: HTMLElement | null = null;
   let origin: Element | null = null;
   const release = () => target?.classList.remove(PRESSING_CLASS);
+  // A finger held long after the menu opened still lifts into a click: it's part of the press.
+  let firedThisPress = false;
+  let liftedAt = -Infinity;
   const press = new LongPress((x, y) => {
+    firedThisPress = true;
     if (!target?.isConnected || !origin) return;
     // A small buzz where the device has one, as a native long-press gives (none when nothing opened).
     if (onLongPress(target, x, y, origin) !== false) navigator.vibrate?.(8);
@@ -119,6 +126,7 @@ export function bindLongPress(
     if (start.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])")) return;
     marks[CLAIMED] = true;
     release();
+    firedThisPress = false;
     target = el;
     origin = start;
     el.classList.add(PRESSING_CLASS);
@@ -133,12 +141,14 @@ export function bindLongPress(
   const onEnd = () => {
     press.up();
     release();
+    if (firedThisPress) liftedAt = Date.now();
   };
   // A click or native menu right after a long-press is part of it.
   const swallow = (e: Event) => {
     // Android's own long-press menu came first: it is the menu, not ours.
     if (e.type === "contextmenu" && press.pending) press.cancel();
-    if (!press.justFired()) return;
+    const lifting = firedThisPress && Date.now() - liftedAt < LIFT_CLICK_MS;
+    if (!press.justFired() && !lifting) return;
     const el = (e.target as Element | null)?.closest(selector);
     if (!el) return;
     e.preventDefault();

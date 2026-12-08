@@ -2,6 +2,7 @@ import { useEffect } from "preact/hooks";
 import { GuestEndedView, InviteView, PairView, UnreachableView } from "./components/AuthViews.tsx";
 import { ContextMenuHost } from "./components/ContextMenu.tsx";
 import { DevicesSheet } from "./components/DevicesSheet.tsx";
+import { RenameSessionDialog } from "./components/RenameSessionDialog.tsx";
 import { FileViewer } from "./components/FileViewer.tsx";
 import { Icon } from "./components/Icon.tsx";
 import { McpSheet } from "./components/McpSheet.tsx";
@@ -108,6 +109,7 @@ export function App() {
       <McpSheet />
       <RunOnSheet />
       <FileViewer />
+      <RenameSessionDialog />
       <ContextMenuHost />
       {toastMessage.value && (
         <div class="toast" role="status" aria-live="polite">

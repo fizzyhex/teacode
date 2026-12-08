@@ -20,14 +20,20 @@ export function tabId(sessionId: string, subagentId: string | null): string {
 export interface SessionRowFacts {
   id: string;
   cwd?: string | null;
-  /** Owner devices start and delete sessions; others only open them. */
+  /** Owner devices start, rename and delete sessions; others only open them. */
   owner: boolean;
+  /** On a device that's offline now: it can't be renamed. */
+  offline?: boolean;
+  title?: string;
 }
 
 /** A session row in the list (desktop: the sidebar's session row). */
 export function sessionRowMenu(s: SessionRowFacts): MenuEntry[] {
   return tidy([
     item("Open", { type: "openSession", id: s.id }),
+    ...(s.owner
+      ? [item("Rename", { type: "renameSession", id: s.id, title: s.title ?? "" }, { icon: "pencil-simple", disabled: s.offline })]
+      : []),
     ...(s.owner ? [item("New session", { type: "newSession" }, { icon: "plus" })] : []),
     SEPARATOR,
     item("Copy session ID", { type: "copy", text: s.id, what: "Session ID" }, { icon: "copy" }),
@@ -270,10 +276,14 @@ export function transcriptMenu(f: { hasSelection: boolean; owner: boolean }): Me
 }
 
 /** The Main or a subagent's pill above the transcript (desktop: its tab). */
-export function subagentTabMenu(f: { sessionId: string; subagentId: string | null; owner: boolean }): MenuEntry[] {
+export function subagentTabMenu(f: { sessionId: string; subagentId: string | null; owner: boolean; title?: string }): MenuEntry[] {
+  const main = f.subagentId === null;
   return tidy([
+    ...(main && f.owner
+      ? [item("Rename session", { type: "renameSession", id: f.sessionId, title: f.title ?? "" }, { icon: "pencil-simple" })]
+      : []),
     item("Copy Tab ID", { type: "copy", text: tabId(f.sessionId, f.subagentId), what: "Tab ID" }, { icon: "copy" }),
-    ...(f.subagentId === null && f.owner ? [SEPARATOR, item("New session", { type: "newSession" }, { icon: "plus" })] : []),
+    ...(main && f.owner ? [SEPARATOR, item("New session", { type: "newSession" }, { icon: "plus" })] : []),
   ]);
 }
 

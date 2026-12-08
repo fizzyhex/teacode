@@ -202,14 +202,17 @@ function MenuView({ menu }: { menu: OpenMenu }) {
   }, [menu, sheet]);
 
   // Focus moves into the menu; from the keyboard, onto its first item.
+  // (Once shown: a menu still hidden while it's measured can't take focus.)
+  const shown = sheet || pos !== null;
   useEffect(() => {
+    if (!shown) return;
     if (menu.opener === "keyboard") setActive(edgeItem(menu.entries, 1));
     else panelRef.current?.focus({ preventScroll: true });
-  }, [menu]);
+  }, [menu, shown]);
   useEffect(() => {
-    if (active < 0) return;
+    if (active < 0 || !shown) return;
     panelRef.current?.querySelector<HTMLElement>(`[data-ix="${active}"]`)?.focus({ preventScroll: true });
-  }, [active]);
+  }, [active, shown]);
 
   // A tap or click elsewhere, a scroll or a resize puts it away (a sheet's backdrop takes its own taps).
   useEffect(() => {

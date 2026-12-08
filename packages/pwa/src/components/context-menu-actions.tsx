@@ -21,6 +21,7 @@ import {
 } from "../state/store.ts";
 import type { MenuRequest } from "./ContextMenu.tsx";
 import { copyText, openSessionFile } from "./MessageBody.tsx";
+import { renamingSession } from "./RenameSessionDialog.tsx";
 
 export function runMenuAction(action: MenuAction, req: MenuRequest): void {
   const sessionId = req.sessionId ?? "";
@@ -44,6 +45,9 @@ export function runMenuAction(action: MenuAction, req: MenuRequest): void {
       return;
     case "newSession":
       void createSession();
+      return;
+    case "renameSession":
+      renamingSession.value = { id: action.id, title: action.title };
       return;
     case "deleteSession":
       // The daemon says session.deleted; the store drops it (and leaves it, if open).

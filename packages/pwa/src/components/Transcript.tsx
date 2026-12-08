@@ -21,7 +21,6 @@ import {
   editUnreadMessage,
   isAuthorOf,
   isCurrentTurnActive,
-  isOwner,
   models,
   retractUnreadMessage,
   sendUnreadNow,
@@ -41,8 +40,8 @@ import { ProviderLogo } from "./ProviderLogo.tsx";
 import { AskCard } from "./AskCard.tsx";
 import { Icon, type IconName } from "./Icon.tsx";
 import { FileChip, MarkdownBody, UserText, useUserMessageMenu } from "./MessageBody.tsx";
-import { useContextMenu, hasTextSelection } from "./ContextMenu.tsx";
-import { imageMenu, toolRowMenu, transcriptMenu } from "../lib/context-menus.ts";
+import { useContextMenu } from "./ContextMenu.tsx";
+import { imageMenu, toolRowMenu } from "../lib/context-menus.ts";
 import { CommandText, OutputText } from "./RichCode.tsx";
 // Model pills and the profile card (composer stream).
 import { implicitRouteTitle, plainText } from "../lib/pills.ts";
@@ -633,14 +632,6 @@ export function Transcript({
     setFocusedKey((prev) => (prev === key ? null : key));
   };
 
-  // Desktop: the chat background's menu (empty space and the quiet lines between messages).
-  const itemsRef = useRef<HTMLDivElement>(null);
-  useContextMenu(itemsRef, (origin) =>
-    origin === itemsRef.current || origin.closest(".thinking-row, .turn-end, .handover-line")
-      ? { label: "Chat", sessionId, selectRoot: itemsRef.current, entries: transcriptMenu({ hasSelection: hasTextSelection(), owner: isOwner.value }) }
-      : null,
-  );
-
   if (items.length === 0 && !active) {
     return (
       <div class="transcript-empty">
@@ -653,7 +644,6 @@ export function Transcript({
 
   return (
     <div
-      ref={itemsRef}
       class="transcript-items"
       onClick={(e) => {
         if (e.target === e.currentTarget) setFocusedKey(null);
