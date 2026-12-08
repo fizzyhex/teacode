@@ -120,14 +120,15 @@ function formatFlushNote(body: string): string {
 }
 
 /** A shell outlived its yield and carries on in the background. */
-export function shellYieldRanOutNote(shellId: string, yieldSeconds: number): string {
+export function shellYieldRanOutNote(shellId: string, waitedSeconds: number, logDisplayPath: string): string {
   return formatNote(
-    `Still running after ${yieldSeconds}s, so it moved to the background as \`${shellId}\`. You'll be notified when it is done.`,
+    `Still running after ${waitedSeconds}s, so it moved to the background as \`${shellId}\`. ` +
+      `You'll be notified when it is done. To wait for it instead, run \`tc wait ${shellId}\`; its output so far is in \`${logDisplayPath}\`.`,
   );
 }
 
-export function shellYieldNote(): string {
-  return formatNote("You'll be notified when this is done.");
+export function shellYieldNote(shellId: string): string {
+  return formatNote(`You'll be notified when this is done. To wait for it, run \`tc wait ${shellId}\`.`);
 }
 
 export function sectionPinnedNote(displayPath: string): string {
@@ -337,7 +338,11 @@ Use the tools of the MCP servers the user turned on (in /mcp):
   call <tool> ['<json>']     Run a tool with JSON arguments (an object; read from stdin when omitted).
 Tool names look like \`mcp__<server>__<tool>\`; the \`mcp__\` prefix is optional.`;
 
-export const ASK_HELP = `Usage: tc ask ['<json>' | --file <path>] [--background]   (JSON from stdin when neither is given)
+export const WAIT_HELP = `Usage: tc wait <sh-id> [--timeout <seconds>]
+Wait for a background shell (\`sh-…\`) to finish and print its result, as if it had run in the foreground.
+--timeout: give up after this many seconds (it keeps running). Default: wait however long it takes.`;
+
+export const ASK_HELP =`Usage: tc ask ['<json>' | --file <path>] [--background]   (JSON from stdin when neither is given)
        tc ask --wait <id> | --status <id>
 Ask the user 1-4 multiple-choice questions in a card. They can always answer "Other" with their own text, add notes, or dismiss.
 {"questions":[{"question":"Which database should we use?","header":"Database","multiSelect":false,"options":[
@@ -346,7 +351,7 @@ Ask the user 1-4 multiple-choice questions in a card. They can always answer "Ot
 - header: 12 chars max. options: 2-4, each a label and a description. "Other" is added for you.
 - Put the recommended option first, with "(Recommended)" in its label.
 - preview (optional, monospace/markdown) shows beside the options: use it to compare mockups, snippets or layouts.
-Blocks until answered and prints each answer keyed by question text (run it with yield 0 so the shell waits for the answer).
+Blocks until answered and prints each answer keyed by question text (the shell waits for the answer however long it takes).
 --background: returns at once with the id and the answers file; keep working and a note arrives when it's answered.`;
 
 export const SKILL_HELP = `Usage: tc skill <name|list>

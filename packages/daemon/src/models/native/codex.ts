@@ -630,6 +630,9 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
       [`mcp_servers.${mcp.name}.command`]: mcp.command,
       [`mcp_servers.${mcp.name}.args`]: mcp.args,
       [`mcp_servers.${mcp.name}.env`]: mcp.env,
+      // Codex gives up on an MCP call after 60s by default, but a `bash` call
+      // waits as long as its command does (yield 0, an unanswered `tc ask`, `tc wait`).
+      [`mcp_servers.${mcp.name}.tool_timeout_sec`]: 86_400,
     };
     // Codex would also start its own config.toml servers, which teacode already
     // serves it through the teacode server: off here, so /mcp is the one switch.

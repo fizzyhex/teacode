@@ -84,20 +84,38 @@ export function resolvePowerShellExecutable(): ResolvedShell {
  * at ~8 KB and bash still exits 0), and any argument past ~32 KB makes the
  * spawn fail with ENAMETOOLONG. A file has neither limit on any platform.
  */
-export function writeScriptFile(dir: string, name: string, code: string, shell: ResolvedShell): { argv: string[]; path: string } {
+export function writeScriptFile(
+  dir: string,
+  name: string,
+  code: string,
+  shell: ResolvedShell,
+  opts: { startMarker?: boolean } = {},
+): { argv: string[]; path: string; marked: boolean } {
   mkdirSync(dir, { recursive: true });
   const ext = shell.kind === "powershell" ? "ps1" : shell.kind === "cmd" ? "cmd" : "sh";
   const path = join(dir, `${name}.${ext}`);
+  let marked = false;
   if (shell.kind === "powershell") {
     // Windows PowerShell 5.1 reads BOM-less .ps1 files as ANSI.
     writeFileSync(path, `\uFEFF${code}`, "utf8");
   } else if (shell.kind === "cmd") {
     writeFileSync(path, `@echo off\r\n${code.replace(/\r?\n/g, "\r\n")}\r\n`, "utf8");
   } else {
-    writeFileSync(path, code.endsWith("\n") ? code : `${code}\n`, "utf8");
+    // On the first line, so the script's own line numbers (in bash errors) stay the same.
+    marked = Boolean(opts.startMarker);
+    const body = marked ? `${START_MARKER_CMD}${code}` : code;
+    writeFileSync(path, body.endsWith("\n") ? body : `${body}\n`, "utf8");
   }
-  return { argv: scriptArgv(shell, path), path };
+  return { argv: scriptArgv(shell, path), path, marked };
 }
+
+/**
+ * The byte a bash script writes to stderr before anything else, so the yield
+ * clock starts once the command really runs rather than when bash was asked to
+ * start (a cold or busy Git Bash can take seconds). Stripped from the output.
+ */
+const START_MARKER = "\x1e";
+const START_MARKER_CMD = "printf '\\036' >&2; ";
 
 function scriptArgv(shell: ResolvedShell, path: string): string[] {
   const fwd = path.replace(/\\/g, "/");
@@ -195,6 +213,40 @@ interface ActiveProcess {
   stopWaiting?: () => void;
   /** The user moved it to the background (message.sendNow) rather than the yield running out. */
   movedByUser?: boolean;
+  /** Blocking `tc` commands in it (an unanswered `tc ask`, `tc wait`, `tc delegate`): never auto-backgrounded meanwhile. */
+  holds: number;
+  /** Set when the wait ran out during a hold: what to do once the last hold ends. */
+  onHoldsReleased?: () => void;
+  /** `tc wait` calls blocked on it; when one gets its result, no "finished" note is needed. */
+  waiters: number;
+  /** Settles once it has ended and its result is recorded. */
+  ended?: Promise<{ exitCode: number | null; text: string }>;
+}
+
+/** How a `tc wait` on a shell came out. */
+export type ShellWaitResult =
+  | { state: "done"; exitCode: number | null; text: string }
+  | { state: "running"; logDisplayPath: string }
+  | { state: "unknown" };
+
+/** The least time a shell gets before a yield moves it to the background, whatever yield was asked for. */
+export const DEFAULT_YIELD_FLOOR_SECONDS = 30;
+
+function yieldFloorFromEnv(): number {
+  const raw = Number(process.env.TEACODE_SHELL_YIELD_FLOOR);
+  return Number.isFinite(raw) && raw >= 0 ? raw : DEFAULT_YIELD_FLOOR_SECONDS;
+}
+
+/**
+ * How long runShell waits (ms) once the command runs before moving it to the
+ * background; null waits until it ends. A missing yield gets the floor; a
+ * yield of 0 (or less) waits; any other yield is raised to the floor, so a
+ * command merely slower than the model guessed still finishes in the foreground.
+ */
+export function effectiveYieldMs(yieldSeconds: number | undefined, floorSeconds: number): number | null {
+  if (yieldSeconds === undefined || !Number.isFinite(yieldSeconds)) return Math.max(50, floorSeconds * 1000);
+  if (yieldSeconds <= 0) return null;
+  return Math.max(50, yieldSeconds * 1000, floorSeconds * 1000);
 }
 
 /** A shell the user moved to the background so the agent could read a message. */
@@ -225,12 +277,18 @@ export class ShellManager {
   private readonly binDir: string;
   private daemonHttpUrl?: string;
   private daemonToken?: string;
+  /** Seconds a yield is raised to (see effectiveYieldMs). */
+  readonly yieldFloorSeconds: number;
+  /** Ended shells' results for `tc wait`, newest last. */
+  private readonly ended = new Map<string, { sessionId: string; exitCode: number | null; text: string }>();
 
   constructor(
     private readonly store: SessionStore,
     private readonly callbacks: ShellManagerCallbacks = {},
+    opts: { yieldFloorSeconds?: number } = {},
   ) {
     this.binDir = ensureTeacodeBinShims(join(this.store.paths.tmpRoot, "bin"));
+    this.yieldFloorSeconds = opts.yieldFloorSeconds ?? yieldFloorFromEnv();
   }
 
   /** The MSYS bash used to kill forked children on Windows (see killProcessTree). */
@@ -337,8 +395,11 @@ export class ShellManager {
   async runShell(opts: {
     sessionId: string;
     command: string;
-    /** Seconds to wait before it moves to the background; 0 waits until it finishes. */
-    yieldSeconds: number;
+    /**
+     * Seconds to wait, once it runs, before it moves to the background; raised
+     * to the floor, which is also the default. 0 waits until it finishes.
+     */
+    yieldSeconds?: number;
     /** Start it in the background straight away. The only way a shell starts there. */
     background?: boolean;
     title: string;
@@ -371,9 +432,11 @@ export class ShellManager {
 
     let proc: Subprocess<"pipe", "pipe", "pipe">;
     let scriptPath: string | undefined;
+    let marked = false;
     try {
-      const script = writeScriptFile(tmpDir, id, opts.command, this.shell);
+      const script = writeScriptFile(tmpDir, id, opts.command, this.shell, { startMarker: !opts.background });
       scriptPath = script.path;
+      marked = script.marked;
       proc = spawn(script.argv, {
         cwd: resolveCwd(opts.cwd),
         stdin: "pipe",
@@ -414,19 +477,39 @@ export class ShellManager {
       outputBuffer: "",
       listeners: new Set(),
       subagentId: opts.subagentId,
+      holds: 0,
+      waiters: 0,
     };
     this.active.set(id, entry);
 
     let wasBackgrounded = false;
 
-    const pump = async (stream: ReadableStream<Uint8Array>) => {
+    // The yield clock starts once the command runs: at the script's start
+    // marker or its first output, or 10s after the spawn at the latest.
+    let runningAt: number | null = null;
+    let onRunning: (() => void) | undefined;
+    const markRunning = () => {
+      if (runningAt !== null) return;
+      runningAt = Date.now();
+      clearTimeout(startFallback);
+      onRunning?.();
+    };
+    const startFallback = setTimeout(markRunning, marked ? 10_000 : 0);
+
+    const pump = async (stream: ReadableStream<Uint8Array>, isStderr: boolean) => {
       const reader = stream.getReader();
       const decoder = new TextDecoder();
+      let awaitingMarker = marked && isStderr;
       try {
         while (true) {
           const { value, done } = await reader.read();
           if (done) break;
-          const chunk = decoder.decode(value, { stream: true });
+          let chunk = decoder.decode(value, { stream: true });
+          if (awaitingMarker && chunk) {
+            awaitingMarker = false;
+            if (chunk.startsWith(START_MARKER)) chunk = chunk.slice(START_MARKER.length);
+          }
+          markRunning();
           if (!chunk) continue;
           entry.outputBuffer += chunk;
           await appendFile(logPath, chunk, "utf8").catch(() => {});
@@ -438,10 +521,11 @@ export class ShellManager {
       }
     };
 
-    const pumpsDone = Promise.all([pump(proc.stdout), pump(proc.stderr)]);
+    const pumpsDone = Promise.all([pump(proc.stdout, false), pump(proc.stderr, true)]);
 
     const exitPromise = proc.exited.then(async (exitCode) => {
       await pumpsDone;
+      clearTimeout(startFallback);
       this.active.delete(id);
       if (scriptPath) await rm(scriptPath, { force: true }).catch(() => {});
       const truncatedNote = truncatedScriptNote(entry.outputBuffer);
@@ -471,16 +555,23 @@ export class ShellManager {
       if (editTip) {
         preview = preview ? `${preview}\n\n${editTip}` : editTip;
       }
+      const forWaiter = this.formatOutputForAgent(entry.outputBuffer, logDisplayPath, exitCode);
+      this.rememberEnded(id, opts.sessionId, exitCode, editTip ? `${forWaiter}\n\n${editTip}` : forWaiter);
       this.callbacks.onFinished?.(
         opts.sessionId,
         finished,
         preview,
         logDisplayPath,
-        wasBackgrounded,
+        // A `tc wait` blocked on it hands the agent its result: no note needed.
+        wasBackgrounded && entry.waiters === 0,
         opts.subagentId,
       );
       return { tool: finished, editTip };
     });
+    entry.ended = exitPromise.then(
+      () => this.ended.get(id) ?? { exitCode: null, text: "" },
+      () => ({ exitCode: null, text: "" }),
+    );
 
     // Backgrounding is always explicit: only `background: true` starts here.
     if (opts.background) {
@@ -495,24 +586,40 @@ export class ShellManager {
       return {
         tool: entry.info,
         backgrounded: true,
-        outputForAgent: `Started background shell \`${id}\` (${opts.title}).\n${shellYieldNote()}`,
+        outputForAgent: `Started background shell \`${id}\` (${opts.title}).\n${shellYieldNote(id)}`,
         logDisplayPath,
       };
     }
 
-    // Race completion against yield timeout
-    // A yield of 0 (or less) waits until it finishes; the user can still move it to the background.
-    const yieldMs = opts.yieldSeconds > 0 ? Math.max(50, opts.yieldSeconds * 1000) : null;
+    // Wait for it to end, until the yield runs out (counted from when it runs)
+    // or the user moves it to the background. A hold (a blocking `tc` command
+    // inside, such as an unanswered `tc ask`) keeps it here past the yield.
+    const yieldMs = effectiveYieldMs(opts.yieldSeconds, this.yieldFloorSeconds);
     let yieldTimer: ReturnType<typeof setTimeout> | undefined;
     const raceResult = await Promise.race([
       exitPromise.then((res) => ({ done: true as const, tool: res.tool, editTip: res.editTip })),
       new Promise<{ done: false }>((resolve) => {
-        if (yieldMs !== null) yieldTimer = setTimeout(() => resolve({ done: false }), yieldMs);
         entry.stopWaiting = () => resolve({ done: false });
+        if (yieldMs === null) return;
+        const arm = () => {
+          clearTimeout(yieldTimer);
+          yieldTimer = setTimeout(() => {
+            if (entry.holds > 0) {
+              // Give it a fresh window once whatever it is blocked on is done.
+              entry.onHoldsReleased = arm;
+              return;
+            }
+            resolve({ done: false });
+          }, yieldMs);
+        };
+        if (runningAt !== null) arm();
+        else onRunning = arm;
       }),
     ]);
     clearTimeout(yieldTimer);
+    onRunning = undefined;
     entry.stopWaiting = undefined;
+    entry.onHoldsReleased = undefined;
 
     if (raceResult.done) {
       let outputForAgent = this.formatOutputForAgent(
@@ -542,7 +649,10 @@ export class ShellManager {
     this.callbacks.onBackgrounded?.(opts.sessionId, id, logDisplayPath, opts.subagentId);
 
     const partial = this.formatOutputForAgent(entry.outputBuffer, logDisplayPath);
-    const note = entry.movedByUser ? movedToBackgroundNote() : shellYieldRanOutNote(id, opts.yieldSeconds);
+    const waitedSeconds = Math.round((Date.now() - (runningAt ?? Date.now())) / 1000);
+    const note = entry.movedByUser
+      ? movedToBackgroundNote()
+      : shellYieldRanOutNote(id, waitedSeconds, logDisplayPath);
     return {
       tool: entry.info,
       backgrounded: true,
@@ -632,6 +742,8 @@ export class ShellManager {
       outputBuffer: "",
       listeners: new Set([opts.onData]),
       isInteractive: true,
+      holds: 0,
+      waiters: 0,
     };
     this.active.set(terminalId, entry);
 
@@ -736,6 +848,8 @@ export class ShellManager {
       outputBuffer: header,
       listeners: new Set([(chunk) => opts.onData(terminalId, chunk)]),
       isInteractive: true,
+      holds: 0,
+      waiters: 0,
     };
     this.active.set(terminalId, entry);
 
@@ -790,6 +904,67 @@ export class ShellManager {
       moved.push({ id: entry.id, title: entry.info.title, logDisplayPath: entry.logDisplayPath });
     }
     return moved;
+  }
+
+  /**
+   * Keep a running shell in the foreground while something inside it blocks
+   * on purpose (an unanswered `tc ask`, `tc wait`, `tc delegate`): its yield
+   * can't move it to the background until every hold is released. The user can
+   * still move it. Returns the release (idempotent), or null for no such shell.
+   */
+  holdForeground(shellId: string): (() => void) | null {
+    const entry = this.active.get(shellId);
+    if (!entry || entry.isInteractive) return null;
+    entry.holds++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      entry.holds = Math.max(0, entry.holds - 1);
+      if (entry.holds === 0 && entry.onHoldsReleased) {
+        const rearm = entry.onHoldsReleased;
+        entry.onHoldsReleased = undefined;
+        rearm();
+      }
+    };
+  }
+
+  /**
+   * `tc wait`: block until a shell of this session ends, for at most
+   * `timeoutMs`. Its result, once ended, is what a foreground run would have
+   * returned (and the agent gets no separate "finished" note for it).
+   */
+  async waitForShell(sessionId: string, shellId: string, timeoutMs: number): Promise<ShellWaitResult> {
+    const entry = this.active.get(shellId);
+    if (entry && entry.sessionId === sessionId && !entry.isInteractive && entry.ended) {
+      entry.waiters++;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const res = await Promise.race([
+          entry.ended,
+          new Promise<null>((r) => {
+            timer = setTimeout(() => r(null), Math.max(0, timeoutMs));
+          }),
+        ]);
+        if (res) return { state: "done", exitCode: res.exitCode, text: res.text };
+        return { state: "running", logDisplayPath: entry.logDisplayPath };
+      } finally {
+        clearTimeout(timer);
+        entry.waiters--;
+      }
+    }
+    const ended = this.ended.get(shellId);
+    if (ended && ended.sessionId === sessionId) return { state: "done", exitCode: ended.exitCode, text: ended.text };
+    return { state: "unknown" };
+  }
+
+  private rememberEnded(id: string, sessionId: string, exitCode: number | null, text: string): void {
+    this.ended.set(id, { sessionId, exitCode, text });
+    while (this.ended.size > 200) {
+      const oldest = this.ended.keys().next().value;
+      if (oldest === undefined) break;
+      this.ended.delete(oldest);
+    }
   }
 
   killProcess(id: string): boolean {

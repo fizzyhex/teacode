@@ -65,7 +65,7 @@ import { PushService } from "../push/push-service.ts";
 import { machineAttendance, systemIdleProbe, type ClientPresence, type IdleProbe } from "../push/attendance.ts";
 import { RemoteManager, type ListenerGrant, type ListenerKind } from "../remote/remote-manager.ts";
 import type { McpAddInput } from "../mcp/mcp-config.ts";
-import { handleAgentApi } from "./agent-api.ts";
+import { handleAgentApiHolding } from "./agent-api.ts";
 import {
   isWebSocketUpgrade,
   notFound,
@@ -561,7 +561,7 @@ export class DaemonRpcServer implements UiCommandRouter {
       }
       try {
         const body = (await req.json()) as Record<string, unknown>;
-        return await handleAgentApi(this.engine, url.pathname, body);
+        return await handleAgentApiHolding(this.engine, url.pathname, body);
       } catch (err) {
         return Response.json({ error: err instanceof Error ? err.message : String(err) }, { status: 500 });
       }

@@ -2,7 +2,7 @@
 import { access } from "node:fs/promises";
 import { basename } from "node:path";
 import { parseAskQuestions } from "@teacode/protocol";
-import { ASK_HELP, BROWSER_HELP, DELEGATE_HELP, MCP_HELP, SKILL_HELP, SWITCH_HELP, TAB_HELP } from "../context/system-prompt.ts";
+import { ASK_HELP, BROWSER_HELP, DELEGATE_HELP, MCP_HELP, SKILL_HELP, SWITCH_HELP, TAB_HELP, WAIT_HELP } from "../context/system-prompt.ts";
 import {
   executeEditFile,
   executeReadFile,
@@ -53,6 +53,8 @@ Tools:
       Ask the user 1-4 multiple-choice questions in a card (tc ask --help).
   notify [message]
       Trigger/wake the agent with a message (accepts positional text or stdin).
+  wait <sh-id> [--timeout <seconds>]
+      Wait for a background shell to finish and print its output.
   delegate [--type <default|researcher|licensing>] [--model <id>] [--effort <level>] [--title <title>] [prompt]
       Spawn a subagent in its own tab (use --type researcher for web research, --type licensing for IP/licensing clearance).
   browser <new|page|exec|move|input|capture|resize|logs> [args...]
@@ -95,6 +97,7 @@ Send a markdown message to the user. Reads stdin if no positional message is giv
   notify: `Usage: teacode notify [message]
 Wake/trigger the agent with a <note> message. Reads stdin if no positional message is given.`,
   ask: ASK_HELP,
+  wait: WAIT_HELP,
   delegate: DELEGATE_HELP,
   // Not in the main help on purpose: agents learn of it from the notes that carry tickets.
   switch: SWITCH_HELP,
@@ -568,7 +571,13 @@ async function askCall(endpoint: string, body: Record<string, unknown>): Promise
       "content-type": "application/json",
       ...(DAEMON_TOKEN ? { authorization: `Bearer ${DAEMON_TOKEN}` } : {}),
     },
-    body: JSON.stringify({ sessionId: SESSION_ID, subagentId: SUBAGENT_ID || undefined, ...body }),
+    body: JSON.stringify({
+      sessionId: SESSION_ID,
+      subagentId: SUBAGENT_ID || undefined,
+      // Lets the daemon keep this shell in the foreground while it waits for the user.
+      parentToolId: PARENT_TOOL_ID || undefined,
+      ...body,
+    }),
   });
   const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   if (!res.ok) {
@@ -591,6 +600,63 @@ async function waitForAsk(rawId: string): Promise<string> {
       continue;
     }
     if (res.status !== "pending") return String(res.text ?? "");
+  }
+}
+
+/** Poll window per `/api/shell/wait` call; the daemon holds each one at most this long. */
+const SHELL_WAIT_POLL_MS = 8_000;
+
+async function cmdWait(args: string[]): Promise<void> {
+  if (args.length === 0 || args.includes("--help") || args.includes("-h")) {
+    console.log(WAIT_HELP);
+    return;
+  }
+  let shellId: string | undefined;
+  let timeoutSec: number | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "--timeout" || a === "-t") timeoutSec = Number(args[++i]);
+    else if (a.startsWith("--timeout=")) timeoutSec = Number(a.slice("--timeout=".length));
+    else if (!shellId) shellId = a.replace(/^`|`$/g, "");
+  }
+  if (!shellId) throw new Error(WAIT_HELP);
+  if (timeoutSec !== undefined && !(timeoutSec >= 0)) throw new Error("--timeout takes a number of seconds.");
+  if (!DAEMON_HTTP || !SESSION_ID) {
+    throw new Error("teacode wait requires an active teacode session (TEACODE_DAEMON_HTTP / TEACODE_SESSION_ID not set).");
+  }
+  const deadline = timeoutSec === undefined ? Infinity : Date.now() + timeoutSec * 1000;
+  for (;;) {
+    const left = deadline - Date.now();
+    let res: Record<string, unknown> | null;
+    try {
+      res = await postDaemon("/api/shell/wait", { shellId, timeoutMs: Math.max(0, Math.min(SHELL_WAIT_POLL_MS, left)) });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      // A refused request (an unknown or invalid id) won't change; a restarting daemon will.
+      if (/\((400|404)\)/.test(msg)) {
+        const detail = /"error":"([^"]*)"/.exec(msg)?.[1];
+        throw new Error(detail ?? msg);
+      }
+      if (left <= 0) throw err;
+      await new Promise((r) => setTimeout(r, 2_000));
+      continue;
+    }
+    const state = res?.state;
+    if (state === "done") {
+      const text = String(res?.text ?? "").trim();
+      console.log(text || `[exit ${String(res?.exitCode ?? "unknown")}]`);
+      return;
+    }
+    if (state === "lost") {
+      console.log(`${shellId} stopped when teacode restarted. Its output so far: ${String(res?.logPath ?? "")}`);
+      process.exit(1);
+    }
+    if (Date.now() >= deadline) {
+      console.log(
+        `${shellId} is still running after ${timeoutSec}s; it carries on in the background. Its output so far: ${String(res?.logPath ?? "")}`,
+      );
+      return;
+    }
   }
 }
 
@@ -1237,6 +1303,9 @@ async function main(): Promise<void> {
       break;
     case "delegate":
       await cmdDelegate(rest);
+      break;
+    case "wait":
+      await cmdWait(rest);
       break;
     case "switch":
       await cmdSwitch(rest);

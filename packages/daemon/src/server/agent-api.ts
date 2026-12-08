@@ -2,6 +2,7 @@ import { parseAskQuestions, type AskInfo } from "@teacode/protocol";
 import type { SessionEngine } from "../engine/session-engine.ts";
 import { formatAskResult, normalizeAskId } from "../engine/asks.ts";
 import { isSafeId, resolveCwd } from "../storage/paths.ts";
+import { parseYieldArg } from "../tools/bash-tool-schema.ts";
 
 /**
  * `/api/*` routes that spawned agents (the `tc` CLI, the MCP bash server) call
@@ -81,7 +82,7 @@ export async function handleAgentApi(
     const result = await engine.runBashFromMcp({
       sessionId: String(body.sessionId ?? ""),
       command: String(body.command ?? ""),
-      yieldSeconds: Number(body.yield ?? 10),
+      yieldSeconds: parseYieldArg(body.yield),
       background: body.background === true,
       title: String(body.title ?? "Run bash command"),
       subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
@@ -188,8 +189,79 @@ export async function handleAgentApi(
     return Response.json(result);
   }
   if (pathname === "/api/ask" || pathname.startsWith("/api/ask/")) return handleAskApi(engine, pathname, body);
+  if (pathname === "/api/shell/wait") return handleShellWait(engine, body);
   if (pathname.startsWith("/api/mcp/")) return handleMcpApi(engine, pathname, body);
   return Response.json({ error: `Unknown API route: ${pathname}` }, { status: 404 });
+}
+
+/**
+ * How long a request's hold on its shell outlasts it (ms): for the `tc`
+ * commands that block on purpose by long-polling, the gap before the next
+ * poll, so the hold spans the whole wait. Waiting for the user (`tc ask`
+ * without --background and its /api/ask/wait polls, `tc ask --wait`) or for a
+ * background shell (`tc wait`). Other requests, `tc delegate` (one request
+ * until the subagent is done) and the bounded ones such as `tc browser`
+ * (up to its 30s desktop timeout), hold only while open.
+ */
+function holdGraceMs(pathname: string, body: Record<string, unknown>): number {
+  if (pathname === "/api/ask") return body.background === true ? 0 : 5_000;
+  return pathname === "/api/ask/wait" || pathname === "/api/shell/wait" ? 5_000 : 0;
+}
+
+/**
+ * handleAgentApi, keeping the calling shell in the foreground while a `tc`
+ * request from it is open: a command waiting on teacode (the user, a
+ * subagent, the desktop app) gets its answer, however short its yield.
+ */
+export async function handleAgentApiHolding(
+  engine: SessionEngine,
+  pathname: string,
+  body: Record<string, unknown>,
+): Promise<Response> {
+  const parentToolId = typeof body.parentToolId === "string" ? body.parentToolId : "";
+  const release = parentToolId ? engine.shells.holdForeground(parentToolId) : null;
+  try {
+    return await handleAgentApi(engine, pathname, body);
+  } finally {
+    if (release) {
+      const grace = holdGraceMs(pathname, body);
+      if (grace > 0) setTimeout(release, grace);
+      else release();
+    }
+  }
+}
+
+/** Longest one `/api/shell/wait` long-poll is held (`tc wait` polls again until its own timeout). */
+const SHELL_WAIT_POLL_MAX_MS = 8_000;
+
+/** `tc wait <sh-id>`: { shellId, timeoutMs? } -> { state: done|running|unknown, exitCode?, text?, logPath? } */
+async function handleShellWait(engine: SessionEngine, body: Record<string, unknown>): Promise<Response> {
+  const sessionId = String(body.sessionId ?? "");
+  const shellId = String(body.shellId ?? "").trim();
+  if (!/^sh-[a-zA-Z0-9]{1,32}$/.test(shellId)) {
+    return Response.json({ error: `Not a shell id: ${shellId || "(none)"}. Shell ids look like sh-1a2b3c4d.` }, { status: 400 });
+  }
+  if (shellId === body.parentToolId) {
+    return Response.json({ error: "A shell can't wait for itself." }, { status: 400 });
+  }
+  const timeoutMs = Math.min(SHELL_WAIT_POLL_MAX_MS, Math.max(0, Number(body.timeoutMs ?? SHELL_WAIT_POLL_MAX_MS) || 0));
+  const res = await engine.shells.waitForShell(sessionId, shellId, timeoutMs);
+  if (res.state === "done") return Response.json({ ok: true, state: "done", exitCode: res.exitCode, text: res.text });
+  if (res.state === "running") return Response.json({ ok: true, state: "running", logPath: res.logDisplayPath });
+  // Not one this daemon ran (or long gone): what the session log kept of it.
+  const detail = await engine.store.getSessionDetail(sessionId, 0, 0, false).catch(() => null);
+  const tool = detail?.tools.find((t) => t.id === shellId);
+  if (!tool) return Response.json({ error: `No shell ${shellId} in this session.` }, { status: 404 });
+  const ended = tool.status !== "running" && tool.status !== "backgrounded";
+  const text = `${tool.exitCode !== undefined && tool.exitCode !== null ? `[exit ${tool.exitCode}]
+` : ""}${tool.output ?? ""}`.trim();
+  return Response.json({
+    ok: true,
+    state: ended ? "done" : "lost",
+    exitCode: tool.exitCode ?? null,
+    text: ended ? text : "",
+    logPath: tool.logPath,
+  });
 }
 
 /** Longest a `/api/ask/wait` long-poll is held (the CLI polls again until there's an answer). */
