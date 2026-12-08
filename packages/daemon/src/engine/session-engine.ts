@@ -356,11 +356,11 @@ export class SessionEngine {
       onBackgrounded: (sessionId, toolId, logPath, subagentId) => {
         this.emit({ type: "tool.backgrounded", sessionId, toolId, logPath, subagentId });
       },
-      onFinished: async (sessionId, tool, preview, logDisplayPath, wasBackgrounded, subagentId) => {
+      onFinished: async (sessionId, tool, preview, logDisplayPath, wasBackgrounded, subagentId, ending) => {
         this.emit({ type: "tool.finished", sessionId, tool, subagentId });
         if (wasBackgrounded) {
           // To whichever agent ran it: a subagent was told it'd be notified too.
-          const note = shellCompletedNote(tool.title, tool.exitCode ?? null, preview, logDisplayPath);
+          const note = shellCompletedNote(tool.title, tool.exitCode ?? null, preview, logDisplayPath, ending);
           await this.injectNote(sessionId, note, subagentId);
           // Wake idle agent to react to completed background shell
           this.wakeAgent(sessionId, subagentId);

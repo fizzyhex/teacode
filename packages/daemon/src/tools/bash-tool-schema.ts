@@ -40,7 +40,7 @@ export const BASH_TOOL_INPUT_SCHEMA: Record<string, unknown> = {
     background: {
       type: "boolean",
       description:
-        "true for servers, watchers and other commands that keep running: starts it in the background and returns its first few seconds of output; you're notified when it ends.",
+        "true for servers, watchers and other commands that keep running: starts it in the background and returns its first few seconds of output; you're notified when it ends. Start servers this way, not with `&`.",
     },
     title: {
       type: "string",

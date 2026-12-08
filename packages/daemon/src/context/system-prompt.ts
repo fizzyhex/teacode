@@ -171,6 +171,21 @@ export function shellYieldNote(shellId: string, others: RunningShellLine[] = [])
   );
 }
 
+/** Bash exited, but what it started with `&` still runs (as `shellId`, in the background). */
+export function shellLeftRunningNote(shellId: string): string {
+  return formatNote(
+    `Left running in the background: \`${shellId}\` (started by \`&\`). Stop it with \`tc stop ${shellId}\`.`,
+  );
+}
+
+/** A command reached for `pkill`, `killall` or `kill %1`, which can't stop the agent's shells. */
+export function stopShellHintNote(running: RunningShellLine[] = []): string {
+  const list = running.map((o) => `\`${o.id}\` (${o.title})`).join(", ");
+  return formatNote(
+    "To stop a shell you started, use `tc stop <sh-id>` (`tc ps` lists them)." + (list ? ` Running now: ${list}.` : ""),
+  );
+}
+
 /** The session has `count` shells in the background, past the soft cap. */
 export function backgroundCapNote(count: number, cap: number, maxSeconds: number): string {
   return formatNote(
@@ -519,14 +534,25 @@ export function shellCompletedNote(
   exitCode: number | null,
   preview: string,
   logDisplayPath?: string,
+  ending?: { shellId: string; leftover?: boolean; stoppedBy?: "user"; signal?: string },
 ): string {
   const code = exitCode === null ? "unknown" : String(exitCode);
   const tail = logDisplayPath
     ? `\nFull output @ \`${logDisplayPath}\``
     : "";
-  return formatNote(
-    `Background shell "${title}" finished (exit ${code}).\n${preview}${tail}`,
-  );
+  // Said plainly when it didn't end by itself, so a stopped server isn't taken for still up.
+  let head = `Background shell "${title}" finished (exit ${code}).`;
+  const id = ending ? ` (\`${ending.shellId}\`)` : "";
+  if (ending?.stoppedBy === "user") {
+    head = `Background shell "${title}"${id} was stopped by the user. Nothing of it is running now.`;
+  } else if (ending?.leftover) {
+    head =
+      `Background shell "${title}"${id}: what it left running with \`&\` has ended (stopped from outside teacode, or it exited by itself). ` +
+      `Nothing of it is running now. (Bash itself had exited ${code}.)`;
+  } else if (ending?.signal) {
+    head = `Background shell "${title}"${id} was killed (${ending.signal}) from outside teacode. Nothing of it is running now.`;
+  }
+  return formatNote(`${head}\n${preview}${tail}`);
 }
 
 export function interruptedToolsNote(

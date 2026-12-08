@@ -13,7 +13,9 @@ import {
   shellAlreadyRunningNote,
   shellSleepStoppedNote,
   shellYieldNote,
+  shellLeftRunningNote,
   shellYieldRanOutNote,
+  stopShellHintNote,
   type RunningShellLine,
 } from "../context/system-prompt.ts";
 import { ensureTeacodeBinShims } from "./bin-shims.ts";
@@ -196,12 +198,23 @@ export function writeScriptFile(
 }
 
 /**
- * The byte a bash script writes to stderr before anything else, so the yield
+ * What a bash script writes to stderr before anything else, so the yield
  * clock starts once the command really runs rather than when bash was asked to
- * start (a cold or busy Git Bash can take seconds). Stripped from the output.
+ * start (a cold or busy Git Bash can take seconds): \x1e, bash's own pid
+ * (`$$`), \x1f. Under Git Bash that pid is also the process group of all it
+ * forks, which is how what it leaves running is found once it has exited (see
+ * killProcessTree). Stripped from the output.
  */
 const START_MARKER = "\x1e";
-const START_MARKER_CMD = "printf '\\036' >&2; ";
+const START_MARKER_END = "\x1f";
+const START_MARKER_CMD = "printf '\\036%s\\037' \"$$\" >&2; ";
+
+/**
+ * Once bash itself has exited, how long its output may take to drain (ms).
+ * Past that, whatever still holds the pipes (a `cmd &` it started) is left
+ * running in the background and the command's result is returned.
+ */
+export const LEFTOVER_GRACE_MS = 200;
 
 function scriptArgv(shell: ResolvedShell, path: string): string[] {
   const fwd = path.replace(/\\/g, "/");
@@ -241,34 +254,80 @@ export function truncatedScriptNote(output: string): string | null {
  */
 const MSYS_GROUP_KILL =
   'pg=$(ps | awk -v w="$1" \'$4==w{print $3; exit}\'); [ -n "$pg" ] && kill -9 -- "-$pg"';
+/** The Windows PIDs of an MSYS process group's members. */
+const MSYS_GROUP_WINPIDS = 'ps | awk -v g="$1" \'$3==g{print $4}\'';
 
 type ShellProc = Subprocess<"ignore" | "pipe", "pipe", "pipe">;
 
-function killProcessTree(proc: ShellProc, msysBash?: string): void {
-  if (process.platform === "win32" && typeof proc.pid === "number" && proc.pid > 0) {
-    if (msysBash) {
+const quietSync = { windowsHide: true, stdin: "ignore", stdout: "ignore", stderr: "ignore" } as const;
+
+function taskkillTree(winPid: number): void {
+  try {
+    Bun.spawnSync(["taskkill", "/PID", String(winPid), "/T", "/F"], quietSync);
+  } catch {
+    // Gone already
+  }
+}
+
+/**
+ * Kill an MSYS process group: each member's Windows process tree first (a
+ * native program such as node.exe has native children MSYS doesn't know of),
+ * then the group through MSYS.
+ */
+function killMsysGroup(msysBash: string, pgid: number): void {
+  try {
+    const listed = Bun.spawnSync([msysBash, "-c", MSYS_GROUP_WINPIDS, "_", String(pgid)], {
+      ...quietSync,
+      stdout: "pipe",
+    });
+    for (const w of listed.stdout.toString().split(/\s+/)) {
+      const winPid = Number(w);
+      if (Number.isInteger(winPid) && winPid > 0) taskkillTree(winPid);
+    }
+    Bun.spawnSync([msysBash, "-c", 'kill -9 -- "-$1" 2>/dev/null', "_", String(pgid)], quietSync);
+  } catch {
+    // Nothing left of it
+  }
+}
+
+/**
+ * Kill a shell and everything it started, whether bash itself has exited or not.
+ * - Windows (Git Bash): its MSYS process group (bash's pid, from the start
+ *   marker) or, without one, the group looked up from bash's Windows PID; then
+ *   bash's Windows tree. A Windows PID is only used while bash runs, since a
+ *   dead one may already belong to another process.
+ * - POSIX: agent shells start in their own process group (`detached`), so the
+ *   group is signalled, which reaches what bash left running too.
+ */
+function killProcessTree(proc: ShellProc, opts: { msysBash?: string; msysPgid?: number; group?: boolean } = {}): void {
+  const alive = proc.exitCode === null && proc.signalCode === null;
+  const pid = typeof proc.pid === "number" && proc.pid > 0 ? proc.pid : 0;
+  if (process.platform === "win32" && pid) {
+    if (opts.msysBash && opts.msysPgid) killMsysGroup(opts.msysBash, opts.msysPgid);
+    else if (opts.msysBash && alive) {
       try {
-        Bun.spawnSync([msysBash, "-c", MSYS_GROUP_KILL, "_", String(proc.pid)], {
-          windowsHide: true,
-          stdin: "ignore",
-          stdout: "ignore",
-          stderr: "ignore",
-        });
+        Bun.spawnSync([opts.msysBash, "-c", MSYS_GROUP_KILL, "_", String(pid)], quietSync);
       } catch {
         // Fall through to taskkill
       }
     }
+    if (alive) taskkillTree(pid);
+  } else if (opts.group && pid) {
     try {
-      Bun.spawnSync(["taskkill", "/PID", String(proc.pid), "/T", "/F"], {
-        windowsHide: true,
-        stdin: "ignore",
-        stdout: "ignore",
-        stderr: "ignore",
-      });
+      process.kill(-pid, "SIGTERM");
+      // Whatever ignores SIGTERM goes a moment later.
+      setTimeout(() => {
+        try {
+          process.kill(-pid, "SIGKILL");
+        } catch {
+          // All gone
+        }
+      }, 2_000).unref?.();
     } catch {
-      // Fallback to direct kill below
+      // No such group
     }
   }
+  if (!alive) return;
   try {
     proc.kill();
   } catch {
@@ -315,6 +374,28 @@ interface ActiveProcess {
   waiters: number;
   /** Settles once it has ended and its result is recorded. */
   ended?: Promise<{ exitCode: number | null; text: string }>;
+  /** Bash's MSYS pid, its process group (from the start marker; see killProcessTree). */
+  msysPgid?: number;
+  /** Started in its own process group (POSIX agent shells). */
+  group?: boolean;
+  /** Bash exited but what it started (`cmd &`) still holds the output: it runs on in the background. */
+  leftover?: boolean;
+  /** Who stopped it when that wasn't its own agent (see killProcess). */
+  stoppedBy?: ShellStopper;
+}
+
+/** Who stopped a shell from outside its agent: told to the agent in the finished note. */
+export type ShellStopper = "user";
+
+/** How a background shell ended, for its finished note. */
+export interface ShellEnding {
+  shellId: string;
+  /** It was what a `cmd &` left running after bash exited. */
+  leftover?: boolean;
+  /** Stopped in teacode by someone other than its agent. */
+  stoppedBy?: ShellStopper;
+  /** Killed by this signal from outside teacode (POSIX). */
+  signal?: string;
 }
 
 /** How a `tc wait` on a shell came out. */
@@ -422,6 +503,7 @@ export interface ShellManagerCallbacks {
     logDisplayPath: string,
     wasBackgrounded: boolean,
     subagentId?: string,
+    ending?: ShellEnding,
   ) => void;
 }
 
@@ -681,7 +763,7 @@ export class ShellManager {
     let scriptPath: string | undefined;
     let marked = false;
     try {
-      const script = writeScriptFile(tmpDir, id, opts.command, this.shell, { startMarker: !opts.background });
+      const script = writeScriptFile(tmpDir, id, opts.command, this.shell, { startMarker: true });
       scriptPath = script.path;
       marked = script.marked;
       proc = spawn(script.argv, {
@@ -693,6 +775,8 @@ export class ShellManager {
         stdout: "pipe",
         stderr: "pipe",
         windowsHide: true,
+        // Its own process group, so stopping it reaches all it started (see killProcessTree).
+        detached: process.platform !== "win32",
         env: this.buildChildEnv({
           TEACODE_SESSION_ID: opts.sessionId,
           TEACODE_SUBAGENT_ID: opts.subagentId,
@@ -731,6 +815,7 @@ export class ShellManager {
       subagentId: opts.subagentId,
       holds: 0,
       waiters: 0,
+      group: process.platform !== "win32",
     };
     this.active.set(id, entry);
 
@@ -746,20 +831,36 @@ export class ShellManager {
       clearTimeout(startFallback);
       onRunning?.();
     };
-    const startFallback = setTimeout(markRunning, marked ? 10_000 : 0);
+    // Background shells don't wait on the clock: no need to hold it for the marker.
+    const startFallback = setTimeout(markRunning, marked && !opts.background ? 10_000 : 0);
 
     const pump = async (stream: ReadableStream<Uint8Array>, isStderr: boolean) => {
       const reader = stream.getReader();
       const decoder = new TextDecoder();
       let awaitingMarker = marked && isStderr;
+      let markerBuf = "";
       try {
         while (true) {
           const { value, done } = await reader.read();
           if (done) break;
           let chunk = decoder.decode(value, { stream: true });
           if (awaitingMarker && chunk) {
+            markerBuf += chunk;
+            chunk = "";
+            if (markerBuf.startsWith(START_MARKER)) {
+              const end = markerBuf.indexOf(START_MARKER_END);
+              if (end < 0 && markerBuf.length < 24) {
+                markRunning();
+                continue; // the rest of the marker is on its way
+              }
+              if (end >= 0) {
+                const pid = Number(markerBuf.slice(START_MARKER.length, end));
+                if (Number.isInteger(pid) && pid > 0) entry.msysPgid = pid;
+                chunk = markerBuf.slice(end + START_MARKER_END.length);
+              } else chunk = markerBuf.slice(START_MARKER.length);
+            } else chunk = markerBuf;
             awaitingMarker = false;
-            if (chunk.startsWith(START_MARKER)) chunk = chunk.slice(START_MARKER.length);
+            markerBuf = "";
           }
           markRunning();
           if (!chunk) continue;
@@ -775,7 +876,25 @@ export class ShellManager {
 
     const pumpsDone = Promise.all([pump(proc.stdout, false), pump(proc.stderr, true)]);
 
+    // Bash's exit, not the pipes closing, ends the command: a `cmd &` it
+    // started keeps them open. After a moment to drain, whatever still holds
+    // them runs on in the background as this shell (see onLeftover).
+    let onLeftover: (() => void) | undefined;
     const exitPromise = proc.exited.then(async (exitCode) => {
+      if (!entry.killed) {
+        let graceTimer: ReturnType<typeof setTimeout> | undefined;
+        const drained = await Promise.race([
+          pumpsDone.then(() => true),
+          new Promise<boolean>((r) => {
+            graceTimer = setTimeout(() => r(false), LEFTOVER_GRACE_MS);
+          }),
+        ]);
+        clearTimeout(graceTimer);
+        if (!drained && !entry.killed) {
+          entry.leftover = true;
+          onLeftover?.();
+        }
+      }
       await pumpsDone;
       clearTimeout(startFallback);
       this.active.delete(id);
@@ -818,6 +937,12 @@ export class ShellManager {
         // A `tc wait` blocked on it hands the agent its result: no note needed.
         wasBackgrounded && entry.waiters === 0 && !entry.quiet,
         opts.subagentId,
+        {
+          shellId: id,
+          leftover: entry.leftover,
+          stoppedBy: entry.stoppedBy,
+          signal: !entry.killed && proc.signalCode ? String(proc.signalCode) : undefined,
+        },
       );
       return { tool: finished, editTip };
     });
@@ -827,9 +952,10 @@ export class ShellManager {
     );
 
     const doneResult = (res: { tool: ToolRunInfo; editTip: string | null }): ShellRunResult => {
-      let outputForAgent = formatOutputForAgent(entry.output.toString(), logDisplayPath, res.tool.exitCode);
+      const output = entry.output.toString();
+      let outputForAgent = formatOutputForAgent(output, logDisplayPath, res.tool.exitCode);
       if (res.editTip) outputForAgent = outputForAgent ? `${outputForAgent}\n\n${res.editTip}` : res.editTip;
-      return { tool: res.tool, backgrounded: false, outputForAgent, logDisplayPath };
+      return { tool: res.tool, backgrounded: false, outputForAgent: this.withStopHint(outputForAgent, output, opts, id), logDisplayPath };
     };
 
     const toBackground = async () => {
@@ -889,7 +1015,11 @@ export class ShellManager {
     let yieldTimer: ReturnType<typeof setTimeout> | undefined;
     const raceResult = await Promise.race([
       exitPromise.then((res) => ({ done: true as const, ...res })),
-      new Promise<{ done: false }>((resolve) => {
+      new Promise<{ done: false; leftover: true }>((resolve) => {
+        onLeftover = () => resolve({ done: false, leftover: true });
+        if (entry.leftover) onLeftover();
+      }),
+      new Promise<{ done: false; leftover?: undefined }>((resolve) => {
         entry.stopWaiting = () => resolve({ done: false });
         const arm = (ms: number) => {
           clearTimeout(yieldTimer);
@@ -918,10 +1048,24 @@ export class ShellManager {
     ]);
     clearTimeout(yieldTimer);
     onRunning = undefined;
+    onLeftover = undefined;
     entry.stopWaiting = undefined;
     entry.onHoldsReleased = undefined;
 
     if (raceResult.done) return doneResult(raceResult);
+
+    if (raceResult.leftover) {
+      // Bash is done; what it started with `&` runs on as this shell.
+      await toBackground();
+      const output = entry.output.toString();
+      const result = formatOutputForAgent(output, logDisplayPath, proc.exitCode);
+      return {
+        tool: entry.info,
+        backgrounded: true,
+        outputForAgent: this.withStopHint(`${result}\n\n${shellLeftRunningNote(id)}`.trim(), output, opts, id),
+        logDisplayPath,
+      };
+    }
 
     const waitedSeconds = Math.round((Date.now() - (runningAt ?? Date.now())) / 1000);
     if (!entry.movedByUser && startsWithSleep(opts.command)) {
@@ -949,6 +1093,13 @@ export class ShellManager {
       outputForAgent: `${partial}\n\n${note}`.trim(),
       logDisplayPath,
     };
+  }
+
+  /** The result, with a note on `tc stop` when the command reached for `pkill`, `killall` or `kill %1`. */
+  private withStopHint(result: string, output: string, opts: { sessionId: string; subagentId?: string }, id: string): string {
+    if (!triedToKillByName(output)) return result;
+    const running = this.listShells(opts.sessionId, { subagentId: opts.subagentId, exclude: id });
+    return `${result}\n\n${stopShellHintNote(running)}`;
   }
 
   /** A run that never started (see runShell): logged as failed, its reason the tool result. */
@@ -988,7 +1139,8 @@ export class ShellManager {
     if (opts.shellId && this.active.has(opts.shellId)) {
       const existing = this.active.get(opts.shellId)!;
       existing.listeners.add(opts.onData);
-      existing.proc.exited.then((code) => opts.onExit(code));
+      // Its end, not bash's: a shell left running by `&` outlives bash.
+      void (existing.ended ?? existing.proc.exited.then((exitCode) => ({ exitCode }))).then((r) => opts.onExit(r.exitCode));
       return {
         terminalId: existing.id,
         bufferedOutput: existing.output.toString(),
@@ -1282,19 +1434,28 @@ export class ShellManager {
     }
   }
 
-  /** `quiet`: its agent needs no "finished" note (it stopped the shell itself, or it is stopping too). */
-  killProcess(id: string, opts: { quiet?: boolean } = {}): boolean {
+  /**
+   * `quiet`: its agent needs no "finished" note (it stopped the shell itself,
+   * or it is stopping too). Otherwise the stop came from outside the agent,
+   * which its finished note says: `by`, the user unless told otherwise.
+   */
+  killProcess(id: string, opts: { quiet?: boolean; by?: ShellStopper } = {}): boolean {
     const entry = this.active.get(id);
     if (!entry) return false;
     entry.killed = true;
     if (opts.quiet) entry.quiet = true;
-    killProcessTree(entry.proc, this.msysBash());
+    else entry.stoppedBy = opts.by ?? "user";
+    this.killTree(entry);
     this.active.delete(id);
     return true;
   }
 
+  private killTree(entry: ActiveProcess): void {
+    killProcessTree(entry.proc, { msysBash: this.msysBash(), msysPgid: entry.msysPgid, group: entry.group });
+  }
+
   /** Kill an active shell only if it belongs to `sessionId`. */
-  killShell(sessionId: string, toolId: string, opts: { quiet?: boolean } = {}): boolean {
+  killShell(sessionId: string, toolId: string, opts: { quiet?: boolean; by?: ShellStopper } = {}): boolean {
     const entry = this.active.get(toolId);
     if (!entry || entry.sessionId !== sessionId) return false;
     return this.killProcess(toolId, opts);
@@ -1317,7 +1478,7 @@ export class ShellManager {
 
   killAll(): void {
     for (const entry of this.active.values()) {
-      killProcessTree(entry.proc, this.msysBash());
+      this.killTree(entry);
     }
     this.active.clear();
   }
@@ -1344,4 +1505,16 @@ export function formatOutputForAgent(
     return `${header}${head}\n...[${cut} chars cut]...\n${tail}\n\n${longToolResultNote(logDisplayPath)}`;
   }
   return `${header}${output}`.trim();
+}
+
+/**
+ * The command reached for a way to stop processes by name or job that Git
+ * Bash lacks or that can't see the agent's shells (`pkill`, `killall`,
+ * `kill %1`): their own error lines say so.
+ */
+const KILL_BY_NAME_RE =
+  /\b(?:pkill|killall|pgrep|pidof|fuser): command not found|\bkill: (?:%\S*: no such job|\(\d+\) - No such process|%\S*: no current job)/;
+
+export function triedToKillByName(output: string): boolean {
+  return KILL_BY_NAME_RE.test(output);
 }
