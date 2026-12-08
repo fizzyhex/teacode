@@ -27,6 +27,9 @@ import {
  * Models are listed through `/v1/models` everywhere; Ollama's are then served
  * through its native `/api/chat` (ollama-chat.ts), which can set the context
  * window, refuse to truncate and take the model's own thinking values.
+ * Servers with llama.cpp's `/props` (llama-server, Strata) add the window they
+ * run with, vision and the chat template, whose thinking switches are then
+ * driven through `chat_template_kwargs`.
  */
 
 export type LocalServerKind = "ollama" | "vllm" | "lmstudio" | "llamacpp";
@@ -126,6 +129,19 @@ export interface DiscoveredModel {
   contextBasis?: ContextBasis;
   /** Ollama only: the context the model was trained for. */
   trainedContext?: number;
+  /**
+   * Other servers: how a chosen effort reaches the chat template (`chat_template_kwargs`),
+   * learned from the template `/props` returns. Present exactly when `reasoning` is.
+   */
+  templateThinking?: TemplateThinking;
+  /** The server keeps the prompt prefix cached between requests (Ollama, llama.cpp-style servers). */
+  promptCache?: boolean;
+}
+
+/** Which chat template variables carry thinking: `enable_thinking` (on/off) and `reasoning_effort` (the level). */
+export interface TemplateThinking {
+  enableThinking: boolean;
+  reasoningEffort: boolean;
 }
 
 /**
@@ -300,6 +316,69 @@ export function ollamaReasoning(
     return { levels: ["low", "medium", "high"], defaultLevel: "medium", think: { low: "low", medium: "medium", high: "high" } };
   }
   return { levels: ["none", "medium"], defaultLevel: "medium", think: { none: false, medium: true } };
+}
+
+/**
+ * Reasoning efforts from a chat template served by an OpenAI-compatible server
+ * (llama.cpp's and Strata's `/props`), sent back as `chat_template_kwargs`.
+ *  - `reasoning_effort` with readable values: those levels (the template's own
+ *    words), `none` when `enable_thinking` can turn it off;
+ *  - only `enable_thinking`: on/off, "medium" meaning on;
+ *  - neither: undefined (the template has no thinking switch to drive).
+ */
+export function templateReasoning(template: string): { reasoning: LocalReasoning; thinking: TemplateThinking } | undefined {
+  const enableThinking = /\benable_thinking\b/.test(template);
+  const effort = parseEffortTemplate(template);
+  if (effort) {
+    const levels = sortedLevels([...effort.accepted, ...(enableThinking ? (["none"] as const) : [])]);
+    const defaultLevel =
+      effort.defaultLevel && effort.defaultLevel !== "none" && levels.includes(effort.defaultLevel)
+        ? effort.defaultLevel
+        : (["medium", "high", "low", "xhigh"] as const).find((l) => levels.includes(l)) ?? "medium";
+    const think: OllamaThinkMap = Object.fromEntries(levels.map((l) => [l, l === "none" ? false : l]));
+    return { reasoning: { levels, defaultLevel, think }, thinking: { enableThinking, reasoningEffort: true } };
+  }
+  if (enableThinking) {
+    return {
+      reasoning: { levels: ["none", "medium"], defaultLevel: "medium", think: { none: false, medium: true } },
+      thinking: { enableThinking, reasoningEffort: false },
+    };
+  }
+  return undefined;
+}
+
+/** What a llama.cpp-style `/props` says about the model a server runs; null when the server has no `/props`. */
+export interface ServerProps {
+  chatTemplate?: string;
+  vision?: boolean;
+  contextWindow?: number;
+}
+
+/** `GET <root>/props?model=<id>` (llama.cpp's llama-server, Strata). */
+async function serverProps(source: OpenAICompatSource, id: string, opts: ProbeOptions): Promise<ServerProps | null> {
+  const headers: Record<string, string> = { accept: "application/json" };
+  if (source.apiKey) headers.authorization = `Bearer ${source.apiKey}`;
+  const root = source.baseUrl.replace(/\/v\d+[a-z]*$/i, "");
+  const body = await fetchJson(`${root}/props?model=${encodeURIComponent(id)}`, opts, { headers });
+  if (!body || typeof body !== "object") return null;
+  const obj = body as {
+    chat_template?: unknown;
+    modalities?: { vision?: unknown };
+    default_generation_settings?: { n_ctx?: unknown };
+  };
+  // Anything else answering /props (a proxy's own page, another API) isn't this.
+  if (typeof obj.chat_template !== "string" && !obj.modalities && !obj.default_generation_settings) return null;
+  return {
+    ...(typeof obj.chat_template === "string" ? { chatTemplate: obj.chat_template } : {}),
+    ...(typeof obj.modalities?.vision === "boolean" ? { vision: obj.modalities.vision } : {}),
+    ...(positiveInt(obj.default_generation_settings?.n_ctx) ? { contextWindow: positiveInt(obj.default_generation_settings?.n_ctx) } : {}),
+  };
+}
+
+/** OpenRouter-style `architecture.input_modalities` of a `/v1/models` row (OpenRouter, Strata). */
+function rowTakesImages(row: Record<string, unknown>): boolean {
+  const arch = row.architecture as { input_modalities?: unknown } | undefined;
+  return Array.isArray(arch?.input_modalities) && arch.input_modalities.includes("image");
 }
 
 /** pi-ai's view of a model's levels: which exist (the values are only names; ollama-chat sends `think`). */
@@ -483,17 +562,35 @@ export async function listServerModels(
   const out = await Promise.all(
     rows.map(async (row): Promise<DiscoveredModel | null> => {
       const id = row.id as string;
-      let contextWindow =
-        positiveInt(row.max_model_len) ?? // vLLM
+      const listedContext =
+        positiveInt(row.max_model_len) ?? // vLLM, Strata
         positiveInt(row.context_length) ?? // OpenRouter-style proxies
         positiveInt(row.max_context_length) ?? // LM Studio
-        positiveInt((row.meta as Record<string, unknown> | undefined)?.n_ctx_train) ?? // llama.cpp
-        DEFAULT_CONTEXT_WINDOW;
-      let input: ("text" | "image")[] = ["text"];
+        positiveInt((row.meta as Record<string, unknown> | undefined)?.n_ctx_train); // llama.cpp
+      let contextWindow = listedContext ?? DEFAULT_CONTEXT_WINDOW;
+      let input: ("text" | "image")[] = rowTakesImages(row) ? ["text", "image"] : ["text"];
       let reasoning: LocalReasoning | undefined;
+      let templateThinking: TemplateThinking | undefined;
+      let promptCache = false;
       let contextBasis: ContextBasis | undefined;
       let trainedContext: number | undefined;
+      if (source.kind !== "ollama" && !/embed|rerank/i.test(id.slice(id.lastIndexOf("/") + 1))) {
+        // llama.cpp-style servers (llama-server, Strata) say more on /props: the chat template, vision, the window.
+        const props = await serverProps(source, id, probe);
+        if (props) {
+          promptCache = true;
+          if (props.vision) input = ["text", "image"];
+          // llama-server lists only the trained context (n_ctx_train); /props has the one it runs with.
+          if (props.contextWindow) contextWindow = Math.min(props.contextWindow, listedContext ?? props.contextWindow);
+          const found = props.chatTemplate ? templateReasoning(props.chatTemplate) : undefined;
+          if (found) {
+            reasoning = found.reasoning;
+            templateThinking = found.thinking;
+          }
+        }
+      }
       if (source.kind === "ollama") {
+        promptCache = true;
         // `created` is the model's modified time: a changed model is shown again.
         const revision = typeof row.created === "number" ? String(row.created) : "";
         const details = await ollamaDetails(source, id, probe, revision);
@@ -520,7 +617,9 @@ export async function listServerModels(
         maxTokens: maxTokensFor(contextWindow),
         input,
         ...(reasoning ? { reasoning } : {}),
+        ...(templateThinking ? { templateThinking } : {}),
         ...(contextBasis ? { contextBasis, trainedContext } : {}),
+        ...(promptCache ? { promptCache } : {}),
       };
     }),
   );
@@ -549,6 +648,22 @@ export function compatFor(kind: OpenAICompatSource["kind"]): OpenAICompletionsCo
 }
 
 /**
+ * A chosen effort as `chat_template_kwargs`: `enable_thinking` on/off and the
+ * level as `reasoning_effort` (left out when off, where templates like Qwen4's
+ * refuse a level next to `enable_thinking: false`).
+ */
+function templateCompat(base: OpenAICompletionsCompat, thinking: TemplateThinking): OpenAICompletionsCompat {
+  return {
+    ...base,
+    thinkingFormat: "chat-template",
+    chatTemplateKwargs: {
+      ...(thinking.enableThinking ? { enable_thinking: { $var: "thinking.enabled" as const } } : {}),
+      ...(thinking.reasoningEffort ? { reasoning_effort: { $var: "thinking.effort" as const, omitWhenOff: true } } : {}),
+    },
+  };
+}
+
+/**
  * The pi-ai provider for one reachable server. Ollama's models go through its
  * native `/api/chat` (ollama-chat.ts) at the server root; every other server
  * through `/v1/chat/completions`.
@@ -567,13 +682,14 @@ export function buildCompatProvider(
     api: native ? OLLAMA_CHAT_API : "openai-completions",
     provider: source.providerId,
     baseUrl,
-    reasoning: Boolean(m.reasoning),
+    // Thinking on a /v1 server is only driven through its chat template; without that the server decides.
+    reasoning: Boolean(m.reasoning && (native || m.templateThinking)),
     ...(m.reasoning ? { thinkingLevelMap: thinkingLevelMapFor(m.reasoning) } : {}),
     input: m.input,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: m.contextWindow,
     maxTokens: m.maxTokens,
-    ...(native ? {} : { compat }),
+    ...(native ? {} : { compat: m.templateThinking ? templateCompat(compat, m.templateThinking) : compat }),
   }));
   const think = new Map(models.map((m) => [m.id, m.reasoning?.think]));
   const apiKey = source.apiKey || PLACEHOLDER_API_KEY;
@@ -813,11 +929,12 @@ export class OpenAICompatDiscovery {
       }
     })();
     const reasoning = this.reasoning.get(`${info.provider}\n${info.id}`);
+    const row = this.served.get(info.provider)?.find((m) => m.id === info.id);
     return {
       ...info,
       agentAlias: source.alias,
-      // Ollama reuses the longest matching prompt prefix by itself; the other servers vary.
-      supportsPromptCache: source.kind === "ollama",
+      // Ollama and llama.cpp-style servers reuse the longest matching prompt prefix by themselves; the others vary.
+      supportsPromptCache: Boolean(row?.promptCache),
       description: `${source.label} at ${host}`,
       // The levels the model itself accepts, not pi-ai's generic ladder.
       ...(reasoning
