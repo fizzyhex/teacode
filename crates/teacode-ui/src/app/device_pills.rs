@@ -224,7 +224,12 @@ impl TeaCodeApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let chosen = hit.clone();
-        let dot = if hit.online { colors::ACCENT_GREEN() } else { colors::TEXT_MUTED() };
+        // Online devices read green, offline ones muted; no separate status light.
+        let (glyph, name) = if hit.online {
+            (colors::ACCENT_GREEN(), colors::ACCENT_GREEN())
+        } else {
+            (colors::TEXT_MUTED(), colors::TEXT_SECONDARY())
+        };
         div()
             .id(id)
             .mx(px(4.))
@@ -240,12 +245,13 @@ impl TeaCodeApp {
                     .hover(|s| s.bg(colors::BG_HOVER()))
                     .on_click(cx.listener(move |this, _ev, window, cx| this.choose_device(chosen.clone(), window, cx)))
             })
-            .child(div().w(px(15.)).flex().justify_center().child(icon(devices::os_icon(hit.os.as_deref()), 14.0, colors::ACCENT_LEAF())))
-            .child(div().flex_shrink_0().text_size(px(12.5)).text_color(colors::TEXT_PRIMARY()).child(hit.name.clone()))
+            .child(div().w(px(15.)).flex().flex_shrink_0().justify_center().child(icon(devices::os_icon(hit.os.as_deref()), 14.0, glyph)))
+            .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(name).child(hit.name.clone()))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
+                    .ml_auto()
+                    .flex_shrink_0()
+                    .max_w(px(200.))
                     .truncate()
                     .text_size(px(11.5))
                     .text_color(colors::TEXT_MUTED())
@@ -254,7 +260,6 @@ impl TeaCodeApp {
                         None => hit.detail.clone(),
                     }),
             )
-            .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(dot))
             .into_any_element()
     }
 }
