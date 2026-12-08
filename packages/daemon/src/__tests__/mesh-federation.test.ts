@@ -807,6 +807,33 @@ describe("macros on a linked device", () => {
   });
 });
 
+describe("path chips on a linked device", () => {
+  test("files.stat for a peer session is answered by that device, from its disk", async () => {
+    const [a, b] = await linkedPair();
+    await writeFile(join(b.root, "notes.txt"), "on beta");
+    const session = await b.owner.call<SessionSummary>("session.create", { cwd: b.root });
+    const files = ["notes.txt", "gone.txt"].map((path) => ({ label: path, path }));
+    await b.owner.call("chat.send", { sessionId: session.id, text: "see these", files, mentions: [] });
+    const ref = `@${b.id}/${session.id}`;
+    type Stat = { cwd: string | null; entries: { path: string; exists: boolean; absolutePath?: string }[] };
+    let r: Stat | null = null;
+    await waitFor(async () => {
+      r = await a.owner.call<Stat>("files.stat", { sessionId: ref, paths: ["notes.txt", "gone.txt", "unnamed.txt"] });
+      return r.entries[0]!.exists;
+    });
+    expect(r!.cwd).toBe(b.root);
+    expect(r!.entries.map((e) => [e.path, e.exists])).toEqual([
+      ["notes.txt", true],
+      ["gone.txt", false],
+      ["unnamed.txt", false],
+    ]);
+    expect(r!.entries[0]!.absolutePath).toBe(join(b.root, "notes.txt"));
+    // Alpha's own disk has no such session: a plain id is still alpha's.
+    expect(await rpcErrorCode(a.owner.call("files.stat", { sessionId: session.id, paths: ["notes.txt"] }))).toBe(-32000);
+    expect(await rpcErrorCode(a.owner.call("files.stat", { sessionId: "@dev-nowhere/abc", paths: [] }))).toBe(-32000);
+  });
+});
+
 describe("MCP servers on a linked device", () => {
   test("listed, called through the hub, toggled and restarted from here; never echoed back", async () => {
     const [a, b] = await linkedPair({ mcp: true });

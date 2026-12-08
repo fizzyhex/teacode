@@ -1462,10 +1462,12 @@ export const RpcMethods = {
    * Owner only. Whether files the session's transcript names (see
    * `transcriptFilePaths`) are there and which are folders, for path chips,
    * plus the folders a chip's label is shown relative to. A path the
-   * transcript doesn't name reads as missing. Result: FilesStatResult.
+   * transcript doesn't name reads as missing. A peer session
+   * (`@<device>/<id>`) is answered by the device that owns it.
+   * Result: FilesStatResult.
    */
   "files.stat": z.object({
-    sessionId: z.string(),
+    sessionId: SessionRefSchema,
     paths: z.array(z.string().max(1024)).max(64),
   }),
   /** Owner only. Turns approval prompts from vendor agents on or off for every session. */
@@ -1684,6 +1686,7 @@ export const SESSION_REF_PARAMS = {
   "section.unpin": "sessionId",
   "section.toggleCheckbox": "sessionId",
   "files.search": "sessionId",
+  "files.stat": "sessionId",
   "compaction.run": "sessionId",
   "context.usage": "sessionId",
   "macros.list": "sessionId",
