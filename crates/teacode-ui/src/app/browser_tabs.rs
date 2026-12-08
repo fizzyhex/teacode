@@ -36,12 +36,41 @@ impl TeaCodeApp {
     ) -> bool {
         #[cfg(target_os = "windows")]
         {
+            use crate::browser_agent as agent;
+            use crate::browser_input::{input_summary, plan_input, run_steps, AgentPointer};
             let pointer = self.browsers[idx].pointer.clone();
-            let (steps, end, count) = crate::browser_input::plan_input(actions, pointer.get());
-            self.run_native_browser_input(idx, request_id, cx, async move |wv, cx| {
-                let res = crate::browser_input::run_steps(wv, &steps, cx).await;
-                pointer.set(crate::browser_input::AgentPointer { buttons: if res.is_ok() { end.buttons } else { 0 }, ..end });
-                res.map(|()| json!({ "output": crate::browser_input::input_summary(count, end) }))
+            let state = self.browsers[idx].agent.clone();
+            let actions = actions.clone();
+            self.run_native_browser_input(idx, request_id, true, cx, async move |wv, cx| {
+                agent::ensure_focus_emulation(wv, &state, cx).await;
+                let mut before = agent::probe(wv, cx).await;
+                let mut notes = Vec::new();
+                if agent::keys_before_click(&actions) {
+                    let (fresh, note) = agent::guard_key_focus(wv, &state, before, cx).await;
+                    before = fresh;
+                    notes.extend(note);
+                }
+                let (mut p, mut count) = (pointer.get(), 0);
+                for mut part in agent::split_at_refs(&actions) {
+                    if let Some(name) = part[0].get("ref").and_then(|r| r.as_str()).map(str::to_string) {
+                        let target = agent::locate_ref(wv, &state, &name, before.as_ref().map(|b| b.doc.as_str()), cx).await?;
+                        let (x, y) = agent::ref_point(&name, &target)?;
+                        part[0]["x"] = json!(x);
+                        part[0]["y"] = json!(y);
+                        notes.extend(agent::covered_note(&name, &target));
+                    }
+                    let (steps, end, n) = plan_input(&serde_json::Value::Array(part), p);
+                    if let Err(e) = run_steps(wv, &steps, cx).await {
+                        pointer.set(AgentPointer { buttons: 0, ..end });
+                        return Err(e);
+                    }
+                    (p, count) = (end, count + n);
+                }
+                pointer.set(p);
+                let (after, changing) = agent::settle(wv, cx).await;
+                agent::note_frame_focus(&state, agent::has_click(&actions), after.as_ref());
+                let digest = agent::digest(before.as_ref(), after.as_ref(), changing, &notes);
+                Ok(json!({ "output": format!("{}\n{digest}", input_summary(count, p)) }))
             });
             return true;
         }
@@ -53,54 +82,149 @@ impl TeaCodeApp {
     }
 
     /// `tc browser move` as a real mouse move; see `native_browser_input`.
+    /// `params`: `x`/`y`, `selector` or `ref`.
     pub(super) fn native_browser_move(
         &mut self,
         idx: usize,
         request_id: &str,
-        x: Option<f64>,
-        y: Option<f64>,
-        selector: Option<&str>,
+        params: &serde_json::Value,
         cx: &mut Context<Self>,
     ) -> bool {
         #[cfg(target_os = "windows")]
         {
+            use crate::browser_agent as agent;
             let pointer = self.browsers[idx].pointer.clone();
-            let selector = selector.map(str::to_string);
-            self.run_native_browser_input(idx, request_id, cx, async move |wv, cx| {
+            let state = self.browsers[idx].agent.clone();
+            let mut x = params.get("x").and_then(|v| v.as_f64());
+            let mut y = params.get("y").and_then(|v| v.as_f64());
+            let selector = params.get("selector").and_then(|v| v.as_str()).map(str::to_string);
+            let ref_name = params.get("ref").and_then(|v| v.as_str()).map(str::to_string);
+            self.run_native_browser_input(idx, request_id, true, cx, async move |wv, cx| {
+                agent::ensure_focus_emulation(wv, &state, cx).await;
+                let before = agent::probe(wv, cx).await;
+                let mut notes = Vec::new();
+                let mut selector = selector;
+                if let Some(name) = &ref_name {
+                    let target = agent::locate_ref(wv, &state, name, before.as_ref().map(|b| b.doc.as_str()), cx).await?;
+                    let (rx, ry) = agent::ref_point(name, &target)?;
+                    (x, y, selector) = (Some(rx), Some(ry), None);
+                    notes.extend(agent::covered_note(name, &target));
+                }
                 let p = crate::browser_input::move_pointer(wv, pointer.get(), x, y, selector.as_deref(), cx).await?;
                 pointer.set(p);
-                Ok(json!({ "x": p.x, "y": p.y, "output": format!("Moved agent cursor to ({:.0}, {:.0})", p.x, p.y) }))
+                let (after, changing) = agent::settle(wv, cx).await;
+                let digest = agent::digest(before.as_ref(), after.as_ref(), changing, &notes);
+                Ok(json!({ "x": p.x, "y": p.y, "output": format!("Moved agent cursor to ({:.0}, {:.0})\n{digest}", p.x, p.y) }))
             });
             return true;
         }
         #[allow(unreachable_code)]
         {
-            let _ = (idx, request_id, x, y, selector, cx);
+            let _ = (idx, request_id, params, cx);
             false
         }
     }
 
+    /// `tc browser exec` through DevTools, with a deadline; see `browser_agent::exec`.
+    pub(super) fn native_browser_exec(
+        &mut self,
+        idx: usize,
+        request_id: &str,
+        params: &serde_json::Value,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            use crate::browser_agent as agent;
+            let state = self.browsers[idx].agent.clone();
+            let code = params.get("code").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let stop = params.get("stop").and_then(|v| v.as_bool()).unwrap_or(false);
+            let timeout_ms = params
+                .get("timeoutMs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(agent::EXEC_DEFAULT_MS)
+                .clamp(100, agent::EXEC_MAX_MS);
+            self.run_native_browser_input(idx, request_id, false, cx, async move |wv, cx| {
+                let out = if stop {
+                    agent::exec_stop(wv, cx).await?
+                } else {
+                    agent::exec(wv, &state, &code, timeout_ms, cx).await?
+                };
+                Ok(json!({ "output": out, "withErrorCount": !stop }))
+            });
+            return true;
+        }
+        #[allow(unreachable_code)]
+        {
+            let _ = (idx, request_id, params, cx);
+            false
+        }
+    }
+
+    /// `tc browser snapshot`: the page as a text outline with refs.
+    pub(super) fn browser_snapshot(&mut self, idx: usize, request_id: &str, params: &serde_json::Value, cx: &mut Context<Self>) {
+        #[cfg(target_os = "windows")]
+        {
+            let state = self.browsers[idx].agent.clone();
+            let selector = params.get("selector").and_then(|v| v.as_str()).map(str::to_string);
+            self.run_native_browser_input(idx, request_id, false, cx, async move |wv, cx| {
+                let out = crate::browser_agent::snapshot(wv, &state, selector.as_deref(), cx).await?;
+                Ok(json!({ "output": out }))
+            });
+            return;
+        }
+        #[allow(unreachable_code)]
+        {
+            let _ = (idx, params, cx);
+            self.browsers[idx].agent_active = false;
+            self.send_browser_cmd_result(request_id, false, None, Some("tc browser snapshot needs teacode's Windows desktop app.".into()));
+        }
+    }
+
     /// Run `work` against the tab's webview off the current borrow, then
-    /// answer the command with its result.
+    /// answer the command with its result. `mouse`: the work sends mouse
+    /// input, which a hidden tab only routes (promptly, or at all after it
+    /// navigated) while shown, so it is shown off screen meanwhile, as for a
+    /// capture.
     #[cfg(target_os = "windows")]
     fn run_native_browser_input(
         &mut self,
         idx: usize,
         request_id: &str,
+        mouse: bool,
         cx: &mut Context<Self>,
         work: impl AsyncFnOnce(&wry::WebView, &gpui::AsyncApp) -> Result<serde_json::Value, String> + 'static,
     ) {
         let wv = self.browsers[idx].webview.read(cx).handle();
         let bid = self.browsers[idx].id.clone();
         let req = request_id.to_string();
+        let show_size = mouse.then(|| {
+            self.browsers[idx].captures += 1;
+            self.browsers[idx].viewport.unwrap_or_else(|| self.agent_tab_size(cx))
+        });
         cx.spawn(async move |this, cx| {
+            let shown = show_size.and_then(|size| crate::browser::OffscreenShow::new(wv.raw(), size));
             let res = work(wv.raw(), cx).await;
+            drop(shown);
             let _ = this.update(cx, |app, cx| {
-                if let Some(b) = app.browsers.iter_mut().find(|b| b.id == bid) {
+                if show_size.is_some() {
+                    app.end_browser_capture(&bid, cx);
+                }
+                let pane = app.browsers.iter_mut().find(|b| b.id == bid);
+                let errors = pane.as_ref().map_or(0, |b| b.error_count);
+                if let Some(b) = pane {
                     b.agent_active = false;
                 }
                 match res {
-                    Ok(result) => app.send_browser_cmd_result(&req, true, Some(result), None),
+                    Ok(mut result) => {
+                        // exec, like the page's JS path, mentions the tab's console/network errors.
+                        let with_errors = result.as_object_mut().and_then(|o| o.remove("withErrorCount"));
+                        if with_errors.and_then(|v| v.as_bool()) == Some(true) && errors > 0 {
+                            let out = result["output"].as_str().unwrap_or("").to_string();
+                            result["output"] = json!(format!("{out}\n[{errors} console/network error(s)]"));
+                        }
+                        app.send_browser_cmd_result(&req, true, Some(result), None)
+                    }
                     Err(e) => app.send_browser_cmd_result(&req, false, None, Some(e)),
                 }
                 cx.notify();

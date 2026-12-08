@@ -164,12 +164,14 @@ pub struct BrowserPane {
     pub error_count: usize,
     pub last_nav_by_agent: bool,
     pub created_at: String,
-    /// Captures in flight. While any is, the capture owns the webview's
+    /// Captures (and agent mouse input) in flight. While any is, it owns the webview's
     /// visibility: a hidden tab is shown off screen to render a frame, and the
     /// frames painted meanwhile mustn't hide it again.
     pub captures: u32,
     /// The agent cursor and held buttons, for real (DevTools) input.
     pub pointer: std::rc::Rc<std::cell::Cell<crate::browser_input::AgentPointer>>,
+    /// Focus handling and snapshot refs for the agent's commands (browser_agent.rs).
+    pub agent: std::rc::Rc<std::cell::RefCell<crate::browser_agent::TabAgentState>>,
 }
 
 impl BrowserPane {
@@ -488,6 +490,7 @@ fn finish_browser_pane<T: 'static>(
         agent_active: false,
         captures: 0,
         pointer: Default::default(),
+        agent: Default::default(),
         viewport,
         last_viewport_size: viewport.unwrap_or((1280, 800)),
         webview: webview_entity,
@@ -701,7 +704,7 @@ fn top_level_window_shown(webview: &wry::WebView) -> bool {
 /// area, so it renders (and can be captured) without the user seeing it.
 /// Dropping it puts the bounds back and hides it again.
 #[cfg(target_os = "windows")]
-struct OffscreenShow<'a> {
+pub(crate) struct OffscreenShow<'a> {
     webview: &'a wry::WebView,
     bounds: wry::Rect,
 }
@@ -709,7 +712,7 @@ struct OffscreenShow<'a> {
 #[cfg(target_os = "windows")]
 impl<'a> OffscreenShow<'a> {
     /// `fallback` (physical pixels) sizes a webview that was never laid out.
-    fn new(webview: &'a wry::WebView, fallback: (u32, u32)) -> Option<Self> {
+    pub(crate) fn new(webview: &'a wry::WebView, fallback: (u32, u32)) -> Option<Self> {
         use wry::WebViewExtWindows as _;
         let mut visible = Default::default();
         unsafe { webview.controller().IsVisible(&mut visible).ok()? };
