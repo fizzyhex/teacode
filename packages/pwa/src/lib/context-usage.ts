@@ -16,25 +16,7 @@ export function compactionLabel(c: CompactionInfo): string {
   return parts.join(" · ");
 }
 
-/** `/compact`, `/compact focus on X` → the instructions (empty for none); anything else → null. */
-export function parseCompactCommand(text: string): string | null {
-  const m = /^\s*\/compact(?:\s+([\s\S]*))?$/i.exec(text);
-  return m ? (m[1] ?? "").trim() : null;
-}
-
-/**
- * `/clear` → { keep: false }; `/clear keep` or `/clear --keep` → { keep: true };
- * anything else → null. Mirrors `parse_clear_command` in the desktop app.
- */
-export function parseClearCommand(text: string): { keep: boolean } | null {
-  const m = /^\s*\/clear(?:\s+(\S+))?\s*$/i.exec(text);
-  if (!m) return null;
-  const arg = m[1]?.toLowerCase();
-  if (!arg) return { keep: false };
-  return arg === "keep" || arg === "--keep" ? { keep: true } : null;
-}
-
-/** The words after `/clear` picked from the menu: `keep` / `--keep` keep the transcript. */
+/** The words after `/clear`: `keep` / `--keep` keep the transcript. */
 export function clearKeepArg(rest: string): boolean {
   const arg = rest.trim().toLowerCase();
   return arg === "keep" || arg === "--keep";

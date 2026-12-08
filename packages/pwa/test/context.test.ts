@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { filterSlashCommands, SLASH_COMMANDS } from "../src/lib/composer.ts";
-import { clearKeepArg, compactionLabel, formatTokens, parseClearCommand, parseCompactCommand, ringTone } from "../src/lib/context-usage.ts";
+import { filterSlashCommands, parseSlashInput, SLASH_COMMANDS } from "../src/lib/composer.ts";
+import { clearKeepArg, compactionLabel, formatTokens, ringTone } from "../src/lib/context-usage.ts";
 import { applyDaemonEvent } from "../src/state/reducer.ts";
 import type { SessionDetail } from "../src/lib/protocol.ts";
 
@@ -12,23 +12,24 @@ describe("/compact", () => {
   });
 
   test("takes trailing instructions", () => {
-    expect(parseCompactCommand("/compact")).toBe("");
-    expect(parseCompactCommand("  /compact focus on the API design ")).toBe("focus on the API design");
-    expect(parseCompactCommand("/compact\nkeep the TODOs")).toBe("keep the TODOs");
-    expect(parseCompactCommand("/compacting")).toBeNull();
-    expect(parseCompactCommand("please /compact")).toBeNull();
+    expect(parseSlashInput("/compact")).toMatchObject({ args: "", valid: true });
+    expect(parseSlashInput("  /compact focus on the API design ")?.args).toBe("focus on the API design");
+    expect(parseSlashInput("/compact\nkeep the TODOs")?.args).toBe("keep the TODOs");
+    expect(parseSlashInput("/compacting")).toBeNull();
+    expect(parseSlashInput("please /compact")).toBeNull();
   });
 });
 
 describe("/clear", () => {
   test("takes an optional keep (or --keep)", () => {
-    expect(parseClearCommand("/clear")).toEqual({ keep: false });
-    expect(parseClearCommand("  /clear ")).toEqual({ keep: false });
-    expect(parseClearCommand("/clear keep")).toEqual({ keep: true });
-    expect(parseClearCommand("/clear --keep")).toEqual({ keep: true });
-    expect(parseClearCommand("/clear the cache")).toBeNull();
-    expect(parseClearCommand("/clearing")).toBeNull();
+    expect(parseSlashInput("/clear")).toMatchObject({ args: "", valid: true });
+    expect(parseSlashInput("  /clear ")).toMatchObject({ args: "", valid: true });
+    expect(parseSlashInput("/clear keep")).toMatchObject({ args: "keep", valid: true });
+    expect(parseSlashInput("/clear --keep")).toMatchObject({ args: "--keep", valid: true });
+    expect(parseSlashInput("/clear the cache")).toMatchObject({ args: "the cache", valid: false });
+    expect(parseSlashInput("/clearing")).toBeNull();
     expect(clearKeepArg(" keep ")).toBe(true);
+    expect(clearKeepArg("--keep")).toBe(true);
     expect(clearKeepArg("")).toBe(false);
   });
 

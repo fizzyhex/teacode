@@ -4,7 +4,7 @@ import { batch, signal } from "@preact/signals";
 import type { CompactionInfo, ContextUsage, DaemonEvent, SessionDetail } from "../lib/protocol.ts";
 import { activeSession, activeSubagentId, rpc, showToast } from "./store.ts";
 
-export { clearKeepArg, formatTokens, parseClearCommand, parseCompactCommand, ringTone } from "../lib/context-usage.ts";
+export { clearKeepArg, formatTokens, ringTone } from "../lib/context-usage.ts";
 
 /** The open session's context usage, as the daemon last reported it. */
 export const contextUsage = signal<ContextUsage | null>(null);

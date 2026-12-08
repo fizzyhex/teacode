@@ -9,6 +9,8 @@ import {
   groupAgentRows,
   isAgentModel,
   clampReasoning,
+  commandInfo,
+  enterRunsTypedSlash,
   fileLabel,
   filterSlashCommands,
   formatContextWindow,
@@ -22,7 +24,10 @@ import {
   mentionsFromText,
   modelForMention,
   nextMentionLabel,
+  parseSlashInput,
+  pickedSlashEdit,
   presentFiles,
+  runnableSlash,
   searchModels,
   searchPickerEntries,
   splitMentions,
@@ -181,6 +186,77 @@ describe("slash commands", () => {
     // Drivers only, as /compact.
     expect(filterSlashCommands("clear", false, true, SLASH_COMMANDS, true).map((c) => c.name)).toEqual(["clear"]);
     expect(filterSlashCommands("clear", false, true, SLASH_COMMANDS, false)).toEqual([]);
+  });
+});
+
+describe("slash command card, click inserts, Enter runs", () => {
+  const cmd = (name: string) => SLASH_COMMANDS.find((c) => c.name === name)!;
+
+  test("parses a command and its arguments", () => {
+    const clear = parseSlashInput("/clear keep")!;
+    expect(clear.command.name).toBe("clear");
+    expect([clear.args, clear.valid]).toEqual(["keep", true]);
+    expect(parseSlashInput("/CLEAR --Keep")).toMatchObject({ args: "--Keep", valid: true });
+    // An argument it doesn't take: still its command (the card says so), but not runnable.
+    expect(parseSlashInput("/clear the cache")).toMatchObject({ args: "the cache", valid: false });
+    expect(parseSlashInput("/devices now")).toMatchObject({ valid: false });
+    // Free text is the instructions.
+    expect(parseSlashInput("/compact focus on the API design ")).toMatchObject({ args: "focus on the API design", valid: true });
+    expect(parseSlashInput("/compact\nkeep the TODOs")?.args).toBe("keep the TODOs");
+    // Not a command: a longer word, a word mid-message, an unknown one, a bare slash.
+    expect(parseSlashInput("/clearing")).toBeNull();
+    expect(parseSlashInput("please /compact")).toBeNull();
+    expect(parseSlashInput("/foo")).toBeNull();
+    expect(parseSlashInput("/")).toBeNull();
+    expect(parseSlashInput("")).toBeNull();
+  });
+
+  test("only commands that act on the session wait for Enter", () => {
+    expect(SLASH_COMMANDS.filter((c) => c.runsOnSend).map((c) => c.name)).toEqual(["compact", "clear"]);
+    expect(SLASH_COMMANDS.filter((c) => !c.runsOnSend).map((c) => c.name)).toEqual(["devices", "mcp", "schedule"]);
+  });
+
+  test("every command has its card text, and a hint goes with the argument it takes", () => {
+    for (const c of SLASH_COMMANDS) {
+      expect(commandInfo(c).length).toBeGreaterThan(0);
+      expect(Boolean(c.hint)).toBe(c.args !== undefined);
+    }
+    expect(commandInfo(cmd("clear"))).toBe(
+      "Start the conversation fresh: the transcript is archived (Undo is available). keep: clear the model's context but leave the transcript.",
+    );
+    // The menu keeps its short line.
+    expect(cmd("clear").description).toBe("Start the conversation fresh; keep leaves the transcript visible");
+  });
+
+  test("picking a session command types it out; the rest run at once", () => {
+    // `/cl` + pick: `/clear ` with the caret after it, nothing run.
+    expect(pickedSlashEdit("/cl", 0, 3, cmd("clear"))).toEqual({ text: "/clear ", cursor: 7, typedOut: true });
+    // A typed argument after the query stays, with no double space.
+    expect(pickedSlashEdit("/cl keep", 0, 3, cmd("clear"))).toEqual({ text: "/clear keep", cursor: 7, typedOut: true });
+    expect(pickedSlashEdit("/comp", 0, 5, cmd("compact")).text).toBe("/compact ");
+    // A sheet command: the `/query` just goes, and it runs.
+    expect(pickedSlashEdit("/dev", 0, 4, cmd("devices"))).toEqual({ text: "", cursor: 0, typedOut: false });
+  });
+
+  test("Enter runs a typed-out command, with its arguments", () => {
+    const typed = pickedSlashEdit("/cl", 0, 3, cmd("clear")).text;
+    const run = runnableSlash(typed, true, true, true);
+    expect(run?.command.action).toBe("clear");
+    expect(runnableSlash("/clear keep", true, true, true)?.args).toBe("keep");
+    expect(runnableSlash("/compact keep the API", true, true, true)?.args).toBe("keep the API");
+    // An unknown /foo, a bad argument, or a command the principal can't use is sent as text.
+    expect(runnableSlash("/foo", true, true, true)).toBeNull();
+    expect(runnableSlash("/clear the cache", true, true, true)).toBeNull();
+    expect(runnableSlash("/clear", false, true, false)).toBeNull();
+    expect(runnableSlash("/devices", false, true, true)).toBeNull();
+    expect(runnableSlash("/clear", false, true, true)?.command.name).toBe("clear");
+  });
+
+  test("Enter in the open menu runs a session command typed in full, but completes a partial one", () => {
+    expect(enterRunsTypedSlash("/clear", cmd("clear"))).toBe(true);
+    expect(enterRunsTypedSlash("/Compact", cmd("compact"))).toBe(true);
+    expect(enterRunsTypedSlash("/cl", cmd("clear"))).toBe(false);
+    expect(enterRunsTypedSlash("/devices", cmd("devices"))).toBe(false);
   });
 });
 
