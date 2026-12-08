@@ -11,6 +11,7 @@ import { SessionView } from "./components/SessionView.tsx";
 import { SessionsList } from "./components/SessionsList.tsx";
 import {
   activeSession,
+  announcement,
   connectionStatus,
   guestEnded,
   handoffInProgress,
@@ -20,6 +21,7 @@ import {
   principal,
   route,
   storedAuth,
+  toastAction,
   toastMessage,
 } from "./state/store.ts";
 
@@ -112,10 +114,23 @@ export function App() {
       <RenameSessionDialog />
       <ContextMenuHost />
       {toastMessage.value && (
-        <div class="toast" role="status" aria-live="polite">
-          {toastMessage.value}
+        // A toast with an action is read out through the announcer below (its caller says so).
+        <div
+          class={toastAction.value ? "toast toast-with-action" : "toast"}
+          role={toastAction.value ? undefined : "status"}
+          aria-live={toastAction.value ? undefined : "polite"}
+        >
+          <span>{toastMessage.value}</span>
+          {toastAction.value && (
+            <button type="button" class="toast-action" onClick={toastAction.value.run}>
+              {toastAction.value.label}
+            </button>
+          )}
         </div>
       )}
+      <div class="sr-only" aria-live="polite" aria-atomic="true">
+        {announcement.value}
+      </div>
     </div>
   );
 }

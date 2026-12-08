@@ -186,11 +186,11 @@ impl Scrollable for ScrollHandle {
 /// so offsets, the scrollbar and jumps to a row are exact; only rows near the
 /// viewport are rendered on each frame.
 #[derive(Clone)]
-pub struct ChatScroll(ListState, Rc<Cell<bool>>);
+pub struct ChatScroll(ListState, Rc<Cell<bool>>, Rc<Cell<u64>>);
 
 impl Default for ChatScroll {
     fn default() -> Self {
-        Self(ListState::new(0, ListAlignment::Top, px(600.)).measure_all(), Rc::default())
+        Self(ListState::new(0, ListAlignment::Top, px(600.)).measure_all(), Rc::default(), Rc::default())
     }
 }
 
@@ -217,7 +217,9 @@ impl ChatScroll {
         self.0.max_offset_for_scrollbar()
     }
 
+    /// The scrollbar's (or a jump's) doing: counts as the reader's own scroll.
     pub fn set_offset(&self, offset: Point<Pixels>) {
+        self.2.set(self.2.get() + 1);
         self.0.set_offset_from_scrollbar(offset);
     }
 
@@ -227,8 +229,22 @@ impl ChatScroll {
 
     /// Pins the view to the end, even while the last row is still growing.
     pub fn scroll_to_bottom(&self) {
+        self.2.set(self.2.get() + 1);
         self.0.scroll_to_end();
         self.1.set(true);
+    }
+
+    /// How many times the scrollbar or a jump to the end moved the view
+    /// (not a smooth scroll: see `ScrollCtl::target`). Code that holds the
+    /// view still for a while watches it, to give way when the reader scrolls.
+    pub fn user_epoch(&self) -> u64 {
+        self.2.get()
+    }
+
+    /// Moves the view without counting it as the reader's: for code that
+    /// holds the view in place (see `app/turn_tools.rs`).
+    pub fn hold_offset(&self, offset: Point<Pixels>) {
+        self.0.set_offset_from_scrollbar(offset);
     }
 }
 
@@ -246,6 +262,7 @@ impl Scrollable for ChatScroll {
         ChatScroll::bounds(self)
     }
     fn thumb_drag_started(&self) {
+        self.2.set(self.2.get() + 1);
         self.0.scrollbar_drag_started();
     }
     fn thumb_drag_ended(&self) {

@@ -3,6 +3,7 @@ import {
   formatTurnSummary,
   groupFolded,
   planTurnTools,
+  turnEntries,
   type FoldItem,
 } from "../src/lib/turn-tools.ts";
 
@@ -112,5 +113,73 @@ describe("the turn line", () => {
     expect(formatTurnSummary({ ...t, durationMs: 125_000, tokensUsed: 1_200_000, usagePercent: 2, usageLabel: "5-hour" }, 0)).toBe(
       "Worked for 2 minutes 5 seconds ∙ Burnt 1.2m tokens ∙ 2% of your 5-hour usage",
     );
+  });
+});
+
+describe("where the turn line goes", () => {
+  type Row = { kind: string; data: { id: string }; sortKey: string; order: number };
+  const row = (kind: string, s: string, order: number, id: string): Row => ({ kind, data: { id }, sortKey: at(s), order });
+  // The timeline's sort (Transcript.tsx buildTimeline): time, then order.
+  const sortTimeline = (items: Row[]) => items.sort((a, b) => a.sortKey.localeCompare(b.sortKey) || a.order - b.order);
+  const t1 = { id: "t1", startedAt: at("01"), finishedAt: at("09") };
+  const names = (items: Row[]) => items.map((i) => `${i.kind}:${i.data.id}`);
+
+  test("an ended turn's line opens the turn: after the user message, before the model's output", () => {
+    const items = sortTimeline([
+      row("message", "00", 0, "u1"),
+      row("section", "02", 20_000, "s1"),
+      row("tool", "03", 10_000, "a"),
+      row("tool", "04", 10_001, "b"),
+      row("section", "05", 20_001, "s2"),
+      ...turnEntries([t1]),
+    ]);
+    expect(names(items)).toEqual(["message:u1", "turn:t1", "section:s1", "tool:a", "tool:b", "section:s2"]);
+  });
+
+  test("it still comes first when the model's first row shares the turn's start", () => {
+    const items = sortTimeline([
+      row("message", "00", 0, "u1"),
+      row("tool", "01", 10_000, "a"),
+      row("section", "01", 20_000, "s1"),
+      ...turnEntries([t1]),
+    ]);
+    expect(names(items)).toEqual(["message:u1", "turn:t1", "tool:a", "section:s1"]);
+  });
+
+  test("a turn without tool calls has its line too; a running turn has none", () => {
+    const entries = turnEntries([t1, { id: "t2", startedAt: at("10") }]);
+    expect(entries.map((e) => `${e.kind}:${e.data.id}`)).toEqual(["turn:t1"]);
+  });
+
+  test("a failed turn says why after what the model said; its line stays on top", () => {
+    const items = sortTimeline([
+      row("message", "00", 0, "u1"),
+      row("section", "05", 20_000, "s1"),
+      ...turnEntries([{ ...t1, error: "Rate limited" }]),
+    ]);
+    expect(names(items)).toEqual(["message:u1", "turn:t1", "section:s1", "turn-error:t1"]);
+    // Without a finish time only the error remains, where the turn started.
+    expect(turnEntries([{ id: "t3", startedAt: at("20"), error: "Crashed" }]).map((e) => e.kind)).toEqual(["turn-error"]);
+    expect(turnEntries([{ id: "t4", startedAt: at("20"), error: "  " }])).toEqual([]);
+  });
+
+  test("a handover and a delegation stay in view around the folded rows", () => {
+    const items = [
+      turn("t1", "01", "09"),
+      tool("sw", "03", { command: "tc switch abcd2345" }),
+      tool("h", "03", { tool: "handover" }),
+      tool("d", "04", { tool: "delegate" }),
+      tool("a", "05"),
+    ];
+    const plan = planTurnTools(items, closed);
+    expect(sorted(plan.hidden)).toEqual(["a"]);
+    const units = groupFolded(items, plan);
+    expect(units.map((u) => (u.kind === "item" ? (u.item.data as { id: string }).id : "fold"))).toEqual([
+      "t1",
+      "sw",
+      "h",
+      "d",
+      "fold",
+    ]);
   });
 });

@@ -40,7 +40,7 @@ export function sessionRowMenu(s: SessionRowFacts): MenuEntry[] {
     ...(s.cwd ? [item("Copy working directory", { type: "copy", text: s.cwd, what: "Path" })] : []),
     SEPARATOR,
     ...(s.owner
-      ? [item("Delete session…", { type: "deleteSession", id: s.id }, { icon: "trash", danger: true, confirm: "Tap again to delete" })]
+      ? [item("Delete session…", { type: "deleteSession", id: s.id }, { icon: "trash", danger: true })]
       : []),
   ]);
 }

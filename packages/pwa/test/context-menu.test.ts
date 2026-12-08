@@ -75,13 +75,14 @@ describe("menu model", () => {
 });
 
 describe("menus match the desktop's", () => {
-  test("session row: open, rename, new, copy ids, then a red delete that asks twice", () => {
+  test("session row: open, rename, new, copy ids, then a red delete", () => {
     const m = sessionRowMenu({ id: "s-1", cwd: "C:/work", owner: true, title: "Fix it" });
     expect(shape(m)).toEqual(["Open", "Rename", "New session", "—", "Copy session ID", "Copy working directory", "—", "!Delete session…"]);
     expect(find(m, "Rename").action).toEqual({ type: "renameSession", id: "s-1", title: "Fix it" });
     // A session on a device that's offline can't be renamed now.
     expect(find(sessionRowMenu({ id: "s-1", owner: true, offline: true }), "Rename").disabled).toBe(true);
-    expect(find(m, "Delete session…").confirm).toBe("Tap again to delete");
+    // Delete goes at once, with Undo (as a swipe's Delete), so it doesn't ask twice.
+    expect(find(m, "Delete session…").confirm).toBeUndefined();
     expect(find(m, "Delete session…").action).toEqual({ type: "deleteSession", id: "s-1" });
     expect(find(m, "Copy working directory").action).toEqual({ type: "copy", text: "C:/work", what: "Path" });
     // No folder, and not the owner: nothing to start or delete.

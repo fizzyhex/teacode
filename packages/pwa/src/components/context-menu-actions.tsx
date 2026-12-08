@@ -9,9 +9,9 @@ import { openModelProfile } from "../state/composer.ts";
 import {
   activeSubagentId,
   createSession,
+  deleteSessionWithUndo,
   openDevicesSheet,
   retractUnreadMessage,
-  rpc,
   scheduleMove,
   scheduleRemove,
   scheduleSendNow,
@@ -50,10 +50,8 @@ export function runMenuAction(action: MenuAction, req: MenuRequest): void {
       renamingSession.value = { id: action.id, title: action.title };
       return;
     case "deleteSession":
-      // The daemon says session.deleted; the store drops it (and leaves it, if open).
-      rpc.call("session.delete", { id: action.id }).catch((err: unknown) => {
-        showToast(err instanceof Error ? err.message : "Couldn't delete that session.");
-      });
+      // As a swipe's Delete: gone at once, with a few seconds to Undo.
+      deleteSessionWithUndo(action.id);
       return;
     case "sendUnreadNow":
       void sendUnreadNow(action.messageId);

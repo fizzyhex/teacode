@@ -91,6 +91,17 @@ const CLAIMED = "tcLongPressClaimed";
  */
 export const PRESSING_CLASS = "is-pressing";
 
+/** Every bound long-press's "let go", for cancelLongPresses. */
+const held = new Set<() => void>();
+
+/**
+ * Something else took the finger (a row started sliding sideways before the
+ * long-press's own tolerance noticed): no menu opens from this press.
+ */
+export function cancelLongPresses(): void {
+  for (const cancel of held) cancel();
+}
+
 /**
  * Long-press on elements matching `selector` inside `root`, by touch only
  * (a mouse has its right button). Returns a function that unbinds it.
@@ -114,6 +125,11 @@ export function bindLongPress(
     // A small buzz where the device has one, as a native long-press gives (none when nothing opened).
     if (onLongPress(target, x, y, origin) !== false) navigator.vibrate?.(8);
   });
+  const cancelHeld = () => {
+    press.cancel();
+    release();
+  };
+  held.add(cancelHeld);
   const onDown = (e: PointerEvent) => {
     if (e.pointerType === "mouse" || !e.isPrimary) return;
     // An inner long-press (a chip in a message) took this press already.
@@ -162,6 +178,7 @@ export function bindLongPress(
   root.addEventListener("click", swallow, true);
   root.addEventListener("contextmenu", swallow, true);
   return () => {
+    held.delete(cancelHeld);
     press.cancel();
     release();
     root.removeEventListener("pointerdown", onDown);
