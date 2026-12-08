@@ -1,5 +1,6 @@
 import type {
   ChatSection,
+  CompactionInfo,
   DaemonEvent,
   PermissionRequest,
   ScheduleState,
@@ -292,6 +293,7 @@ export function applyDaemonEvent(state: SessionViewPatch, event: DaemonEvent): S
         prompt: event.prompt,
         status: "running",
         createdAt: new Date().toISOString(),
+        compactions: [],
         messages: [],
         sections: [],
         tools: [],
@@ -336,6 +338,29 @@ export function applyDaemonEvent(state: SessionViewPatch, event: DaemonEvent): S
       if (!state.session || state.session.id !== event.sessionId || !event.compaction) return state;
       const compactions = upsertById(state.session.compactions ?? [], event.compaction);
       return { ...state, session: { ...state.session, compactions } };
+    }
+
+    case "context.cleared": {
+      // `/clear`: a divider in the main transcript, or the subagent's.
+      if (!state.session || state.session.id !== event.sessionId) return state;
+      if (event.subagentId) {
+        const subagents = state.session.subagents.map((s) =>
+          s.id === event.subagentId ? { ...s, compactions: upsertById(s.compactions ?? [], event.compaction) } : s,
+        );
+        return { ...state, session: { ...state.session, subagents } };
+      }
+      const compactions = upsertById(state.session.compactions ?? [], event.compaction);
+      return { ...state, session: { ...state.session, compactions } };
+    }
+
+    case "context.restored": {
+      if (!state.session || state.session.id !== event.sessionId) return state;
+      const drop = (list: CompactionInfo[] | undefined) => (list ?? []).filter((c) => c.id !== event.clearId);
+      if (event.subagentId) {
+        const subagents = state.session.subagents.map((s) => (s.id === event.subagentId ? { ...s, compactions: drop(s.compactions) } : s));
+        return { ...state, session: { ...state.session, subagents } };
+      }
+      return { ...state, session: { ...state.session, compactions: drop(state.session.compactions) } };
     }
 
     case "permission.requested": {

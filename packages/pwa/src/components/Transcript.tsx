@@ -583,8 +583,11 @@ export function Transcript({
   asks?: AskInfo[];
   turns?: readonly TurnInfo[];
 }) {
-  // Compactions are the main conversation's; a subagent's view has none.
-  const compactions = activeSubagentId.value ? undefined : activeSession.value?.compactions;
+  // The main conversation's compactions and clears, or the subagent's clears.
+  const subId = activeSubagentId.value;
+  const compactions = subId
+    ? activeSession.value?.subagents.find((s) => s.id === subId)?.compactions
+    : activeSession.value?.compactions;
   const items = useMemo(
     () => buildTimeline(messages, sections, tools, asks, compactions, turns),
     [messages, sections, tools, asks, compactions, turns],

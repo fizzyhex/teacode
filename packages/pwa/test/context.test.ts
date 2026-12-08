@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { filterSlashCommands, SLASH_COMMANDS } from "../src/lib/composer.ts";
-import { formatTokens, parseCompactCommand, ringTone } from "../src/lib/context-usage.ts";
+import { clearKeepArg, compactionLabel, formatTokens, parseClearCommand, parseCompactCommand, ringTone } from "../src/lib/context-usage.ts";
 import { applyDaemonEvent } from "../src/state/reducer.ts";
 import type { SessionDetail } from "../src/lib/protocol.ts";
 
@@ -17,6 +17,48 @@ describe("/compact", () => {
     expect(parseCompactCommand("/compact\nkeep the TODOs")).toBe("keep the TODOs");
     expect(parseCompactCommand("/compacting")).toBeNull();
     expect(parseCompactCommand("please /compact")).toBeNull();
+  });
+});
+
+describe("/clear", () => {
+  test("takes an optional keep (or --keep)", () => {
+    expect(parseClearCommand("/clear")).toEqual({ keep: false });
+    expect(parseClearCommand("  /clear ")).toEqual({ keep: false });
+    expect(parseClearCommand("/clear keep")).toEqual({ keep: true });
+    expect(parseClearCommand("/clear --keep")).toEqual({ keep: true });
+    expect(parseClearCommand("/clear the cache")).toBeNull();
+    expect(parseClearCommand("/clearing")).toBeNull();
+    expect(clearKeepArg(" keep ")).toBe(true);
+    expect(clearKeepArg("")).toBe(false);
+  });
+
+  const clear = {
+    id: "k1",
+    timestamp: "2026-12-07T10:00:00.000Z",
+    kind: "clear" as const,
+    trigger: "manual" as const,
+    source: "teacode" as const,
+    compactedCount: 4,
+    summary: "",
+  };
+
+  test("the divider says when, with nothing to expand", () => {
+    expect(compactionLabel(clear)).toMatch(/^Context cleared · \d/);
+  });
+
+  test("context.cleared and context.restored add and remove the divider (main or subagent)", () => {
+    const session = { id: "s1", compactions: [], subagents: [{ id: "a1", compactions: [] }] } as unknown as SessionDetail;
+    const state = { session, sessions: [], permissions: [], thinkingByKey: {}, toolOutputs: {} };
+    const main = applyDaemonEvent(state, { type: "context.cleared", sessionId: "s1", compaction: clear });
+    expect(main.session?.compactions).toEqual([clear]);
+    expect(main.session?.subagents[0]?.compactions).toEqual([]);
+    const sub = applyDaemonEvent(state, { type: "context.cleared", sessionId: "s1", subagentId: "a1", compaction: clear });
+    expect(sub.session?.compactions).toEqual([]);
+    expect(sub.session?.subagents[0]?.compactions).toEqual([clear]);
+    const undone = applyDaemonEvent(main, { type: "context.restored", sessionId: "s1", clearId: "k1" });
+    expect(undone.session?.compactions).toEqual([]);
+    const subUndone = applyDaemonEvent(sub, { type: "context.restored", sessionId: "s1", subagentId: "a1", clearId: "k1" });
+    expect(subUndone.session?.subagents[0]?.compactions).toEqual([]);
   });
 });
 

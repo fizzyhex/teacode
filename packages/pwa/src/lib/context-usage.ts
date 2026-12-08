@@ -1,10 +1,43 @@
 // Pure helpers for the context ring and /compact (state/context.ts and tests).
-import type { ContextUsage } from "./protocol.ts";
+import { formatClockTime } from "./format.ts";
+import type { CompactionInfo, ContextUsage } from "./protocol.ts";
+
+/**
+ * "Compacted · 142 messages · 38k → 4k tokens" (parts the agent didn't report
+ * are left out); "Context cleared · 10:04" for a `/clear`. Mirrors
+ * `compaction_label` in the desktop app.
+ */
+export function compactionLabel(c: CompactionInfo): string {
+  if (c.kind === "clear") return ["Context cleared", formatClockTime(c.timestamp)].filter(Boolean).join(" · ");
+  const parts = [c.source === "vendor" && c.agent ? `${c.agent} compacted` : "Compacted"];
+  if (c.compactedCount > 0) parts.push(`${c.compactedCount} message${c.compactedCount === 1 ? "" : "s"}`);
+  if (c.tokensBefore && c.tokensAfter) parts.push(`${formatTokens(c.tokensBefore)} → ${formatTokens(c.tokensAfter)} tokens`);
+  else if (c.tokensBefore) parts.push(`from ${formatTokens(c.tokensBefore)} tokens`);
+  return parts.join(" · ");
+}
 
 /** `/compact`, `/compact focus on X` → the instructions (empty for none); anything else → null. */
 export function parseCompactCommand(text: string): string | null {
   const m = /^\s*\/compact(?:\s+([\s\S]*))?$/i.exec(text);
   return m ? (m[1] ?? "").trim() : null;
+}
+
+/**
+ * `/clear` → { keep: false }; `/clear keep` or `/clear --keep` → { keep: true };
+ * anything else → null. Mirrors `parse_clear_command` in the desktop app.
+ */
+export function parseClearCommand(text: string): { keep: boolean } | null {
+  const m = /^\s*\/clear(?:\s+(\S+))?\s*$/i.exec(text);
+  if (!m) return null;
+  const arg = m[1]?.toLowerCase();
+  if (!arg) return { keep: false };
+  return arg === "keep" || arg === "--keep" ? { keep: true } : null;
+}
+
+/** The words after `/clear` picked from the menu: `keep` / `--keep` keep the transcript. */
+export function clearKeepArg(rest: string): boolean {
+  const arg = rest.trim().toLowerCase();
+  return arg === "keep" || arg === "--keep";
 }
 
 /**

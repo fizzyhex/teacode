@@ -27,6 +27,7 @@ import {
   searchPickerEntries,
   splitMentions,
   stripSlashQuery,
+  SLASH_COMMANDS,
 } from "../src/lib/composer.ts";
 import { providerBrandKey, providerLabel, providerLogoUrl } from "../src/lib/providers.ts";
 import type { ModelInfo } from "../src/lib/protocol.ts";
@@ -163,6 +164,23 @@ describe("slash commands", () => {
     ]);
     expect(filterSlashCommands("tools", true, true, sample).map((c) => c.name)).toEqual(["approvals"]);
     expect(filterSlashCommands("unknown", true, true, sample)).toEqual([]);
+  });
+
+  test("the PWA's own list matches the desktop's (commands.rs), /clear last", () => {
+    const names = filterSlashCommands("", true, true).map((c) => c.name);
+    expect(names).toEqual(["devices", "mcp", "schedule", "compact", "clear"]);
+    const clear = SLASH_COMMANDS.find((c) => c.name === "clear")!;
+    expect(clear).toMatchObject({
+      hint: "[keep]",
+      description: "Start the conversation fresh; keep leaves the transcript visible",
+      action: "clear",
+      ownerOnly: false,
+      requiresDrive: true,
+    });
+    expect(filterSlashCommands("cle", true, true).map((c) => c.name)).toEqual(["clear"]);
+    // Drivers only, as /compact.
+    expect(filterSlashCommands("clear", false, true, SLASH_COMMANDS, true).map((c) => c.name)).toEqual(["clear"]);
+    expect(filterSlashCommands("clear", false, true, SLASH_COMMANDS, false)).toEqual([]);
   });
 });
 
