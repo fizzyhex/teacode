@@ -106,6 +106,18 @@ describe("a shell whose bash exits while what it started runs on", () => {
     expect(res.backgrounded).toBe(false);
     expect(res.outputForAgent).not.toContain("Left running");
     expect(res.outputForAgent).toContain("one");
+
+    // Lots of output just before the exit still drains in time: not taken for something left running.
+    const big = await manager.runShell({
+      sessionId: meta.id,
+      command: "head -c 4000000 /dev/zero | tr '\\0' 'a'; echo; echo end",
+      title: "Big",
+      cwd: root,
+      yieldSeconds: 60,
+    });
+    expect(big.backgrounded).toBe(false);
+    expect(big.outputForAgent).toContain("end");
+    expect(big.outputForAgent).not.toContain("Left running");
   });
 
   test("stopped by the user: the finished note says so", async () => {

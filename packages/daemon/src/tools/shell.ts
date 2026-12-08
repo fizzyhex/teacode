@@ -834,6 +834,10 @@ export class ShellManager {
     // Background shells don't wait on the clock: no need to hold it for the marker.
     const startFallback = setTimeout(markRunning, marked && !opts.background ? 10_000 : 0);
 
+    // Log writes queue up in order, so reading never waits on the disk: the
+    // pipes are read to their end as soon as bash's output is all written,
+    // which is what tells a finished command from one that left `cmd &` behind.
+    let logWrites: Promise<void> = Promise.resolve();
     const pump = async (stream: ReadableStream<Uint8Array>, isStderr: boolean) => {
       const reader = stream.getReader();
       const decoder = new TextDecoder();
@@ -865,7 +869,8 @@ export class ShellManager {
           markRunning();
           if (!chunk) continue;
           entry.output.append(chunk);
-          await appendFile(logPath, chunk, "utf8").catch(() => {});
+          const toLog = chunk;
+          logWrites = logWrites.then(() => appendFile(logPath, toLog, "utf8").catch(() => {}));
           this.callbacks.onOutput?.(opts.sessionId, id, chunk, opts.subagentId);
           for (const listener of entry.listeners) listener(chunk);
         }
@@ -896,6 +901,7 @@ export class ShellManager {
         }
       }
       await pumpsDone;
+      await logWrites;
       clearTimeout(startFallback);
       this.active.delete(id);
       if (scriptPath) await rm(scriptPath, { force: true }).catch(() => {});
