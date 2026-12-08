@@ -78,7 +78,7 @@ export const AskInfoSchema = z.object({
   subagentId: z.string().optional(),
   questions: z.array(AskQuestionSchema),
   status: AskStatusSchema,
-  /** `tc ask --background`: the agent kept working while it waits. */
+  /** `tc ask --needed-to-continue=false`: the agent kept working while it waits. */
   background: z.boolean().default(false),
   /** Who asked, for display ("Claude Code"). */
   agent: z.string().optional(),

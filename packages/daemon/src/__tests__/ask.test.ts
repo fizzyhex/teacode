@@ -233,9 +233,9 @@ describe("tc ask: flows", () => {
     ).toBe(-32000);
   });
 
-  test("background: returns at once, the agent keeps working, and a note brings the answers", async () => {
+  test("--needed-to-continue=false: returns at once with the command that waits, the agent keeps working, and a note brings the answers", async () => {
     const adapter = new ScriptedAdapter([
-      () => bashCall("c1", "tc ask --background --file q.json", 30),
+      () => bashCall("c1", "tc ask --needed-to-continue=false --file q.json", 30),
       () => said("Kept working while you decide."),
     ]);
     engine = makeEngine(adapter);
@@ -248,6 +248,9 @@ describe("tc ask: flows", () => {
     expect(created.ask.background).toBe(true);
     await until(() => adapter.calls.length >= 2, "the agent to keep working");
     expect(transcript(adapter.calls[1])).toContain(`ask-${created.ask.id} is waiting for the user; keep working.`);
+    expect(transcript(adapter.calls[1])).toContain(
+      `If you need the answers before you can continue, run: \`tc ask --wait ${created.ask.id}\``,
+    );
     await o.waitForEvent((e) => e.type === "turn.finished" && e.sessionId === session.id, 15_000);
 
     // `tc ask --status` while pending.
@@ -266,11 +269,12 @@ describe("tc ask: flows", () => {
       answers: { [DB_Q]: ["SQLite"], [FEAT_Q]: ["Export"] },
       notes: { [FEAT_Q]: "CSV is enough" },
     });
-    // The note wakes the idle agent.
+    // The note wakes the idle agent, and names the command that prints the answers.
     await until(() => adapter.calls.length >= 3, "the note to wake the agent");
     const seen = transcript(adapter.calls[2]);
     expect(seen).toContain(`Answers to ask-${created.ask.id} are ready: ~/.chat/${session.id}/ask-${created.ask.id}.md`);
     expect(seen).toContain("Database: SQLite; Features: Export (+notes)");
+    expect(seen).toContain(`To print them in full, run: \`tc ask --wait ${created.ask.id}\``);
 
     // `tc ask --wait` on an answered ask returns at once.
     const waited = await engine.shells.runShell({
@@ -282,6 +286,30 @@ describe("tc ask: flows", () => {
     });
     expect(waited.outputForAgent).toContain(`"${DB_Q}" = SQLite`);
     expect(waited.outputForAgent).toContain("notes: CSV is enough");
+  });
+
+  test("--needed-to-continue takes its value after = or as the next word; --background is gone", async () => {
+    engine = makeEngine(new ScriptedAdapter([]));
+    startServer();
+    const session = await engine.createSession({ cwd: root });
+    const run = (command: string) =>
+      engine.shells.runShell({ sessionId: session.id, command, yieldSeconds: 20, title: "Ask", cwd: root });
+
+    const spaced = await run("tc ask --needed-to-continue false --file q.json");
+    expect(spaced.tool.status).toBe("completed");
+    expect(spaced.outputForAgent).toMatch(/ask-([a-z0-9]+) is waiting for the user; keep working\.[\s\S]*run: `tc ask --wait \1`/);
+    const asks = await engine.asks.list(session.id);
+    expect(asks.map((a) => a.background)).toEqual([true]);
+
+    const old = await run("tc ask --background --file q.json");
+    expect(old.tool.status).toBe("failed");
+    expect(old.outputForAgent).toContain("Unknown option --background.");
+    const short = await run("tc ask -b --file q.json");
+    expect(short.outputForAgent).toContain("Unknown option -b.");
+    const bad = await run("tc ask --needed-to-continue=maybe --file q.json");
+    expect(bad.outputForAgent).toContain("--needed-to-continue takes true or false");
+    // No new asks from the refused ones.
+    expect((await engine.asks.list(session.id)).length).toBe(1);
   });
 
   test("dismissed: the blocking ask says so, with the reason", async () => {
@@ -402,7 +430,7 @@ describe("tc ask: storage", () => {
       `ask-abcd23: the user answered.\n"${DB_Q}" = SQLite\n  notes: line one / line two\n"${FEAT_Q}" = Auth, Export`,
     );
     expect(askReadyNote(ask)).toBe(
-      "<note>\n Answers to ask-abcd23 are ready: ~/.chat/s/ask-abcd23.md\nDatabase: SQLite (+notes); Features: Auth, Export\n</note>",
+      "<note>\n Answers to ask-abcd23 are ready: ~/.chat/s/ask-abcd23.md\nDatabase: SQLite (+notes); Features: Auth, Export\nTo print them in full, run: `tc ask --wait abcd23`\n</note>",
     );
     expect(claudeAnswers(ask)).toEqual({ [DB_Q]: "SQLite (notes: line one\nline two)", [FEAT_Q]: "Auth, Export" });
   });
