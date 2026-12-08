@@ -49,6 +49,8 @@ windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation", "Foundat
 # `#[implement]` (the toast activator's COM objects) expands to `windows_core` paths.
 windows-core = "0.62"
 webview2-com = "0.39"
+# Verifies the uBlock Origin Lite download (browser_blocking.rs).
+sha2 = "0.10"
 # System tray. Windows only for now: on Linux tray-icon needs a GTK main loop, which GPUI doesn't run.
 tray-icon = { version = "0.28", default-features = false }
 

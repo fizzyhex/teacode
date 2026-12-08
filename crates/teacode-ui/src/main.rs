@@ -4,6 +4,7 @@
 mod app;
 mod automation;
 mod browser;
+mod browser_blocking;
 mod browser_input;
 mod frame_stats;
 mod highlight;
@@ -114,6 +115,8 @@ fn main() {
         }
     }
     let supervisor = DaemonSupervisor::ensure(&daemon_url);
+    // Fetches or updates uBlock Origin Lite for browser tabs (at most daily).
+    browser_blocking::spawn_update_check();
 
     gpui::application().with_assets(icons::Assets).run(move |cx| {
         // Closing the last window quits unless the tray keeps teacode alive (see on_window_closed).
