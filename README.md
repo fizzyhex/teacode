@@ -40,6 +40,25 @@ bun run stack restart --release
 bun run stack stop
 ```
 
+### Deploy to another Windows machine
+
+`bun run stack deploy <ssh-alias>` puts this checkout on a Windows machine that already
+runs teacode (installed by `peer.install`) and restarts it there:
+
+```sh
+bun run stack deploy coi-sim                 # daemon + PWA + release teacode-ui
+bun run stack deploy coi-sim --no-ui         # daemon + PWA only
+bun run stack deploy coi-sim --no-build      # what was last built for coi-sim
+bun run stack deploy coi-sim --shot ui.png   # also capture the remote UI (in-app automation)
+```
+
+It builds everything here (the remote needs no toolchain; set `CARGO_TARGET_DIR` and
+`TEACODE_DEPLOY_DIR` to keep builds off a full disk), copies it to `%LOCALAPPDATA%\teacode\`,
+restarts the daemon through its `teacode-daemon` scheduled task and teacode-ui in the
+signed-in desktop session, adds a Start menu "teacode" shortcut on first deploy, and waits
+for `/health` to report the new `commit`, locally there and on the tailnet. `~/.teacode`
+(identity, tokens, peers) and `~/.chat` are left as they are.
+
 ## Daemon
 
 The daemon runs the session engine and WebSocket RPC server (`packages/daemon`).
