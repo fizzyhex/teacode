@@ -377,6 +377,18 @@ pub fn format_turn_subtext(
     usage_percent: Option<f64>,
     usage_label: Option<&str>,
 ) -> String {
+    format_turn_subtext_with_tools(active, duration_secs, 0, tokens_used, usage_percent, usage_label)
+}
+
+/// The turn line with how many tool calls an ended turn folds ("14 tool calls"), when any.
+pub fn format_turn_subtext_with_tools(
+    active: bool,
+    duration_secs: u64,
+    tool_calls: usize,
+    tokens_used: Option<u64>,
+    usage_percent: Option<f64>,
+    usage_label: Option<&str>,
+) -> String {
     let verb = if active { "Working" } else { "Worked" };
     let dur = if !active && duration_secs == 0 {
         "<1 second".to_string()
@@ -384,6 +396,11 @@ pub fn format_turn_subtext(
         format_turn_duration(duration_secs)
     };
     let mut parts = vec![format!("{verb} for {dur}")];
+    match tool_calls {
+        0 => {}
+        1 => parts.push("1 tool call".to_string()),
+        n => parts.push(format!("{n} tool calls")),
+    }
     if let Some(tokens) = tokens_used.filter(|&t| t > 0) {
         parts.push(format!("Burnt {} tokens", format_burnt_tokens(tokens)));
     }
@@ -1139,5 +1156,10 @@ mod tests {
             format_turn_subtext(false, 125, Some(1_200_000), Some(2.0), Some("5-hour")),
             "Worked for 2 minutes 5 seconds ∙ Burnt 1.2m tokens ∙ 2% of your 5-hour usage"
         );
+        assert_eq!(
+            format_turn_subtext_with_tools(false, 120, 14, Some(42_000), None, None),
+            "Worked for 2 minutes ∙ 14 tool calls ∙ Burnt 42k tokens"
+        );
+        assert_eq!(format_turn_subtext_with_tools(false, 3, 1, None, None, None), "Worked for 3 seconds ∙ 1 tool call");
     }
 }

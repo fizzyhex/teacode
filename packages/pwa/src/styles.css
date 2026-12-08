@@ -1731,6 +1731,60 @@ button:disabled {
   color: var(--text-muted);
 }
 
+/* An ended turn's tool calls, folded into its "Worked for …" line. Opened,
+   the run lays its rows out as if it weren't there. Folded, it stays in the
+   page (hidden until found) with no height, and takes back the gap before it. */
+.turn-tools {
+  display: contents;
+}
+
+.turn-tools[hidden] {
+  display: block;
+  margin-top: -12px;
+}
+
+.turn-end {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: -4px 0;
+}
+
+.turn-line {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+  padding: 0 2px;
+  background: none;
+  border: none;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  text-align: left;
+}
+
+.turn-line-toggle {
+  cursor: pointer;
+  transition: color var(--dur-fast) var(--ease-out);
+}
+
+.turn-line-caret {
+  flex-shrink: 0;
+  transition: transform var(--dur-fast) var(--ease-out);
+}
+
+.turn-line-toggle[aria-expanded="true"] .turn-line-caret {
+  transform: rotate(90deg);
+}
+
+@media (hover: hover) {
+  .turn-line-toggle:hover {
+    color: var(--text-secondary);
+  }
+}
+
 /* A failed turn's reason, where the turn ended (desktop: "Turn failed: …"). */
 .turn-error {
   margin: 0;

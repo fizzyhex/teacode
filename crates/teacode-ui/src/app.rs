@@ -111,6 +111,7 @@ mod run_on;
 mod schedules;
 mod session_status;
 mod titlebar;
+mod turn_tools;
 mod viewer;
 mod workspace;
 
@@ -408,7 +409,8 @@ enum ConvRow {
     Section(ChatSection),
     Tool { tool: ToolRunInfo, children: Vec<ToolRunInfo> },
     TurnActive { id: String, last_user_ts: Option<String> },
-    TurnFinished(TurnInfo),
+    /// An ended turn's line, and the tool calls it folds (turn_tools.rs).
+    TurnFinished(TurnInfo, turn_tools::TurnTools),
     /// An agent's questions, with a fingerprint of the card's UI state.
     Ask { ask: crate::protocol::AskInfo, ui: u64 },
     /// The active turn's thinking, in this session.
@@ -436,7 +438,7 @@ impl ConvRow {
             Self::Section(s) => format!("s:{}", s.id).into(),
             Self::Tool { tool, .. } => format!("t:{}", tool.id).into(),
             Self::TurnActive { id, .. } => format!("turn:{id}").into(),
-            Self::TurnFinished(t) => format!("turn:{}", t.id).into(),
+            Self::TurnFinished(t, _) => format!("turn:{}", t.id).into(),
             Self::Ask { ask, .. } => format!("a:{}", ask.id).into(),
             Self::Thinking(sid) => format!("thinking:{sid}").into(),
             // Shares its key with the section it becomes, so the card does
@@ -470,7 +472,7 @@ impl ConvRow {
             Self::User(m) => of(1, m),
             Self::Section(s) => of(2, s),
             Self::Tool { tool, children } => of(3, &(tool, children)),
-            Self::TurnFinished(t) => of(4, t),
+            Self::TurnFinished(t, tools) => of(4, &(t, tools)),
             Self::Ask { ask, ui } => of(5, &(ask, ui)),
             Self::Compaction(c, expanded) => of(5, &(c, expanded)),
             _ => 0,
@@ -872,6 +874,8 @@ pub struct TeaCodeApp {
     remote_ui: RemoteUiState,
     mcp_ui: McpUiState,
     context_ui: context_ring::ContextUiState,
+    /// Which ended turns' tool calls are open (turn_tools.rs).
+    turn_tools: turn_tools::TurnToolsUi,
     run_on_ui: RunOnUiState,
     /// `None` = all devices, `Some("__local__")` = this device, `Some(device_id)` = peer.
     session_device_filter: Option<String>,
@@ -1275,6 +1279,7 @@ impl TeaCodeApp {
             remote_ui: RemoteUiState::new(invite_label_input),
             mcp_ui,
             context_ui: Default::default(),
+            turn_tools: Default::default(),
             run_on_ui: RunOnUiState::new(run_on_cwd_input),
             session_device_filter: None,
             models: initial_models,
@@ -12904,7 +12909,7 @@ impl TeaCodeApp {
         let latest_ix = rows
             .iter()
             .rposition(|r| matches!(r, ConvRow::User(_) | ConvRow::Section(_)))
-            .filter(|&ix| rows[ix + 1..].iter().all(|r| matches!(r, ConvRow::TurnFinished(_) | ConvRow::BottomPad)));
+            .filter(|&ix| rows[ix + 1..].iter().all(|r| matches!(r, ConvRow::TurnFinished(..) | ConvRow::BottomPad)));
         let latest = latest_ix.map(|ix| keys[ix].clone());
         let list = self.chat_scroll.list();
         match &old {
@@ -13035,7 +13040,20 @@ impl TeaCodeApp {
             rows.push(ConvRow::Empty);
         }
         let hidden_switches = hidden_switch_rows(&timeline);
-        let mut items = timeline.into_iter().filter(|it| !matches!(it, TimelineItem::Tool(t) if hidden_switches.contains(&t.id))).peekable();
+        // An ended turn's tool calls fold into its "Worked for …" line.
+        let mut folds = turn_tools::plan_turn_tools(
+            &timeline,
+            |turn| self.turn_tools_expanded(turn),
+            // An image read is drawn as the image; a run holding a delegation shows it.
+            |t| {
+                resolve_tool_image_path(t, session_cwd).is_some()
+                    || children_by_parent.get(&t.id).is_some_and(|c| c.iter().any(|c| !turn_tools::folds_away(c)))
+            },
+        );
+        let mut items = timeline
+            .into_iter()
+            .filter(|it| !matches!(it, TimelineItem::Tool(t) if hidden_switches.contains(&t.id) || folds.hidden.contains(&t.id)))
+            .peekable();
         while let Some(item) = items.next() {
             match item {
                 TimelineItem::Tool(tool) => {
@@ -13055,7 +13073,10 @@ impl TeaCodeApp {
                 }
                 TimelineItem::User(m) => rows.push(ConvRow::User(m)),
                 TimelineItem::Section(s) => rows.push(ConvRow::Section(s)),
-                TimelineItem::TurnFinished(t) => rows.push(ConvRow::TurnFinished(t)),
+                TimelineItem::TurnFinished(t) => {
+                    let tools = folds.turns.remove(&t.id).unwrap_or_default();
+                    rows.push(ConvRow::TurnFinished(t, tools));
+                }
                 TimelineItem::TurnActive { id, .. } => rows.push(ConvRow::TurnActive { id, last_user_ts: last_user_ts.clone() }),
                 TimelineItem::Ask(ask) => {
                     let ui = self.ask_ui_signature(&ask);
@@ -13182,24 +13203,8 @@ impl TeaCodeApp {
                 let el = self.render_turn_subtext(id, true, elapsed_secs, tokens_used, usage_percent, usage_label.as_deref());
                 self.enter_item(key, el)
             }
-            ConvRow::TurnFinished(turn) => {
-                let duration_secs = turn
-                    .duration_ms
-                    .map(|ms| ms / 1000)
-                    .or_else(|| {
-                        let s = parse_rfc3339(&turn.started_at)?;
-                        let f = parse_rfc3339(turn.finished_at.as_deref()?)?;
-                        Some((f - s).max(0) as u64)
-                    })
-                    .unwrap_or(0);
-                let subtext = self.render_turn_subtext(
-                    &turn.id,
-                    false,
-                    duration_secs,
-                    turn.tokens_used,
-                    turn.usage_percent,
-                    turn.usage_label.as_deref(),
-                );
+            ConvRow::TurnFinished(turn, tools) => {
+                let subtext = self.render_turn_finished_line(turn, *tools, cx);
                 // A failed turn says why in the transcript, not only in a toast the
                 // owner may never have seen (another session was open, or none).
                 let el = match turn.error.as_deref().filter(|e| !e.trim().is_empty()) {
