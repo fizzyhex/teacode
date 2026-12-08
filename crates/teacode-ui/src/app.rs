@@ -95,6 +95,7 @@ mod files;
 mod finder;
 pub(crate) mod ghost_text;
 mod git_switcher;
+mod instance_pills;
 mod mcp;
 mod md_blocks;
 mod mesh_demo;
@@ -1744,7 +1745,8 @@ impl TeaCodeApp {
         if self.picker.is_some() {
             let items = self.picker_items();
             let files = self.picker_file_items(cx);
-            let count = items.len() + files.len();
+            let instances = self.picker_instance_items();
+            let count = items.len() + files.len() + instances.len();
             if count == 0 && key != "escape" {
                 return;
             }
@@ -1773,6 +1775,8 @@ impl TeaCodeApp {
                         self.choose_model(entry, window, cx);
                     } else if let Some(hit) = files.get(hi - items.len()).cloned() {
                         self.choose_file(hit, window, cx);
+                    } else if let Some(hit) = instances.get(hi - items.len() - files.len()).cloned() {
+                        self.choose_instance(hit, window, cx);
                     }
                 }
                 "escape" => self.dismiss_picker(),
@@ -2161,6 +2165,10 @@ impl TeaCodeApp {
                             }
                             details_mut!(self).insert(id.clone(), detail);
                             self.sync_session_docs(&id, cx);
+                            // Instance pills in the draft take their numbers from the subagent list.
+                            if self.is_active(&id) {
+                                self.relabel_composer_pills(cx);
+                            }
                         }
                     }
                     "terminal.open" | "terminal.open.tab" => {
@@ -2937,9 +2945,10 @@ impl TeaCodeApp {
             self.pending_attachments = self.draft_attachments.get(&id).cloned().unwrap_or_default();
             let token_names: Vec<String> = self.pending_attachments.iter().map(|a| a.name.clone()).collect();
             let label = self.pill_labeler();
+            let instance = self.instance_labeler_for(&id);
             self.chat_input.update(cx, |i, cx| {
                 i.set_media_tokens(token_names);
-                i.set_canonical(&next_draft, label, cx);
+                i.set_canonical(&next_draft, label, instance, cx);
             });
         }
 
@@ -3343,6 +3352,10 @@ impl TeaCodeApp {
             params["cwd"] = json!(cwd);
         } else {
             params["cwd"] = json!(null);
+        }
+        // A leading instance pill sends to that subagent (the daemon routes it): follow it there.
+        if !is_scheduled {
+            self.follow_instance_send(&text, cx);
         }
         let live_key = Self::live_key(&session_id, self.active_subagent_id());
         // Sent without follow-up, no reply is coming.
@@ -7852,13 +7865,22 @@ impl TeaCodeApp {
             let start = (p.start as isize + shift) as usize;
             let range = start..start + p.end - p.start;
             let suffix = crate::input::pill_device_suffix(&text, &crate::mentions::Pill { start: range.start, end: range.end, handle: String::new() });
-            let tip = crate::mentions::parse_model_handle(&p.handle)
-                .map(|h| self.mention_tip(&crate::mentions::mention_for_handle(&self.models, &h)).into());
+            // An instance pill: its title on hover, its tab on click.
+            let instance = crate::mentions::parse_agent_handle(&p.handle);
+            let tip = match &instance {
+                Some(sub_id) => self.instance_title(sub_id).map(SharedString::from),
+                None => crate::mentions::parse_model_handle(&p.handle)
+                    .map(|h| self.mention_tip(&crate::mentions::mention_for_handle(&self.models, &h)).into()),
+            };
+            let link = match instance {
+                Some(sub_id) => LinkAction::FocusTab(format!("{}:sub:{sub_id}", self.active_session_id.as_deref().unwrap_or_default())),
+                None => LinkAction::ModelProfile(p.handle.clone()),
+            };
             tokens.push(UserToken {
                 range,
                 accent: colors::ACCENT_BLUE(),
                 suffix,
-                link: Some(LinkAction::ModelProfile(p.handle.clone())),
+                link: Some(link),
                 icon: None,
                 missing: false,
                 tip: tip.map(|t| (t, None)),
@@ -11896,6 +11918,22 @@ impl TeaCodeApp {
                 let pos = items.len() + k;
                 let id = SharedString::from(format!("{id_pfx}-file-{k}"));
                 rows.push(self.render_file_row(hit, pos == picker.highlighted, live, id, cx));
+            }
+        }
+        // The session's subagent instances, in their own section.
+        let instances = self.picker_instances(&picker.mode, &picker.query);
+        if !instances.is_empty() {
+            rows.push(
+                section_label("Subagents")
+                    .px(px(10.))
+                    .pt(px(if items.is_empty() && files.is_empty() { 2. } else { 8. }))
+                    .pb(px(4.))
+                    .into_any_element(),
+            );
+            for (k, hit) in instances.iter().enumerate() {
+                let pos = items.len() + files.len() + k;
+                let id = SharedString::from(format!("{id_pfx}-sub-{k}"));
+                rows.push(self.render_instance_row(hit, pos == picker.highlighted, live, id, cx));
             }
         }
         if rows.is_empty() {

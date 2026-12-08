@@ -411,9 +411,10 @@ tc user_send "Updated **demo.txt** successfully."`,
         text: "Now ask @Gemini #2 about flights",
         mentions: [{ agent: "Gemini", provider: "mock", model: "gemini-4-neon", reasoning: "low" }],
       });
-      // A model named mid-message stays as typed; a note offers the switch and the exact delegate command.
+      // A model named mid-message stays as typed; a note lists it with a ticket that also works for tc delegate --model.
       expect(calls[1]?.text).toContain("Now ask @Gemini #2 about flights");
-      expect(calls[1]?.text).toContain('`tc delegate --model mock/gemini-4-neon --effort low "<prompt>"`');
+      expect(calls[1]?.text).toMatch(/- Gemini 4 Neon: ticket [a-z0-9]+\n/);
+      expect(calls[1]?.text).toContain('`tc delegate --model <ticket> "<prompt>"`');
       expect(calls[1]?.text).not.toContain("Usage: teacode delegate");
 
       // 1. Run `tc delegate` directly via bash without any unlock step

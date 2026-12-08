@@ -23,6 +23,7 @@
 //!   filedrop <x> <y>          (the files are released)
 //!   fileleave                 (the file drag leaves the window)
 //!   shot <path.png>
+//!   tab <tab_id>              (focus a tab: `<session>:chat`, `<session>:sub:<id>`; opens the session)
 //!   quit
 
 use std::time::Duration;
@@ -174,6 +175,17 @@ async fn run(window: AnyWindowHandle, script: String, cx: &mut AsyncApp) {
                     Ok(Ok(())) => eprintln!("[automation] saved {path}"),
                     Ok(Err(e)) => eprintln!("[automation] capture failed: {e}"),
                     Err(e) => eprintln!("[automation] window gone: {e}"),
+                }
+            }
+            "tab" => {
+                let tab_id = rest.trim().to_string();
+                let res = window.update(cx, |root, _, cx| {
+                    root.downcast::<crate::app::TeaCodeApp>()
+                        .map(|app| app.update(cx, |app, cx| app.automation_focus_tab(&tab_id, cx)))
+                        .unwrap_or(false)
+                });
+                if !matches!(res, Ok(true)) {
+                    eprintln!("[automation] line {}: no tab `{tab_id}`", lineno + 1);
                 }
             }
             "quit" => {

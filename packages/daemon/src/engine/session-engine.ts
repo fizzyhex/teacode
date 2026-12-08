@@ -33,6 +33,7 @@ import type {
   UsageLimit,
   UserMessage,
 } from "@teacode/protocol";
+import { instanceLabel, parseModelHandle, pillLabel, scanAgentHandles } from "@teacode/protocol";
 import { SessionStore, type SessionLogEntry, type UnreadPayload } from "../storage/session-store.ts";
 import {
   activitySince,
@@ -71,15 +72,17 @@ import {
   backgroundedTaskLine,
   browserHelpNote,
   browserUserNavigatedNote,
-  delegateCommand,
   delegateHelpNote,
   formatNote,
   handoverNote,
   interruptedStepLine,
   interruptedToolsNote,
   licensingClearanceNote,
-  mentionSwitchNote,
-  type MentionSwitchOption,
+  mentionNote,
+  modelRef,
+  secondAnswerNote,
+  type MentionedInstance,
+  type MentionedModel,
   sectionEditedNote,
   sectionPinnedNote,
   sectionUnpinnedNote,
@@ -283,6 +286,10 @@ export class SessionEngine {
     string,
     { target: Mention; from: string; fromMention?: Mention; text: string; author: Author }
   >();
+  /** Each subagent's latest reply, by turn key, for `tc delegate --to`. */
+  private readonly lastSubagentReplies = new Map<string, string>();
+  /** `tc switch --background`: models to answer the latest message too, in order, by session. */
+  private readonly pendingSecondAnswers = new Map<string, { target: Mention; from: string; text: string }[]>();
 
   constructor(
     opts: { store?: SessionStore; registry?: ModelRegistry; macros?: MacroRegistry; skills?: SkillRegistry; mcp?: McpHub } = {},
@@ -572,9 +579,20 @@ export class SessionEngine {
   }
 
   /**
-   * Mentions the message starts with, plus models picked without being typed
-   * (`addressed`: they answer, as before), and the rest (`named`: models the
-   * user only talks about, offered to the agent through a note).
+   * A model's name in switch notes and handovers, specific enough to tell two
+   * models of one agent apart: "Sonnet 5.5 (Claude Code)", "Qwen 9B · box".
+   */
+  private handoffLabel(model: ModelInfo): string {
+    const name = pillLabel(model);
+    const agent = getProviderSpec(model.provider)?.displayName;
+    return agent && !name.toLowerCase().includes(agent.toLowerCase()) ? `${name} (${agent})` : name;
+  }
+
+  /**
+   * The first mention the message starts with, plus models picked without
+   * being typed (`addressed`: they answer, as before), and the rest (`named`:
+   * models the user only talks about or names after the first, offered to the
+   * agent through a note).
    */
   private splitMentions(text: string, merged: Mention[]): { addressed: Mention[]; named: Mention[] } {
     const byAlias = new Map(merged.map((m) => [m.agent.toLowerCase(), m] as const));
@@ -582,44 +600,42 @@ export class SessionEngine {
     const anywhere = /(?:^|\s)@([A-Za-z][A-Za-z0-9._-]*(?:\s+Researcher)?)/gi;
     for (let m = anywhere.exec(text); m; m = anywhere.exec(text)) typed.add(m[1]!.toLowerCase());
 
-    const leading: Mention[] = [];
-    const lead = /^\s*@([A-Za-z][A-Za-z0-9._-]*(?:\s+Researcher)?)(?:\s+#\d+)?[,:]?(?=\s|$)/i;
-    let rest = text;
-    for (let m = lead.exec(rest); m; m = lead.exec(rest)) {
-      const mention = byAlias.get(m[1]!.toLowerCase());
-      if (!mention) break;
-      if (!leading.includes(mention)) leading.push(mention);
-      rest = rest.slice(m[0].length);
-    }
-    const picked = merged.filter((m) => !typed.has(m.agent.toLowerCase()) && !leading.includes(m));
-    const addressed = [...leading, ...picked];
+    const lead = /^\s*@([A-Za-z][A-Za-z0-9._-]*(?:\s+Researcher)?)(?:\s+#\d+)?[,:]?(?=\s|$)/i.exec(text);
+    const first = lead ? byAlias.get(lead[1]!.toLowerCase()) : undefined;
+    const picked = merged.filter((m) => !typed.has(m.agent.toLowerCase()) && m !== first);
+    const addressed = [...(first ? [first] : []), ...picked];
     return { addressed, named: merged.filter((m) => !addressed.includes(m)) };
   }
 
   /**
-   * The note for models named mid-message: a single-use `tc switch` ticket
-   * each (when the author may drive the session, and only in the main chat:
-   * `subagent` leaves tickets out) and the `tc delegate` that runs them as a
-   * subagent. Null when there is nothing to offer.
+   * The note for everyone a message names besides whoever answers it (see
+   * mentionNote): each other model with a single-use `tc switch` ticket (when
+   * the author may drive the session, and only in the main chat), and the
+   * session's subagent instances it names. Null when there is nothing to offer.
    */
-  private mentionSwitchNoteFor(
+  private async mentionNoteFor(
     sessionId: string,
-    named: Mention[],
-    current: { model: ModelInfo; reasoning: ReasoningLevel } | null | undefined,
-    author: Author,
-    originText: string,
-    opts: { subagent?: boolean } = {},
-  ): string | null {
-    const canSwitch = !opts.subagent && this.authorCanChat(author, sessionId);
+    opts: {
+      models: Mention[];
+      instances: { subagentId: string; label: string }[];
+      current: { model: ModelInfo; reasoning: ReasoningLevel } | null | undefined;
+      author: Author;
+      originText: string;
+      /** The subagent tab the message went to: no tickets, and it isn't offered itself. */
+      subagentId?: string;
+    },
+  ): Promise<string | null> {
+    const canSwitch = !opts.subagentId && this.authorCanChat(opts.author, sessionId);
     const group = this.switchTickets.newGroup();
     const seen = new Set<string>();
-    const options: MentionSwitchOption[] = [];
-    for (const mention of named) {
+    const models: MentionedModel[] = [];
+    for (const mention of opts.models) {
       const resolved = this.registry.resolveMention(mention);
       if (!resolved || this.registry.unavailableReason(resolved.model)) continue;
       const key = `${resolved.model.provider}/${resolved.model.id}/${resolved.reasoning}`;
       if (seen.has(key)) continue;
       seen.add(key);
+      const current = opts.current;
       if (
         current &&
         current.model.provider === resolved.model.provider &&
@@ -628,7 +644,7 @@ export class SessionEngine {
       ) {
         continue; // the agent already answering
       }
-      const label = this.modelLabel(resolved.model);
+      const label = this.handoffLabel(resolved.model);
       const ticket = canSwitch
         ? this.switchTickets.mint({
             sessionId,
@@ -639,26 +655,44 @@ export class SessionEngine {
               reasoning: resolved.reasoning,
             },
             targetLabel: label,
-            originText,
-            author,
+            originText: opts.originText,
+            author: opts.author,
             group,
             kind: "mention",
           }).id
         : undefined;
-      options.push({ label, ticket, delegate: delegateCommand(resolved.model, resolved.reasoning) });
+      models.push({ label, ticket, ref: modelRef(resolved.model, resolved.reasoning) });
     }
-    return options.length > 0 ? mentionSwitchNote(options) : null;
+
+    const instances: MentionedInstance[] = [];
+    if (opts.instances.length > 0) {
+      const metas = await this.store.listSubagentMetas(sessionId);
+      for (const { subagentId, label } of opts.instances) {
+        if (subagentId === opts.subagentId || instances.some((i) => i.id === subagentId)) continue;
+        const meta = metas.find((m) => m.id === subagentId);
+        if (!meta) continue;
+        instances.push({ label, id: subagentId, status: meta.status, title: meta.title });
+      }
+    }
+    return mentionNote(models, instances);
   }
 
   /**
    * `tc switch <ticket>`: make the ticket's model the session's responder.
    * It answers the user's message once the current turn ends (at once if
    * none is running), told who handed over and how to hand back.
+   *
+   * `background`: the ticket's model only answers the message too, in a turn
+   * of its own right after the current one. Two turns never run at once on
+   * one chat (one turn key, one vendor session, one section author at a time),
+   * so the second answer queues behind the first instead of running alongside.
    */
   async switchResponder(opts: {
     sessionId: string;
     ticket: string;
     subagentId?: string;
+    /** `--background`: the ticket's model answers too, after this turn, and the responder stays. */
+    background?: boolean;
   }): Promise<{ ok: boolean; content: string }> {
     const fail = (content: string) => ({ ok: false, content });
     if (opts.subagentId) return fail("tc switch only works for the main chat's agent.");
@@ -692,11 +726,29 @@ export class SessionEngine {
       return fail(`${peek!.targetLabel} is already answering.`);
     }
 
-    const taken = this.switchTickets.take(ticketId, opts.sessionId);
+    // A background switch leaves the message's other tickets open: the user may want several answers.
+    const taken = this.switchTickets.take(ticketId, opts.sessionId, { keepGroup: opts.background });
     if (!taken.ok) return fail(taken.error);
     const ticket = taken.ticket;
 
-    const fromLabel = from ? this.modelLabel(from.model) : "The previous agent";
+    const fromLabel = from ? this.handoffLabel(from.model) : "The previous agent";
+    if (opts.background) {
+      const queue = this.pendingSecondAnswers.get(opts.sessionId) ?? [];
+      queue.push({ target: ticket.target, from: fromLabel, text: ticket.originText });
+      this.pendingSecondAnswers.set(opts.sessionId, queue);
+      await this.reportCliToolEvent({
+        sessionId: opts.sessionId,
+        tool: "handover",
+        title: `${fromLabel} asked ${ticket.targetLabel} to answer too`,
+        status: "completed",
+      });
+      this.bump(opts.sessionId);
+      this.drain(opts.sessionId);
+      return {
+        ok: true,
+        content: `${ticket.targetLabel} will also answer the user's message, in its own reply, after your turn. Keep answering as usual.`,
+      };
+    }
     const fromMention: Mention | undefined = from
       ? {
           agent:
@@ -744,6 +796,21 @@ export class SessionEngine {
       ok: true,
       content: `Handed over to ${ticket.targetLabel}. End your turn now without answering; ${ticket.targetLabel} will answer the user's message.`,
     };
+  }
+
+  /**
+   * Start the next second answer a `tc switch --background` asked for: a note
+   * quoting the message, then a turn for that model alone (the responder stays).
+   */
+  private async takeSecondAnswer(sessionId: string): Promise<AgentLoopOptions | null> {
+    const queue = this.pendingSecondAnswers.get(sessionId);
+    const next = queue?.shift();
+    if (!queue?.length) this.pendingSecondAnswers.delete(sessionId);
+    if (!next) return null;
+    const target = this.registry.resolveMention(next.target);
+    if (!target || this.registry.unavailableReason(target.model)) return this.takeSecondAnswer(sessionId);
+    await this.injectNote(sessionId, secondAnswerNote({ from: next.from, text: next.text }));
+    return { primaryMention: next.target };
   }
 
   /** Start the turn a `tc switch` asked for: the hand-back note first, then the new responder. */
@@ -1471,7 +1538,10 @@ export class SessionEngine {
   async submitChat(
     opts: ChatSendOptions,
     fired = false,
+    /** `parent`: a parent agent wrote it (`tc delegate --to`). */
+    internal: { sender?: "parent" } = {},
   ): Promise<{ result: ChatSendResult; done: Promise<void> }> {
+    opts = await this.routeToInstance(opts);
     const { sessionId, subagentId } = opts;
     const meta = await this.store.loadMeta(sessionId);
     if (!meta) throw new Error(`Session ${sessionId} not found`);
@@ -1512,7 +1582,7 @@ export class SessionEngine {
       });
       const done = this.holdTurn(sessionId, subagentId, async () => {
         try {
-          await this.startTurn(sessionId, subagentId, { author, payload }, gotId);
+          await this.startTurn(sessionId, subagentId, { author, payload, sender: internal.sender }, gotId);
         } catch (err) {
           failed(err);
           throw err;
@@ -1524,11 +1594,26 @@ export class SessionEngine {
       return { result: { accepted: true, messageId: await messageId }, done: turn };
     }
 
-    const { entry } = await this.prepareUserMessage(sessionId, subagentId, payload, author, "unread");
+    const { entry } = await this.prepareUserMessage(sessionId, subagentId, payload, author, "unread", { sender: internal.sender });
     await this.tryNativeSteer(sessionId, subagentId);
     // The turn may have ended while it was being recorded.
     this.drain(sessionId, subagentId);
     return { result: { accepted: true, messageId: entry.id }, done: Promise.resolve() };
+  }
+
+  /**
+   * A message that starts with a subagent instance (`@agent:"sub-<id>" …`)
+   * goes to that subagent, as if sent from its tab, without the handle. A
+   * gone subagent, or one named later in the message, leaves it where it is.
+   */
+  private async routeToInstance(opts: ChatSendOptions): Promise<ChatSendOptions> {
+    const first = scanAgentHandles(opts.text)[0];
+    if (!first || opts.text.slice(0, first.start).trim() !== "") return opts;
+    if (first.subagentId === opts.subagentId) return opts;
+    const rest = opts.text.slice(first.end).replace(/^[,:]?\s*/, "");
+    if (!rest.trim()) return opts;
+    if (!(await this.store.loadSubagentMeta(opts.sessionId, first.subagentId))) return opts;
+    return { ...opts, subagentId: first.subagentId, text: rest };
   }
 
   /** chat.stop: abort the turn and hold back turnEnd messages and unread steers. */
@@ -1886,7 +1971,7 @@ export class SessionEngine {
   private async startTurn(
     sessionId: string,
     subagentId: string | undefined,
-    first?: { author: Author; payload: ChatSendPayload },
+    first?: { author: Author; payload: ChatSendPayload; sender?: "parent" },
     onMessageId?: (id: string) => void,
     /** Called once a turn is certain to run, just before it starts. */
     onRunning?: () => void,
@@ -1901,8 +1986,13 @@ export class SessionEngine {
       // A message read just now that names who answers wins; otherwise the new responder takes it.
       runOpts = runOpts ?? handover;
     }
+    if (!subagentId && !runOpts && !first) {
+      // A stop drops them, like a handover.
+      if (this.stoppedKeys.has(key)) this.pendingSecondAnswers.delete(sessionId);
+      else runOpts = await this.takeSecondAnswer(sessionId);
+    }
     if (first) {
-      const prepared = await this.prepareUserMessage(sessionId, subagentId, first.payload, first.author, "start");
+      const prepared = await this.prepareUserMessage(sessionId, subagentId, first.payload, first.author, "start", { sender: first.sender });
       onMessageId?.(prepared.entry.id);
       runOpts = prepared.runOpts;
     }
@@ -2161,7 +2251,7 @@ export class SessionEngine {
     opts: ChatSendPayload,
     author: Author,
     mode: "start" | "unread",
-    flags: { noFollowUp?: boolean } = {},
+    flags: { noFollowUp?: boolean; sender?: "parent" } = {},
   ): Promise<{ entry: SessionLogEntry; runOpts: AgentLoopOptions | null }> {
     const meta = await this.store.loadMeta(sessionId);
     if (!meta) throw new Error(`Session ${sessionId} not found`);
@@ -2190,7 +2280,7 @@ export class SessionEngine {
           mentions,
           attachments,
           files,
-          sender: "user",
+          sender: flags.sender ?? "user",
           author,
           // Sent without follow-up it never steers, busy or not.
           ...(flags.noFollowUp ? { noFollowUp: true } : { steered: true }),
@@ -2211,7 +2301,7 @@ export class SessionEngine {
           attachments,
           files,
           timestamp: entry.timestamp,
-          sender: "user",
+          sender: flags.sender ?? "user",
           author,
           delivery: "unread",
           ...(flags.noFollowUp ? { noFollowUp: true } : { steered: true }),
@@ -2245,7 +2335,7 @@ export class SessionEngine {
         attachments,
         files,
         injectedMacros: composed.injectedMacros,
-        sender: "user",
+        sender: flags.sender ?? "user",
         author,
       },
       subagentId,
@@ -2261,7 +2351,7 @@ export class SessionEngine {
         attachments,
         files,
         timestamp: entry.timestamp,
-        sender: "user",
+        sender: flags.sender ?? "user",
         author,
       },
     });
@@ -2312,16 +2402,21 @@ export class SessionEngine {
     // `@model:"provider/id"` handles route like `@Alias` (with the exact model
     // as an explicit mention) and read as `@<label>` (see model-handles.ts).
     const rawText = msg.text;
-    const handles = expandModelHandles(rawText, (p, id) => this.registry.findModel(p, id));
+    // `@agent:"sub-<id>"` names a subagent instance and reads as `@Subagent #1`.
+    const subMetas = scanAgentHandles(msg.text).length > 0 ? await this.store.listSubagentMetas(sessionId) : [];
+    const handles = expandModelHandles(
+      msg.text,
+      (p, id) => this.registry.findModel(p, id),
+      (id) => instanceLabel(subMetas, id),
+    );
     const fileCwd = msg.cwd !== undefined ? (msg.cwd ?? undefined) : meta.cwd;
-    const handleAgentText =
-      handles.mentions.length > 0
-        ? withFilePaths(msg.asNote ? handles.labelText : handles.agentText, msg.files ?? [], fileCwd)
-        : null;
+    const handleAgentText = handles.any
+      ? withFilePaths(msg.asNote ? handles.labelText : handles.agentText, msg.files ?? [], fileCwd)
+      : null;
     msg = { ...msg, text: handles.routing, mentions: [...handles.mentions, ...msg.mentions] };
     const textForAgent = withFilePaths(msg.text, msg.files ?? [], fileCwd);
     // The message as typed, for a handover ticket.
-    const originText = handles.mentions.length > 0 ? withFilePaths(handles.labelText, msg.files ?? [], fileCwd) : textForAgent;
+    const originText = handles.any ? withFilePaths(handles.labelText, msg.files ?? [], fileCwd) : textForAgent;
     const notes = (msg.editedFiles ?? []).map((edited) => sectionEditedNote(edited));
     const attachmentsBlock = this.formatAttachmentsSection(msg.attachments ?? []);
 
@@ -2368,9 +2463,16 @@ export class SessionEngine {
       }
       // `tc switch` is for the main chat only, so a model named mid-message
       // here is offered as a subagent alone.
-      const subNote = this.mentionSwitchNoteFor(sessionId, named, resolvedSub, msg.author, originText, {
-        subagent: true,
-      });
+      const subNote = msg.asNote
+        ? null
+        : await this.mentionNoteFor(sessionId, {
+            models: [...named, ...handles.mentions],
+            instances: handles.instances,
+            current: resolvedSub,
+            author: msg.author,
+            originText,
+            subagentId,
+          });
       if (subNote) agentText = agentText ? `${agentText}\n\n${subNote}` : subNote;
       const macroApplied = await this.applyMacros(
         sessionId,
@@ -2486,7 +2588,15 @@ export class SessionEngine {
     if (!msg.asNote) {
       // A newer message ends the tickets minted for earlier ones (a note doesn't).
       this.switchTickets.supersede(sessionId);
-      const switchNote = this.mentionSwitchNoteFor(sessionId, named, resolvedPrimary, msg.author, originText);
+      // ...and the second answers still waiting for them (`tc switch --background`).
+      this.pendingSecondAnswers.delete(sessionId);
+      const switchNote = await this.mentionNoteFor(sessionId, {
+        models: [...named, ...handles.mentions],
+        instances: handles.instances,
+        current: resolvedPrimary,
+        author: msg.author,
+        originText,
+      });
       if (switchNote) agentText = agentText ? `${agentText}\n\n${switchNote}` : switchNote;
     }
     const macroApplied = await this.applyMacros(
@@ -3366,6 +3476,7 @@ export class SessionEngine {
       });
     }
 
+    if (opts.subagentId && finalSummaryText) this.lastSubagentReplies.set(turnKey, finalSummaryText);
     return finalSummaryText;
   }
 
@@ -3469,6 +3580,73 @@ export class SessionEngine {
     return { model, reasoning };
   }
 
+  /**
+   * `tc delegate --to <id> [message]`: send a subagent that already exists a
+   * message (a steer if it is working, else a new turn, as from its tab) and
+   * wait for it to go idle; with no message, only wait. Returns its latest reply.
+   */
+  async messageSubagent(opts: {
+    sessionId: string;
+    to: string;
+    prompt: string;
+    /** The subagent asking, if any. */
+    subagentId?: string;
+  }): Promise<{ content: string; subagentId?: string; isError?: boolean }> {
+    const to = opts.to.trim().replace(/^sub-/, "");
+    if (to === opts.subagentId) return { content: "Delegate error: a subagent can't message itself.", isError: true };
+    const sub = to ? await this.store.loadSubagentMeta(opts.sessionId, to) : null;
+    if (!sub) return { content: `Delegate error: no subagent "${opts.to.trim()}" in this session.`, isError: true };
+    const key = scheduleKey(opts.sessionId, to);
+    const prompt = opts.prompt.trim();
+    if (prompt) {
+      const { done } = await this.submitChat({ sessionId: opts.sessionId, subagentId: to, text: prompt }, false, {
+        sender: "parent",
+      });
+      await done;
+    }
+    // A steer is read by the running turn (or starts the next one): wait until all of it is done.
+    while (this.isBusy(key) || this.drainProbes.has(key)) await new Promise((r) => setTimeout(r, 100));
+    const reply = this.lastSubagentReplies.get(key) ?? (await this.latestSubagentSection(opts.sessionId, to));
+    return { content: reply || `Subagent "${sub.title}" (${to}) has no written reply yet.`, subagentId: to };
+  }
+
+  /** A subagent's newest section, for replies from before a restart. */
+  private async latestSubagentSection(sessionId: string, subagentId: string): Promise<string | undefined> {
+    const sections = await this.store.listSections(sessionId).catch(() => [] as ChatSection[]);
+    return sections.filter((s) => s.subagentId === subagentId).at(-1)?.content;
+  }
+
+  /**
+   * The exact model `tc delegate --model` names with a `tc switch` ticket (it
+   * isn't used up), a model handle (`@model:"p/id#high"`) or `provider/id[#effort]`.
+   * Null for anything looser (an alias, a bare id), which resolveDelegateTarget matches.
+   */
+  private exactDelegateModel(
+    sessionId: string,
+    ref: string | undefined,
+  ): { model: ModelInfo; reasoning?: ReasoningLevel } | null {
+    const raw = ref?.trim();
+    if (!raw) return null;
+    const ticketTarget = this.switchTickets.targetFor(raw, sessionId);
+    if (ticketTarget) {
+      const resolved = this.registry.resolveMention(ticketTarget);
+      return resolved ? { model: resolved.model, reasoning: resolved.reasoning } : null;
+    }
+    const handle = parseModelHandle(raw) ?? parseModelHandle(`@model:"${raw}"`);
+    if (!handle) return null;
+    const model = this.registry.findModel(handle.provider, handle.model);
+    if (!model) return null;
+    if (!handle.reasoning) return { model };
+    const resolved = this.registry.resolveMention({
+      agent: model.agentAlias,
+      provider: model.provider,
+      model: model.id,
+      reasoning: handle.reasoning,
+    });
+    const same = resolved && resolved.model.provider === model.provider && resolved.model.id === model.id;
+    return { model, reasoning: same ? resolved.reasoning : handle.reasoning };
+  }
+
   async delegateSubagent(opts: {
     sessionId: string;
     prompt: string;
@@ -3491,6 +3669,18 @@ export class SessionEngine {
       return {
         content: "Delegate error: licensing subagents cannot spawn nested subagents.",
         isError: true,
+      };
+    }
+
+    // A ticket, a model handle or `provider/id#effort` names one exact model (a pill's).
+    const exact = this.exactDelegateModel(opts.sessionId, opts.model);
+    if (exact) {
+      const role = exact.model.role === "researcher" || exact.model.role === "licensing" ? exact.model.role : undefined;
+      opts = {
+        ...opts,
+        model: `${exact.model.provider}/${exact.model.id}`,
+        effort: opts.effort ?? exact.reasoning,
+        type: opts.type ?? role,
       };
     }
 

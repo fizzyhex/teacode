@@ -193,7 +193,7 @@ function UserMessageBubble({
       label: copied ? "Copied" : "Copy",
       icon: copied ? "check" : "copy",
       tone: copied ? "leaf" : "default",
-      onAction: () => triggerCopy(plainText(message.text, models.value)),
+      onAction: () => triggerCopy(plainText(message.text, models.value, activeSession.value?.subagents)),
     },
   ];
   if (isUnread && mine) {

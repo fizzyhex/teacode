@@ -737,19 +737,31 @@ impl TextInput {
         &self.ed.pills
     }
 
-    /// Loads canonical text (handles become pills labelled by `label_for`).
-    pub fn set_canonical(&mut self, text: &str, label_for: impl Fn(&ModelHandle) -> String, cx: &mut Context<Self>) {
-        let d = crate::mentions::to_display(text, label_for);
+    /// Loads canonical text (handles become pills labelled by `label_for`, and
+    /// instance handles by `instance_for`).
+    pub fn set_canonical(
+        &mut self,
+        text: &str,
+        label_for: impl Fn(&ModelHandle) -> String,
+        instance_for: impl Fn(&str) -> String,
+        cx: &mut Context<Self>,
+    ) {
+        let d = crate::mentions::to_display_with(text, label_for, instance_for);
         self.ed.set_display(d);
         self.changed(cx);
     }
 
-    /// Relabels pills (a nickname changed) without touching the undo history.
-    pub fn relabel_pills(&mut self, label_for: impl Fn(&ModelHandle) -> String, cx: &mut Context<Self>) {
+    /// Relabels pills (a nickname changed, subagents listed) without touching the undo history.
+    pub fn relabel_pills(
+        &mut self,
+        label_for: impl Fn(&ModelHandle) -> String,
+        instance_for: impl Fn(&str) -> String,
+        cx: &mut Context<Self>,
+    ) {
         if self.ed.pills.is_empty() {
             return;
         }
-        let d = crate::mentions::to_display(&self.ed.canonical(), label_for);
+        let d = crate::mentions::to_display_with(&self.ed.canonical(), label_for, instance_for);
         if d.text != self.ed.text {
             self.ed.text = d.text;
             self.ed.pills = d.pills;

@@ -60,6 +60,7 @@ import type {
 import { providerBrandKey, providerLabel } from "../lib/providers.ts";
 import {
   activeSession,
+  activeSubagentId,
   canChat,
   canDrive,
   daemonIdentity,
@@ -103,8 +104,12 @@ import { acceptGhost, ghostVisible } from "../lib/ghost.ts";
 import {
   handleFor,
   highlightAliases,
+  instancePill,
+  instanceRows,
   keepMenuOpen,
+  leadingInstance,
   leadingMentions as leadingMentionsOf,
+  type InstanceRow,
   leadingPillsEnd,
   pillRanges,
   PillHistory,
@@ -132,6 +137,8 @@ type PickerRow =
   | { kind: "model"; entry: PickerEntry; isSubRow: boolean; child?: boolean; groupKey?: string | null }
   | { kind: "agent"; group: AgentGroup }
   | { kind: "file"; hit: FileSearchHit }
+  /** One of the session's subagents (`@Subagent #1`). */
+  | { kind: "instance"; instance: InstanceRow }
   | { kind: "macro"; macro: MacroInfo };
 
 function fileToBase64(file: File): Promise<string> {
@@ -330,8 +337,13 @@ export function Composer() {
         ? { kind: "agent", group: r.group }
         : { kind: "model", entry: r.item.entry, isSubRow: r.item.isSubRow, child: r.child, groupKey: r.groupKey },
     );
+    // The session's subagent instances, in their own section (not the tab you're in).
+    const instances = instanceRows(activeSession.value?.subagents ?? [], active.query)
+      .filter((r) => r.id !== activeSubagentId.value)
+      .map((instance): PickerRow => ({ kind: "instance", instance }));
     rows = [
       ...modelRows,
+      ...instances,
       ...fileHits.map((hit): PickerRow => ({ kind: "file", hit })),
     ];
   }
@@ -544,6 +556,15 @@ export function Composer() {
 
   const choose = (row: PickerRow, keepOpen = false) => {
     if (!active) return;
+    if (row.kind === "instance") {
+      const { handle, label } = instancePill(activeSession.value?.subagents ?? [], row.instance.id);
+      const next = togglePill({ text: draft, pills }, active.start, active.end, handle, label, false);
+      activeAtStartRef.current = null;
+      setPills(next.pills);
+      pillHistory.current.record(next);
+      setDraftAndCaret(next.text, next.cursor);
+      return;
+    }
     if (row.kind === "agentCmd") {
       // `/name ` for the agent itself; the rest of the line stays.
       const ins = commandInsert(row.command);
@@ -722,8 +743,11 @@ export function Composer() {
     setSending(true);
     try {
       const text = canonicalDraft();
+      // A message that starts with `@Subagent #N` goes to that subagent: follow it to its tab.
+      const routedTo = leadingInstance({ text: draft, pills });
       await sendChatMessage({ text, attachments: toAttachmentInputs(), ...outgoing(text), ...opts });
       clearComposer();
+      if (routedTo && activeSession.value?.subagents.some((s) => s.id === routedTo)) activeSubagentId.value = routedTo;
     } catch {
       // The store already said what went wrong; keep the draft.
     } finally {
@@ -1043,6 +1067,26 @@ export function Composer() {
       );
     }
 
+    if (row.kind === "instance") {
+      const r = row.instance;
+      return (
+        <button
+          key={`sub-${r.id}`}
+          type="button"
+          role="option"
+          aria-selected={isActive}
+          class={cls}
+          title={r.title || undefined}
+          onPointerDown={keepFocus}
+          onClick={() => choose(row)}
+        >
+          {r.running ? <span class="pulse-dot" aria-hidden="true" /> : <Icon name="arrow-bend-down-right" class="icon-sm picker-file-icon" />}
+          <span class="picker-name">{r.label}</span>
+          {r.title && <span class="picker-sub picker-place">{r.title}</span>}
+        </button>
+      );
+    }
+
     if (row.kind === "file") {
       const { hit } = row;
       const slash = hit.path.lastIndexOf("/");
@@ -1106,7 +1150,6 @@ export function Composer() {
     );
   };
 
-  const modelRowCount = rows.filter((r) => r.kind === "model" || r.kind === "agent").length;
   const pickerTitle =
     active?.kind === "slash" ? "Commands" : active?.kind === "macro" ? "Macros" : "Mention";
   const pickerQueryBadge =
@@ -1208,7 +1251,10 @@ export function Composer() {
                         {providerLabel(providerHeading)}
                       </div>
                     )}
-                    {row.kind === "file" && ix === modelRowCount && (
+                    {row.kind === "instance" && rows[ix - 1]?.kind !== "instance" && (
+                      <div class="picker-heading">Subagents</div>
+                    )}
+                    {row.kind === "file" && rows[ix - 1]?.kind !== "file" && (
                       <div class="picker-heading">Files</div>
                     )}
                     {row.kind === "agentCmd" && rows[ix - 1]?.kind !== "agentCmd" && targetModel && (

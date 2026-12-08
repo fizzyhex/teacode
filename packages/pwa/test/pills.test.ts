@@ -12,6 +12,9 @@ import {
   displayOf,
   handleFor,
   highlightAliases,
+  instancePill,
+  instanceRows,
+  leadingInstance,
   keepMenuOpen,
   leadingMentions,
   leadingPillsEnd,
@@ -217,5 +220,63 @@ describe("agent commands", () => {
 
   test("picking inserts `/name `", () => {
     expect(commandInsert({ name: "review", description: "" })).toEqual({ text: "/review ", cursor: 8 });
+  });
+});
+
+describe("subagent instance pills", () => {
+  const SUBS = [
+    { id: "bbb222", createdAt: "2026-12-08T10:05:00Z", title: "Check the CI logs", status: "running" },
+    { id: "aaa111", createdAt: "2026-12-08T10:00:00Z", title: "Research the parser", status: "completed" },
+  ];
+  const A = '@agent:"sub-aaa111"';
+  const B = '@agent:"sub-bbb222"';
+
+  test("instance handles read as Subagent #N by spawn order, and round-trip", () => {
+    const d = displayOf(`${B} and ${A} with ${OPUS_H}`, MODELS, SUBS);
+    expect(d.text).toBe("@Subagent #2 and @Subagent #1 with @Opus 5.5");
+    expect(toCanonical(d.text, d.pills)).toBe(`${B} and ${A} with ${OPUS_H}`);
+    expect(plainText(`ask ${A}`, MODELS, SUBS)).toBe("ask @Subagent #1");
+    // Without the session's subagents (or for a gone one) it still reads as a pill.
+    expect(plainText(`ask ${A}`, MODELS)).toBe("ask @Subagent");
+  });
+
+  test("splitPills marks instance pills", () => {
+    expect(splitPills(`ask ${A} please`, MODELS, SUBS)).toEqual([
+      { kind: "text", text: "ask " },
+      { kind: "pill", label: "@Subagent #1", device: null, handle: null, instance: "aaa111" },
+      { kind: "text", text: " please" },
+    ]);
+  });
+
+  test("picker rows list instances in spawn order and filter by label or title", () => {
+    expect(instanceRows(SUBS, "").map((r) => [r.label, r.title, r.running])).toEqual([
+      ["Subagent #1", "Research the parser", false],
+      ["Subagent #2", "Check the CI logs", true],
+    ]);
+    expect(instanceRows(SUBS, "sub").length).toBe(2);
+    expect(instanceRows(SUBS, "#2").map((r) => r.id)).toEqual(["bbb222"]);
+    expect(instanceRows(SUBS, "2").map((r) => r.id)).toEqual(["bbb222"]);
+    expect(instanceRows(SUBS, "ci").map((r) => r.id)).toEqual(["bbb222"]);
+    expect(instanceRows(SUBS, "opus")).toEqual([]);
+    expect(instanceRows([], "")).toEqual([]);
+  });
+
+  test("an instance pill inserted from the picker", () => {
+    const { handle, label } = instancePill(SUBS, "aaa111");
+    const next = togglePill({ text: "@sub", pills: [] }, 0, 4, handle, label, false);
+    expect(next.text).toBe("@Subagent #1 ");
+    expect(toCanonical(next.text, next.pills)).toBe(`${A} `);
+  });
+
+  test("a leading instance pill routes the message and never counts as a model for the chip", () => {
+    const lead = displayOf(`${A} keep going`, MODELS, SUBS);
+    expect(leadingInstance(lead)).toBe("aaa111");
+    expect(leadingMentions(lead, MODELS, {}, () => null)).toEqual([]);
+    // Models after a leading instance pill don't pick the chip either.
+    expect(leadingMentions(displayOf(`${A} ${OPUS_H} hi`, MODELS, SUBS), MODELS, {}, () => null)).toEqual([]);
+    const mid = displayOf(`${OPUS_H} ask ${A}`, MODELS, SUBS);
+    expect(leadingInstance(mid)).toBeNull();
+    expect(leadingMentions(mid, MODELS, {}, () => null).map((m) => m.model)).toEqual(["opus"]);
+    expect(pillRanges(mid.text, mid.pills, MODELS).map((r) => r.kind)).toEqual(["model", "model"]);
   });
 });

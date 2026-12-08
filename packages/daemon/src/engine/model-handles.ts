@@ -1,24 +1,31 @@
-import { modelLabel, scanModelHandles, fallbackHandleLabel, type Mention, type ModelInfo } from "@teacode/protocol";
+import { modelLabel, scanHandles, fallbackHandleLabel, type Mention, type ModelInfo } from "@teacode/protocol";
 
 /**
- * A message's model handles (`@model:"claude-code/opus"`, see
- * packages/protocol/src/mentions.ts) read three ways.
+ * A message's handles read three ways: model handles
+ * (`@model:"claude-code/opus"`) and subagent instance handles
+ * (`@agent:"sub-a1b2c3"`, see packages/protocol/src/mentions.ts).
  */
 export interface ExpandedHandles {
   /**
-   * Each handle as `@<agentAlias>`: the legacy form the routing code reads
-   * (leading mentions answer, later ones are only named).
+   * Each model handle as `@<agentAlias>`: the legacy form the routing code
+   * reads (leading mentions answer, later ones are only named). Instance
+   * handles read as their label without the `@`, so routing never takes them
+   * for an agent alias.
    */
   routing: string;
-  /** Each handle as `@<label>` (nickname or display name): what people and agents read. */
+  /** Each handle as `@<label>` (nickname or display name, `Subagent #1`): what people and agents read. */
   labelText: string;
   /**
    * What the agent reads: labelText without the addressee in front (as
    * legacy `@Agent text` loses its `@Agent`).
    */
   agentText: string;
-  /** One per handle, in text order: the exact model (and reasoning) it names. */
+  /** One per model handle, in text order: the exact model (and reasoning) it names. */
   mentions: Mention[];
+  /** One per instance handle, in text order. */
+  instances: { subagentId: string; label: string }[];
+  /** Whether any handle was found. */
+  any: boolean;
 }
 
 /** A word the legacy `@Alias` patterns match (`[A-Za-z][A-Za-z0-9._-]*`, or `X Researcher`). */
@@ -43,7 +50,7 @@ export function sessionTitleFrom(
   find: (provider: string, id: string) => ModelInfo | undefined,
   max = 60,
 ): string {
-  const tokens = scanModelHandles(text);
+  const tokens = scanHandles(text);
   let at = 0;
   for (;;) {
     const ws = /^\s*/.exec(text.slice(at))![0].length;
@@ -61,29 +68,43 @@ export function sessionTitleFrom(
   return title.slice(0, max).trim();
 }
 
-/** Rewrites `text`'s model handles; `find` looks a model up by provider and id. */
+/**
+ * Rewrites `text`'s handles; `find` looks a model up by provider and id,
+ * `instanceLabel` names a subagent (`Subagent #1`).
+ */
 export function expandModelHandles(
   text: string,
   find: (provider: string, id: string) => ModelInfo | undefined,
+  instanceLabel: (subagentId: string) => string = () => "Subagent",
 ): ExpandedHandles {
-  const tokens = scanModelHandles(text);
-  if (tokens.length === 0) return { routing: text, labelText: text, agentText: text, mentions: [] };
+  const tokens = scanHandles(text);
+  if (tokens.length === 0) {
+    return { routing: text, labelText: text, agentText: text, mentions: [], instances: [], any: false };
+  }
   let routing = "";
   let labelText = "";
   let at = 0;
   const mentions: Mention[] = [];
-  // Where the first handle's label ends in labelText, when it opens the message.
+  const instances: ExpandedHandles["instances"] = [];
+  // Where the first model handle's label ends in labelText, when it opens the message.
   let leadEnd: number | null = null;
   for (const t of tokens) {
+    const between = text.slice(at, t.start);
+    at = t.end;
+    if (t.kind === "agent") {
+      const label = instanceLabel(t.subagentId);
+      routing += `${between}${label}`;
+      labelText += `${between}@${label}`;
+      instances.push({ subagentId: t.subagentId, label });
+      continue;
+    }
     const { provider, model: id, reasoning } = t.handle;
     const model = find(provider, id);
     const alias = routingAlias(model, id);
-    const between = text.slice(at, t.start);
     routing += `${between}@${alias}`;
     labelText += `${between}@${model ? modelLabel(model) : fallbackHandleLabel(t.handle)}`;
-    if (mentions.length === 0 && /^\s*$/.test(text.slice(0, t.start))) leadEnd = labelText.length;
+    if (mentions.length === 0 && instances.length === 0 && /^\s*$/.test(text.slice(0, t.start))) leadEnd = labelText.length;
     mentions.push({ agent: alias, provider, model: id, ...(reasoning ? { reasoning } : {}) });
-    at = t.end;
   }
   routing += text.slice(at);
   labelText += text.slice(at);
@@ -93,5 +114,5 @@ export function expandModelHandles(
     const rest = /^[,:]?\s+([\s\S]+)$/.exec(labelText.slice(leadEnd));
     if (rest) agentText = rest[1]!;
   }
-  return { routing, labelText, agentText, mentions };
+  return { routing, labelText, agentText, mentions, instances, any: true };
 }

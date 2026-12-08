@@ -14,7 +14,7 @@ import { bindLongPress } from "../lib/long-press.ts";
 import { isImagePath, renderMarkdown } from "../lib/markdown.ts";
 import { openFileView } from "../lib/viewer.ts";
 import type { ChatSection, FileRef, FilesStatResult, UserMessage } from "../lib/protocol.ts";
-import { canChat, canDrive, isOwner, macros, models, rpc, sendChatMessage, showToast, storedAuth } from "../state/store.ts";
+import { activeSession, activeSubagentId, canChat, canDrive, isOwner, macros, models, rpc, sendChatMessage, showToast, storedAuth } from "../state/store.ts";
 import { useDismiss } from "./useDismiss.ts";
 import { Icon, type IconName } from "./Icon.tsx";
 import { MermaidBlock, upgradeCodeBlocks } from "./RichCode.tsx";
@@ -556,7 +556,8 @@ export function FileChip({ sessionId, file, suffix }: { sessionId: string; file:
 export function UserText({ sessionId, message }: { sessionId: string; message: UserMessage }) {
   const all = models.value;
   const macroList = macros.value;
-  // Model handles become pills; the plain runs between them get the usual chips.
+  const subagents = activeSession.value?.id === sessionId ? activeSession.value.subagents : undefined;
+  // Model and instance handles become pills; the plain runs between them get the usual chips.
   const parts = useMemo(() => {
     const opts = {
       aliases: highlightAliases(all),
@@ -564,10 +565,10 @@ export function UserText({ sessionId, message }: { sessionId: string; message: U
       macroNames: macroList.flatMap((m) => [m.name, ...m.aliases]),
       mediaNames: (message.attachments ?? []).map((a) => a.name),
     };
-    return splitPills(message.text, all).flatMap((seg): Array<UserPart | Extract<PillPart, { kind: "pill" }>> =>
+    return splitPills(message.text, all, subagents).flatMap((seg): Array<UserPart | Extract<PillPart, { kind: "pill" }>> =>
       seg.kind === "pill" ? [seg] : tokenizeUserText(seg.text, opts),
     );
-  }, [message.text, message.files, message.attachments, all, macroList]);
+  }, [message.text, message.files, message.attachments, all, macroList, subagents]);
 
   const agentTitle = (alias: string): string | undefined => {
     const mention = message.mentions?.find((m) => m.agent.toLowerCase() === alias.toLowerCase());
@@ -593,6 +594,24 @@ export function UserText({ sessionId, message }: { sessionId: string; message: U
           case "text":
             return p.text;
           case "pill":
+            if (p.instance) {
+              // `@Subagent #1`: opens that subagent's tab.
+              const sub = subagents?.find((s) => s.id === p.instance);
+              return (
+                <button
+                  key={i}
+                  type="button"
+                  class="tc-chip tc-chip-model"
+                  title={sub?.title || undefined}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (sub) activeSubagentId.value = sub.id;
+                  }}
+                >
+                  {p.label}
+                </button>
+              );
+            }
             return (
               <button
                 key={i}

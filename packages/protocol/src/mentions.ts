@@ -15,6 +15,12 @@
 // Legacy `@ClaudeCode` / `@ClaudeCode #2` text in old sessions still works:
 // the daemon resolves it by agent alias as before.
 //
+// A message can also name one of the session's subagent instances:
+//
+//   @agent:"sub-a1b2c3"                  shown as `@Subagent #1`
+//
+// Instances are numbered by when they were spawned (instanceLabel).
+//
 // Pure, with type-only imports: the PWA bundles it without zod. Mirrored in
 // crates/teacode-ui/src/mentions.rs.
 
@@ -134,6 +140,64 @@ export function handleLabel<M extends Pick<ModelInfo, "provider" | "id" | "displ
 }
 
 // ---------------------------------------------------------------------------
+// Subagent instances (`@agent:"sub-<id>"`)
+// ---------------------------------------------------------------------------
+
+/** `@agent:"` */
+export const AGENT_HANDLE_PREFIX = '@agent:"';
+
+/** The handle for one of the session's subagents (`@agent:"sub-<id>"`). */
+export function formatAgentHandle(subagentId: string): string {
+  return `${AGENT_HANDLE_PREFIX}sub-${subagentId}"`;
+}
+
+/** The subagent id a whole handle token (`@agent:"sub-…"`) names, or null. */
+export function parseAgentHandle(token: string): string | null {
+  const m = /^@agent:"sub-([A-Za-z0-9_-]+)"$/.exec(token);
+  return m ? m[1]! : null;
+}
+
+export interface AgentHandleToken {
+  start: number;
+  /** Exclusive. */
+  end: number;
+  subagentId: string;
+}
+
+/** Every instance handle in `text`, in order (placed like model handles). */
+export function scanAgentHandles(text: string): AgentHandleToken[] {
+  const out: AgentHandleToken[] = [];
+  const re = /@agent:"sub-([A-Za-z0-9_-]+)"/g;
+  for (let m = re.exec(text); m; m = re.exec(text)) {
+    const start = m.index;
+    if (start > 0 && !/[\s(]/.test(text[start - 1]!)) continue;
+    out.push({ start, end: start + m[0].length, subagentId: m[1]! });
+  }
+  return out;
+}
+
+export type AnyHandleToken = (HandleToken & { kind: "model" }) | (AgentHandleToken & { kind: "agent" });
+
+/** Model and instance handles together, in text order. */
+export function scanHandles(text: string): AnyHandleToken[] {
+  const all: AnyHandleToken[] = [
+    ...scanModelHandles(text).map((t) => ({ ...t, kind: "model" as const })),
+    ...scanAgentHandles(text).map((t) => ({ ...t, kind: "agent" as const })),
+  ];
+  return all.sort((a, b) => a.start - b.start);
+}
+
+/**
+ * An instance's pill label: `Subagent #<n>`, numbered from 1 in spawn order
+ * (`createdAt`) among the session's subagents; `Subagent` when it isn't listed.
+ */
+export function instanceLabel(subagents: readonly { id: string; createdAt: string }[], subagentId: string): string {
+  const ordered = [...subagents].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  const ix = ordered.findIndex((s) => s.id === subagentId);
+  return ix >= 0 ? `Subagent #${ix + 1}` : "Subagent";
+}
+
+// ---------------------------------------------------------------------------
 // Display text (labels) <-> canonical text (handles)
 // ---------------------------------------------------------------------------
 
@@ -150,14 +214,21 @@ export interface DisplayText {
   pills: Pill[];
 }
 
-/** Canonical text → what an editor shows (`@Opus 5.5`) plus the pills over it. */
-export function toDisplay(text: string, labelFor: (h: ModelHandle) => string): DisplayText {
+/**
+ * Canonical text → what an editor shows (`@Opus 5.5`, `@Subagent #1`) plus the
+ * pills over it. Instance handles read `@Subagent` without `instanceLabelFor`.
+ */
+export function toDisplay(
+  text: string,
+  labelFor: (h: ModelHandle) => string,
+  instanceLabelFor: (subagentId: string) => string = () => "Subagent",
+): DisplayText {
   const pills: Pill[] = [];
   let out = "";
   let at = 0;
-  for (const t of scanModelHandles(text)) {
+  for (const t of scanHandles(text)) {
     out += text.slice(at, t.start);
-    const shown = `@${labelFor(t.handle)}`;
+    const shown = `@${t.kind === "model" ? labelFor(t.handle) : instanceLabelFor(t.subagentId)}`;
     pills.push({ start: out.length, end: out.length + shown.length, handle: text.slice(t.start, t.end) });
     out += shown;
     at = t.end;

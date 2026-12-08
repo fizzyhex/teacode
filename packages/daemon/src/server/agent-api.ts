@@ -89,6 +89,16 @@ export async function handleAgentApi(
     return Response.json(result);
   }
   if (pathname === "/api/delegate") {
+    if (typeof body.to === "string") {
+      // A follow-up to a subagent that already exists (`tc delegate --to <id>`).
+      const result = await engine.messageSubagent({
+        sessionId: String(body.sessionId ?? ""),
+        to: body.to,
+        prompt: typeof body.prompt === "string" ? body.prompt : "",
+        subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
+      });
+      return Response.json(result);
+    }
     const result = await engine.delegateSubagent({
       sessionId: String(body.sessionId ?? ""),
       prompt: String(body.prompt ?? ""),
@@ -106,6 +116,7 @@ export async function handleAgentApi(
       sessionId: String(body.sessionId ?? ""),
       ticket: String(body.ticket ?? ""),
       subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
+      background: body.background === true,
     });
     return Response.json(result);
   }

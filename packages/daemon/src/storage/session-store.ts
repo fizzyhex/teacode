@@ -413,6 +413,19 @@ export class SessionStore {
     }
   }
 
+  /** The session's subagents' metas, oldest first (the order `Subagent #<n>` counts in). */
+  async listSubagentMetas(sessionId: string): Promise<SubagentMeta[]> {
+    const dir = getSessionChatDir(this.paths, sessionId);
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    const out: SubagentMeta[] = [];
+    for (const ent of entries) {
+      if (!ent.isDirectory() || !ent.name.startsWith("sub-")) continue;
+      const meta = await this.loadSubagentMeta(sessionId, ent.name.slice(4));
+      if (meta) out.push(meta);
+    }
+    return out.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  }
+
   async listSubagentDetails(sessionId: string, allSections: ChatSection[]): Promise<SubagentDetail[]> {
     const dir = getSessionChatDir(this.paths, sessionId);
     const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);

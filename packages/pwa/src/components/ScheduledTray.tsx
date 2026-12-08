@@ -3,6 +3,7 @@ import { useState } from "preact/hooks";
 import { formatScheduleTrigger } from "../lib/format.ts";
 import type { ScheduledMessage } from "../lib/protocol.ts";
 import {
+  activeSession,
   canDrive,
   currentSchedule,
   isAuthorOf,
@@ -149,7 +150,7 @@ export function ScheduledTray() {
                       <span class={missed ? "chip chip-amber" : "chip"}>
                         {missed ? "Missed" : formatScheduleTrigger(item.trigger, item.fireAt)}
                       </span>
-                      <span class="scheduled-text">{plainText(item.text, models.value)}</span>
+                      <span class="scheduled-text">{plainText(item.text, models.value, activeSession.value?.subagents)}</span>
                       {item.attachmentCount > 0 && (
                         <span class="scheduled-files" title={`${item.attachmentCount} attached`}>
                           <Icon name="paperclip" class="icon-xs" />
