@@ -122,17 +122,29 @@ export interface SlashCommand {
   name: string;
   /** Its optional argument, shown after the name (`[keep]`). */
   hint?: string;
+  /** The words it takes: a list (one of them), "text" (anything), none by default. */
+  args?: readonly string[] | "text";
   description: string;
+  /** What the card above the composer says (falls back to `description`). */
+  detail?: string;
   icon: SlashCommandIcon;
   ownerOnly: boolean;
   requiresChat?: boolean;
   /** Needs drive access to the session (owners always have it). */
   requiresDrive?: boolean;
+  /**
+   * Acts on the session, so choosing it from the menu only types it into the
+   * composer and Enter runs it. The rest (a sheet, a popover) run the moment
+   * they're chosen. The single place this is decided.
+   */
+  runsOnSend: boolean;
   action: SlashCommandAction;
 }
 
 /**
  * Client-side slash commands available in the PWA composer.
+ * Mirrors `SLASH_COMMANDS` in `crates/teacode-ui/src/app/commands.rs`
+ * (minus `/ts-serve`, `/ts-share` and `/approvals`, which the desktop owns).
  */
 export const SLASH_COMMANDS: readonly SlashCommand[] = [
   {
@@ -140,6 +152,7 @@ export const SLASH_COMMANDS: readonly SlashCommand[] = [
     description: "Manage mesh and paired devices",
     icon: "laptop",
     ownerOnly: true,
+    runsOnSend: false,
     action: "devices",
   },
   {
@@ -147,34 +160,134 @@ export const SLASH_COMMANDS: readonly SlashCommand[] = [
     description: "Toggle MCP servers across devices",
     icon: "stack",
     ownerOnly: true,
+    runsOnSend: false,
     action: "mcp",
   },
   {
     name: "schedule",
+    hint: "[message]",
+    args: "text",
     description: "Schedule the current draft for later",
+    detail: "Schedule the current draft for later. Whatever follows /schedule is the message.",
     icon: "clock",
     ownerOnly: false,
     requiresChat: true,
+    runsOnSend: false,
     action: "schedule",
   },
   {
     name: "compact",
+    hint: "[instructions]",
+    args: "text",
     description: "Summarise the context to free up space",
+    detail: "Summarise the context to free up space. Instructions steer the summary, e.g. /compact keep the API decisions.",
     icon: "arrows-in-simple",
     ownerOnly: false,
     requiresDrive: true,
+    runsOnSend: true,
     action: "compact",
   },
   {
     name: "clear",
     hint: "[keep]",
+    args: ["keep", "--keep"],
     description: "Start the conversation fresh; keep leaves the transcript visible",
+    detail:
+      "Start the conversation fresh: the transcript is archived (Undo is available). keep: clear the model's context but leave the transcript.",
     icon: "eraser",
     ownerOnly: false,
     requiresDrive: true,
+    runsOnSend: true,
     action: "clear",
   },
 ];
+
+/** The card's description. */
+export function commandInfo(cmd: Pick<SlashCommand, "description" | "detail">): string {
+  return cmd.detail || cmd.description;
+}
+
+/** Whether the principal may use `cmd`. */
+export function slashAvailable(
+  cmd: Pick<SlashCommand, "ownerOnly" | "requiresChat" | "requiresDrive">,
+  isOwner: boolean,
+  canChat: boolean,
+  canDrive: boolean,
+): boolean {
+  if (cmd.ownerOnly && !isOwner) return false;
+  if (cmd.requiresChat && !canChat) return false;
+  if (cmd.requiresDrive && !canDrive) return false;
+  return true;
+}
+
+/** A composer draft that starts with one of teacode's commands. */
+export interface SlashInput {
+  command: SlashCommand;
+  /** What follows the name, trimmed. */
+  args: string;
+  /** Whether `args` is something the command takes; if not, Enter sends the draft as text. */
+  valid: boolean;
+}
+
+/**
+ * `/clear keep` → { command: clear, args: "keep" }. The name must be the whole
+ * first word. Mirrors `parse_slash_input` in the desktop app.
+ */
+export function parseSlashInput(text: string, commands: readonly SlashCommand[] = SLASH_COMMANDS): SlashInput | null {
+  const m = /^\s*\/(\S+)(?:\s+([\s\S]*))?$/.exec(text);
+  if (!m) return null;
+  const name = m[1]!.toLowerCase();
+  const command = commands.find((c) => c.name === name);
+  if (!command) return null;
+  const args = (m[2] ?? "").trim();
+  const valid =
+    args === "" || command.args === "text" || (Array.isArray(command.args) && command.args.includes(args.toLowerCase()));
+  return { command, args, valid };
+}
+
+/**
+ * What Enter (Send) runs: the draft as one of teacode's commands the principal
+ * may use, with arguments it takes. Anything else is sent as a message.
+ */
+export function runnableSlash(
+  text: string,
+  isOwner: boolean,
+  canChat: boolean,
+  canDrive: boolean,
+  commands: readonly SlashCommand[] = SLASH_COMMANDS,
+): SlashInput | null {
+  const input = parseSlashInput(text, commands);
+  return input && input.valid && slashAvailable(input.command, isOwner, canChat, canDrive) ? input : null;
+}
+
+/**
+ * Enter in the open menu on a session command typed out in full (`/clear`):
+ * the second Enter would only repeat it, so this one runs it.
+ */
+export function enterRunsTypedSlash(text: string, command: Pick<SlashCommand, "name" | "runsOnSend">): boolean {
+  return command.runsOnSend && text.trim().toLowerCase() === `/${command.name}`;
+}
+
+/**
+ * The draft after picking `command` from the menu while `[start, end)` of
+ * `text` was the typed `/query`; `typedOut` is true when the pick only typed
+ * the command (the caret goes after it) and false when it runs on the spot
+ * (the `/query` just goes). Mirrors the desktop choose path.
+ */
+export function pickedSlashEdit(
+  text: string,
+  start: number,
+  end: number,
+  command: Pick<SlashCommand, "name" | "runsOnSend">,
+): { text: string; cursor: number; typedOut: boolean } {
+  const stripEnd = text[end] === " " ? end + 1 : end;
+  const insert = command.runsOnSend ? `/${command.name} ` : "";
+  return {
+    text: text.slice(0, start) + insert + text.slice(stripEnd),
+    cursor: start + insert.length,
+    typedOut: command.runsOnSend,
+  };
+}
 
 /**
  * Filters slash commands by `query` and principal permissions.

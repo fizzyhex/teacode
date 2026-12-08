@@ -8,6 +8,8 @@ import {
   baseAlias,
   groupAgentRows,
   clampReasoning,
+  commandInfo,
+  enterRunsTypedSlash,
   fileLabel,
   filterSlashCommands,
   formatContextWindow,
@@ -18,10 +20,14 @@ import {
   mentionsFromText,
   modelForMention,
   nextMentionLabel,
+  parseSlashInput,
+  pickedSlashEdit,
   presentFiles,
   reasoningLabel,
   reasoningLevels,
+  runnableSlash,
   searchPickerEntries,
+  slashAvailable,
   SLASH_COMMANDS,
   stripSlashQuery,
   uniqueAliases,
@@ -84,6 +90,7 @@ import {
   unsetSessionFolder,
   thisDevice,
 } from "../state/store.ts";
+import { CommandCard } from "./CommandCard.tsx";
 import { ComposerMirror } from "./ComposerMirror.tsx";
 import { FolderChip } from "./FolderChip.tsx";
 import { Icon } from "./Icon.tsx";
@@ -92,7 +99,7 @@ import { ProviderLogo } from "./ProviderLogo.tsx";
 import { ScheduleModal } from "./ScheduleModal.tsx";
 import { SendButton } from "./SendButton.tsx";
 import { ContextRing } from "./ContextRing.tsx";
-import { clearKeepArg, parseClearCommand, parseCompactCommand, runClear, runCompaction } from "../state/context.ts";
+import { clearKeepArg, runClear, runCompaction } from "../state/context.ts";
 import { useDismiss } from "./useDismiss.ts";
 // Model pills, vendor slash commands, ghost text, shift-click (composer stream).
 import {
@@ -385,6 +392,10 @@ export function Composer() {
   }
 
   const pickerOpen = rows.length > 0;
+  // The card over the composer: the draft starts with a command Enter would run (the menu is closed).
+  const slashDraft = pickerOpen || attachments.length > 0 ? null : parseSlashInput(draft);
+  const slashCard =
+    slashDraft && slashAvailable(slashDraft.command, isOwner.value, canChat.value, canDrive.value) ? slashDraft : null;
   const mentionQuery = active?.kind === "mention" ? active.query : null;
 
   useDismiss(plusRef, menuOpen, () => setMenuOpen(false));
@@ -605,6 +616,15 @@ export function Composer() {
     textareaRef.current?.focus();
   }, [pillRequest]);
 
+  /** Does a slash command; `args` is what followed its name. */
+  const runSlashAction = (action: SlashCommand["action"], args: string) => {
+    if (action === "clear") void runClear(clearKeepArg(args));
+    else if (action === "compact") void runCompaction(args);
+    else if (action === "schedule") setScheduleOpen(true);
+    else if (action === "devices") openDevicesSheet();
+    else if (action === "mcp") openMcpSheet();
+  };
+
   const choose = (row: PickerRow, keepOpen = false) => {
     if (!active) return;
     if (row.kind === "instance" || row.kind === "device") {
@@ -627,24 +647,15 @@ export function Composer() {
     }
     if (row.kind === "slash") {
       const stripEnd = draft[active.end] === " " ? active.end + 1 : active.end;
-      const stripped = spliceText({ text: draft, pills }, active.start, stripEnd, "");
       setDismissedAt(null);
-      editDraft(active.start, stripEnd, "", active.start);
-      if (row.command.action === "clear") {
-        // `keep` after it keeps the transcript.
-        clearComposer();
-        void runClear(clearKeepArg(toCanonical(stripped.text, stripped.pills)));
-      } else if (row.command.action === "compact") {
-        // Whatever else the draft says is the instructions.
-        clearComposer();
-        void runCompaction(toCanonical(stripped.text, stripped.pills));
-      } else if (row.command.action === "schedule") {
-        setScheduleOpen(true);
-      } else if (row.command.action === "devices") {
-        openDevicesSheet();
-      } else if (row.command.action === "mcp") {
-        openMcpSheet();
+      if (row.command.runsOnSend) {
+        // A command that acts on the session is typed out for Enter to run, the caret after it.
+        const picked = pickedSlashEdit(draft, active.start, active.end, row.command);
+        editDraft(active.start, stripEnd, picked.text.slice(active.start, picked.cursor), picked.cursor);
+        return;
       }
+      editDraft(active.start, stripEnd, "", active.start);
+      runSlashAction(row.command.action, "");
       return;
     }
     if (row.kind === "macro") {
@@ -792,16 +803,16 @@ export function Composer() {
 
   const handleSend = async (opts: { noFollowUp?: boolean } = {}) => {
     if (!canSend) return;
-    const clearCmd = parseClearCommand(draft);
-    if (clearCmd && canDrive.value && attachments.length === 0) {
-      clearComposer();
-      void runClear(clearCmd.keep);
-      return;
-    }
-    const compactInstructions = parseCompactCommand(draft);
-    if (compactInstructions !== null && canDrive.value && attachments.length === 0) {
-      clearComposer();
-      void runCompaction(compactInstructions);
+    // One of teacode's own commands as the whole message runs here.
+    const slash = attachments.length === 0 ? runnableSlash(draft, isOwner.value, canChat.value, canDrive.value) : null;
+    if (slash) {
+      if (slash.command.action === "schedule") {
+        // Only `/schedule ` goes; the rest is the draft to schedule.
+        editDraft(0, /^\s*\/\S+\s*/.exec(draft)![0].length, "", 0);
+      } else {
+        clearComposer();
+      }
+      runSlashAction(slash.command.action, slash.args);
       return;
     }
     setSending(true);
@@ -909,6 +920,12 @@ export function Composer() {
         return;
       }
     }
+    // A command's card above the composer: Esc takes the command out.
+    if (e.key === "Escape" && slashCard && !pickerOpen) {
+      e.preventDefault();
+      clearComposer();
+      return;
+    }
     if (pickerOpen) {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -943,7 +960,9 @@ export function Composer() {
         const row = rows[Math.min(highlighted, rows.length - 1)];
         if (row) {
           e.preventDefault();
-          choose(row);
+          // A session command typed out in full: the second Enter would only repeat it, so this one runs it.
+          if (e.key === "Enter" && row.kind === "slash" && enterRunsTypedSlash(draft, row.command)) void handleSend();
+          else choose(row);
           return;
         }
       }
@@ -1254,6 +1273,15 @@ export function Composer() {
 
   return (
     <div class="composer-wrap" ref={wrapRef}>
+      {slashCard && (
+        <CommandCard
+          input={slashCard}
+          onCancel={() => {
+            clearComposer();
+            textareaRef.current?.focus();
+          }}
+        />
+      )}
       {attachments.length > 0 && (
         <div class="attachment-strip">
           {attachments.map((att) => (

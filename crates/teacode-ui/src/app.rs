@@ -1042,6 +1042,8 @@ pub struct TeaCodeApp {
     macro_picker_dismissed_at: Option<usize>,
     command_picker: Option<CommandPicker>,
     command_picker_dismissed_at: Option<usize>,
+    /// When the command card above the composer appeared (its fade-in).
+    command_card_since: std::cell::Cell<Option<Instant>>,
     schedule_popover: Option<SchedulePopover>,
     schedule_delay_input: Entity<TextInput>,
     schedule_at_input: Entity<TextInput>,
@@ -1424,6 +1426,7 @@ impl TeaCodeApp {
             macro_picker_dismissed_at: None,
             command_picker: None,
             command_picker_dismissed_at: None,
+            command_card_since: std::cell::Cell::new(None),
             schedule_popover: None,
             schedule_delay_input,
             schedule_at_input,
@@ -1787,7 +1790,9 @@ impl TeaCodeApp {
                 "down" => picker.highlighted = (picker.highlighted + 1) % count,
                 "enter" | "tab" => {
                     let hi = self.command_picker.as_ref().map(|p| p.highlighted).unwrap_or(0);
-                    if let Some(cmd) = items.get(hi).cloned() {
+                    if key == "enter" && self.enter_runs_typed_command(items.get(hi), cx) {
+                        self.send_draft(false, cx);
+                    } else if let Some(cmd) = items.get(hi).cloned() {
                         self.choose_slash_command(cmd, window, cx);
                     }
                 }
@@ -1868,6 +1873,12 @@ impl TeaCodeApp {
             }
             cx.stop_propagation();
             cx.notify();
+            return;
+        }
+
+        // A command's card above the composer: Esc takes the command out.
+        if key == "escape" && self.cancel_slash_draft(window, cx) {
+            cx.stop_propagation();
         }
     }
 
@@ -3384,14 +3395,8 @@ impl TeaCodeApp {
         if text.is_empty() && self.pending_attachments.is_empty() {
             return;
         }
-        if let Some(keep) = context_ring::parse_clear_command(&text).filter(|_| self.pending_attachments.is_empty() && self.can_drive_principal()) {
-            self.chat_input.update(cx, |i, cx| i.clear(cx));
-            self.run_clear(keep, cx);
-            return;
-        }
-        if let Some(instructions) = context_ring::parse_compact_command(&text).filter(|_| self.pending_attachments.is_empty()) {
-            self.chat_input.update(cx, |i, cx| i.clear(cx));
-            self.run_compaction(instructions, cx);
+        // One of teacode's own commands as the whole message runs here.
+        if self.pending_attachments.is_empty() && self.run_slash_draft(&text, cx) {
             return;
         }
         if self.send_chat_message_with(text, None, no_follow_up, cx) {
@@ -4763,7 +4768,7 @@ impl TeaCodeApp {
             MenuAction::OpenDeviceFocus(id) => self.open_devices_focused(&id, cx),
             MenuAction::AttachFile => self.attach_files_dialog(cx),
             MenuAction::OpenSchedulePopover(anchor) => {
-                self.open_schedule_popover_for_draft(Some(anchor), window, cx);
+                self.open_schedule_popover_for_draft(Some(anchor), cx);
             }
             MenuAction::ScheduleSendNow { session_id, subagent_id, item_id } => {
                 self.schedule_send_now(session_id, subagent_id, item_id);
@@ -10808,6 +10813,7 @@ impl TeaCodeApp {
         let auth_banner = self.render_auth_banner();
         let schedule_tray = self.render_schedule_tray(cx);
         let running_tasks = self.render_running_tasks(cx);
+        let command_card = self.render_command_card(cx);
 
         div()
             .w_full()
@@ -10824,6 +10830,8 @@ impl TeaCodeApp {
             .children(setup_card)
             .children(schedule_tray)
             .children(running_tasks)
+            // The slash command's card sits right over the composer; the pills stay above it.
+            .children(command_card)
             .child(
                 div()
                     .w_full()

@@ -105,21 +105,7 @@ pub(super) fn compaction_label(c: &CompactionInfo) -> String {
     parts.join(" · ")
 }
 
-/// `/clear` → Some(false); `/clear keep` or `/clear --keep` → Some(true) (keep
-/// the transcript); anything else → None. Mirrors `parseClearCommand` in the PWA.
-pub(super) fn parse_clear_command(text: &str) -> Option<bool> {
-    let rest = text.trim().strip_prefix("/clear")?;
-    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
-        return None;
-    }
-    match rest.trim() {
-        "" => Some(false),
-        arg if clear_keep_arg(arg) => Some(true),
-        _ => None,
-    }
-}
-
-/// The words after `/clear` picked from the menu: `keep` / `--keep` keep the transcript.
+/// The words after `/clear`: `keep` / `--keep` keep the transcript.
 pub(super) fn clear_keep_arg(rest: &str) -> bool {
     matches!(rest.trim().to_ascii_lowercase().as_str(), "keep" | "--keep")
 }
@@ -130,16 +116,6 @@ pub(super) struct ClearUndo {
     pub session_id: String,
     pub subagent_id: Option<String>,
     pub clear_id: String,
-}
-
-/// `/compact` → Some(""), `/compact focus on X` → Some("focus on X"), anything else → None.
-pub(super) fn parse_compact_command(text: &str) -> Option<String> {
-    let t = text.trim_start();
-    let rest = t.strip_prefix("/compact")?;
-    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
-        return None;
-    }
-    Some(rest.trim().to_string())
 }
 
 fn category_color(key: &str) -> Rgba {
@@ -887,13 +863,9 @@ mod tests {
 
     #[test]
     fn clear_command_and_divider() {
-        assert_eq!(parse_clear_command("/clear"), Some(false));
-        assert_eq!(parse_clear_command("  /clear "), Some(false));
-        assert_eq!(parse_clear_command("/clear keep"), Some(true));
-        assert_eq!(parse_clear_command("/clear --keep"), Some(true));
-        assert_eq!(parse_clear_command("/clear the cache"), None);
-        assert_eq!(parse_clear_command("/clearing"), None);
         assert!(clear_keep_arg(" keep "));
+        assert!(clear_keep_arg("--keep"));
+        assert!(!clear_keep_arg("the cache"));
         assert!(!clear_keep_arg(""));
         let c = CompactionInfo {
             id: "c".into(),
@@ -910,14 +882,6 @@ mod tests {
         };
         assert!(is_clear(&c));
         assert_eq!(compaction_label(&c), "Context cleared · 14:05");
-    }
-
-    #[test]
-    fn compact_command_takes_trailing_instructions() {
-        assert_eq!(parse_compact_command("/compact").as_deref(), Some(""));
-        assert_eq!(parse_compact_command(" /compact focus on the API design ").as_deref(), Some("focus on the API design"));
-        assert_eq!(parse_compact_command("/compacting"), None);
-        assert_eq!(parse_compact_command("please /compact"), None);
     }
 
     #[test]
