@@ -1014,6 +1014,7 @@ export class SessionEngine {
     sessionId: string;
     command: string;
     yieldSeconds: number;
+    background?: boolean;
     title: string;
     subagentId?: string;
     agentRole?: AgentRole;
@@ -1029,6 +1030,7 @@ export class SessionEngine {
       sessionId: opts.sessionId,
       command: opts.command,
       yieldSeconds: Number.isFinite(opts.yieldSeconds) ? opts.yieldSeconds : 10,
+      background: opts.background === true,
       title: opts.title || "Run bash command",
       cwd: meta?.cwd,
       subagentId: opts.subagentId,
@@ -1462,6 +1464,7 @@ export class SessionEngine {
       sessionId,
       command: shellCmd,
       yieldSeconds: 0,
+      background: true,
       title: `Run ${resolvedScript}`,
       cwd,
     });
@@ -3337,6 +3340,7 @@ export class SessionEngine {
               sessionId,
               command,
               yieldSeconds: Number.isFinite(yieldSec) ? yieldSec : 10,
+              background: call.arguments.background === true,
               title,
               cwd: freshMeta.cwd,
               subagentId: opts.subagentId,

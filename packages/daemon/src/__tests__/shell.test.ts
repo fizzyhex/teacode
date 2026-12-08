@@ -99,7 +99,7 @@ describe("ShellManager", () => {
     expect(detail.tools.find((t) => t.id === "sh-old")?.output).toBe("hi there");
   });
 
-  test("backgrounds immediately when yield is 0 and notifies on completion", async () => {
+  test("backgrounds immediately only when asked, and notifies on completion", async () => {
     const meta = await store.createSession({ cwd: root });
     let completedBg = false;
     let resolveBg!: () => void;
@@ -118,6 +118,7 @@ describe("ShellManager", () => {
       sessionId: meta.id,
       command: "echo bg-ok",
       yieldSeconds: 0,
+      background: true,
       title: "Background echo",
       cwd: root,
     });
@@ -126,6 +127,31 @@ describe("ShellManager", () => {
     expect(res.outputForAgent).toContain("You'll be notified when this is done.");
     await bgDone;
     expect(completedBg).toBe(true);
+    manager.killAll();
+  });
+
+  test("a yield of 0 waits in the foreground; a yield that runs out says it moved to the background", async () => {
+    const meta = await store.createSession({ cwd: root });
+    const manager = new ShellManager(store);
+    const waited = await manager.runShell({
+      sessionId: meta.id,
+      command: "sleep 1; echo fg-ok",
+      yieldSeconds: 0,
+      title: "Foreground echo",
+      cwd: root,
+    });
+    expect(waited.backgrounded).toBe(false);
+    expect(waited.outputForAgent).toContain("fg-ok");
+
+    const outlived = await manager.runShell({
+      sessionId: meta.id,
+      command: "sleep 3",
+      yieldSeconds: 0.2,
+      title: "Slow sleep",
+      cwd: root,
+    });
+    expect(outlived.backgrounded).toBe(true);
+    expect(outlived.outputForAgent).toContain(`moved to the background as \`${outlived.tool.id}\``);
     manager.killAll();
   });
 

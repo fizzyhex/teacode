@@ -119,6 +119,13 @@ function formatFlushNote(body: string): string {
   return `<note>\n${body.trim()}\n</note>`;
 }
 
+/** A shell outlived its yield and carries on in the background. */
+export function shellYieldRanOutNote(shellId: string, yieldSeconds: number): string {
+  return formatNote(
+    `Still running after ${yieldSeconds}s, so it moved to the background as \`${shellId}\`. You'll be notified when it is done.`,
+  );
+}
+
 export function shellYieldNote(): string {
   return formatNote("You'll be notified when this is done.");
 }
@@ -334,7 +341,7 @@ Ask the user 1-4 multiple-choice questions in a card. They can always answer "Ot
 - header: 12 chars max. options: 2-4, each a label and a description. "Other" is added for you.
 - Put the recommended option first, with "(Recommended)" in its label.
 - preview (optional, monospace/markdown) shows beside the options: use it to compare mockups, snippets or layouts.
-Blocks until answered and prints each answer keyed by question text (give the shell a long yield).
+Blocks until answered and prints each answer keyed by question text (run it with yield 0 so the shell waits for the answer).
 --background: returns at once with the id and the answers file; keep working and a note arrives when it's answered.`;
 
 export const SKILL_HELP = `Usage: tc skill <name|list>

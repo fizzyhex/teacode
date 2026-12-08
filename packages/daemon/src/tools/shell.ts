@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import type { AgentRole, ToolRunInfo } from "@teacode/protocol";
 import { getSessionChatDir, getSessionTmpDir, resolveCwd, toDisplayPath } from "../storage/paths.ts";
 import type { SessionStore } from "../storage/session-store.ts";
-import { longToolResultNote, movedToBackgroundNote, shellYieldNote } from "../context/system-prompt.ts";
+import { longToolResultNote, movedToBackgroundNote, shellYieldNote, shellYieldRanOutNote } from "../context/system-prompt.ts";
 import { ensureTeacodeBinShims } from "./bin-shims.ts";
 import { keptOutput } from "./kept-output.ts";
 
@@ -335,7 +335,10 @@ export class ShellManager {
   async runShell(opts: {
     sessionId: string;
     command: string;
+    /** Seconds to wait before it moves to the background; 0 waits until it finishes. */
     yieldSeconds: number;
+    /** Start it in the background straight away. The only way a shell starts there. */
+    background?: boolean;
     title: string;
     cwd?: string;
     subagentId?: string;
@@ -477,8 +480,8 @@ export class ShellManager {
       return { tool: finished, editTip };
     });
 
-    // Immediate backgrounding if yield <= 0
-    if (opts.yieldSeconds <= 0) {
+    // Backgrounding is always explicit: only `background: true` starts here.
+    if (opts.background) {
       wasBackgrounded = true;
       entry.info = { ...entry.info, status: "backgrounded" };
       await this.store.appendLog(
@@ -496,12 +499,13 @@ export class ShellManager {
     }
 
     // Race completion against yield timeout
-    const yieldMs = Math.max(50, opts.yieldSeconds * 1000);
+    // A yield of 0 (or less) waits until it finishes; the user can still move it to the background.
+    const yieldMs = opts.yieldSeconds > 0 ? Math.max(50, opts.yieldSeconds * 1000) : null;
     let yieldTimer: ReturnType<typeof setTimeout> | undefined;
     const raceResult = await Promise.race([
       exitPromise.then((res) => ({ done: true as const, tool: res.tool, editTip: res.editTip })),
       new Promise<{ done: false }>((resolve) => {
-        yieldTimer = setTimeout(() => resolve({ done: false }), yieldMs);
+        if (yieldMs !== null) yieldTimer = setTimeout(() => resolve({ done: false }), yieldMs);
         entry.stopWaiting = () => resolve({ done: false });
       }),
     ]);
@@ -536,7 +540,7 @@ export class ShellManager {
     this.callbacks.onBackgrounded?.(opts.sessionId, id, logDisplayPath, opts.subagentId);
 
     const partial = this.formatOutputForAgent(entry.outputBuffer, logDisplayPath);
-    const note = entry.movedByUser ? movedToBackgroundNote() : shellYieldNote();
+    const note = entry.movedByUser ? movedToBackgroundNote() : shellYieldRanOutNote(id, opts.yieldSeconds);
     return {
       tool: entry.info,
       backgrounded: true,

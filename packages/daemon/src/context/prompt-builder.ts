@@ -54,7 +54,12 @@ export function buildToolDefinitions(): ToolDefinition[] {
           },
           yield: {
             type: "number",
-            description: "Maximum seconds you'll wait for this to finish - pick 0 to run it in the background.",
+            description:
+              "Seconds to wait for it to finish; 0 waits until it does. If it is still running when they run out, it carries on in the background and the result says so.",
+          },
+          background: {
+            type: "boolean",
+            description: "true to start it in the background straight away; you'll be notified when it finishes.",
           },
           title: {
             type: "string",

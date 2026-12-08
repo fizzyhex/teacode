@@ -82,6 +82,7 @@ export async function handleAgentApi(
       sessionId: String(body.sessionId ?? ""),
       command: String(body.command ?? ""),
       yieldSeconds: Number(body.yield ?? 10),
+      background: body.background === true,
       title: String(body.title ?? "Run bash command"),
       subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
       agentRole: body.agentRole === "researcher" ? "researcher" : undefined,
