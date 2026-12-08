@@ -118,20 +118,11 @@ async function toPiMessages(messages: CanonicalMessage[], model: Model<Api>): Pr
   return out;
 }
 
-/** Adjusts a provider request body just before it is sent (see `PiAiProviderAdapter.addPayloadHook`). */
-export type PayloadHook = (model: Model<Api>, payload: unknown) => unknown;
-
 export class PiAiProviderAdapter implements ModelProviderAdapter {
   readonly models: MutableModels;
-  private readonly payloadHooks = new Set<PayloadHook>();
 
   constructor(models?: MutableModels) {
     this.models = models ?? createModels();
-  }
-
-  /** Run `hook` on every request body this adapter sends (idempotent per hook). */
-  addPayloadHook(hook: PayloadHook): void {
-    this.payloadHooks.add(hook);
   }
 
   async detectAvailableModels(): Promise<ModelInfo[]> {
@@ -238,21 +229,11 @@ export class PiAiProviderAdapter implements ModelProviderAdapter {
             return { ...obj, tools: existingTools };
           }
         : undefined;
-    const hooks = [...this.payloadHooks];
-    const onPayload =
-      researchPayload || hooks.length > 0
-        ? (payload: unknown) => {
-            let out = researchPayload ? researchPayload(payload) : payload;
-            for (const hook of hooks) out = hook(piModel, out);
-            return out;
-          }
-        : undefined;
-
     const eventStream = this.models.streamSimple(piModel, context, {
       reasoning: toPiThinkingLevel(req.reasoning),
       cacheRetention: "long",
       signal: req.signal,
-      ...(onPayload ? { onPayload } : {}),
+      ...(researchPayload ? { onPayload: researchPayload } : {}),
     });
 
     const activeToolCalls = new Map<number, { id: string; name: string }>();
