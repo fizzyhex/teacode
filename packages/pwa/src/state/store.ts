@@ -6,6 +6,7 @@ import {
   installTipRequested,
   prepareInstallHandoff,
 } from "../lib/install.ts";
+import { isEmptySession } from "../lib/empty-session.ts";
 import { clearSessionFileCache } from "../lib/files.ts";
 import { clearMediaCache } from "../lib/media.ts";
 import {
@@ -191,6 +192,14 @@ export const pushBusy = signal<boolean>(false);
 export const toastMessage = signal<string | null>(null);
 
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
+/** Sessions this page created and has not yet written to (a reload forgets them). */
+const createdHere = new Set<string>();
+/** Per session: the composer holds a draft or a staged attachment (reported by the Composer). */
+const composerContent = new Map<string, boolean>();
+/** The session the user is in, from the moment it is asked for (its detail may still be loading). */
+let openedSessionId: string | null = null;
+/** Empty sessions being deleted: kept out of the list until the daemon has them gone. */
+const pendingDeletes = new Set<string>();
 let subscribedSessionId: string | null = null;
 let connectGraceTimer: ReturnType<typeof setTimeout> | null = null;
 let probingReachability = false;
@@ -428,6 +437,7 @@ async function onAfterAuthenticated(hello: AuthHelloResult): Promise<void> {
 }
 
 function handleDaemonEvent(event: DaemonEvent): void {
+  if (event.type === "session.updated" && pendingDeletes.has(event.session.id)) return;
   // Slash catalogs and prompt suggestions (state/composer.ts).
   if (applyComposerEvent(event)) return;
   if (event.type === "access.revoked") {
@@ -772,6 +782,7 @@ export function signOut(): void {
   clearSessionFileCache();
   clearInstallHandoff();
   subscribedSessionId = null;
+  openedSessionId = null;
   batch(() => {
     guestEnded.value = leaving;
     storedAuth.value = null;
@@ -804,7 +815,7 @@ export async function loadSessions(query?: string): Promise<void> {
       "session.list",
       query ? { query, includePeers: true } : { includePeers: true },
     );
-    sessions.value = Array.isArray(list) ? list : [];
+    sessions.value = Array.isArray(list) ? list.filter((s) => !pendingDeletes.has(s.id)) : [];
   } catch (err) {
     showToast(err instanceof Error ? err.message : "Could not load sessions.");
   } finally {
@@ -831,6 +842,7 @@ export async function createSession(opts?: string | { title?: string; cwd?: stri
   try {
     const created = await rpc.call<SessionSummary>("session.create", params);
     if (created?.id) {
+      createdHere.add(created.id);
       navigateToHash(formatSessionHash(created.id));
     }
   } catch (err) {
@@ -1221,11 +1233,44 @@ export async function removeMcpServer(serverId: string): Promise<void> {
   }
 }
 
+/** The composer reports whether it holds a draft or staged attachment, which keeps an empty session. */
+export function reportComposerContent(sessionId: string, hasContent: boolean): void {
+  if (hasContent) composerContent.set(sessionId, true);
+  else composerContent.delete(sessionId);
+}
+
+/**
+ * Leaving a session this page created and never used deletes it, as the
+ * desktop app does: gone from the list at once, no toast.
+ */
+function discardIfEmpty(id: string): void {
+  const detail = activeSession.value?.id === id ? activeSession.value : null;
+  const empty = isEmptySession({
+    id,
+    createdHere: createdHere.has(id),
+    owner: isOwner.value,
+    hasComposerContent: composerContent.get(id) === true,
+    summary: sessions.value.find((s) => s.id === id) ?? null,
+    detail,
+  });
+  if (!empty) return;
+  createdHere.delete(id);
+  composerContent.delete(id);
+  pendingDeletes.add(id);
+  sessions.value = sessions.value.filter((s) => s.id !== id);
+  rpc
+    .call("session.delete", { id })
+    .catch(() => {})
+    .finally(() => pendingDeletes.delete(id));
+}
+
 export async function openSession(sessionId: string): Promise<void> {
   if (subscribedSessionId && subscribedSessionId !== sessionId) {
     rpc.call("session.unsubscribe", { id: subscribedSessionId }).catch(() => {});
     subscribedSessionId = null;
   }
+  if (openedSessionId && openedSessionId !== sessionId) discardIfEmpty(openedSessionId);
+  openedSessionId = sessionId;
 
   sessionLoading.value = true;
   activeSubagentId.value = null;
@@ -1261,6 +1306,8 @@ export async function openSession(sessionId: string): Promise<void> {
 }
 
 export function closeActiveSession(): void {
+  if (openedSessionId) discardIfEmpty(openedSessionId);
+  openedSessionId = null;
   if (subscribedSessionId) {
     rpc.call("session.unsubscribe", { id: subscribedSessionId }).catch(() => {});
     subscribedSessionId = null;
@@ -1352,6 +1399,8 @@ export async function sendChatMessage(opts: {
     params.noFollowUp = true;
   }
 
+  // Written to: it stays, even if the user leaves before the reply lands.
+  createdHere.delete(session.id);
   try {
     await rpc.call("chat.send", params);
   } catch (err) {

@@ -73,6 +73,7 @@ import {
   openMcpSheet,
   openRunOnSheet,
   peers,
+  reportComposerContent,
   searchSessionFiles,
   sendChatMessage,
   sessionAgent,
@@ -236,6 +237,12 @@ export function Composer() {
   const multiAddAt = useRef<number | null>(null);
   const lastPointerType = useRef<string | undefined>(undefined);
   const suggestion = usePromptSuggestion(activeSession.value?.id);
+  // A draft or staged attachment keeps an empty session when the user leaves it.
+  const hasContent = draft.trim().length > 0 || attachments.length > 0;
+  const composerSessionId = activeSession.value?.id;
+  useEffect(() => {
+    if (composerSessionId) reportComposerContent(composerSessionId, hasContent);
+  }, [composerSessionId, hasContent]);
   // ---
 
   const allModels = models.value;
