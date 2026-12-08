@@ -15,7 +15,22 @@ pub fn utc_offset_secs(unix: i64) -> i64 {
     if let Some(off) = test_offset::get() {
         return off;
     }
+    if let Some(off) = automation_offset() {
+        return off;
+    }
     system_utc_offset_secs(unix)
+}
+
+/// Dev-only: an automation run (`TEACODE_AUTOMATION`) may pretend the zone is
+/// `TEACODE_AUTOMATION_UTC_OFFSET_MIN` minutes east of UTC, so a capture can show local time
+/// differing from UTC on a machine that happens to sit on UTC.
+fn automation_offset() -> Option<i64> {
+    static OFFSET: std::sync::OnceLock<Option<i64>> = std::sync::OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        std::env::var_os("TEACODE_AUTOMATION")?;
+        let minutes: i64 = std::env::var("TEACODE_AUTOMATION_UTC_OFFSET_MIN").ok()?.trim().parse().ok()?;
+        Some(minutes * 60)
+    })
 }
 
 /// The local wall clock at an instant, as if it were UTC: shift, then read with UTC arithmetic.
