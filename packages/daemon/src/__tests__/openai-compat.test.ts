@@ -6,6 +6,8 @@ import {
   displayNameForModelId,
   listServerModels,
   normalizeBaseUrl,
+  ollamaReasoning,
+  parseEffortTemplate,
   type OpenAICompatSource,
 } from "../models/openai-compat.ts";
 import { PiAiProviderAdapter } from "../models/pi-provider.ts";
@@ -20,8 +22,15 @@ interface Seen {
   body?: Record<string, unknown>;
 }
 
+/** One model of a fake Ollama with explicit /api/show data. */
+interface FakeShow {
+  id: string;
+  capabilities: string[];
+  template?: string;
+}
+
 /** A fake Ollama: /v1/models, /api/show and a streamed /v1/chat/completions. */
-function fakeServer(opts: { requireKey?: string } = {}) {
+function fakeServer(opts: { requireKey?: string; shows?: FakeShow[] } = {}) {
   const seen: Seen[] = [];
   const server: Server<undefined> = Bun.serve({
     port: 0,
@@ -32,6 +41,21 @@ function fakeServer(opts: { requireKey?: string } = {}) {
       const body = req.method === "POST" ? ((await req.json()) as Record<string, unknown>) : undefined;
       seen.push({ path: url.pathname, auth, body });
       if (opts.requireKey && auth !== `Bearer ${opts.requireKey}`) return new Response("no", { status: 401 });
+      if (opts.shows && url.pathname === "/v1/models") {
+        return Response.json({
+          object: "list",
+          data: opts.shows.map((m) => ({ id: m.id, object: "model", created: 1_700_000_000, owned_by: "library" })),
+        });
+      }
+      if (opts.shows && url.pathname === "/api/show") {
+        const m = opts.shows.find((x) => x.id === body?.model);
+        if (!m) return new Response("no such model", { status: 404 });
+        return Response.json({
+          capabilities: m.capabilities,
+          template: m.template,
+          model_info: { "qwen35.context_length": 262_144 },
+        });
+      }
       if (url.pathname === "/v1/models") {
         return Response.json({
           object: "list",
@@ -211,5 +235,169 @@ describe("registry integration", () => {
 
     await registry.setOpenAICompatEndpoints([]);
     expect(registry.list().some((m) => m.provider === "box")).toBe(false);
+  });
+});
+
+const QWEN_TEMPLATE = `{%- set effort = reasoning_effort|default('xhigh') -%}
+{%- if effort not in ('xhigh', 'medium', 'low') -%}
+{{ raise_exception("Supported types are xhigh (default), medium, and low.") }}
+{%- endif -%}
+{%- if enable_thinking is defined and not enable_thinking -%}<think></think>{%- endif -%}`;
+
+describe("reasoning effort from the chat template", () => {
+  test("reads the default and the accepted values", () => {
+    expect(parseEffortTemplate("no variable here")).toBeNull();
+    expect(parseEffortTemplate(QWEN_TEMPLATE)).toEqual({ accepted: ["low", "medium", "xhigh"], defaultLevel: "xhigh" });
+    // List brackets, double quotes and spaced pipes.
+    expect(
+      parseEffortTemplate(`{% set e = reasoning_effort | default("high") %}{% if e not in ["low", "high"] %}x{% endif %}`),
+    ).toEqual({ accepted: ["low", "high"], defaultLevel: "high" });
+    // Only the error text names the values.
+    expect(
+      parseEffortTemplate(`{% if reasoning_effort %}{{ raise_exception('Supported values are: low, medium and high.') }}{% endif %}`),
+    ).toEqual({ accepted: ["low", "medium", "high"], defaultLevel: undefined });
+    // Uses the variable without saying what it allows: what Ollama understands, plus its default.
+    expect(parseEffortTemplate(`{{ reasoning_effort|default('xhigh') }}`)).toEqual({
+      accepted: ["low", "medium", "high", "xhigh"],
+      defaultLevel: "xhigh",
+    });
+  });
+
+  test("levels per model", () => {
+    const thinking = ["completion", "thinking"];
+    expect(ollamaReasoning({ capabilities: ["completion", "tools"], template: QWEN_TEMPLATE })).toBeUndefined();
+    expect(ollamaReasoning({ capabilities: thinking, template: QWEN_TEMPLATE })).toEqual({
+      levels: ["none", "low", "medium", "xhigh"], // enable_thinking: can be turned off
+      defaultLevel: "xhigh",
+      omitEffort: "xhigh",
+    });
+    // No enable_thinking: no `none`. No template default: medium, and nothing is left out of requests.
+    expect(
+      ollamaReasoning({ capabilities: thinking, template: `{% if reasoning_effort not in ('low', 'medium', 'high') %}x{% endif %}` }),
+    ).toEqual({ levels: ["low", "medium", "high"], defaultLevel: "medium", omitEffort: undefined });
+    expect(ollamaReasoning({ capabilities: thinking, template: "{{ .Think }}" }, "gpt-oss:20b")).toEqual({
+      levels: ["low", "medium", "high"],
+      defaultLevel: "medium",
+      omitEffort: "medium",
+    });
+    expect(ollamaReasoning({ capabilities: thinking, template: "<think>" }, "qwen3:8b")).toEqual({
+      levels: ["none", "medium"],
+      defaultLevel: "medium",
+      omitEffort: "medium",
+    });
+    expect(ollamaReasoning({ capabilities: thinking })).toMatchObject({ levels: ["none", "medium"] });
+  });
+});
+
+type Effort = Parameters<ModelRegistry["stream"]>[0]["reasoning"];
+
+describe("reasoning effort requests", () => {
+  const QWEN = "qwen3.8:27b-heretic";
+  const PLAIN = "qwen3:8b";
+  const PLAIN_CHAT = "llama3.1:8b";
+  const shows: FakeShow[] = [
+    { id: QWEN, capabilities: ["completion", "tools", "thinking", "vision"], template: QWEN_TEMPLATE },
+    { id: PLAIN, capabilities: ["completion", "thinking"], template: "<think>" },
+    { id: PLAIN_CHAT, capabilities: ["completion", "tools"], template: "{{ .Prompt }}" },
+  ];
+
+  function setup(list: FakeShow[] = shows) {
+    fake.server.stop(true);
+    fake = fakeServer({ shows: list });
+    const pi = new PiAiProviderAdapter(createModels());
+    const discovery = new OpenAICompatDiscovery(pi.models, { localServers: [fake.source()], timeoutMs: 1_000 });
+    const registry = new ModelRegistry({
+      enableAgyProbe: false,
+      enableNativeProviders: false,
+      piAdapter: pi,
+      openAICompat: discovery,
+    });
+    return { registry, discovery };
+  }
+
+  /** The `reasoning_effort` a turn at this level puts on the wire (undefined: the field is absent). */
+  async function sentEffort(registry: ModelRegistry, id: string, reasoning: Effort) {
+    const model = registry.list().find((m) => m.id === id)!;
+    fake.seen.length = 0;
+    const chunks: StreamChunk[] = [];
+    for await (const c of registry.stream({
+      model,
+      systemPrompt: "s",
+      messages: [{ role: "user", content: "hi" }],
+      tools: [],
+      reasoning,
+    })) {
+      chunks.push(c);
+    }
+    expect(chunks.some((c) => c.type === "error")).toBe(false);
+    const body = fake.seen.find((s) => s.path === "/v1/chat/completions")!.body!;
+    return "reasoning_effort" in body ? body.reasoning_effort : undefined;
+  }
+
+  test("thinking models list the levels their template takes", async () => {
+    const { registry } = setup();
+    await registry.detect();
+    const rows = new Map(registry.list().filter((m) => m.provider === "ollama").map((m) => [m.id, m]));
+    expect(rows.get(QWEN)).toMatchObject({
+      supportsReasoning: true,
+      defaultReasoning: "xhigh",
+      supportedReasoningLevels: ["none", "low", "medium", "xhigh"],
+    });
+    expect(rows.get(PLAIN)).toMatchObject({
+      supportsReasoning: true,
+      defaultReasoning: "medium",
+      supportedReasoningLevels: ["none", "medium"],
+    });
+    expect(rows.get(PLAIN_CHAT)).toMatchObject({ supportsReasoning: false, defaultReasoning: "none" });
+    expect(rows.get(PLAIN_CHAT)!.supportedReasoningLevels ?? []).toEqual([]);
+  });
+
+  test("a chosen effort is sent; the template's own default and unsupported levels are not", async () => {
+    const { registry } = setup();
+    await registry.detect();
+    expect(await sentEffort(registry, QWEN, "medium")).toBe("medium");
+    expect(await sentEffort(registry, QWEN, "low")).toBe("low");
+    expect(await sentEffort(registry, QWEN, "none")).toBe("none");
+    // The template's default is left out: the model runs as it always did.
+    expect(await sentEffort(registry, QWEN, "xhigh")).toBeUndefined();
+
+    // `high` is not a level of this template (it would raise inside it): a mention asking for it gets the default.
+    const resolved = registry.resolveMention({ agent: "Ollama", model: QWEN, reasoning: "high" })!;
+    expect(resolved.reasoning).toBe("xhigh");
+    expect(await sentEffort(registry, QWEN, resolved.reasoning)).toBeUndefined();
+    // A stray `high` that reaches the stream anyway is clamped by pi-ai to the next level the template has (xhigh, its default: left out).
+    expect(await sentEffort(registry, QWEN, "high")).toBeUndefined();
+
+    // On/off models: "medium" is on (nothing sent), none turns thinking off.
+    expect(await sentEffort(registry, PLAIN, "medium")).toBeUndefined();
+    expect(await sentEffort(registry, PLAIN, "none")).toBe("none");
+    // Not a thinking model: never an effort.
+    expect(await sentEffort(registry, PLAIN_CHAT, "medium")).toBeUndefined();
+    expect(await sentEffort(registry, PLAIN_CHAT, "none")).toBeUndefined();
+  });
+
+  test("/api/show runs once per model revision and a failure only costs the levels", async () => {
+    const { registry } = setup();
+    await registry.detect();
+    const shown = () => fake.seen.filter((s) => s.path === "/api/show").length;
+    expect(shown()).toBe(shows.length);
+    await registry.refreshOpenAICompat();
+    expect(shown()).toBe(shows.length); // cached by model revision
+
+    // A model whose /api/show fails is still listed, as a plain model (and asked again next time).
+    fake.server.stop(true);
+    const broken = fakeServer({ shows: [{ id: "ghost:1b", capabilities: ["thinking"] }, ...shows] });
+    const originalFetch = globalThis.fetch;
+    const rows = await listServerModels(broken.source(), {
+      timeoutMs: 1_000,
+      fetch: ((url: string | URL | Request, init?: RequestInit) =>
+        String(url).endsWith("/api/show") && String(init?.body).includes("ghost")
+          ? Promise.reject(new Error("timeout"))
+          : originalFetch(url, init)) as typeof fetch,
+    });
+    broken.server.stop(true);
+    expect(rows?.map((m) => m.id)).toContain("ghost:1b");
+    expect(rows!.find((m) => m.id === "ghost:1b")!.reasoning).toBeUndefined();
+    expect(rows!.find((m) => m.id === QWEN)!.reasoning?.defaultLevel).toBe("xhigh");
   });
 });
