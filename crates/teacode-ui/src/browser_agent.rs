@@ -7,8 +7,12 @@
 //!   (`Emulation.setFocusEmulationEnabled`, once per tab, as Playwright does),
 //!   and keys aren't sent into a cross-origin iframe that took focus without
 //!   the agent clicking into it ([`keys_before_click`]);
-//! - bounded `exec`: the script runs with a deadline and, when it runs out,
-//!   is stopped, with its timers cancelled ([`exec_expression`]);
+//! - bounded `exec`: the script runs as the DevTools console runs it (its
+//!   last statement's value, top-level await) with a deadline and, when it
+//!   runs out, is stopped, with its timers cancelled ([`exec_repl_script`]);
+//! - nothing modal blocks an agent's tab: page dialogs are answered while
+//!   the agent drives it ([`dialog_reply`]) and `window.print()` is a no-op
+//!   there ([`NO_PRINT_JS`]);
 //! - `snapshot`: the accessibility tree as a compact outline whose `[eN]`
 //!   refs `input`/`move` accept ([`render_snapshot`]).
 //!
@@ -26,6 +30,13 @@ use serde_json::Value;
 pub struct TabAgentState {
     /// `Emulation.setFocusEmulationEnabled` was sent to this tab.
     pub focus_emulation: bool,
+    /// Dialog answering and the print guard are installed ([`ensure_agent_setup`]).
+    pub page_setup: bool,
+    /// Until when an agent drives the tab: page dialogs are answered for it
+    /// until then (set with the tab's off-screen lease).
+    pub agent_until: std::rc::Rc<std::cell::Cell<Option<std::time::Instant>>>,
+    /// Dialogs answered since the agent's last command, for its next result.
+    pub dialog_notes: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
     /// The cross-origin iframe (its `src`) that the agent's own click put focus in.
     pub frame_focus_by_agent: Option<String>,
     pub refs: RefTable,
@@ -345,6 +356,9 @@ const EXEC_RUNTIME_JS: &str = r##"((w) => {
     if (v === undefined) return "undefined";
     if (v === null) return "null";
     if (typeof v === "string") return v;
+    if (typeof v === "bigint") return v + "n";
+    // NaN, Infinity, -0 and functions, which JSON can't show.
+    if (typeof v !== "object") return Object.is(v, -0) ? "-0" : String(v);
     if (v instanceof Error) return v.stack || v.message || String(v);
     try { const s = JSON.stringify(v, null, 2); return s !== undefined ? s : String(v); } catch (_) { return String(v); }
   };
@@ -370,6 +384,9 @@ const EXEC_RUNTIME_JS: &str = r##"((w) => {
       }
       run.scope = {
         console: con,
+        // Models reach for print() to log (it is Python's, and some JS shells');
+        // the page's print() would open the print dialog.
+        print: (...a) => { con.log(...a); },
         setTimeout(fn, ms, ...a) {
           if (run.stopped) return 0;
           const h = w.setTimeout(() => { run.t.delete(h); if (!run.stopped) call(fn, a); }, ms);
@@ -401,6 +418,11 @@ const EXEC_RUNTIME_JS: &str = r##"((w) => {
       runs.set(id, run);
       return run;
     },
+    has(id) { return runs.has(id); },
+    finish(id, ok, v) { const run = runs.get(id); return run ? run.end(ok, v) : null; },
+    note(text) {
+      for (const run of runs.values()) if (!run.done && run.out.length < 200) run.out.push("[teacode] " + text);
+    },
     cancel(id) {
       const run = runs.get(id);
       if (!run) return null;
@@ -420,22 +442,79 @@ const EXEC_RUNTIME_JS: &str = r##"((w) => {
   return api;
 })(window)"##;
 
-/// The expression `exec` evaluates: the script inside a run of
-/// [`EXEC_RUNTIME_JS`]. `as_expression` returns the code's value
-/// (`document.title`); otherwise the code is a function body (`return x`).
-pub fn exec_expression(code: &str, run_id: &str, as_expression: bool) -> String {
-    let body = if as_expression {
-        // `document.title;` is still one expression.
-        format!("return (\n{}\n);", code.trim_end().trim_end_matches(';'))
-    } else {
-        code.to_string()
-    };
+/// What the script sees in place of the page's own: its run's console and
+/// timers (so a cancelled run stops), and `print` as `console.log`.
+const EXEC_SCOPE: &str = "console, setTimeout, clearTimeout, setInterval, clearInterval, requestAnimationFrame, cancelAnimationFrame, print";
+
+/// Installs [`EXEC_RUNTIME_JS`] in the page (once per document).
+pub fn exec_install_expression() -> String {
+    format!("{EXEC_RUNTIME_JS}, true")
+}
+
+/// The script `exec` evaluates in REPL mode (`Runtime.evaluate` with
+/// `replMode`, as the DevTools console does), after
+/// [`exec_install_expression`]: the code in a block that starts a run. Its
+/// value is the completion value of the last statement (`var x = 5; x` gives
+/// 5) and `await` works at top level. The code starts on line 1, so line
+/// numbers in errors are the script's own. `as_object` wraps code that looks
+/// like `{a: 1}` in parentheses, as the console does, so it reads as an
+/// object, not a block.
+pub fn exec_repl_script(code: &str, run_id: &str, as_object: bool) -> String {
+    let code = if as_object { format!("({})", code.trim().trim_end_matches(';')) } else { code.to_string() };
     format!(
-        "(async () => {{\nconst __tcRun = {EXEC_RUNTIME_JS}.begin({id});\n\
-         const {{ console, setTimeout, clearTimeout, setInterval, clearInterval, requestAnimationFrame, cancelAnimationFrame }} = __tcRun.scope;\n\
-         try {{\nreturn __tcRun.end(true, await (async () => {{\n{body}\n}})());\n}} catch (__tcErr) {{\nreturn __tcRun.end(false, __tcErr);\n}}\n}})()",
+        "{{ const {{ {EXEC_SCOPE} }} = window.__tcExec.begin({id}).scope; {code}\n}}",
         id = serde_json::to_string(run_id).unwrap_or_default(),
     )
+}
+
+/// Code the console would first try as an object literal: `{...}`.
+pub fn looks_like_object(code: &str) -> bool {
+    let t = code.trim().trim_end_matches(';').trim_end();
+    t.starts_with('{') && t.ends_with('}')
+}
+
+/// The fallback for code that only works as a function body (`return x`,
+/// which REPL mode rejects): the script inside an async function in a run
+/// of [`EXEC_RUNTIME_JS`]; it evaluates to the run's result.
+pub fn exec_expression(code: &str, run_id: &str) -> String {
+    format!(
+        "(async () => {{\nconst __tcRun = {EXEC_RUNTIME_JS}.begin({id});\n\
+         const {{ {EXEC_SCOPE} }} = __tcRun.scope;\n\
+         try {{\nreturn __tcRun.end(true, await (async () => {{\n{code}\n}})());\n}} catch (__tcErr) {{\nreturn __tcRun.end(false, __tcErr);\n}}\n}})()",
+        id = serde_json::to_string(run_id).unwrap_or_default(),
+    )
+}
+
+/// Whether run `run_id` started: false means the script didn't compile.
+pub fn exec_begun_expression(run_id: &str) -> String {
+    format!(
+        "window.__tcExec ? window.__tcExec.has({}) : false",
+        serde_json::to_string(run_id).unwrap_or_default()
+    )
+}
+
+/// Ends a run with the object a REPL evaluation gave (`this`).
+pub const EXEC_FINISH_FN: &str =
+    "function (id, ok) { return window.__tcExec ? window.__tcExec.finish(id, ok, this) : null; }";
+
+/// Ends run `run_id` with a primitive a REPL evaluation gave, as a literal.
+pub fn exec_finish_expression(run_id: &str, ok: bool, literal: &str) -> String {
+    format!(
+        "window.__tcExec ? window.__tcExec.finish({}, {ok}, {literal}) : null",
+        serde_json::to_string(run_id).unwrap_or_default()
+    )
+}
+
+/// A DevTools `RemoteObject` holding a primitive, as a JS literal:
+/// `"text"`, `42`, `true`, `null`, `undefined`, `NaN`, `-0`, `5n`.
+pub fn remote_literal(remote: &Value) -> String {
+    if let Some(u) = remote.get("unserializableValue").and_then(Value::as_str) {
+        return u.to_string();
+    }
+    match remote.get("value") {
+        Some(v) if remote.get("type").and_then(Value::as_str) != Some("undefined") => v.to_string(),
+        _ => "undefined".into(),
+    }
 }
 
 /// Cancels one run (after its deadline): its console so far, and how many timers it had.
@@ -517,6 +596,58 @@ pub fn exception_text(ex: &Value) -> String {
         .or_else(|| ex.get("text").and_then(Value::as_str))
         .unwrap_or("JavaScript error")
         .to_string()
+}
+
+/// `exec`'s output with the page dialogs teacode answered meanwhile.
+pub fn with_dialog_notes(out: Result<String, String>, notes: &[String]) -> Result<String, String> {
+    if notes.is_empty() {
+        return out;
+    }
+    let add = |s: String| if s.is_empty() { notes.join("\n") } else { format!("{s}\n{}", notes.join("\n")) };
+    out.map(add).map_err(add)
+}
+
+// ---------------------------------------------------------------------------
+// Nothing modal: dialogs and print
+// ---------------------------------------------------------------------------
+
+/// In a tab an agent drives, `window.print()` does nothing but say so (in
+/// the page's console and the running `exec`'s output). The print dialog it
+/// opens otherwise pauses the page until someone closes it, which an agent
+/// can't do. Ctrl+P, the browser's own print, still works for the user.
+/// Installed on every new document of the tab and in the current one.
+pub const NO_PRINT_JS: &str = r##"(() => {
+  const w = window;
+  if (w.__tcNoPrint) return;
+  try { Object.defineProperty(w, "__tcNoPrint", { value: true }); } catch (_) { w.__tcNoPrint = true; }
+  const text = "window.print() was skipped: the print dialog would pause this page, which an agent drives.";
+  w.print = function print() {
+    try { if (w.__tcExec) w.__tcExec.note(text); } catch (_) {}
+    try { console.warn(text); } catch (_) {}
+  };
+})()"##;
+
+/// How teacode answers a page dialog in a tab an agent drives
+/// (`Page.javascriptDialogOpening` params): the `Page.handleJavaScriptDialog`
+/// params, and the note for the agent's next result. Dialogs are accepted,
+/// as the agent's own action (a click on "New game") usually asked for them;
+/// a prompt gets its default text.
+pub fn dialog_reply(ev: &Value) -> (Value, String) {
+    let kind = ev.get("type").and_then(Value::as_str).unwrap_or("alert");
+    let message = short(ev.get("message").and_then(Value::as_str).unwrap_or(""), 120);
+    let quoted = if message.is_empty() { String::new() } else { format!(" \"{message}\"") };
+    match kind {
+        "confirm" => (serde_json::json!({ "accept": true }), format!("[dialog] confirm{quoted}: teacode answered OK")),
+        "prompt" => {
+            let default = ev.get("defaultPrompt").and_then(Value::as_str).unwrap_or("");
+            (
+                serde_json::json!({ "accept": true, "promptText": default }),
+                format!("[dialog] prompt{quoted}: teacode answered \"{}\"", short(default, 60)),
+            )
+        }
+        "beforeunload" => (serde_json::json!({ "accept": true }), "[dialog] the page asked before leaving: teacode let it leave".into()),
+        _ => (serde_json::json!({ "accept": true }), format!("[dialog] alert{quoted}: teacode closed it")),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -819,15 +950,72 @@ mod windows_impl {
         Ok(res.pointer("/result/value").cloned().unwrap_or(Value::Null))
     }
 
-    /// The page behaves as focused even while its tab is hidden or the
-    /// window is minimized (Playwright does the same for every page).
-    pub async fn ensure_focus_emulation(wv: &wry::WebView, state: &Shared, cx: &gpui::AsyncApp) {
-        if state.borrow().focus_emulation {
-            return;
-        }
-        if cdp(wv, "Emulation.setFocusEmulationEnabled", &json!({ "enabled": true }), cx).await.is_ok() {
+    /// Once per tab, before the agent's first command acts on it:
+    /// - the page behaves as focused even while its tab is hidden or the
+    ///   window is minimized (Playwright does the same for every page);
+    /// - page dialogs are answered while the agent drives the tab, and
+    ///   `window.print()` does nothing, so no modal ever pauses the page.
+    pub async fn ensure_agent_setup(wv: &wry::WebView, state: &Shared, cx: &gpui::AsyncApp) {
+        if !state.borrow().focus_emulation
+            && cdp(wv, "Emulation.setFocusEmulationEnabled", &json!({ "enabled": true }), cx).await.is_ok()
+        {
             state.borrow_mut().focus_emulation = true;
         }
+        if state.borrow().page_setup {
+            return;
+        }
+        let (until, notes) = {
+            let st = state.borrow();
+            (st.agent_until.clone(), st.dialog_notes.clone())
+        };
+        if !hook_dialogs(wv, until, notes) {
+            return;
+        }
+        let _ = cdp(wv, "Page.enable", &json!({}), cx).await;
+        let _ = cdp(wv, "Page.addScriptToEvaluateOnNewDocument", &json!({ "source": NO_PRINT_JS }), cx).await;
+        let _ = eval_value(wv, NO_PRINT_JS, cx).await;
+        state.borrow_mut().page_setup = true;
+    }
+
+    /// The dialogs answered since the last call.
+    pub fn take_dialog_notes(state: &Shared) -> Vec<String> {
+        let notes = state.borrow().dialog_notes.clone();
+        let taken = std::mem::take(&mut *notes.borrow_mut());
+        taken
+    }
+
+    /// Answers the tab's page dialogs (alert, confirm, prompt, beforeunload)
+    /// while `until` is ahead, noting each in `notes`. A dialog would
+    /// otherwise pause the page until someone closes it, and an agent can't
+    /// see it. Once the agent stops driving the tab, dialogs show as usual.
+    fn hook_dialogs(wv: &wry::WebView, until: Rc<std::cell::Cell<Option<Instant>>>, notes: Rc<RefCell<Vec<String>>>) -> bool {
+        use webview2_com::{CallDevToolsProtocolMethodCompletedHandler, CoTaskMemPWSTR, DevToolsProtocolEventReceivedEventHandler};
+        use windows::core::{w, HSTRING, PCWSTR, PWSTR};
+        use wry::WebViewExtWindows as _;
+
+        let core = wv.webview();
+        let Ok(receiver) = (unsafe { core.GetDevToolsProtocolEventReceiver(w!("Page.javascriptDialogOpening")) }) else {
+            return false;
+        };
+        let answerer = core.clone();
+        let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            if !until.get().is_some_and(|t| Instant::now() < t) {
+                return Ok(());
+            }
+            let mut raw = PWSTR::null();
+            unsafe { args.ParameterObjectAsJson(&mut raw)? };
+            let raw = CoTaskMemPWSTR::from(raw);
+            let text = unsafe { raw.as_ref().as_pcwstr().to_string() }.unwrap_or_default();
+            let ev: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            let (reply, note) = dialog_reply(&ev);
+            notes.borrow_mut().push(note);
+            let params = HSTRING::from(reply.to_string());
+            let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+            unsafe { answerer.CallDevToolsProtocolMethod(w!("Page.handleJavaScriptDialog"), PCWSTR(params.as_ptr()), &done) }
+        }));
+        let mut token = Default::default();
+        unsafe { receiver.add_DevToolsProtocolEventReceived(&handler, &mut token) }.is_ok()
     }
 
     pub async fn probe(wv: &wry::WebView, cx: &gpui::AsyncApp) -> Option<Probe> {
@@ -939,7 +1127,7 @@ mod windows_impl {
 
     /// `tc browser snapshot`.
     pub async fn snapshot(wv: &wry::WebView, state: &Shared, selector: Option<&str>, cx: &gpui::AsyncApp) -> Result<String, String> {
-        ensure_focus_emulation(wv, state, cx).await;
+        ensure_agent_setup(wv, state, cx).await;
         let page = probe(wv, cx).await.ok_or("The page is still loading. Try again in a moment.")?;
         let scope = match selector {
             Some(sel) => Some(selector_node(wv, sel, cx).await?),
@@ -969,48 +1157,160 @@ mod windows_impl {
 
     static RUN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-    /// `tc browser exec`: runs `code` with a deadline of `timeout_ms`.
-    pub async fn exec(wv: &wry::WebView, state: &Shared, code: &str, timeout_ms: u64, cx: &gpui::AsyncApp) -> Result<String, String> {
-        ensure_focus_emulation(wv, state, cx).await;
-        let run_id = format!("r{}", RUN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        // An expression (`document.title`) returns its value; code that
-        // doesn't parse as one (`const a = 1; return a`) runs as a body. The
-        // script runs inside the wrapper's try, so an exception outside the
-        // value is a compile error: nothing ran, and trying again is safe.
-        let started = Instant::now();
-        let mut as_expression = true;
-        loop {
-            let params = json!({
-                "expression": exec_expression(code, &run_id, as_expression),
-                "awaitPromise": true,
-                "returnByValue": true,
-                "userGesture": true,
-                "timeout": timeout_ms,
-            });
-            match cdp_within(wv, "Runtime.evaluate", &params, Duration::from_millis(timeout_ms + 300), cx).await {
-                Ok(Some(res)) => match res.get("exceptionDetails") {
-                    None => {
-                        let v: ExecValue = serde_json::from_value(res.pointer("/result/value").cloned().unwrap_or(Value::Null))
-                            .map_err(|_| "The script's result could not be read.".to_string())?;
-                        return exec_output(&v);
-                    }
-                    Some(ex) => {
-                        let text = exception_text(ex);
-                        if as_expression && text.starts_with("SyntaxError") {
-                            as_expression = false;
-                            continue;
-                        }
-                        if !text.contains("terminated") {
-                            return Err(text);
-                        }
-                        break;
-                    }
-                },
-                Ok(None) => break,
-                // V8 ending a synchronous script at `timeout` comes back as a bare failure.
-                Err(_) if started.elapsed() >= Duration::from_millis(timeout_ms * 9 / 10) => break,
-                Err(e) => return Err(e),
+    /// How one try at running the script ended.
+    enum Ran {
+        Done(Result<String, String>),
+        /// It didn't compile in this form (nothing ran): the error.
+        NotCompiled(String),
+        OutOfTime,
+    }
+
+    const EXEC_GROUP: &str = "tc-exec";
+
+    /// Ends the run with what the REPL evaluation gave (`remote`, a
+    /// RemoteObject), which formats it and adds its console output.
+    async fn finish_run(wv: &wry::WebView, run_id: &str, ok: bool, remote: &Value, cx: &gpui::AsyncApp) -> Result<Option<ExecValue>, String> {
+        let res = match remote.get("objectId").and_then(Value::as_str) {
+            Some(object_id) => {
+                cdp(
+                    wv,
+                    "Runtime.callFunctionOn",
+                    &json!({
+                        "objectId": object_id,
+                        "functionDeclaration": EXEC_FINISH_FN,
+                        "arguments": [{ "value": run_id }, { "value": ok }],
+                        "returnByValue": true,
+                    }),
+                    cx,
+                )
+                .await?
             }
+            None => {
+                let expression = exec_finish_expression(run_id, ok, &remote_literal(remote));
+                cdp(wv, "Runtime.evaluate", &json!({ "expression": expression, "returnByValue": true }), cx).await?
+            }
+        };
+        if let Some(ex) = res.get("exceptionDetails") {
+            return Err(exception_text(ex));
+        }
+        match res.pointer("/result/value") {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => serde_json::from_value(v.clone()).map(Some).map_err(|_| "The script's result could not be read.".to_string()),
+        }
+    }
+
+    /// One try in REPL mode, as the DevTools console runs code.
+    async fn run_repl(wv: &wry::WebView, code: &str, run_id: &str, as_object: bool, timeout_ms: u64, started: Instant, cx: &gpui::AsyncApp) -> Ran {
+        // (Should the page navigate in between, the run doesn't start and
+        // the body form, which installs it itself, runs the code.)
+        let _ = eval_value(wv, &exec_install_expression(), cx).await;
+        let params = json!({
+            "expression": exec_repl_script(code, run_id, as_object),
+            "replMode": true,
+            "awaitPromise": true,
+            "returnByValue": false,
+            "objectGroup": EXEC_GROUP,
+            "userGesture": true,
+            "timeout": timeout_ms,
+        });
+        let res = match cdp_within(wv, "Runtime.evaluate", &params, Duration::from_millis(timeout_ms + 300), cx).await {
+            Ok(Some(res)) => res,
+            Ok(None) => return Ran::OutOfTime,
+            // V8 ending a synchronous script at `timeout` comes back as a bare failure.
+            Err(_) if started.elapsed() >= Duration::from_millis(timeout_ms * 9 / 10) => return Ran::OutOfTime,
+            Err(e) => return Ran::Done(Err(e)),
+        };
+        let (ok, remote) = match res.get("exceptionDetails") {
+            None => (true, res.get("result").cloned().unwrap_or(Value::Null)),
+            Some(ex) => {
+                let text = exception_text(ex);
+                // The run starts in the script's first statement: if it didn't, the script didn't compile.
+                if eval_value(wv, &exec_begun_expression(run_id), cx).await.ok().and_then(|v| v.as_bool()) != Some(true) {
+                    return Ran::NotCompiled(text);
+                }
+                if text.contains("terminated") {
+                    return Ran::OutOfTime;
+                }
+                (false, ex.get("exception").cloned().unwrap_or_else(|| json!({ "type": "string", "value": text })))
+            }
+        };
+        let finished = finish_run(wv, run_id, ok, &remote, cx).await;
+        let _ = cdp(wv, "Runtime.releaseObjectGroup", &json!({ "objectGroup": EXEC_GROUP }), cx).await;
+        match finished {
+            Ok(Some(v)) => Ran::Done(exec_output(&v)),
+            // The run was cancelled meanwhile.
+            Ok(None) => Ran::OutOfTime,
+            Err(e) => Ran::Done(Err(e)),
+        }
+    }
+
+    /// The fallback try: the script as an async function's body (`return x`).
+    async fn run_body(wv: &wry::WebView, code: &str, run_id: &str, timeout_ms: u64, started: Instant, cx: &gpui::AsyncApp) -> Ran {
+        let params = json!({
+            "expression": exec_expression(code, run_id),
+            "awaitPromise": true,
+            "returnByValue": true,
+            "userGesture": true,
+            "timeout": timeout_ms,
+        });
+        match cdp_within(wv, "Runtime.evaluate", &params, Duration::from_millis(timeout_ms + 300), cx).await {
+            // The script runs inside the wrapper's try, so an exception
+            // outside the value is a compile error (or the stop at the deadline).
+            Ok(Some(res)) => match res.get("exceptionDetails") {
+                None => Ran::Done(
+                    serde_json::from_value::<ExecValue>(res.pointer("/result/value").cloned().unwrap_or(Value::Null))
+                        .map_err(|_| "The script's result could not be read.".to_string())
+                        .and_then(|v| exec_output(&v)),
+                ),
+                Some(ex) if exception_text(ex).contains("terminated") => Ran::OutOfTime,
+                Some(ex) => Ran::NotCompiled(exception_text(ex)),
+            },
+            Ok(None) => Ran::OutOfTime,
+            Err(_) if started.elapsed() >= Duration::from_millis(timeout_ms * 9 / 10) => Ran::OutOfTime,
+            Err(e) => Ran::Done(Err(e)),
+        }
+    }
+
+    /// `tc browser exec`: runs `code` with a deadline of `timeout_ms`, and
+    /// returns its console output and the value of its last statement.
+    pub async fn exec(wv: &wry::WebView, state: &Shared, code: &str, timeout_ms: u64, cx: &gpui::AsyncApp) -> Result<String, String> {
+        ensure_agent_setup(wv, state, cx).await;
+        let _ = take_dialog_notes(state);
+        let out = exec_inner(wv, code, timeout_ms, cx).await;
+        with_dialog_notes(out, &take_dialog_notes(state))
+    }
+
+    async fn exec_inner(wv: &wry::WebView, code: &str, timeout_ms: u64, cx: &gpui::AsyncApp) -> Result<String, String> {
+        let run_id = format!("r{}", RUN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let started = Instant::now();
+        // As the console does: `{a: 1}` first as an object, then the code as
+        // it is; code that only works as a function body (`return x`) last.
+        // A try that didn't compile ran nothing, so the next one is safe.
+        let mut first_error: Option<String> = None;
+        let mut out_of_time = false;
+        for attempt in 0..3 {
+            let ran = match attempt {
+                0 if looks_like_object(code) => run_repl(wv, code, &run_id, true, timeout_ms, started, cx).await,
+                0 => continue,
+                1 => run_repl(wv, code, &run_id, false, timeout_ms, started, cx).await,
+                _ => run_body(wv, code, &run_id, timeout_ms, started, cx).await,
+            };
+            match ran {
+                Ran::Done(out) => return out,
+                Ran::NotCompiled(e) => {
+                    // The REPL form's error says more than the wrapped body's.
+                    if attempt >= 1 && first_error.is_none() {
+                        first_error = Some(e);
+                    }
+                }
+                Ran::OutOfTime => {
+                    out_of_time = true;
+                    break;
+                }
+            }
+        }
+        if !out_of_time {
+            return Err(first_error.unwrap_or_else(|| "The script could not be run.".into()));
         }
         // Out of time. A page still busy running the script (a loop with no
         // await) is interrupted; then the run's timers are cancelled, which
@@ -1155,16 +1455,66 @@ mod tests {
     }
 
     #[test]
-    fn exec_wraps_code_as_an_expression_or_a_body() {
-        let e = exec_expression("document.title", "r1", true);
-        assert!(e.contains("return (\ndocument.title\n);"));
-        assert!(exec_expression("document.title; ", "r1", true).contains("return (\ndocument.title\n);"));
-        assert!(e.contains(".begin(\"r1\")"));
-        assert!(e.contains("const { console, setTimeout"));
-        let b = exec_expression("const a = 1;\nreturn a", "r2", false);
+    fn exec_runs_code_as_the_console_does_in_a_block_with_its_own_scope() {
+        let r = exec_repl_script("var x = 5;\nx", "r1", false);
+        // One line of prefix, so the code keeps its line numbers.
+        assert_eq!(
+            r,
+            "{ const { console, setTimeout, clearTimeout, setInterval, clearInterval, requestAnimationFrame, cancelAnimationFrame, print } = window.__tcExec.begin(\"r1\").scope; var x = 5;\nx\n}"
+        );
+        // A trailing line comment can't swallow the closing brace.
+        assert!(exec_repl_script("1 // one", "r1", false).ends_with("1 // one\n}"));
+        assert!(exec_repl_script(" {a: 1}; ", "r1", true).ends_with(".scope; ({a: 1})\n}"));
+        assert!(exec_install_expression().starts_with("((w) => {"));
+        assert!(exec_install_expression().ends_with("})(window), true"));
+        assert!(looks_like_object("{a: 1}"));
+        assert!(looks_like_object(" { } ;"));
+        assert!(!looks_like_object("const a = {b: 1}"));
+        // The fallback for `return`, as a function body.
+        let b = exec_expression("const a = 1;\nreturn a", "r2");
         assert!(b.contains("{\nconst a = 1;\nreturn a\n}"));
-        assert!(!b.contains("return (\nconst"));
+        assert!(b.contains("const { console, setTimeout, clearTimeout, setInterval, clearInterval, requestAnimationFrame, cancelAnimationFrame, print } = __tcRun.scope;"));
         assert_eq!(exec_cancel_expression("r\"x"), "window.__tcExec ? window.__tcExec.cancel(\"r\\\"x\") : null");
+        assert_eq!(exec_begun_expression("r3"), "window.__tcExec ? window.__tcExec.has(\"r3\") : false");
+        assert_eq!(exec_finish_expression("r3", false, "NaN"), "window.__tcExec ? window.__tcExec.finish(\"r3\", false, NaN) : null");
+    }
+
+    #[test]
+    fn print_logs_inside_exec_and_the_runtime_can_finish_and_note() {
+        assert!(EXEC_RUNTIME_JS.contains("print: (...a) => { con.log(...a); }"));
+        for method in ["has(id)", "finish(id, ok, v)", "note(text)"] {
+            assert!(EXEC_RUNTIME_JS.contains(method), "{method}");
+        }
+        assert!(NO_PRINT_JS.contains("w.print = function print()"));
+        assert!(NO_PRINT_JS.contains("__tcExec.note(text)"));
+    }
+
+    #[test]
+    fn primitives_become_js_literals() {
+        assert_eq!(remote_literal(&json!({ "type": "number", "value": 5 })), "5");
+        assert_eq!(remote_literal(&json!({ "type": "string", "value": "a\"b" })), "\"a\\\"b\"");
+        assert_eq!(remote_literal(&json!({ "type": "boolean", "value": true })), "true");
+        assert_eq!(remote_literal(&json!({ "type": "object", "subtype": "null", "value": null })), "null");
+        assert_eq!(remote_literal(&json!({ "type": "undefined" })), "undefined");
+        assert_eq!(remote_literal(&json!({ "type": "number", "unserializableValue": "-Infinity" })), "-Infinity");
+        assert_eq!(remote_literal(&json!({ "type": "bigint", "unserializableValue": "5n" })), "5n");
+    }
+
+    #[test]
+    fn dialogs_are_accepted_and_noted() {
+        let (r, n) = dialog_reply(&json!({ "type": "confirm", "message": "Start a new game?" }));
+        assert_eq!(r, json!({ "accept": true }));
+        assert_eq!(n, "[dialog] confirm \"Start a new game?\": teacode answered OK");
+        let (r, n) = dialog_reply(&json!({ "type": "prompt", "message": "Name?", "defaultPrompt": "Ann" }));
+        assert_eq!(r, json!({ "accept": true, "promptText": "Ann" }));
+        assert_eq!(n, "[dialog] prompt \"Name?\": teacode answered \"Ann\"");
+        let (_, n) = dialog_reply(&json!({ "type": "alert", "message": "" }));
+        assert_eq!(n, "[dialog] alert: teacode closed it");
+        let (r, _) = dialog_reply(&json!({ "type": "beforeunload", "message": "" }));
+        assert_eq!(r, json!({ "accept": true }));
+        let notes = vec!["[dialog] alert: teacode closed it".to_string()];
+        assert_eq!(with_dialog_notes(Ok("=> 1".into()), &notes), Ok("=> 1\n[dialog] alert: teacode closed it".into()));
+        assert_eq!(with_dialog_notes(Err("x".into()), &[]), Err("x".into()));
     }
 
     #[test]

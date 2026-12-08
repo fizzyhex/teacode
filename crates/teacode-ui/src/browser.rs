@@ -168,6 +168,13 @@ pub struct BrowserPane {
     /// visibility: a hidden tab is shown off screen to render a frame, and the
     /// frames painted meanwhile mustn't hide it again.
     pub captures: u32,
+    /// Until when the tab keeps running while it isn't on screen: an agent
+    /// used it lately (see `TeaCodeApp::keep_agent_tab_live`).
+    pub live_until: Option<std::time::Instant>,
+    /// Re-renders when `live_until` passes, so the tab is hidden then.
+    pub live_timer: Option<gpui::Task<()>>,
+    /// Shown off screen by `run_offscreen` (not on screen, still rendering).
+    pub offscreen_live: std::cell::Cell<bool>,
     /// The agent cursor and held buttons, for real (DevTools) input.
     pub pointer: std::rc::Rc<std::cell::Cell<crate::browser_input::AgentPointer>>,
     /// Focus handling and snapshot refs for the agent's commands (browser_agent.rs).
@@ -230,9 +237,40 @@ impl BrowserPane {
     }
 
     pub fn set_visible(&self, visible: bool, cx: &mut gpui::App) {
+        self.offscreen_live.set(false);
         self.webview.update(cx, |wv, _| {
             let _ = wv.set_visible(visible);
         });
+    }
+
+    /// Whether an agent used this tab lately, so it keeps running off screen.
+    pub fn is_live(&self, now: std::time::Instant) -> bool {
+        self.live_until.is_some_and(|t| now < t)
+    }
+
+    /// Keep a tab that isn't on screen rendering, as a shown one does: shown,
+    /// but placed outside the window (see `park_offscreen`), where the user
+    /// can't see it and it takes no input. A hidden WebView2 runs no
+    /// animation frames, so a page drawn in them (most games) would freeze.
+    pub fn run_offscreen(&self, size: (u32, u32), cx: &mut gpui::App) {
+        let on_screen = self.webview.read(cx).visible();
+        if self.offscreen_live.get() && !on_screen && native_visible(self.webview.read(cx).raw()) {
+            return;
+        }
+        let ((x, y), (w, h)) = offscreen_bounds(size.0 as i32, size.1 as i32);
+        let rect = wry::Rect {
+            position: wry::dpi::LogicalPosition::new(x, y).into(),
+            size: wry::dpi::LogicalSize::new(w, h).into(),
+        };
+        self.webview.update(cx, |wv, _| {
+            if wv.visible() {
+                // Leaving the screen: give keyboard focus back to the window.
+                let _ = wv.set_visible(false);
+            }
+            let _ = wv.set_bounds(rect);
+            let _ = wv.raw().set_visible(true);
+        });
+        self.offscreen_live.set(true);
     }
 
     /// Give a webview that isn't laid out on screen a real page size, off to
@@ -345,6 +383,13 @@ pub fn normalize_url(raw: &str) -> String {
     format!("https://duckduckgo.com/?q={}", encoded)
 }
 
+/// The browser arguments of teacode's one WebView2 environment (every tab
+/// must pass the same). Wry's defaults (the first two), and: a teacode window
+/// that other windows cover isn't treated as hidden, so an agent's tab keeps
+/// running its page (animation frames, timers) while the user works elsewhere.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const WEBVIEW2_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion --autoplay-policy=no-user-gesture-required --disable-backgrounding-occluded-windows";
+
 fn prepare_browser_webview(
     initial_url: &str,
     ephemeral: bool,
@@ -368,7 +413,9 @@ fn prepare_browser_webview(
         use wry::WebViewBuilderExtWindows as _;
         // Every webview in the app shares one WebView2 environment, and all of
         // them must agree on this option, ephemeral tabs included.
-        builder = builder.with_browser_extensions_enabled(true);
+        builder = builder
+            .with_browser_extensions_enabled(true)
+            .with_additional_browser_args(WEBVIEW2_BROWSER_ARGS);
     }
     let mut builder = builder
         .with_devtools(true)
@@ -507,6 +554,9 @@ fn finish_browser_pane<T: 'static>(
         picker_active: false,
         agent_active: false,
         captures: 0,
+        live_until: None,
+        live_timer: None,
+        offscreen_live: Default::default(),
         pointer: Default::default(),
         agent: Default::default(),
         viewport,
@@ -763,6 +813,19 @@ impl Drop for OffscreenShow<'_> {
         let _ = self.webview.set_visible(false);
         let _ = self.webview.set_bounds(self.bounds);
     }
+}
+
+/// Whether WebView2 itself shows the webview (it renders and runs its page).
+#[cfg(target_os = "windows")]
+fn native_visible(webview: &wry::WebView) -> bool {
+    use wry::WebViewExtWindows as _;
+    let mut visible = Default::default();
+    unsafe { webview.controller().IsVisible(&mut visible) }.is_ok() && visible.as_bool()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn native_visible(_webview: &wry::WebView) -> bool {
+    true
 }
 
 /// Where a `width` x `height` webview goes to render unseen: the same size
