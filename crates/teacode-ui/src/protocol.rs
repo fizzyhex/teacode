@@ -731,13 +731,14 @@ pub struct BrowserTabInfo {
     pub session_id: String,
     pub title: String,
     pub url: String,
-    #[serde(default)]
+    // Absent, never `null`: the daemon validates these as optional numbers/booleans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ephemeral: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<bool>,
     pub created_at: String,
 }
@@ -1838,6 +1839,30 @@ pub struct GitStatus {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn browser_tab_info_leaves_out_absent_fields() {
+        // The daemon rejects `null` for these, and with it the whole `browser.opened`.
+        let info = BrowserTabInfo {
+            id: "b-0001".into(),
+            tab_id: "s1:browser:b-0001".into(),
+            session_id: "s1".into(),
+            title: "Page".into(),
+            url: "about:blank".into(),
+            width: None,
+            height: None,
+            ephemeral: Some(false),
+            paused: None,
+            created_at: "2026-12-08T00:00:00Z".into(),
+        };
+        let v = serde_json::to_value(&info).unwrap();
+        for key in ["width", "height", "paused"] {
+            assert!(v.get(key).is_none(), "{key} should be left out");
+        }
+        assert_eq!(v["ephemeral"], json!(false));
+        let back: BrowserTabInfo = serde_json::from_value(v).unwrap();
+        assert_eq!(back.width, None);
+    }
 
     #[test]
     fn deserializes_session_deleted() {

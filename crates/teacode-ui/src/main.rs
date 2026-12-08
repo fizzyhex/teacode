@@ -212,6 +212,7 @@ fn open_main_window(cx: &mut App) -> Option<WindowHandle<TeaCodeApp>> {
         )
         .map_err(|err| eprintln!("failed to open teacode window: {err}"))
         .ok()?;
+    let _ = window.update(cx, |app, w, _| app.set_window_handle(w.window_handle()));
     #[cfg(target_os = "windows")]
     let hwnd = window.update(cx, |_, w, _| win32_window::hwnd(w).map(|h| h.0 as isize)).ok().flatten();
     #[cfg(not(target_os = "windows"))]

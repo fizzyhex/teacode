@@ -86,6 +86,7 @@ macro_rules! details_mut {
 
 mod agent_commands;
 mod asks;
+mod command_replies;
 mod commands;
 mod context_ring;
 mod device_pills;
@@ -964,6 +965,9 @@ pub struct TeaCodeApp {
     browsers: Vec<BrowserPane>,
     next_browser_number: usize,
     pending_browser_commands: Vec<PendingBrowserCommand>,
+    /// This app's window, so agents' browser commands run without waiting for a
+    /// frame (a minimized or tray-hidden window paints none).
+    window_handle: Option<gpui::AnyWindowHandle>,
     pending_browser_ipc: HashMap<String, PendingBrowserIpcWaiter>,
     pending_page_loads: HashMap<String, Vec<String>>,
     running_codeblocks: HashMap<String, CodeBlockRun>,
@@ -1366,6 +1370,7 @@ impl TeaCodeApp {
             browsers: Vec::new(),
             next_browser_number: 1,
             pending_browser_commands: Vec::new(),
+            window_handle: None,
             pending_browser_ipc: HashMap::new(),
             pending_page_loads: HashMap::new(),
             running_codeblocks: HashMap::new(),
@@ -1473,6 +1478,24 @@ impl TeaCodeApp {
         }
     }
 
+    /// The window this app renders in (set once it's open).
+    pub fn set_window_handle(&mut self, handle: gpui::AnyWindowHandle) {
+        self.window_handle = Some(handle);
+    }
+
+    /// Run queued browser commands now, not at the next frame: a minimized or
+    /// tray-hidden window paints none, and the agent would wait out the timeout.
+    fn run_browser_commands_now(this: &gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp) {
+        let Ok(Some(handle)) = this.update(cx, |app, _| {
+            (!app.pending_browser_commands.is_empty()).then_some(app.window_handle).flatten()
+        }) else {
+            return;
+        };
+        let _ = cx.update_window(handle, |_, window, cx| {
+            let _ = this.update(cx, |app, cx| app.process_pending_browser_commands(window, cx));
+        });
+    }
+
     async fn drain_inbox_loop(
         this: gpui::WeakEntity<Self>,
         rx: mpsc::Receiver<RpcInbox>,
@@ -1498,7 +1521,9 @@ impl TeaCodeApp {
             });
             if updated.is_err() {
                 break;
-            } else if last_turn_tick.elapsed() >= Duration::from_secs(1) {
+            }
+            Self::run_browser_commands_now(&this, cx);
+            if last_turn_tick.elapsed() >= Duration::from_secs(1) {
                 last_turn_tick = Instant::now();
                 let updated = this.update(cx, |app, cx| {
                     app.tick_docs(cx);
@@ -4905,12 +4930,7 @@ impl TeaCodeApp {
         self.client.call(
             "browser.commandResult",
             "browser.commandResult",
-            json!({
-                "requestId": request_id,
-                "ok": ok,
-                "result": result,
-                "error": error,
-            }),
+            command_replies::command_result_params(request_id, ok, result, error),
         );
     }
 
@@ -4944,6 +4964,9 @@ impl TeaCodeApp {
             || self.cwd_picker.is_some()
             || self.git_picker.is_some();
         for b in &self.browsers {
+            if b.captures > 0 {
+                continue;
+            }
             // Webviews are native windows painted over ours: hide them while a tab
             // is dragged so the drop blueprint can be seen.
             let on_screen = self
@@ -5329,6 +5352,7 @@ impl TeaCodeApp {
                     if grid {
                         self.browsers[idx].set_grid_overlay(true, cx);
                     }
+                    self.browsers[idx].captures += 1;
 
                     if !is_video {
                         let req_id = cmd.request_id.clone();
@@ -5337,6 +5361,7 @@ impl TeaCodeApp {
                             // message pump cannot re-entrantly collide with App's RefCell.
                             let res = capture_webview_png(wv_handle.raw(), &out_path);
                             let _ = this.update(cx, |app, cx| {
+                                app.end_browser_capture(&bid_for_grid, cx);
                                 if grid {
                                     if let Some(b) = app.browsers.iter().find(|b| b.id == bid_for_grid) {
                                         b.set_grid_overlay(false, cx);
@@ -5377,11 +5402,17 @@ impl TeaCodeApp {
                         let req_id = cmd.request_id.clone();
                         cx.spawn(async move |this, cx| {
                             let mut frame_paths = Vec::with_capacity(total_frames);
+                            let mut first_error = None;
                             for i in 0..total_frames {
                                 let frame_path = frames_dir.join(format!("frame-{:04}.png", i));
-                                let ok = capture_webview_png(wv_handle.raw(), &frame_path).is_ok();
-                                if ok {
-                                    frame_paths.push(frame_path);
+                                match capture_webview_png(wv_handle.raw(), &frame_path) {
+                                    Ok(_) => frame_paths.push(frame_path),
+                                    // The first frame failing (a minimized window) fails them all: stop now.
+                                    Err(e) if frame_paths.is_empty() => {
+                                        first_error = Some(e);
+                                        break;
+                                    }
+                                    Err(_) => {}
                                 }
                                 if i + 1 < total_frames {
                                     cx.background_executor()
@@ -5389,14 +5420,18 @@ impl TeaCodeApp {
                                         .await;
                                 }
                             }
-                            if grid {
-                                let _ = this.update(cx, |app, cx| {
+                            let _ = this.update(cx, |app, cx| {
+                                app.end_browser_capture(&bid_for_grid, cx);
+                                if grid {
                                     if let Some(b) = app.browsers.iter().find(|b| b.id == bid_for_grid) {
                                         b.set_grid_overlay(false, cx);
                                     }
-                                });
-                            }
-                            let encoded = encode_frames_to_video(&frame_paths, fps, &out_path);
+                                }
+                            });
+                            let encoded = match first_error {
+                                Some(e) => Err(e),
+                                None => encode_frames_to_video(&frame_paths, fps, &out_path),
+                            };
                             let _ = std::fs::remove_dir_all(&frames_dir);
                             let _ = this.update(cx, |app, _| match encoded {
                                 Ok((final_path, mime)) => {
@@ -5429,6 +5464,14 @@ impl TeaCodeApp {
                 }
             }
         }
+    }
+
+    /// A capture finished: the tab's visibility follows the layout again.
+    fn end_browser_capture(&mut self, browser_id: &str, cx: &mut Context<Self>) {
+        if let Some(b) = self.browsers.iter_mut().find(|b| b.id == browser_id) {
+            b.captures = b.captures.saturating_sub(1);
+        }
+        cx.notify();
     }
 
     fn drain_browser_ipc(&mut self, cx: &mut Context<Self>) -> bool {
@@ -5758,12 +5801,7 @@ impl TeaCodeApp {
             client.call(
                 "tab.commandResult",
                 "tab.commandResult",
-                json!({
-                    "requestId": request_id,
-                    "ok": ok,
-                    "result": result,
-                    "error": error,
-                }),
+                command_replies::command_result_params(&request_id, ok, result, error),
             );
         };
 
