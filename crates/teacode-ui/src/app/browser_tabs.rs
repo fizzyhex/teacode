@@ -5,6 +5,19 @@ use super::*;
 /// The page size of an agent's tab when no browser tab has been laid out yet.
 const AGENT_TAB_SIZE: (u32, u32) = (1280, 800);
 
+/// How long a tab keeps running off screen after an agent's last command to
+/// it. A hidden WebView2 runs no animation frames and throttles its timers,
+/// so a page that draws in `requestAnimationFrame` (most games, many apps)
+/// would sit frozen between the agent's commands, or never start after a
+/// reload. Running costs what a shown tab costs, so it ends a while after the
+/// agent stops; the next command starts it again.
+const AGENT_LIVE_FOR: Duration = Duration::from_secs(180);
+
+/// Commands that act on an existing tab's page (not `new`, `logs`).
+fn acts_on_page(action: &str) -> bool {
+    matches!(action, "page" | "exec" | "move" | "input" | "snapshot" | "capture" | "resize")
+}
+
 impl TeaCodeApp {
     /// The page size (logical px) for an agent tab that isn't on screen: the
     /// size a browser tab last had in this window, else 1280x800.
@@ -16,6 +29,39 @@ impl TeaCodeApp {
             .find(|s| f32::from(s.width) >= 240.0 && f32::from(s.height) >= 240.0)
             .map(|s| (f32::from(s.width).round() as u32, f32::from(s.height).round() as u32))
             .unwrap_or(AGENT_TAB_SIZE)
+    }
+
+    /// An agent sent `action` (from the daemon: `request_id` isn't empty) to
+    /// a tab: keep that tab running off screen for a while.
+    pub(super) fn note_agent_browser_command(
+        &mut self,
+        request_id: &str,
+        session_id: &str,
+        tab_id: Option<&str>,
+        action: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if request_id.is_empty() || !acts_on_page(action) {
+            return;
+        }
+        if let Some(idx) = self.resolve_browser_index(session_id, tab_id) {
+            if !self.browsers[idx].paused {
+                self.keep_agent_tab_live(idx, cx);
+            }
+        }
+    }
+
+    /// Keep tab `idx` running while it isn't on screen, for `AGENT_LIVE_FOR`
+    /// from now (`sync_browser_visibility` shows it off screen meanwhile).
+    pub(super) fn keep_agent_tab_live(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let b = &mut self.browsers[idx];
+        b.live_until = Some(Instant::now() + AGENT_LIVE_FOR);
+        // Replacing the task cancels the previous one.
+        b.live_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(AGENT_LIVE_FOR + Duration::from_millis(250)).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }));
+        cx.notify();
     }
 
     /// Size a tab that isn't painted (a new one, or a hidden one resized) so
@@ -280,7 +326,18 @@ pub(super) fn capture_out_path(params: &serde_json::Value) -> Result<PathBuf, St
 
 #[cfg(test)]
 mod tests {
-    use super::capture_out_path;
+    use super::{acts_on_page, capture_out_path, AGENT_LIVE_FOR};
+
+    #[test]
+    fn only_page_commands_keep_a_tab_live_and_for_minutes() {
+        for a in ["page", "exec", "move", "input", "snapshot", "capture", "resize"] {
+            assert!(acts_on_page(a), "{a}");
+        }
+        for a in ["new", "logs", ""] {
+            assert!(!acts_on_page(a), "{a}");
+        }
+        assert!(AGENT_LIVE_FOR.as_secs() >= 60 && AGENT_LIVE_FOR.as_secs() <= 600);
+    }
     use serde_json::json;
 
     #[test]

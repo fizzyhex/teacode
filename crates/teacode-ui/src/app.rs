@@ -4964,16 +4964,22 @@ impl TeaCodeApp {
             || self.picker.is_some()
             || self.cwd_picker.is_some()
             || self.git_picker.is_some();
+        let now = Instant::now();
         for b in &self.browsers {
-            if b.captures > 0 {
-                continue;
-            }
             // Webviews are native windows painted over ours: hide them while a tab
             // is dragged so the drop blueprint can be seen.
             let on_screen = self
                 .current_tiling()
                 .is_some_and(|t| t.layout.contains(&ActiveTab::Browser(b.id.clone())));
             let should_show = !modal_open && !cx.has_active_drag() && on_screen;
+            if !should_show && b.is_live(now) {
+                // An agent's tab keeps running off screen (browser_tabs.rs).
+                b.run_offscreen(b.viewport.unwrap_or_else(|| self.agent_tab_size(cx)), cx);
+                continue;
+            }
+            if b.captures > 0 {
+                continue;
+            }
             b.set_visible(should_show, cx);
         }
     }
@@ -5022,6 +5028,9 @@ impl TeaCodeApp {
         let res_title = pane.title.clone();
         self.browsers.push(pane);
         self.park_browser(self.browsers.len() - 1, cx);
+        if !request_id.is_empty() {
+            self.keep_agent_tab_live(self.browsers.len() - 1, cx);
+        }
         if focus {
             self.active_tab = Some(ActiveTab::Browser(bid.clone()));
         }
@@ -5056,6 +5065,7 @@ impl TeaCodeApp {
         }
         let cmds = std::mem::take(&mut self.pending_browser_commands);
         for cmd in cmds {
+            self.note_agent_browser_command(&cmd.request_id, &cmd.session_id, cmd.tab_id.as_deref(), &cmd.action, cx);
             match cmd.action.as_str() {
                 "new" => {
                     let bid = format!("b-{:04}", self.next_browser_number);
