@@ -394,7 +394,7 @@ Control native interactive Browser tabs (all subcommands accept \`-t|--tab <tab_
   new [url|file] [--title <title>] [--width <px>] [--height <px>] [--ephemeral] [--focus]
       Create a new Browser tab and print its Tab ID.
   page [url] [--back] [--forward] [--reload] [-t <tab_id>]
-      Navigate to a URL (or history action) and wait for load. Returns title, URL, viewport size, and error count, plus a warning when an overlay (e.g. a cookie dialog) covers the page.
+      Navigate to a URL (or history action) and wait for load. Returns title, URL, viewport size, and error count.
   exec [code] [-t <tab_id>]
       Execute JavaScript on the page (reads stdin if code omitted). Captures both the return value (supports async/Promise) and any console output directly in the tool result.
   move <x> <y> [-t <tab_id>] | move --selector <css> [-t <tab_id>]
