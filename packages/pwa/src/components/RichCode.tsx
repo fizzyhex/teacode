@@ -1,11 +1,12 @@
-// Code that outgrows plain text: Tree-sitter colours (lib/highlight.ts) and
-// mermaid diagrams (lib/mermaid.ts), both loaded on first use.
+// Code that outgrows plain text: Tree-sitter colours (lib/highlight.ts), mermaid
+// diagrams (lib/mermaid.ts) and SVG images (lib/svgBlock.ts).
 
-import { useEffect, useLayoutEffect, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useMemo, useState } from "preact/hooks";
 import { MAX_ZOOM, MIN_ZOOM, percent } from "../lib/diagramZoom.ts";
 import { canUpgrade, escapeHtml, highlightToHtml, sniffOutputLang, upgradeHighlight } from "../lib/highlight.ts";
 import { peekMermaid, renderMermaid, type MermaidSvg } from "../lib/mermaid.ts";
-import { DiagramFrame, useDiagramView } from "./DiagramFrame.tsx";
+import { prepareSvg } from "../lib/svgBlock.ts";
+import { DiagramFrame, useDiagramView, type DiagramView } from "./DiagramFrame.tsx";
 import { Icon } from "./Icon.tsx";
 
 /** Recolours rendered code blocks (`<code data-hl>`) once their Tree-sitter grammar loads. */
@@ -53,6 +54,78 @@ export function OutputText({ command, output }: { command?: string; output: stri
   return <pre class="tool-pre tc-code" dangerouslySetInnerHTML={{ __html: html }} />;
 }
 
+/**
+ * The header of a block drawn from its source (mermaid, SVG): its label, the zoom controls while
+ * the picture shows, the picture | source toggle, and copy.
+ */
+function DiagramHead({
+  label,
+  viewLabel,
+  zoom,
+  showPicture,
+  canToggle,
+  source,
+  setSource,
+}: {
+  label: string;
+  /** What the picture tab is called. */
+  viewLabel: string;
+  zoom: DiagramView;
+  showPicture: boolean;
+  canToggle: boolean;
+  source: boolean;
+  setSource(on: boolean): void;
+}) {
+  const atMin = zoom.view.zoom <= MIN_ZOOM + 1e-6;
+  const atMax = zoom.view.zoom >= MAX_ZOOM - 1e-6;
+  return (
+    <div class="md-code-head md-mermaid-head">
+      <span class="md-code-lang">{label}</span>
+      <span class="md-code-actions">
+        {showPicture && (
+          <span class="md-zoom" role="group" aria-label="Zoom">
+            <button type="button" class="md-code-copy md-zoom-btn" aria-label="Zoom out" disabled={atMin} onClick={zoom.zoomOut}>
+              <Icon name="minus" class="icon-xs" />
+            </button>
+            <button type="button" class="md-zoom-read" aria-label="Reset zoom to fit" title="Reset to fit" onClick={zoom.fit}>
+              {percent(zoom.view.zoom)}%
+            </button>
+            <button type="button" class="md-code-copy md-zoom-btn" aria-label="Zoom in" disabled={atMax} onClick={zoom.zoomIn}>
+              <Icon name="plus" class="icon-xs" />
+            </button>
+            <button type="button" class="md-code-copy md-zoom-btn" aria-label="Fit to width" title="Fit" onClick={zoom.fit}>
+              <Icon name="arrows-in-simple" class="icon-xs" />
+            </button>
+          </span>
+        )}
+        {canToggle && (
+          <span class="md-code-seg" role="group" aria-label="View">
+            <button
+              type="button"
+              class={!source ? "md-code-seg-btn is-active" : "md-code-seg-btn"}
+              aria-pressed={!source}
+              onClick={() => setSource(false)}
+            >
+              {viewLabel}
+            </button>
+            <button
+              type="button"
+              class={source ? "md-code-seg-btn is-active" : "md-code-seg-btn"}
+              aria-pressed={source}
+              onClick={() => setSource(true)}
+            >
+              Source
+            </button>
+          </span>
+        )}
+        <button type="button" class="md-code-copy" data-tc-copy aria-label="Copy code">
+          <Icon name="copy" class="icon-xs" />
+        </button>
+      </span>
+    </div>
+  );
+}
+
 type Drawn = MermaidSvg | "failed" | null;
 
 /**
@@ -95,54 +168,17 @@ export function MermaidBlock({ code, slot }: { code: string; slot: string }) {
 
   const showDiagram = !!ok && !source;
   const zoom = useDiagramView(slot, ok, showDiagram && !!url);
-  const atMin = zoom.view.zoom <= MIN_ZOOM + 1e-6;
-  const atMax = zoom.view.zoom >= MAX_ZOOM - 1e-6;
   return (
     <>
-      <div class="md-code-head md-mermaid-head">
-        <span class="md-code-lang">mermaid</span>
-        <span class="md-code-actions">
-          {showDiagram && (
-            <span class="md-zoom" role="group" aria-label="Zoom">
-              <button type="button" class="md-code-copy md-zoom-btn" aria-label="Zoom out" disabled={atMin} onClick={zoom.zoomOut}>
-                <Icon name="minus" class="icon-xs" />
-              </button>
-              <button type="button" class="md-zoom-read" aria-label="Reset zoom to fit" title="Reset to fit" onClick={zoom.fit}>
-                {percent(zoom.view.zoom)}%
-              </button>
-              <button type="button" class="md-code-copy md-zoom-btn" aria-label="Zoom in" disabled={atMax} onClick={zoom.zoomIn}>
-                <Icon name="plus" class="icon-xs" />
-              </button>
-              <button type="button" class="md-code-copy md-zoom-btn" aria-label="Fit to width" title="Fit" onClick={zoom.fit}>
-                <Icon name="arrows-in-simple" class="icon-xs" />
-              </button>
-            </span>
-          )}
-          {ok && (
-            <span class="md-code-seg" role="group" aria-label="View">
-              <button
-                type="button"
-                class={!source ? "md-code-seg-btn is-active" : "md-code-seg-btn"}
-                aria-pressed={!source}
-                onClick={() => setSource(false)}
-              >
-                Diagram
-              </button>
-              <button
-                type="button"
-                class={source ? "md-code-seg-btn is-active" : "md-code-seg-btn"}
-                aria-pressed={source}
-                onClick={() => setSource(true)}
-              >
-                Source
-              </button>
-            </span>
-          )}
-          <button type="button" class="md-code-copy" data-tc-copy aria-label="Copy code">
-            <Icon name="copy" class="icon-xs" />
-          </button>
-        </span>
-      </div>
+      <DiagramHead
+        label="mermaid"
+        viewLabel="Diagram"
+        zoom={zoom}
+        showPicture={showDiagram}
+        canToggle={!!ok}
+        source={source}
+        setSource={setSource}
+      />
       {ok && url && showDiagram && <DiagramFrame state={zoom} url={url} width={ok.width} height={ok.height} />}
       {/* Kept (hidden) under the diagram so Copy copies the source. */}
       <pre hidden={showDiagram}>
@@ -152,6 +188,62 @@ export function MermaidBlock({ code, slot }: { code: string; slot: string }) {
         <div class="md-mermaid-note">
           <Icon name="warning" class="icon-xs" />
           Couldn't draw this diagram
+        </div>
+      )}
+    </>
+  );
+}
+
+/**
+ * A closed ```svg block (or an `xml` / `html` one holding an `<svg>`): the picture, with its
+ * highlighted source a tap away (or shown, when it can't be drawn). The SVG is only ever an
+ * `<img>` of a blob, so nothing in it can run, fetch or restyle the page. `slot` names the block
+ * for its zoom, which outlives re-mounts.
+ */
+export function SvgBlock({ code, lang, slot }: { code: string; lang: string; slot: string }) {
+  const prepared = useMemo(() => prepareSvg(code), [code]);
+  const [source, setSource] = useState(false);
+  // The browser has the last word: an image it can't decode is source too.
+  const [broken, setBroken] = useState(false);
+  useEffect(() => setBroken(false), [code]);
+  const ok = prepared && !broken ? prepared : null;
+
+  const [url, setUrl] = useState<string | null>(null);
+  useLayoutEffect(() => {
+    if (!ok) {
+      setUrl(null);
+      return;
+    }
+    const u = URL.createObjectURL(new Blob([ok.svg], { type: "image/svg+xml" }));
+    setUrl(u);
+    return () => URL.revokeObjectURL(u);
+  }, [ok]);
+
+  const showPicture = !!ok && !source;
+  const zoom = useDiagramView(slot, ok, showPicture && !!url);
+  const html = useHighlightedHtml("html", code);
+  return (
+    <>
+      <DiagramHead
+        label={lang}
+        viewLabel="Image"
+        zoom={zoom}
+        showPicture={showPicture}
+        canToggle={!!ok}
+        source={source}
+        setSource={setSource}
+      />
+      {ok && url && showPicture && (
+        <DiagramFrame state={zoom} url={url} width={ok.width} height={ok.height} alt="SVG image" class="md-svg-view" onBroken={() => setBroken(true)} />
+      )}
+      {/* Kept (hidden) under the picture so Copy copies the source. */}
+      <pre hidden={showPicture}>
+        <code dangerouslySetInnerHTML={{ __html: html }} />
+      </pre>
+      {!ok && (
+        <div class="md-mermaid-note">
+          <Icon name="warning" class="icon-xs" />
+          Couldn't draw this image
         </div>
       )}
     </>

@@ -139,6 +139,9 @@ pub enum MdBlock {
     CodeBlock { lang: String, code: String },
     /// A ```mermaid fence: drawn as a diagram (see crate::mermaid).
     Mermaid { code: String },
+    /// A closed ```svg fence (or an ```xml / ```html one holding an `<svg>`): drawn as an
+    /// image with its source a tab away (see crate::svg_block). `lang` is the fence's label.
+    SvgFence { lang: String, code: String },
     Visual { spec: String },
     Image { alt: String, src: String },
     Svg { code: String },
@@ -214,7 +217,14 @@ fn collect_blocks(node: Node, src: &str, is_streaming: bool, out: &mut Vec<MdBlo
                 }
 
                 if delimiter_count < 2 && is_streaming {
-                    out.push(MdBlock::StreamingPending);
+                    // An SVG still being written shows its source as it comes; the picture waits for the fence to close.
+                    if crate::svg_block::is_svg_fence(&lang, &code) {
+                        out.push(MdBlock::CodeBlock { lang, code });
+                    } else {
+                        out.push(MdBlock::StreamingPending);
+                    }
+                } else if crate::svg_block::is_svg_fence(&lang, &code) {
+                    out.push(MdBlock::SvgFence { lang: crate::svg_block::fence_label(&lang), code });
                 } else if lang.eq_ignore_ascii_case("visual") || lang.eq_ignore_ascii_case("teacode-visual") {
                     out.push(MdBlock::Visual { spec: code });
                 } else if crate::mermaid::is_mermaid_fence(&lang) {
@@ -1093,6 +1103,36 @@ mod tests {
         );
         // Still streaming: not drawn until the fence closes.
         assert_eq!(parse_markdown("```mermaid\nflowchart LR\n  A -->", true), vec![MdBlock::StreamingPending]);
+    }
+
+    #[test]
+    fn svg_fences_become_images() {
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"/>";
+        let md = format!("```svg\n{svg}\n```\n\n```xml\n<?xml version=\"1.0\"?>\n{svg}\n```\n\n```html\n{svg}\n```\n\n```xml\n<a/>\n```\n\n```html\n<div>{svg}</div>\n```");
+        let blocks = parse_markdown(&md, false);
+        assert_eq!(
+            blocks,
+            vec![
+                MdBlock::SvgFence { lang: "svg".into(), code: svg.into() },
+                MdBlock::SvgFence { lang: "xml".into(), code: format!("<?xml version=\"1.0\"?>\n{svg}") },
+                MdBlock::SvgFence { lang: "html".into(), code: svg.into() },
+                MdBlock::CodeBlock { lang: "xml".into(), code: "<a/>".into() },
+                MdBlock::CodeBlock { lang: "html".into(), code: format!("<div>{svg}</div>") },
+            ]
+        );
+    }
+
+    #[test]
+    fn an_svg_still_streaming_shows_its_source_until_the_fence_closes() {
+        let open = "Here:\n\n```svg\n<svg viewBox=\"0 0 10 10\">\n  <circle r=\"3\"/>";
+        let blocks = parse_markdown(open, true);
+        assert_eq!(blocks.last(), Some(&MdBlock::CodeBlock { lang: "svg".into(), code: "<svg viewBox=\"0 0 10 10\">\n  <circle r=\"3\"/>".into() }));
+        // Once it closes, it is the picture.
+        let closed = format!("{open}\n</svg>\n```");
+        assert!(matches!(parse_markdown(&closed, true).last(), Some(MdBlock::SvgFence { .. })));
+        // An xml fence is only known as an svg once its first tag has arrived.
+        assert_eq!(parse_markdown("```xml\n<sv", true), vec![MdBlock::StreamingPending]);
+        assert!(matches!(parse_markdown("```xml\n<svg ", true).as_slice(), [MdBlock::CodeBlock { .. }]));
     }
 
     #[test]

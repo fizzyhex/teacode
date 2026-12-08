@@ -37,6 +37,7 @@ import {
 } from "./chips.ts";
 import { escapeHtml, highlightToHtml, isHighlighted } from "./highlight.ts";
 import { isMermaidFence } from "./mermaid.ts";
+import { fenceLabel, isSvgFence } from "./svgBlock.ts";
 
 const SAFE_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
 
@@ -363,6 +364,21 @@ function renderChip(special: SpecialLink, label: string, bold: boolean): string 
 }
 
 /**
+ * Marks each fence that has its closing line (`meta.closed`): markdown-it ends an open one at
+ * the end of the text, which for a reply still streaming is not the end of the block.
+ */
+function markClosedFences(state: StateCore): void {
+  const lines = state.src.split("\n");
+  for (const t of state.tokens) {
+    if (t.type !== "fence" || !t.map) continue;
+    const last = t.map[1] - 1;
+    const m = last > t.map[0] ? /^[\s>]*(`{3,}|~{3,})\s*$/.exec(lines[last] ?? "") : null;
+    const closed = !!m && m[1]![0] === t.markup[0] && m[1]!.length >= t.markup.length;
+    t.meta = { ...(t.meta as object | null), closed };
+  }
+}
+
+/**
  * `agentLinks` off is for what people type (a sent message): the reply, prompt and
  * script chips are the agent's to offer, so those link targets stay plain links or text.
  */
@@ -381,6 +397,7 @@ function createMarkdownRenderer(agentLinks = true): MarkdownIt {
   md.block.ruler.before("paragraph", "tc_svg", svgBlock, { alt: ["paragraph"] });
   if (agentLinks) md.inline.ruler.before("link", "tc_special_link", specialLink);
   md.core.ruler.push("tc_teacode", teacodeCore);
+  md.core.ruler.push("tc_fence_closed", markClosedFences);
 
   const rules = md.renderer.rules;
 
@@ -458,6 +475,11 @@ function createMarkdownRenderer(agentLinks = true): MarkdownIt {
         // Not finished, or not JSON: still just a visual.
       }
       return `<div class="md-visual">${icon("stack")}<span>${escapeHtml(kind ? `${kind[0]!.toUpperCase()}${kind.slice(1)} visual` : "Visual")}</span><span class="md-visual-hint">Shown on the desktop</span></div>\n`;
+    }
+    // An SVG is drawn once its fence has closed (while it streams, it is its source), by
+    // MessageBody (lib/svgBlock.ts), which falls back to the source.
+    if ((token.meta as { closed?: boolean } | null)?.closed && isSvgFence(token.info, code)) {
+      return `<div class="md-code md-svg-block" data-tc-svg-block="${attr(code)}" data-lang="${attr(fenceLabel(token.info))}"></div>\n`;
     }
     // Drawn by MessageBody (lib/mermaid.ts), which falls back to the source.
     if (isMermaidFence(lang)) return `<div class="md-code md-mermaid" data-tc-mermaid="${attr(code)}"></div>\n`;

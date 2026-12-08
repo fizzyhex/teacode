@@ -35,7 +35,7 @@ import {
 import { deviceMenuFacts, deviceTip } from "../lib/devices.ts";
 import { hasTextSelection, useContextMenu, type MenuRequest } from "./ContextMenu.tsx";
 import { Icon, osIconName, type IconName } from "./Icon.tsx";
-import { MermaidBlock, upgradeCodeBlocks } from "./RichCode.tsx";
+import { MermaidBlock, SvgBlock, upgradeCodeBlocks } from "./RichCode.tsx";
 
 // ---------------------------------------------------------------------------
 // Shared actions
@@ -414,9 +414,11 @@ function MarkdownView({ sessionId, html, slot, section, slots, renderSlot, class
       mount(el, <InlineSvg code={el.dataset.tcSvg!} />);
     }
     let diagram = 0;
-    for (const el of root.querySelectorAll<HTMLElement>("[data-tc-mermaid]")) {
+    for (const el of root.querySelectorAll<HTMLElement>("[data-tc-mermaid],[data-tc-svg-block]")) {
       // Its zoom is kept by where it sits in the reply, so streaming (which re-draws the body) leaves it be.
-      mount(el, <MermaidBlock code={el.dataset.tcMermaid!} slot={`${slot}/${diagram++}`} />);
+      const at = `${slot}/${diagram++}`;
+      if (el.dataset.tcSvgBlock !== undefined) mount(el, <SvgBlock code={el.dataset.tcSvgBlock} lang={el.dataset.lang ?? "svg"} slot={at} />);
+      else mount(el, <MermaidBlock code={el.dataset.tcMermaid!} slot={at} />);
     }
     upgradeCodeBlocks(root, () => live);
     for (const el of root.querySelectorAll<HTMLElement>("[data-tc-color]")) {
@@ -513,7 +515,7 @@ function MarkdownView({ sessionId, html, slot, section, slots, renderSlot, class
         label: "Code",
         sessionId,
         selectRoot: pre ?? code,
-        entries: textMenu({ hasSelection, canQuote, copyWhat: "code", copyText: pre?.textContent ?? code.dataset.tcMermaid ?? "" }),
+        entries: textMenu({ hasSelection, canQuote, copyWhat: "code", copyText: pre?.textContent ?? code.dataset.tcMermaid ?? code.dataset.tcSvgBlock ?? "" }),
       };
     }
     // A sent message's own menu (copy the raw text, send now, edit) is the bubble's: see useUserMessageMenu.

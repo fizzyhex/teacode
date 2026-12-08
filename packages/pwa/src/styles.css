@@ -1259,7 +1259,7 @@ button:disabled {
 }
 
 /* A diagram widens its bubble to the most it may be. */
-.msg-user-card:has(.md-mermaid) {
+.msg-user-card:has(.md-mermaid, .md-svg-block) {
   width: min(88%, 560px);
 }
 
@@ -4468,6 +4468,15 @@ button.tc-chip:active {
     width var(--dur-fast) var(--ease-out),
     height var(--dur-fast) var(--ease-out),
     transform var(--dur-fast) var(--ease-out);
+}
+
+/* An SVG block: the picture on a faint checkerboard, so a transparent one shows on the dark page.
+   The squares are the picture's own background, so they sit exactly under it and zoom with it. */
+
+.md-svg-view img {
+  background:
+    conic-gradient(rgba(255, 255, 255, 0.045) 25%, transparent 0 50%, rgba(255, 255, 255, 0.045) 0 75%, transparent 0)
+    0 0 / 16px 16px;
 }
 
 /* The zoom controls sit beside the Source/Diagram toggle, as quiet as the copy button. */

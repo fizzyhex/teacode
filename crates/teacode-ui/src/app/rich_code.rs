@@ -1,11 +1,13 @@
 //! Code in the chat: highlighted code blocks (off the UI thread when big),
-//! ```mermaid diagrams, and highlighted command lines and output on tool cards.
+//! ```mermaid diagrams, ```svg images, and highlighted command lines and output on tool cards.
 //!
 //! Highlighting is Tree-sitter (crate::highlight); a block is coloured on the
 //! spot when it is small and its language is warmed up, and otherwise shows
 //! plain for the frame or two its colours take in the background.
 //! Diagrams render to SVG in the background (crate::mermaid), cached by their
 //! source, and fall back to their source as a code block when they can't be drawn.
+//! An ```svg block has the same frame, header and zoom around the picture usvg draws
+//! from its own code (crate::svg_block), with its highlighted source a tab away.
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -20,7 +22,8 @@ use crate::diagram_zoom::{
 };
 use crate::highlight::{canonical_lang, is_ready, sniff_output_lang, HighlightSpan};
 use crate::mermaid::{render_mermaid_svg, MermaidError};
-use crate::svg_anim::rasterize_svg_at;
+use crate::svg_anim::{rasterize_svg_at, rasterize_untrusted_svg_at};
+use crate::svg_block;
 
 /// Code up to this size is highlighted during render once its language is warm.
 const SYNC_HIGHLIGHT_BYTES: usize = 8 * 1024;
@@ -31,6 +34,14 @@ const SHARP_DEBOUNCE: Duration = Duration::from_millis(160);
 /// The frame's width until it has been measured (a first frame's guess).
 const DEFAULT_FRAME_WIDTH: f32 = 640.0;
 
+/// What a drawn block is: a mermaid diagram, or an SVG written out in a fence.
+#[derive(Clone, Copy)]
+enum Drawn<'a> {
+    Mermaid,
+    /// The fence's label (`svg`, `xml`, `html`).
+    Svg(&'a str),
+}
+
 /// A zoom change: by a factor, a step, back to fit, or the double-click toggle.
 #[derive(Clone, Copy)]
 enum ZoomTo {
@@ -40,13 +51,47 @@ enum ZoomTo {
     Toggle,
 }
 
-type Highlighted = Rc<(String, Vec<(Range<usize>, SpanStyle)>)>;
+/// Under a block that couldn't be drawn as an image: one quiet line.
+const SVG_NOTE: &str = "Couldn't draw this image";
+/// One square of the checkerboard behind an SVG, in logical pixels.
+const CHECKER_TILE: f32 = 8.0;
+
+/// A faint checkerboard over `bounds` (the picture's box), only where it is on screen: a
+/// zoomed-in picture is far bigger than its frame, and its hidden squares aren't painted.
+fn paint_checker(bounds: Bounds<Pixels>, window: &mut Window) {
+    let visible = bounds.intersect(&window.content_mask().bounds);
+    if visible.size.width <= px(0.0) || visible.size.height <= px(0.0) {
+        return;
+    }
+    let tile = CHECKER_TILE;
+    let (ox, oy) = (f32::from(bounds.left()), f32::from(bounds.top()));
+    let first = |from: Pixels, origin: f32| ((f32::from(from) - origin) / tile).floor().max(0.0) as i32;
+    let (c0, c1) = (first(visible.left(), ox), first(visible.right(), ox));
+    let (r0, r1) = (first(visible.top(), oy), first(visible.bottom(), oy));
+    let light = gpui::rgba(0xffffff0b);
+    for row in r0..=r1 {
+        for col in c0..=c1 {
+            if (row + col) % 2 == 0 {
+                continue;
+            }
+            let square = Bounds::new(gpui::point(px(ox + col as f32 * tile), px(oy + row as f32 * tile)), gpui::size(px(tile), px(tile)));
+            let square = square.intersect(&visible);
+            if square.size.width > px(0.0) && square.size.height > px(0.0) {
+                window.paint_quad(gpui::fill(square, light));
+            }
+        }
+    }
+}
+
+type Highlighted =Rc<(String, Vec<(Range<usize>, SpanStyle)>)>;
 
 pub(super) enum DiagramEntry {
     Loading,
     /// `svg` is kept to draw it again, sharper, when it is zoomed in past `base_px` (the longest side of `image`).
-    Ready { image: Arc<RenderImage>, width: f32, height: f32, svg: Arc<String>, base_px: u32 },
-    Failed(MermaidError),
+    /// `untrusted`: SVG someone wrote, drawn again without opening the files its hrefs name.
+    Ready { image: Arc<RenderImage>, width: f32, height: f32, svg: Arc<String>, base_px: u32, untrusted: bool },
+    /// Why it stays source: one short line.
+    Failed(String),
 }
 
 /// Rendering state for code and diagrams, kept on the app.
@@ -215,12 +260,25 @@ impl TeaCodeApp {
 
     /// A ```mermaid block: the diagram, or its source when asked or when it can't be drawn.
     pub(super) fn render_mermaid_block(&self, session_id: &str, key: String, group: u8, code: &str, cx: &mut Context<Self>) -> AnyElement {
-        let cache_key = hash_of(&["mermaid", code]);
+        self.render_drawn_block(session_id, key, group, Drawn::Mermaid, code, cx)
+    }
+
+    /// A closed ```svg fence (or an `xml` / `html` one holding an `<svg>`): the picture, or its source when asked or when it can't be drawn.
+    pub(super) fn render_svg_block(&self, session_id: &str, key: String, group: u8, lang: &str, code: &str, cx: &mut Context<Self>) -> AnyElement {
+        self.render_drawn_block(session_id, key, group, Drawn::Svg(lang), code, cx)
+    }
+
+    /// A block drawn from its source, in a frame with a Diagram/Image | Source toggle, copy and zoom.
+    fn render_drawn_block(&self, session_id: &str, key: String, group: u8, kind: Drawn<'_>, code: &str, cx: &mut Context<Self>) -> AnyElement {
+        let (cache_key, untrusted) = match kind {
+            Drawn::Mermaid => (hash_of(&["mermaid", code]), false),
+            Drawn::Svg(_) => (hash_of(&["svg", code]), true),
+        };
         let state = {
             let diagrams = self.code_render.diagrams.borrow();
             match diagrams.get(&cache_key) {
-                Some(DiagramEntry::Ready { image, width, height, svg, base_px }) => {
-                    Some(Ok((image.clone(), *width, *height, svg.clone(), *base_px)))
+                Some(DiagramEntry::Ready { image, width, height, svg, base_px, untrusted }) => {
+                    Some(Ok((image.clone(), *width, *height, svg.clone(), *base_px, *untrusted)))
                 }
                 Some(DiagramEntry::Failed(e)) => Some(Err(e.clone())),
                 Some(DiagramEntry::Loading) => None,
@@ -232,19 +290,30 @@ impl TeaCodeApp {
                         let entry = cx
                             .background_executor()
                             .spawn(async move {
-                                let svg = match render_mermaid_svg(&source) {
-                                    Ok(svg) => svg,
-                                    Err(e) => return DiagramEntry::Failed(e),
-                                };
-                                let Some((w, h)) = svg_size(&svg) else {
-                                    return DiagramEntry::Failed(MermaidError::Invalid("no size".into()));
+                                let (svg, w, h) = if untrusted {
+                                    let source = svg_block::with_namespaces(&source).into_owned();
+                                    let Some((w, h)) = svg_block::shown_size(&source) else {
+                                        return DiagramEntry::Failed(SVG_NOTE.into());
+                                    };
+                                    (source, w, h)
+                                } else {
+                                    let svg = match render_mermaid_svg(&source) {
+                                        Ok(svg) => svg,
+                                        Err(e) => return DiagramEntry::Failed(e.note()),
+                                    };
+                                    let Some((w, h)) = svg_size(&svg) else {
+                                        return DiagramEntry::Failed(MermaidError::Invalid("no size".into()).note());
+                                    };
+                                    (svg, w, h)
                                 };
                                 // Twice the natural size (crisp on HiDPI), within a sane cap. Zooming in
                                 // past that draws it again, larger (see `render_diagram_frame`).
                                 let target = (w.max(h) * 2.0).min(MAX_DIAGRAM_PX).max(1.0) as u32;
-                                match rasterize_svg_at(svg.as_bytes(), target) {
-                                    Some(image) => DiagramEntry::Ready { image, width: w, height: h, svg: Arc::new(svg), base_px: target },
-                                    None => DiagramEntry::Failed(MermaidError::Invalid("rasterise failed".into())),
+                                let drawn = if untrusted { rasterize_untrusted_svg_at(svg.as_bytes(), target) } else { rasterize_svg_at(svg.as_bytes(), target) };
+                                match drawn {
+                                    Some(image) => DiagramEntry::Ready { image, width: w, height: h, svg: Arc::new(svg), base_px: target, untrusted },
+                                    None if untrusted => DiagramEntry::Failed(SVG_NOTE.into()),
+                                    None => DiagramEntry::Failed(MermaidError::Invalid("rasterise failed".into()).note()),
                                 }
                             })
                             .await;
@@ -263,17 +332,21 @@ impl TeaCodeApp {
             }
         };
 
-        let (image, width, height, svg, base_px) = match state {
+        let (image, width, height, svg, base_px, untrusted) = match state {
             Some(Ok(ready)) => ready,
-            Some(Err(err)) => {
+            Some(Err(note)) => {
                 // Can't draw it: the source as a code block, and a quiet word why.
+                let label = match kind {
+                    Drawn::Mermaid => "mermaid",
+                    Drawn::Svg(lang) => lang,
+                };
                 return div()
                     .w_full()
                     .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
-                    .child(self.render_code_block(session_id, key, group, "mermaid", code, cx))
+                    .child(self.render_code_block(session_id, key, group, label, code, cx))
                     .child(
                         div()
                             .px(px(2.0))
@@ -283,7 +356,7 @@ impl TeaCodeApp {
                             .text_size(px(11.0))
                             .text_color(colors::TEXT_MUTED())
                             .child(icon(Icon::Warning, 11.0, colors::TEXT_MUTED()))
-                            .child(err.note()),
+                            .child(note),
                     )
                     .into_any_element();
             }
@@ -300,7 +373,10 @@ impl TeaCodeApp {
                     .justify_center()
                     .text_size(px(11.5))
                     .text_color(colors::TEXT_MUTED())
-                    .child("Drawing diagram…")
+                    .child(match kind {
+                        Drawn::Mermaid => "Drawing diagram…",
+                        Drawn::Svg(_) => "Drawing image…",
+                    })
                     .into_any_element();
             }
         };
@@ -350,7 +426,16 @@ impl TeaCodeApp {
             .flex()
             .items_center()
             .gap(px(2.0))
-            .child(seg(format!("mmd-diag-{key}"), "Diagram", !showing_source, false, key_diag))
+            .child(seg(
+                format!("mmd-diag-{key}"),
+                match kind {
+                    Drawn::Mermaid => "Diagram",
+                    Drawn::Svg(_) => "Image",
+                },
+                !showing_source,
+                false,
+                key_diag,
+            ))
             .child(seg(format!("mmd-src-btn-{key}"), "Source", showing_source, true, key_src));
         let zoom_controls = (!showing_source).then(|| self.render_zoom_controls(&key, layout, view, cx));
         let code_for_copy = code.to_string();
@@ -364,7 +449,12 @@ impl TeaCodeApp {
             .bg(colors::BG_SURFACE())
             .border_b_1()
             .border_color(colors::BORDER_SUBTLE())
-            .child(div().font_family(MONO_FONT).text_size(px(10.5)).text_color(colors::TEXT_MUTED()).child("mermaid"))
+            .child(
+                div().font_family(MONO_FONT).text_size(px(10.5)).text_color(colors::TEXT_MUTED()).child(match kind {
+                    Drawn::Mermaid => "mermaid".to_string(),
+                    Drawn::Svg(lang) => lang.to_string(),
+                }),
+            )
             .child(
                 div()
                     .flex()
@@ -376,12 +466,19 @@ impl TeaCodeApp {
                         icon_button(SharedString::from(format!("mmd-copy-{key}")), Icon::Copy, 13.0)
                             .tooltip(tooltip("Copy source", None))
                             .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                this.copy_with_toast(code_for_copy.clone(), "diagram source", cx);
+                                this.copy_with_toast(code_for_copy.clone(), if untrusted { "SVG source" } else { "diagram source" }, cx);
                             })),
                     ),
             );
         let body: AnyElement = if showing_source {
-            let st = SelectableText::new(&self.selection, key.clone(), group, code.replace('\r', ""));
+            // An SVG's source is coloured as the markup it is; a diagram's stays plain.
+            let st = match kind {
+                Drawn::Svg(lang) => {
+                    let hl = self.highlighted(lang, code, cx);
+                    SelectableText::new(&self.selection, key.clone(), group, hl.0.clone()).spans(hl.1.clone())
+                }
+                Drawn::Mermaid => SelectableText::new(&self.selection, key.clone(), group, code.replace('\r', "")),
+            };
             div()
                 .id(SharedString::from(format!("mmd-src-{key}")))
                 .w_full()
@@ -396,7 +493,7 @@ impl TeaCodeApp {
                 .child(div().flex().child(div().flex_none().child(st)))
                 .into_any_element()
         } else {
-            self.render_diagram_frame(&key, cache_key, image, svg, base_px, (width, height), layout, view, cx)
+            self.render_diagram_frame(&key, cache_key, image, svg, base_px, untrusted, (width, height), layout, view, cx)
         };
         div()
             .relative()
@@ -507,6 +604,7 @@ impl TeaCodeApp {
         image: Arc<RenderImage>,
         svg: Arc<String>,
         base_px: u32,
+        untrusted: bool,
         (width, height): (f32, f32),
         layout: Layout,
         view: View,
@@ -530,7 +628,16 @@ impl TeaCodeApp {
                         if !matches!(current, Ok(true)) {
                             return;
                         }
-                        let drawn = cx.background_executor().spawn(async move { rasterize_svg_at(svg.as_bytes(), want) }).await;
+                        let drawn = cx
+                            .background_executor()
+                            .spawn(async move {
+                                if untrusted {
+                                    rasterize_untrusted_svg_at(svg.as_bytes(), want)
+                                } else {
+                                    rasterize_svg_at(svg.as_bytes(), want)
+                                }
+                            })
+                            .await;
                         let _ = this.update(cx, |app, cx| {
                             if let Some(image) = drawn {
                                 let mut sharp = app.code_render.sharp.borrow_mut();
@@ -605,6 +712,8 @@ impl TeaCodeApp {
                     .top(px(top))
                     .w(px(shown_w))
                     .h(px(shown_h))
+                    // Behind a picture that may be transparent, so it shows on the dark page.
+                    .when(untrusted, |d| d.child(canvas(|_, _, _| {}, |bounds, _, window, _| paint_checker(bounds, window)).absolute().inset_0()))
                     .child(img(picture).size_full().object_fit(ObjectFit::Fill)),
             )
             .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _w, cx| {

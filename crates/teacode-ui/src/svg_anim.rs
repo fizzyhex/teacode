@@ -23,35 +23,53 @@ const MAX_FRAMES: usize = 72;
 const MAX_LOOP_SECS: f64 = 12.0;
 const SVG_SCALE_2X: f32 = 2.0;
 
-fn usvg_options() -> &'static usvg::Options<'static> {
-    static OPTIONS: LazyLock<usvg::Options<'static>> = LazyLock::new(|| {
-        static FONT_DB: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
-            let mut db = usvg::fontdb::Database::new();
-            db.load_system_fonts();
-            Arc::new(db)
-        });
-        let default_font_resolver = usvg::FontResolver::default_font_selector();
-        let select_font = Box::new(
-            move |font: &usvg::Font, db: &mut Arc<usvg::fontdb::Database>| {
-                if db.is_empty() {
-                    *db = FONT_DB.clone();
-                }
-                default_font_resolver(font, db)
-            },
-        );
-        usvg::Options {
-            font_resolver: usvg::FontResolver {
-                select_font,
-                select_fallback: usvg::FontResolver::default_fallback_selector(),
-            },
-            ..Default::default()
-        }
+fn build_options(sandboxed: bool) -> usvg::Options<'static> {
+    static FONT_DB: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
+        let mut db = usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        Arc::new(db)
     });
+    let default_font_resolver = usvg::FontResolver::default_font_selector();
+    let select_font = Box::new(
+        move |font: &usvg::Font, db: &mut Arc<usvg::fontdb::Database>| {
+            if db.is_empty() {
+                *db = FONT_DB.clone();
+            }
+            default_font_resolver(font, db)
+        },
+    );
+    let mut options = usvg::Options {
+        font_resolver: usvg::FontResolver {
+            select_font,
+            select_fallback: usvg::FontResolver::default_fallback_selector(),
+        },
+        ..Default::default()
+    };
+    if sandboxed {
+        // An `<image href>` naming a file or a URL is never opened: only embedded `data:` images are drawn.
+        options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    }
+    options
+}
+
+fn usvg_options() -> &'static usvg::Options<'static> {
+    static OPTIONS: LazyLock<usvg::Options<'static>> = LazyLock::new(|| build_options(false));
+    &OPTIONS
+}
+
+/// For SVG written by someone else (a code block in the chat). usvg runs no scripts and
+/// fetches nothing; this also stops it reading local files named by an `href`.
+fn sandboxed_options() -> &'static usvg::Options<'static> {
+    static OPTIONS: LazyLock<usvg::Options<'static>> = LazyLock::new(|| build_options(true));
     &OPTIONS
 }
 
 fn render_svg_pixmap(svg_bytes: &[u8], scale: f32) -> Option<Pixmap> {
-    let tree = usvg::Tree::from_data(svg_bytes, usvg_options()).ok()?;
+    render_svg_pixmap_with(svg_bytes, scale, usvg_options())
+}
+
+fn render_svg_pixmap_with(svg_bytes: &[u8], scale: f32, options: &usvg::Options) -> Option<Pixmap> {
+    let tree = usvg::Tree::from_data(svg_bytes, options).ok()?;
     let size = tree.size();
     let w = (size.width() * scale).round().max(1.0) as u32;
     let h = (size.height() * scale).round().max(1.0) as u32;
@@ -116,13 +134,30 @@ pub fn rasterize_svg_at_grey(svg_bytes: &[u8], target_px: u32) -> Option<Arc<Ren
     rasterize_at(svg_bytes, target_px, true)
 }
 
+/// The size usvg gives an untrusted SVG (its width and height, else its viewBox, else 100x100),
+/// or `None` when it doesn't parse or has no area: the same parse the picture is drawn from.
+pub fn sandboxed_svg_size(svg_bytes: &[u8]) -> Option<(f32, f32)> {
+    let tree = usvg::Tree::from_data(svg_bytes, sandboxed_options()).ok()?;
+    let (w, h) = (tree.size().width(), tree.size().height());
+    (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some((w, h))
+}
+
+/// [`rasterize_svg_at`] for an SVG that isn't ours (see [`sandboxed_options`]).
+pub fn rasterize_untrusted_svg_at(svg_bytes: &[u8], target_px: u32) -> Option<Arc<RenderImage>> {
+    rasterize_with(svg_bytes, target_px, false, sandboxed_options())
+}
+
 fn rasterize_at(svg_bytes: &[u8], target_px: u32, grey: bool) -> Option<Arc<RenderImage>> {
-    let tree = usvg::Tree::from_data(svg_bytes, usvg_options()).ok()?;
+    rasterize_with(svg_bytes, target_px, grey, usvg_options())
+}
+
+fn rasterize_with(svg_bytes: &[u8], target_px: u32, grey: bool, options: &usvg::Options) -> Option<Arc<RenderImage>> {
+    let tree = usvg::Tree::from_data(svg_bytes, options).ok()?;
     let longest = tree.size().width().max(tree.size().height());
     if longest <= 0.0 {
         return None;
     }
-    let pixmap = render_svg_pixmap(svg_bytes, target_px as f32 / longest)?;
+    let pixmap = render_svg_pixmap_with(svg_bytes, target_px as f32 / longest, options)?;
     let (w, h) = (pixmap.width(), pixmap.height());
     let mut bytes = pixmap.take();
     if grey {
@@ -652,6 +687,52 @@ fn push_xml_escaped(out: &mut String, s: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn base64(bytes: &[u8]) -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for c in bytes.chunks(3) {
+            let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+            for i in 0..4 {
+                if i <= c.len() {
+                    out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    /// The alpha at the middle of a drawing of `svg`.
+    fn centre_alpha(svg: &str, options: &usvg::Options) -> u8 {
+        let pm = render_svg_pixmap_with(svg.as_bytes(), 1.0, options).expect("draws");
+        pm.pixel(pm.width() / 2, pm.height() / 2).unwrap().alpha()
+    }
+
+    #[test]
+    fn untrusted_svg_draws_data_images_but_opens_no_file_or_url() {
+        let dir = std::env::temp_dir();
+        let file = dir.join("teacode-svg-sandbox-probe.png");
+        let png = image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255]));
+        png.save(&file).unwrap();
+        let mut encoded = Vec::new();
+        png.write_to(&mut std::io::Cursor::new(&mut encoded), image::ImageFormat::Png).unwrap();
+
+        let wrap = |href: &str| {
+            format!("<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"20\" height=\"20\"><image width=\"20\" height=\"20\" xlink:href=\"{href}\"/></svg>")
+        };
+        let by_path = wrap(&file.to_string_lossy().replace('\\', "/"));
+        let by_url = wrap("https://example.com/x.png");
+        let by_data = wrap(&format!("data:image/png;base64,{}", base64(&encoded)));
+
+        // The ordinary options would read the file; the sandboxed ones leave it be.
+        assert_eq!(centre_alpha(&by_path, usvg_options()), 255, "control: the file is readable");
+        assert_eq!(centre_alpha(&by_path, sandboxed_options()), 0);
+        assert_eq!(centre_alpha(&by_url, sandboxed_options()), 0);
+        assert_eq!(centre_alpha(&by_data, sandboxed_options()), 255, "an embedded image is drawn");
+        let _ = std::fs::remove_file(file);
+    }
 
     #[test]
     fn parses_smil_durations() {
