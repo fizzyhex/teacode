@@ -43,3 +43,38 @@ export function sectionByline(
     guessed: true,
   };
 }
+
+/** Two replies by the same model (or, without stored authors, the same agent), in the same conversation. */
+export function sameAuthor(a: ChatSection, b: ChatSection): boolean {
+  if (a.subagentId !== b.subagentId) return false;
+  if (a.author && b.author) return a.author.provider === b.author.provider && a.author.model === b.author.model;
+  return !a.author && !b.author && !!a.agentId && a.agentId === b.agentId;
+}
+
+type TranscriptUnit =
+  | { kind: "item"; item: { kind: string; data: unknown } }
+  | { kind: "folded"; open: boolean };
+
+/**
+ * Replies that follow one by the same author with nothing shown between
+ * them: they leave out the byline the first already gave. `units` are the
+ * transcript's rows in order; a closed fold shows nothing, so it is no break.
+ */
+export function continuingReplies(units: readonly TranscriptUnit[]): Set<string> {
+  const out = new Set<string>();
+  let prev: ChatSection | null = null;
+  for (const unit of units) {
+    if (unit.kind === "folded") {
+      if (unit.open) prev = null;
+      continue;
+    }
+    if (unit.item.kind !== "section") {
+      prev = null;
+      continue;
+    }
+    const section = unit.item.data as ChatSection;
+    if (prev && sameAuthor(prev, section) && !section.pinned) out.add(section.id);
+    prev = section;
+  }
+  return out;
+}

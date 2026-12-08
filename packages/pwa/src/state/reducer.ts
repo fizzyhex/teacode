@@ -194,6 +194,8 @@ export function applyDaemonEvent(state: SessionViewPatch, event: DaemonEvent): S
               displayPath: event.displayPath,
               content: event.delta,
               pinned: false,
+              // A streaming reply names its author like a landed one.
+              ...(event.author ? { agentId: event.author.agent, author: event.author } : {}),
               subagentId: event.subagentId,
               createdAt: now,
               updatedAt: now,

@@ -1567,10 +1567,6 @@ button:disabled {
 }
 
 /* Same tints as the desktop: amber while running, blue when sent to the background. */
-.tool-row-running {
-  border-color: rgba(251, 191, 36, 0.35);
-}
-
 .tool-row-backgrounded {
   border-color: rgba(96, 165, 250, 0.25);
 }

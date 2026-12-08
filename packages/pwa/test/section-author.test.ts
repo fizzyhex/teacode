@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { ChatSection, ModelInfo, UserMessage } from "../src/lib/protocol.ts";
-import { sectionByline } from "../src/lib/section-author.ts";
+import { continuingReplies, sectionByline } from "../src/lib/section-author.ts";
 
 const model = (over: Partial<ModelInfo>): ModelInfo => ({
   id: "m",
@@ -77,5 +77,34 @@ describe("sectionByline", () => {
 
   test("nothing to go on: no byline", () => {
     expect(sectionByline(section(), [], MODELS)).toBeNull();
+  });
+});
+
+describe("runs of replies", () => {
+  const byQwen = { agent: "Ollama", provider: "ollama", model: "qwen", label: "Qwen" };
+  const reply = (id: string, over: Partial<ChatSection> = {}) => ({
+    kind: "item" as const,
+    item: { kind: "section", data: section({ id, author: byQwen, ...over }) },
+  });
+  const tool = { kind: "item" as const, item: { kind: "tool", data: {} } };
+
+  test("a reply after one by the same model, with nothing shown between, drops its byline", () => {
+    const closedFold = { kind: "folded" as const, open: false };
+    const units = [reply("a"), reply("b"), closedFold, reply("c"), tool, reply("d")];
+    expect([...continuingReplies(units)]).toEqual(["b", "c"]);
+  });
+
+  test("an open fold, another model, a subagent or a pinned reply starts a new run", () => {
+    const openFold = { kind: "folded" as const, open: true };
+    const other = { agent: "Claude", provider: "anthropic", model: "opus", label: "Opus" };
+    const units = [
+      reply("a"),
+      openFold,
+      reply("b"),
+      reply("c", { author: other }),
+      reply("d", { author: other, subagentId: "s1" }),
+      reply("e", { author: other, subagentId: "s1", pinned: true }),
+    ];
+    expect([...continuingReplies(units)]).toEqual([]);
   });
 });

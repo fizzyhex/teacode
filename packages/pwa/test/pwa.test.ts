@@ -242,6 +242,19 @@ describe("session state reducer", () => {
     });
     expect(state.session?.sections[0].content).toBe("Hello world");
 
+    // A reply streamed with its author names it while it streams.
+    const author = { agent: "Ollama", provider: "ollama", model: "qwen", label: "Qwen" };
+    state = applyDaemonEvent(state, {
+      type: "section.delta",
+      sessionId: "sess1",
+      sectionId: "response-00002",
+      displayPath: "~/.chat/sess1/response-00002.md",
+      delta: "Let me look:",
+      author,
+    });
+    expect(state.session?.sections[1].author).toEqual(author);
+    expect(state.session?.sections[1].agentId).toBe("Ollama");
+
     state = applyDaemonEvent(state, {
       type: "schedule.updated",
       sessionId: "sess1",

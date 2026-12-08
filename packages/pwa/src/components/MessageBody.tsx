@@ -531,7 +531,8 @@ function MarkdownView({ sessionId, html, slot, section, slots, renderSlot, class
         copyWhat: "section",
         copyText: section.content,
         link: linkAt(origin, root),
-        section: { path: section.path, displayPath: section.displayPath },
+        // A reply kept only in the log (or still streaming) has no file.
+        section: section.path ? { path: section.path, displayPath: section.displayPath } : null,
       }),
     };
   };
