@@ -145,13 +145,10 @@ fn has_scheme(t: &str) -> bool {
 
 /// `L12`, `L12-L40`, `L12-40`.
 fn fragment_lines(f: &str) -> Option<(u32, u32)> {
-    let f = f.strip_prefix('L').or_else(|| f.strip_prefix('l'))?;
-    let (a, b) = match f.split_once('-') {
-        Some((a, b)) => (a, b.trim_start_matches(['L', 'l'])),
-        None => (f, f),
-    };
-    let (a, b) = (a.parse::<u32>().ok()?, b.parse::<u32>().ok()?);
-    (a > 0).then_some((a, b.max(a)))
+    if !f.starts_with(['L', 'l']) {
+        return None;
+    }
+    super::viewer::parse_line_range(f)
 }
 
 /// `src/app.rs:12-40` / `src/app.rs:12` → the path and its lines. Only after
@@ -304,7 +301,7 @@ thread_local! {
 }
 
 /// The git repository holding `dir` (the nearest folder up with a `.git`), remembered.
-fn repo_root_of(dir: &Path) -> Option<PathBuf> {
+pub(super) fn repo_root_of(dir: &Path) -> Option<PathBuf> {
     if let Some(hit) = REPO_ROOTS.with(|m| m.borrow().get(dir).cloned()) {
         return hit;
     }
@@ -532,8 +529,9 @@ impl TeaCodeApp {
     }
 
     /// A file chip's menu: open it (a markdown file in a new tab of its own,
-    /// anything else with its app), copy its full native path, reveal it in
-    /// the file manager. A missing file only offers its path.
+    /// code and text in a viewer tab at the chip's lines, with the OS app a
+    /// second choice; anything else with its app), copy its full native path,
+    /// reveal it in the file manager. A missing file only offers its path.
     pub(super) fn linked_file_menu(&self, link: &LinkAction, url: &str, section_id: Option<&str>) -> Vec<MenuEntry> {
         let Some(target) = file_link_target(url) else { return Vec::new() };
         let (cwd, section_path) = self.link_base(section_id);
@@ -542,6 +540,9 @@ impl TeaCodeApp {
         if look.exists {
             if !look.dir && super::docs::is_markdown_path(&look.path) {
                 out.push(item("Open in new tab", None, MenuAction::OpenDocTab(look.path.clone())));
+            } else if !look.dir && super::viewer::opens_in_viewer(&look.path) {
+                out.push(item("Open in new tab", None, MenuAction::OpenViewerTab(look.path.clone(), target.lines)));
+                out.push(item("Open in default app", None, MenuAction::OpenPathExternal(look.path.clone())));
             } else {
                 out.push(item(if look.dir { "Open folder" } else { "Open file" }, None, MenuAction::Link(link.clone())));
             }

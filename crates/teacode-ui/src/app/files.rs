@@ -344,13 +344,17 @@ impl TeaCodeApp {
     }
 
     /// A file token was clicked (composer or sent message): open it, with
-    /// its lines selected when it names some.
+    /// its lines selected when it names some. Markdown opens in its editor
+    /// tab, code and text in the viewer (both beside the conversation),
+    /// anything else (or a binary file) with its app.
     pub(super) fn open_mentioned_file(&mut self, path: PathBuf, lines: Option<(u32, u32)>, cx: &mut Context<Self>) {
         if is_markdown_path(&path) {
             let Some(id) = self.open_doc_path(path, true, cx) else { return };
             if let (Some((a, b)), Some(doc)) = (lines, self.doc(&id)) {
                 doc.editor.clone().update(cx, |e, cx| e.select_lines(a, b, cx));
             }
+        } else if path.is_file() && super::viewer::opens_in_viewer(&path) {
+            self.open_viewer(path, lines, true, cx);
         } else if let Err(e) = open_path_external(&path) {
             self.toast(format!("Could not open file: {e}"), true, cx);
         }

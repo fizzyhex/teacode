@@ -147,6 +147,7 @@ pub(super) fn tab_key(tab: &ActiveTab) -> String {
         ActiveTab::Terminal(id) => format!("term:{id}"),
         ActiveTab::Browser(id) => format!("br:{id}"),
         ActiveTab::Doc(id) => format!("doc:{id}"),
+        ActiveTab::Viewer(id) => format!("view:{id}"),
     }
 }
 
@@ -202,6 +203,7 @@ impl TeaCodeApp {
                 self.browsers.iter().any(|b| &b.id == id && (b.session_id == sid || b.session_id.is_empty()))
             }
             ActiveTab::Doc(id) => self.docs.iter().any(|d| &d.id == id && d.session_id == sid),
+            ActiveTab::Viewer(id) => self.viewer_alive(id, &sid),
         }
     }
 
@@ -462,6 +464,8 @@ impl TeaCodeApp {
             ActiveTab::Browser(id.into())
         } else if let Some(id) = key.strip_prefix("doc:") {
             ActiveTab::Doc(id.into())
+        } else if let Some(id) = key.strip_prefix("view:") {
+            ActiveTab::Viewer(id.into())
         } else {
             return None;
         };
@@ -496,6 +500,7 @@ impl TeaCodeApp {
                 self.browsers.iter().find(|b| &b.id == id).map(|b| b.title.clone()).unwrap_or_else(|| "Browser".into()),
             ),
             ActiveTab::Doc(id) => self.doc_face(id, cx),
+            ActiveTab::Viewer(id) => self.viewer_face(id),
         }
     }
 
@@ -896,6 +901,7 @@ impl TeaCodeApp {
                 Some(d) => d.view.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
                 None => div().size_full().into_any_element(),
             },
+            ActiveTab::Viewer(id) => self.render_viewer_pane(id, cx),
         }
     }
 
