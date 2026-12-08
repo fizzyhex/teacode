@@ -71,7 +71,7 @@ describe("model handles in messages", () => {
   test("legacy @Name text is untouched", () => {
     const r = registryWithModels();
     const out = expandModelHandles("@ClaudeCode #2 fix it", (p, id) => r.findModel(p, id));
-    expect(out).toEqual({ routing: "@ClaudeCode #2 fix it", labelText: "@ClaudeCode #2 fix it", agentText: "@ClaudeCode #2 fix it", mentions: [] });
+    expect(out).toEqual({ routing: "@ClaudeCode #2 fix it", labelText: "@ClaudeCode #2 fix it", agentText: "@ClaudeCode #2 fix it", mentions: [], instances: [], any: false });
     expect(r.resolveMention({ agent: "ClaudeCode" })?.model.id).toBe("opus");
   });
 });

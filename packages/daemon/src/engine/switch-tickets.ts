@@ -12,7 +12,8 @@ import type { Author, Mention } from "@teacode/protocol";
  *
  * A ticket stops working when:
  *  - it is used (a switch happens; the other tickets from the same message go
- *    with it, so one message is handed over at most once, plus hand-backs);
+ *    with it, so one message is handed over at most once, plus hand-backs; a
+ *    background switch, which hands nothing over, leaves the others open);
  *  - the agent reads a newer user message in the session (superseded);
  *  - TICKET_TTL_MS passes;
  *  - the daemon restarts (tickets live in memory only).
@@ -74,8 +75,11 @@ export class SwitchTickets {
     }
   }
 
-  /** Check a ticket for `sessionId` and use it up. */
-  take(rawId: string, sessionId: string): TakeResult {
+  /**
+   * Check a ticket for `sessionId` and use it up. `keepGroup` (a background
+   * switch: the model only answers too) leaves the message's other tickets open.
+   */
+  take(rawId: string, sessionId: string, opts: { keepGroup?: boolean } = {}): TakeResult {
     const id = rawId.trim().toLowerCase();
     const ticket = this.tickets.get(id);
     if (!ticket) return { ok: false, error: `Unknown ticket "${rawId.trim()}".` };
@@ -85,6 +89,7 @@ export class SwitchTickets {
       return { ok: false, error: `Ticket ${id} has expired.` };
     }
     ticket.state = "used";
+    if (opts.keepGroup) return { ok: true, ticket };
     for (const t of this.tickets.values()) {
       if (t.group === ticket.group && t.state === "open") t.state = "void";
     }
@@ -93,6 +98,16 @@ export class SwitchTickets {
 
   get(id: string): SwitchTicket | undefined {
     return this.tickets.get(id.trim().toLowerCase());
+  }
+
+  /**
+   * The model a ticket names, for `tc delegate --model <ticket>`: consulting
+   * doesn't hand anything over, so a used or superseded ticket still works
+   * (until it is pruned), but only in its own session.
+   */
+  targetFor(rawId: string, sessionId: string): Mention | undefined {
+    const ticket = this.get(rawId);
+    return ticket && ticket.sessionId === sessionId ? ticket.target : undefined;
   }
 
   /** Forget tickets long past use, so the map doesn't grow without bound. */

@@ -181,9 +181,12 @@ function lineRangeNote(from?: string, to?: string): string {
 }
 
 export const DELEGATE_HELP = `Usage: teacode delegate [--type <default|researcher|licensing>] [--model <id>] [--effort <none|low|medium|high|xhigh>] [--title <title>] [prompt]
+       teacode delegate --to <subagent-id> [message]
 Spawn a subagent in a dedicated tab and wait for its result.
 Options:
   --type <default|researcher|licensing>  Agent type. \`researcher\` gets web_search & web_fetch; \`licensing\` delegates IP/licensing compliance sign-off to the Workspace Licensing agent.
+  --model <id>  A model id, \`provider/id\` (\`provider/id#effort\` sets the effort too), or a ticket from a daemon note (not used up).
+  --to <id>     Message a subagent that already exists and wait for its reply (it reads it as a steer if still working); with no message, wait for it to finish.
 Defaults: model = parent's model (or contextual researcher for --type researcher; user pref or fast non-Claude default for --type licensing); effort = medium (low for Gemini researcher and licensing).
 Reads prompt from stdin if no positional prompt is given.`;
 
@@ -196,47 +199,78 @@ export function delegateHelpNote(): string {
  * the system prompt. Agents learn of it from the notes below, which carry
  * the tickets.
  */
-export const SWITCH_HELP = `Usage: teacode switch <ticket>
+export const SWITCH_HELP = `Usage: teacode switch [--background] <ticket>
 Hand the conversation over to another model: it answers the user's message in this chat and stays the responder.
 Switch whenever the user wants that model to take over or answer. To consult a model while you stay in charge and keep answering, use tc delegate instead.
-Tickets come in daemon notes (e.g. when the user names another model mid-message); each names one model and effort.
+--background: you keep the chat and answer as usual; the model also answers the user's message, as its own reply, right after your turn.
+Tickets come in daemon notes (e.g. when the user names another model); each names one model and effort.
 A ticket belongs to this session and works once. It also ends when a newer user message arrives, or after 30 minutes.
-After switching, end your turn without replying. The new model is told who handed over and gets a ticket to hand back.`;
+After switching, end your turn without replying. The new model is told who handed over and gets a ticket to hand back.
+\`tc delegate --model <ticket>\` runs a ticket's model as a subagent without using the ticket up.`;
 
-/** A copy-pasteable `tc delegate` for running `model` as a subagent. */
-export function delegateCommand(
-  model: { provider: string; id: string; role?: string; supportsReasoning: boolean },
-  effort?: string,
-): string {
-  const type = model.role === "researcher" || model.role === "licensing" ? ` --type ${model.role}` : "";
-  const effortFlag = model.supportsReasoning && effort ? ` --effort ${effort}` : "";
-  return `tc delegate${type} --model ${model.provider}/${model.id}${effortFlag} "<prompt>"`;
+/** `provider/id[#effort]`: what `tc delegate --model` takes for an exact model. */
+export function modelRef(model: { provider: string; id: string; supportsReasoning: boolean }, effort?: string): string {
+  return `${model.provider}/${model.id}${model.supportsReasoning && effort ? `#${effort}` : ""}`;
 }
 
-export interface MentionSwitchOption {
-  /** "Claude Code" */
+/** A model the user named, offered to the agent answering (see mentionNote). */
+export interface MentionedModel {
+  /** "Sonnet 5.5 (Claude Code)" */
   label: string;
-  /** Absent when the message's author can't hand the turn over. */
+  /** Absent when the message's author can't hand the turn over, or in a subagent tab. */
   ticket?: string;
-  /** From delegateCommand. */
-  delegate: string;
+  /** From modelRef, for delegating without a ticket. */
+  ref: string;
+}
+
+/** A subagent instance the user named. */
+export interface MentionedInstance {
+  /** "Subagent #1" */
+  label: string;
+  id: string;
+  status: string;
+  title: string;
 }
 
 /**
- * For models the user named mid-message. Switching (handing the conversation
- * over) is what to do when the user wants them to take over or answer;
- * delegating is only for consulting them while the current agent answers.
- * Without a ticket (a view-only author, a subagent tab) only the delegate
- * line is offered.
+ * One note for everyone a user message names besides whoever answers it:
+ * the extra models (each with a `tc switch` ticket when the turn can be
+ * handed over) and subagent instances. The commands come once, after the list.
  */
-export function mentionSwitchNote(options: MentionSwitchOption[]): string {
-  const blocks = options.map((o) =>
-    o.ticket
-      ? `If the user wants ${o.label} to take over or answer this, run \`tc switch ${o.ticket}\` and end your turn without replying.\n` +
-        `Only use \`${o.delegate}\` to consult ${o.label} while you keep answering.`
-      : `Use \`${o.delegate}\` to consult ${o.label} while you keep answering.`,
+export function mentionNote(models: MentionedModel[], instances: MentionedInstance[]): string | null {
+  if (models.length === 0 && instances.length === 0) return null;
+  const lines = ["The user also named:"];
+  for (const m of models) lines.push(`- ${m.label}: ${m.ticket ? `ticket ${m.ticket}` : m.ref}`);
+  for (const i of instances) lines.push(`- ${i.label} (subagent ${i.id}, ${i.status}): "${i.title}"`);
+  const ticketed = models.some((m) => m.ticket);
+  if (ticketed) {
+    lines.push(
+      "If the user wants a named model to take over or answer this, run `tc switch <ticket>` and end your turn without replying.",
+      "If they want its answer as well as yours, run `tc switch --background <ticket>` and keep answering.",
+      'Only use `tc delegate --model <ticket> "<prompt>"` to consult it as a subagent while you keep answering.',
+    );
+  }
+  if (models.some((m) => !m.ticket)) {
+    lines.push(`Use \`tc delegate --model <${ticketed ? "ticket or model" : "model"}> "<prompt>"\` to consult it as a subagent while you keep answering.`);
+  }
+  if (instances.length > 0) {
+    lines.push(
+      'To message a subagent and wait for its reply, run `tc delegate --to <id> "<message>"` (a running one reads it as a steer); with no message it waits for it to finish.',
+    );
+  }
+  return formatFlushNote(lines.join("\n"));
+}
+
+/** What a model asked to answer as well (`tc switch --background`) reads. */
+export function secondAnswerNote(opts: { from: string; text: string }): string {
+  const quoted = opts.text
+    .trim()
+    .split(/\r?\n/)
+    .map((line) => (line ? `> ${line}` : ">"))
+    .join("\n");
+  return formatFlushNote(
+    `${opts.from} answered the user's message below and asked you to answer it as well, in your own reply:\n\n${quoted}`,
   );
-  return formatFlushNote(blocks.join("\n\n"));
 }
 
 /** What the new responder reads after `tc switch`. */

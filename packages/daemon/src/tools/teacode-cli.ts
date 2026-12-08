@@ -444,11 +444,16 @@ async function cmdDelegate(args: string[]): Promise<void> {
   let model: string | undefined;
   let effort: string | undefined;
   let title: string | undefined;
+  let to: string | undefined;
   const positional: string[] = [];
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
-    if (a === "--type" || a === "-T" || a === "--role") {
+    if (a === "--to") {
+      to = args[++i];
+    } else if (a.startsWith("--to=")) {
+      to = a.slice("--to=".length);
+    } else if (a === "--type" || a === "-T" || a === "--role") {
       type = args[++i];
     } else if (a.startsWith("--type=")) {
       type = a.slice("--type=".length);
@@ -476,7 +481,8 @@ async function cmdDelegate(args: string[]): Promise<void> {
     const stdin = await readStdinIfPiped();
     prompt = (stdin ?? "").trim();
   }
-  if (!prompt) {
+  // `--to <id>` without a message only waits for that subagent.
+  if (!prompt && to === undefined) {
     throw new Error("Missing prompt. Usage: teacode delegate [--type <default|researcher|licensing>] [--model <id>] [--effort <level>] <prompt>");
   }
 
@@ -484,13 +490,7 @@ async function cmdDelegate(args: string[]): Promise<void> {
     throw new Error("teacode delegate requires an active teacode session (TEACODE_DAEMON_HTTP / TEACODE_SESSION_ID not set).");
   }
 
-  const res = await postDaemon("/api/delegate", {
-    type,
-    model,
-    effort,
-    title,
-    prompt,
-  });
+  const res = await postDaemon("/api/delegate", to !== undefined ? { to, prompt } : { type, model, effort, title, prompt });
   const content = res && typeof res.content === "string" ? res.content : "Subagent finished.";
   if (res && res.isError) {
     console.error(content);
@@ -602,7 +602,10 @@ async function cmdSwitch(args: string[]): Promise<void> {
   if (!DAEMON_HTTP || !SESSION_ID) {
     throw new Error("teacode switch requires an active teacode session (TEACODE_DAEMON_HTTP / TEACODE_SESSION_ID not set).");
   }
-  const res = await postDaemon("/api/switch", { ticket: args[0] });
+  const background = args.includes("--background") || args.includes("-b");
+  const ticket = args.find((a) => !a.startsWith("-"));
+  if (!ticket) throw new Error("Missing ticket. Usage: teacode switch [--background] <ticket>");
+  const res = await postDaemon("/api/switch", { ticket, background });
   const content = res && typeof res.content === "string" ? res.content : "Switch failed.";
   if (!res || res.ok !== true) {
     console.error(content);

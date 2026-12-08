@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Author, DaemonEvent, Mention, ModelInfo } from "@teacode/protocol";
+import { formatAgentHandle, formatModelHandle, type Author, type DaemonEvent, type Mention, type ModelInfo } from "@teacode/protocol";
 import { SessionStore } from "../storage/session-store.ts";
 import { ModelRegistry } from "../models/registry.ts";
 import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "../models/types.ts";
@@ -43,9 +43,20 @@ const CODEX: ModelInfo = {
   supportsReasoning: true,
   defaultReasoning: "high",
 };
-const MODELS = [COPILOT, CLAUDE_CODE, CODEX];
-// Provider ids are the real ones, so labels come from the provider catalog.
-const COPILOT_LABEL = "GitHub Copilot";
+/** A second Claude Code model: the same agent alias as CLAUDE_CODE. */
+const OPUS: ModelInfo = { ...CLAUDE_CODE, id: "opus", displayName: "Opus 5.5" };
+const MODELS = [COPILOT, CLAUDE_CODE, CODEX, OPUS];
+// Provider ids are the real ones, so agent names come from the provider catalog.
+const COPILOT_LABEL = "Copilot Default (GitHub Copilot)";
+const CC_LABEL = "Sonnet (Claude Code)";
+const CODEX_LABEL = "GPT Test (Codex)";
+const OPUS_LABEL = "Opus 5.5 (Claude Code)";
+const SWITCH_LINES =
+  "If the user wants a named model to take over or answer this, run `tc switch <ticket>` and end your turn without replying.\n" +
+  "If they want its answer as well as yours, run `tc switch --background <ticket>` and keep answering.\n" +
+  'Only use `tc delegate --model <ticket> "<prompt>"` to consult it as a subagent while you keep answering.';
+const handle = (m: ModelInfo, reasoning?: Mention["reasoning"]) =>
+  formatModelHandle({ provider: m.provider, model: m.id, ...(reasoning ? { reasoning } : {}) });
 
 /** Answers at once; `during` runs inside a call, while the turn is live. */
 class RecordingAdapter implements ModelProviderAdapter {
@@ -78,7 +89,8 @@ function lastUser(req: StreamRequest | undefined): string {
 }
 
 function ticketFor(text: string, label: string): string {
-  const m = new RegExp("If the user wants " + label + " to take over or answer this, run `tc switch ([a-z0-9]+)`").exec(text);
+  const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const m = new RegExp(`^- ${escaped}: ticket ([a-z0-9]+)$`, "m").exec(text);
   if (!m) throw new Error(`no ticket for ${label} in:\n${text}`);
   return m[1]!;
 }
@@ -170,28 +182,37 @@ describe("mentions and who answers", () => {
     expect(meta?.activeAgents[0]?.agent).toBe("ClaudeCode");
   });
 
-  test("several leading mentions: the first answers, as before", async () => {
+  test("several leading mentions: the first answers, the others get the note", async () => {
     const call = await send("@Codex @ClaudeCode compare notes");
     expect(modelOf(call)).toBe("codex/gpt-test");
-    expect(lastUser(call)).not.toContain("tc switch");
+    const seen = lastUser(call);
+    ticketFor(seen, CC_LABEL);
+    expect(seen).not.toContain(`- ${CODEX_LABEL}`);
     const meta = await engine.store.loadMeta(sessionId);
-    expect(meta?.activeAgents.map((m) => m.agent).slice(0, 2)).toEqual(["Codex", "ClaudeCode"]);
+    expect(meta?.activeAgents[0]?.agent).toBe("Codex");
   });
 
-  test("a mid-message mention keeps the current agent and adds a ticket and a delegate command", async () => {
+  test("two pills of one agent: the first answers, the second gets a ticket", async () => {
+    const call = await send(`${handle(OPUS)} ${handle(CLAUDE_CODE)} compare notes`);
+    expect(modelOf(call)).toBe("claude-code/opus");
+    const seen = lastUser(call);
+    const ticket = ticketFor(seen, CC_LABEL);
+    expect(seen).toContain("\n\n@Sonnet compare notes\n\n<note>");
+    expect(seen).toContain(`<note>\nThe user also named:\n- ${CC_LABEL}: ticket ${ticket}\n${SWITCH_LINES}\n</note>`);
+    expect(seen).not.toContain(`- ${OPUS_LABEL}`);
+  });
+
+  test("a mid-message mention keeps the current agent and adds one note with a ticket", async () => {
     const text = "have a short conversation with @ClaudeCode about version control";
     const call = await send(text);
     expect(modelOf(call)).toBe("copilot/default");
     const seen = lastUser(call);
-    const ticket = ticketFor(seen, "Claude Code");
+    const ticket = ticketFor(seen, CC_LABEL);
     // The mention stays as typed (no <AGENT> tag, no one-time delegate help): the note says who it is.
     expect(seen).toContain("conversation with @ClaudeCode about version control");
     expect(seen).not.toContain("<AGENT ");
     expect(seen).not.toContain("Usage: teacode delegate");
-    expect(seen).toContain(
-      `<note>\nIf the user wants Claude Code to take over or answer this, run \`tc switch ${ticket}\` and end your turn without replying.\n` +
-        'Only use `tc delegate --model claude-code/sonnet --effort medium "<prompt>"` to consult Claude Code while you keep answering.\n</note>',
-    );
+    expect(seen).toContain(`<note>\nThe user also named:\n- ${CC_LABEL}: ticket ${ticket}\n${SWITCH_LINES}\n</note>`);
     const meta = await engine.store.loadMeta(sessionId);
     expect(meta?.activeAgents[0]?.agent).toBe("Copilot");
     // The user sees their message as typed, with the mention chip.
@@ -200,17 +221,20 @@ describe("mentions and who answers", () => {
     expect(msg.mentions.map((m) => m.agent)).toContain("ClaudeCode");
   });
 
-  test("several mid-message mentions get one ticket and one delegate line each", async () => {
+  test("several mid-message mentions share one note, a ticket each", async () => {
     const seen = lastUser(await send("ask @ClaudeCode and @Codex what they think"));
-    const a = ticketFor(seen, "Claude Code");
-    const b = ticketFor(seen, "Codex");
+    const a = ticketFor(seen, CC_LABEL);
+    const b = ticketFor(seen, CODEX_LABEL);
     expect(a).not.toBe(b);
     expect(seen).toContain(
-      `If the user wants Claude Code to take over or answer this, run \`tc switch ${a}\` and end your turn without replying.\n` +
-        'Only use `tc delegate --model claude-code/sonnet --effort medium "<prompt>"` to consult Claude Code while you keep answering.\n\n' +
-        `If the user wants Codex to take over or answer this, run \`tc switch ${b}\` and end your turn without replying.\n` +
-        'Only use `tc delegate --model codex/gpt-test --effort high "<prompt>"` to consult Codex while you keep answering.',
+      `<note>
+The user also named:
+- ${CC_LABEL}: ticket ${a}
+- ${CODEX_LABEL}: ticket ${b}
+${SWITCH_LINES}
+</note>`,
     );
+    expect(seen.match(/The user also named/g)).toHaveLength(1);
   });
 
   test("the agent already answering gets no note", async () => {
@@ -221,7 +245,7 @@ describe("mentions and who answers", () => {
 describe("tc switch", () => {
   test("consumes the ticket, hands over, and the new model answers with a hand-back ticket", async () => {
     const text = "have a short conversation with @ClaudeCode about version control";
-    const ticket = ticketFor(lastUser(await send(text)), "Claude Code");
+    const ticket = ticketFor(lastUser(await send(text)), CC_LABEL);
 
     const call = await switchTo(ticket);
     expect(modelOf(call)).toBe("claude-code/sonnet");
@@ -237,7 +261,7 @@ describe("tc switch", () => {
         `> ${text}\n\nIf ${COPILOT_LABEL} should take this back, run \`tc switch ${back}\`.\n</note>`,
     );
     expect((await engine.store.loadMeta(sessionId))?.activeAgents[0]?.agent).toBe("ClaudeCode");
-    expect(handoverTitles()).toEqual([`${COPILOT_LABEL} handed over to Claude Code`]);
+    expect(handoverTitles()).toEqual([`${COPILOT_LABEL} handed over to ${CC_LABEL}`]);
 
     // Single use.
     expect(await engine.switchResponder({ sessionId, ticket })).toEqual({
@@ -252,7 +276,7 @@ describe("tc switch", () => {
     adapter.during = async (req) => {
       if (!lastUser(req).includes("loop in")) return;
       adapter.during = undefined;
-      result = await engine.switchResponder({ sessionId, ticket: ticketFor(lastUser(req), "Claude Code") });
+      result = await engine.switchResponder({ sessionId, ticket: ticketFor(lastUser(req), CC_LABEL) });
       callsAtSwitch = adapter.calls.length;
       await sleep(50);
       expect(adapter.calls.length).toBe(callsAtSwitch); // nothing started alongside
@@ -264,17 +288,17 @@ describe("tc switch", () => {
   });
 
   test("the hand-back ticket returns the turn to the previous agent", async () => {
-    const ticket = ticketFor(lastUser(await send("have a short conversation with @ClaudeCode")), "Claude Code");
+    const ticket = ticketFor(lastUser(await send("have a short conversation with @ClaudeCode")), CC_LABEL);
     const back = handBackTicket(lastUser(await switchTo(ticket)));
 
     const call = await switchTo(back);
     expect(modelOf(call)).toBe("copilot/default");
     const seen = lastUser(call);
-    expect(seen).toContain("Claude Code handed the user's message over to you; the user had addressed it to Claude Code:");
+    expect(seen).toContain(`${CC_LABEL} handed the user's message over to you; the user had addressed it to ${CC_LABEL}:`);
     expect(handBackTicket(seen)).not.toBe(back);
     expect(handoverTitles()).toEqual([
-      `${COPILOT_LABEL} handed over to Claude Code`,
-      `Claude Code handed over to ${COPILOT_LABEL}`,
+      `${COPILOT_LABEL} handed over to ${CC_LABEL}`,
+      `${CC_LABEL} handed over to ${COPILOT_LABEL}`,
     ]);
   });
 
@@ -288,8 +312,9 @@ describe("tc switch", () => {
         mentions: [{ agent: "Codex", provider: "codex", model: "gpt-test", reasoning: "low" }],
       }),
     );
-    expect(seen).toContain('`tc delegate --model codex/gpt-test --effort low "<prompt>"`');
-    const codex = await switchTo(ticketFor(seen, "Codex"));
+    // Delegating by ticket runs the exact model at the pill's effort.
+    expect(engine.switchTickets.targetFor(ticketFor(seen, CODEX_LABEL), sessionId)?.reasoning).toBe("low");
+    const codex = await switchTo(ticketFor(seen, CODEX_LABEL));
     expect(modelOf(codex)).toBe("codex/gpt-test");
     expect(codex.reasoning).toBe("low");
 
@@ -299,7 +324,7 @@ describe("tc switch", () => {
   });
 
   test("a ticket from another session is refused and stays usable", async () => {
-    const ticket = ticketFor(lastUser(await send("have a word with @ClaudeCode")), "Claude Code");
+    const ticket = ticketFor(lastUser(await send("have a word with @ClaudeCode")), CC_LABEL);
     const other = (await engine.createSession({ cwd: root })).id;
     expect(await engine.switchResponder({ sessionId: other, ticket })).toEqual({
       ok: false,
@@ -313,7 +338,7 @@ describe("tc switch", () => {
       ok: false,
       content: 'Unknown ticket "nope1234".',
     });
-    const ticket = ticketFor(lastUser(await send("have a word with @ClaudeCode")), "Claude Code");
+    const ticket = ticketFor(lastUser(await send("have a word with @ClaudeCode")), CC_LABEL);
     expect((await engine.switchResponder({ sessionId, ticket, subagentId: "sub1" })).ok).toBe(false);
     await send("never mind");
     expect(await engine.switchResponder({ sessionId, ticket })).toEqual({
@@ -328,10 +353,11 @@ describe("tc switch", () => {
     const seen = lastUser(call);
     expect(seen).not.toContain("tc switch");
     expect(seen).toContain(
-      '<note>\nUse `tc delegate --model claude-code/sonnet --effort medium "<prompt>"` to consult Claude Code while you keep answering.\n</note>',
+      `<note>\nThe user also named:\n- ${CC_LABEL}: claude-code/sonnet#medium\n` +
+        'Use `tc delegate --model <model> "<prompt>"` to consult it as a subagent while you keep answering.\n</note>',
     );
 
-    const ticket = ticketFor(lastUser(await send("speak with @ClaudeCode", { author: { ...GUEST, id: "inv-chat" } })), "Claude Code");
+    const ticket = ticketFor(lastUser(await send("speak with @ClaudeCode", { author: { ...GUEST, id: "inv-chat" } })), CC_LABEL);
     // Demoted before the agent used it: the ticket acts with the author's access now.
     engine.setAuthorAccessCheck((author) => author.kind === "owner");
     const res = await engine.switchResponder({ sessionId, ticket });
@@ -362,7 +388,7 @@ describe("notes sent without follow-up", () => {
   });
 
   test("a note read with a handover leaves the ticket and the new responder alone", async () => {
-    const ticket = ticketFor(lastUser(await send("have a word with @ClaudeCode")), "Claude Code");
+    const ticket = ticketFor(lastUser(await send("have a word with @ClaudeCode")), CC_LABEL);
     await note("@Codex fyi the build is green");
     // The note is read when the switched-to turn starts: it neither voids the ticket nor redirects the turn.
     const call = await switchTo(ticket);
@@ -413,10 +439,154 @@ describe("subagent tabs", () => {
     expect(seen).not.toContain("<AGENT ");
     expect(seen).not.toContain("tc switch");
     expect(seen).toContain(
-      '<note>\nUse `tc delegate --model claude-code/sonnet --effort medium "<prompt>"` to consult Claude Code while you keep answering.\n</note>',
+      `<note>\nThe user also named:\n- ${CC_LABEL}: claude-code/sonnet#medium\n` +
+        'Use `tc delegate --model <model> "<prompt>"` to consult it as a subagent while you keep answering.\n</note>',
     );
     // The main chat's responder is untouched.
     expect((await engine.store.loadMeta(sessionId))!.activeAgents[0]?.agent).toBe("Copilot");
+  });
+
+  test("a leading instance pill sends the message to that subagent, as from its tab", async () => {
+    const mainBefore = (await engine.getSession(sessionId))!.messages.length;
+    const from = adapter.calls.length;
+    await engine.sendMessage({ sessionId, text: `${formatAgentHandle(SUB)} check the parser again` });
+    const call = await callWith("check the parser again", from);
+    expect(call.subagentId).toBe(SUB);
+    expect(lastUser(call)).not.toContain("@agent:");
+    const detail = (await engine.getSession(sessionId))!;
+    expect(detail.messages.length).toBe(mainBefore);
+    expect(detail.subagents.find((s) => s.id === SUB)!.messages.at(-1)!.text).toBe("check the parser again");
+  });
+
+  test("an instance pill further in reads as its label, with how to reach it", async () => {
+    const call = await send(`see what ${formatAgentHandle(SUB)} found so far`);
+    expect(call.subagentId).toBeUndefined();
+    const seen = lastUser(call);
+    expect(seen).toContain("see what @Subagent #1 found so far");
+    expect(seen).toContain(
+      `<note>\nThe user also named:\n- Subagent #1 (subagent ${SUB}, completed): "Sub"\n` +
+        'To message a subagent and wait for its reply, run `tc delegate --to <id> "<message>"` (a running one reads it as a steer); with no message it waits for it to finish.\n</note>',
+    );
+  });
+
+  test("models and instances share one note", async () => {
+    const seen = lastUser(await send(`ask ${handle(CODEX)} and ${formatAgentHandle(SUB)} to compare`));
+    expect(seen.match(/The user also named/g)).toHaveLength(1);
+    ticketFor(seen, CODEX_LABEL);
+    expect(seen).toContain(`- Subagent #1 (subagent ${SUB}, completed): "Sub"`);
+  });
+
+  test("tc delegate --to messages the subagent and returns its reply", async () => {
+    const from = adapter.calls.length;
+    const res = await engine.messageSubagent({ sessionId, to: SUB, prompt: "one more thing" });
+    expect(res).toEqual({ content: "ok", subagentId: SUB });
+    expect((await callWith("one more thing", from)).subagentId).toBe(SUB);
+    const sub = (await engine.getSession(sessionId))!.subagents.find((s) => s.id === SUB)!;
+    expect(sub.messages.at(-1)!.sender).toBe("parent");
+    expect((await engine.messageSubagent({ sessionId, to: "nope", prompt: "" })).isError).toBe(true);
+  });
+});
+
+describe("tc switch --background", () => {
+  test("the other model answers too, as its own reply, and the responder stays", async () => {
+    let result: { ok: boolean; content: string } | undefined;
+    adapter.during = async (req) => {
+      if (!lastUser(req).includes("both of you")) return;
+      adapter.during = undefined;
+      const seen = lastUser(req);
+      result = await engine.switchResponder({ sessionId, ticket: ticketFor(seen, CC_LABEL), background: true });
+      // The message's other tickets stay open for more answers.
+      expect(engine.switchTickets.get(ticketFor(seen, CODEX_LABEL))?.state).toBe("open");
+    };
+    const first = await send(`${handle(OPUS)} ${handle(CLAUDE_CODE)} ${handle(CODEX)} both of you, what is a monad?`);
+    expect(modelOf(first)).toBe("claude-code/opus");
+    expect(result).toEqual({
+      ok: true,
+      content: `${CC_LABEL} will also answer the user's message, in its own reply, after your turn. Keep answering as usual.`,
+    });
+    const second = await callWith("asked you to answer it as well");
+    expect(modelOf(second)).toBe("claude-code/sonnet");
+    expect(lastUser(second)).toContain(
+      `<note>\n${OPUS_LABEL} answered the user's message below and asked you to answer it as well, in your own reply:\n\n` +
+        "> @Opus 5.5 @Sonnet @GPT Test both of you, what is a monad?\n</note>",
+    );
+    const detail = await (async () => {
+      for (;;) {
+        const d = (await engine.getSession(sessionId))!;
+        if (d.sections.filter((s) => !s.subagentId).length >= 3) return d;
+        await sleep(10);
+      }
+    })();
+    const authors = detail.sections.filter((s) => !s.subagentId).map((s) => s.author?.model);
+    expect(authors.slice(-2)).toEqual(["opus", "sonnet"]);
+    expect((await engine.store.loadMeta(sessionId))!.activeAgents[0]?.model).toBe("opus");
+    expect(handoverTitles()).toEqual([`${OPUS_LABEL} asked ${CC_LABEL} to answer too`]);
+  });
+
+  test("a newer message drops a second answer still waiting", async () => {
+    adapter.during = async (req) => {
+      if (!lastUser(req).includes("first question")) return;
+      adapter.during = undefined;
+      await engine.switchResponder({ sessionId, ticket: ticketFor(lastUser(req), CC_LABEL), background: true });
+      await engine.submitChat({ sessionId, text: "actually, skip it" });
+    };
+    await send(`first question for ${handle(CLAUDE_CODE)}`);
+    await callWith("actually, skip it");
+    await sleep(100);
+    expect(adapter.calls.some((c) => lastUser(c).includes("asked you to answer it as well"))).toBe(false);
+  });
+});
+
+describe("tc delegate to an exact pilled model", () => {
+  const REMOTE: ModelInfo = {
+    ...base,
+    transport: "remote",
+    id: "qwen3:9b",
+    provider: "remote:dev-1:ollama",
+    displayName: "Qwen 9B",
+    agentAlias: "Ollama",
+    supportsReasoning: true,
+    defaultReasoning: "medium",
+    device: { id: "dev-1", name: "box" },
+  };
+
+  async function delegateWith(model: string): Promise<StreamRequest> {
+    const from = adapter.calls.length;
+    const res = await engine.delegateSubagent({ sessionId, prompt: `research ${model}`, model });
+    expect(res.isError).toBeUndefined();
+    return callWith(`research ${model}`, from);
+  }
+
+  test("by ticket (left usable), by handle and by provider/id#effort, vendor and remote models alike", async () => {
+    engine.registry.setRemoteModels([REMOTE], adapter);
+    const seen = lastUser(await send(`ask ${handle(OPUS, "high")} and ${handle(REMOTE, "low")} about it`));
+    const opusTicket = ticketFor(seen, OPUS_LABEL);
+    const byTicket = await delegateWith(opusTicket);
+    expect(modelOf(byTicket)).toBe("claude-code/opus");
+    expect(byTicket.reasoning).toBe("high");
+    expect(engine.switchTickets.get(opusTicket)?.state).toBe("open");
+
+    const remote = await delegateWith(ticketFor(seen, "Qwen 9B · box"));
+    expect(modelOf(remote)).toBe("remote:dev-1:ollama/qwen3:9b");
+    expect(remote.reasoning).toBe("low");
+
+    const byHandle = await delegateWith(handle(OPUS, "xhigh"));
+    expect(modelOf(byHandle)).toBe("claude-code/opus");
+    expect(byHandle.reasoning).toBe("xhigh");
+
+    const byRef = await delegateWith("remote:dev-1:ollama/qwen3:9b#high");
+    expect(modelOf(byRef)).toBe("remote:dev-1:ollama/qwen3:9b");
+    expect(byRef.reasoning).toBe("high");
+  });
+});
+
+describe("context efficiency", () => {
+  test("the system prompt never mentions tc switch", async () => {
+    await send(`ask ${handle(CLAUDE_CODE)} too`);
+    for (const call of adapter.calls) {
+      expect(call.systemPrompt).not.toContain("tc switch");
+      expect(call.systemPrompt).not.toContain("delegate --to");
+    }
   });
 });
 
@@ -467,7 +637,8 @@ describe("tc switch from the shell", () => {
 
   test("help works but switch isn't advertised", async () => {
     const help = (await run("tc switch --help")).outputForAgent;
-    expect(help).toContain("Usage: teacode switch <ticket>");
+    expect(help).toContain("Usage: teacode switch [--background] <ticket>");
+    expect(help).toContain("--background: you keep the chat");
     expect(help).toContain("works once");
     expect(help).toContain("hand back");
     expect(help).toContain("Hand the conversation over to another model");
@@ -481,16 +652,26 @@ describe("tc switch from the shell", () => {
   test("an agent's shell can switch through the HTTP bridge, and reuse fails", async () => {
     const ticket = ticketFor(
       lastUser(await send("have a short conversation with @ClaudeCode about version control")),
-      "Claude Code",
+      CC_LABEL,
     );
     const from = adapter.calls.length;
     const first = await run(`tc switch ${ticket}`);
     expect(first.tool.exitCode).toBe(0);
-    expect(first.outputForAgent).toContain("Handed over to Claude Code");
+    expect(first.outputForAgent).toContain(`Handed over to ${CC_LABEL}`);
     expect(modelOf(await callWith(HANDED, from))).toBe("claude-code/sonnet");
 
     const again = await run(`tc switch ${ticket}`);
     expect(again.tool.exitCode).toBe(1);
     expect(again.outputForAgent).toContain(`Ticket ${ticket} was already used.`);
+  }, 30_000);
+
+  test("tc switch --background from the shell queues a second answer", async () => {
+    const ticket = ticketFor(lastUser(await send(`what do you and ${handle(CODEX)} think?`)), CODEX_LABEL);
+    const from = adapter.calls.length;
+    const res = await run(`tc switch --background ${ticket}`);
+    expect(res.tool.exitCode).toBe(0);
+    expect(res.outputForAgent).toContain(`${CODEX_LABEL} will also answer`);
+    expect(modelOf(await callWith("asked you to answer it as well", from))).toBe("codex/gpt-test");
+    expect((await engine.store.loadMeta(sessionId))!.activeAgents[0]?.agent).toBe("Copilot");
   }, 30_000);
 });

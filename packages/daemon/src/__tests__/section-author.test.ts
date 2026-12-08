@@ -103,7 +103,7 @@ describe("section authorship", () => {
     // Copilot answers "talk with @ClaudeCode", even though the message's first mention is Claude Code.
     await engine.sendMessage({ sessionId, text: "talk with @ClaudeCode about rebasing" });
     const offer = adapter.calls.at(-1)!.messages.at(-1)!.content as string;
-    const ticket = /tc switch ([a-z0-9]+)/.exec(offer)![1]!;
+    const ticket = /: ticket ([a-z0-9]+)/.exec(offer)![1]!;
     const res = await engine.switchResponder({ sessionId, ticket });
     expect(res.ok).toBe(true);
     await until(() => adapter.calls.length === 3, "the handed-over turn");
@@ -136,7 +136,7 @@ describe("section authorship", () => {
     const sessionId = (await engine.createSession({ cwd: root })).id;
     adapter.during = async (req) => {
       const text = req.messages.at(-1)!.content as string;
-      const ticket = /tc switch ([a-z0-9]+)/.exec(text)?.[1];
+      const ticket = /: ticket ([a-z0-9]+)/.exec(text)?.[1];
       if (!ticket) return;
       adapter.during = undefined;
       // Copilot hands over (Claude Code becomes the responder), then still posts a line itself.
