@@ -548,6 +548,28 @@ describe("federated sessions", () => {
     expect(await rpcErrorCode(a.owner.call("session.get", { id: ref }))).toBe(-32000);
   });
 
+  test("a session deleted on a linked device is re-emitted with its namespaced id", async () => {
+    const [a, b] = await linkedPair();
+    const onBeta = await b.owner.call<SessionSummary>("session.create", { title: "Short lived", cwd: b.root });
+    const ref = `@${b.id}/${onBeta.id}`;
+    const before = await a.owner.call<SessionSummary[]>("session.list", { includePeers: true });
+    expect(before.some((s) => s.id === ref)).toBe(true);
+
+    await b.owner.call("session.delete", { id: onBeta.id });
+    const ev = await a.owner.waitForEvent<Extract<DaemonEvent, { type: "session.deleted" }>>(
+      (e) => e.type === "session.deleted" && e.sessionId === ref,
+    );
+    expect(ev.sessionId).toBe(ref);
+    // Never the peer's plain id, and the cached peer list drops it without asking beta again.
+    expect(a.owner.events.some((e) => e.type === "session.deleted" && e.sessionId === onBeta.id)).toBe(false);
+    await stopDaemon(b);
+    await waitFor(async () =>
+      (await a.owner.call<PeerInfo[]>("peers.list")).some((p) => p.deviceId === b.id && p.state === "offline"),
+    );
+    const after = await a.owner.call<SessionSummary[]>("session.list", { includePeers: true });
+    expect(after.some((s) => s.id === ref)).toBe(false);
+  });
+
   test("guests never reach a linked device's sessions", async () => {
     const [a, b] = await linkedPair();
     const onBeta = await b.owner.call<SessionSummary>("session.create", {});

@@ -812,6 +812,10 @@ export class MeshService {
     }
     const sessionId = (ev as { sessionId?: unknown }).sessionId;
     if (typeof sessionId !== "string" || !SAFE_ID_RE.test(sessionId)) return;
+    if (ev.type === "session.deleted") {
+      const cached = this.sessionCache.get(deviceId);
+      if (cached) this.sessionCache.set(deviceId, cached.filter((s) => s.id !== sessionId));
+    }
     this.hooks.broadcast(rewriteSessionIds(ev, sessionId, formatSessionRef(deviceId, sessionId)));
   }
 

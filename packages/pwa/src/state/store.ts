@@ -6,6 +6,7 @@ import {
   installTipRequested,
   prepareInstallHandoff,
 } from "../lib/install.ts";
+import { drafts } from "../lib/drafts.ts";
 import { isEmptySession } from "../lib/empty-session.ts";
 import { clearSessionFileCache } from "../lib/files.ts";
 import { clearMediaCache } from "../lib/media.ts";
@@ -436,8 +437,57 @@ async function onAfterAuthenticated(hello: AuthHelloResult): Promise<void> {
   }
 }
 
+/**
+ * A session was deleted, by this page's own empty-session cleanup or by anyone
+ * else: drop it from the list and every bit of state kept for it, and leave it
+ * if it is the one on screen.
+ */
+function onSessionDeleted(id: string): void {
+  // A share-link guest's access ends with its session; access.revoked says so.
+  if (principal.value?.kind === "guest") return;
+  const wasOpen = openedSessionId === id || activeSession.value?.id === id;
+  createdHere.delete(id);
+  composerContent.delete(id);
+  drafts.clear(id);
+  if (unreadSessionIds.value[id]) {
+    const { [id]: _gone, ...rest } = unreadSessionIds.value;
+    unreadSessionIds.value = rest;
+  }
+  if (id in sessionViewedAt.value) {
+    const { [id]: _seen, ...rest } = sessionViewedAt.value;
+    sessionViewedAt.value = rest;
+    saveSessionViewedMap(rest);
+  }
+  const next = applyDaemonEvent(
+    {
+      session: activeSession.value,
+      sessions: sessions.value,
+      permissions: permissions.value,
+      thinkingByKey: thinkingByKey.value,
+      toolOutputs: toolOutputs.value,
+    },
+    { type: "session.deleted", sessionId: id },
+  );
+  batch(() => {
+    sessions.value = next.sessions;
+    permissions.value = next.permissions;
+    thinkingByKey.value = next.thinkingByKey;
+    if (!wasOpen) activeSession.value = next.session;
+  });
+  if (!wasOpen) return;
+  // Go home, replacing the entry so Back doesn't return to a session that is gone.
+  closeActiveSession();
+  navigateToHash("#", true);
+  route.value = { kind: "home" };
+  showToast("That session was deleted.");
+}
+
 function handleDaemonEvent(event: DaemonEvent): void {
   if (event.type === "session.updated" && pendingDeletes.has(event.session.id)) return;
+  if (event.type === "session.deleted") {
+    onSessionDeleted(event.sessionId);
+    return;
+  }
   // Slash catalogs and prompt suggestions (state/composer.ts).
   if (applyComposerEvent(event)) return;
   if (event.type === "access.revoked") {
@@ -1256,6 +1306,7 @@ function discardIfEmpty(id: string): void {
   if (!empty) return;
   createdHere.delete(id);
   composerContent.delete(id);
+  drafts.clear(id);
   pendingDeletes.add(id);
   sessions.value = sessions.value.filter((s) => s.id !== id);
   rpc

@@ -109,6 +109,7 @@ mod remote;
 mod rich_code;
 mod run_on;
 mod schedules;
+mod session_removal;
 mod session_status;
 mod titlebar;
 mod turn_tools;
@@ -2893,6 +2894,7 @@ impl TeaCodeApp {
                 self.mcp_ui.servers = servers;
                 self.mcp_ui.loading = false;
             }
+            DaemonEvent::SessionDeleted { session_id } => self.on_session_deleted(session_id, cx),
             _ => {}
         }
     }
@@ -2929,16 +2931,7 @@ impl TeaCodeApp {
 
     fn cleanup_empty_session(&mut self, id: &str) {
         self.client.call("session.delete", "session.delete", json!({ "id": id }));
-        self.sessions.retain(|x| x.id != id);
-        self.session_status.forget_unlisted(&self.sessions);
-        self.live_sessions.remove(id);
-        details_mut!(self).remove(id);
-        self.newly_created_sessions.remove(id);
-        self.drafts.remove(id);
-        self.draft_attachments.remove(id);
-        self.draft_file_mentions.remove(id);
-        self.tilings.remove(id);
-        self.conv_scrolls.remove(id);
+        self.forget_session(id);
     }
 
     fn select_session(&mut self, id: String, cx: &mut Context<Self>) {
@@ -3020,24 +3013,12 @@ impl TeaCodeApp {
     fn delete_session(&mut self, id: String, cx: &mut Context<Self>) {
         self.confirm_delete = None;
         self.client.call("session.delete", "session.delete", json!({ "id": id }));
-        self.sessions.retain(|x| x.id != id);
-        self.session_status.forget_unlisted(&self.sessions);
-        self.live_sessions.remove(&id);
-        details_mut!(self).remove(&id);
-        self.newly_created_sessions.remove(&id);
-        self.drafts.remove(&id);
-        self.draft_attachments.remove(&id);
-        self.terminals.retain(|t| t.session_id != id);
-        if self.active_session_id.as_deref() == Some(id.as_str()) {
-            self.active_session_id = None;
-            self.active_tab = None;
+        // The daemon's `session.deleted` follows and finds nothing left to do.
+        let was_active = self.active_session_id.as_deref() == Some(id.as_str());
+        self.on_session_deleted(id, cx);
+        if !was_active {
+            self.toast("Session deleted", false, cx);
         }
-        if self.active_session_id.is_none() {
-            if let Some(next) = self.sessions.first().map(|s| s.id.clone()) {
-                self.select_session(next, cx);
-            }
-        }
-        self.toast("Session deleted", false, cx);
     }
 
     fn stop_turn(&mut self) {
