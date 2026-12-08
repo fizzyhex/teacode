@@ -1,4 +1,4 @@
-import { copyFile, mkdir, readdir, readFile, rm, stat, writeFile, appendFile } from "node:fs/promises";
+import { copyFile, mkdir, readdir, readFile, rename, rm, stat, writeFile, appendFile } from "node:fs/promises";
 import { basename, extname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import type {
@@ -469,7 +469,10 @@ export class SessionStore {
   }
 
   /** The latest rename's revision per session (this run), see `SessionMeta.titleRev`. */
-  private readonly titleRevs = new Map<string, number>();
+  /** The latest rename per session, so a save of an older copy keeps it. */
+  private readonly titleRevs = new Map<string, { rev: number; title: string; userTitle: boolean }>();
+  /** Each session's meta writes, chained so they land in the order they were issued. */
+  private readonly metaWrites = new Map<string, Promise<void>>();
 
   /**
    * Sets (or, with an empty title, resets) the session's name. `auto` is what
@@ -486,27 +489,32 @@ export class SessionStore {
       meta.title = await auto();
       delete meta.userTitle;
     }
-    meta.titleRev = (meta.titleRev ?? 0) + 1;
-    this.titleRevs.set(sessionId, meta.titleRev);
+    meta.titleRev = Math.max(meta.titleRev ?? 0, this.titleRevs.get(sessionId)?.rev ?? 0) + 1;
+    this.titleRevs.set(sessionId, { rev: meta.titleRev, title: meta.title, userTitle: meta.userTitle === true });
     await this.saveMeta(meta);
     return meta;
   }
 
   async saveMeta(meta: SessionMeta): Promise<void> {
     const latest = this.titleRevs.get(meta.id);
-    if (latest !== undefined && (meta.titleRev ?? 0) < latest) {
+    if (latest && (meta.titleRev ?? 0) < latest.rev) {
       // A rename landed after this copy was loaded: keep its title.
-      const disk = await this.loadMeta(meta.id);
-      if (disk) {
-        meta.title = disk.title;
-        meta.titleRev = disk.titleRev;
-        if (disk.userTitle) meta.userTitle = true;
-        else delete meta.userTitle;
-      }
+      meta.title = latest.title;
+      meta.titleRev = latest.rev;
+      if (latest.userTitle) meta.userTitle = true;
+      else delete meta.userTitle;
     }
     meta.updatedAt = new Date().toISOString();
     const metaPath = join(getSessionChatDir(this.paths, meta.id), "meta.json");
-    await writeFile(metaPath, JSON.stringify(meta, null, 2), "utf8");
+    const data = JSON.stringify(meta, null, 2);
+    const prev = this.metaWrites.get(meta.id) ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(() => writeFileAtomic(metaPath, data));
+    this.metaWrites.set(meta.id, next);
+    try {
+      await next;
+    } finally {
+      if (this.metaWrites.get(meta.id) === next) this.metaWrites.delete(meta.id);
+    }
   }
 
   async loadMeta(sessionId: string): Promise<SessionMeta | null> {
@@ -520,6 +528,7 @@ export class SessionStore {
   }
 
   async deleteSession(sessionId: string): Promise<void> {
+    this.titleRevs.delete(sessionId);
     await rm(getSessionChatDir(this.paths, sessionId), { recursive: true, force: true });
     await rm(getSessionTmpDir(this.paths, sessionId), { recursive: true, force: true });
   }
@@ -1009,5 +1018,29 @@ export class SessionStore {
       sizeBytes,
       originalFilename: input.originalFilename ?? (input.path ? basename(input.path) : undefined),
     };
+  }
+}
+
+/**
+ * Writes through a temp file and renames it into place, so a reader never sees
+ * a half-written file. Windows refuses the rename while another handle has the
+ * target open, so that is retried briefly.
+ */
+async function writeFileAtomic(path: string, data: string): Promise<void> {
+  const tmp = `${path}.${randomUUID().slice(0, 8)}.tmp`;
+  await writeFile(tmp, data, "utf8");
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await rename(tmp, path);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (attempt < 8 && (code === "EPERM" || code === "EACCES" || code === "EBUSY")) {
+        await new Promise((r) => setTimeout(r, 5 * (attempt + 1)));
+        continue;
+      }
+      await rm(tmp, { force: true }).catch(() => {});
+      throw err;
+    }
   }
 }
