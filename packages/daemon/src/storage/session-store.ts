@@ -113,6 +113,8 @@ export type SessionLogEntry =
       parentId: string | null;
       timestamp: string;
       type: "compaction";
+      /** "clear": `/clear`, a boundary with no summary (the context restarts empty). */
+      kind?: "compact" | "clear";
       summary: string;
       compactedUpToId: string;
       compactedCount: number;
@@ -238,6 +240,14 @@ export interface SessionMeta {
   checkboxTipSent: boolean;
   responseWriteTipCompactionId?: string;
   responseEditTipSent?: boolean;
+  /** One-time tips by name -> the context window (latest boundary id) they went into (see tipSentInWindow). */
+  tipWindows?: Record<string, string>;
+  /** The `/clear` the vendor agents' own conversations were last reset for (see SessionCompactor.resetNativeAfterClear). */
+  nativeClearId?: string;
+  /** Sections a `/clear` took out of the transcript (their files stay on disk). */
+  hiddenSections?: string[];
+  /** When a `/clear` last started the transcript over: older asks are left out. */
+  transcriptSince?: string;
   browsers?: BrowserTabInfo[];
   nextResponseSeq: number;
   lastCacheStats?: CacheStats;
@@ -258,8 +268,55 @@ export interface SubagentMeta {
   status: SubagentStatus;
   responseWriteTipCompactionId?: string;
   responseEditTipSent?: boolean;
+  tipWindows?: Record<string, string>;
+  nativeClearId?: string;
+  hiddenSections?: string[];
+  transcriptSince?: string;
   createdAt: string;
   finishedAt?: string;
+}
+
+/** What a `/clear` changes on a session's (or subagent's) meta, saved with its archive for Undo. */
+const CLEAR_META_FIELDS = [
+  "checkboxTipSent",
+  "responseEditTipSent",
+  "delegateTipSent",
+  "tabTipSent",
+  "browserTipSent",
+  "tipWindows",
+  "responseWriteTipCompactionId",
+  "nativeClearId",
+  "hiddenSections",
+  "transcriptSince",
+] as const;
+
+/** Where a `/clear`'s archive of a conversation lives, and what it holds. */
+export interface ConversationArchive {
+  id: string;
+  createdAt: string;
+  subagentId?: string;
+  /** A main-conversation clear also archives its subagents (their tabs close). */
+  subagents: string[];
+}
+
+type TipFlag = "checkboxTipSent" | "responseEditTipSent" | "delegateTipSent" | "tabTipSent" | "browserTipSent";
+type TipHolder = { tipWindows?: Record<string, string> } & Partial<Record<TipFlag, boolean>>;
+
+/**
+ * Whether a one-time tip already went into the current context window
+ * (`windowId`, the latest boundary's id; "" before any). Tips re-arm after a
+ * compaction or a `/clear`, since the agent no longer sees them. Sessions from
+ * before `tipWindows` count their old flag as sent in the first window.
+ */
+export function tipSentInWindow(meta: TipHolder, tip: TipFlag, windowId: string): boolean {
+  const at = meta.tipWindows?.[tip];
+  if (at !== undefined) return at === windowId;
+  return Boolean(meta[tip]) && windowId === "";
+}
+
+export function markTipSent(meta: TipHolder, tip: TipFlag, windowId: string): void {
+  meta[tip] = true;
+  meta.tipWindows = { ...meta.tipWindows, [tip]: windowId };
 }
 
 export class SessionStore {
@@ -309,6 +366,11 @@ export class SessionStore {
     return injected;
   }
 
+  /** The current context window: the latest boundary's id (compaction or /clear), "" before any. */
+  async contextWindowId(sessionId: string, subagentId?: string): Promise<string> {
+    return this.getLatestCompactionId(sessionId, subagentId);
+  }
+
   private async getLatestCompactionId(sessionId: string, subagentId?: string): Promise<string> {
     const entries = await this.readLog(sessionId, subagentId);
     for (let i = entries.length - 1; i >= 0; i--) {
@@ -341,12 +403,9 @@ export class SessionStore {
   }
 
   async hasResponseEditTipBeenSent(sessionId: string, subagentId?: string): Promise<boolean> {
-    if (subagentId) {
-      const subMeta = await this.loadSubagentMeta(sessionId, subagentId);
-      return Boolean(subMeta?.responseEditTipSent);
-    }
-    const meta = await this.loadMeta(sessionId);
-    return Boolean(meta?.responseEditTipSent);
+    const windowId = await this.getLatestCompactionId(sessionId, subagentId);
+    const meta = subagentId ? await this.loadSubagentMeta(sessionId, subagentId) : await this.loadMeta(sessionId);
+    return meta ? tipSentInWindow(meta, "responseEditTipSent", windowId) : false;
   }
 
   async claimResponseEditTip(
@@ -358,15 +417,16 @@ export class SessionStore {
       return null;
     }
 
+    const windowId = await this.getLatestCompactionId(sessionId, subagentId);
     if (subagentId) {
       const subMeta = await this.loadSubagentMeta(sessionId, subagentId);
-      if (!subMeta || subMeta.responseEditTipSent) return null;
-      subMeta.responseEditTipSent = true;
+      if (!subMeta || tipSentInWindow(subMeta, "responseEditTipSent", windowId)) return null;
+      markTipSent(subMeta, "responseEditTipSent", windowId);
       await this.saveSubagentMeta(subMeta);
     } else {
       const meta = await this.loadMeta(sessionId);
-      if (!meta || meta.responseEditTipSent) return null;
-      meta.responseEditTipSent = true;
+      if (!meta || tipSentInWindow(meta, "responseEditTipSent", windowId)) return null;
+      markTipSent(meta, "responseEditTipSent", windowId);
       await this.saveMeta(meta);
     }
 
@@ -462,7 +522,8 @@ export class SessionStore {
       const subTools = this.reconstructTools(subLog);
       const subTurns = this.reconstructTurns(subLog, subagentId);
       const subMessages = transcriptMessages(subLog);
-      const subSections = allSections.filter((s) => s.subagentId === subagentId);
+      const hidden = new Set(subMeta.hiddenSections ?? []);
+      const subSections = allSections.filter((s) => s.subagentId === subagentId && !hidden.has(s.id));
       out.push({
         id: subMeta.id,
         sessionId: subMeta.sessionId,
@@ -480,6 +541,7 @@ export class SessionStore {
         sections: subSections,
         tools: subTools,
         turns: subTurns,
+        compactions: compactionInfos(subLog),
       });
     }
 
@@ -613,7 +675,8 @@ export class SessionStore {
     const meta = await this.loadMeta(sessionId);
     if (!meta) return null;
     const allSections = await this.listSections(sessionId, meta.pinnedSections);
-    const sections = allSections.filter((s) => !s.subagentId);
+    const hiddenSections = new Set(meta.hiddenSections ?? []);
+    const sections = allSections.filter((s) => !s.subagentId && !hiddenSections.has(s.id));
     const subagents = await this.listSubagentDetails(sessionId, allSections);
     const entries = await this.readLog(sessionId);
     const tools = this.reconstructTools(entries);
@@ -694,6 +757,124 @@ export class SessionStore {
 
     await appendFile(logPath, JSON.stringify(fullEntry) + "\n", "utf8");
     return fullEntry;
+  }
+
+  /**
+   * `/clear` (default): move the conversation's log (and, for the main
+   * conversation, its subagents' logs and metas) into
+   * `<chat dir>/archive/<id>/`, so a fresh log starts. Its sections leave the
+   * transcript but their files stay; pinned ones stay put. One-time tips re-arm.
+   */
+  async archiveConversation(sessionId: string, subagentId?: string): Promise<ConversationArchive> {
+    const dir = getSessionChatDir(this.paths, sessionId, subagentId);
+    const createdAt = new Date().toISOString();
+    const id = createdAt.replace(/[:.]/g, "-");
+    const adir = join(dir, "archive", id);
+    await mkdir(adir, { recursive: true });
+    const meta = subagentId ? await this.loadSubagentMeta(sessionId, subagentId) : await this.loadMeta(sessionId);
+    if (!meta) throw new Error(subagentId ? `Subagent ${subagentId} not found` : `Session ${sessionId} not found`);
+    const fields = meta as unknown as Record<string, unknown>;
+    const snapshot: Record<string, unknown> = {};
+    for (const k of CLEAR_META_FIELDS) snapshot[k] = fields[k];
+    await writeFile(join(adir, "meta-fields.json"), JSON.stringify(snapshot, null, 2), "utf8");
+
+    const pinned = subagentId ? [] : (meta as SessionMeta).pinnedSections;
+    const sections = await this.listSections(sessionId, pinned);
+    const leaving = sections.filter((s) => (s.subagentId ?? undefined) === subagentId && !s.pinned).map((s) => s.id);
+    await rename(join(dir, "session.jsonl"), join(adir, "session.jsonl")).catch(() => {});
+
+    const subagents: string[] = [];
+    if (!subagentId) {
+      for (const sub of await this.listSubagentMetas(sessionId)) {
+        const subDir = getSessionChatDir(this.paths, sessionId, sub.id);
+        const to = join(adir, `sub-${sub.id}`);
+        await mkdir(to, { recursive: true });
+        await rename(join(subDir, "session.jsonl"), join(to, "session.jsonl")).catch(() => {});
+        await rename(join(subDir, "meta.json"), join(to, "meta.json"));
+        subagents.push(sub.id);
+      }
+    }
+
+    fields.hiddenSections = [...new Set([...(meta.hiddenSections ?? []), ...leaving])];
+    fields.transcriptSince = createdAt;
+    for (const k of ["checkboxTipSent", "responseEditTipSent", "delegateTipSent", "tabTipSent", "browserTipSent"]) {
+      if (k in fields) fields[k] = false;
+    }
+    delete fields.tipWindows;
+    delete fields.responseWriteTipCompactionId;
+    delete fields.nativeClearId;
+    if (subagentId) await this.saveSubagentMeta(meta as SubagentMeta);
+    else {
+      (meta as SessionMeta).inFlightTurnId = null;
+      await this.saveMeta(meta as SessionMeta);
+    }
+    const archive: ConversationArchive = { id, createdAt, ...(subagentId ? { subagentId } : {}), subagents };
+    await writeFile(join(adir, "archive.json"), JSON.stringify(archive, null, 2), "utf8");
+    return archive;
+  }
+
+  /**
+   * Undo of a default `/clear`: bring the archived conversation back, as long
+   * as nothing has been said since. Returns false when it's too late.
+   */
+  async restoreConversation(sessionId: string, archiveId: string, subagentId?: string): Promise<boolean> {
+    if (!/^[\w-]+$/.test(archiveId)) return false;
+    const dir = getSessionChatDir(this.paths, sessionId, subagentId);
+    const adir = join(dir, "archive", archiveId);
+    const raw = await readFile(join(adir, "archive.json"), "utf8").catch(() => null);
+    if (!raw) return false;
+    const archive = JSON.parse(raw) as ConversationArchive;
+    const since = await this.readLog(sessionId, subagentId);
+    if (since.some((e) => e.type === "user" || e.type === "assistant" || e.type === "tool_result" || e.type === "tool_state")) {
+      return false;
+    }
+    if (!subagentId && (await this.listSubagentMetas(sessionId)).length > 0) return false;
+    await rm(join(dir, "session.jsonl"), { force: true });
+    await rename(join(adir, "session.jsonl"), join(dir, "session.jsonl")).catch(() => {});
+    for (const sub of archive.subagents) {
+      const from = join(adir, `sub-${sub}`);
+      const subDir = getSessionChatDir(this.paths, sessionId, sub);
+      await mkdir(subDir, { recursive: true });
+      await rename(join(from, "session.jsonl"), join(subDir, "session.jsonl")).catch(() => {});
+      await rename(join(from, "meta.json"), join(subDir, "meta.json")).catch(() => {});
+    }
+    const meta = subagentId ? await this.loadSubagentMeta(sessionId, subagentId) : await this.loadMeta(sessionId);
+    if (meta) {
+      const snapshot = JSON.parse(await readFile(join(adir, "meta-fields.json"), "utf8").catch(() => "{}")) as Record<string, unknown>;
+      const fields = meta as unknown as Record<string, unknown>;
+      for (const k of CLEAR_META_FIELDS) {
+        if (snapshot[k] === undefined) delete fields[k];
+        else fields[k] = snapshot[k];
+      }
+      if (subagentId) await this.saveSubagentMeta(meta as SubagentMeta);
+      else await this.saveMeta(meta as SessionMeta);
+    }
+    await rm(adir, { recursive: true, force: true });
+    return true;
+  }
+
+  /**
+   * Takes back the log's last entry if it is `id` (undoing a `/clear` that
+   * nothing has followed yet). Returns whether it did.
+   */
+  async removeLastLogEntry(sessionId: string, id: string, subagentId?: string): Promise<boolean> {
+    const logPath = join(getSessionChatDir(this.paths, sessionId, subagentId), "session.jsonl");
+    const raw = await readFile(logPath, "utf8").catch(() => null);
+    if (raw === null) return false;
+    const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
+    const last = lines[lines.length - 1];
+    let lastId: string | undefined;
+    try {
+      lastId = last ? (JSON.parse(last) as SessionLogEntry).id : undefined;
+    } catch {
+      return false;
+    }
+    if (lastId !== id) return false;
+    const rest = lines.slice(0, -1).map((l) => `${l}\n`).join("");
+    const tmp = `${logPath}.${randomUUID().slice(0, 8)}.tmp`;
+    await writeFile(tmp, rest, "utf8");
+    await rename(tmp, logPath);
+    return true;
   }
 
   async readLog(sessionId: string, subagentId?: string): Promise<SessionLogEntry[]> {

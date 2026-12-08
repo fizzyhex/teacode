@@ -92,7 +92,7 @@ import { ProviderLogo } from "./ProviderLogo.tsx";
 import { ScheduleModal } from "./ScheduleModal.tsx";
 import { SendButton } from "./SendButton.tsx";
 import { ContextRing } from "./ContextRing.tsx";
-import { parseCompactCommand, runCompaction } from "../state/context.ts";
+import { clearKeepArg, parseClearCommand, parseCompactCommand, runClear, runCompaction } from "../state/context.ts";
 import { useDismiss } from "./useDismiss.ts";
 // Model pills, vendor slash commands, ghost text, shift-click (composer stream).
 import {
@@ -630,7 +630,11 @@ export function Composer() {
       const stripped = spliceText({ text: draft, pills }, active.start, stripEnd, "");
       setDismissedAt(null);
       editDraft(active.start, stripEnd, "", active.start);
-      if (row.command.action === "compact") {
+      if (row.command.action === "clear") {
+        // `keep` after it keeps the transcript.
+        clearComposer();
+        void runClear(clearKeepArg(toCanonical(stripped.text, stripped.pills)));
+      } else if (row.command.action === "compact") {
         // Whatever else the draft says is the instructions.
         clearComposer();
         void runCompaction(toCanonical(stripped.text, stripped.pills));
@@ -788,6 +792,12 @@ export function Composer() {
 
   const handleSend = async (opts: { noFollowUp?: boolean } = {}) => {
     if (!canSend) return;
+    const clearCmd = parseClearCommand(draft);
+    if (clearCmd && canDrive.value && attachments.length === 0) {
+      clearComposer();
+      void runClear(clearCmd.keep);
+      return;
+    }
     const compactInstructions = parseCompactCommand(draft);
     if (compactInstructions !== null && canDrive.value && attachments.length === 0) {
       clearComposer();
@@ -994,7 +1004,10 @@ export function Composer() {
             class={isActive ? "icon-sm picker-cmd-icon picker-cmd-icon-active" : "icon-sm picker-cmd-icon"}
           />
           <span class="picker-cmd-copy">
-            <span class="picker-cmd-name">/{cmd.name}</span>
+            <span class="picker-cmd-name">
+              /{cmd.name}
+              {cmd.hint && <span class="picker-cmd-hint">{cmd.hint}</span>}
+            </span>
             <span class="picker-sub">{cmd.description}</span>
           </span>
         </button>

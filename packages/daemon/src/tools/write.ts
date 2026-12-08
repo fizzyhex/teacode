@@ -1,5 +1,5 @@
 import type { ChatSection, SectionAuthor } from "@teacode/protocol";
-import type { SessionStore } from "../storage/session-store.ts";
+import { markTipSent, tipSentInWindow, type SessionStore } from "../storage/session-store.ts";
 import { checkboxTipNote } from "../context/system-prompt.ts";
 
 const CHECKBOX_REGEX = /^\s*[-*+]\s+\[[ xX]\]/m;
@@ -35,8 +35,9 @@ export async function executeWriteTool(opts: {
   // First time a chat section contains a checkbox, tell the agent it can edit the file later
   if (!opts.subagentId && CHECKBOX_REGEX.test(opts.content)) {
     const meta = await opts.store.loadMeta(opts.sessionId);
-    if (meta && !meta.checkboxTipSent) {
-      meta.checkboxTipSent = true;
+    const windowId = await opts.store.contextWindowId(opts.sessionId);
+    if (meta && !tipSentInWindow(meta, "checkboxTipSent", windowId)) {
+      markTipSent(meta, "checkboxTipSent", windowId);
       await opts.store.saveMeta(meta);
       toolResultText = `${toolResultText}\n\n${checkboxTipNote(section.displayPath)}`;
       injectedCheckboxTip = true;

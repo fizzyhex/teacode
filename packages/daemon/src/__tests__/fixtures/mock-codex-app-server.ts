@@ -7,6 +7,7 @@ import { describeInput } from "./describe-input.ts";
 const rl = createInterface({ input: process.stdin });
 let nextId = 1000;
 let threadPolicy: unknown = null;
+let threadsStarted = 0;
 const threadCwds = new Map<string, string>();
 const pending = new Map<number, (result: unknown) => void>();
 
@@ -80,11 +81,14 @@ async function handle(msg: any): Promise<void> {
     case "initialized":
       return;
     case "thread/start":
-    case "thread/resume":
+    case "thread/resume": {
       threadPolicy = { approvalPolicy: params.approvalPolicy, sandbox: params.sandbox };
-      threadCwds.set(params.threadId ?? "thread-1", params.cwd);
-      send({ id, result: { thread: { id: params.threadId ?? "thread-1" } } });
+      // A new thread each thread/start (thread-1, thread-2...); a resume keeps its id.
+      const threadId = params.threadId ?? `thread-${++threadsStarted}`;
+      threadCwds.set(threadId, params.cwd);
+      send({ id, result: { thread: { id: threadId } } });
       return;
+    }
     case "turn/interrupt":
       send({ id, result: {} });
       interruptTurn?.();

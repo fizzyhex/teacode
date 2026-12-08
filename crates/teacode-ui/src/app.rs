@@ -840,6 +840,8 @@ struct Toast {
     id: u64,
     text: String,
     error: bool,
+    /// An Undo for a `/clear` (context_ring.rs).
+    undo: Option<context_ring::ClearUndo>,
 }
 
 #[derive(Default)]
@@ -1181,13 +1183,9 @@ impl TeaCodeApp {
 
         cx.subscribe(&chat_input, |this, input, ev, cx| match ev {
             TextInputEvent::Submit(_) => {
-                // Sent as canonical text: model pills as their handles.
-                let trimmed = input.read(cx).canonical_value().trim().to_string();
-                if !trimmed.is_empty() || !this.pending_attachments.is_empty() {
-                    if this.send_chat_message(trimmed, cx) {
-                        input.update(cx, |i, cx| i.clear(cx));
-                    }
-                }
+                // As the send button: canonical text (model pills as their
+                // handles), and `/compact` / `/clear [keep]` typed out run here.
+                this.send_draft(false, cx);
             }
             TextInputEvent::Changed(_) => {
                 this.sync_attachments_with_input(cx);
@@ -2015,13 +2013,35 @@ impl TeaCodeApp {
     fn toast(&mut self, text: impl Into<String>, error: bool, cx: &mut Context<Self>) {
         let id = self.next_toast;
         self.next_toast += 1;
-        self.toasts.push(Toast { id, text: text.into(), error });
+        self.push_toast(Toast { id, text: text.into(), error, undo: None }, cx);
+    }
+
+    /// A toast with an Undo button (a `/clear`), up a little longer to reach it.
+    fn toast_with_undo(&mut self, text: impl Into<String>, undo: context_ring::ClearUndo, cx: &mut Context<Self>) {
+        let id = self.next_toast;
+        self.next_toast += 1;
+        self.push_toast(Toast { id, text: text.into(), error: false, undo: Some(undo) }, cx);
+    }
+
+    fn push_toast(&mut self, toast: Toast, cx: &mut Context<Self>) {
+        let id = toast.id;
+        let error = toast.error;
+        let has_undo = toast.undo.is_some();
+        self.toasts.push(toast);
         if self.toasts.len() > 3 {
             self.toasts.remove(0);
         }
         cx.notify();
         // A sentence of explanation gets time to be read.
-        let ms = if error { 5000 } else if self.toasts.last().is_some_and(|t| t.text.len() > 60) { 4500 } else { 1800 };
+        let ms = if has_undo {
+            6000
+        } else if error {
+            5000
+        } else if self.toasts.last().is_some_and(|t| t.text.len() > 60) {
+            4500
+        } else {
+            1800
+        };
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(ms)).await;
             let _ = this.update(cx, |app, cx| {
@@ -2124,7 +2144,12 @@ impl TeaCodeApp {
             RpcInbox::Response { tag, result } if tag.starts_with("ask.") => {
                 self.handle_ask_response(&tag, result, cx);
             }
-            RpcInbox::Response { tag, result } if tag.starts_with("context.usage:") || tag.starts_with("compaction.run:") => {
+            RpcInbox::Response { tag, result }
+                if tag.starts_with("context.usage:")
+                    || tag.starts_with("compaction.run:")
+                    || tag.starts_with("context.clear:")
+                    || tag.starts_with("context.restore:") =>
+            {
                 self.handle_context_response(&tag, result, cx);
             }
             RpcInbox::Response { tag, result } if tag.starts_with("composer.") => {
@@ -2696,6 +2721,15 @@ impl TeaCodeApp {
             DaemonEvent::ContextUpdated { session_id, usage } => {
                 self.on_context_updated(session_id, usage, cx);
             }
+            DaemonEvent::ContextCleared { session_id, subagent_id, compaction } => {
+                self.on_context_cleared(session_id, subagent_id, compaction, cx);
+            }
+            DaemonEvent::ContextRestored { session_id, subagent_id, clear_id } => {
+                self.on_context_restored(session_id, subagent_id, clear_id, cx);
+            }
+            DaemonEvent::SessionCleared { session_id, subagent_id, .. } => {
+                self.on_session_cleared(session_id, subagent_id, cx);
+            }
             DaemonEvent::SubagentSpawned {
                 session_id,
                 subagent_id,
@@ -2726,6 +2760,7 @@ impl TeaCodeApp {
                             sections: Vec::new(),
                             tools: Vec::new(),
                             turns: Vec::new(),
+                            compactions: Vec::new(),
                         });
                     }
                 }
@@ -3347,6 +3382,11 @@ impl TeaCodeApp {
     fn send_draft(&mut self, no_follow_up: bool, cx: &mut Context<Self>) {
         let text = self.chat_input.read(cx).canonical_value().trim().to_string();
         if text.is_empty() && self.pending_attachments.is_empty() {
+            return;
+        }
+        if let Some(keep) = context_ring::parse_clear_command(&text).filter(|_| self.pending_attachments.is_empty() && self.can_drive_principal()) {
+            self.chat_input.update(cx, |i, cx| i.clear(cx));
+            self.run_clear(keep, cx);
             return;
         }
         if let Some(instructions) = context_ring::parse_compact_command(&text).filter(|_| self.pending_attachments.is_empty()) {
@@ -13301,8 +13341,11 @@ impl TeaCodeApp {
             }
         }
         timeline.extend(self.active_asks().into_iter().cloned().map(TimelineItem::Ask));
-        if let (None, Some(d)) = (active_sub, detail) {
-            timeline.extend(d.compactions.iter().cloned().map(TimelineItem::Compaction));
+        // The main conversation's compactions and clears, or the subagent's clears.
+        match (active_sub, detail) {
+            (None, Some(d)) => timeline.extend(d.compactions.iter().cloned().map(TimelineItem::Compaction)),
+            (Some(s), _) => timeline.extend(s.compactions.iter().cloned().map(TimelineItem::Compaction)),
+            _ => {}
         }
         if streaming_active {
             let live_key = Self::live_key(&session_id, self.active_subagent_id());
@@ -14001,7 +14044,26 @@ impl Render for TeaCodeApp {
                                 .max_w(px(520.))
                                 .text_size(px(12.))
                                 .text_color(if t.error { colors::ACCENT_RED() } else { colors::TEXT_PRIMARY() })
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
                                 .child(t.text.clone())
+                                .when_some(t.undo.clone(), |d, undo| {
+                                    let toast_id = t.id;
+                                    d.child(
+                                        div()
+                                            .id(SharedString::from(format!("toast-undo-{toast_id}")))
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded(px(5.))
+                                            .cursor_pointer()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(colors::ACCENT_LEAF())
+                                            .hover(|s| s.bg(colors::BG_HOVER()))
+                                            .child("Undo")
+                                            .on_click(cx.listener(move |this, _ev, _w, cx| this.undo_clear(toast_id, undo.clone(), cx))),
+                                    )
+                                })
                         })),
                 )
             })

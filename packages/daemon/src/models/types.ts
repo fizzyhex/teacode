@@ -144,4 +144,9 @@ export interface ModelProviderAdapter {
    * when the agent accepts them.
    */
   compact?(req: StreamRequest, instructions?: string): AsyncIterable<StreamChunk>;
+  /**
+   * Drop the agent's own conversation for `sessionKey` (every role): after a
+   * `/clear`, the next turn starts a fresh native session instead of resuming.
+   */
+  forget?(sessionKey: string): void;
 }

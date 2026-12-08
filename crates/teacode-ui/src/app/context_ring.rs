@@ -1,5 +1,5 @@
 //! Context usage and compaction: the ring beside the send button (with its
-//! hover card), `/compact`, and the transcript's compaction dividers.
+//! hover card), `/compact`, `/clear`, and the transcript's compaction dividers.
 //! Mirrors `packages/pwa/src/components/ContextRing.tsx` and `CompactionBreak.tsx`.
 
 use std::collections::HashSet;
@@ -78,8 +78,18 @@ pub(super) fn format_tokens(n: u64) -> String {
     }
 }
 
-/// "Compacted · 142 messages · 38k → 4k tokens" (what the agent didn't report is left out).
+/// Whether a divider is a `/clear` (nothing to expand) rather than a compaction.
+pub(super) fn is_clear(c: &CompactionInfo) -> bool {
+    c.kind.as_deref() == Some("clear")
+}
+
+/// "Compacted · 142 messages · 38k → 4k tokens" (what the agent didn't report is left out);
+/// "Context cleared · 14:05" for a `/clear`.
 pub(super) fn compaction_label(c: &CompactionInfo) -> String {
+    if is_clear(c) {
+        let at = clock_utc(&c.timestamp);
+        return if at.is_empty() { "Context cleared".to_string() } else { format!("Context cleared · {at}") };
+    }
     let mut parts = vec![match (&c.agent, c.source.as_str()) {
         (Some(agent), "vendor") => format!("{agent} compacted"),
         _ => "Compacted".to_string(),
@@ -93,6 +103,33 @@ pub(super) fn compaction_label(c: &CompactionInfo) -> String {
         _ => {}
     }
     parts.join(" · ")
+}
+
+/// `/clear` → Some(false); `/clear keep` or `/clear --keep` → Some(true) (keep
+/// the transcript); anything else → None. Mirrors `parseClearCommand` in the PWA.
+pub(super) fn parse_clear_command(text: &str) -> Option<bool> {
+    let rest = text.trim().strip_prefix("/clear")?;
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    match rest.trim() {
+        "" => Some(false),
+        arg if clear_keep_arg(arg) => Some(true),
+        _ => None,
+    }
+}
+
+/// The words after `/clear` picked from the menu: `keep` / `--keep` keep the transcript.
+pub(super) fn clear_keep_arg(rest: &str) -> bool {
+    matches!(rest.trim().to_ascii_lowercase().as_str(), "keep" | "--keep")
+}
+
+/// A `/clear` the toast can still take back (`context.restore`).
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct ClearUndo {
+    pub session_id: String,
+    pub subagent_id: Option<String>,
+    pub clear_id: String,
 }
 
 /// `/compact` → Some(""), `/compact focus on X` → Some("focus on X"), anything else → None.
@@ -155,6 +192,33 @@ impl TeaCodeApp {
                 self.context_ui.usage.insert(session_id.to_string(), usage);
                 cx.notify();
             }
+        } else if let Some(target) = tag.strip_prefix("context.clear:") {
+            match result {
+                Ok(v) => {
+                    let boundary = v.get("compaction").and_then(|c| c.get("id")).and_then(|id| id.as_str()).map(str::to_string);
+                    let archive = v.get("archiveId").and_then(|id| id.as_str()).map(str::to_string);
+                    let label = if archive.is_some() { "Conversation cleared" } else { "Context cleared" };
+                    match archive.or(boundary) {
+                        Some(clear_id) => {
+                            let (session_id, subagent_id) = match target.split_once('#') {
+                                Some((s, sub)) => (s.to_string(), Some(sub.to_string())),
+                                None => (target.to_string(), None),
+                            };
+                            let undo = ClearUndo { session_id, subagent_id, clear_id };
+                            self.toast_with_undo(label, undo, cx);
+                        }
+                        None => {
+                            let note = v.get("note").and_then(|n| n.as_str()).unwrap_or("Nothing to clear.").to_string();
+                            self.toast(note, false, cx);
+                        }
+                    }
+                }
+                Err(err) => self.toast(err, true, cx),
+            }
+        } else if tag.starts_with("context.restore:") {
+            if let Err(err) = result {
+                self.toast(err, true, cx);
+            }
         } else if let Some(session_id) = tag.strip_prefix("compaction.run:") {
             if let Err(err) = result {
                 if self.context_ui.compacting.remove(session_id).is_some() {
@@ -193,6 +257,97 @@ impl TeaCodeApp {
         if let Some(note) = note.filter(|_| self.is_active(&session_id)) {
             self.toast(note, false, cx);
         }
+        cx.notify();
+    }
+
+    /// `context.cleared`: the divider goes into the main transcript, or the subagent's.
+    pub(super) fn on_context_cleared(
+        &mut self,
+        session_id: String,
+        subagent_id: Option<String>,
+        compaction: CompactionInfo,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(detail) = details_mut!(self).get_mut(&session_id) {
+            let list = match &subagent_id {
+                Some(sub) => detail.subagents.iter_mut().find(|s| &s.id == sub).map(|s| &mut s.compactions),
+                None => Some(&mut detail.compactions),
+            };
+            if let Some(list) = list {
+                if let Some(existing) = list.iter_mut().find(|x| x.id == compaction.id) {
+                    *existing = compaction;
+                } else {
+                    list.push(compaction);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// `context.restored`: a `/clear` was undone.
+    pub(super) fn on_context_restored(
+        &mut self,
+        session_id: String,
+        subagent_id: Option<String>,
+        clear_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(detail) = details_mut!(self).get_mut(&session_id) {
+            match &subagent_id {
+                Some(sub) => {
+                    if let Some(s) = detail.subagents.iter_mut().find(|s| &s.id == sub) {
+                        s.compactions.retain(|c| c.id != clear_id);
+                    }
+                }
+                None => detail.compactions.retain(|c| c.id != clear_id),
+            }
+        }
+        cx.notify();
+    }
+
+    /// `session.cleared`: a default `/clear` started the conversation over (or
+    /// its Undo brought it back): reload the session so the old timeline goes.
+    pub(super) fn on_session_cleared(&mut self, session_id: String, subagent_id: Option<String>, cx: &mut Context<Self>) {
+        if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+            // A main-conversation clear closes its subagent tabs.
+            if subagent_id.is_none() && self.active_subagent_id().is_some() {
+                self.focus_tab_by_id(&format!("{session_id}:chat"), cx);
+            }
+            self.client.call("session.get", "session.get", json!({ "id": session_id }));
+            self.request_context_usage(&session_id);
+        }
+        cx.notify();
+    }
+
+    /// `/clear [keep]` on the active tab (a subagent's, else the main
+    /// conversation). Default: the conversation starts over and its transcript
+    /// goes (archived by the daemon); `keep`: only the model's context is cut.
+    pub(super) fn run_clear(&mut self, keep: bool, cx: &mut Context<Self>) {
+        let Some(session_id) = self.active_session_id.clone() else { return };
+        let subagent_id = self.active_subagent_id().map(str::to_string);
+        let mut params = json!({ "sessionId": session_id });
+        if keep {
+            params["keep"] = json!(true);
+        }
+        let tag = match &subagent_id {
+            Some(sub) => {
+                params["subagentId"] = json!(sub);
+                format!("context.clear:{session_id}#{sub}")
+            }
+            None => format!("context.clear:{session_id}"),
+        };
+        self.client.call(tag, "context.clear", params);
+        cx.notify();
+    }
+
+    /// The toast's Undo: take the `/clear` back while nothing has followed it.
+    pub(super) fn undo_clear(&mut self, toast_id: u64, undo: ClearUndo, cx: &mut Context<Self>) {
+        self.toasts.retain(|t| t.id != toast_id);
+        let mut params = json!({ "sessionId": undo.session_id, "clearId": undo.clear_id });
+        if let Some(sub) = &undo.subagent_id {
+            params["subagentId"] = json!(sub);
+        }
+        self.client.call(format!("context.restore:{}", undo.session_id), "context.restore", params);
         cx.notify();
     }
 
@@ -620,7 +775,11 @@ impl TeaCodeApp {
             .when(has_summary, |d| {
                 d.hover(|s| s.bg(colors::BG_HOVER()).border_color(colors::BORDER_STRONG()).text_color(colors::TEXT_PRIMARY()))
             })
-            .child(icon(Icon::ArrowsInSimple, scale::ICON_SM, if expanded { colors::ACCENT_LEAF() } else { colors::TEXT_MUTED() }))
+            .child(icon(
+                if is_clear(c) { Icon::Eraser } else { Icon::ArrowsInSimple },
+                scale::ICON_SM,
+                if expanded { colors::ACCENT_LEAF() } else { colors::TEXT_MUTED() },
+            ))
             .child(compaction_label(c))
             .when(has_summary, |d| {
                 d.child(icon(if expanded { Icon::CaretUp } else { Icon::CaretDown }, 10.5, colors::TEXT_MUTED()))
@@ -727,6 +886,33 @@ mod tests {
     }
 
     #[test]
+    fn clear_command_and_divider() {
+        assert_eq!(parse_clear_command("/clear"), Some(false));
+        assert_eq!(parse_clear_command("  /clear "), Some(false));
+        assert_eq!(parse_clear_command("/clear keep"), Some(true));
+        assert_eq!(parse_clear_command("/clear --keep"), Some(true));
+        assert_eq!(parse_clear_command("/clear the cache"), None);
+        assert_eq!(parse_clear_command("/clearing"), None);
+        assert!(clear_keep_arg(" keep "));
+        assert!(!clear_keep_arg(""));
+        let c = CompactionInfo {
+            id: "c".into(),
+            timestamp: "2026-01-01T14:05:00Z".into(),
+            kind: Some("clear".into()),
+            trigger: "manual".into(),
+            source: "teacode".into(),
+            agent: None,
+            compacted_count: 12,
+            tokens_before: Some(38_000),
+            tokens_after: None,
+            summary: String::new(),
+            instructions: None,
+        };
+        assert!(is_clear(&c));
+        assert_eq!(compaction_label(&c), "Context cleared · 14:05");
+    }
+
+    #[test]
     fn compact_command_takes_trailing_instructions() {
         assert_eq!(parse_compact_command("/compact").as_deref(), Some(""));
         assert_eq!(parse_compact_command(" /compact focus on the API design ").as_deref(), Some("focus on the API design"));
@@ -739,6 +925,7 @@ mod tests {
         let c = CompactionInfo {
             id: "c".into(),
             timestamp: "2026-01-01T00:00:00Z".into(),
+            kind: None,
             trigger: "manual".into(),
             source: "teacode".into(),
             agent: None,

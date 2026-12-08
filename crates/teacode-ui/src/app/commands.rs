@@ -1,4 +1,4 @@
-//! Client-side slash commands (`/ts-serve`, `/ts-share`, `/devices`, `/mcp`, `/approvals`, `/schedule`, `/compact`)
+//! Client-side slash commands (`/ts-serve`, `/ts-share`, `/devices`, `/mcp`, `/approvals`, `/schedule`, `/compact`, `/clear`)
 //! and the command picker popover anchored to the composer.
 
 use super::*;
@@ -14,11 +14,14 @@ pub(super) enum SlashCommandAction {
     Approvals,
     Schedule,
     Compact,
+    Clear,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SlashCommand {
     pub name: &'static str,
+    /// Its optional argument, shown after the name (`[keep]`); "" for none.
+    pub hint: &'static str,
     pub description: &'static str,
     pub icon: Icon,
     pub owner_only: bool,
@@ -28,6 +31,7 @@ pub(super) struct SlashCommand {
 pub(super) const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "ts-serve",
+        hint: "",
         description: "Serve teacode on your tailnet",
         icon: Icon::Broadcast,
         owner_only: true,
@@ -35,6 +39,7 @@ pub(super) const SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "ts-share",
+        hint: "",
         description: "Share this session with an invite link",
         icon: Icon::Link,
         owner_only: true,
@@ -42,6 +47,7 @@ pub(super) const SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "devices",
+        hint: "",
         description: "Manage mesh and paired devices",
         icon: Icon::Laptop,
         owner_only: true,
@@ -49,6 +55,7 @@ pub(super) const SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "mcp",
+        hint: "",
         description: "Toggle MCP servers across devices",
         icon: Icon::Stack,
         owner_only: true,
@@ -56,6 +63,7 @@ pub(super) const SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "approvals",
+        hint: "",
         description: "Ask before agents run tools",
         icon: Icon::ShieldCheck,
         owner_only: true,
@@ -63,6 +71,7 @@ pub(super) const SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "schedule",
+        hint: "",
         description: "Schedule the current draft for later",
         icon: Icon::Clock,
         owner_only: false,
@@ -70,10 +79,19 @@ pub(super) const SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "compact",
+        hint: "",
         description: "Summarise the context to free up space",
         icon: Icon::ArrowsInSimple,
         owner_only: false,
         action: SlashCommandAction::Compact,
+    },
+    SlashCommand {
+        name: "clear",
+        hint: "[keep]",
+        description: "Start the conversation fresh; keep leaves the transcript visible",
+        icon: Icon::Eraser,
+        owner_only: false,
+        action: SlashCommandAction::Clear,
     },
 ];
 
@@ -96,7 +114,7 @@ pub(super) fn filter_slash_commands(
             if cmd.action == SlashCommandAction::Schedule && !can_chat {
                 return false;
             }
-            if cmd.action == SlashCommandAction::Compact && !can_drive {
+            if matches!(cmd.action, SlashCommandAction::Compact | SlashCommandAction::Clear) && !can_drive {
                 return false;
             }
             true
@@ -261,6 +279,12 @@ impl TeaCodeApp {
                 self.chat_input.update(cx, |i, cx| i.clear(cx));
                 self.run_compaction(instructions, cx);
             }
+            SlashCommandAction::Clear => {
+                // `keep` after it keeps the transcript.
+                let keep = context_ring::clear_keep_arg(self.chat_input.read(cx).value());
+                self.chat_input.update(cx, |i, cx| i.clear(cx));
+                self.run_clear(keep, cx);
+            }
         }
         cx.notify();
     }
@@ -355,7 +379,19 @@ impl TeaCodeApp {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(colors::TEXT_PRIMARY())
-                                    .child(format!("/{}", cmd.name)),
+                                    .child(format!("/{}", cmd.name))
+                                    .when(!cmd.hint.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .ml(px(6.))
+                                                .font_weight(FontWeight::NORMAL)
+                                                .text_size(px(11.))
+                                                .text_color(colors::TEXT_MUTED())
+                                                .child(cmd.hint),
+                                        )
+                                        .flex()
+                                        .items_baseline()
+                                    }),
                             )
                             .child(
                                 div()
@@ -503,7 +539,7 @@ mod tests {
     fn owner_sees_all_commands_and_guest_sees_only_non_owner() {
         let owner_all = filter_slash_commands("", true, true, true);
         let names: Vec<&str> = owner_all.iter().map(|c| c.name).collect();
-        assert_eq!(names, vec!["ts-serve", "ts-share", "devices", "mcp", "approvals", "schedule", "compact"]);
+        assert_eq!(names, vec!["ts-serve", "ts-share", "devices", "mcp", "approvals", "schedule", "compact", "clear"]);
 
         let guest_chat = filter_slash_commands("", false, true, false);
         let guest_names: Vec<&str> = guest_chat.iter().map(|c| c.name).collect();
@@ -512,12 +548,26 @@ mod tests {
         let guest_view = filter_slash_commands("", false, false, false);
         assert!(guest_view.is_empty());
 
-        // A guest who can drive the session may compact it.
+        // A guest who can drive the session may compact or clear it.
         let guest_drive: Vec<&str> = filter_slash_commands("", false, true, true).iter().map(|c| c.name).collect();
-        assert_eq!(guest_drive, vec!["schedule", "compact"]);
+        assert_eq!(guest_drive, vec!["schedule", "compact", "clear"]);
         let comp = filter_slash_commands("comp", true, true, true);
         assert_eq!(comp.len(), 1);
         assert_eq!(comp[0].action, SlashCommandAction::Compact);
+    }
+
+    #[test]
+    fn clear_command_lists_for_drivers_only() {
+        let clear = filter_slash_commands("cle", true, true, true);
+        assert_eq!(clear.len(), 1);
+        assert_eq!(clear[0].action, SlashCommandAction::Clear);
+        assert_eq!(clear[0].description, "Start the conversation fresh; keep leaves the transcript visible");
+        assert_eq!(clear[0].hint, "[keep]");
+        assert!(!clear[0].owner_only);
+        // Found by what it does, too.
+        assert!(filter_slash_commands("transcript", true, true, true).iter().any(|c| c.action == SlashCommandAction::Clear));
+        // A chat-only guest can't.
+        assert!(filter_slash_commands("clear", false, true, false).is_empty());
     }
 
     #[test]

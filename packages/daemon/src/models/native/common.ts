@@ -196,6 +196,15 @@ export class NativeSessionBindings {
     this.save(all);
   }
 
+  /** Forget every role's binding for `sessionKey` (`<sessionKey>:<role>`), not its subagents'. */
+  deleteSession(sessionKey: string): void {
+    const all = this.load();
+    const doomed = Object.keys(all).filter((k) => isSessionKeyOf(k, sessionKey));
+    if (doomed.length === 0) return;
+    for (const k of doomed) delete all[k];
+    this.save(all);
+  }
+
   private load(): Record<string, NativeSessionBinding> {
     if (this.cache) return this.cache;
     try {
@@ -217,6 +226,16 @@ export class NativeSessionBindings {
       // Losing a binding only costs a transcript replay on the next turn.
     }
   }
+}
+
+/**
+ * Whether an adapter's map key (`<sessionKey>:<role>`) belongs to `sessionKey`
+ * itself. A subagent's key is `<sessionId>:<subagentId>:<role>`, so the main
+ * session's prefix alone would also match its subagents.
+ */
+export function isSessionKeyOf(key: string, sessionKey: string): boolean {
+  const prefix = `${sessionKey}:`;
+  return key.startsWith(prefix) && !key.slice(prefix.length).includes(":");
 }
 
 export function defaultBindingsFile(): string {

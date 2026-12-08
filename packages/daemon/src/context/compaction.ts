@@ -37,8 +37,11 @@ export function estimateEntryTokens(entry: SessionLogEntry): number {
       (entry.thinking?.length ?? 0) +
       (entry.toolCalls ? JSON.stringify(entry.toolCalls).length : 0);
   } else if (entry.type === "tool_result") chars = entry.content.length;
-  else if (entry.type === "compaction") chars = entry.summary.length;
-  else return 0;
+  else if (entry.type === "compaction") {
+    // A clear (or a vendor compaction teacode has no summary for) adds nothing.
+    if (!entry.summary.trim()) return 0;
+    chars = entry.summary.length;
+  } else return 0;
   return Math.ceil(chars / 4) + 12;
 }
 

@@ -539,6 +539,16 @@ export class ModelRegistry {
     return adapter?.compact ? adapter.compact(req, instructions) : null;
   }
 
+  /**
+   * After a `/clear`: drop the vendor agents' own conversations for
+   * `sessionKey`, so their next turn starts fresh (seeded only with what
+   * follows the clear) instead of resuming what came before.
+   */
+  forgetNative(sessionKey: string): void {
+    for (const adapter of new Set(this.customAdapters.values())) adapter.forget?.(sessionKey);
+    this.providers?.forgetSession(sessionKey);
+  }
+
   setDaemonHttpUrl(url: string, token?: string): void {
     this.agyAdapter.setDaemonHttpUrl(url, token);
     this.providers?.setDaemonHttpUrl(url, token);

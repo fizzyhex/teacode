@@ -1,17 +1,8 @@
 import { useState } from "preact/hooks";
 import type { ChatSection, CompactionInfo } from "../lib/protocol.ts";
-import { formatTokens } from "../state/context.ts";
+import { compactionLabel } from "../lib/context-usage.ts";
 import { Icon } from "./Icon.tsx";
 import { MarkdownBody } from "./MessageBody.tsx";
-
-/** "Compacted · 142 messages · 38k → 4k tokens" (parts the agent didn't report are left out). */
-export function compactionLabel(c: CompactionInfo): string {
-  const parts = [c.source === "vendor" && c.agent ? `${c.agent} compacted` : "Compacted"];
-  if (c.compactedCount > 0) parts.push(`${c.compactedCount} message${c.compactedCount === 1 ? "" : "s"}`);
-  if (c.tokensBefore && c.tokensAfter) parts.push(`${formatTokens(c.tokensBefore)} → ${formatTokens(c.tokensAfter)} tokens`);
-  else if (c.tokensBefore) parts.push(`from ${formatTokens(c.tokensBefore)} tokens`);
-  return parts.join(" · ");
-}
 
 /** The transcript's divider where the context was compacted; the summary opens below it. */
 export function CompactionBreak({ sessionId, compaction }: { sessionId: string; compaction: CompactionInfo }) {
@@ -38,7 +29,7 @@ export function CompactionBreak({ sessionId, compaction }: { sessionId: string; 
       >
         <span class="compaction-line" />
         <span class="compaction-label">
-          <Icon name="arrows-in-simple" class="icon-xs" />
+          <Icon name={compaction.kind === "clear" ? "eraser" : "arrows-in-simple"} class="icon-xs" />
           <span>{compactionLabel(compaction)}</span>
           {summary && <Icon name="caret-down" class="icon-xs compaction-caret" />}
         </span>

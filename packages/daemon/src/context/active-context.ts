@@ -8,9 +8,15 @@ type CompactionEntry = Extract<SessionLogEntry, { type: "compaction" }>;
  * Whether a compaction entry cuts teacode's own context. A vendor agent's
  * compaction without a summary only marks the transcript: teacode has
  * nothing to put in place of what it dropped, so its history stays.
+ * A `/clear` (kind "clear") always cuts, and leaves nothing in its place.
+ * Per-context-window notes (tips, macros, mention notes) re-arm at any boundary.
  */
 export function isContextBoundary(entry: SessionLogEntry): entry is CompactionEntry {
-  return entry.type === "compaction" && !(entry.source === "vendor" && !entry.summary.trim());
+  return entry.type === "compaction" && (entry.kind === "clear" || !(entry.source === "vendor" && !entry.summary.trim()));
+}
+
+export function isClearEntry(entry: SessionLogEntry): entry is CompactionEntry {
+  return entry.type === "compaction" && entry.kind === "clear";
 }
 
 /** Index of the latest compaction that cuts the context, or -1. */
@@ -34,6 +40,10 @@ export function activeContext(entries: readonly SessionLogEntry[]): {
   const at = latestBoundaryIndex(entries);
   if (at < 0) return { summary: null, entries: entries.filter((e) => !isContextBoundary(e)) };
   const summary = entries[at] as CompactionEntry;
+  // A clear keeps nothing from before it, and has no summary to show.
+  if (summary.kind === "clear") {
+    return { summary: null, entries: entries.slice(at + 1).filter((e) => e.type !== "compaction") };
+  }
   let from = at + 1;
   const upTo = entries.findIndex((e) => e.id === summary.compactedUpToId);
   if (upTo >= 0 && upTo < at) from = upTo + 1;
@@ -49,6 +59,7 @@ export function compactionInfos(entries: readonly SessionLogEntry[]): Compaction
     out.push({
       id: e.id,
       timestamp: e.timestamp,
+      kind: e.kind ?? "compact",
       trigger: e.trigger ?? "auto",
       source: e.source ?? "teacode",
       agent: e.agent,

@@ -679,6 +679,30 @@ export type TurnInfo = z.infer<typeof TurnInfoSchema>;
 export const SubagentStatusSchema = z.enum(["running", "completed", "failed", "stopped"]);
 export type SubagentStatus = z.infer<typeof SubagentStatusSchema>;
 
+/**
+ * A point where a session's context was compacted: the transcript draws a
+ * divider there. `source` "vendor" is a vendor agent's own compaction
+ * (Claude Code, Codex), whose summary teacode may not have. `kind` "clear"
+ * is `/clear`: the context restarts empty there, with no summary.
+ */
+export const CompactionInfoSchema = z.object({
+  id: z.string(),
+  timestamp: z.string(),
+  /** Absent: a compaction. */
+  kind: z.enum(["compact", "clear"]).optional(),
+  trigger: z.enum(["manual", "auto"]).default("auto"),
+  source: z.enum(["teacode", "vendor"]).default("teacode"),
+  /** Who compacted, for vendor compactions ("Claude Code"). */
+  agent: z.string().optional(),
+  /** Messages (log entries) folded into the summary; 0 when the agent didn't say. */
+  compactedCount: z.number(),
+  tokensBefore: z.number().optional(),
+  tokensAfter: z.number().optional(),
+  summary: z.string().default(""),
+  instructions: z.string().optional(),
+});
+export type CompactionInfo = z.infer<typeof CompactionInfoSchema>;
+
 export const SubagentDetailSchema = z.object({
   id: z.string(),
   sessionId: z.string(),
@@ -696,6 +720,8 @@ export const SubagentDetailSchema = z.object({
   sections: z.array(ChatSectionSchema).default([]),
   tools: z.array(ToolRunInfoSchema).default([]),
   turns: z.array(TurnInfoSchema).default([]),
+  /** Where the subagent's context was cleared (`/clear` on its tab). */
+  compactions: z.array(CompactionInfoSchema).default([]),
 });
 export type SubagentDetail = z.infer<typeof SubagentDetailSchema>;
 
@@ -712,27 +738,6 @@ export const BrowserTabInfoSchema = z.object({
   createdAt: z.string(),
 });
 export type BrowserTabInfo = z.infer<typeof BrowserTabInfoSchema>;
-
-/**
- * A point where a session's context was compacted: the transcript draws a
- * divider there. `source` "vendor" is a vendor agent's own compaction
- * (Claude Code, Codex), whose summary teacode may not have.
- */
-export const CompactionInfoSchema = z.object({
-  id: z.string(),
-  timestamp: z.string(),
-  trigger: z.enum(["manual", "auto"]).default("auto"),
-  source: z.enum(["teacode", "vendor"]).default("teacode"),
-  /** Who compacted, for vendor compactions ("Claude Code"). */
-  agent: z.string().optional(),
-  /** Messages (log entries) folded into the summary; 0 when the agent didn't say. */
-  compactedCount: z.number(),
-  tokensBefore: z.number().optional(),
-  tokensAfter: z.number().optional(),
-  summary: z.string().default(""),
-  instructions: z.string().optional(),
-});
-export type CompactionInfo = z.infer<typeof CompactionInfoSchema>;
 
 export const ContextCategoryKeySchema = z.enum([
   "system",
@@ -1579,6 +1584,24 @@ export const RpcMethods = {
   "context.usage": z.object({
     sessionId: SessionRefSchema,
   }),
+  /**
+   * `/clear`: the conversation (main, or a subagent's) starts fresh. By
+   * default its transcript goes too: the log is archived in the session's
+   * folder and a new one begins (response files stay on disk). `keep`
+   * (`/clear keep`): only the model's context is cut, at an inline boundary.
+   * Result: `{ compaction }` (keep), `{ archiveId }` (default), or `{ note }`.
+   */
+  "context.clear": z.object({
+    sessionId: SessionRefSchema,
+    subagentId: SafeIdSchema.optional(),
+    keep: z.boolean().optional(),
+  }),
+  /** Undo a `/clear` while nothing has followed it: `clearId` is the boundary's id or the archive's. */
+  "context.restore": z.object({
+    sessionId: SessionRefSchema,
+    subagentId: SafeIdSchema.optional(),
+    clearId: z.string(),
+  }),
   "browser.opened": z.object({
     sessionId: SafeIdSchema,
     browser: BrowserTabInfoSchema,
@@ -1755,6 +1778,8 @@ export const SESSION_REF_PARAMS = {
   "files.stat": "sessionId",
   "compaction.run": "sessionId",
   "context.usage": "sessionId",
+  "context.clear": "sessionId",
+  "context.restore": "sessionId",
   "macros.list": "sessionId",
   "skills.setEnabled": "sessionId",
   "ask.answer": "sessionId",
@@ -2022,6 +2047,31 @@ export const DaemonEventSchema = z.discriminatedUnion("type", [
     compaction: CompactionInfoSchema.optional(),
     /** Why nothing was compacted, or how it was done, when that's worth saying. */
     note: z.string().optional(),
+  }),
+  /** `/clear` cut the context of a session (or one of its subagents): the transcript draws `compaction` there. */
+  z.object({
+    type: z.literal("context.cleared"),
+    sessionId: z.string(),
+    subagentId: z.string().optional(),
+    compaction: CompactionInfoSchema,
+  }),
+  /**
+   * A default `/clear` started the conversation (main, or a subagent's) over,
+   * or its Undo brought the archived one back: clients reload the session.
+   */
+  z.object({
+    type: z.literal("session.cleared"),
+    sessionId: z.string(),
+    subagentId: z.string().optional(),
+    archiveId: z.string(),
+    restored: z.boolean().optional(),
+  }),
+  /** A `/clear keep` was undone: its divider goes. */
+  z.object({
+    type: z.literal("context.restored"),
+    sessionId: z.string(),
+    subagentId: z.string().optional(),
+    clearId: z.string(),
   }),
   /** A session's context usage changed (after a turn or a compaction). */
   z.object({

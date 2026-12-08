@@ -115,11 +115,13 @@ export function insertToken(
 // Slash commands (mirrors crates/teacode-ui/src/app/commands.rs)
 // ---------------------------------------------------------------------------
 
-export type SlashCommandAction = "devices" | "mcp" | "schedule" | "compact";
-export type SlashCommandIcon = "laptop" | "stack" | "clock" | "arrows-in-simple";
+export type SlashCommandAction = "devices" | "mcp" | "schedule" | "compact" | "clear";
+export type SlashCommandIcon = "laptop" | "stack" | "clock" | "arrows-in-simple" | "eraser";
 
 export interface SlashCommand {
   name: string;
+  /** Its optional argument, shown after the name (`[keep]`). */
+  hint?: string;
   description: string;
   icon: SlashCommandIcon;
   ownerOnly: boolean;
@@ -162,6 +164,15 @@ export const SLASH_COMMANDS: readonly SlashCommand[] = [
     ownerOnly: false,
     requiresDrive: true,
     action: "compact",
+  },
+  {
+    name: "clear",
+    hint: "[keep]",
+    description: "Start the conversation fresh; keep leaves the transcript visible",
+    icon: "eraser",
+    ownerOnly: false,
+    requiresDrive: true,
+    action: "clear",
   },
 ];
 
