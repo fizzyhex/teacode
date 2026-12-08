@@ -886,7 +886,7 @@ impl TeaCodeApp {
     }
 }
 
-pub(crate) use providers::provider_logo_svg;
+pub(crate) use providers::{provider_logo_key, provider_logo_svg};
 
 pub struct TeaCodeApp {
     pub(crate) client: DaemonClient,

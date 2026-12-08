@@ -402,7 +402,6 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
                         >
                           <span class="swipe-action-label">
                             <Icon name="pencil-simple" class="swipe-action-icon" />
-                            <span class="swipe-action-text">Rename</span>
                           </span>
                         </button>
                         <button
@@ -414,7 +413,6 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
                         >
                           <span class="swipe-action-label">
                             <Icon name="trash" class="swipe-action-icon" />
-                            <span class="swipe-action-text">Delete</span>
                           </span>
                         </button>
                       </div>

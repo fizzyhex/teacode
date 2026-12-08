@@ -99,13 +99,30 @@ fn fallback_logo_key(provider: &str) -> Option<&'static str> {
 
 /// A provider's vendor mark (SVG) without the app's provider list: the id
 /// itself when it names a mark, else the API-provider fallback. For toasts.
-pub(crate) fn provider_logo_svg(provider: &str) -> Option<&'static [u8]> {
+/// Each provider's logo key from the daemon's catalog (`ProviderInfo::logo`), so
+/// code without the app (toasts) picks the same mark the chat shows.
+static CATALOG_LOGOS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// The logo key the chat uses for `provider`: the catalog's, else the built-in fallback.
+pub(crate) fn provider_logo_key(provider: &str) -> Option<String> {
     let effective = match provider.strip_prefix("remote:") {
         Some(rest) => rest.split_once(':').map(|(_, p)| p).unwrap_or(provider),
         None => provider,
     };
-    let find = |key: &str| LOGOS.iter().find(|(k, _)| *k == key).map(|(_, b)| *b);
-    find(effective).or_else(|| fallback_logo_key(effective).and_then(find))
+    let from_catalog = CATALOG_LOGOS
+        .lock()
+        .ok()
+        .and_then(|m| m.iter().find(|(id, _)| id == effective).map(|(_, k)| k.clone()));
+    from_catalog
+        .or_else(|| LOGOS.iter().any(|(k, _)| *k == effective).then(|| effective.to_string()))
+        .or_else(|| fallback_logo_key(effective).map(str::to_string))
+        .filter(|k| LOGOS.iter().any(|(l, _)| l == k))
+}
+
+/// The SVG of the mark the chat shows for `provider`.
+pub(crate) fn provider_logo_svg(provider: &str) -> Option<&'static [u8]> {
+    let key = provider_logo_key(provider)?;
+    LOGOS.iter().find(|(k, _)| *k == key).map(|(_, b)| *b)
 }
 
 fn fmt_bytes(n: u64) -> String {
@@ -203,6 +220,10 @@ impl TeaCodeApp {
     pub(super) fn upsert_provider(&mut self, info: ProviderInfo) {
         // A status change brings a dismissed card back.
         self.provider_ui.dismissed.retain(|(id, st)| id != &info.id || *st == info.status);
+        if let Ok(mut m) = CATALOG_LOGOS.lock() {
+            m.retain(|(id, _)| id != &info.id);
+            m.push((info.id.clone(), info.logo.clone()));
+        }
         match self.provider_ui.providers.iter_mut().find(|p| p.id == info.id) {
             Some(existing) => *existing = info,
             None => self.provider_ui.providers.push(info),

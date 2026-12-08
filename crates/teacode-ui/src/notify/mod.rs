@@ -417,11 +417,14 @@ impl Notifier {
         let Some(toaster) = self.toaster.as_ref() else { return };
         let sound = decide::plays_sound(prefs, self.last_sound, now);
         let (reply_box, actions) = toast_xml::actions_for(kind, session, p.choice.as_ref());
-        let logo = p.provider.as_deref().and_then(|prov| self.logos.get(prov).cloned().unwrap_or_else(|| {
-            let made = provider_logo(prov);
-            self.logos.insert(prov.to_string(), made.clone());
-            made
-        }));
+        let logo = p.provider.as_deref().and_then(|prov| {
+            let key = crate::app::provider_logo_key(prov)?;
+            self.logos.get(&key).cloned().unwrap_or_else(|| {
+                let made = provider_logo(prov);
+                self.logos.insert(key, made.clone());
+                made
+            })
+        });
         let logo = logo.or_else(teacode_logo);
         let spec = ToastSpec {
             session: session.to_string(),
@@ -485,10 +488,13 @@ fn teacode_logo() -> Option<String> {
     write_cached(&path, TEACODE_PNG).then(|| path.display().to_string())
 }
 
-/// A provider's mark on a light disc, as a PNG the toast can show circle-cropped.
+/// The agent's mark, the same one the chat shows beside its replies (e.g. the
+/// Claude mark for Claude Code, not Anthropic's), on a light disc as a PNG the
+/// toast can show circle-cropped.
 fn provider_logo(provider: &str) -> Option<String> {
+    let key = crate::app::provider_logo_key(provider)?;
     let svg = crate::app::provider_logo_svg(provider)?;
-    let path: PathBuf = platform::cache_dir()?.join(format!("logo-{}.png", sanitize(provider)));
+    let path: PathBuf = platform::cache_dir()?.join(format!("logo-{}.png", sanitize(&key)));
     if path.exists() {
         return Some(path.display().to_string());
     }
