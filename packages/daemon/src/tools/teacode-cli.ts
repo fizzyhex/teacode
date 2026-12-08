@@ -912,6 +912,27 @@ function parseInputScript(script: string): BrowserInputAction[] {
 /** Names models guess for a browser subcommand, and the one they mean. */
 const BROWSER_ALIASES: Record<string, string> = { open: "new", goto: "page", navigate: "page", screenshot: "capture" };
 
+/** Tab listing lives under `tc tab`; models reach for it under `tc browser`. */
+const BROWSER_TAB_LIST_ALIASES = new Set(["list", "tabs"]);
+
+const BROWSER_NEW_USAGE =
+  "Usage: tc browser new [url|file] [--url <url>] [--title <t>] [--width <px>] [--height <px>] [--ephemeral] [--focus]";
+const BROWSER_PAGE_USAGE = "Usage: tc browser page [url|file] [--url <url>] [--back] [--forward] [--reload]";
+
+/** `--url <u>` / `--url=<u>` on new/page: its value, and whether it took the next argument; null when `a` is neither. */
+function browserUrlFlag(a: string, next: string | undefined): { value: string; usedNext: boolean } | null {
+  if (a !== "--url" && !a.startsWith("--url=")) return null;
+  const usedNext = a === "--url";
+  const value = usedNext ? next : a.slice("--url=".length);
+  if (!value) throw new Error("Missing value for --url.");
+  return { value, usedNext };
+}
+
+/** An option no new/page flag matches: a typo must not become a search query or URL. */
+function unknownBrowserOption(a: string, usage: string): Error {
+  return new Error(`Unknown option ${a.split("=")[0]}.\n${usage}`);
+}
+
 /**
  * A `tc browser new|page` target as the desktop should load it: a local file
  * (`./index.html`, `C:\site\a.html`, `~/x.html`) becomes a file:// URL for
@@ -935,6 +956,10 @@ async function cmdBrowser(args: string[]): Promise<void> {
   const sub = BROWSER_ALIASES[args[0] ?? ""] ?? args[0];
   if (!sub || sub === "--help" || sub === "-h" || sub === "help") {
     console.log(TOOL_HELP.browser);
+    return;
+  }
+  if (BROWSER_TAB_LIST_ALIASES.has(sub)) {
+    await cmdTab(["list", ...args.slice(1)]);
     return;
   }
 
@@ -969,7 +994,11 @@ async function cmdBrowser(args: string[]): Promise<void> {
       action = "new";
       for (let i = 0; i < filtered.length; i++) {
         const a = filtered[i]!;
-        if (a === "--title") {
+        const urlFlag = browserUrlFlag(a, filtered[i + 1]);
+        if (urlFlag) {
+          if (urlFlag.usedNext) i++;
+          params.url = browserTarget(urlFlag.value);
+        } else if (a === "--title") {
           params.title = filtered[++i];
         } else if (a.startsWith("--title=")) {
           params.title = a.slice("--title=".length);
@@ -985,6 +1014,8 @@ async function cmdBrowser(args: string[]): Promise<void> {
           params.ephemeral = true;
         } else if (a === "--focus") {
           params.focus = true;
+        } else if (a.startsWith("-") && a.length > 1) {
+          throw unknownBrowserOption(a, BROWSER_NEW_USAGE);
         } else if (!params.url) {
           params.url = browserTarget(a);
         }
@@ -995,12 +1026,18 @@ async function cmdBrowser(args: string[]): Promise<void> {
       action = "page";
       for (let i = 0; i < filtered.length; i++) {
         const a = filtered[i]!;
-        if (a === "--back") {
+        const urlFlag = browserUrlFlag(a, filtered[i + 1]);
+        if (urlFlag) {
+          if (urlFlag.usedNext) i++;
+          params.url = browserTarget(urlFlag.value);
+        } else if (a === "--back") {
           params.history = "back";
         } else if (a === "--forward") {
           params.history = "forward";
         } else if (a === "--reload") {
           params.history = "reload";
+        } else if (a.startsWith("-") && a.length > 1) {
+          throw unknownBrowserOption(a, BROWSER_PAGE_USAGE);
         } else if (!params.url) {
           params.url = browserTarget(a);
         }
@@ -1178,7 +1215,7 @@ async function cmdBrowser(args: string[]): Promise<void> {
       break;
     }
     default:
-      throw new Error(`Unknown browser subcommand: ${sub}\n\n${TOOL_HELP.browser}`);
+      throw new Error(`Unknown browser subcommand: ${sub}. To list tabs, run \`tc tab list\`.\n\n${TOOL_HELP.browser}`);
   }
 
   const res = await postDaemon("/api/browser", { action, tabId, params });
