@@ -10,7 +10,7 @@ import { SessionStore } from "../storage/session-store.ts";
 import { ModelRegistry } from "../models/registry.ts";
 import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "../models/types.ts";
 import { SessionEngine } from "../engine/session-engine.ts";
-import { isContextOverflowError } from "../context/overflow-error.ts";
+import { estimatePromptTokens, isContextOverflowError, promptWasTruncated, withPlainUserTurn } from "../context/context-overflow.ts";
 
 const model: ModelInfo = {
   id: "m",
@@ -89,12 +89,12 @@ describe("compact and retry on a context overflow", () => {
     await rm(root, { recursive: true, force: true }).catch(() => {});
   });
 
-  async function run(adapter: ModelProviderAdapter) {
-    const registry = new ModelRegistry({ enableAgyProbe: false, customAdapters: new Map([[model.provider, adapter]]) });
-    registry.registerModels([model]);
+  async function run(adapter: ModelProviderAdapter, m: ModelInfo = model) {
+    const registry = new ModelRegistry({ enableAgyProbe: false, customAdapters: new Map([[m.provider, adapter]]) });
+    registry.registerModels([m]);
     engine = new SessionEngine({ store, registry });
     const s = await engine.createSession({ cwd: root });
-    await engine.sendMessage({ sessionId: s.id, text: "@Fake do the long task" });
+    await engine.sendMessage({ sessionId: s.id, text: `@${m.agentAlias} do the long task` });
     return store.readLog(s.id);
   }
   const turnErrors = (log: Awaited<ReturnType<typeof run>>) =>
@@ -127,5 +127,92 @@ describe("compact and retry on a context overflow", () => {
     expect(adapter.summaries).toBe(0);
     expect(log.some((e) => e.type === "compaction")).toBe(false);
     expect(turnErrors(log)).toEqual(["401: invalid api key"]);
+  });
+
+  // Ollama with an 800-token window: the system prompt and tools alone (about 1000) are bigger, so every
+  // step "sent more than fits". What it reports back decides whether it was cut.
+  const small: ModelInfo = { ...model, provider: "ollama", agentAlias: "Ollama", contextWindow: 800 };
+
+  /** Two tool steps, then `third` as the third call, then an honest reply. Reported prompt sizes are `cut` tokens, then `honest`. */
+  class SilentlyCutAdapter implements ModelProviderAdapter {
+    readonly calls: StreamRequest[] = [];
+    summaries = 0;
+    private steps = 0;
+    constructor(private readonly third: "text" | "empty", private readonly cut = 200) {}
+    private usage(prompt: number): StreamChunk {
+      return { type: "usage", cacheStats: { inputTokens: prompt, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, cacheHitRate: 0 } };
+    }
+    async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+      this.calls.push(req);
+      if (req.tools.length === 0) {
+        this.summaries++;
+        yield { type: "text_delta", delta: "## Summary\n- the user asked for a long task" };
+        yield { type: "done", stopReason: "stop" };
+        return;
+      }
+      const step = this.steps++;
+      if (step < 2) {
+        yield { type: "tool_call_done", id: `c${step}`, name: "bash", arguments: { command: "echo hi", title: "Step" } };
+        yield this.usage(this.cut);
+        yield { type: "done", stopReason: "toolUse" };
+      } else if (step === 2) {
+        if (this.third === "text") yield { type: "text_delta", delta: "Answer from a cut prompt." };
+        yield this.usage(this.cut);
+        yield { type: "done", stopReason: "stop" };
+      } else {
+        yield { type: "text_delta", delta: "Recovered." };
+        yield this.usage(1_000_000);
+        yield { type: "done", stopReason: "stop" };
+      }
+    }
+  }
+
+  test("a prompt Ollama silently cut: the step is folded and asked again", async () => {
+    const adapter = new SilentlyCutAdapter("empty");
+    const log = await run(adapter, small);
+    expect(turnErrors(log)).toEqual([]);
+    expect(adapter.summaries).toBe(1);
+    expect(log.filter((e) => e.type === "compaction").length).toBe(1);
+    const last = log.filter((e) => e.type === "assistant").at(-1);
+    expect(last && last.type === "assistant" && last.text).toBe("Recovered.");
+    // The request after the compaction starts with the summary as a plain user message.
+    const retried = adapter.calls.filter((c) => c.tools.length > 0).at(-1)!;
+    expect(retried.messages[0]).toMatchObject({ role: "user" });
+    expect(retried.messages[0]!.content).toContain("<session_summary>");
+  });
+
+  test("a reply already given from a cut prompt is kept; the next step runs on the folded context", async () => {
+    const adapter = new SilentlyCutAdapter("text");
+    const log = await run(adapter, small);
+    expect(turnErrors(log)).toEqual([]);
+    expect(adapter.summaries).toBe(1);
+    expect(log.filter((e) => e.type === "compaction").length).toBe(1);
+    expect(log.some((e) => e.type === "assistant" && e.text === "Answer from a cut prompt.")).toBe(true);
+  });
+
+  test("a model that isn't Ollama is never taken for truncation", async () => {
+    const other = new SilentlyCutAdapter("text");
+    const log = await run(other, { ...small, provider: "vllm", agentAlias: "Vllm" });
+    expect(other.summaries).toBe(0);
+    expect(log.some((e) => e.type === "compaction")).toBe(false);
+  });
+});
+
+describe("prompt size checks", () => {
+  test("estimate, truncation and the plain user turn", () => {
+    const req = { systemPrompt: "s".repeat(400), messages: [{ content: "m".repeat(400) }], tools: [] as unknown[] };
+    expect(estimatePromptTokens(req)).toBe(Math.ceil((400 + 400 + 2) / 4));
+    expect(estimatePromptTokens({ ...req, messages: [{ content: "", media: [{ kind: "image" }] }] })).toBe(100 + 1 + 1_600);
+    // Sent more than the window and got far less back: cut. Honest, or it fit: not.
+    expect(promptWasTruncated(20_000, 15_900, 16_384)).toBe(true);
+    expect(promptWasTruncated(20_000, 19_000, 16_384)).toBe(false);
+    expect(promptWasTruncated(12_000, 3_000, 16_384)).toBe(false);
+    expect(promptWasTruncated(20_000, 0, 16_384)).toBe(false);
+
+    const tools = [{ role: "assistant", content: "x" }, { role: "toolResult", content: "y" }];
+    expect(withPlainUserTurn(tools)[0]).toEqual({ role: "user", content: "Continue." });
+    expect(withPlainUserTurn(tools).length).toBe(3);
+    const ok = [{ role: "user", content: "task" }, ...tools];
+    expect(withPlainUserTurn(ok)).toBe(ok);
   });
 });

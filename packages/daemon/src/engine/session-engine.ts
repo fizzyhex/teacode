@@ -65,7 +65,7 @@ import type { ResearchBackendKind, ToolResultMedia } from "../models/types.ts";
 import { describePreparedImage, prepareImageForModel } from "../models/image-prep.ts";
 import { buildLicensingToolDefinitions, buildMessagesFromLog, buildToolDefinitions } from "../context/prompt-builder.ts";
 import { MacroRegistry, type MacroDefinition } from "../context/macros.ts";
-import { isContextOverflowError } from "../context/overflow-error.ts";
+import { estimatePromptTokens, isContextOverflowError, promptWasTruncated } from "../context/context-overflow.ts";
 import { SKILL_INDEX_MACRO_ID, SkillRegistry } from "../context/skills.ts";
 import { defaultHubInert, McpHub } from "../mcp/mcp-hub.ts";
 import { teacodeHome } from "../models/native/common.ts";
@@ -3217,6 +3217,9 @@ export class SessionEngine {
         >();
         this.turnTools.set(turnKey, externalTools);
 
+        // What this step sends, to tell afterwards whether the server kept all of it.
+        const sentEstimate = estimatePromptTokens({ systemPrompt, messages, tools });
+        const statsBefore = lastCacheStats;
         const stream = this.registry.stream({
           sessionKey: turnKey,
           sessionId,
@@ -3437,23 +3440,37 @@ export class SessionEngine {
           }
         }
 
-        // The provider says the prompt didn't fit (Ollama: its own, smaller
-        // num_ctx truncated it): nothing of this step was kept, so fold the
-        // conversation and ask once more instead of failing the turn.
-        if (
-          turnError &&
-          !overflowRetried &&
-          !nativeAgent &&
-          !opts.subagentId &&
-          !abortController.signal.aborted &&
-          !assistantText.trim() &&
-          completedToolCalls.length === 0 &&
-          isContextOverflowError(turnError) &&
-          (await this.compactor.compactAfterOverflow(sessionId, resolved.model))
-        ) {
-          overflowRetried = true;
-          turnError = undefined;
-          continue;
+        // The prompt didn't fit the model's real window. Either the provider
+        // says so, or (Ollama) it cut the oldest messages without a word: the
+        // reported prompt size is far below what was sent. Fold the conversation.
+        // A step that kept nothing (no text, no writes) is asked again, once per
+        // turn; one that already said or wrote something keeps its reply and the
+        // next step runs on the folded context.
+        if (!nativeAgent && !opts.subagentId && !abortController.signal.aborted) {
+          const stepStats = lastCacheStats !== statsBefore ? lastCacheStats : undefined;
+          const truncated =
+            !turnError &&
+            resolved.model.provider === "ollama" &&
+            stepStats !== undefined &&
+            promptWasTruncated(
+              sentEstimate,
+              (stepStats.inputTokens ?? 0) + (stepStats.cacheReadTokens ?? 0) + (stepStats.cacheWriteTokens ?? 0),
+              resolved.model.contextWindow,
+            );
+          const overflowed = turnError ? isContextOverflowError(turnError) : truncated;
+          if (overflowed) {
+            const keptNothing =
+              !assistantText.trim() && liveWriteState.size === 0 && (!turnError || completedToolCalls.length === 0);
+            if (keptNothing && !overflowRetried) {
+              if (await this.compactor.compactAfterOverflow(sessionId, resolved.model)) {
+                overflowRetried = true;
+                turnError = undefined;
+                continue;
+              }
+            } else if (truncated) {
+              await this.compactor.compactAfterOverflow(sessionId, resolved.model);
+            }
+          }
         }
 
         // Persist plain text fallback into its allocated markdown section
