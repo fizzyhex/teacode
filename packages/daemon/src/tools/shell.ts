@@ -130,6 +130,14 @@ export function resolveBashExecutable(): ResolvedShell {
   return { binary: "/bin/sh", argsPrefix: ["-c"], kind: "bash" };
 }
 
+/** For Git Bash on Windows, its `usr/bin` and `bin` folders (where bash, sh and the unix tools live). */
+export function gitBashPathDirs(shell: ResolvedShell): string[] {
+  if (process.platform !== "win32" || shell.kind !== "bash") return [];
+  const m = /^(.*\\Git)\\(?:usr\\)?bin\\bash\.exe$/i.exec(shell.binary);
+  if (!m) return [];
+  return [`${m[1]}\\usr\\bin`, `${m[1]}\\bin`].filter((d) => existsSync(d));
+}
+
 export function resolvePowerShellExecutable(): ResolvedShell {
   if (process.env.TEACODE_POWERSHELL && existsSync(process.env.TEACODE_POWERSHELL)) {
     return { binary: process.env.TEACODE_POWERSHELL, argsPrefix: ["-NoProfile", "-Command"], kind: "powershell" };
@@ -525,7 +533,11 @@ export class ShellManager {
         env[k] = v;
       }
     }
-    env.PATH = existingPath ? `${this.binDir}${delimiter}${existingPath}` : this.binDir;
+    // Git Bash's own folders go ahead of the Windows PATH: run as `bash -c`
+    // (not a login shell) it doesn't add them, so a plain `bash` or `env bash`
+    // would find System32's bash.exe, the WSL launcher, first.
+    const front = [this.binDir, ...gitBashPathDirs(this.shell)];
+    env.PATH = [...front, ...(existingPath ? [existingPath] : [])].join(delimiter);
     env.TERM = "xterm-256color";
     if (this.daemonHttpUrl) {
       env.TEACODE_DAEMON_HTTP = this.daemonHttpUrl;

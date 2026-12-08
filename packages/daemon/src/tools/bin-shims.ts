@@ -21,8 +21,11 @@ function toPosixPath(p: string): string {
 function shimsFor(script: string): { sh: string; cmd: string } {
   const bunExec = process.execPath || "bun";
   return {
-    // Use LF line endings explicitly so Git Bash on Windows executes cleanly
-    sh: `#!/usr/bin/env bash\nexec "${toPosixPath(bunExec)}" run "${toPosixPath(script)}" "$@"\n`,
+    // Use LF line endings explicitly so Git Bash on Windows executes cleanly.
+    // `/bin/sh`, never `/usr/bin/env bash`: on Windows that searches PATH,
+    // where System32's bash.exe (the WSL launcher) can come before Git's and
+    // fail every call when no distro is installed.
+    sh: `#!/bin/sh\nexec "${toPosixPath(bunExec)}" run "${toPosixPath(script)}" "$@"\n`,
     cmd: `@echo off\r\n"${bunExec}" run "${script}" %*\r\n`,
   };
 }
@@ -87,7 +90,7 @@ export function ensureTeacodeBinShims(binDir: string): string {
     writeShims(
       binDir,
       {
-        sh: `#!/usr/bin/env bash\nexec "${toPosixPath(process.execPath)}" tc "$@"\n`,
+        sh: `#!/bin/sh\nexec "${toPosixPath(process.execPath)}" tc "$@"\n`,
         cmd: `@echo off\r\n"${process.execPath}" tc %*\r\n`,
       },
       false,

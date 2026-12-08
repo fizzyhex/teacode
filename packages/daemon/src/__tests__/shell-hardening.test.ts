@@ -246,3 +246,23 @@ describe("shell hardening (daemon)", () => {
     expect(CLAUDE_MCP_ENV).toEqual({ CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT: "0", CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS: "0" });
   });
 });
+
+describe("Windows shells never reach the WSL launcher", () => {
+  test("tc shims start with /bin/sh, not a PATH lookup of bash", async () => {
+    const { ensureTeacodeBinShims } = await import("../tools/bin-shims");
+    const { mkdtempSync, readFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const dir = mkdtempSync(join(tmpdir(), "tc-shims-"));
+    ensureTeacodeBinShims(dir);
+    expect(readFileSync(join(dir, "tc"), "utf8").startsWith("#!/bin/sh\n")).toBe(true);
+  });
+
+  test.if(process.platform === "win32")("Git Bash's folders come before System32 on PATH", async () => {
+    const { gitBashPathDirs, resolveBashExecutable } = await import("../tools/shell");
+    const shell = resolveBashExecutable();
+    if (!/\\Git\\/i.test(shell.binary)) return;
+    const dirs = gitBashPathDirs(shell);
+    expect(dirs.some((d) => /\\Git\\usr\\bin$/i.test(d))).toBe(true);
+  });
+});
