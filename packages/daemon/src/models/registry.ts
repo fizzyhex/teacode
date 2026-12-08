@@ -250,8 +250,11 @@ export class ModelRegistry {
    * need to be installed or signed in to.
    */
   async detect(refresh = false): Promise<ModelInfo[]> {
-    // Rows from linked devices alone don't count as having detected this machine's models.
-    if (this.all.some((m) => m.transport !== "remote") && !refresh) {
+    // Rows from linked devices don't count as having detected this machine's models. Once
+    // detected, a listing answers from the cache even when it found nothing: servers that
+    // didn't answer are re-probed with backoff in the background (refreshStaleOpenAICompat).
+    if ((this.detectedOnce || this.all.some((m) => m.transport !== "remote")) && !refresh) {
+      this.refreshStaleOpenAICompat();
       return this.all;
     }
     const nativeReady = this.providers
@@ -311,6 +314,7 @@ export class ModelRegistry {
 
     this.concrete = found;
     this.detectedOnce = true;
+    this.scheduleOpenAICompatRetry();
     // Wait briefly for native probes; slow ones report "checking" and update later via models.updated.
     let timer: ReturnType<typeof setTimeout> | undefined;
     await Promise.race([nativeReady, new Promise((r) => (timer = setTimeout(r, FIRST_DETECT_WAIT_MS)))]);
@@ -330,24 +334,94 @@ export class ModelRegistry {
     await this.refreshOpenAICompat();
   }
 
-  /** Re-probe OpenAI-compatible servers and swap their rows, leaving every other model as it is. */
-  async refreshOpenAICompat(): Promise<void> {
+  /**
+   * Re-probe OpenAI-compatible servers (all, or only `providerIds`) and swap
+   * their rows, leaving every other model as it is. A full refresh always emits
+   * `models.updated`; a partial one only when its rows changed.
+   */
+  async refreshOpenAICompat(providerIds?: readonly string[]): Promise<void> {
     const compat = this.openAICompat;
     if (!compat) return;
-    const before = new Set(compat.providerIds());
-    await compat.refresh().catch(() => []);
+    const registeredBefore = new Set(compat.providerIds());
+    let touched: Set<string>;
+    if (providerIds) {
+      const probed = await compat.refreshSome(providerIds).catch(() => [] as string[]);
+      if (probed.length === 0) return this.scheduleOpenAICompatRetry();
+      touched = new Set(probed);
+    } else {
+      await compat.refresh().catch(() => []);
+      touched = new Set([...registeredBefore, ...compat.providerIds()]);
+    }
     const after = new Set(compat.providerIds());
     let rows: ModelInfo[] = [];
     try {
       rows = (await this.piAdapter.detectAvailableModels())
-        .filter((m) => after.has(m.provider))
+        .filter((m) => touched.has(m.provider) && after.has(m.provider))
         .map((m) => compat.decorate(m));
     } catch {
       // Keep the rest of the catalog even if pi-ai listing fails.
     }
-    this.concrete = [...this.concrete.filter((m) => !before.has(m.provider) && !after.has(m.provider)), ...rows];
+    const old = this.concrete.filter((m) => touched.has(m.provider));
+    this.concrete = [...this.concrete.filter((m) => !touched.has(m.provider)), ...rows];
+    this.scheduleOpenAICompatRetry();
+    if (providerIds && JSON.stringify(old) === JSON.stringify(rows)) return;
     this.rebuild();
     this.emit({ type: "models.updated", models: this.all });
+  }
+
+  /** The background re-probe of endpoints that didn't answer (see scheduleOpenAICompatRetry). */
+  private compatRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private compatRetryAt: number | null = null;
+  /** A listing's re-probe in the background, so listings don't start another one. */
+  private compatStaleRefresh: Promise<void> | null = null;
+
+  /**
+   * The owner's own endpoints (settings.json) that didn't answer are tried
+   * again in the background with backoff (openai-compat.ts RETRY_BACKOFF), so
+   * a server started after the daemon shows up on its own. The usual local
+   * ports are only re-probed when models are listed (see detect).
+   */
+  private scheduleOpenAICompatRetry(): void {
+    const compat = this.openAICompat;
+    if (!compat || !this.detectedOnce || this.shutDown) return;
+    const custom = compat.sources().filter((s) => s.kind === "custom").map((s) => s.providerId);
+    const at = compat.nextRetryAt(custom);
+    if (at === this.compatRetryAt && this.compatRetryTimer) return;
+    if (this.compatRetryTimer) clearTimeout(this.compatRetryTimer);
+    this.compatRetryTimer = null;
+    this.compatRetryAt = at;
+    if (at === null) return;
+    const timer = setTimeout(() => {
+      this.compatRetryTimer = null;
+      this.compatRetryAt = null;
+      const due = compat.dueSources({ failedOnly: true }).filter((id) => custom.includes(id));
+      if (due.length === 0) return this.scheduleOpenAICompatRetry();
+      void this.refreshOpenAICompat(due).catch(() => {});
+    }, Math.max(0, at - compat.now()));
+    (timer as { unref?: () => void }).unref?.();
+    this.compatRetryTimer = timer;
+  }
+
+  /**
+   * A listing from the cache: servers that didn't answer and are past their
+   * backoff, and reachable ones whose list is stale, are re-probed in the
+   * background. The listing answers at once; new rows follow as `models.updated`.
+   */
+  private refreshStaleOpenAICompat(): void {
+    const compat = this.openAICompat;
+    if (!compat || this.compatStaleRefresh) return;
+    const due = compat.dueSources();
+    if (due.length === 0) return;
+    this.compatStaleRefresh = this.refreshOpenAICompat(due)
+      .catch(() => {})
+      .finally(() => {
+        this.compatStaleRefresh = null;
+      });
+  }
+
+  /** The background re-probe a listing started, if one is running (tests). */
+  pendingOpenAICompatRefresh(): Promise<void> | null {
+    return this.compatStaleRefresh;
   }
 
   /** A model's window as Ollama runs it was learned: update its row and tell the clients. */
@@ -594,7 +668,12 @@ export class ModelRegistry {
     this.providers?.setDaemonHttpUrl(url, token);
   }
 
+  private shutDown = false;
+
   shutdown(): void {
+    this.shutDown = true;
+    if (this.compatRetryTimer) clearTimeout(this.compatRetryTimer);
+    this.compatRetryTimer = null;
     this.agyClient.stop();
     this.agyResearcherClient.stop();
     this.providers?.shutdown();
