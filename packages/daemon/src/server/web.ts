@@ -649,8 +649,8 @@ export async function serveSessionFile(
   let abs: string;
   if (named === "~" || named.startsWith("~/")) abs = resolve(homedir(), named.slice(2));
   else if (isAbsoluteFilePath(named)) abs = resolve(named);
-  else if (transcript.cwd) abs = resolve(resolveCwd(transcript.cwd), named);
-  else return refuse(404, "missing");
+  // Relative names resolve where the session's shell runs: its folder, or home when it has none.
+  else abs = resolve(resolveCwd(transcript.cwd), named);
 
   // The owner and paired devices may open anything their own transcript links
   // (sensitive names, the daemon's own folder, files behind symlinks). The

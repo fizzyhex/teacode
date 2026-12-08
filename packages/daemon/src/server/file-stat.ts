@@ -33,8 +33,8 @@ export function statTranscriptFiles(transcript: SessionFileTranscript, paths: st
     let abs: string;
     if (p === "~" || p.startsWith("~/")) abs = resolve(home, p.slice(2));
     else if (isAbsoluteFilePath(p)) abs = resolve(p);
-    else if (cwd) abs = resolve(cwd, p);
-    else return { path, exists: false, dir: false };
+    // Relative names resolve where the session's shell runs: its folder, or home when it has none.
+    else abs = resolve(resolveCwd(transcript.cwd), p);
     try {
       const st = statSync(abs);
       return { path, absolutePath: abs, exists: true, dir: st.isDirectory() };

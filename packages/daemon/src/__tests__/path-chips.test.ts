@@ -190,6 +190,31 @@ describe("files.stat and /files for paths named in code", () => {
     expect(r.entries[3]!.absolutePath).toBeUndefined();
   });
 
+  test("a session with no folder resolves relative names in home, where its shell runs", async () => {
+    const saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+    process.env.HOME = process.env.USERPROFILE = ws;
+    try {
+      const noCwd = (): SessionFileTranscript => ({
+        sections: [{ content: "Created `src/app.ts`. ![app](./src/app.ts)" }],
+        messages: [],
+      });
+      const r = statTranscriptFiles(noCwd(), ["src/app.ts"]);
+      expect(r.entries[0]!.exists).toBe(true);
+      expect(r.entries[0]!.absolutePath).toBe(join(ws, "src", "app.ts"));
+      const ref = fileRefId("./src/app.ts");
+      const res = await serveSessionFile(new Request(`http://x/files/s1/${ref}`), `/files/s1/${ref}`, {
+        source: { transcript: async () => noCwd() },
+        principal: { kind: "owner" } as Principal,
+      });
+      expect(res.status).toBe(200);
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
   test("/files serves a path named in code, and guests keep their stricter rules", async () => {
     const fetchAs = async (path: string, principal: Principal) => {
       const ref = fileRefId(path);
