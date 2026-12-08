@@ -314,6 +314,48 @@ describe("Browser & Tab CLI <-> Daemon <-> UI RPC bridge", () => {
     expect(rWeb.code).toBe(0);
     expect(seenCommands.at(-1)?.params?.url).toBe("example.com");
 
+    // `--url` is a flag, not the target; a flag nobody knows is an error, not a web search.
+    for (const [args, action, url] of [
+      [["browser", "open", "--url", "https://x.test/a"], "new", "https://x.test/a"],
+      [["browser", "new", "--url=https://x.test/b"], "new", "https://x.test/b"],
+      [["browser", "goto", "--url", "https://x.test/c"], "page", "https://x.test/c"],
+      [["browser", "navigate", "--url=https://x.test/d"], "page", "https://x.test/d"],
+      [["browser", "page", "--url", "https://x.test/e", "--reload"], "page", "https://x.test/e"],
+      [["browser", "new", "--title", "T", "--url", "https://x.test/f"], "new", "https://x.test/f"],
+    ] as const) {
+      const r = await runCli([...args]);
+      expect(r.code).toBe(0);
+      expect(seenCommands.at(-1)?.action).toBe(action);
+      expect(seenCommands.at(-1)?.params?.url).toBe(url);
+    }
+    const beforeFlags = seenCommands.length;
+    for (const args of [
+      ["browser", "open", "--bogus"],
+      ["browser", "new", "https://x.test", "--nope=1"],
+      ["browser", "goto", "-z"],
+      ["browser", "page", "--ur", "https://x.test"],
+      ["browser", "open", "--url"],
+      ["browser", "page", "--url="],
+    ]) {
+      const r = await runCli(args);
+      expect(r.code).not.toBe(0);
+      expect(r.stderr).toMatch(/Unknown option|Missing value for --url/);
+    }
+    expect(seenCommands.length).toBe(beforeFlags);
+
+    // Tab listing is `tc tab list`, which models also try as `tc browser list|tabs`.
+    const tabListDirect = await runCli(["tab", "list"]);
+    for (const alias of ["list", "tabs"]) {
+      const r = await runCli(["browser", alias]);
+      expect(r.code).toBe(0);
+      expect(r.stdout).toBe(tabListDirect.stdout);
+      expect(seenCommands.at(-1)).toMatchObject({ type: "tab.command", action: "list" });
+    }
+    const rUnknown = await runCli(["browser", "frobnicate"]);
+    expect(rUnknown.code).not.toBe(0);
+    expect(rUnknown.stderr).toContain("Unknown browser subcommand: frobnicate");
+    expect(rUnknown.stderr).toContain("tc tab list");
+
     // The daemon refuses a relative path from any other caller rather than resolve it against its own folder.
     const sent = seenCommands.length;
     const relCapture = await engine.runBrowserCommand({ sessionId: session.id, action: "capture", params: { outPath: "./x.png" } });
