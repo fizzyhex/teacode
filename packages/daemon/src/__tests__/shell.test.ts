@@ -3,8 +3,8 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionStore } from "../storage/session-store.ts";
-import { effectiveYieldMs, ShellManager } from "../tools/shell.ts";
-import { BASH_TOOL_INPUT_SCHEMA, parseYieldArg } from "../tools/bash-tool-schema.ts";
+import { effectiveYieldMs, MAX_INLINE_TOOL_OUTPUT, OutputBuffer, ShellManager, shellLimitsFromEnv, startsWithSleep } from "../tools/shell.ts";
+import { BASH_TOOL_DESCRIPTION, BASH_TOOL_INPUT_SCHEMA, parseYieldArg } from "../tools/bash-tool-schema.ts";
 import { buildToolDefinitions } from "../context/prompt-builder.ts";
 import { KEPT_OUTPUT_CHARS, KEPT_OUTPUT_LINES, keptOutput } from "../tools/kept-output.ts";
 
@@ -24,24 +24,80 @@ describe("ShellManager", () => {
     await rm(root, { recursive: true, force: true });
   });
 
-  test("truncates output >2048 chars and writes full log to ~/.tmp/<id>/", async () => {
+  test("shows up to 30k chars inline, else head and tail with the cut marked, and writes the full log to ~/.tmp/<id>/", async () => {
     const meta = await store.createSession({ cwd: root });
     const manager = new ShellManager(store);
 
-    const res = await manager.runShell({
+    const short = await manager.runShell({
       sessionId: meta.id,
       command: "printf 'A%.0s' {1..3000}",
+      yieldSeconds: 10,
+      title: "Medium output",
+      cwd: root,
+    });
+    expect(short.outputForAgent).toBe(`[exit 0]\n${"A".repeat(3000)}`);
+
+    const res = await manager.runShell({
+      sessionId: meta.id,
+      command: "printf 'H%.0s' {1..10000}; printf 'M%.0s' {1..20000}; printf 'T%.0s' {1..20000}",
       yieldSeconds: 10,
       title: "Generate long output",
       cwd: root,
     });
 
     expect(res.backgrounded).toBe(false);
-    expect(res.outputForAgent.toLowerCase()).toContain("tool result >2048 chars");
+    expect(res.outputForAgent).toContain("its middle was cut");
     expect(res.outputForAgent).toContain(`~/.tmp/${meta.id}/`);
+    expect(res.outputForAgent).toContain(`[exit 0]\n${"H".repeat(10_000)}\n...[20000 chars cut]...\n${"T".repeat(20_000)}\n`);
+    expect(res.outputForAgent).not.toContain("M");
+    expect(res.outputForAgent.length).toBeLessThan(MAX_INLINE_TOOL_OUTPUT + 400);
 
     const rawLog = await readFile(join(root, "tmp", meta.id, `${res.tool.id}.log`), "utf8");
-    expect(rawLog.length).toBeGreaterThanOrEqual(3000);
+    expect(rawLog.length).toBe(50_000);
+    manager.killAll();
+  });
+
+  test("a shell keeps only the start and a rolling tail of its output in memory; the log keeps it all", async () => {
+    const buf = new OutputBuffer(10, 100);
+    for (let i = 0; i < 100; i++) buf.append(`${String(i).padStart(4, "0")}\n`);
+    const text = buf.toString();
+    expect(text.startsWith("0000\n0001\n")).toBe(true);
+    expect(text.endsWith("0099\n")).toBe(true);
+    expect(text).toContain("chars not kept in memory");
+    expect(buf.droppedChars).toBeGreaterThan(0);
+    expect(text.length).toBeLessThan(10 + 125 + 80);
+
+    const meta = await store.createSession({ cwd: root });
+    const manager = new ShellManager(store, {}, { outputHeadChars: 100, outputTailChars: 1_000 });
+    const res = await manager.runShell({
+      sessionId: meta.id,
+      command: "for i in $(seq 1 2000); do echo line-$i; done",
+      yieldSeconds: 10,
+      title: "Chatty",
+      cwd: root,
+    });
+    expect(res.outputForAgent).toContain("line-1\n");
+    expect(res.outputForAgent).toContain("line-2000");
+    expect(res.outputForAgent).toContain("chars not kept in memory");
+    expect(res.outputForAgent).not.toContain("line-1000\n");
+    const rawLog = await readFile(join(root, "tmp", meta.id, `${res.tool.id}.log`), "utf8");
+    expect(rawLog).toContain("line-1000\n");
+    manager.killAll();
+  });
+
+  test("an agent's shell has no stdin: a command that reads it ends instead of waiting forever", async () => {
+    const meta = await store.createSession({ cwd: root });
+    const manager = new ShellManager(store, {}, { yieldFloorSeconds: 2, defaultYieldSeconds: 2 });
+    const started = Date.now();
+    const res = await manager.runShell({
+      sessionId: meta.id,
+      command: 'cat; read -r line; echo "read:[$line]"',
+      title: "Reads stdin",
+      cwd: root,
+    });
+    expect(res.backgrounded).toBe(false);
+    expect(res.outputForAgent).toContain("read:[]");
+    expect(Date.now() - started).toBeLessThan(1_800);
     manager.killAll();
   });
 
@@ -109,16 +165,20 @@ describe("ShellManager", () => {
       resolveBg = r;
     });
 
-    const manager = new ShellManager(store, {
-      onFinished: (_sid, _tool, _preview, _log, wasBackgrounded) => {
-        completedBg = wasBackgrounded;
-        resolveBg();
+    const manager = new ShellManager(
+      store,
+      {
+        onFinished: (_sid, _tool, _preview, _log, wasBackgrounded) => {
+          completedBg = wasBackgrounded;
+          resolveBg();
+        },
       },
-    });
+      { backgroundPeekMs: 50 },
+    );
 
     const res = await manager.runShell({
       sessionId: meta.id,
-      command: "echo bg-ok",
+      command: "sleep 0.5; echo bg-ok",
       yieldSeconds: 0,
       background: true,
       title: "Background echo",
@@ -158,45 +218,206 @@ describe("ShellManager", () => {
       manager.killAll();
     });
 
-    test("a missing yield gets the floor", async () => {
+    test("a missing yield gets the default, not the floor", async () => {
       const meta = await store.createSession({ cwd: root });
-      const manager = new ShellManager(store, {}, { yieldFloorSeconds: 0.5 });
+      const manager = new ShellManager(store, {}, { yieldFloorSeconds: 0.2, defaultYieldSeconds: 1.2 });
       const started = Date.now();
-      const res = await manager.runShell({ sessionId: meta.id, command: "sleep 5", title: "No yield", cwd: root });
+      const res = await manager.runShell({ sessionId: meta.id, command: "echo go; sleep 5", title: "No yield", cwd: root });
+      const waited = Date.now() - started;
+      expect(res.backgrounded).toBe(true);
+      expect(waited).toBeGreaterThanOrEqual(1_150);
+      expect(waited).toBeLessThan(4_000);
+      manager.killAll();
+    });
+
+    test("yield 0 waits up to the max, then moves it to the background", async () => {
+      const meta = await store.createSession({ cwd: root });
+      const manager = new ShellManager(store, {}, { yieldFloorSeconds: 0.1, defaultYieldSeconds: 0.1, maxYieldSeconds: 1.5 });
+      const quick = await manager.runShell({
+        sessionId: meta.id,
+        command: "echo start; sleep 0.8; echo fg-ok",
+        yieldSeconds: 0,
+        title: "Foreground",
+        cwd: root,
+      });
+      expect(quick.backgrounded).toBe(false);
+      expect(quick.outputForAgent).toContain("fg-ok");
+
+      const started = Date.now();
+      const slow = await manager.runShell({ sessionId: meta.id, command: "echo start; sleep 20", yieldSeconds: 0, title: "Too slow", cwd: root });
+      expect(slow.backgrounded).toBe(true);
+      expect(Date.now() - started).toBeGreaterThanOrEqual(1_400);
+      expect(slow.outputForAgent).toContain(`moved to the background as \`${slow.tool.id}\``);
+      manager.killAll();
+    });
+
+    test("a huge yield (milliseconds by mistake) waits only the max", async () => {
+      const meta = await store.createSession({ cwd: root });
+      const manager = new ShellManager(store, {}, { yieldFloorSeconds: 0.1, maxYieldSeconds: 1 });
+      const started = Date.now();
+      const res = await manager.runShell({ sessionId: meta.id, command: "echo start; sleep 20", yieldSeconds: 120_000, title: "ms", cwd: root });
       expect(res.backgrounded).toBe(true);
       expect(Date.now() - started).toBeLessThan(4_000);
       manager.killAll();
     });
 
-    test("yield 0 waits however long it takes", async () => {
+    test("a command that starts with sleep is stopped, not moved to the background, when its wait runs out", async () => {
+      expect(startsWithSleep("sleep 60; cat log")).toBe(true);
+      expect(startsWithSleep("  sleep 5")).toBe(true);
+      expect(startsWithSleep("sleepy")).toBe(false);
+      expect(startsWithSleep("make && sleep 5")).toBe(false);
       const meta = await store.createSession({ cwd: root });
-      const manager = new ShellManager(store, {}, { yieldFloorSeconds: 0.3 });
-      const res = await manager.runShell({
-        sessionId: meta.id,
-        command: "sleep 1.5; echo fg-ok",
-        yieldSeconds: 0,
-        title: "Foreground",
-        cwd: root,
-      });
+      const manager = new ShellManager(store, {}, { yieldFloorSeconds: 0.1, defaultYieldSeconds: 0.8 });
+      const res = await manager.runShell({ sessionId: meta.id, command: "sleep 20; echo never", title: "Wait a bit", cwd: root });
       expect(res.backgrounded).toBe(false);
-      expect(res.outputForAgent).toContain("fg-ok");
+      expect(res.tool.status).toBe("failed");
+      expect(res.outputForAgent).toContain("a command that starts with `sleep` is stopped");
+      expect(res.outputForAgent).toContain("tc wait <sh-id>");
+      expect(manager.listShells(meta.id)).toEqual([]);
+      // One that ends in time is just a command.
+      const ok = await manager.runShell({ sessionId: meta.id, command: "sleep 0.2; echo woke", title: "Short", cwd: root });
+      expect(ok.outputForAgent).toBe("[exit 0]\nwoke");
       manager.killAll();
     });
 
-    test("background: true returns at once", async () => {
+    test("background: true returns its first output, and fast", async () => {
       const meta = await store.createSession({ cwd: root });
       const manager = new ShellManager(store, {}, { yieldFloorSeconds: 30 });
       const started = Date.now();
       const res = await manager.runShell({
         sessionId: meta.id,
-        command: "sleep 5",
+        command: "echo listening on 5173; sleep 5",
         background: true,
         title: "Server",
         cwd: root,
       });
       expect(res.backgrounded).toBe(true);
       expect(Date.now() - started).toBeLessThan(2_000);
+      expect(res.outputForAgent).toContain(`Started background shell \`${res.tool.id}\` (Server).`);
+      expect(res.outputForAgent).toContain("Output so far:\nlistening on 5173");
       expect(res.outputForAgent).toContain(`tc wait ${res.tool.id}`);
+      expect(res.outputForAgent).toContain("Do not start another copy");
+      manager.killAll();
+    });
+
+    test("background: true with no output returns after the peek", async () => {
+      const meta = await store.createSession({ cwd: root });
+      const manager = new ShellManager(store, {}, { backgroundPeekMs: 600 });
+      const started = Date.now();
+      const res = await manager.runShell({ sessionId: meta.id, command: "sleep 5", background: true, title: "Quiet", cwd: root });
+      const waited = Date.now() - started;
+      expect(res.backgrounded).toBe(true);
+      expect(waited).toBeGreaterThanOrEqual(550);
+      expect(waited).toBeLessThan(2_500);
+      expect(res.outputForAgent).not.toContain("Output so far");
+      manager.killAll();
+    });
+
+    test("background: true that dies at once reports it right away, with no note later", async () => {
+      const meta = await store.createSession({ cwd: root });
+      const notes: boolean[] = [];
+      const manager = new ShellManager(store, { onFinished: (_s, _t, _p, _l, notify) => notes.push(notify) });
+      const res = await manager.runShell({
+        sessionId: meta.id,
+        command: "echo 'Error: port 5173 is in use' >&2; exit 3",
+        background: true,
+        title: "Server",
+        cwd: root,
+      });
+      expect(res.backgrounded).toBe(false);
+      expect(res.tool.status).toBe("failed");
+      expect(res.outputForAgent).toBe("[exit 3]\nError: port 5173 is in use");
+      expect(notes).toEqual([false]);
+      manager.killAll();
+    });
+
+    test("the same command can't start again while it runs, for the same agent", async () => {
+      const meta = await store.createSession({ cwd: root });
+      await store.createSubagentDir(meta.id, "sub1");
+      const manager = new ShellManager(store, {}, { backgroundPeekMs: 50 });
+      const first = await manager.runShell({ sessionId: meta.id, command: "echo up; sleep 5", background: true, title: "Server", cwd: root });
+      const again = await manager.runShell({ sessionId: meta.id, command: "  echo up; sleep 5\n", yieldSeconds: 1, title: "Server again", cwd: root });
+      expect(again.tool.status).toBe("failed");
+      expect(again.backgrounded).toBe(false);
+      expect(again.outputForAgent).toContain(`Not started: the same command is already running as \`${first.tool.id}\` (Server, started`);
+      expect(again.outputForAgent).toContain(`tc wait ${first.tool.id}`);
+      expect(again.outputForAgent).toContain(`tc stop ${first.tool.id}`);
+      expect(manager.listShells(meta.id).map((s) => s.id)).toEqual([first.tool.id]);
+      // The log has it as failed, not running.
+      const detail = (await store.getSessionDetail(meta.id))!;
+      expect(detail.tools.find((t) => t.id === again.tool.id)?.status).toBe("failed");
+      // Another agent of the session, or another command, still runs.
+      const sub = await manager.runShell({ sessionId: meta.id, subagentId: "sub1", command: "echo up; sleep 5", background: true, title: "Sub", cwd: root });
+      expect(sub.backgrounded).toBe(true);
+      // Once it has ended, it can run again.
+      manager.killProcess(first.tool.id);
+      const later = await manager.runShell({ sessionId: meta.id, command: "echo up; sleep 5", background: true, title: "Server", cwd: root });
+      expect(later.backgrounded).toBe(true);
+      manager.killAll();
+    });
+
+    test("the background note lists the agent's other running shells", async () => {
+      const meta = await store.createSession({ cwd: root });
+      await store.createSubagentDir(meta.id, "sub1");
+      const manager = new ShellManager(store, {}, { yieldFloorSeconds: 0.3, defaultYieldSeconds: 0.3, backgroundPeekMs: 50 });
+      const server = await manager.runShell({ sessionId: meta.id, command: "echo dev; sleep 10", background: true, title: "Dev server", cwd: root });
+      await manager.runShell({ sessionId: meta.id, subagentId: "sub1", command: "echo other; sleep 10", background: true, title: "Not mine", cwd: root });
+      const res = await manager.runShell({ sessionId: meta.id, command: "echo build; sleep 10", title: "Build", cwd: root });
+      expect(res.backgrounded).toBe(true);
+      expect(res.outputForAgent).toContain("Do not start another copy of it while it runs.");
+      expect(res.outputForAgent).toContain("end your turn: you'll be notified and resumed when it finishes");
+      expect(res.outputForAgent).toMatch(new RegExp(`Your other running shells: \`${server.tool.id}\` \\(Dev server, \\d+s\\)\\.`));
+      expect(res.outputForAgent).not.toContain("Not mine");
+      manager.killAll();
+    });
+
+    test("at the soft cap, commands wait in the foreground; an explicit background still starts, with a warning", async () => {
+      const meta = await store.createSession({ cwd: root });
+      const manager = new ShellManager(store, {}, {
+        yieldFloorSeconds: 0.2,
+        defaultYieldSeconds: 0.2,
+        maxYieldSeconds: 10,
+        backgroundSoftCap: 1,
+        backgroundPeekMs: 50,
+      });
+      const first = await manager.runShell({ sessionId: meta.id, command: "echo a; sleep 10", background: true, title: "A", cwd: root });
+      expect(first.outputForAgent).not.toContain("over the limit");
+      // At the cap: waits past its yield, to the end.
+      const started = Date.now();
+      const waited = await manager.runShell({ sessionId: meta.id, command: "echo b; sleep 1.5; echo b-done", title: "B", cwd: root });
+      expect(waited.backgrounded).toBe(false);
+      expect(waited.outputForAgent).toContain("b-done");
+      expect(Date.now() - started).toBeGreaterThanOrEqual(1_400);
+      // Over the cap on purpose: it starts, and says so.
+      const second = await manager.runShell({ sessionId: meta.id, command: "echo c; sleep 10", background: true, title: "C", cwd: root });
+      expect(second.backgrounded).toBe(true);
+      expect(second.outputForAgent).toContain("This session now has 2 shells in the background, over the limit of 1.");
+      expect(second.outputForAgent).toContain("`tc stop <sh-id>`");
+      // Below the cap again: the yield moves commands to the background as usual.
+      manager.killProcess(first.tool.id);
+      manager.killProcess(second.tool.id);
+      const moved = await manager.runShell({ sessionId: meta.id, command: "echo d; sleep 10", title: "D", cwd: root });
+      expect(moved.backgrounded).toBe(true);
+      manager.killAll();
+    });
+
+    test("listShells, shellOwner and cancelCall", async () => {
+      const meta = await store.createSession({ cwd: root });
+      const manager = new ShellManager(store, {}, { backgroundPeekMs: 50 });
+      // Cancelled before it started: it never starts.
+      expect(manager.cancelCall(meta.id, "call-1")).toBeNull();
+      const never = await manager.runShell({ sessionId: meta.id, command: "echo x; sleep 5", background: true, title: "Never", cwd: root, callId: "call-1" });
+      expect(never.tool.status).toBe("failed");
+      expect(never.outputForAgent).toContain("cancelled");
+      expect(manager.listShells(meta.id)).toEqual([]);
+      // Cancelled while running: the caller is told which shell to stop.
+      const bg = await manager.runShell({ sessionId: meta.id, command: "echo y; sleep 5", background: true, title: "Y", cwd: root, callId: "call-2" });
+      expect(manager.cancelCall(meta.id, "call-2")).toBe(bg.tool.id);
+      expect(manager.shellOwner(bg.tool.id)).toEqual({ sessionId: meta.id, subagentId: undefined });
+      const [listed] = manager.listShells(meta.id);
+      expect(listed).toMatchObject({ id: bg.tool.id, title: "Y", command: "echo y; sleep 5", status: "backgrounded" });
+      expect(manager.listShells(meta.id, { subagentId: "sub1" })).toEqual([]);
+      expect(manager.listShells(meta.id, { exclude: bg.tool.id })).toEqual([]);
       manager.killAll();
     });
 
@@ -283,7 +504,7 @@ describe("ShellManager", () => {
       );
       setTimeout(() => release?.(), 1_500);
       const started = Date.now();
-      const res = await manager.runShell({ sessionId: meta.id, command: "sleep 20", yieldSeconds: 0.1, title: "Ask then serve", cwd: root });
+      const res = await manager.runShell({ sessionId: meta.id, command: "echo serving; sleep 20", yieldSeconds: 0.1, title: "Ask then serve", cwd: root });
       expect(res.backgrounded).toBe(true);
       expect(Date.now() - started).toBeGreaterThanOrEqual(1_900);
       manager.killAll();
@@ -309,15 +530,15 @@ describe("ShellManager", () => {
       const manager = new ShellManager(
         store,
         { onFinished: (_sid, _tool, _preview, _log, notify) => finished.push(notify) },
-        { yieldFloorSeconds: 0.3 },
+        { yieldFloorSeconds: 0.3, defaultYieldSeconds: 0.3 },
       );
-      const bg = await manager.runShell({ sessionId: meta.id, command: "sleep 1.5; echo bg-done; exit 3", title: "Build", cwd: root });
+      const bg = await manager.runShell({ sessionId: meta.id, command: "echo building; sleep 1.5; echo bg-done; exit 3", title: "Build", cwd: root });
       expect(bg.backgrounded).toBe(true);
       expect(await manager.waitForShell("other-session", bg.tool.id, 100)).toEqual({ state: "unknown" });
       const early = await manager.waitForShell(meta.id, bg.tool.id, 100);
       expect(early.state).toBe("running");
       const done = await manager.waitForShell(meta.id, bg.tool.id, 10_000);
-      expect(done).toEqual({ state: "done", exitCode: 3, text: "[exit 3]\nbg-done" });
+      expect(done).toEqual({ state: "done", exitCode: 3, text: "[exit 3]\nbuilding\nbg-done" });
       expect(finished).toEqual([false]);
       // Asking again later still answers.
       expect((await manager.waitForShell(meta.id, bg.tool.id, 0)).state).toBe("done");
@@ -327,7 +548,7 @@ describe("ShellManager", () => {
     test("a background shell nobody waits for still gets its finished note", async () => {
       const meta = await store.createSession({ cwd: root });
       const finished: boolean[] = [];
-      const manager = new ShellManager(store, { onFinished: (_s, _t, _p, _l, notify) => finished.push(notify) });
+      const manager = new ShellManager(store, { onFinished: (_s, _t, _p, _l, notify) => finished.push(notify) }, { backgroundPeekMs: 50 });
       await manager.runShell({ sessionId: meta.id, command: "sleep 0.3", background: true, title: "bg", cwd: root });
       for (let i = 0; i < 100 && finished.length === 0; i++) await Bun.sleep(50);
       expect(finished).toEqual([true]);
@@ -336,12 +557,38 @@ describe("ShellManager", () => {
   });
 
   test("effectiveYieldMs", () => {
-    expect(effectiveYieldMs(undefined, 30)).toBe(30_000);
-    expect(effectiveYieldMs(Number.NaN, 30)).toBe(30_000);
-    expect(effectiveYieldMs(0, 30)).toBeNull();
-    expect(effectiveYieldMs(-1, 30)).toBeNull();
-    expect(effectiveYieldMs(3, 30)).toBe(30_000);
-    expect(effectiveYieldMs(120, 30)).toBe(120_000);
+    const limits = { yieldFloorSeconds: 30, defaultYieldSeconds: 120, maxYieldSeconds: 1800 };
+    expect(effectiveYieldMs(undefined, limits)).toBe(120_000);
+    expect(effectiveYieldMs(Number.NaN, limits)).toBe(120_000);
+    expect(effectiveYieldMs(0, limits)).toBe(1_800_000);
+    expect(effectiveYieldMs(-1, limits)).toBe(1_800_000);
+    expect(effectiveYieldMs(3, limits)).toBe(30_000);
+    expect(effectiveYieldMs(45, limits)).toBe(45_000);
+    expect(effectiveYieldMs(1800, limits)).toBe(1_800_000);
+    expect(effectiveYieldMs(120_000, limits)).toBe(1_800_000);
+    // A default under the floor is raised to it.
+    expect(effectiveYieldMs(undefined, { ...limits, defaultYieldSeconds: 10 })).toBe(30_000);
+  });
+
+  test("the limits: 30s floor, 120s default, 30 min max, a cap of 8, each configurable by env", () => {
+    const keys = ["TEACODE_SHELL_YIELD_FLOOR", "TEACODE_SHELL_YIELD_DEFAULT", "TEACODE_SHELL_YIELD_MAX", "TEACODE_SHELL_BACKGROUND_CAP"];
+    const saved = keys.map((k) => process.env[k]);
+    try {
+      for (const k of keys) delete process.env[k];
+      expect(shellLimitsFromEnv()).toMatchObject({ yieldFloorSeconds: 30, defaultYieldSeconds: 120, maxYieldSeconds: 1800, backgroundSoftCap: 8 });
+      process.env.TEACODE_SHELL_YIELD_FLOOR = "5";
+      process.env.TEACODE_SHELL_YIELD_DEFAULT = "60";
+      process.env.TEACODE_SHELL_YIELD_MAX = "600";
+      process.env.TEACODE_SHELL_BACKGROUND_CAP = "3";
+      expect(shellLimitsFromEnv()).toMatchObject({ yieldFloorSeconds: 5, defaultYieldSeconds: 60, maxYieldSeconds: 600, backgroundSoftCap: 3 });
+      process.env.TEACODE_SHELL_YIELD_MAX = "nope";
+      expect(shellLimitsFromEnv().maxYieldSeconds).toBe(1800);
+    } finally {
+      keys.forEach((k, i) => {
+        if (saved[i] === undefined) delete process.env[k];
+        else process.env[k] = saved[i];
+      });
+    }
   });
 
   test("the bash tool's schema: yield is optional and explained once, the same for every agent", () => {
@@ -349,6 +596,12 @@ describe("ShellManager", () => {
     expect(bash!.parameters).toBe(BASH_TOOL_INPUT_SCHEMA);
     expect(BASH_TOOL_INPUT_SCHEMA.required).toEqual(["command", "title"]);
     expect(JSON.stringify(BASH_TOOL_INPUT_SCHEMA)).toMatchSnapshot();
+    // The real numbers, stated once and never changing within a daemon's life.
+    expect(BASH_TOOL_DESCRIPTION).toMatchSnapshot();
+    expect(BASH_TOOL_DESCRIPTION).toContain("Waits up to 120s by default");
+    expect(BASH_TOOL_DESCRIPTION).toContain("stdin is empty, so use non-interactive flags");
+    const yieldDoc = (BASH_TOOL_INPUT_SCHEMA.properties as Record<string, { description: string }>).yield!.description;
+    expect(yieldDoc).toContain("Default 120, at least 30, at most 1800 (0 also means 1800)");
     expect(parseYieldArg(undefined)).toBeUndefined();
     expect(parseYieldArg("x")).toBeUndefined();
     expect(parseYieldArg(0)).toBe(0);

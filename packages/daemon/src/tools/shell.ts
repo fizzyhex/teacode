@@ -6,11 +6,89 @@ import { randomUUID } from "node:crypto";
 import type { AgentRole, ToolRunInfo } from "@teacode/protocol";
 import { getSessionChatDir, getSessionTmpDir, resolveCwd, toDisplayPath } from "../storage/paths.ts";
 import type { SessionStore } from "../storage/session-store.ts";
-import { longToolResultNote, movedToBackgroundNote, shellYieldNote, shellYieldRanOutNote } from "../context/system-prompt.ts";
+import {
+  backgroundCapNote,
+  longToolResultNote,
+  movedToBackgroundNote,
+  shellAlreadyRunningNote,
+  shellSleepStoppedNote,
+  shellYieldNote,
+  shellYieldRanOutNote,
+  type RunningShellLine,
+} from "../context/system-prompt.ts";
 import { ensureTeacodeBinShims } from "./bin-shims.ts";
 import { keptOutput } from "./kept-output.ts";
+import {
+  DEFAULT_BACKGROUND_SOFT_CAP,
+  DEFAULT_YIELD_FLOOR_SECONDS,
+  DEFAULT_YIELD_MAX_SECONDS,
+  DEFAULT_YIELD_SECONDS,
+} from "./bash-tool-schema.ts";
 
-export const MAX_INLINE_TOOL_OUTPUT = 2048;
+export { DEFAULT_BACKGROUND_SOFT_CAP, DEFAULT_YIELD_FLOOR_SECONDS, DEFAULT_YIELD_MAX_SECONDS, DEFAULT_YIELD_SECONDS };
+
+/**
+ * The most of a command's output a tool result shows inline (chars): the
+ * first INLINE_HEAD_CHARS and the last INLINE_TAIL_CHARS, the middle cut with
+ * a marker and the log's path. In line with Claude Code (30k chars) and
+ * OpenCode/Pi (50 KB); the tail gets more room, since that's where errors and
+ * test summaries end up.
+ */
+export const MAX_INLINE_TOOL_OUTPUT = 30_000;
+const INLINE_HEAD_CHARS = 10_000;
+const INLINE_TAIL_CHARS = 20_000;
+/** The finished note of a background shell nobody waited on is unasked-for context: kept smaller. */
+export const MAX_FINISHED_NOTE_OUTPUT = 4_000;
+
+/** What a shell keeps of its output in memory (chars): the start and a rolling tail. The log file keeps it all. */
+export const OUTPUT_HEAD_CHARS = 64 * 1024;
+export const OUTPUT_TAIL_CHARS = 1024 * 1024;
+
+/**
+ * A shell's output in memory: the first `headCap` chars and the last
+ * `tailCap`, so a chatty server running for days doesn't grow the daemon's
+ * heap. Anything between is only in the log file.
+ */
+export class OutputBuffer {
+  private head = "";
+  private tail = "";
+  private dropped = 0;
+
+  constructor(
+    private readonly headCap = OUTPUT_HEAD_CHARS,
+    private readonly tailCap = OUTPUT_TAIL_CHARS,
+    initial = "",
+  ) {
+    if (initial) this.append(initial);
+  }
+
+  append(chunk: string): void {
+    if (!chunk) return;
+    if (this.head.length < this.headCap && this.tail.length === 0) {
+      const room = this.headCap - this.head.length;
+      this.head += chunk.slice(0, room);
+      chunk = chunk.slice(room);
+      if (!chunk) return;
+    }
+    this.tail += chunk;
+    // Trim in steps, not on every chunk, so appending stays cheap.
+    if (this.tail.length > this.tailCap + (this.tailCap >> 2)) {
+      const cut = this.tail.length - this.tailCap;
+      this.dropped += cut;
+      this.tail = this.tail.slice(cut);
+    }
+  }
+
+  /** Chars cut from the middle (only in the log). */
+  get droppedChars(): number {
+    return this.dropped;
+  }
+
+  toString(): string {
+    if (this.dropped === 0) return this.head + this.tail;
+    return `${this.head}\n...[${this.dropped} chars not kept in memory; the log has them]...\n${this.tail}`;
+  }
+}
 
 export interface ResolvedShell {
   binary: string;
@@ -156,7 +234,9 @@ export function truncatedScriptNote(output: string): string | null {
 const MSYS_GROUP_KILL =
   'pg=$(ps | awk -v w="$1" \'$4==w{print $3; exit}\'); [ -n "$pg" ] && kill -9 -- "-$pg"';
 
-function killProcessTree(proc: Subprocess<"pipe", "pipe", "pipe">, msysBash?: string): void {
+type ShellProc = Subprocess<"ignore" | "pipe", "pipe", "pipe">;
+
+function killProcessTree(proc: ShellProc, msysBash?: string): void {
   if (process.platform === "win32" && typeof proc.pid === "number" && proc.pid > 0) {
     if (msysBash) {
       try {
@@ -199,16 +279,22 @@ interface ActiveProcess {
   id: string;
   runId?: string;
   sessionId: string;
-  proc: Subprocess<"pipe", "pipe", "pipe">;
+  proc: ShellProc;
   info: ToolRunInfo;
   logPath: string;
   logDisplayPath: string;
-  outputBuffer: string;
+  output: OutputBuffer;
+  /** The MCP call that started it, so the client's `notifications/cancelled` can stop it. */
+  callId?: string;
+  /** commandKey: refuses a second copy while it runs. */
+  key?: string;
   listeners: Set<(chunk: string) => void>;
   isInteractive?: boolean;
   subagentId?: string;
   /** Killed on request (tool.stop, terminal.stop, a stopped subagent): it never ends "completed". */
   killed?: boolean;
+  /** Stopped by its own agent (`tc stop`, a cancelled MCP call) or with its subagent: no "finished" note. */
+  quiet?: boolean;
   /** Set while an agent waits for this shell: ends the wait early, leaving it running in the background. */
   stopWaiting?: () => void;
   /** The user moved it to the background (message.sendNow) rather than the yield running out. */
@@ -229,24 +315,85 @@ export type ShellWaitResult =
   | { state: "running"; logDisplayPath: string }
   | { state: "unknown" };
 
-/** The least time a shell gets before a yield moves it to the background, whatever yield was asked for. */
-export const DEFAULT_YIELD_FLOOR_SECONDS = 30;
+function numberFromEnv(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
 
-function yieldFloorFromEnv(): number {
-  const raw = Number(process.env.TEACODE_SHELL_YIELD_FLOOR);
-  return Number.isFinite(raw) && raw >= 0 ? raw : DEFAULT_YIELD_FLOOR_SECONDS;
+/** How long agent shells wait, and how many may pile up in the background. */
+export interface ShellLimits {
+  /** The least a yield is raised to (s). Env TEACODE_SHELL_YIELD_FLOOR. */
+  yieldFloorSeconds: number;
+  /** The wait when no yield is given (s). Env TEACODE_SHELL_YIELD_DEFAULT. */
+  defaultYieldSeconds: number;
+  /** The most any wait lasts, `yield: 0` included (s). Env TEACODE_SHELL_YIELD_MAX. */
+  maxYieldSeconds: number;
+  /**
+   * Background shells per session at which a command stops moving to the
+   * background when its yield runs out: it waits up to the max instead.
+   * Env TEACODE_SHELL_BACKGROUND_CAP.
+   */
+  backgroundSoftCap: number;
+  /** How long `background: true` watches a new shell for early output or a quick exit (ms). */
+  backgroundPeekMs: number;
+  /** In-memory output kept per shell (see OutputBuffer). */
+  outputHeadChars: number;
+  outputTailChars: number;
+}
+
+export function shellLimitsFromEnv(): ShellLimits {
+  return {
+    yieldFloorSeconds: numberFromEnv("TEACODE_SHELL_YIELD_FLOOR", DEFAULT_YIELD_FLOOR_SECONDS),
+    defaultYieldSeconds: numberFromEnv("TEACODE_SHELL_YIELD_DEFAULT", DEFAULT_YIELD_SECONDS),
+    maxYieldSeconds: numberFromEnv("TEACODE_SHELL_YIELD_MAX", DEFAULT_YIELD_MAX_SECONDS),
+    backgroundSoftCap: Math.floor(numberFromEnv("TEACODE_SHELL_BACKGROUND_CAP", DEFAULT_BACKGROUND_SOFT_CAP)),
+    backgroundPeekMs: 3_000,
+    outputHeadChars: OUTPUT_HEAD_CHARS,
+    outputTailChars: OUTPUT_TAIL_CHARS,
+  };
 }
 
 /**
  * How long runShell waits (ms) once the command runs before moving it to the
- * background; null waits until it ends. A missing yield gets the floor; a
- * yield of 0 (or less) waits; any other yield is raised to the floor, so a
- * command merely slower than the model guessed still finishes in the foreground.
+ * background. A missing yield gets the default; 0 (or less) gets the max; any
+ * other yield is raised to the floor, so a command merely slower than the
+ * model guessed still finishes in the foreground. Nothing waits past the max:
+ * a model passing milliseconds (`yield: 120000`) waits 30 min, not 33 h.
  */
-export function effectiveYieldMs(yieldSeconds: number | undefined, floorSeconds: number): number | null {
-  if (yieldSeconds === undefined || !Number.isFinite(yieldSeconds)) return Math.max(50, floorSeconds * 1000);
-  if (yieldSeconds <= 0) return null;
-  return Math.max(50, yieldSeconds * 1000, floorSeconds * 1000);
+export function effectiveYieldMs(
+  yieldSeconds: number | undefined,
+  limits: Pick<ShellLimits, "yieldFloorSeconds" | "defaultYieldSeconds" | "maxYieldSeconds">,
+): number {
+  const { yieldFloorSeconds: floor, defaultYieldSeconds: dflt, maxYieldSeconds: max } = limits;
+  let seconds: number;
+  if (yieldSeconds === undefined || !Number.isFinite(yieldSeconds)) seconds = Math.max(dflt, floor);
+  else if (yieldSeconds <= 0) seconds = max;
+  else seconds = Math.max(yieldSeconds, floor);
+  return Math.max(50, Math.min(seconds, max) * 1000);
+}
+
+/**
+ * Claude Code's rule: a command that starts with `sleep` is stopped, not
+ * moved to the background, when its wait runs out. `sleep 300; cat log` in
+ * the background only adds to the pile.
+ */
+export function startsWithSleep(command: string): boolean {
+  return /^\s*sleep(\s|$)/.test(command);
+}
+
+/** The same command in the same folder: whitespace at the ends and line endings don't count. */
+function commandKey(command: string, cwd: string): string {
+  return `${cwd}\u0000${command.replace(/\r\n/g, "\n").trim()}`;
+}
+
+/** One running shell, as `tc ps` and the background notes list it. */
+export interface RunningShell extends RunningShellLine {
+  command?: string;
+  status: ToolRunInfo["status"];
+  logDisplayPath: string;
+  subagentId?: string;
 }
 
 /** A shell the user moved to the background so the agent could read a message. */
@@ -277,18 +424,84 @@ export class ShellManager {
   private readonly binDir: string;
   private daemonHttpUrl?: string;
   private daemonToken?: string;
-  /** Seconds a yield is raised to (see effectiveYieldMs). */
-  readonly yieldFloorSeconds: number;
+  /** Waits and caps (see ShellLimits); the defaults, or the env's. */
+  readonly limits: ShellLimits;
   /** Ended shells' results for `tc wait`, newest last. */
   private readonly ended = new Map<string, { sessionId: string; exitCode: number | null; text: string }>();
+  /** MCP calls cancelled before their shell started (see cancelCall). */
+  private readonly cancelledCalls = new Set<string>();
 
   constructor(
     private readonly store: SessionStore,
     private readonly callbacks: ShellManagerCallbacks = {},
-    opts: { yieldFloorSeconds?: number } = {},
+    opts: Partial<ShellLimits> = {},
   ) {
     this.binDir = ensureTeacodeBinShims(join(this.store.paths.tmpRoot, "bin"));
-    this.yieldFloorSeconds = opts.yieldFloorSeconds ?? yieldFloorFromEnv();
+    const fromEnv = shellLimitsFromEnv();
+    const given = Object.fromEntries(Object.entries(opts).filter(([, v]) => v !== undefined)) as Partial<ShellLimits>;
+    this.limits = { ...fromEnv, ...given };
+  }
+
+  /** Seconds a yield is raised to (see effectiveYieldMs). */
+  get yieldFloorSeconds(): number {
+    return this.limits.yieldFloorSeconds;
+  }
+
+  /**
+   * The agent shells still running in a session (or one subagent of it, or
+   * the main agent alone with `subagentId` undefined and `anyAgent` false),
+   * oldest first.
+   */
+  listShells(sessionId: string, opts: { subagentId?: string; anyAgent?: boolean; exclude?: string } = {}): RunningShell[] {
+    const out: RunningShell[] = [];
+    for (const p of this.active.values()) {
+      if (p.sessionId !== sessionId || p.isInteractive || p.id === opts.exclude) continue;
+      if (!opts.anyAgent && p.subagentId !== opts.subagentId) continue;
+      out.push({
+        id: p.id,
+        title: p.info.title,
+        command: p.info.command,
+        status: p.info.status,
+        startedAt: p.info.startedAt,
+        logDisplayPath: p.logDisplayPath,
+        subagentId: p.subagentId,
+      });
+    }
+    return out.sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+  }
+
+  /** A running agent shell's session and agent, or null. */
+  shellOwner(shellId: string): { sessionId: string; subagentId?: string } | null {
+    const p = this.active.get(shellId);
+    if (!p || p.isInteractive) return null;
+    return { sessionId: p.sessionId, subagentId: p.subagentId };
+  }
+
+  /** The session's shells in the background now (every agent's). */
+  backgroundCount(sessionId: string): number {
+    let n = 0;
+    for (const p of this.active.values()) {
+      if (p.sessionId === sessionId && !p.isInteractive && p.info.status === "backgrounded") n++;
+    }
+    return n;
+  }
+
+  /**
+   * An MCP client cancelled the call that runs (or is about to run) a shell:
+   * returns that shell's id so the caller stops it, or null when it hasn't
+   * started yet, in which case it never will.
+   */
+  cancelCall(sessionId: string, callId: string): string | null {
+    for (const p of this.active.values()) {
+      if (p.sessionId === sessionId && p.callId === callId) return p.id;
+    }
+    this.cancelledCalls.add(`${sessionId}:${callId}`);
+    while (this.cancelledCalls.size > 200) {
+      const oldest = this.cancelledCalls.values().next().value;
+      if (oldest === undefined) break;
+      this.cancelledCalls.delete(oldest);
+    }
+    return null;
   }
 
   /** The MSYS bash used to kill forked children on Windows (see killProcessTree). */
@@ -396,22 +609,26 @@ export class ShellManager {
     sessionId: string;
     command: string;
     /**
-     * Seconds to wait, once it runs, before it moves to the background; raised
-     * to the floor, which is also the default. 0 waits until it finishes.
+     * Seconds to wait, once it runs, before it moves to the background: the
+     * default when missing, raised to the floor, at most the max (which 0 means).
      */
     yieldSeconds?: number;
-    /** Start it in the background straight away. The only way a shell starts there. */
+    /** Start it in the background straight away. */
     background?: boolean;
     title: string;
     cwd?: string;
     subagentId?: string;
     agentRole?: AgentRole;
+    /** The MCP call running it (see cancelCall). */
+    callId?: string;
   }): Promise<ShellRunResult> {
     const id = `sh-${randomUUID().slice(0, 8)}`;
     const tmpDir = getSessionTmpDir(this.store.paths, opts.sessionId, opts.subagentId);
     await mkdir(tmpDir, { recursive: true });
     const logPath = join(tmpDir, `${id}.log`);
     const logDisplayPath = toDisplayPath(this.store.paths, logPath);
+    const cwd = resolveCwd(opts.cwd);
+    const key = commandKey(opts.command, cwd);
 
     const startedAt = new Date().toISOString();
     const info: ToolRunInfo = {
@@ -425,12 +642,30 @@ export class ShellManager {
       startedAt,
     };
 
+    // Never started: the MCP client gave up on the call already, or the same
+    // command is still running for this agent (a second copy is how a pile-up starts).
+    const cancelled = opts.callId ? this.cancelledCalls.delete(`${opts.sessionId}:${opts.callId}`) : false;
+    const twin = cancelled
+      ? undefined
+      : [...this.active.values()].find(
+          (p) => p.key === key && p.sessionId === opts.sessionId && p.subagentId === opts.subagentId && !p.isInteractive,
+        );
+    if (cancelled || twin) {
+      const message = twin
+        ? shellAlreadyRunningNote(
+            { id: twin.id, title: twin.info.title, startedAt: twin.info.startedAt },
+            twin.logDisplayPath,
+          )
+        : "[teacode] Not started: the call was cancelled.";
+      return this.notStarted(opts, info, logPath, logDisplayPath, message);
+    }
+
     await this.store.appendLog(opts.sessionId, { type: "tool_state", tool: info }, opts.subagentId);
     this.callbacks.onStarted?.(opts.sessionId, info, opts.subagentId);
 
     const responseSnapshot = await this.snapshotResponseFiles(opts.sessionId, opts.subagentId);
 
-    let proc: Subprocess<"pipe", "pipe", "pipe">;
+    let proc: ShellProc;
     let scriptPath: string | undefined;
     let marked = false;
     try {
@@ -438,8 +673,11 @@ export class ShellManager {
       scriptPath = script.path;
       marked = script.marked;
       proc = spawn(script.argv, {
-        cwd: resolveCwd(opts.cwd),
-        stdin: "pipe",
+        cwd,
+        // Nobody types into an agent's shell: a command that reads stdin (`rg`
+        // with no path, `tc notify` with no message, a prompt) sees its end at
+        // once instead of waiting forever. The user's own terminals keep a pipe.
+        stdin: "ignore",
         stdout: "pipe",
         stderr: "pipe",
         windowsHide: true,
@@ -474,7 +712,9 @@ export class ShellManager {
       info,
       logPath,
       logDisplayPath,
-      outputBuffer: "",
+      output: new OutputBuffer(this.limits.outputHeadChars, this.limits.outputTailChars),
+      callId: opts.callId,
+      key,
       listeners: new Set(),
       subagentId: opts.subagentId,
       holds: 0,
@@ -511,7 +751,7 @@ export class ShellManager {
           }
           markRunning();
           if (!chunk) continue;
-          entry.outputBuffer += chunk;
+          entry.output.append(chunk);
           await appendFile(logPath, chunk, "utf8").catch(() => {});
           this.callbacks.onOutput?.(opts.sessionId, id, chunk, opts.subagentId);
           for (const listener of entry.listeners) listener(chunk);
@@ -528,16 +768,17 @@ export class ShellManager {
       clearTimeout(startFallback);
       this.active.delete(id);
       if (scriptPath) await rm(scriptPath, { force: true }).catch(() => {});
-      const truncatedNote = truncatedScriptNote(entry.outputBuffer);
+      const truncatedNote = truncatedScriptNote(entry.output.toString());
       if (truncatedNote) {
-        entry.outputBuffer += `\n${truncatedNote}\n`;
+        entry.output.append(`\n${truncatedNote}\n`);
         await appendFile(logPath, `\n${truncatedNote}\n`, "utf8").catch(() => {});
       }
+      const outputText = entry.output.toString();
       const finished: ToolRunInfo = {
         ...entry.info,
         status: exitCode === 0 && !truncatedNote && !entry.killed ? "completed" : "failed",
         exitCode,
-        output: keptOutput(entry.outputBuffer),
+        output: keptOutput(outputText),
         finishedAt: new Date().toISOString(),
       };
       entry.info = finished;
@@ -551,11 +792,11 @@ export class ShellManager {
         ? await this.detectResponseEditTip(opts.sessionId, responseSnapshot, opts.subagentId)
         : null;
 
-      let preview = this.formatOutputForAgent(entry.outputBuffer, logDisplayPath);
+      let preview = formatOutputForAgent(outputText, logDisplayPath, undefined, MAX_FINISHED_NOTE_OUTPUT);
       if (editTip) {
         preview = preview ? `${preview}\n\n${editTip}` : editTip;
       }
-      const forWaiter = this.formatOutputForAgent(entry.outputBuffer, logDisplayPath, exitCode);
+      const forWaiter = formatOutputForAgent(outputText, logDisplayPath, exitCode);
       this.rememberEnded(id, opts.sessionId, exitCode, editTip ? `${forWaiter}\n\n${editTip}` : forWaiter);
       this.callbacks.onFinished?.(
         opts.sessionId,
@@ -563,7 +804,7 @@ export class ShellManager {
         preview,
         logDisplayPath,
         // A `tc wait` blocked on it hands the agent its result: no note needed.
-        wasBackgrounded && entry.waiters === 0,
+        wasBackgrounded && entry.waiters === 0 && !entry.quiet,
         opts.subagentId,
       );
       return { tool: finished, editTip };
@@ -573,47 +814,94 @@ export class ShellManager {
       () => ({ exitCode: null, text: "" }),
     );
 
-    // Backgrounding is always explicit: only `background: true` starts here.
-    if (opts.background) {
+    const doneResult = (res: { tool: ToolRunInfo; editTip: string | null }): ShellRunResult => {
+      let outputForAgent = formatOutputForAgent(entry.output.toString(), logDisplayPath, res.tool.exitCode);
+      if (res.editTip) outputForAgent = outputForAgent ? `${outputForAgent}\n\n${res.editTip}` : res.editTip;
+      return { tool: res.tool, backgrounded: false, outputForAgent, logDisplayPath };
+    };
+
+    const toBackground = async () => {
       wasBackgrounded = true;
       entry.info = { ...entry.info, status: "backgrounded" };
-      await this.store.appendLog(
-        opts.sessionId,
-        { type: "tool_state", tool: entry.info },
-        opts.subagentId,
-      );
+      await this.store.appendLog(opts.sessionId, { type: "tool_state", tool: entry.info }, opts.subagentId);
       this.callbacks.onBackgrounded?.(opts.sessionId, id, logDisplayPath, opts.subagentId);
-      return {
-        tool: entry.info,
-        backgrounded: true,
-        outputForAgent: `Started background shell \`${id}\` (${opts.title}).\n${shellYieldNote(id)}`,
-        logDisplayPath,
-      };
+    };
+
+    const others = () =>
+      this.listShells(opts.sessionId, { subagentId: opts.subagentId, exclude: id }).map(({ id, title, startedAt }) => ({
+        id,
+        title,
+        startedAt,
+      }));
+
+    if (opts.background) {
+      // Watch it briefly, so a server that dies at once (port in use, missing
+      // script) is seen now: until it exits, its first output, or the peek ends.
+      let peekTimer: ReturnType<typeof setTimeout> | undefined;
+      let settleTimer: ReturnType<typeof setTimeout> | undefined;
+      let onFirst: ((chunk: string) => void) | undefined;
+      const peek = await Promise.race([
+        exitPromise.then((res) => ({ done: true as const, ...res })),
+        new Promise<{ done: false }>((resolve) => {
+          peekTimer = setTimeout(() => resolve({ done: false }), this.limits.backgroundPeekMs);
+          onFirst = () => {
+            if (settleTimer) return;
+            // A moment more for the rest of the first burst.
+            settleTimer = setTimeout(() => resolve({ done: false }), 200);
+          };
+          entry.listeners.add(onFirst);
+        }),
+      ]);
+      clearTimeout(peekTimer);
+      clearTimeout(settleTimer);
+      if (onFirst) entry.listeners.delete(onFirst);
+      // Done already: that's its result, as if it had run in the foreground.
+      if (peek.done) return doneResult(peek);
+
+      await toBackground();
+      const soFar = formatOutputForAgent(entry.output.toString(), logDisplayPath);
+      const count = this.backgroundCount(opts.sessionId);
+      const lines = [`Started background shell \`${id}\` (${opts.title}).`];
+      if (soFar) lines.push(`Output so far:\n${soFar}`);
+      lines.push(shellYieldNote(id, others()));
+      if (count > this.limits.backgroundSoftCap) lines.push(backgroundCapNote(count, this.limits.backgroundSoftCap, this.limits.maxYieldSeconds));
+      return { tool: entry.info, backgrounded: true, outputForAgent: lines.join("\n"), logDisplayPath };
     }
 
     // Wait for it to end, until the yield runs out (counted from when it runs)
     // or the user moves it to the background. A hold (a blocking `tc` command
     // inside, such as an unanswered `tc ask`) keeps it here past the yield.
-    const yieldMs = effectiveYieldMs(opts.yieldSeconds, this.yieldFloorSeconds);
+    // At or over the soft cap of background shells, it waits up to the max.
+    const yieldMs = effectiveYieldMs(opts.yieldSeconds, this.limits);
+    const maxMs = Math.max(yieldMs, this.limits.maxYieldSeconds * 1000);
     let yieldTimer: ReturnType<typeof setTimeout> | undefined;
     const raceResult = await Promise.race([
-      exitPromise.then((res) => ({ done: true as const, tool: res.tool, editTip: res.editTip })),
+      exitPromise.then((res) => ({ done: true as const, ...res })),
       new Promise<{ done: false }>((resolve) => {
         entry.stopWaiting = () => resolve({ done: false });
-        if (yieldMs === null) return;
-        const arm = () => {
+        const arm = (ms: number) => {
           clearTimeout(yieldTimer);
           yieldTimer = setTimeout(() => {
             if (entry.holds > 0) {
               // Give it a fresh window once whatever it is blocked on is done.
-              entry.onHoldsReleased = arm;
+              entry.onHoldsReleased = () => arm(yieldMs);
+              return;
+            }
+            const waited = Date.now() - (runningAt ?? Date.now());
+            if (
+              !startsWithSleep(opts.command) &&
+              waited < maxMs - 50 &&
+              this.backgroundCount(opts.sessionId) >= this.limits.backgroundSoftCap
+            ) {
+              // Backpressure: too much is in the background already.
+              arm(maxMs - waited);
               return;
             }
             resolve({ done: false });
-          }, yieldMs);
+          }, ms);
         };
-        if (runningAt !== null) arm();
-        else onRunning = arm;
+        if (runningAt !== null) arm(yieldMs);
+        else onRunning = () => arm(yieldMs);
       }),
     ]);
     clearTimeout(yieldTimer);
@@ -621,44 +909,57 @@ export class ShellManager {
     entry.stopWaiting = undefined;
     entry.onHoldsReleased = undefined;
 
-    if (raceResult.done) {
-      let outputForAgent = this.formatOutputForAgent(
-        entry.outputBuffer,
-        logDisplayPath,
-        raceResult.tool.exitCode,
-      );
-      if (raceResult.editTip) {
-        outputForAgent = outputForAgent ? `${outputForAgent}\n\n${raceResult.editTip}` : raceResult.editTip;
-      }
+    if (raceResult.done) return doneResult(raceResult);
+
+    const waitedSeconds = Math.round((Date.now() - (runningAt ?? Date.now())) / 1000);
+    if (!entry.movedByUser && startsWithSleep(opts.command)) {
+      // Stopped, not backgrounded (see startsWithSleep).
+      this.killProcess(id);
+      const res = await exitPromise.catch(() => null);
+      const output = formatOutputForAgent(entry.output.toString(), logDisplayPath, res?.tool.exitCode ?? null);
       return {
-        tool: raceResult.tool,
+        tool: res?.tool ?? entry.info,
         backgrounded: false,
-        outputForAgent,
+        outputForAgent: `${output}\n\n${shellSleepStoppedNote(waitedSeconds, this.limits.maxYieldSeconds)}`.trim(),
         logDisplayPath,
       };
     }
 
-    // Still running after yield timeout -> transition to background
-    wasBackgrounded = true;
-    entry.info = { ...entry.info, status: "backgrounded" };
-    await this.store.appendLog(
-      opts.sessionId,
-      { type: "tool_state", tool: entry.info },
-      opts.subagentId,
-    );
-    this.callbacks.onBackgrounded?.(opts.sessionId, id, logDisplayPath, opts.subagentId);
-
-    const partial = this.formatOutputForAgent(entry.outputBuffer, logDisplayPath);
-    const waitedSeconds = Math.round((Date.now() - (runningAt ?? Date.now())) / 1000);
+    // Still running after its yield: it carries on in the background.
+    await toBackground();
+    const partial = formatOutputForAgent(entry.output.toString(), logDisplayPath);
     const note = entry.movedByUser
       ? movedToBackgroundNote()
-      : shellYieldRanOutNote(id, waitedSeconds, logDisplayPath);
+      : shellYieldRanOutNote(id, waitedSeconds, logDisplayPath, others());
     return {
       tool: entry.info,
       backgrounded: true,
       outputForAgent: `${partial}\n\n${note}`.trim(),
       logDisplayPath,
     };
+  }
+
+  /** A run that never started (see runShell): logged as failed, its reason the tool result. */
+  private async notStarted(
+    opts: { sessionId: string; subagentId?: string },
+    info: ToolRunInfo,
+    logPath: string,
+    logDisplayPath: string,
+    message: string,
+  ): Promise<ShellRunResult> {
+    await appendFile(logPath, `${message}\n`, "utf8").catch(() => {});
+    await this.store.appendLog(opts.sessionId, { type: "tool_state", tool: info }, opts.subagentId);
+    this.callbacks.onStarted?.(opts.sessionId, info, opts.subagentId);
+    const failed: ToolRunInfo = {
+      ...info,
+      status: "failed",
+      exitCode: -1,
+      output: keptOutput(message),
+      finishedAt: new Date().toISOString(),
+    };
+    await this.store.appendLog(opts.sessionId, { type: "tool_state", tool: failed }, opts.subagentId);
+    this.callbacks.onFinished?.(opts.sessionId, failed, message, logDisplayPath, false, opts.subagentId);
+    return { tool: failed, backgrounded: false, outputForAgent: message, logDisplayPath };
   }
 
   /**
@@ -678,7 +979,7 @@ export class ShellManager {
       existing.proc.exited.then((code) => opts.onExit(code));
       return {
         terminalId: existing.id,
-        bufferedOutput: existing.outputBuffer,
+        bufferedOutput: existing.output.toString(),
         title: existing.info.title,
       };
     }
@@ -739,7 +1040,7 @@ export class ShellManager {
       },
       logPath: "",
       logDisplayPath: "",
-      outputBuffer: "",
+      output: new OutputBuffer(this.limits.outputHeadChars, this.limits.outputTailChars),
       listeners: new Set([opts.onData]),
       isInteractive: true,
       holds: 0,
@@ -755,7 +1056,7 @@ export class ShellManager {
           const { value, done } = await reader.read();
           if (done) break;
           const chunk = decoder.decode(value, { stream: true });
-          entry.outputBuffer += chunk;
+          entry.output.append(chunk);
           for (const listener of entry.listeners) listener(chunk);
         }
       } catch {
@@ -804,7 +1105,7 @@ export class ShellManager {
     const promptPrefix = opts.shell === "powershell" ? "PS>" : "$";
     const header = `${canReuse ? "\n" : ""}${promptPrefix} ${opts.code.trimEnd()}\n`;
 
-    let proc: Subprocess<"pipe", "pipe", "pipe">;
+    let proc: ShellProc;
     let scriptPath: string | undefined;
     try {
       const script = writeScriptFile(getSessionTmpDir(this.store.paths, opts.sessionId), runId, opts.code, resolved);
@@ -845,7 +1146,7 @@ export class ShellManager {
       },
       logPath: "",
       logDisplayPath: "",
-      outputBuffer: header,
+      output: new OutputBuffer(this.limits.outputHeadChars, this.limits.outputTailChars, header),
       listeners: new Set([(chunk) => opts.onData(terminalId, chunk)]),
       isInteractive: true,
       holds: 0,
@@ -862,7 +1163,7 @@ export class ShellManager {
           if (done) break;
           const chunk = decoder.decode(value, { stream: true });
           if (!chunk) continue;
-          entry.outputBuffer += chunk;
+          entry.output.append(chunk);
           for (const listener of entry.listeners) listener(chunk);
         }
       } catch {
@@ -885,8 +1186,10 @@ export class ShellManager {
 
   writeTerminalInput(terminalId: string, data: string): boolean {
     const entry = this.active.get(terminalId);
-    if (!entry) return false;
-    entry.proc.stdin.write(data);
+    // An agent's shell has no stdin (see runShell): only the user's terminals take input.
+    const stdin = entry?.proc.stdin;
+    if (!stdin || typeof stdin === "number") return false;
+    stdin.write(data);
     return true;
   }
 
@@ -967,20 +1270,22 @@ export class ShellManager {
     }
   }
 
-  killProcess(id: string): boolean {
+  /** `quiet`: its agent needs no "finished" note (it stopped the shell itself, or it is stopping too). */
+  killProcess(id: string, opts: { quiet?: boolean } = {}): boolean {
     const entry = this.active.get(id);
     if (!entry) return false;
     entry.killed = true;
+    if (opts.quiet) entry.quiet = true;
     killProcessTree(entry.proc, this.msysBash());
     this.active.delete(id);
     return true;
   }
 
   /** Kill an active shell only if it belongs to `sessionId`. */
-  killShell(sessionId: string, toolId: string): boolean {
+  killShell(sessionId: string, toolId: string, opts: { quiet?: boolean } = {}): boolean {
     const entry = this.active.get(toolId);
     if (!entry || entry.sessionId !== sessionId) return false;
-    return this.killProcess(toolId);
+    return this.killProcess(toolId, opts);
   }
 
   /** Kill all active shells belonging to a session (or one of its subagents). */
@@ -993,7 +1298,7 @@ export class ShellManager {
     }
     let killed = 0;
     for (const id of ids) {
-      if (this.killProcess(id)) killed++;
+      if (this.killProcess(id, { quiet: true })) killed++;
     }
     return killed;
   }
@@ -1004,18 +1309,27 @@ export class ShellManager {
     }
     this.active.clear();
   }
+}
 
-  private formatOutputForAgent(
-    output: string,
-    logDisplayPath: string,
-    exitCode?: number | null,
-  ): string {
-    const header = exitCode !== undefined && exitCode !== null ? `[exit ${exitCode}]\n` : "";
-    if (output.length > MAX_INLINE_TOOL_OUTPUT) {
-      const head = output.slice(0, 1024);
-      const tail = output.slice(-512);
-      return `${header}${head}\n...[truncated]...\n${tail}\n\n${longToolResultNote(logDisplayPath)}`;
-    }
-    return `${header}${output}`.trim();
+/**
+ * A shell's output as the agent reads it: all of it up to `cap` chars, else
+ * the head (a third) and the tail (two thirds) with the cut marked and the
+ * full log's path.
+ */
+export function formatOutputForAgent(
+  output: string,
+  logDisplayPath: string,
+  exitCode?: number | null,
+  cap = MAX_INLINE_TOOL_OUTPUT,
+): string {
+  const header = exitCode !== undefined && exitCode !== null ? `[exit ${exitCode}]\n` : "";
+  if (output.length > cap) {
+    const headChars = cap === MAX_INLINE_TOOL_OUTPUT ? INLINE_HEAD_CHARS : Math.floor(cap / 3);
+    const tailChars = cap === MAX_INLINE_TOOL_OUTPUT ? INLINE_TAIL_CHARS : cap - headChars;
+    const head = output.slice(0, headChars);
+    const tail = output.slice(-tailChars);
+    const cut = output.length - headChars - tailChars;
+    return `${header}${head}\n...[${cut} chars cut]...\n${tail}\n\n${longToolResultNote(logDisplayPath)}`;
   }
+  return `${header}${output}`.trim();
 }
