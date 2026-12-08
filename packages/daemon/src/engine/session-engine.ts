@@ -106,7 +106,7 @@ import {
 import { ownerAuthor } from "../auth/principal.ts";
 import { SwitchTickets } from "./switch-tickets.ts";
 import { PromptSuggestions } from "./prompt-suggestions.ts";
-import { expandModelHandles } from "./model-handles.ts";
+import { expandModelHandles, sessionTitleFrom } from "./model-handles.ts";
 import { getProviderSpec } from "../providers/catalog.ts";
 import { AskService, askReadyNote, claudeAnswers } from "./asks.ts";
 import { parseAskQuestions, type AskInfo } from "@teacode/protocol";
@@ -2311,7 +2311,8 @@ export class SessionEngine {
     if (!meta) throw new Error(`Session ${sessionId} not found`);
     // `@model:"provider/id"` handles route like `@Alias` (with the exact model
     // as an explicit mention) and read as `@<label>` (see model-handles.ts).
-    const handles = expandModelHandles(msg.text, (p, id) => this.registry.findModel(p, id));
+    const rawText = msg.text;
+    const handles = expandModelHandles(rawText, (p, id) => this.registry.findModel(p, id));
     const fileCwd = msg.cwd !== undefined ? (msg.cwd ?? undefined) : meta.cwd;
     const handleAgentText =
       handles.mentions.length > 0
@@ -2407,7 +2408,7 @@ export class SessionEngine {
       meta.cwd = trimmed ? trimmed : undefined;
     }
     if (meta.title === "New Session" && msg.text.trim().length > 0) {
-      meta.title = handles.labelText.trim().slice(0, 60);
+      meta.title = sessionTitleFrom(rawText, (p, id) => this.registry.findModel(p, id));
     }
 
     // Merge explicit mentions + any `@Word` mentions in the text. Only the
