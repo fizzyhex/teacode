@@ -14,12 +14,14 @@ import {
   parseNumCtx,
   parseThinkingInfo,
   ollamaTruncatesSilently,
+  templateReasoning,
   type OpenAICompatSource,
 } from "../models/openai-compat.ts";
 import { CONTEXT_CHECK_TTL_MS, CONTEXT_LOAD_RETRY_MS, OllamaContextTracker } from "../models/ollama-context.ts";
 import { PiAiProviderAdapter } from "../models/pi-provider.ts";
 import { ModelRegistry } from "../models/registry.ts";
 import type { StreamChunk } from "../models/types.ts";
+import type { ModelInfo } from "@teacode/protocol";
 
 const HF_ID = "hf.co/mradermacher/Qwen3.5-9B-heretic-GGUF:Q4_K_M";
 
@@ -744,5 +746,152 @@ describe("Ollama's own context for a model without num_ctx", () => {
     await discovery.refresh();
     expect(piWindow("auto:8b")).toBe(65_536);
     expect(fake.seen.filter((s) => s.path === "/api/generate").length).toBe(0);
+  });
+});
+
+/** The thinking switches of Qwen4-35B-A3B's chat template, as llama.cpp and Strata serve it on /props. */
+const QWEN4_TEMPLATE = `{%- set enable_thinking = enable_thinking | default(none) -%}
+{%- set reasoning_effort = reasoning_effort | default(none) -%}
+{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}
+    {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported efforts are xhigh, high, low and off.') -}}
+{%- endif -%}`;
+
+describe("llama.cpp-style servers (/props)", () => {
+  interface PropsServer {
+    /** The /v1/models row beside the id. */
+    row: Record<string, unknown>;
+    /** The /props answer; undefined: 404. */
+    props?: Record<string, unknown>;
+  }
+
+  /** A llama-server / Strata: /v1/models, /props and a streamed /v1/chat/completions. */
+  function propsServer(id: string, spec: PropsServer) {
+    const seen: Seen[] = [];
+    const server: Server<undefined> = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const url = new URL(req.url);
+        const body = req.method === "POST" ? ((await req.json()) as Record<string, unknown>) : undefined;
+        seen.push({ path: url.pathname + url.search, auth: req.headers.get("authorization"), body });
+        if (url.pathname === "/v1/models") return Response.json({ object: "list", data: [{ id, object: "model", ...spec.row }] });
+        if (url.pathname === "/props" && spec.props) return Response.json(spec.props);
+        if (url.pathname === "/v1/chat/completions") {
+          const chunk = (delta: Record<string, unknown>, finish: string | null = null, extra: object = {}) =>
+            `data: ${JSON.stringify({ id: "c1", object: "chat.completion.chunk", created: 0, model: id, choices: [{ index: 0, delta, finish_reason: finish }], ...extra })}\n\n`;
+          return new Response(
+            [
+              chunk({ role: "assistant", reasoning_content: "Thinking." }),
+              chunk({ content: "Done." }),
+              chunk({}, "stop", { usage: { prompt_tokens: 20, completion_tokens: 3, total_tokens: 23, prompt_tokens_details: { cached_tokens: 16 } } }),
+              "data: [DONE]\n\n",
+            ].join(""),
+            { headers: { "content-type": "text/event-stream" } },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    return { server, seen };
+  }
+
+  const servers: Array<{ stop(force?: boolean): void }> = [];
+  afterEach(() => {
+    for (const s of servers.splice(0)) s.stop(true);
+  });
+
+  async function registryFor(id: string, spec: PropsServer) {
+    const fakeProps = propsServer(id, spec);
+    servers.push(fakeProps.server);
+    const pi = new PiAiProviderAdapter(createModels());
+    const discovery = new OpenAICompatDiscovery(pi.models, { probeLocal: false, timeoutMs: 1_000 });
+    const registry = new ModelRegistry({ enableAgyProbe: false, enableNativeProviders: false, piAdapter: pi, openAICompat: discovery });
+    await registry.detect();
+    await registry.setOpenAICompatEndpoints([{ name: "strata", baseUrl: `http://127.0.0.1:${fakeProps.server.port}/v1` }]);
+    const model = registry.list().find((m) => m.provider === "strata" && m.id === id)!;
+    return { registry, model, seen: fakeProps.seen };
+  }
+
+  async function sentBody(registry: ModelRegistry, model: ModelInfo, seen: Seen[], reasoning: Effort) {
+    seen.length = 0;
+    const chunks: StreamChunk[] = [];
+    for await (const c of registry.stream({ model, systemPrompt: "s", messages: [{ role: "user", content: "hi" }], tools: [], reasoning })) {
+      chunks.push(c);
+    }
+    expect(chunks.some((c) => c.type === "error")).toBe(false);
+    return { body: seen.find((s) => s.path === "/v1/chat/completions")!.body!, chunks };
+  }
+
+  const STRATA_ID = "Qwen4-35B-A3B-abliterated-UD-IQ4_XS";
+  const strata: PropsServer = {
+    row: {
+      owned_by: "strata",
+      max_model_len: 32_768,
+      architecture: { input_modalities: ["text", "image"], output_modalities: ["text"] },
+    },
+    props: {
+      default_generation_settings: { n_ctx: 32_768, params: {} },
+      chat_template: QWEN4_TEMPLATE,
+      modalities: { vision: true },
+    },
+  };
+
+  test("Strata: window, vision, the template's efforts and the prompt cache", async () => {
+    const { model, seen } = await registryFor(STRATA_ID, strata);
+    expect(model).toMatchObject({
+      contextWindow: 32_768,
+      supportsReasoning: true,
+      defaultReasoning: "high",
+      supportedReasoningLevels: ["none", "low", "high", "xhigh"],
+      supportsPromptCache: true,
+    });
+    expect(model.inputModalities).toContain("image");
+    expect(seen.some((s) => s.path === `/props?model=${STRATA_ID}`)).toBe(true);
+  });
+
+  test("an effort reaches the template as chat_template_kwargs; off sends no level", async () => {
+    const { registry, model, seen } = await registryFor(STRATA_ID, strata);
+    const high = await sentBody(registry, model, seen, "high");
+    expect(high.body.chat_template_kwargs).toEqual({ enable_thinking: true, reasoning_effort: "high" });
+    expect(high.body).not.toHaveProperty("reasoning_effort");
+    expect(high.chunks.filter((c) => c.type === "thinking_delta").length).toBeGreaterThan(0);
+    expect((await sentBody(registry, model, seen, "xhigh")).body.chat_template_kwargs).toEqual({ enable_thinking: true, reasoning_effort: "xhigh" });
+    expect((await sentBody(registry, model, seen, "low")).body.chat_template_kwargs).toEqual({ enable_thinking: true, reasoning_effort: "low" });
+    expect((await sentBody(registry, model, seen, "none")).body.chat_template_kwargs).toEqual({ enable_thinking: false });
+  });
+
+  test("llama-server: /props has the running window under the trained one, an on/off template", async () => {
+    const { registry, model, seen } = await registryFor("qwen3-8b", {
+      row: { owned_by: "llamacpp", meta: { n_ctx_train: 262_144 } },
+      props: {
+        default_generation_settings: { n_ctx: 16_384 },
+        chat_template: "{%- if enable_thinking is defined and enable_thinking is false %}<think>\n\n</think>{% endif %}",
+        modalities: { vision: false },
+      },
+    });
+    expect(model).toMatchObject({ contextWindow: 16_384, supportedReasoningLevels: ["none", "medium"], defaultReasoning: "medium" });
+    expect(model.inputModalities).not.toContain("image");
+    expect((await sentBody(registry, model, seen, "medium")).body.chat_template_kwargs).toEqual({ enable_thinking: true });
+    expect((await sentBody(registry, model, seen, "none")).body.chat_template_kwargs).toEqual({ enable_thinking: false });
+  });
+
+  test("a template without thinking switches, or no /props at all, stays a plain model", async () => {
+    const plain = await registryFor("llama-3.1-8b", {
+      row: { owned_by: "llamacpp" },
+      props: { chat_template: "{{ messages }}", default_generation_settings: { n_ctx: 8_192 } },
+    });
+    expect(plain.model).toMatchObject({ contextWindow: 8_192, supportsReasoning: false, supportsPromptCache: true });
+    expect((await sentBody(plain.registry, plain.model, plain.seen, "none")).body).not.toHaveProperty("chat_template_kwargs");
+
+    const bare = await registryFor("some-model", { row: { owned_by: "vllm", max_model_len: 65_536 } });
+    expect(bare.model).toMatchObject({ contextWindow: 65_536, supportsReasoning: false, supportsPromptCache: false });
+    expect(bare.model.inputModalities).not.toContain("image");
+  });
+
+  test("templateReasoning", () => {
+    expect(templateReasoning("{{ messages }}")).toBeUndefined();
+    expect(templateReasoning(QWEN4_TEMPLATE)?.reasoning).toMatchObject({ levels: ["none", "low", "high", "xhigh"], defaultLevel: "high" });
+    // The template's own default wins.
+    expect(templateReasoning(QWEN_TEMPLATE)?.reasoning.defaultLevel).toBe("xhigh");
   });
 });
