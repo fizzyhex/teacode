@@ -4,7 +4,7 @@ import { access } from "node:fs/promises";
 import { basename } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseAskQuestions } from "@teacode/protocol";
-import { ASK_HELP, BROWSER_HELP, DELEGATE_HELP, MCP_HELP, PS_HELP, SKILL_HELP, STOP_HELP, SWITCH_HELP, TAB_HELP, WAIT_HELP } from "../context/system-prompt.ts";
+import { ASK_HELP, BROWSER_HELP, DELEGATE_HELP, formatMcpServerLine, MCP_HELP,PS_HELP, SKILL_HELP, STOP_HELP, SWITCH_HELP, TAB_HELP, WAIT_HELP } from "../context/system-prompt.ts";
 import {
   executeEditFile,
   executeReadFile,
@@ -69,7 +69,7 @@ Tools:
       List, focus, or close tabs in the workspace.
   skill <name|list>
       Load a skill's full SKILL.md instructions or list enabled skills.
-  mcp <list|describe <tool>|call <tool> [json]>
+  mcp <list [server]|describe <tool>|call <tool> [json]>
       Use the tools of the user's MCP servers.${researcherSection}
 
 Run \`teacode <tool> --help\` for detailed options.`;
@@ -1254,6 +1254,15 @@ async function cmdSkill(args: string[]): Promise<void> {
   console.log(output);
 }
 
+interface CliMcpServer {
+  name: string;
+  /** Device id hosting it. */
+  device: string;
+  description?: string;
+  toolCount: number;
+  remoteDevice?: string;
+}
+
 interface CliMcpTool {
   name: string;
   serverName?: string;
@@ -1293,30 +1302,48 @@ async function cmdMcp(args: string[]): Promise<void> {
   if (!DAEMON_HTTP || !SESSION_ID) {
     throw new Error("teacode mcp requires an active teacode session.");
   }
-  const listTools = async (): Promise<CliMcpTool[]> => {
+  const fetchMcp = async (): Promise<{ tools: CliMcpTool[]; servers: CliMcpServer[] }> => {
     const res = await postDaemon("/api/mcp/tools", {});
-    return Array.isArray(res?.tools) ? (res!.tools as CliMcpTool[]) : [];
+    return {
+      tools: Array.isArray(res?.tools) ? (res!.tools as CliMcpTool[]) : [],
+      servers: Array.isArray(res?.servers) ? (res!.servers as CliMcpServer[]) : [],
+    };
   };
+  const listTools = async (): Promise<CliMcpTool[]> => (await fetchMcp()).tools;
   const find = (tools: CliMcpTool[], name: string): CliMcpTool | undefined => {
     const wanted = (name.startsWith("mcp__") ? name : `mcp__${name}`).toLowerCase();
     return tools.find((t) => t.name.toLowerCase() === wanted);
   };
 
   if (sub === "list") {
-    const tools = await listTools();
-    if (tools.length === 0) {
-      console.log("No MCP tools available (turn servers on in /mcp).");
+    const { tools, servers } = await fetchMcp();
+    if (servers.length === 0) {
+      console.log("No MCP servers are turned on (turn them on in /mcp).");
       return;
     }
-    let server = "";
-    for (const t of tools) {
-      const label = `${t.serverName ?? "?"}`;
-      if (label !== server) {
-        server = label;
-        console.log(`${label}:`);
+    const wanted = args[1];
+    // No server: the same index the context note carries.
+    if (!wanted) {
+      console.log(servers.map(formatMcpServerLine).join("\n"));
+      console.log("\n`tc mcp list <server>` shows a server's tools.");
+      return;
+    }
+    const matches = servers.filter((s) => s.name.toLowerCase() === wanted.toLowerCase());
+    if (matches.length === 0) {
+      const asTool = find(tools, wanted);
+      const hint = asTool
+        ? ` That is a tool of ${asTool.serverName ?? "a server"}: \`tc mcp describe ${wanted}\` shows its arguments.`
+        : "";
+      throw new Error(
+        `Unknown MCP server: ${wanted}. Servers that are on: ${servers.map((s) => s.name).join(", ")}. \`tc mcp list\` shows what each is for.${hint}`,
+      );
+    }
+    for (const server of matches) {
+      console.log(formatMcpServerLine(server).slice(2));
+      for (const t of tools.filter((x) => x.serverName === server.name && x.device === server.device)) {
+        const desc = (t.description ?? "").split(/\r?\n/)[0]?.trim() ?? "";
+        console.log(`  ${t.name}${desc ? ` - ${desc.length > 120 ? `${desc.slice(0, 119)}…` : desc}` : ""}`);
       }
-      const desc = (t.description ?? "").split(/\r?\n/)[0]?.trim() ?? "";
-      console.log(`  ${t.name}${desc ? ` - ${desc.length > 120 ? `${desc.slice(0, 119)}…` : desc}` : ""}`);
     }
     return;
   }
@@ -1325,7 +1352,7 @@ async function cmdMcp(args: string[]): Promise<void> {
     const name = args[1];
     if (!name) throw new Error("Usage: tc mcp describe <tool>");
     const tool = find(await listTools(), name);
-    if (!tool) throw new Error(`Unknown MCP tool: ${name}. Run \`tc mcp list\` to see the tools.`);
+    if (!tool) throw new Error(`Unknown MCP tool: ${name}. \`tc mcp list <server>\` shows a server's tools.`);
     console.log(`${tool.name} (server ${tool.serverName ?? "?"})`);
     if (tool.description) console.log(`\n${tool.description}`);
     console.log(`\nArguments (JSON Schema):\n${JSON.stringify(tool.inputSchema ?? {}, null, 2)}`);
