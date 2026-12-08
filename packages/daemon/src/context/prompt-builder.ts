@@ -1,7 +1,7 @@
 import type { AgentRole } from "@teacode/protocol";
 import type { SessionLogEntry } from "../storage/session-store.ts";
 import type { CanonicalMessage, ToolDefinition, ToolResultMedia } from "../models/types.ts";
-import { activeContext } from "./active-context.ts";
+import { activeContext, latestBoundaryIndex } from "./active-context.ts";
 import { BASH_TOOL_DESCRIPTION, BASH_TOOL_INPUT_SCHEMA } from "../tools/bash-tool-schema.ts";
 import { LICENSING_SYSTEM_PROMPT, RESEARCHER_SYSTEM_PROMPT, STATIC_SYSTEM_PROMPT } from "./system-prompt.ts";
 
@@ -81,6 +81,10 @@ export function buildMessagesFromLog(
     });
   }
 
+  // Replies kept verbatim through a compaction were measured before it, at the old size.
+  const boundary = latestBoundaryIndex(entries);
+  const measuredBefore = new Set(boundary >= 0 ? entries.slice(0, boundary).map((e) => e.id) : []);
+
   for (const e of active.entries) {
     // A message sent while the agent was busy enters the context where it was
     // read (its `read` entry), not where it was sent; unread ones not at all.
@@ -121,11 +125,23 @@ export function buildMessagesFromLog(
         messages.push({ role: "user", content: e.note });
       }
     } else if (e.type === "assistant") {
+      const u = e.usage;
+      const measured =
+        u && !e.context && !measuredBefore.has(e.id)
+          ? {
+              model: e.model,
+              input: u.inputTokens ?? 0,
+              output: u.outputTokens ?? 0,
+              cacheRead: u.cacheReadTokens ?? 0,
+              cacheWrite: u.cacheWriteTokens ?? 0,
+            }
+          : undefined;
       messages.push({
         role: "assistant",
         content: e.text,
         thinking: e.thinking,
         toolCalls: e.toolCalls,
+        ...(measured && measured.input + measured.cacheRead + measured.cacheWrite > 0 ? { usage: measured } : {}),
       });
     } else if (e.type === "tool_result") {
       messages.push({

@@ -97,7 +97,9 @@ export async function toWireRequest(req: StreamRequest, peerProvider: string): P
     if (m.role === "user") {
       messages.push({ role: "user", content: m.content, media: await mediaToWire(m.media) });
     } else if (m.role === "assistant") {
-      messages.push({ role: "assistant", content: m.content, thinking: m.thinking, toolCalls: m.toolCalls });
+      // A measurement of this very model travels under the name the peer knows it by.
+      const usage = m.usage?.model === `${req.model.provider}/${req.model.id}` ? { ...m.usage, model: `${peerProvider}/${req.model.id}` } : undefined;
+      messages.push({ role: "assistant", content: m.content, thinking: m.thinking, toolCalls: m.toolCalls, ...(usage ? { usage } : {}) });
     } else {
       messages.push({
         role: "toolResult",

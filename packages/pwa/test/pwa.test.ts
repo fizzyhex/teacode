@@ -255,6 +255,18 @@ describe("session state reducer", () => {
     expect(state.session?.sections[1].author).toEqual(author);
     expect(state.session?.sections[1].agentId).toBe("Ollama");
 
+    // A reply cut off before saying anything usable is taken back.
+    state = applyDaemonEvent(state, {
+      type: "section.delta",
+      sessionId: "sess1",
+      sectionId: "response-00003",
+      displayPath: "~/.chat/sess1/response-00003.md",
+      delta: "<tool_call>",
+    });
+    expect(state.session?.sections.length).toBe(3);
+    state = applyDaemonEvent(state, { type: "section.dropped", sessionId: "sess1", sectionId: "response-00003" });
+    expect(state.session?.sections.map((s) => s.id)).toEqual(["response-00001", "response-00002"]);
+
     state = applyDaemonEvent(state, {
       type: "schedule.updated",
       sessionId: "sess1",
