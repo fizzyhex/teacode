@@ -552,6 +552,14 @@ export class ProviderManager {
     }
   }
 
+  /** After a `/clear`: every vendor agent starts its next turn for `sessionKey` fresh. */
+  forgetSession(sessionKey: string): void {
+    this.acp.forget(sessionKey);
+    this.claude?.forget(sessionKey);
+    this.codex?.forget(sessionKey);
+    this.bindings.deleteSession(sessionKey);
+  }
+
   shutdown(): void {
     for (const a of this.agents.values()) a.stop();
     this.claude?.shutdown();

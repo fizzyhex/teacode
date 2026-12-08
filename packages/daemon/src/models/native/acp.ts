@@ -20,6 +20,7 @@ import {
   isInterruptRejection,
   sameCwd,
   teacodeMcpServer,
+  isSessionKeyOf,
 } from "./common.ts";
 import { JsonRpcPeer, RpcError, lastLines } from "./jsonl-process.ts";
 import type { PermissionBroker } from "./permissions.ts";
@@ -543,6 +544,13 @@ export class AcpProviderAdapter implements ModelProviderAdapter {
   setDaemonHttpUrl(url: string, token?: string): void {
     this.daemonHttpUrl = url;
     this.daemonToken = token;
+  }
+
+  forget(sessionKey: string): void {
+    for (const key of [...this.live.keys()]) {
+      if (isSessionKeyOf(key, sessionKey)) this.live.delete(key);
+    }
+    this.bindings.deleteSession(sessionKey);
   }
 
   async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {

@@ -34,7 +34,7 @@ import type {
   UserMessage,
 } from "@teacode/protocol";
 import { instanceLabel, parseModelHandle, pillLabel, scanAgentHandles } from "@teacode/protocol";
-import { SessionStore, type SessionLogEntry, type SessionMeta, type UnreadPayload } from "../storage/session-store.ts";
+import { SessionStore, markTipSent, tipSentInWindow, type SessionLogEntry, type SessionMeta, type UnreadPayload } from "../storage/session-store.ts";
 import { createLazyFolder, removeEmptyFolder } from "../storage/session-folder.ts";
 import {
   activitySince,
@@ -68,7 +68,7 @@ import { MacroRegistry, type MacroDefinition } from "../context/macros.ts";
 import { SKILL_INDEX_MACRO_ID, SkillRegistry } from "../context/skills.ts";
 import { defaultHubInert, McpHub } from "../mcp/mcp-hub.ts";
 import { teacodeHome } from "../models/native/common.ts";
-import { SessionCompactor, type CompactionResult } from "./compactor.ts";
+import { SessionCompactor, type ClearResult, type CompactionResult } from "./compactor.ts";
 import {
   backgroundedTaskLine,
   browserHelpNote,
@@ -1233,7 +1233,7 @@ export class SessionEngine {
     if (!detail) return null;
     await this.schedules.ensureLoaded(id);
     detail.schedules = this.schedules.states(id);
-    detail.asks = await this.asks.list(id);
+    detail.asks = await this.asksSinceClear(id, await this.asks.list(id));
     const activeTurn = this.activeTurnInfo.get(id);
     if (activeTurn && !detail.turns.some((t) => t.id === activeTurn.id)) {
       detail.turns.push({ ...activeTurn });
@@ -2603,16 +2603,18 @@ export class SessionEngine {
     if (attachmentsBlock) {
       agentText = agentText ? `${agentText}\n\n${attachmentsBlock}` : attachmentsBlock;
     }
-    if (!meta.delegateTipSent && agentText.includes("<AGENT ")) {
-      meta.delegateTipSent = true;
+    // One-time tips re-arm in each context window (after a compaction or /clear).
+    const tipWindow = await this.store.contextWindowId(sessionId);
+    if (!tipSentInWindow(meta, "delegateTipSent", tipWindow) && agentText.includes("<AGENT ")) {
+      markTipSent(meta, "delegateTipSent", tipWindow);
       agentText = `${agentText}\n\n${delegateHelpNote()}`;
     }
 
     // Inline tab/browser CLI help on first linked Tab ID (and surface linked browser URL/title)
     const linkedTabs = extractLinkedTabIds(msg.text);
     if (linkedTabs.length > 0) {
-      if (!meta.tabTipSent) {
-        meta.tabTipSent = true;
+      if (!tipSentInWindow(meta, "tabTipSent", tipWindow)) {
+        markTipSent(meta, "tabTipSent", tipWindow);
         agentText = `${agentText}\n\n${tabHelpNote()}`;
       }
       const linkedBrowsers = linkedTabs.filter((t) => t.kind === "browser");
@@ -2625,8 +2627,8 @@ export class SessionEngine {
             : `Linked browser tab ${t.tabId}`;
         });
         const contextBlock = contextLines.join("\n");
-        if (!meta.browserTipSent) {
-          meta.browserTipSent = true;
+        if (!tipSentInWindow(meta, "browserTipSent", tipWindow)) {
+          markTipSent(meta, "browserTipSent", tipWindow);
           agentText = `${agentText}\n\n${browserHelpNote(contextBlock)}`;
         } else {
           agentText = `${agentText}\n\n${formatNote(contextBlock)}`;
@@ -2866,6 +2868,73 @@ export class SessionEngine {
     });
   }
 
+  /**
+   * `context.clear` (`/clear`): the main conversation, or a subagent's,
+   * starts fresh. Default: the transcript goes too (archived, see
+   * SessionStore.archiveConversation); the main conversation's running
+   * subagents are stopped and its subagent tabs close. `keep`: only the
+   * model's context is cut, at an inline boundary. Refused while a turn runs
+   * there, as `/compact` is.
+   */
+  async clearContext(sessionId: string, subagentId?: string, keep = false): Promise<ClearResult> {
+    const meta = await this.store.loadMeta(sessionId);
+    if (!meta) throw new Error(`Session ${sessionId} not found`);
+    if (subagentId && !(await this.store.loadSubagentMeta(sessionId, subagentId))) throw new Error(`Subagent ${subagentId} not found`);
+    const key = subagentId ? `${sessionId}:${subagentId}` : sessionId;
+    const model = subagentId ? null : (this.contextAgent(sessionId, meta.activeAgents[0])?.model ?? null);
+    if (keep) return this.compactor.clear({ sessionId, subagentId, model, busy: this.isBusy(key) });
+
+    if (this.isBusy(key)) throw new Error("Wait for the turn to finish (or stop it) before clearing.");
+    if (!subagentId && this.compactor.isRunning(sessionId)) throw new Error("Wait for the compaction to finish before clearing.");
+    const log = await this.store.readLog(sessionId, subagentId);
+    const subs = subagentId ? [] : await this.store.listSubagentMetas(sessionId);
+    const said = log.some((e) => e.type === "user" || e.type === "assistant" || e.type === "tool_result" || e.type === "tool_state");
+    if (!said && subs.length === 0) return { note: "The conversation is already clear." };
+    for (const sub of subs) {
+      const subKey = `${sessionId}:${sub.id}`;
+      if (!this.isBusy(subKey)) continue;
+      this.stopSession(sessionId, sub.id);
+      for (let i = 0; i < 100 && this.isBusy(subKey); i++) await Bun.sleep(20);
+    }
+    const archive = await this.store.archiveConversation(sessionId, subagentId);
+    // The vendor agents' own conversations go too (theirs and the subagents').
+    this.registry.forgetNative(key);
+    for (const sub of archive.subagents) this.registry.forgetNative(`${sessionId}:${sub}`);
+    this.emit({ type: "session.cleared", sessionId, ...(subagentId ? { subagentId } : {}), archiveId: archive.id });
+    if (!subagentId) await this.compactor.emitUsage(sessionId, model);
+    return { archiveId: archive.id };
+  }
+
+  /** `context.restore`: undo a `/clear` while nothing has followed it. */
+  async restoreContext(sessionId: string, clearId: string, subagentId?: string): Promise<{ ok: true }> {
+    const meta = await this.store.loadMeta(sessionId);
+    if (!meta) throw new Error(`Session ${sessionId} not found`);
+    const key = subagentId ? `${sessionId}:${subagentId}` : sessionId;
+    const model = subagentId ? null : (this.contextAgent(sessionId, meta.activeAgents[0])?.model ?? null);
+    const log = await this.store.readLog(sessionId, subagentId);
+    if (log.some((e) => e.id === clearId)) {
+      await this.compactor.restore({ sessionId, subagentId, clearId, model, busy: this.isBusy(key) });
+      return { ok: true };
+    }
+    if (this.isBusy(key) || !(await this.store.restoreConversation(sessionId, clearId, subagentId))) {
+      throw new Error("Too late to undo: the conversation has moved on.");
+    }
+    this.emit({ type: "session.cleared", sessionId, ...(subagentId ? { subagentId } : {}), archiveId: clearId, restored: true });
+    if (!subagentId) await this.compactor.emitUsage(sessionId, model);
+    return { ok: true };
+  }
+
+  /** Asks from before a `/clear` leave the transcript with it (the main one's, or a subagent's). */
+  private async asksSinceClear<T extends { createdAt: string; subagentId?: string }>(sessionId: string, asks: T[]): Promise<T[]> {
+    const mainSince = (await this.store.loadMeta(sessionId))?.transcriptSince;
+    const subs = new Map((await this.store.listSubagentMetas(sessionId)).map((m) => [m.id, m.transcriptSince]));
+    return asks.filter((a) => {
+      const since = a.subagentId && subs.has(a.subagentId) ? subs.get(a.subagentId) : mainSince;
+      return !since || a.createdAt >= since;
+    });
+  }
+
+
   /** `context.usage`: how full the main conversation's context is, and with what. */
   async contextUsage(sessionId: string) {
     const meta = await this.store.loadMeta(sessionId);
@@ -3022,6 +3091,8 @@ export class SessionEngine {
           await this.compactor.autoCompact(sessionId, resolved.model);
         }
 
+        // After a /clear, a vendor agent starts a fresh native conversation.
+        if (nativeAgent) await this.compactor.resetNativeAfterClear(sessionId, opts.subagentId, turnKey);
         const logEntries = await this.store.readLog(sessionId, opts.subagentId);
         const { systemPrompt, messages } = buildMessagesFromLog(logEntries, effectiveRole);
         const freshMeta = (await this.store.loadMeta(sessionId)) ?? meta;

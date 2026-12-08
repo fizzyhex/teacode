@@ -22,6 +22,7 @@ import {
   isInterruptRejection,
   sameCwd,
   teacodeMcpServer,
+  isSessionKeyOf,
 } from "./common.ts";
 import { JsonlProcess, lastLines } from "./jsonl-process.ts";
 import { writePrivateFileAtomic } from "../../auth/tokens.ts";
@@ -944,6 +945,15 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
     const latest = last?.role === "user" ? last.content : "";
     if (leadingSlashCommand(latest, (name) => this.commands.has(this.spec.id, name))) return latest.trimStart();
     return promptForTurn(req.messages, { fresh });
+  }
+
+  forget(sessionKey: string): void {
+    for (const [key, session] of [...this.sessions]) {
+      if (!isSessionKeyOf(key, sessionKey)) continue;
+      this.sessions.delete(key);
+      session.retire();
+    }
+    this.bindings.deleteSession(sessionKey);
   }
 
   shutdown(): void {

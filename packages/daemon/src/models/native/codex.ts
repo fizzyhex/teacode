@@ -21,6 +21,7 @@ import {
   sameCwd,
   teacodeMcpServer,
   withoutNativeDelivered,
+  isSessionKeyOf,
 } from "./common.ts";
 import { JsonRpcPeer, RpcError, lastLines } from "./jsonl-process.ts";
 import type { PermissionBroker } from "./permissions.ts";
@@ -826,6 +827,13 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
     });
     yield* queue.drain();
     await run;
+  }
+
+  forget(sessionKey: string): void {
+    for (const key of [...this.threads.keys()]) {
+      if (isSessionKeyOf(key, sessionKey)) this.threads.delete(key);
+    }
+    this.bindings.deleteSession(sessionKey);
   }
 
   shutdown(): void {

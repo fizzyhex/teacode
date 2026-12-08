@@ -653,6 +653,50 @@ describe("a session's folder change reaches the vendor agent", () => {
     }
   }, 30_000);
 
+  test("Claude Code: after /clear (forget), the next turn starts a fresh session instead of resuming", async () => {
+    const bin = mockClaudeBinary();
+    const prevConfig = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = join(tmp, "claude-config-clear");
+    const bindings = new NativeSessionBindings(join(tmp, `claude-clear-bindings-${Math.random().toString(36).slice(2)}.json`));
+    const adapter = new ClaudeCodeAdapter(spec("claude-code"), { binaryFor: () => bin }, new PermissionBroker(), bindings);
+    type Report = { cwd: string; resume: string | null; pid: number; seeded: boolean };
+    const report = async (messages = history) => JSON.parse(text(await run(adapter, request("claude-code", folderA, messages)))) as Report;
+    try {
+      const first = await report([{ role: "user", content: "first" }]);
+      const before = bindings.get("k:default", "claude-code")!.vendorSessionId;
+      adapter.forget("k");
+      expect(bindings.get("k:default", "claude-code")).toBeUndefined();
+      // Only what follows the clear reaches the new session.
+      const after = await report([{ role: "user", content: "after the clear" }]);
+      expect(after.pid).not.toBe(first.pid);
+      expect(after.resume).toBeNull();
+      expect(after.seeded).toBe(false);
+      expect(bindings.get("k:default", "claude-code")!.vendorSessionId).not.toBe(before);
+    } finally {
+      adapter.shutdown();
+      if (prevConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = prevConfig;
+    }
+  }, 30_000);
+
+  test("Codex: after /clear (forget), the next turn opens a new thread", async () => {
+    const bin = scriptLauncher("mock-codex-clear", resolve(import.meta.dir, "fixtures/mock-codex-app-server.ts"));
+    const bindings = new NativeSessionBindings(join(tmp, `codex-clear-bindings-${Math.random().toString(36).slice(2)}.json`));
+    const adapter = new CodexAppServerAdapter(spec("codex"), { binaryFor: () => bin }, new PermissionBroker(), bindings);
+    try {
+      await run(adapter, request("codex", folderA));
+      const before = bindings.get("k:default", "codex")!.vendorSessionId;
+      await run(adapter, request("codex", folderA));
+      expect(bindings.get("k:default", "codex")!.vendorSessionId).toBe(before);
+      adapter.forget("k");
+      expect(bindings.get("k:default", "codex")).toBeUndefined();
+      await run(adapter, request("codex", folderA));
+      expect(bindings.get("k:default", "codex")!.vendorSessionId).not.toBe(before);
+    } finally {
+      adapter.shutdown();
+    }
+  }, 30_000);
+
   test("Codex: turn/start carries the new folder on the same thread", async () => {
     const bin = scriptLauncher("mock-codex-cwd", resolve(import.meta.dir, "fixtures/mock-codex-app-server.ts"));
     const bindings = new NativeSessionBindings(join(tmp, `codex-cwd-bindings-${Math.random().toString(36).slice(2)}.json`));

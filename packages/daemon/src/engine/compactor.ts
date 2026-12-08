@@ -8,12 +8,17 @@
  *  - Vendor agents keep their own context: `/compact` runs the agent's own
  *    compaction (Claude Code `/compact`, Codex `thread/compact/start`), and
  *    any compaction they report mid-turn is logged so the transcript can mark it.
+ *  - `/clear` (main conversation or a subagent): a `compaction` entry of kind
+ *    "clear" with no summary, so the next turn starts with an empty
+ *    conversation (system prompt and standing context stay). Vendor agents
+ *    start a fresh native session at their next turn (resetNativeAfterClear),
+ *    which leaves room to undo the clear until then.
  */
 import type { CompactionInfo, ContextUsage, DaemonEvent, ModelInfo, ReasoningLevel } from "@teacode/protocol";
 import type { SessionLogEntry, SessionStore } from "../storage/session-store.ts";
 import { isNativeAgentTransport, type ModelRegistry } from "../models/registry.ts";
 import type { StreamChunk } from "../models/types.ts";
-import { compactionInfoOf, latestBoundaryIndex } from "../context/active-context.ts";
+import { activeContext, compactionInfoOf, isClearEntry, latestBoundaryIndex } from "../context/active-context.ts";
 import { autoCompactPolicy } from "../context/auto-compact.ts";
 import { activeEntries, planCompaction, summarizeEntries } from "../context/compaction.ts";
 import { computeContextUsage } from "../context/context-usage.ts";
@@ -27,6 +32,14 @@ export interface CompactionResult {
   /** What happened, when it isn't simply "compacted". */
   note?: string;
   compaction?: CompactionInfo;
+}
+
+export interface ClearResult {
+  /** `/clear keep`: the divider, absent when there was nothing to clear. */
+  compaction?: CompactionInfo;
+  /** Default `/clear`: where the old conversation was archived (the Undo's `clearId`). */
+  archiveId?: string;
+  note?: string;
 }
 
 export interface CompactorDeps {
@@ -189,6 +202,7 @@ export class SessionCompactor {
     model: ModelInfo,
   ): Promise<CompactionResult> {
     const { sessionId } = opts;
+    await this.resetNativeAfterClear(sessionId, undefined, sessionId);
     const entries = await this.deps.store.readLog(sessionId);
     const stream = this.deps.registry.compactNative(
       {
@@ -262,6 +276,83 @@ export class SessionCompactor {
     });
     if (announce) this.finished(sessionId, info);
     return info;
+  }
+
+  /**
+   * `context.clear` (`/clear`): cut the context of the main conversation or a
+   * subagent with an empty boundary. Refused while a turn runs there (as
+   * `/compact` is): stop it first.
+   */
+  async clear(opts: { sessionId: string; subagentId?: string; model: ModelInfo | null; busy: boolean }): Promise<ClearResult> {
+    const { sessionId, subagentId, model } = opts;
+    if (opts.busy) throw new Error("Wait for the turn to finish (or stop it) before clearing.");
+    if (!subagentId && this.running.has(sessionId)) throw new Error("Wait for the compaction to finish before clearing.");
+    const entries = await this.deps.store.readLog(sessionId, subagentId);
+    const { entries: active } = activeContext(entries);
+    const conversation = active.filter(
+      (e) => e.type === "user" || e.type === "assistant" || e.type === "tool_result" || e.type === "tool_state",
+    );
+    const at = latestBoundaryIndex(entries);
+    const hasSummary = at >= 0 && !isClearEntry(entries[at]!);
+    if (conversation.length === 0 && !hasSummary) return { note: "The context is already clear." };
+    const tokensBefore = subagentId ? undefined : this.usageOf(sessionId, entries, model).usedTokens;
+    const saved = await this.deps.store.appendLog(
+      sessionId,
+      {
+        type: "compaction",
+        kind: "clear",
+        summary: "",
+        compactedUpToId: entries[entries.length - 1]?.id ?? "",
+        compactedCount: conversation.filter((e) => e.type === "user" || e.type === "assistant").length,
+        trigger: "manual",
+        source: "teacode",
+        tokensBefore,
+      } as never,
+      subagentId,
+    );
+    const info = compactionInfoOf(saved)!;
+    this.deps.emit({ type: "context.cleared", sessionId, ...(subagentId ? { subagentId } : {}), compaction: info });
+    if (!subagentId) await this.emitUsage(sessionId, model);
+    return { compaction: info };
+  }
+
+  /** `context.restore`: undo a `/clear` nothing has followed yet. */
+  async restore(opts: { sessionId: string; subagentId?: string; clearId: string; model: ModelInfo | null; busy: boolean }): Promise<void> {
+    const { sessionId, subagentId, clearId } = opts;
+    if (opts.busy) throw new Error("Too late to undo: a turn is running.");
+    const entries = await this.deps.store.readLog(sessionId, subagentId);
+    const last = entries[entries.length - 1];
+    if (!last || last.id !== clearId || !isClearEntry(last)) throw new Error("Too late to undo: the conversation has moved on.");
+    if (!(await this.deps.store.removeLastLogEntry(sessionId, clearId, subagentId))) {
+      throw new Error("Too late to undo: the conversation has moved on.");
+    }
+    this.deps.emit({ type: "context.restored", sessionId, ...(subagentId ? { subagentId } : {}), clearId });
+    if (!subagentId) await this.emitUsage(sessionId, opts.model);
+  }
+
+  /**
+   * Before a vendor agent's turn (or its own /compact): if a `/clear` came
+   * since its native conversation was last reset, drop that conversation so
+   * this turn starts fresh rather than resuming what the clear cut.
+   */
+  async resetNativeAfterClear(sessionId: string, subagentId: string | undefined, sessionKey: string): Promise<boolean> {
+    const entries = await this.deps.store.readLog(sessionId, subagentId);
+    let clearId: string | undefined;
+    for (let i = entries.length - 1; i >= 0; i--) {
+      if (isClearEntry(entries[i]!)) {
+        clearId = entries[i]!.id;
+        break;
+      }
+    }
+    if (!clearId) return false;
+    const { store } = this.deps;
+    const meta = subagentId ? await store.loadSubagentMeta(sessionId, subagentId) : await store.loadMeta(sessionId);
+    if (!meta || meta.nativeClearId === clearId) return false;
+    this.deps.registry.forgetNative(sessionKey);
+    meta.nativeClearId = clearId;
+    if (subagentId) await store.saveSubagentMeta(meta as Parameters<SessionStore["saveSubagentMeta"]>[0]);
+    else await store.saveMeta(meta as Parameters<SessionStore["saveMeta"]>[0]);
+    return true;
   }
 
   /**

@@ -140,6 +140,9 @@ export const METHOD_RULES = {
 
   "compaction.run": drive("sessionId"),
   "context.usage": view("sessionId"),
+  // `/clear` and its undo: as `/compact`, whoever may drive the session.
+  "context.clear": drive("sessionId"),
+  "context.restore": drive("sessionId"),
 
   "browser.opened": owner,
   "browser.stateChanged": owner,
