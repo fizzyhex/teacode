@@ -1,4 +1,6 @@
-import { useEffect, useMemo, useState } from "preact/hooks";
+import { signal } from "@preact/signals";
+import type { ComponentChildren } from "preact";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { hasFileToken } from "../lib/composer.ts";
 import { formatClockTime } from "../lib/format.ts";
 import { fetchAuthenticatedMedia } from "../lib/media.ts";
@@ -31,6 +33,7 @@ import { compactionInProgress } from "../state/context.ts";
 import { DeliveryTicks } from "./DeliveryTicks.tsx";
 import { NO_FOLLOW_UP_LABEL, shouldShowDeliveryTicks } from "../lib/delivery.ts";
 import { hiddenSwitchRowIds } from "../lib/handover.ts";
+import { formatTurnSummary, groupFolded, planTurnTools, type TurnFold } from "../lib/turn-tools.ts";
 import { reasoningLabel } from "../lib/composer.ts";
 import { sectionByline, type SectionByline } from "../lib/section-author.ts";
 import { ProviderLogo } from "./ProviderLogo.tsx";
@@ -495,7 +498,7 @@ type TimelineItem =
   | { kind: "tool"; sortKey: string; order: number; data: ToolRunInfo }
   | { kind: "ask"; sortKey: string; order: number; data: AskInfo }
   | { kind: "compaction"; sortKey: string; order: number; data: CompactionInfo }
-  | { kind: "turnError"; sortKey: string; order: number; data: TurnInfo };
+  | { kind: "turn"; sortKey: string; order: number; data: TurnInfo };
 
 export function buildTimeline(
   messages: UserMessage[],
@@ -519,10 +522,11 @@ export function buildTimeline(
   sections.forEach((s, idx) =>
     items.push({ kind: "section", sortKey: s.createdAt, order: 20_000 + idx, data: s }),
   );
-  // A failed turn says why where it ended, not only in a toast that may never have been seen.
+  // An ended turn's "Worked for …" line, which folds its tool calls (lib/turn-tools.ts).
+  // A failed turn also says why there, not only in a toast that may never have been seen.
   turns.forEach((t, idx) => {
-    if (!t.error?.trim()) return;
-    items.push({ kind: "turnError", sortKey: t.finishedAt ?? t.startedAt, order: 30_000 + idx, data: t });
+    if (!t.finishedAt && !t.error?.trim()) return;
+    items.push({ kind: "turn", sortKey: t.finishedAt ?? t.startedAt, order: 35_000 + idx, data: t });
   });
   items.sort((a, b) => {
     const cmp = a.sortKey.localeCompare(b.sortKey);
@@ -554,6 +558,12 @@ export function Transcript({
   );
   const compacting = compactionInProgress.value?.sessionId === sessionId && !activeSubagentId.value;
   const hiddenSwitchRows = useMemo(() => hiddenSwitchRowIds(items), [items]);
+  const openTurns = openTurnTools.value;
+  const folds = useMemo(
+    () => planTurnTools(items, (turnId) => openTurns.has(`${sessionId}:${turnId}`)),
+    [items, openTurns, sessionId],
+  );
+  const units = useMemo(() => groupFolded(items, folds), [items, folds]);
   const thinking = currentThinking.value;
   const active = isCurrentTurnActive.value;
   const [focusedKey, setFocusedKey] = useState<string | null>(null);
@@ -578,7 +588,7 @@ export function Transcript({
   // unread one) sits in the flow below its message.
   const last = items[items.length - 1];
   const lastKey =
-    !last || last.kind === "tool" || last.kind === "ask" || last.kind === "compaction" || last.kind === "turnError"
+    !last || last.kind === "tool" || last.kind === "ask" || last.kind === "compaction" || last.kind === "turn"
       ? null
       : `${last.kind === "message" ? "m" : "s"}-${last.data.id}`;
   const dockedKey = active ? null : lastKey;
@@ -606,7 +616,39 @@ export function Transcript({
         if (e.target === e.currentTarget) setFocusedKey(null);
       }}
     >
-      {items.map((item) => {
+      {units.map((unit) =>
+        unit.kind === "folded" ? (
+          <FoldedTools
+            key={`f-${(unit.items[0]!.data as ToolRunInfo).id}`}
+            open={unit.open}
+            onReveal={() => setTurnToolsOpen(`${sessionId}:${unit.turnId}`, true)}
+          >
+            {unit.items.map(renderItem)}
+          </FoldedTools>
+        ) : (
+          renderItem(unit.item)
+        ),
+      )}
+
+      {compacting && <CompactingBreak />}
+
+      {active && (
+        <div class="thinking-row" role="status" aria-live="polite">
+          <Icon name="sparkle" class="thinking-icon icon-xs" />
+          <span class="shimmer-text">
+            {thinking?.agent ? `${thinking.agent} is working…` : "Working…"}
+          </span>
+          {thinking?.text && (
+            <span class="thinking-snippet">
+              {thinking.text.slice(-120).trim()}
+            </span>
+          )}
+        </div>
+      )}
+    </div>
+  );
+
+  function renderItem(item: TimelineItem) {
         if (item.kind === "message") {
           const key = `m-${item.data.id}`;
           return (
@@ -638,11 +680,15 @@ export function Transcript({
           );
         }
         if (item.kind === "ask") return <AskCard key={`a-${item.data.id}`} ask={item.data} />;
-        if (item.kind === "turnError") {
+        if (item.kind === "turn") {
+          const turnKey = `${sessionId}:${item.data.id}`;
           return (
-            <p key={`e-${item.data.id}`} class="turn-error" role="note">
-              Turn failed: {item.data.error!.trim()}
-            </p>
+            <TurnLine
+              key={`turn-${item.data.id}`}
+              turn={item.data}
+              fold={folds.turns.get(item.data.id)}
+              onToggle={() => setTurnToolsOpen(turnKey, !openTurnTools.value.has(turnKey))}
+            />
           );
         }
         // The agent's own `tc switch` run: the handover line says it already.
@@ -657,23 +703,83 @@ export function Transcript({
           );
         }
         return <ToolRunRow key={`t-${item.data.id}`} sessionId={sessionId} tool={item.data} />;
-      })}
+  }
+}
 
-      {compacting && <CompactingBreak />}
+/** Which ended turns' tool calls are open, by `session:turn`. Only for this page load: every turn starts folded. */
+const openTurnTools = signal<ReadonlySet<string>>(new Set());
 
-      {active && (
-        <div class="thinking-row" role="status" aria-live="polite">
-          <Icon name="sparkle" class="thinking-icon icon-xs" />
-          <span class="shimmer-text">
-            {thinking?.agent ? `${thinking.agent} is working…` : "Working…"}
-          </span>
-          {thinking?.text && (
-            <span class="thinking-snippet">
-              {thinking.text.slice(-120).trim()}
-            </span>
-          )}
-        </div>
+function setTurnToolsOpen(key: string, open: boolean) {
+  if (openTurnTools.value.has(key) === open) return;
+  const next = new Set(openTurnTools.value);
+  if (open) next.add(key);
+  else next.delete(key);
+  openTurnTools.value = next;
+}
+
+/**
+ * A run of an ended turn's folded tool rows. They stay in the page, hidden
+ * until found, so the browser's find in page still reaches them and opens
+ * their turn.
+ */
+function FoldedTools({
+  open,
+  onReveal,
+  children,
+}: {
+  open: boolean;
+  onReveal: () => void;
+  children: ComponentChildren;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const reveal = useRef(onReveal);
+  reveal.current = onReveal;
+  // Set before paint, so folded rows never flash in.
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    if (open) el.removeAttribute("hidden");
+    else el.setAttribute("hidden", "until-found");
+  }, [open]);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const onMatch = () => reveal.current();
+    el.addEventListener("beforematch", onMatch);
+    return () => el.removeEventListener("beforematch", onMatch);
+  }, []);
+  return (
+    <div ref={ref} class="turn-tools">
+      {children}
+    </div>
+  );
+}
+
+/** An ended turn's line: "Worked for … ∙ 14 tool calls ∙ Burnt …", opening its tool calls when it folds any. */
+function TurnLine({ turn, fold, onToggle }: { turn: TurnInfo; fold?: TurnFold; onToggle: () => void }) {
+  const count = fold?.count ?? 0;
+  const error = turn.error?.trim();
+  return (
+    <div class="turn-end">
+      {error && (
+        <p class="turn-error" role="note">
+          Turn failed: {error}
+        </p>
       )}
+      {turn.finishedAt &&
+        (count > 0 ? (
+          <button
+            type="button"
+            class="turn-line turn-line-toggle"
+            aria-expanded={fold!.expanded}
+            onClick={onToggle}
+          >
+            <span>{formatTurnSummary(turn, count)}</span>
+            <Icon name="caret-right" class="turn-line-caret icon-xs" />
+          </button>
+        ) : (
+          <p class="turn-line">{formatTurnSummary(turn, 0)}</p>
+        ))}
     </div>
   );
 }
