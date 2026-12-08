@@ -1360,6 +1360,27 @@ button:disabled {
   padding: 2px 2px;
 }
 
+/* A model's tool calls inside its message (ReplyCard.tsx), between and after its replies. */
+.reply-step {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 2px 0;
+}
+
+.reply-step > .tool-row {
+  animation: rise-in var(--dur-slow) var(--ease-out);
+}
+
+/* A folded run takes no room in the message: it tucks under the gap above it. */
+.reply-step > .turn-tools {
+  margin-top: 0;
+}
+
+.reply-step:has(> .turn-tools:not(.open)) {
+  margin: -6px 0 0;
+}
+
 /* Who wrote a reply: provider mark, model, effort. */
 .section-byline {
   display: inline-flex;

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { ChatSection, ModelInfo, UserMessage } from "../src/lib/protocol.ts";
-import { continuingReplies, sectionByline } from "../src/lib/section-author.ts";
+import { groupReplies, replyText, sectionByline } from "../src/lib/section-author.ts";
 
 const model = (over: Partial<ModelInfo>): ModelInfo => ({
   id: "m",
@@ -80,31 +80,63 @@ describe("sectionByline", () => {
   });
 });
 
-describe("runs of replies", () => {
+describe("one message per run of replies", () => {
   const byQwen = { agent: "Ollama", provider: "ollama", model: "qwen", label: "Qwen" };
+  const other = { agent: "Claude", provider: "anthropic", model: "opus", label: "Opus" };
   const reply = (id: string, over: Partial<ChatSection> = {}) => ({
     kind: "item" as const,
-    item: { kind: "section", data: section({ id, author: byQwen, ...over }) },
+    item: { kind: "section", data: section({ id, content: id, author: byQwen, ...over }) },
   });
-  const tool = { kind: "item" as const, item: { kind: "tool", data: {} } };
+  const tool = (name = "bash") => ({ kind: "item" as const, item: { kind: "tool", data: { tool: name } } });
+  const row = (kind: string) => ({ kind: "item" as const, item: { kind, data: {} } });
+  type Unit = ReturnType<typeof reply> | ReturnType<typeof row> | { kind: "folded"; open: boolean };
+  /** A message as its members ("a.b": reply a, a step, reply b); `.` a step on its own, `|` anything else. */
+  const shape = (units: Unit[]) =>
+    groupReplies(units).map((u) =>
+      u.kind === "reply"
+        ? u.members.map((m) => (m.kind === "item" && m.item.kind === "section" ? (m.item.data as ChatSection).id : ".")).join("")
+        : u.unit.kind === "folded" || (u.unit.item.kind === "tool" && (u.unit.item.data as { tool?: string }).tool !== "handover")
+          ? "."
+          : "|",
+    );
 
-  test("a reply after one by the same model, with nothing shown between, drops its byline", () => {
-    const closedFold = { kind: "folded" as const, open: false };
-    const units = [reply("a"), reply("b"), closedFold, reply("c"), tool, reply("d")];
-    expect([...continuingReplies(units)]).toEqual(["b", "c"]);
+  test("replies with only the model's own tool calls between them make one message, steps in order", () => {
+    const closed = { kind: "folded" as const, open: false };
+    const opened = { kind: "folded" as const, open: true };
+    expect(shape([reply("a"), tool(), reply("b"), closed, reply("c"), opened, reply("d"), tool()])).toEqual(["a.b.c.d."]);
   });
 
-  test("an open fold, another model, a subagent or a pinned reply starts a new run", () => {
-    const openFold = { kind: "folded" as const, open: true };
-    const other = { agent: "Claude", provider: "anthropic", model: "opus", label: "Opus" };
+  test("a message keeps the first reply's key as replies join it", () => {
+    const [g] = groupReplies([reply("a"), tool(), reply("b")]);
+    expect(g?.kind === "reply" && g.key).toBe("s-a");
+    expect(g?.kind === "reply" && g.sections.map((s) => s.id)).toEqual(["a", "b"]);
+  });
+
+  test("a user message, a turn's line, an ask, a handover, another model or agent starts a new one", () => {
     const units = [
+      tool(),
       reply("a"),
-      openFold,
+      row("message"),
       reply("b"),
-      reply("c", { author: other }),
-      reply("d", { author: other, subagentId: "s1" }),
-      reply("e", { author: other, subagentId: "s1", pinned: true }),
+      row("turn"),
+      reply("c"),
+      row("ask"),
+      reply("d"),
+      tool("handover"),
+      reply("e"),
+      reply("f", { author: other }),
+      reply("g", { author: other, subagentId: "s1" }),
     ];
-    expect([...continuingReplies(units)]).toEqual([]);
+    expect(shape(units)).toEqual([".", "a", "|", "b", "|", "c", "|", "d", "|", "e", "f", "g"]);
+  });
+
+  test("a reply open in its own tab stays in its message", () => {
+    expect(shape([reply("a"), tool(), reply("b", { pinned: true }), reply("c")])).toEqual(["a.bc"]);
+  });
+
+  test("Copy gives the replies a blank line apart; a lone reply as it is", () => {
+    const parts = [section({ content: "Let me look:\n" }), section({ content: " " }), section({ content: "Done." })];
+    expect(replyText(parts)).toBe("Let me look:\n\nDone.");
+    expect(replyText([section({ content: "Just this\n" })])).toBe("Just this\n");
   });
 });

@@ -35,18 +35,16 @@ import { NO_FOLLOW_UP_LABEL, shouldShowDeliveryTicks } from "../lib/delivery.ts"
 import { hiddenSwitchRowIds } from "../lib/handover.ts";
 import { holdLine } from "../lib/line-hold.ts";
 import { formatTurnSummary, groupFolded, planTurnTools, turnEntries, type TurnFold } from "../lib/turn-tools.ts";
-import { reasoningLabel } from "../lib/composer.ts";
-import { continuingReplies, sectionByline, type SectionByline } from "../lib/section-author.ts";
-import { ProviderLogo } from "./ProviderLogo.tsx";
+import { groupReplies, sectionByline, type ReplyGroup } from "../lib/section-author.ts";
+import { ReplyCard, type ReplyPart } from "./ReplyCard.tsx";
 import { AskCard } from "./AskCard.tsx";
 import { Icon, type IconName } from "./Icon.tsx";
-import { FileChip, MarkdownBody, UserText, useUserMessageMenu } from "./MessageBody.tsx";
+import { FileChip, UserText, useUserMessageMenu } from "./MessageBody.tsx";
 import { useContextMenu } from "./ContextMenu.tsx";
 import { imageMenu, toolRowMenu } from "../lib/context-menus.ts";
 import { CommandText, OutputText } from "./RichCode.tsx";
 // Model pills and the profile card (composer stream).
 import { implicitRouteTitle, plainText } from "../lib/pills.ts";
-import { BylineName } from "./ModelProfile.tsx";
 import { PillField } from "./PillField.tsx";
 import {
   MessageActionBar,
@@ -348,70 +346,6 @@ function UserMessageBubble({
   );
 }
 
-function AssistantSectionView({
-  sessionId,
-  section,
-  byline,
-  actionBarVisible,
-  actionBarDocked,
-  onSelect,
-}: {
-  sessionId: string;
-  section: ChatSection;
-  byline: SectionByline | null;
-  actionBarVisible: boolean;
-  actionBarDocked: boolean;
-  onSelect: () => void;
-}) {
-  const [copied, triggerCopy] = useCopyFeedback();
-
-  const actions: MessageActionItem[] = [
-    {
-      id: "copy",
-      label: copied ? "Copied" : "Copy",
-      icon: copied ? "check" : "copy",
-      tone: copied ? "leaf" : "default",
-      onAction: () => triggerCopy(section.content),
-    },
-  ];
-
-  return (
-    <article
-      class="msg-row msg-row-assistant"
-      aria-label="Assistant response"
-      onClick={(e) => {
-        if (!shouldIgnoreMessageTap(e.target)) {
-          onSelect();
-        }
-      }}
-    >
-      {byline && (
-        <div class="section-byline">
-          {byline.provider && <ProviderLogo provider={byline.provider} size="xs" />}
-          <BylineName section={section} label={byline.label} />
-          {byline.effort && byline.effort !== "none" && (
-            <span class="section-byline-effort">{reasoningLabel(byline.effort)}</span>
-          )}
-        </div>
-      )}
-      {section.pinned && (
-        <div class="section-pin-badge">
-          <Icon name="push-pin-fill" class="icon-xs" />
-          <span>Pinned</span>
-        </div>
-      )}
-      <MarkdownBody sessionId={sessionId} section={section} />
-      <MessageActionBar
-        actions={actions}
-        align="left"
-        visible={actionBarVisible}
-        docked={actionBarDocked}
-        ariaLabel="Assistant response actions"
-      />
-    </article>
-  );
-}
-
 /** Same words as the desktop: quiet when it went well, said plainly when it didn't. */
 export function toolStatusLabel(tool: ToolRunInfo): string | null {
   switch (tool.status) {
@@ -600,8 +534,14 @@ export function Transcript({
     [items, openTurns, sessionId],
   );
   const units = useMemo(() => groupFolded(items, folds), [items, folds]);
-  // A run of replies by one author names it once, on the first.
-  const continuing = useMemo(() => continuingReplies(units), [units]);
+  // A run of replies by one model is one message, with its tool calls in it.
+  const replies = useMemo(() => groupReplies(units), [units]);
+  const replyKeys = useMemo(() => {
+    const keys = new Map<string, string>();
+    for (const r of replies) if (r.kind === "reply") for (const s of r.sections) keys.set(s.id, r.key);
+    return keys;
+  }, [replies]);
+  const sectionKey = (id: string) => replyKeys.get(id) ?? `s-${id}`;
   const thinking = currentThinking.value;
   const active = isCurrentTurnActive.value;
   const [focusedKey, setFocusedKey] = useState<string | null>(null);
@@ -614,10 +554,10 @@ export function Transcript({
     for (let i = items.length - 1; i >= 0; i--) {
       const it = items[i];
       if (it.kind === "message") return `m-${it.data.id}`;
-      if (it.kind === "section") return `s-${it.data.id}`;
+      if (it.kind === "section") return replyKeys.get(it.data.id) ?? `s-${it.data.id}`;
     }
     return null;
-  }, [items]);
+  }, [items, replyKeys]);
 
   // The transcript keeps a slot under its last item (see `.transcript-items`)
   // for the last message's action bar or, while a turn runs, the thinking row.
@@ -633,7 +573,9 @@ export function Transcript({
     last.kind === "turn" ||
     last.kind === "turn-error"
       ? null
-      : `${last.kind === "message" ? "m" : "s"}-${last.data.id}`;
+      : last.kind === "message"
+        ? `m-${last.data.id}`
+        : sectionKey(last.data.id);
   const dockedKey = active ? null : lastKey;
   const barVisible = (key: string) =>
     focusedKey !== null ? focusedKey === key : !active && key === latestMsgKey;
@@ -659,19 +601,7 @@ export function Transcript({
         if (e.target === e.currentTarget) setFocusedKey(null);
       }}
     >
-      {units.map((unit) =>
-        unit.kind === "folded" ? (
-          <FoldedTools
-            key={`f-${(unit.items[0]!.data as ToolRunInfo).id}`}
-            open={unit.open}
-            onReveal={() => setTurnToolsOpen(`${sessionId}:${unit.turnId}`, true)}
-          >
-            {unit.items.map(renderItem)}
-          </FoldedTools>
-        ) : (
-          renderItem(unit.item)
-        ),
-      )}
+      {replies.map((r) => (r.kind === "reply" ? renderReply(r) : renderUnit(r.unit)))}
 
       {compacting && <CompactingBreak />}
 
@@ -691,6 +621,47 @@ export function Transcript({
     </div>
   );
 
+  function renderUnit(unit: (typeof units)[number]) {
+    return unit.kind === "folded" ? (
+      <FoldedTools
+        key={unitKey(unit)}
+        open={unit.open}
+        onReveal={() => setTurnToolsOpen(`${sessionId}:${unit.turnId}`, true)}
+      >
+        {unit.items.map(renderItem)}
+      </FoldedTools>
+    ) : (
+      renderItem(unit.item)
+    );
+  }
+
+  function unitKey(unit: (typeof units)[number]): string {
+    if (unit.kind === "folded") return `f-${(unit.items[0]!.data as ToolRunInfo).id}`;
+    return `${unit.item.kind}-${(unit.item.data as { id: string }).id}`;
+  }
+
+  /** One model's message: its replies, and its tool calls between and after them (lib/section-author.ts). */
+  function renderReply(reply: ReplyGroup<(typeof units)[number]>) {
+    const key = reply.key;
+    const parts = reply.members.flatMap((unit): ReplyPart[] => {
+      if (unit.kind === "item" && unit.item.kind === "section") return [{ kind: "section", section: unit.item.data }];
+      const node = renderUnit(unit);
+      return node ? [{ kind: "step", key: unitKey(unit), node }] : [];
+    });
+    return (
+      <ReplyCard
+        key={key}
+        sessionId={sessionId}
+        parts={parts}
+        sections={reply.sections}
+        byline={sectionByline(reply.sections[0]!, messages, models.value)}
+        actionBarVisible={barVisible(key)}
+        actionBarDocked={key === dockedKey}
+        onSelect={() => toggleFocus(key)}
+      />
+    );
+  }
+
   function renderItem(item: TimelineItem) {
         if (item.kind === "message") {
           const key = `m-${item.data.id}`;
@@ -708,20 +679,8 @@ export function Transcript({
         if (item.kind === "compaction") {
           return <CompactionBreak key={`c-${item.data.id}`} sessionId={sessionId} compaction={item.data} />;
         }
-        if (item.kind === "section") {
-          const key = `s-${item.data.id}`;
-          return (
-            <AssistantSectionView
-              key={key}
-              sessionId={sessionId}
-              section={item.data}
-              byline={continuing.has(item.data.id) ? null : sectionByline(item.data, messages, models.value)}
-              actionBarVisible={barVisible(key)}
-              actionBarDocked={key === dockedKey}
-              onSelect={() => toggleFocus(key)}
-            />
-          );
-        }
+        // Every reply is drawn in its message (renderReply).
+        if (item.kind === "section") return null;
         if (item.kind === "ask") return <AskCard key={`a-${item.data.id}`} ask={item.data} />;
         if (item.kind === "turn") {
           const turnKey = `${sessionId}:${item.data.id}`;
