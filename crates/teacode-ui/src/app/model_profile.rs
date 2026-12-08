@@ -318,7 +318,7 @@ impl TeaCodeApp {
                 Some(d) => {
                     let how = match m.runs_on.as_deref() {
                         Some("remote-session") => " · runs there",
-                        Some("remote-stream") => " · tools run here",
+                        Some("remote-stream") => " · tools run locally",
                         _ => "",
                     };
                     format!("{}{how}", d.name)
