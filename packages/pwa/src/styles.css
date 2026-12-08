@@ -7263,20 +7263,32 @@ button.tc-chip:active {
   }
 }
 
-/* The @ picker's Devices rows: an online dot after the name. */
-.picker-device-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  flex: none;
-  background: var(--text-faint, var(--text-muted));
-  opacity: 0.6;
+/* The @ picker's Devices rows: OS mark and name left (green when the device
+   answers), the detail right-aligned and muted. The name gives way first. */
+.picker-device-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.picker-device-dot.is-online {
-  background: var(--accent-leaf);
-  opacity: 1;
-  box-shadow: 0 0 6px color-mix(in srgb, var(--accent-leaf) 50%, transparent);
+.picker-device-detail {
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 55%;
+  margin-left: auto;
+  padding-left: 8px;
+  text-align: right;
+}
+
+.picker-device-row:not(.is-online) .picker-device-name {
+  color: var(--text-secondary);
+}
+
+.picker-device-row.is-online .picker-device-name,
+.picker-device-row.is-online .picker-file-icon {
+  color: var(--accent-green);
 }
 
 /* Devices: the row a device pill opened it on. */

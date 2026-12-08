@@ -1149,15 +1149,14 @@ export function Composer() {
           type="button"
           role="option"
           aria-selected={isActive}
-          class={cls}
+          class={d.online ? `${cls} picker-device-row is-online` : `${cls} picker-device-row`}
           title={d.hostName ? `${d.name} (${d.hostName})` : undefined}
           onPointerDown={keepFocus}
           onClick={() => choose(row)}
         >
           <Icon name={osIconName(d.os)} class="icon-sm picker-file-icon" />
-          <span class="picker-name">{d.name}</span>
-          <span class={d.online ? "picker-device-dot is-online" : "picker-device-dot"} aria-label={d.online ? "Online" : "Offline"} />
-          <span class="picker-sub picker-place">{d.detail}</span>
+          <span class="picker-device-name">{d.name}</span>
+          <span class="picker-sub picker-device-detail">{d.detail}</span>
         </button>
       );
     }
