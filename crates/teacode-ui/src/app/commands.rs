@@ -440,9 +440,8 @@ impl TeaCodeApp {
     }
 
     /// The card above the composer while the draft starts with one of
-    /// teacode's commands (the menu is closed): what it does, the argument it
-    /// takes, the one typed. Sits directly over the composer, so
-    /// the pills stack above it.
+    /// teacode's commands (the menu is closed): its syntax and what it does.
+    /// Sits directly over the composer, so the pills stack above it.
     pub(super) fn render_command_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let text = self.chat_input.read(cx).value().to_string();
         // Not while the menu is open (it says it), nor with attachments (Enter sends those as text).
@@ -463,8 +462,6 @@ impl TeaCodeApp {
         let presence = popover_open_presence(since, &self.motion_live);
         let cmd = input.cmd;
         let accent = colors::ACCENT_LEAF();
-        let warn = colors::ACCENT_AMBER();
-        let arg_tone = if input.valid { accent } else { warn };
         Some(
             div()
                 .id("command-card")
@@ -517,24 +514,6 @@ impl TeaCodeApp {
                                             )
                                         }),
                                 )
-                                .when(!input.args.is_empty(), |d| {
-                                    d.child(
-                                        div()
-                                            .min_w_0()
-                                            .max_w(px(360.))
-                                            .truncate()
-                                            .px(px(6.))
-                                            .py(px(1.))
-                                            .rounded(px(5.))
-                                            .bg(tint(arg_tone, 0.14))
-                                            .border_1()
-                                            .border_color(tint(arg_tone, 0.32))
-                                            .font_family(MONO_FONT)
-                                            .text_size(px(11.))
-                                            .text_color(arg_tone)
-                                            .child(input.args.clone()),
-                                    )
-                                })
                                 .child(div().flex_1())
                                 .child(
                                     div()
