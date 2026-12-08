@@ -1,6 +1,8 @@
 #!/usr/bin/env bun
+import { statSync } from "node:fs";
 import { access } from "node:fs/promises";
 import { basename } from "node:path";
+import { pathToFileURL } from "node:url";
 import { parseAskQuestions } from "@teacode/protocol";
 import { ASK_HELP, BROWSER_HELP, DELEGATE_HELP, MCP_HELP, PS_HELP, SKILL_HELP, STOP_HELP, SWITCH_HELP, TAB_HELP, WAIT_HELP } from "../context/system-prompt.ts";
 import {
@@ -907,8 +909,30 @@ function parseInputScript(script: string): BrowserInputAction[] {
   return actions;
 }
 
+/** Names models guess for a browser subcommand, and the one they mean. */
+const BROWSER_ALIASES: Record<string, string> = { open: "new", goto: "page", navigate: "page", screenshot: "capture" };
+
+/**
+ * A `tc browser new|page` target as the desktop should load it: a local file
+ * (`./index.html`, `C:\site\a.html`, `~/x.html`) becomes a file:// URL for
+ * this shell's folder, since the desktop runs elsewhere; anything else (a URL,
+ * `example.com`, search words) passes through.
+ */
+function browserTarget(raw: string, cwd = process.cwd()): string {
+  const t = raw.trim();
+  // A scheme (`https:`, `about:`); one letter is a Windows drive, not a scheme.
+  if (/^[a-z][a-z0-9+.-]+:/i.test(t)) return t;
+  const pathLike = /^(\.{1,2}[\\/]|~([\\/]|$)|[\\/]|[a-z]:[\\/])/i.test(t);
+  const abs = resolveFilePath(t, cwd);
+  let isFile = false;
+  try {
+    isFile = statSync(abs).isFile();
+  } catch {}
+  return pathLike || isFile ? pathToFileURL(abs).href : t;
+}
+
 async function cmdBrowser(args: string[]): Promise<void> {
-  const sub = args[0];
+  const sub = BROWSER_ALIASES[args[0] ?? ""] ?? args[0];
   if (!sub || sub === "--help" || sub === "-h" || sub === "help") {
     console.log(TOOL_HELP.browser);
     return;
@@ -962,7 +986,7 @@ async function cmdBrowser(args: string[]): Promise<void> {
         } else if (a === "--focus") {
           params.focus = true;
         } else if (!params.url) {
-          params.url = a;
+          params.url = browserTarget(a);
         }
       }
       break;
@@ -978,7 +1002,7 @@ async function cmdBrowser(args: string[]): Promise<void> {
         } else if (a === "--reload") {
           params.history = "reload";
         } else if (!params.url) {
-          params.url = a;
+          params.url = browserTarget(a);
         }
       }
       if (!params.url && !params.history) {
@@ -1115,9 +1139,12 @@ async function cmdBrowser(args: string[]): Promise<void> {
         } else if (a === "--grid") {
           params.grid = true;
         } else if (a === "--out" || a === "-o") {
-          params.outPath = filtered[++i];
+          // The daemon and desktop run in their own folders: resolve against this shell's.
+          const out = filtered[++i];
+          if (out) params.outPath = resolveFilePath(out);
         } else if (a.startsWith("--out=")) {
-          params.outPath = a.slice("--out=".length);
+          const out = a.slice("--out=".length);
+          if (out) params.outPath = resolveFilePath(out);
         }
       }
       break;

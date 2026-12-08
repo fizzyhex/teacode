@@ -391,7 +391,7 @@ export function handoverNote(opts: { from: string; text: string; handBackTicket?
 
 export const BROWSER_HELP = `Usage: tc browser <subcommand> [options]
 Control native interactive Browser tabs (all subcommands accept \`-t|--tab <tab_id>\`, defaulting to the session's active/latest browser tab):
-  new [url] [--title <title>] [--width <px>] [--height <px>] [--ephemeral] [--focus]
+  new [url|file] [--title <title>] [--width <px>] [--height <px>] [--ephemeral] [--focus]
       Create a new Browser tab and print its Tab ID.
   page [url] [--back] [--forward] [--reload] [-t <tab_id>]
       Navigate to a URL (or history action) and wait for load. Returns title, URL, viewport size, and error count.

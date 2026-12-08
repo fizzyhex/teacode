@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
-import { extname, join } from "node:path";
+import { extname, isAbsolute, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 // Subpath, not the root: the root's `export *` skips this module's init in `bun build --compile`.
 import { parseStreamingJson } from "@earendil-works/pi-ai/utils/json-parse";
@@ -207,6 +207,15 @@ const NO_EXECUTOR: Record<ClientCapability, string> = {
 };
 
 const MAX_TOOL_ITERATIONS = 16;
+
+/**
+ * Whether a file path an agent's `tc` call sent is absolute (or `~`-based).
+ * `tc` resolves paths against the agent's shell; the daemon's own folder is
+ * the wrong base, so a relative path is refused rather than guessed at.
+ */
+function isAgentPathAbsolute(path: string): boolean {
+  return isAbsolute(path) || /^~([\\/]|$)/.test(path);
+}
 /** Marks the MCP tools index note as delivered (once per compaction, like the skills index). */
 const MCP_INDEX_MACRO_ID = "__mcp_index__";
 
@@ -4387,7 +4396,12 @@ export class SessionEngine {
         const ext = isVideo ? "mp4" : "png";
         params.outPath = join(tmpDir, `browser-${randomUUID().slice(0, 8)}.${ext}`);
       } else {
-        params.outPath = resolveFilePath(params.outPath);
+        const out = params.outPath.trim();
+        // `tc` resolves paths in the agent's shell; a relative one here would land in teacode's own folder.
+        if (!isAgentPathAbsolute(out)) {
+          return { ok: false, output: `Capture path must be absolute, not "${out}".`, isError: true };
+        }
+        params.outPath = resolveFilePath(out);
       }
     }
 
@@ -4541,6 +4555,9 @@ export class SessionEngine {
     const meta = await this.store.loadMeta(opts.sessionId);
     if (!meta) {
       return { ok: false, output: `Session ${opts.sessionId} not found`, isError: true };
+    }
+    if (opts.action === "open" && !isAgentPathAbsolute(opts.path ?? "")) {
+      return { ok: false, output: `Path must be absolute, not "${opts.path ?? ""}".`, isError: true };
     }
 
     const requestId = `tab-${randomUUID().slice(0, 10)}`;

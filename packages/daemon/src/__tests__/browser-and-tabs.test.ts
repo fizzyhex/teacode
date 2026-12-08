@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { SessionStore } from "../storage/session-store.ts";
 import { extractLinkedTabIds, SessionEngine } from "../engine/session-engine.ts";
 import { DaemonRpcServer } from "../server/rpc-server.ts";
@@ -185,6 +186,7 @@ describe("Browser & Tab CLI <-> Daemon <-> UI RPC bridge", () => {
         } else if (action === "capture") {
           const outPath = String(params.outPath);
           // Write a tiny valid PNG header
+          await mkdir(dirname(outPath), { recursive: true });
           await writeFile(outPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
           result = {
             path: outPath,
@@ -229,9 +231,10 @@ describe("Browser & Tab CLI <-> Daemon <-> UI RPC bridge", () => {
       }
     });
 
-    const runCli = async (args: string[], stdin?: string) => {
+    const runCli = async (args: string[], stdin?: string, cwd?: string) => {
       const cliPath = join(import.meta.dir, "..", "tools", "teacode-cli.ts");
       const proc = Bun.spawn(["bun", cliPath, ...args], {
+        cwd,
         env: {
           ...process.env,
           TEACODE_DAEMON_HTTP: `http://127.0.0.1:${port}`,
@@ -285,6 +288,40 @@ describe("Browser & Tab CLI <-> Daemon <-> UI RPC bridge", () => {
     const rCapture = await runCli(["browser", "capture"]);
     expect(rCapture.code).toBe(0);
     expect(rCapture.stdout).toContain("attached directly to your context");
+
+    // Paths resolve against the agent's shell, not the daemon's or desktop's folder.
+    const shellDir = join(root, "agent-shell");
+    await mkdir(shellDir, { recursive: true });
+    const rOut = await runCli(["browser", "capture", "--out", "./2048_game.png"], undefined, shellDir);
+    expect(rOut.code).toBe(0);
+    expect(seenCommands.at(-1)?.params?.outPath).toBe(join(shellDir, "2048_game.png"));
+    expect((await stat(join(shellDir, "2048_game.png"))).isFile()).toBe(true);
+    const rOutEq = await runCli(["browser", "capture", "--out=shots/a.png"], undefined, shellDir);
+    expect(rOutEq.code).toBe(0);
+    expect(seenCommands.at(-1)?.params?.outPath).toBe(join(shellDir, "shots", "a.png"));
+
+    // `open` is what models guess for `new`; a local file opens as a file:// URL.
+    await writeFile(join(shellDir, "index.html"), "<h1>hi</h1>");
+    const rOpen = await runCli(["browser", "open", "index.html"], undefined, shellDir);
+    expect(rOpen.code).toBe(0);
+    expect(seenCommands.at(-1)?.action).toBe("new");
+    expect(seenCommands.at(-1)?.params?.url).toBe(pathToFileURL(join(shellDir, "index.html")).href);
+    const rGoto = await runCli(["browser", "goto", "./missing.html"], undefined, shellDir);
+    expect(rGoto.code).toBe(0);
+    expect(seenCommands.at(-1)?.action).toBe("page");
+    expect(seenCommands.at(-1)?.params?.url).toBe(pathToFileURL(join(shellDir, "missing.html")).href);
+    const rWeb = await runCli(["browser", "page", "example.com"], undefined, shellDir);
+    expect(rWeb.code).toBe(0);
+    expect(seenCommands.at(-1)?.params?.url).toBe("example.com");
+
+    // The daemon refuses a relative path from any other caller rather than resolve it against its own folder.
+    const sent = seenCommands.length;
+    const relCapture = await engine.runBrowserCommand({ sessionId: session.id, action: "capture", params: { outPath: "./x.png" } });
+    expect(relCapture.isError).toBe(true);
+    expect(relCapture.output).toContain("must be absolute");
+    const relTab = await engine.runTabCommand({ sessionId: session.id, action: "open", path: "notes.md" });
+    expect(relTab.isError).toBe(true);
+    expect(seenCommands.length).toBe(sent);
 
     const rTabList = await runCli(["tab", "list"]);
     expect(rTabList.code).toBe(0);
