@@ -713,6 +713,9 @@ pub struct SubagentDetail {
     pub tools: Vec<ToolRunInfo>,
     #[serde(default)]
     pub turns: Vec<TurnInfo>,
+    /// Where the subagent's context was cleared (`/clear` on its tab).
+    #[serde(default)]
+    pub compactions: Vec<CompactionInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -740,6 +743,9 @@ pub struct BrowserTabInfo {
 pub struct CompactionInfo {
     pub id: String,
     pub timestamp: String,
+    /// "clear" for `/clear` (no summary); absent or "compact" for a compaction.
+    #[serde(default)]
+    pub kind: Option<String>,
     #[serde(default = "default_compaction_trigger")]
     pub trigger: String,
     /// "teacode" or "vendor" (the agent's own compaction).
@@ -1586,6 +1592,35 @@ pub enum DaemonEvent {
 
     #[serde(rename = "context.updated", rename_all = "camelCase")]
     ContextUpdated { session_id: String, usage: ContextUsage },
+
+    /// `/clear` cut a session's context (or a subagent's): draw `compaction` there.
+    #[serde(rename = "context.cleared", rename_all = "camelCase")]
+    ContextCleared {
+        session_id: String,
+        #[serde(default)]
+        subagent_id: Option<String>,
+        compaction: CompactionInfo,
+    },
+
+    /// A default `/clear` started the conversation over (or its Undo brought it back): reload the session.
+    #[serde(rename = "session.cleared", rename_all = "camelCase")]
+    SessionCleared {
+        session_id: String,
+        #[serde(default)]
+        subagent_id: Option<String>,
+        archive_id: String,
+        #[serde(default)]
+        restored: Option<bool>,
+    },
+
+    /// A `/clear keep` was undone: its divider goes.
+    #[serde(rename = "context.restored", rename_all = "camelCase")]
+    ContextRestored {
+        session_id: String,
+        #[serde(default)]
+        subagent_id: Option<String>,
+        clear_id: String,
+    },
 
     #[serde(rename = "note.injected", rename_all = "camelCase")]
     NoteInjected { session_id: String, note: String },
