@@ -1810,6 +1810,11 @@ export const DaemonEventSchema = z.discriminatedUnion("type", [
     type: z.literal("session.updated"),
     session: SessionSummarySchema,
   }),
+  /** A session was deleted (by anyone); clients drop it from lists, tabs and drafts. */
+  z.object({
+    type: z.literal("session.deleted"),
+    sessionId: z.string(),
+  }),
   z.object({
     type: z.literal("user.message"),
     sessionId: z.string(),

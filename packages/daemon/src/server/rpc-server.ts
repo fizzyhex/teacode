@@ -610,11 +610,13 @@ export class DaemonRpcServer implements UiCommandRouter {
       // Only their session; nothing global (providers, models) and no terminals.
       return eventSessionId !== null && eventSessionId === p.sessionId && !OWNER_SESSION_EVENTS.has(event.type);
     }
-    // Owner: provider/model events are global; session.updated feeds the sidebar;
-    // other session events go to subscribers (or everyone, if not subscribed to any).
+    // Owner: provider/model events are global; session.updated and session.deleted
+    // feed the sidebar; other session events go to subscribers (or everyone, if
+    // not subscribed to any).
     return (
       eventSessionId === null ||
       event.type === "session.updated" ||
+      event.type === "session.deleted" ||
       ws.data.subscribedSessions.size === 0 ||
       ws.data.subscribedSessions.has(eventSessionId)
     );

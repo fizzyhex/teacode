@@ -1253,6 +1253,7 @@ export class SessionEngine {
     await this.watcher.unwatchSession(id);
     await this.store.deleteSession(id);
     this.asks.drop(id);
+    this.emit({ type: "session.deleted", sessionId: id });
   }
 
   async resumeSession(id: string): Promise<SessionDetail | null> {

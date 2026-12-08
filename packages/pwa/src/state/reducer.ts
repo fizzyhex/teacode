@@ -74,6 +74,22 @@ export function applyDaemonEvent(state: SessionViewPatch, event: DaemonEvent): S
       return { ...state, sessions, session };
     }
 
+    case "session.deleted": {
+      const id = event.sessionId;
+      const strip = <T,>(rec: Record<string, T>): Record<string, T> => {
+        const out: Record<string, T> = {};
+        for (const [k, v] of Object.entries(rec)) if (k !== id && !k.startsWith(`${id}:`)) out[k] = v;
+        return out;
+      };
+      return {
+        ...state,
+        sessions: state.sessions.filter((s) => s.id !== id),
+        session: state.session?.id === id ? null : state.session,
+        permissions: state.permissions.filter((p) => p.sessionId !== id),
+        thinkingByKey: strip(state.thinkingByKey),
+      };
+    }
+
     case "user.message": {
       if (!state.session || state.session.id !== event.sessionId) return state;
       const msg: UserMessage = event.message;

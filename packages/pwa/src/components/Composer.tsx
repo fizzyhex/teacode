@@ -103,6 +103,7 @@ import type { AgentCommand } from "../lib/protocol.ts";
 import { commandInsert, commandProvider, filterAgentCommands } from "../lib/agent-commands.ts";
 import { acceptGhost, ghostVisible } from "../lib/ghost.ts";
 import {
+  displayOf,
   handleFor,
   highlightAliases,
   instancePill,
@@ -119,18 +120,11 @@ import {
   togglePill,
   type Pill,
 } from "../lib/pills.ts";
+import { drafts, type DraftAttachment } from "../lib/drafts.ts";
 import { agentCatalogs, openModelProfile } from "../state/composer.ts";
 import { pillAtPoint, pointerTypeOf, usePromptSuggestion } from "./composer-extras.ts";
 
-interface PendingAttachment {
-  id: string;
-  name: string;
-  kind: MediaKind;
-  mimeType: string;
-  base64: string;
-  originalFilename: string;
-  previewUrl?: string;
-}
+type PendingAttachment = DraftAttachment;
 
 type PickerRow =
   | { kind: "slash"; command: SlashCommand }
@@ -188,17 +182,30 @@ function modelKey(m: ModelInfo): string {
 const isCoarsePointer = () => window.matchMedia?.("(pointer: coarse)")?.matches ?? false;
 
 export function Composer() {
-  const [draft, setDraft] = useState("");
-  const [cursor, setCursor] = useState(0);
+  // The composer is keyed per session: what was typed or staged when the user left it comes back.
+  const draftSessionId = useRef(activeSession.value?.id ?? null);
+  const restored = useRef<{ text: string; pills: Pill[]; attachments: PendingAttachment[]; fileRefs: FileRef[] } | null>(null);
+  if (restored.current === null) {
+    const saved = draftSessionId.current ? drafts.load(draftSessionId.current) : null;
+    const shown = displayOf(saved?.text ?? "", models.value, activeSession.value?.subagents ?? []);
+    restored.current = {
+      text: shown.text,
+      pills: shown.pills,
+      attachments: saved?.attachments ?? [],
+      fileRefs: saved?.fileRefs ?? [],
+    };
+  }
+  const [draft, setDraft] = useState(restored.current.text);
+  const [cursor, setCursor] = useState(restored.current.text.length);
   const [menuOpen, setMenuOpen] = useState(false);
   const [scheduleOpen, setScheduleOpen] = useState(false);
   const [modelSheetOpen, setModelSheetOpen] = useState(false);
-  const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
+  const [attachments, setAttachments] = useState<PendingAttachment[]>(restored.current.attachments);
   const [sending, setSending] = useState(false);
   // Who the message goes to: per-`@alias` (or `@alias #2`) picks, or one pick from the model chip.
   const [overrides, setOverrides] = useState<MentionOverrides>({});
   const [choice, setChoice] = useState<Mention | null>(null);
-  const [fileRefs, setFileRefs] = useState<FileRef[]>([]);
+  const [fileRefs, setFileRefs] = useState<FileRef[]>(restored.current.fileRefs);
   const [fileHits, setFileHits] = useState<FileSearchHit[]>([]);
   const [highlighted, setHighlighted] = useState(0);
   const [dismissedAt, setDismissedAt] = useState<number | null>(null);
@@ -225,8 +232,8 @@ export function Composer() {
   const searchSeq = useRef(0);
 
   // --- Model pills: the textarea holds labels (`@Opus 5.5`), `pills` the handles behind them.
-  const [pills, setPillsState] = useState<Pill[]>([]);
-  const pillsRef = useRef<Pill[]>([]);
+  const [pills, setPillsState] = useState<Pill[]>(restored.current.pills);
+  const pillsRef = useRef<Pill[]>(restored.current.pills);
   const setPills = (p: Pill[]) => {
     pillsRef.current = p;
     setPillsState(p);
@@ -243,6 +250,12 @@ export function Composer() {
   useEffect(() => {
     if (composerSessionId) reportComposerContent(composerSessionId, hasContent);
   }, [composerSessionId, hasContent]);
+  // Keep the session's draft current (in memory and, for the text, in localStorage).
+  useEffect(() => {
+    const id = draftSessionId.current;
+    if (!id) return;
+    drafts.save(id, { text: toCanonical(draft, pills), fileRefs, attachments });
+  }, [draft, pills, fileRefs, attachments]);
   // ---
 
   const allModels = models.value;
@@ -737,6 +750,8 @@ export function Composer() {
     setFileRefs([]);
     setDismissedAt(null);
     setExpandedModelKey(null);
+    // Sent (or scheduled): the draft is spent.
+    if (draftSessionId.current) drafts.clear(draftSessionId.current);
   };
 
   const handleSend = async (opts: { noFollowUp?: boolean } = {}) => {

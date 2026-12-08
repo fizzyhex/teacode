@@ -1372,6 +1372,10 @@ pub enum DaemonEvent {
     #[serde(rename = "session.updated")]
     SessionUpdated { session: SessionSummary },
 
+    /// A session was deleted, by anyone: drop it from lists, panes and drafts.
+    #[serde(rename = "session.deleted", rename_all = "camelCase")]
+    SessionDeleted { session_id: String },
+
     #[serde(rename = "user.message", rename_all = "camelCase")]
     UserMessage {
         session_id: String,
@@ -1758,6 +1762,13 @@ pub struct GitStatus {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn deserializes_session_deleted() {
+        let ev: DaemonEvent =
+            serde_json::from_value(json!({ "type": "session.deleted", "sessionId": "@dev1/abc" })).unwrap();
+        assert!(matches!(ev, DaemonEvent::SessionDeleted { session_id } if session_id == "@dev1/abc"));
+    }
 
     #[test]
     fn deserializes_ask_events() {
