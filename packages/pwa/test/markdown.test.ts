@@ -278,8 +278,10 @@ describe("tables and ordered lists", () => {
 describe("path chips", () => {
   test("a path in inline code is a file chip marked as a path; other code stays code", () => {
     const html = renderMarkdown("Edited `src/app.rs:12` and ran `cargo build` on `1.2.3`.");
-    expect(html).toContain('data-tc-file="src/app.rs" data-tc-path');
+    expect(html).toContain('data-tc-file="src/app.rs" data-tc-path data-tc-lines="12-12"');
     expect(html).toContain('<span class="md-chip-label">src/app.rs</span><span class="tc-chip-suffix">:12</span>');
+    // A linked file's `#L` lines come along too, for the viewer.
+    expect(renderMarkdown("[app](file:///C:/src/app.rs#L12-L40)")).toContain('data-tc-file="C:/src/app.rs" data-tc-lines="12-40"');
     expect(html).toContain("<code>cargo build</code>");
     expect(html).toContain("<code>1.2.3</code>");
   });
