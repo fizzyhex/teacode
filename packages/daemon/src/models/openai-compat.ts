@@ -10,6 +10,12 @@ import {
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import type { ModelInfo, OpenAICompatEndpoint, ReasoningLevel } from "@teacode/protocol";
 import { OLLAMA_CHAT_API, ollamaChatApi, ollamaRootUrl, type OllamaThinkMap } from "./ollama-chat.ts";
+import {
+  OllamaContextTracker,
+  type ContextBasis,
+  type ContextChange,
+  type RefreshOptions,
+} from "./ollama-context.ts";
 
 /**
  * OpenAI-compatible model servers: local inference servers found by probing
@@ -49,16 +55,17 @@ export const LOCAL_OPENAI_SERVERS: readonly OpenAICompatSource[] = [
 /** Context window when a server doesn't say. */
 const DEFAULT_CONTEXT_WINDOW = 32_768;
 /**
- * The window of an Ollama model is the one it would load with anyway (so a
- * request never forces a reload), and every request sends it as `num_ctx`, so
- * the window teacode budgets for is the one Ollama uses. When neither the
- * model (Modelfile `num_ctx`), the loaded model (`/api/ps`) nor
- * OLLAMA_CONTEXT_LENGTH says, this is Ollama's own documented default: newer
- * servers pick more from the VRAM (32k from 24 GiB), but 4096 is what every
- * version falls back to.
+ * The window of an Ollama model is the one it runs with. A Modelfile `num_ctx` is
+ * sent with every request; otherwise Ollama picks (see ollama-context.ts) and
+ * teacode reads the choice from `/api/ps`. Until a model's window is known (not
+ * set by its Modelfile, not loaded, no OLLAMA_CONTEXT_LENGTH we can see) this is
+ * what teacode budgets for: Ollama's smallest default, which newer servers
+ * exceed (32k from 24 GiB of VRAM), so it can only be too careful.
  */
 export const OLLAMA_DEFAULT_NUM_CTX = 4_096;
 const LOCAL_PROBE_TIMEOUT_MS = 800;
+/** Loading a model into memory before its first request can take minutes. */
+const LOAD_TIMEOUT_MS = 300_000;
 const ENDPOINT_PROBE_TIMEOUT_MS = 3_000;
 /** Keyless servers still need some key: pi-ai refuses to stream without one. */
 const PLACEHOLDER_API_KEY = "teacode-local";
@@ -115,6 +122,10 @@ export interface DiscoveredModel {
   input: ("text" | "image")[];
   /** Present for a model that thinks (Ollama `thinking` capability): what effort it accepts. */
   reasoning?: LocalReasoning;
+  /** Ollama only: where `contextWindow` comes from. */
+  contextBasis?: ContextBasis;
+  /** Ollama only: the context the model was trained for. */
+  trainedContext?: number;
 }
 
 /**
@@ -372,6 +383,11 @@ export function ollamaRuntimeContext(
   return details?.contextLength ? Math.min(details.contextLength, runtime) : runtime;
 }
 
+/** Where `ollamaRuntimeContext` got its answer from. */
+export function ollamaContextBasis(details: Pick<OllamaDetails, "numCtx"> | null, loaded?: number): ContextBasis {
+  return details?.numCtx ? "modelfile" : loaded ? "loaded" : "assumed";
+}
+
 /** Ollama's native `/api/show`: trained context length, Modelfile num_ctx, capabilities (vision, thinking, embedding), thinking controls and chat template. */
 async function ollamaDetails(
   source: OpenAICompatSource,
@@ -475,6 +491,8 @@ export async function listServerModels(
         DEFAULT_CONTEXT_WINDOW;
       let input: ("text" | "image")[] = ["text"];
       let reasoning: LocalReasoning | undefined;
+      let contextBasis: ContextBasis | undefined;
+      let trainedContext: number | undefined;
       if (source.kind === "ollama") {
         // `created` is the model's modified time: a changed model is shown again.
         const revision = typeof row.created === "number" ? String(row.created) : "";
@@ -487,6 +505,8 @@ export async function listServerModels(
           loaded = (await loadedContexts).get(id.replace(/:latest$/, ""));
         }
         contextWindow = ollamaRuntimeContext(details, loaded, localServerContextEnv(source));
+        contextBasis = ollamaContextBasis(details, loaded);
+        trainedContext = details?.contextLength;
         if (details) reasoning = ollamaReasoning(details, id);
       }
       // Embedding and reranker models can't chat.
@@ -500,6 +520,7 @@ export async function listServerModels(
         maxTokens: maxTokensFor(contextWindow),
         input,
         ...(reasoning ? { reasoning } : {}),
+        ...(contextBasis ? { contextBasis, trainedContext } : {}),
       };
     }),
   );
@@ -532,7 +553,11 @@ export function compatFor(kind: OpenAICompatSource["kind"]): OpenAICompletionsCo
  * native `/api/chat` (ollama-chat.ts) at the server root; every other server
  * through `/v1/chat/completions`.
  */
-export function buildCompatProvider(source: OpenAICompatSource, models: readonly DiscoveredModel[]): Provider {
+export function buildCompatProvider(
+  source: OpenAICompatSource,
+  models: readonly DiscoveredModel[],
+  contexts?: OllamaContextTracker,
+): Provider {
   const native = source.kind === "ollama";
   const baseUrl = native ? ollamaRootUrl(source.baseUrl) : source.baseUrl;
   const compat = compatFor(source.kind);
@@ -564,7 +589,16 @@ export function buildCompatProvider(source: OpenAICompatSource, models: readonly
     },
     models: piModels,
     api: native
-      ? ollamaChatApi({ thinkFor: (id) => think.get(id), sendApiKey: Boolean(source.apiKey) })
+      ? ollamaChatApi({
+          thinkFor: (id) => think.get(id),
+          sendApiKey: Boolean(source.apiKey),
+          ...(contexts
+            ? {
+                contextFor: (id) => contexts.contextFor(source.providerId, id),
+                onServed: (id) => contexts.refresh(source.providerId, id, { force: true }),
+              }
+            : {}),
+        })
       : openAICompletionsApi(),
   });
 }
@@ -593,12 +627,88 @@ export class OpenAICompatDiscovery {
   private silentTruncation = new Set<string>();
   private readonly showCache = new Map<string, OllamaDetails>();
   private inflight: Promise<OpenAICompatSource[]> | null = null;
+  /** The models of each registered server (by provider id), kept current as Ollama's chosen windows are learned. */
+  private readonly served = new Map<string, DiscoveredModel[]>();
+  private readonly contextListeners = new Set<(change: ContextChange & { maxTokens: number }) => void>();
+  /** What Ollama runs its models with when their Modelfile doesn't say (see ollama-context.ts). */
+  private readonly contexts: OllamaContextTracker;
 
   constructor(
     private readonly models: MutableModels,
     private readonly opts: OpenAICompatDiscoveryOptions = {},
   ) {
     this.endpoints = opts.endpoints ?? [];
+    this.contexts = new OllamaContextTracker({
+      loadedContext: async (ref, modelId) => {
+        const source = this.sourceFor(ref.providerId);
+        if (!source) return undefined;
+        return (await ollamaLoadedContexts(source, this.probeOptions(source))).get(modelId.replace(/:latest$/, ""));
+      },
+      load: async (ref, modelId, signal) => {
+        const source = this.sourceFor(ref.providerId);
+        if (!source) return;
+        const headers: Record<string, string> = { "content-type": "application/json" };
+        if (source.apiKey) headers.authorization = `Bearer ${source.apiKey}`;
+        try {
+          // An empty prompt only loads the model, with the context Ollama picks for it. A cold load can take minutes.
+          const res = await (this.opts.fetch ?? fetch)(`${ollamaRootUrl(source.baseUrl)}/api/generate`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ model: modelId, prompt: "", stream: false }),
+            signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(LOAD_TIMEOUT_MS)]) : AbortSignal.timeout(LOAD_TIMEOUT_MS),
+          });
+          await res.arrayBuffer();
+        } catch {
+          // Not loaded: the window stays a guess until a request loads it.
+        }
+      },
+    });
+    this.contexts.onChange((change) => this.applyLearnedContext(change));
+  }
+
+  private probeOptions(source: OpenAICompatSource): ProbeOptions {
+    return {
+      timeoutMs: this.opts.timeoutMs ?? (source.kind === "custom" ? ENDPOINT_PROBE_TIMEOUT_MS : LOCAL_PROBE_TIMEOUT_MS),
+      fetch: this.opts.fetch ?? fetch,
+    };
+  }
+
+  /** Called when the window Ollama runs a model with became known or changed. */
+  onContextChange(listener: (change: ContextChange & { maxTokens: number }) => void): () => void {
+    this.contextListeners.add(listener);
+    return () => this.contextListeners.delete(listener);
+  }
+
+  /** Whether the server, not teacode, chooses this model's window (it can change when the model is loaded again). */
+  choosesContext(providerId: string, modelId: string): boolean {
+    return this.contexts.tracks(providerId, modelId);
+  }
+
+  /**
+   * Read what Ollama runs the model with now (cached for a few seconds), loading the
+   * model first if `load` is set and its window is only a guess. Never throws.
+   */
+  refreshContext(providerId: string, modelId: string, opts?: RefreshOptions): Promise<void> {
+    return this.contexts.refresh(providerId, modelId, opts);
+  }
+
+  private applyLearnedContext(change: ContextChange): void {
+    const source = this.registered.get(change.providerId);
+    const rows = this.served.get(change.providerId);
+    if (!source || !rows) return;
+    const maxTokens = maxTokensFor(change.contextWindow);
+    const next = rows.map((m) =>
+      m.id === change.modelId ? { ...m, contextWindow: change.contextWindow, maxTokens, contextBasis: "loaded" as const } : m,
+    );
+    this.served.set(change.providerId, next);
+    this.models.setProvider(buildCompatProvider(source, next, this.contexts));
+    for (const l of this.contextListeners) {
+      try {
+        l({ ...change, maxTokens });
+      } catch {
+        // A listener must not break a request.
+      }
+    }
   }
 
   setEndpoints(endpoints: readonly OpenAICompatEndpoint[]): void {
@@ -645,17 +755,37 @@ export class OpenAICompatDiscovery {
     const live = new Map<string, OpenAICompatSource>();
     const reasoning = new Map<string, LocalReasoning>();
     const silentTruncation = new Set<string>();
+    const served = new Map<string, DiscoveredModel[]>();
     for (const { source, models, version } of found) {
       if (!models || models.length === 0) continue;
-      this.models.setProvider(buildCompatProvider(source, models));
+      let rows = models;
+      if (source.kind === "ollama") {
+        // An Ollama before 0.13 stays pinned to the window teacode picked: its default and /api/ps can't be trusted.
+        const windows = this.contexts.adopt(
+          source,
+          models.map((m) => ({ id: m.id, contextWindow: m.contextWindow, basis: m.contextBasis ?? "assumed", trained: m.trainedContext })),
+          ollamaTruncatesSilently(version),
+        );
+        rows = models.map((m) => {
+          const contextWindow = windows.get(m.id) ?? m.contextWindow;
+          return contextWindow === m.contextWindow ? m : { ...m, contextWindow, maxTokens: maxTokensFor(contextWindow) };
+        });
+      }
+      served.set(source.providerId, rows);
+      this.models.setProvider(buildCompatProvider(source, rows, this.contexts));
       live.set(source.providerId, source);
       for (const m of models) if (m.reasoning) reasoning.set(`${source.providerId}\n${m.id}`, m.reasoning);
       if (source.kind === "ollama" && ollamaTruncatesSilently(version)) silentTruncation.add(source.providerId);
     }
     this.reasoning = reasoning;
     this.silentTruncation = silentTruncation;
+    this.served.clear();
+    for (const [id, rows] of served) this.served.set(id, rows);
     for (const id of this.registered.keys()) {
-      if (!live.has(id)) this.models.deleteProvider(id);
+      if (!live.has(id)) {
+        this.models.deleteProvider(id);
+        this.contexts.forget(id);
+      }
     }
     this.registered.clear();
     for (const [id, s] of live) this.registered.set(id, s);
