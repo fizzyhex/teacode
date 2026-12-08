@@ -1606,7 +1606,11 @@ export const RpcMethods = {
   }),
   "browser.opened": z.object({
     sessionId: SafeIdSchema,
-    browser: BrowserTabInfoSchema,
+    // Older desktops send `width: null` / `height: null` for a tab that fits the window.
+    browser: BrowserTabInfoSchema.extend({
+      width: z.number().int().positive().nullish().transform((v) => v ?? undefined),
+      height: z.number().int().positive().nullish().transform((v) => v ?? undefined),
+    }),
   }),
   "browser.stateChanged": z.object({
     sessionId: SafeIdSchema,
@@ -1622,17 +1626,18 @@ export const RpcMethods = {
     sessionId: SafeIdSchema,
     browserId: z.string(),
   }),
+  /** A desktop's answer to a `browser.command`. Older desktops send `error: null` on success. */
   "browser.commandResult": z.object({
     requestId: z.string(),
     ok: z.boolean(),
     result: z.unknown().optional(),
-    error: z.string().optional(),
+    error: z.string().nullish(),
   }),
   "tab.commandResult": z.object({
     requestId: z.string(),
     ok: z.boolean(),
     result: z.unknown().optional(),
-    error: z.string().optional(),
+    error: z.string().nullish(),
   }),
 
   // --- Daemon settings (owner only) ---

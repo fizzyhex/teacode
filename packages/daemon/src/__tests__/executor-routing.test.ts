@@ -120,6 +120,71 @@ describe("executor routing", () => {
     expect((await pending).ok).toBe(true);
   });
 
+  test("the desktop's wire shape resolves at once: null error on success, null result on failure", async () => {
+    const executor = await connect(server.access.getOwnerToken(), ["browser", "tabs"], false);
+    executor.onEvent = (e) => {
+      if (e.type !== "browser.command" && e.type !== "tab.command") return;
+      const method = e.type === "browser.command" ? "browser.commandResult" : "tab.commandResult";
+      // Exactly what teacode-ui's serde_json sends for Option::None.
+      const reply =
+        e.action === "capture"
+          ? { requestId: e.requestId, ok: false, result: null, error: "Capture failed: nope" }
+          : { requestId: e.requestId, ok: true, result: { output: `done ${e.action}` }, error: null };
+      void executor.call(method, reply);
+    };
+
+    const start = Date.now();
+    const exec = await engine.runBrowserCommand({ sessionId, action: "exec", params: { code: "1+1" } });
+    const tab = await engine.runTabCommand({ sessionId, action: "focus", tabId: `${sessionId}:chat` });
+    const capture = await engine.runBrowserCommand({ sessionId, action: "capture" });
+    expect(Date.now() - start).toBeLessThan(1_000);
+    expect(exec).toMatchObject({ ok: true, output: "done exec" });
+    expect(tab.ok).toBe(true);
+    expect(capture).toMatchObject({ ok: false, output: "Capture failed: nope" });
+  });
+
+  test("browser.opened takes a tab that fits the window (null width and height)", async () => {
+    const desk = await connect(server.access.getOwnerToken(), ["browser"], false);
+    const browser = {
+      id: "b-0001",
+      tabId: `${sessionId}:browser:b-0001`,
+      sessionId,
+      title: "Page",
+      url: "http://127.0.0.1/",
+      width: null,
+      height: null,
+      ephemeral: false,
+      paused: false,
+      createdAt: new Date().toISOString(),
+    };
+    expect(await desk.call("browser.opened", { sessionId, browser })).toEqual({ ok: true });
+    const saved = (await engine.store.loadMeta(sessionId))?.browsers ?? [];
+    expect(saved).toHaveLength(1);
+    expect(saved[0]!.width).toBeUndefined();
+  });
+
+  test("an answer that doesn't validate fails the command at once, but only from the executor", async () => {
+    const owner = server.access.getOwnerToken();
+    const executor = await connect(owner, ["browser"], false);
+    const bystander = await connect(owner, []);
+    const pending = engine.runBrowserCommand({ sessionId, action: "logs" });
+    const cmd = await executor.waitForEvent<UiCommand>((e) => e.type === "browser.command");
+
+    const bad = { requestId: cmd.requestId, ok: "yes", error: 42 };
+    expect(await rpcErrorCode(bystander.call("browser.commandResult", bad))).toBe(-32602);
+    let settled = false;
+    void pending.then(() => (settled = true));
+    await sleep(20);
+    expect(settled).toBe(false);
+
+    const start = Date.now();
+    expect(await rpcErrorCode(executor.call("browser.commandResult", bad))).toBe(-32602);
+    const res = await pending;
+    expect(Date.now() - start).toBeLessThan(1_000);
+    expect(res.ok).toBe(false);
+    expect(res.output).toContain("couldn't read");
+  });
+
   test("if the executor disconnects mid-command, the command fails immediately", async () => {
     const executor = await connect(server.access.getOwnerToken(), ["browser"], false);
     const pending = engine.runBrowserCommand({ sessionId, action: "logs" });
