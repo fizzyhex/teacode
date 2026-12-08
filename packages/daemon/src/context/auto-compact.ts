@@ -27,6 +27,13 @@ export interface AutoCompactRule {
   ratio?: number;
   /** Never let the context grow past this many tokens (long-context recall falls off). */
   cap?: number;
+  /**
+   * Also leave room for a full reply (the model's max output) and the safety
+   * buffer: the ratio alone leaves too little on a small window, where the
+   * prompt, the next tool result and the reply have to share a context the
+   * server truncates silently when it overflows.
+   */
+  reserveReply?: boolean;
   why: string;
 }
 
@@ -48,6 +55,7 @@ export const AUTO_COMPACT_RULES: readonly AutoCompactRule[] = [
     // Local models: small windows, slow prefill, and the reply must still fit.
     match: /(^|:)(ollama|vllm|lmstudio|llamacpp)\//i,
     ratio: 0.75,
+    reserveReply: true,
     why: "local models keep a quarter of their small window for the reply",
   },
 ];
@@ -75,6 +83,10 @@ export function autoCompactPolicy(
   let threshold: number;
   if (rule?.ratio) {
     threshold = Math.floor(window * rule.ratio);
+    if (rule.reserveReply && model.maxOutputTokens) {
+      threshold = Math.min(threshold, window - model.maxOutputTokens - Math.min(SAFETY_BUFFER, Math.floor(window / 10)));
+      threshold = Math.max(threshold, Math.floor(window / 2));
+    }
   } else {
     const outputReserve = Math.min(model.maxOutputTokens ?? MAX_OUTPUT_RESERVE, MAX_OUTPUT_RESERVE, Math.floor(window / 4));
     const buffer = Math.min(SAFETY_BUFFER, Math.floor(window / 10));

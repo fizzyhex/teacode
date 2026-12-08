@@ -47,6 +47,17 @@ describe("auto-compact threshold per model", () => {
     expect(autoCompactPolicy(model({ provider: "ollama", id: "qwen3:8b", contextWindow: 32_768 })).threshold).toBe(24_576);
   });
 
+  test("a local model's threshold also leaves a full reply and the buffer (small windows)", () => {
+    const ollama = (contextWindow: number, maxOutputTokens: number) =>
+      autoCompactPolicy(model({ provider: "ollama", id: "qwen3:8b", contextWindow, maxOutputTokens })).threshold;
+    // 16k window, 4k reply: 75% (12288) would leave no margin for the next tool result.
+    expect(ollama(16_384, 4_096)).toBe(16_384 - 4_096 - 1_638);
+    expect(ollama(32_768, 8_192)).toBe(32_768 - 8_192 - 3_276);
+    // Big windows keep the 75% rule; the threshold never drops under half the window.
+    expect(ollama(131_072, 16_384)).toBe(98_304);
+    expect(ollama(2_048, 1_024)).toBe(1_024);
+  });
+
   test("remote models use the remote model's window and rule", () => {
     const remote = model({ provider: "remote:dev-box:ollama", id: "qwen3:8b", contextWindow: 16_384, transport: "remote", runsOn: "remote-stream" });
     expect(autoCompactPolicy(remote)).toMatchObject({ contextWindow: 16_384, threshold: 12_288 });

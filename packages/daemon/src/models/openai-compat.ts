@@ -44,10 +44,15 @@ export const LOCAL_OPENAI_SERVERS: readonly OpenAICompatSource[] = [
 const DEFAULT_CONTEXT_WINDOW = 32_768;
 /**
  * Ollama serves the OpenAI API with its own runtime context (num_ctx), which
- * the API can't change; reporting the model's full trained context would let
- * prompts grow far past what it keeps. Cap what we report.
+ * the API can't change; a prompt past it is silently truncated from the front
+ * (the oldest messages go, sometimes the only user message, and the chat
+ * template then fails). So the window we report is the runtime one, never the
+ * trained one. When neither the model (Modelfile `num_ctx`), the loaded model
+ * (`/api/ps`) nor OLLAMA_CONTEXT_LENGTH says, this is Ollama's own documented
+ * default: newer servers pick more from the VRAM (32k from 24 GiB), but 4096
+ * is what every version falls back to.
  */
-const OLLAMA_CONTEXT_CAP = 32_768;
+export const OLLAMA_DEFAULT_NUM_CTX = 4_096;
 const LOCAL_PROBE_TIMEOUT_MS = 800;
 const ENDPOINT_PROBE_TIMEOUT_MS = 3_000;
 /** Keyless servers still need some key: pi-ai refuses to stream without one. */
@@ -122,7 +127,10 @@ export interface LocalReasoning {
 
 /** What `/api/show` told us about one Ollama model; cached per model revision. */
 interface OllamaDetails {
+  /** The trained context (`model_info.*.context_length`). */
   contextLength?: number;
+  /** The context the model is set to run with (`num_ctx` in its Modelfile parameters). */
+  numCtx?: number;
   capabilities?: string[];
   template?: string;
 }
@@ -258,7 +266,52 @@ function positiveInt(v: unknown): number | undefined {
   return typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.floor(v) : undefined;
 }
 
-/** Ollama's native `/api/show`: trained context length, capabilities (vision, thinking, embedding) and chat template. */
+/** `num_ctx` from the Modelfile `parameters` text of `/api/show` ("num_ctx                        16384"). */
+export function parseNumCtx(parameters: unknown): number | undefined {
+  if (typeof parameters !== "string") return undefined;
+  const m = /^\s*num_ctx\s+(\d+)\s*$/m.exec(parameters);
+  return m ? positiveInt(Number(m[1])) : undefined;
+}
+
+/** `/api/ps`: the context length each currently loaded model runs with, keyed by model name (no `:latest`). */
+async function ollamaLoadedContexts(source: OpenAICompatSource, opts: ProbeOptions): Promise<Map<string, number>> {
+  const root = source.baseUrl.replace(/\/v\d+[a-z]*$/i, "");
+  const body = await fetchJson(`${root}/api/ps`, opts);
+  const out = new Map<string, number>();
+  const rows = body && typeof body === "object" ? (body as { models?: unknown }).models : undefined;
+  if (!Array.isArray(rows)) return out;
+  for (const row of rows) {
+    if (!row || typeof row !== "object") continue;
+    const r = row as { name?: unknown; model?: unknown; context_length?: unknown };
+    const ctx = positiveInt(r.context_length);
+    if (!ctx) continue;
+    for (const n of [r.name, r.model]) if (typeof n === "string") out.set(n.replace(/:latest$/, ""), ctx);
+  }
+  return out;
+}
+
+/** OLLAMA_CONTEXT_LENGTH of this process, read only when the server runs on this machine. */
+function localServerContextEnv(source: OpenAICompatSource): number | undefined {
+  if (!/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])[:/]/i.test(source.baseUrl)) return undefined;
+  const raw = process.env.OLLAMA_CONTEXT_LENGTH;
+  return raw && /^\d+$/.test(raw.trim()) ? positiveInt(Number(raw)) : undefined;
+}
+
+/**
+ * The context an Ollama model really runs with, never above what it was trained for:
+ * its Modelfile `num_ctx`, else what it is loaded with now (`/api/ps`), else the
+ * server's OLLAMA_CONTEXT_LENGTH where we can see it, else Ollama's default.
+ */
+export function ollamaRuntimeContext(
+  details: Pick<OllamaDetails, "contextLength" | "numCtx"> | null,
+  loaded?: number,
+  serverDefault?: number,
+): number {
+  const runtime = details?.numCtx ?? loaded ?? serverDefault ?? OLLAMA_DEFAULT_NUM_CTX;
+  return details?.contextLength ? Math.min(details.contextLength, runtime) : runtime;
+}
+
+/** Ollama's native `/api/show`: trained context length, Modelfile num_ctx, capabilities (vision, thinking, embedding) and chat template. */
 async function ollamaDetails(
   source: OpenAICompatSource,
   id: string,
@@ -275,7 +328,12 @@ async function ollamaDetails(
     body: JSON.stringify({ model: id }),
   });
   if (!body || typeof body !== "object") return null;
-  const obj = body as { model_info?: Record<string, unknown>; capabilities?: unknown; template?: unknown };
+  const obj = body as {
+    model_info?: Record<string, unknown>;
+    capabilities?: unknown;
+    template?: unknown;
+    parameters?: unknown;
+  };
   let contextLength: number | undefined;
   for (const [k, v] of Object.entries(obj.model_info ?? {})) {
     if (k.endsWith(".context_length")) contextLength = positiveInt(v) ?? contextLength;
@@ -284,7 +342,7 @@ async function ollamaDetails(
     ? obj.capabilities.filter((c): c is string => typeof c === "string")
     : undefined;
   const template = typeof obj.template === "string" ? obj.template : undefined;
-  const details: OllamaDetails = { contextLength, capabilities, template };
+  const details: OllamaDetails = { contextLength, numCtx: parseNumCtx(obj.parameters), capabilities, template };
   if (revision) opts.showCache?.set(cacheKey, details);
   return details;
 }
@@ -312,6 +370,8 @@ export async function listServerModels(
   const rows = data.filter(
     (d): d is Record<string, unknown> => Boolean(d) && typeof d === "object" && typeof (d as { id?: unknown }).id === "string",
   );
+  // `/api/ps` is asked once, and only for a model whose own context isn't set.
+  let loadedContexts: Promise<Map<string, number>> | undefined;
   const out = await Promise.all(
     rows.map(async (row): Promise<DiscoveredModel | null> => {
       const id = row.id as string;
@@ -329,7 +389,12 @@ export async function listServerModels(
         const details = await ollamaDetails(source, id, probe, revision);
         if (details?.capabilities?.includes("embedding") && !details.capabilities.includes("completion")) return null;
         if (details?.capabilities?.includes("vision")) input = ["text", "image"];
-        contextWindow = Math.min(details?.contextLength ?? DEFAULT_CONTEXT_WINDOW, OLLAMA_CONTEXT_CAP);
+        let loaded: number | undefined;
+        if (!details?.numCtx) {
+          loadedContexts ??= ollamaLoadedContexts(source, probe);
+          loaded = (await loadedContexts).get(id.replace(/:latest$/, ""));
+        }
+        contextWindow = ollamaRuntimeContext(details, loaded, localServerContextEnv(source));
         if (details) reasoning = ollamaReasoning(details, id);
       }
       // Embedding and reranker models can't chat.
@@ -340,13 +405,21 @@ export async function listServerModels(
         id,
         name: displayNameForModelId(id),
         contextWindow,
-        maxTokens: Math.max(1_024, Math.min(16_384, Math.floor(contextWindow / 4))),
+        maxTokens: maxTokensFor(contextWindow),
         input,
         ...(reasoning ? { reasoning } : {}),
       };
     }),
   );
   return out.filter((m): m is DiscoveredModel => m !== null);
+}
+
+/**
+ * Reply budget for a local model: a quarter of its window (the prompt needs the
+ * rest), within 1k..16k, and never more than half of a tiny window.
+ */
+export function maxTokensFor(contextWindow: number): number {
+  return Math.min(Math.max(1_024, Math.min(16_384, Math.floor(contextWindow / 4))), Math.floor(contextWindow / 2));
 }
 
 /** Request quirks most OpenAI-compatible servers share. */
