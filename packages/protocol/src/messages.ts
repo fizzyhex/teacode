@@ -682,6 +682,7 @@ export type SubagentStatus = z.infer<typeof SubagentStatusSchema>;
 export const SubagentDetailSchema = z.object({
   id: z.string(),
   sessionId: z.string(),
+  parentSubagentId: z.string().optional(),
   title: z.string(),
   model: z.string(),
   displayName: z.string().optional(),
@@ -1382,6 +1383,11 @@ export const RpcMethods = {
     sessionId: SessionRefSchema,
     subagentId: SafeIdSchema,
   }),
+  /** Owner only. Kill a running or backgrounded shell of the session (or one of its subagents). Result: { stopped }. */
+  "tool.stop": z.object({
+    sessionId: SessionRefSchema,
+    toolId: z.string().min(1),
+  }),
   "section.pin": z.object({
     sessionId: SessionRefSchema,
     sectionPath: z.string(),
@@ -1733,6 +1739,7 @@ export const SESSION_REF_PARAMS = {
   "chat.send": "sessionId",
   "chat.stop": "sessionId",
   "subagent.close": "sessionId",
+  "tool.stop": "sessionId",
   "message.sendNow": "sessionId",
   "message.edit": "sessionId",
   "message.retract": "sessionId",
@@ -1970,11 +1977,13 @@ export const DaemonEventSchema = z.discriminatedUnion("type", [
     type: z.literal("subagent.spawned"),
     sessionId: z.string(),
     subagentId: z.string(),
+    parentSubagentId: z.string().optional(),
     title: z.string().optional(),
     model: z.string(),
     displayName: z.string().optional(),
     effort: ReasoningLevelSchema.optional(),
     prompt: z.string(),
+    createdAt: z.string().optional(),
   }),
   z.object({
     type: z.literal("subagent.finished"),

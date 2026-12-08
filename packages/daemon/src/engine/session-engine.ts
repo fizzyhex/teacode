@@ -69,6 +69,7 @@ import { SKILL_INDEX_MACRO_ID, SkillRegistry } from "../context/skills.ts";
 import { defaultHubInert, McpHub } from "../mcp/mcp-hub.ts";
 import { teacodeHome } from "../models/native/common.ts";
 import { SessionCompactor, type CompactionResult } from "./compactor.ts";
+import { subagentDescendants } from "./subagent-tree.ts";
 import {
   backgroundedTaskLine,
   browserHelpNote,
@@ -3871,6 +3872,7 @@ export class SessionEngine {
     await this.store.saveSubagentMeta({
       id: subagentId,
       sessionId: opts.sessionId,
+      parentSubagentId: opts.subagentId,
       title,
       model: modelFull,
       displayName:
@@ -3897,11 +3899,13 @@ export class SessionEngine {
       type: "subagent.spawned",
       sessionId: opts.sessionId,
       subagentId,
+      parentSubagentId: opts.subagentId,
       title,
       model: modelFull,
       displayName: resolved.model.displayName,
       effort: resolved.reasoning,
       prompt: opts.prompt,
+      createdAt: now,
     });
     void this.emitSessionUpdated(opts.sessionId);
 
@@ -4024,20 +4028,57 @@ export class SessionEngine {
     }
   }
 
+  /** `tool.stop`: kill one of the session's running shells (a subagent's too). */
+  stopTool(sessionId: string, toolId: string): { stopped: boolean } {
+    const stopped = this.shells.killShell(sessionId, toolId);
+    if (stopped) void this.emitSessionUpdated(sessionId);
+    return { stopped };
+  }
+
+  /**
+   * Stop a subagent (closing its tab, or the running-tasks stop): its turn,
+   * its shells, and every subagent it started, deepest first.
+   */
   async closeSubagent(sessionId: string, subagentId: string): Promise<{ stopped: boolean }> {
-    const subKey = `${sessionId}:${subagentId}`;
-    this.closedSubagents.add(subKey);
-    const wasRunning = this.stopSession(sessionId, subagentId);
-    const subMeta = await this.store.loadSubagentMeta(sessionId, subagentId);
-    const title = subMeta?.title ?? subagentId;
-
-    if (subMeta && (wasRunning || subMeta.status === "running")) {
-      subMeta.status = "stopped";
-      subMeta.finishedAt = new Date().toISOString();
-      await this.store.saveSubagentMeta(subMeta);
+    const metas = await this.store.listSubagentMetas(sessionId);
+    const order = [...subagentDescendants(metas, subagentId).reverse(), subagentId];
+    let anyStopped = false;
+    let targetWasRunning = false;
+    for (const id of order) {
+      const { wasRunning, stopped } = await this.stopOneSubagent(sessionId, id);
+      if (stopped) anyStopped = true;
+      if (id === subagentId) targetWasRunning = wasRunning;
     }
+    if (targetWasRunning) {
+      const title = metas.find((m) => m.id === subagentId)?.title ?? subagentId;
+      await this.injectNote(
+        sessionId,
+        formatNote(`Subagent "${title}" (${subagentId}) was stopped because the user closed its tab.`),
+      );
+      this.wakeAgent(sessionId);
+    }
+    if (anyStopped) void this.emitSessionUpdated(sessionId);
+    return { stopped: anyStopped };
+  }
 
+  /** One subagent of closeSubagent: `wasRunning` if its turn ran, `stopped` if anything of it did. */
+  private async stopOneSubagent(
+    sessionId: string,
+    subagentId: string,
+  ): Promise<{ wasRunning: boolean; stopped: boolean }> {
+    this.closedSubagents.add(`${sessionId}:${subagentId}`);
+    const turnAborted = this.stopSession(sessionId, subagentId);
+    const shellsKilled = this.shells.killSessionShells(sessionId, subagentId) > 0;
+    const meta = await this.store.loadSubagentMeta(sessionId, subagentId);
+    // A finished subagent keeps its status; only its leftover shells go.
+    const wasRunning = turnAborted || meta?.status === "running";
     if (wasRunning) {
+      if (meta) {
+        meta.status = "stopped";
+        meta.finishedAt = new Date().toISOString();
+        await this.store.saveSubagentMeta(meta);
+      }
+      this.activeSubagents.get(sessionId)?.delete(subagentId);
       this.emit({
         type: "subagent.finished",
         sessionId,
@@ -4046,14 +4087,8 @@ export class SessionEngine {
         stopped: true,
         closedByUser: true,
       });
-      await this.injectNote(
-        sessionId,
-        formatNote(`Subagent "${title}" (${subagentId}) was stopped because the user closed its tab.`),
-      );
-      this.wakeAgent(sessionId);
     }
-
-    return { stopped: wasRunning };
+    return { wasRunning, stopped: wasRunning || shellsKilled };
   }
 
   private async executeDelegate(
