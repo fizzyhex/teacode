@@ -203,6 +203,31 @@ describe("step replies", () => {
     expect((await engine.getSession(sessionId))!.sections).toHaveLength(0);
   });
 
+  test("with no turn running, a tool the log left running shows as interrupted, not working", async () => {
+    const { engine } = makeEngine([]);
+    const sessionId = (await engine.createSession({ cwd: root })).id;
+    const tool = (id: string, status: "running" | "completed") => ({
+      id,
+      sessionId,
+      tool: "bash",
+      title: id,
+      status,
+      startedAt: "2026-12-08T16:18:16.000Z",
+    });
+    await store.appendLog(sessionId, { type: "tool_state", tool: tool("sh-left", "running") });
+    await store.appendLog(sessionId, { type: "tool_state", tool: tool("sh-done", "completed") });
+
+    const detail = (await engine.getSession(sessionId))!;
+    expect(detail.tools.map((t) => [t.id, t.status])).toEqual([
+      ["sh-left", "interrupted"],
+      ["sh-done", "completed"],
+    ]);
+    expect(detail.hasInterruptedWork).toBe(true);
+    // The log is left as it was: Resume still finds and marks it.
+    const logged = (await store.readLog(sessionId)).find((e) => e.type === "tool_state" && e.tool.id === "sh-left");
+    expect(logged?.type === "tool_state" && logged.tool.status).toBe("running");
+  });
+
   test("an older reply from a model this daemon doesn't list is named from its id", async () => {
     const { engine } = makeEngine([]);
     const sessionId = (await engine.createSession({ cwd: root })).id;

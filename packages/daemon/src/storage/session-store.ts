@@ -165,6 +165,19 @@ export type SessionLogEntry =
       error?: string;
     };
 
+/**
+ * With no turn running, a tool the log left running that is not a live shell
+ * (its turn was stopped or the daemon went down mid-run) is shown as
+ * interrupted, as Resume would mark it, not as still working. The log keeps it.
+ */
+export function settleStaleTools(tools: ToolRunInfo[], isShellRunning: (id: string) => boolean): ToolRunInfo[] {
+  return tools.map((t) =>
+    (t.status === "running" || t.status === "backgrounded") && !isShellRunning(t.id)
+      ? { ...t, status: "interrupted" as const, exitCode: undefined }
+      : t,
+  );
+}
+
 /** What an unread message still needs when the agent reads it (attachments are already saved). */
 export interface UnreadPayload {
   mentions?: Mention[];
@@ -707,7 +720,7 @@ export class SessionStore {
       compactions: compactionInfos(entries),
       messages,
       sections,
-      tools,
+      tools: isShellRunning && !activeTurn ? settleStaleTools(tools, isShellRunning) : tools,
       turns,
       subagents,
       browsers: meta.browsers ?? [],
