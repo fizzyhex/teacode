@@ -10805,7 +10805,6 @@ impl TeaCodeApp {
         let target_model = self.target_model_for_composer(&canonical_draft);
         let setup_card = self.render_provider_setup_card(&canonical_draft, cx);
         let permission_cards = self.render_permission_cards(cx);
-        let ask_pill = self.render_ask_pill(cx);
         let auth_banner = self.render_auth_banner();
         let schedule_tray = self.render_schedule_tray(cx);
         let running_tasks = self.render_running_tasks(cx);
@@ -10822,7 +10821,6 @@ impl TeaCodeApp {
             .gap(px(8.0))
             .children(auth_banner)
             .children(permission_cards)
-            .children(ask_pill)
             .children(setup_card)
             .children(schedule_tray)
             .children(running_tasks)

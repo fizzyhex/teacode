@@ -1,9 +1,10 @@
-// The running-tasks pill above the composer ("2 subagents · 1 command"):
-// tap it and a card opens upward with what is still running, as a tree
-// (lib/running-tasks.ts). Tap a row to open it (a subagent's tab; a shell's
-// row in its owner's transcript, opened to its output; a question's card),
-// ■ to stop it; stopping
-// something with running children asks once more. Desktop:
+// The one pill above the composer ("1 question · 2 subagents · 1 command"):
+// tap it and a card opens upward with what is still going on, as a tree
+// (lib/running-tasks.ts). Questions come first and carry the accent: they
+// need the user. Tap a row to open it (a subagent's tab; a shell's row in its
+// owner's transcript, opened to its output; a question's card, scrolled to and
+// focused), ■ to stop it; stopping something with running children asks once
+// more. Anyone who may drive can stop a subagent or command. Desktop:
 // crates/teacode-ui/src/app/running_tasks.rs.
 
 import { computed, signal } from "@preact/signals";
@@ -13,10 +14,10 @@ import {
   descendantCount,
   formatElapsed,
   hasRunningTasks,
-  runningTasksLabel,
+  runningTasksParts,
   type TaskNode,
 } from "../lib/running-tasks.ts";
-import { activeSession, activeSubagentId, canChat, canDrive, isOwner, rpc, showToast } from "../state/store.ts";
+import { activeSession, activeSubagentId, canChat, canDrive, rpc, showToast } from "../state/store.ts";
 import { Icon } from "./Icon.tsx";
 import { useConfirmTap } from "./useConfirmTap.ts";
 import { useDismiss } from "./useDismiss.ts";
@@ -42,8 +43,7 @@ function useNow(active: boolean): number {
 }
 
 function canStop(node: TaskNode): boolean {
-  if (node.kind === "shell") return isOwner.value;
-  if (node.kind === "subagent") return canDrive.value;
+  if (node.kind !== "ask") return canDrive.value;
   return canChat.value;
 }
 
@@ -82,7 +82,8 @@ function openNode(node: TaskNode): void {
     });
   } else {
     activeSubagentId.value = node.subagentId ?? null;
-    reveal(`ask-${node.id}`);
+    // As the old questions pill did: scroll to its card and focus it.
+    reveal(`ask-${node.id}`, (card) => card.focus({ preventScroll: true }));
   }
 }
 
@@ -166,23 +167,31 @@ export function RunningTasks() {
     if (!any) open.value = false;
   }, [any]);
   if (!tasks || !any) return null;
+  const asking = tasks.counts.questions > 0;
   return (
     <div class="running-tasks" ref={ref}>
       {isOpen && (
         <div class="rt-card" role="tree" aria-label="Running tasks">
+          <Group label="Questions" nodes={tasks.questions} now={now} />
           <Group nodes={tasks.subagents} now={now} />
           <Group label="Background commands" nodes={tasks.commands} now={now} />
-          <Group label="Questions" nodes={tasks.questions} now={now} />
         </div>
       )}
       <button
         type="button"
-        class={isOpen ? "running-tasks-pill running-tasks-pill-open" : "running-tasks-pill"}
+        class={`running-tasks-pill${isOpen ? " running-tasks-pill-open" : ""}${asking ? " running-tasks-pill-asking" : ""}`}
         aria-expanded={isOpen}
         onClick={() => (open.value = !open.value)}
       >
         <span class="rt-pill-mark" aria-hidden="true" />
-        <span>{runningTasksLabel(tasks)}</span>
+        <span>
+          {runningTasksParts(tasks).map((p, i) => (
+            <>
+              {i > 0 && " · "}
+              {p.kind === "question" ? <span class="rt-pill-question">{p.text}</span> : p.text}
+            </>
+          ))}
+        </span>
         <Icon name={isOpen ? "caret-down" : "caret-up"} class="icon-xs rt-caret" />
       </button>
     </div>

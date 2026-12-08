@@ -6,8 +6,9 @@
 // - Backgrounded shells, under the subagent that started them; the main
 //   agent's (and those of a subagent that already finished) sit in their own
 //   "Background commands" group.
-// - `tc ask --background` questions still unanswered, under their subagent,
-//   else in a "Questions" group.
+// - Every unanswered `tc ask` question, under the subagent that asked it,
+//   else in a "Questions" group at the top. They come first in the summary
+//   too: they are what needs the user.
 // Finished things drop out; with nothing left the pill is gone.
 
 /** The bits of a shell this needs (`ToolRunInfo` has them). */
@@ -89,7 +90,7 @@ export interface RunningTasks {
 }
 
 const isBackgroundShell = (t: TaskToolInfo) => t.status === "backgrounded";
-const isBackgroundAsk = (a: TaskAskInfo) => a.status === "pending" && Boolean(a.background);
+const isPendingAsk = (a: TaskAskInfo) => a.status === "pending";
 
 function shellNode(t: TaskToolInfo, subagentId?: string, owner?: string): TaskNode {
   const first = t.command?.split(/\r?\n/)[0]?.trim();
@@ -133,7 +134,7 @@ export function buildRunningTasks(session: TaskSessionInfo): RunningTasks {
   const questions: TaskNode[] = [];
   let questionCount = 0;
   for (const a of asks) {
-    if (!isBackgroundAsk(a)) continue;
+    if (!isPendingAsk(a)) continue;
     questionCount++;
     if (a.subagentId && runningIds.has(a.subagentId)) {
       asksBySub.set(a.subagentId, [...(asksBySub.get(a.subagentId) ?? []), a]);
@@ -167,7 +168,8 @@ export function buildRunningTasks(session: TaskSessionInfo): RunningTasks {
       commandCount++;
       children.push(shellNode(t, s.id));
     }
-    for (const a of asksBySub.get(s.id) ?? []) children.push(askNode(a));
+    // Questions first among a subagent's children: they wait on the user.
+    children.unshift(...(asksBySub.get(s.id) ?? []).map(askNode));
     return {
       kind: "subagent",
       id: s.id,
@@ -213,13 +215,22 @@ export function hasRunningTasks(t: RunningTasks): boolean {
 
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
-/** "2 subagents · 1 command". */
+export type SummaryPart = { kind: "question" | "subagent" | "command"; text: string };
+
+/** The summary's pieces, questions first: "1 question", "2 subagents", "1 command". */
+export function runningTasksParts(t: RunningTasks): SummaryPart[] {
+  const parts: SummaryPart[] = [];
+  if (t.counts.questions) parts.push({ kind: "question", text: plural(t.counts.questions, "question", "questions") });
+  if (t.counts.subagents) parts.push({ kind: "subagent", text: plural(t.counts.subagents, "subagent", "subagents") });
+  if (t.counts.commands) parts.push({ kind: "command", text: plural(t.counts.commands, "command", "commands") });
+  return parts;
+}
+
+/** "1 question · 2 subagents · 1 command". */
 export function runningTasksLabel(t: RunningTasks): string {
-  const parts: string[] = [];
-  if (t.counts.subagents) parts.push(plural(t.counts.subagents, "subagent", "subagents"));
-  if (t.counts.commands) parts.push(plural(t.counts.commands, "command", "commands"));
-  if (t.counts.questions) parts.push(plural(t.counts.questions, "question", "questions"));
-  return parts.join(" · ");
+  return runningTasksParts(t)
+    .map((p) => p.text)
+    .join(" · ");
 }
 
 /** Everything under a node that stopping it stops too. */

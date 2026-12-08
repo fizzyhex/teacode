@@ -12,7 +12,6 @@ import {
   signOut,
 } from "../state/store.ts";
 import { ApprovalStack } from "./ApprovalCard.tsx";
-import { AskPendingPill } from "./AskCard.tsx";
 import { Composer } from "./Composer.tsx";
 import { ModelProfileHost } from "./ModelProfile.tsx";
 import { ConnectionCup, connectionProblem } from "./ConnectionCup.tsx";
@@ -241,7 +240,6 @@ export function SessionView() {
             <Icon name="arrow-down" class="icon-sm" />
           </button>
         )}
-        <AskPendingPill />
         <ApprovalStack />
         <ScheduledTray />
         <RunningTasks />

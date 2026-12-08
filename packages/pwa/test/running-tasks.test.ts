@@ -5,6 +5,7 @@ import {
   formatElapsed,
   hasRunningTasks,
   runningTasksLabel,
+  runningTasksParts,
   type TaskNode,
   type TaskSubagentInfo,
   type TaskToolInfo,
@@ -81,15 +82,38 @@ describe("running tasks tree", () => {
       questions: [{ question: `Q ${id}?`, header: "H" }],
     });
     const t = buildRunningTasks({
-      tools: [],
-      subagents: [sub("s"), sub("quiet")],
+      tools: [shell("cmd")],
+      subagents: [sub("s", { tools: [shell("sTool")] }), sub("quiet")],
       asks: [ask("a1", "s"), ask("a2"), ask("a3", "quiet", false), { ...ask("a4"), status: "answered" }],
     });
-    expect(shape(t.subagents)).toEqual([{ s: ["a1"] }, "quiet"]);
+    // A subagent's questions come before its commands.
+    expect(shape(t.subagents)).toEqual([{ s: ["a1", "sTool"] }, { quiet: ["a3"] }]);
     expect(t.subagents.map((n) => n.kind === "subagent" && n.waiting)).toEqual([true, true]);
     expect(shape(t.questions)).toEqual(["a2"]);
     expect(t.questions[0]).toMatchObject({ title: "Q a2?" });
-    expect(runningTasksLabel(t)).toBe("2 subagents · 2 questions");
+    expect(t.counts).toEqual({ subagents: 2, commands: 2, questions: 3 });
+    expect(runningTasksLabel(t)).toBe("3 questions · 2 subagents · 2 commands");
+    expect(runningTasksParts(t).map((p) => p.kind)).toEqual(["question", "subagent", "command"]);
+  });
+
+  test("only questions pending: the pill is just the question", () => {
+    const t = buildRunningTasks({
+      tools: [],
+      subagents: [],
+      asks: [{ id: "q", status: "pending", createdAt: T0, questions: [{ question: "Which?" }] }],
+    });
+    expect(hasRunningTasks(t)).toBe(true);
+    expect(runningTasksLabel(t)).toBe("1 question");
+    expect(shape(t.questions)).toEqual(["q"]);
+  });
+
+  test("one question, one subagent, one command", () => {
+    const t = buildRunningTasks({
+      tools: [shell("m")],
+      subagents: [sub("s")],
+      asks: [{ id: "q", status: "pending", createdAt: T0, questions: [{ question: "Which?" }] }],
+    });
+    expect(runningTasksLabel(t)).toBe("1 question · 1 subagent · 1 command");
   });
 
   test("a cycle of parent links still lists each subagent once", () => {

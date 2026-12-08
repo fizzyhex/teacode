@@ -2422,40 +2422,6 @@ button:disabled {
   white-space: pre-wrap;
 }
 
-/* On the composer while a question waits. */
-.ask-pending-pill {
-  align-self: center;
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  height: 26px;
-  padding: 0 11px;
-  border-radius: var(--radius-pill);
-  border: 1px solid color-mix(in srgb, var(--accent-blue) 42%, transparent);
-  background: color-mix(in srgb, var(--accent-blue) 12%, var(--bg-elevated));
-  box-shadow: 0 2px 12px color-mix(in srgb, var(--accent-blue) 16%, transparent);
-  color: var(--text-primary);
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  transition:
-    background var(--dur-fast) var(--ease-out),
-    border-color var(--dur-fast) var(--ease-out);
-}
-
-.ask-pending-pill:hover {
-  background: color-mix(in srgb, var(--accent-blue) 20%, var(--bg-elevated));
-  border-color: color-mix(in srgb, var(--accent-blue) 60%, transparent);
-}
-
-.ask-pending-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--accent-blue);
-  flex-shrink: 0;
-}
-
 /* Running tasks: a quiet pill above the composer; its card opens upward over
    the transcript, a tree with thin guide lines (components/RunningTasks.tsx). */
 .running-tasks {
@@ -2490,6 +2456,29 @@ button:disabled {
   color: var(--text-primary);
   background: color-mix(in srgb, var(--accent-amber) 9%, var(--bg-elevated));
   border-color: color-mix(in srgb, var(--accent-amber) 38%, transparent);
+}
+
+/* A question waits: the pill takes the questions accent and leads with them. */
+.running-tasks-pill-asking {
+  color: var(--text-primary);
+  border-color: color-mix(in srgb, var(--accent-blue) 42%, transparent);
+  background: color-mix(in srgb, var(--accent-blue) 12%, var(--bg-elevated));
+  box-shadow: 0 2px 12px color-mix(in srgb, var(--accent-blue) 16%, transparent);
+}
+
+.running-tasks-pill-asking:hover,
+.running-tasks-pill-asking.running-tasks-pill-open {
+  background: color-mix(in srgb, var(--accent-blue) 20%, var(--bg-elevated));
+  border-color: color-mix(in srgb, var(--accent-blue) 60%, transparent);
+}
+
+.running-tasks-pill-asking .rt-pill-mark {
+  background: var(--accent-blue);
+}
+
+.rt-pill-question {
+  color: var(--accent-blue);
+  font-weight: 600;
 }
 
 .rt-pill-mark {

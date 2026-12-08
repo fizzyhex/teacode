@@ -1,15 +1,17 @@
-//! What is still running in the session: a quiet pill above the composer
-//! ("2 subagents · 1 command") whose card opens upward as a tree.
+//! What is still going on in the session: the one pill above the composer
+//! ("1 question · 2 subagents · 1 command") whose card opens upward as a tree.
+//! Questions lead the summary and carry the questions accent (blue): they are
+//! what needs the user.
 //!
+//! - Every unanswered `tc ask` question, under the subagent that asked it,
+//!   else in a "Questions" group at the top.
 //! - Running subagents, nested under the subagent that started them.
 //! - Backgrounded shells, under the subagent that started them; the main
 //!   agent's (and those a finished subagent left running) sit in their own
 //!   "Background commands" group.
-//! - `tc ask --background` questions still unanswered, under their subagent,
-//!   else in a "Questions" group.
 //!
 //! Click a row to open it (the subagent's tab, the shell's terminal, the
-//! ask's card); ■ stops it. Stopping something with running children asks
+//! ask's card, scrolled to and focused); ■ stops it. Stopping something with running children asks
 //! once more, in place. Finished things drop out, and with nothing running
 //! the pill is gone. PWA: packages/pwa/src/components/RunningTasks.tsx, which
 //! builds the same tree (lib/running-tasks.ts).
@@ -78,20 +80,26 @@ impl RunningTasks {
         self.subagent_count + self.command_count + self.question_count == 0
     }
 
-    /// "2 subagents · 1 command".
-    pub(super) fn label(&self) -> String {
+    /// The summary's pieces, questions first: "1 question", "2 subagents", "1 command".
+    pub(super) fn parts(&self) -> Vec<(bool, String)> {
         let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
         let mut parts = Vec::new();
+        if self.question_count > 0 {
+            parts.push((true, plural(self.question_count, "question", "questions")));
+        }
         if self.subagent_count > 0 {
-            parts.push(plural(self.subagent_count, "subagent", "subagents"));
+            parts.push((false, plural(self.subagent_count, "subagent", "subagents")));
         }
         if self.command_count > 0 {
-            parts.push(plural(self.command_count, "command", "commands"));
+            parts.push((false, plural(self.command_count, "command", "commands")));
         }
-        if self.question_count > 0 {
-            parts.push(plural(self.question_count, "question", "questions"));
-        }
-        parts.join(" · ")
+        parts
+    }
+
+    /// "1 question · 2 subagents · 1 command".
+    #[cfg(test)]
+    pub(super) fn label(&self) -> String {
+        self.parts().into_iter().map(|(_, text)| text).collect::<Vec<_>>().join(" · ")
     }
 }
 
@@ -99,8 +107,8 @@ fn is_background_shell(t: &ToolRunInfo) -> bool {
     t.status == ToolRunStatus::Backgrounded
 }
 
-fn is_background_ask(a: &AskInfo) -> bool {
-    a.status == AskStatus::Pending && a.background
+fn is_pending_ask(a: &AskInfo) -> bool {
+    a.status == AskStatus::Pending
 }
 
 fn subagent_title(s: &SubagentDetail) -> String {
@@ -165,7 +173,7 @@ pub(super) fn build_running_tasks(detail: &SessionDetail) -> RunningTasks {
     let mut asks_by_sub: HashMap<&str, Vec<&AskInfo>> = HashMap::new();
     let mut questions = Vec::new();
     let mut question_count = 0;
-    for a in detail.asks.iter().filter(|a| is_background_ask(a)) {
+    for a in detail.asks.iter().filter(|a| is_pending_ask(a)) {
         question_count += 1;
         match a.subagent_id.as_deref().filter(|s| running_ids.contains(s)) {
             Some(sub) => asks_by_sub.entry(sub).or_default().push(a),
@@ -201,9 +209,9 @@ pub(super) fn build_running_tasks(detail: &SessionDetail) -> RunningTasks {
             cx.commands += 1;
             children.push(shell_node(t, Some(&s.id), None));
         }
-        for a in cx.asks_by_sub.get(s.id.as_str()).into_iter().flatten() {
-            children.push(ask_node(a));
-        }
+        // Questions first among a subagent's children: they wait on the user.
+        let asks: Vec<TaskNode> = cx.asks_by_sub.get(s.id.as_str()).into_iter().flatten().map(|a| ask_node(a)).collect();
+        children.splice(0..0, asks);
         Some(TaskNode {
             kind: TaskKind::Subagent { model: model_label(s), waiting: cx.waiting.contains(s.id.as_str()) },
             id: s.id.clone(),
@@ -262,6 +270,11 @@ pub(super) fn now_rfc3339() -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+/// The soft glow the questions-coloured pill carries.
+fn glow_shadow(accent: Rgba) -> gpui::BoxShadow {
+    gpui::BoxShadow { color: tint(accent, 0.16).into(), offset: point(px(0.), px(2.)), blur_radius: px(12.), spread_radius: px(0.), inset: false }
 }
 
 /// UI state, kept on `TeaCodeApp`.
@@ -328,7 +341,7 @@ impl TeaCodeApp {
         }
     }
 
-    fn open_task(&mut self, node: &TaskNode, cx: &mut Context<Self>) {
+    fn open_task(&mut self, node: &TaskNode, window: &mut Window, cx: &mut Context<Self>) {
         let Some(sid) = self.active_session_id.clone() else { return };
         self.close_running_tasks(cx);
         let show_tab = |this: &mut Self, sub: Option<String>| {
@@ -347,7 +360,9 @@ impl TeaCodeApp {
             }
             TaskKind::Ask { subagent_id } => {
                 show_tab(self, subagent_id.clone());
+                // As the old questions pill did: scroll to its card and give it the keyboard.
                 *self.pending_scroll_section.borrow_mut() = Some(format!("a:{}", node.id));
+                self.ask_focus_handle(&node.id, cx).focus(window, cx);
             }
         }
         cx.notify();
@@ -398,7 +413,9 @@ impl TeaCodeApp {
             return None;
         }
         let open = self.running_tasks_ui.open;
-        let accent = colors::ACCENT_AMBER();
+        // Questions need the user: the pill takes their accent and leads with them.
+        let asking = tasks.question_count > 0;
+        let accent = if asking { colors::ACCENT_BLUE() } else { colors::ACCENT_AMBER() };
         let cell = self.running_tasks_ui.pill_bounds.clone();
         let pill = div()
             .id("running-tasks-pill")
@@ -411,17 +428,37 @@ impl TeaCodeApp {
             .items_center()
             .gap(px(7.))
             .cursor_pointer()
-            .bg(if open { mix(colors::BG_ELEVATED(), accent, 0.09) } else { colors::BG_ELEVATED() })
+            .bg(if asking {
+                mix(colors::BG_ELEVATED(), accent, if open { 0.20 } else { 0.12 })
+            } else if open {
+                mix(colors::BG_ELEVATED(), accent, 0.09)
+            } else {
+                colors::BG_ELEVATED()
+            })
             .border_1()
-            .border_color(if open { tint(accent, 0.38) } else { colors::BORDER_STRONG() })
-            .shadow(float_shadow())
+            .border_color(if asking {
+                tint(accent, if open { 0.60 } else { 0.42 })
+            } else if open {
+                tint(accent, 0.38)
+            } else {
+                colors::BORDER_STRONG()
+            })
+            .shadow(if asking { vec![glow_shadow(accent)] } else { float_shadow() })
             .text_size(px(11.5))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(if open { colors::TEXT_PRIMARY() } else { colors::TEXT_SECONDARY() })
-            .hover(move |s| s.bg(mix(colors::BG_ELEVATED(), accent, 0.09)).border_color(tint(accent, 0.38)).text_color(colors::TEXT_PRIMARY()))
+            .text_color(if open || asking { colors::TEXT_PRIMARY() } else { colors::TEXT_SECONDARY() })
+            .hover(move |s| {
+                let (fill, edge) = if asking { (0.20, 0.60) } else { (0.09, 0.38) };
+                s.bg(mix(colors::BG_ELEVATED(), accent, fill)).border_color(tint(accent, edge)).text_color(colors::TEXT_PRIMARY())
+            })
             .child(canvas(move |b, _, _| cell.set(Some(b)), |_, _, _, _| {}).absolute().inset_0())
             .child(pulse_dot("running-tasks-pill-dot".into(), accent))
-            .child(tasks.label())
+            .child(div().flex().items_center().children(tasks.parts().into_iter().enumerate().map(|(i, (question, text))| {
+                div()
+                    .flex()
+                    .when(i > 0, |d| d.child(div().px(px(4.)).text_color(colors::TEXT_MUTED()).child("·")))
+                    .child(div().when(question, |d| d.font_weight(FontWeight::SEMIBOLD).text_color(colors::ACCENT_BLUE())).child(text))
+            })))
             .child(icon(if open { Icon::CaretDown } else { Icon::CaretUp }, 10.0, colors::TEXT_MUTED()))
             .on_click(cx.listener(|this, _ev: &ClickEvent, _w, cx| this.toggle_running_tasks(cx)));
         Some(
@@ -444,7 +481,7 @@ impl TeaCodeApp {
 
         let mut body: Vec<AnyElement> = Vec::new();
         let groups: [(Option<&str>, &Vec<TaskNode>); 3] =
-            [(None, &tasks.subagents), (Some("Background commands"), &tasks.commands), (Some("Questions"), &tasks.questions)];
+            [(Some("Questions"), &tasks.questions), (None, &tasks.subagents), (Some("Background commands"), &tasks.commands)];
         for (label, nodes) in groups {
             if nodes.is_empty() {
                 continue;
@@ -606,7 +643,7 @@ impl TeaCodeApp {
             .gap(px(8.))
             .cursor_pointer()
             .hover(|s| s.bg(colors::BG_HOVER()))
-            .on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| this.open_task(&open_node, cx)))
+            .on_click(cx.listener(move |this, _ev: &ClickEvent, window, cx| this.open_task(&open_node, window, cx)))
             .children(guides)
             .child(status_mark(format!("{group}-mark").into(), waiting))
             .child(
@@ -749,17 +786,38 @@ use crate::theme::reduce_motion;
     }
 
     #[test]
-    fn background_questions_nest_and_mark_waiting() {
+    fn pending_questions_nest_mark_waiting_and_lead_the_summary() {
         let t = build_running_tasks(&detail(
-            vec![],
-            vec![sub("s", None, "running", vec![]), sub("quiet", None, "running", vec![])],
+            vec![shell("cmd", "backgrounded")],
+            vec![sub("s", None, "running", vec![shell("sTool", "backgrounded")]), sub("quiet", None, "running", vec![])],
             vec![ask("a1", Some("s"), true), ask("a2", None, true), ask("a3", Some("quiet"), false)],
         ));
-        assert_eq!(shape(&t.subagents), "s[a1],quiet");
+        // A subagent's questions come before its commands; foreground ones count too.
+        assert_eq!(shape(&t.subagents), "s[a1,sTool],quiet[a3]");
         assert!(t.subagents.iter().all(|n| matches!(n.kind, TaskKind::Subagent { waiting: true, .. })));
         assert_eq!(shape(&t.questions), "a2");
         assert_eq!(t.questions[0].title, "Q a2?");
-        assert_eq!(t.label(), "2 subagents · 2 questions");
+        assert_eq!((t.question_count, t.subagent_count, t.command_count), (3, 2, 2));
+        assert_eq!(t.label(), "3 questions · 2 subagents · 2 commands");
+        assert_eq!(t.parts().iter().map(|(q, _)| *q).collect::<Vec<_>>(), vec![true, false, false]);
+    }
+
+    #[test]
+    fn only_questions_still_make_a_pill() {
+        let t = build_running_tasks(&detail(vec![], vec![], vec![ask("q", None, false)]));
+        assert!(!t.is_empty());
+        assert_eq!(t.label(), "1 question");
+        assert_eq!(shape(&t.questions), "q");
+    }
+
+    #[test]
+    fn one_question_one_subagent_one_command() {
+        let t = build_running_tasks(&detail(
+            vec![shell("m", "backgrounded")],
+            vec![sub("s", None, "running", vec![])],
+            vec![ask("q", None, true)],
+        ));
+        assert_eq!(t.label(), "1 question · 1 subagent · 1 command");
     }
 
     #[test]

@@ -1,5 +1,7 @@
 //! Agents' multiple-choice questions (`tc ask`): a card inline in the
-//! transcript, and a pill on the composer while one waits.
+//! transcript. While one waits, the running-tasks pill on the composer counts
+//! it and, on click, scrolls to the card and gives it the keyboard
+//! (running_tasks.rs).
 //!
 //! Pending, the card shows one question at a time behind header tabs: its
 //! options (radio or checkbox), "Other" with a text field, optional notes,
@@ -157,7 +159,7 @@ impl TeaCodeApp {
         h.finish()
     }
 
-    fn ask_focus_handle(&self, ask_id: &str, cx: &mut Context<Self>) -> FocusHandle {
+    pub(super) fn ask_focus_handle(&self, ask_id: &str, cx: &mut Context<Self>) -> FocusHandle {
         self.asks_ui
             .focus_handles
             .borrow_mut()
@@ -829,56 +831,6 @@ impl TeaCodeApp {
             .child(summary)
             .children(detail)
             .into_any_element()
-    }
-
-    /// On the composer: a compact pill while a question waits, which scrolls
-    /// to its card and gives it the keyboard.
-    pub(super) fn render_ask_pill(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.active_session_id.as_ref()?;
-        let pending: Vec<&AskInfo> = self.active_asks().into_iter().filter(|a| a.status == AskStatus::Pending).collect();
-        let first = pending.first()?.id.clone();
-        let count: usize = pending.iter().map(|a| a.questions.len()).sum();
-        let label = if count == 1 { "A question is waiting".to_string() } else { format!("{count} questions waiting") };
-        let accent = ASK_ACCENT();
-        Some(
-            div()
-                .w_full()
-                .max_w(px(CHAT_MAX_W + 40.))
-                .flex()
-                .child(
-                    div()
-                        .id("ask-pending-pill")
-                        .h(px(26.))
-                        .px(px(11.))
-                        .rounded_full()
-                        .flex()
-                        .items_center()
-                        .gap(px(7.))
-                        .cursor_pointer()
-                        .bg(mix(colors::BG_ELEVATED(), accent, 0.12))
-                        .border_1()
-                        .border_color(tint(accent, 0.42))
-                        .shadow(vec![gpui::BoxShadow {
-                            color: tint(accent, 0.16).into(),
-                            offset: point(px(0.), px(2.)),
-                            blur_radius: px(12.),
-                            spread_radius: px(0.),
-                            inset: false,
-                        }])
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(colors::TEXT_PRIMARY())
-                        .hover(|s| s.bg(mix(colors::BG_ELEVATED(), accent, 0.20)).border_color(tint(accent, 0.6)))
-                        .child(div().size(px(6.)).rounded_full().bg(accent))
-                        .child(label)
-                        .on_click(cx.listener(move |this, _e: &ClickEvent, window, cx| {
-                            *this.pending_scroll_section.borrow_mut() = Some(format!("a:{first}"));
-                            this.ask_focus_handle(&first, cx).focus(window, cx);
-                            cx.notify();
-                        })),
-                )
-                .into_any_element(),
-        )
     }
 }
 

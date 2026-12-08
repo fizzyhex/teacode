@@ -12,7 +12,7 @@ import {
   type AskDraft,
 } from "../lib/asks.ts";
 import type { AskInfo } from "../lib/protocol.ts";
-import { answerAsk, canChat, currentAsks, dismissAsk } from "../state/store.ts";
+import { answerAsk, canChat, dismissAsk } from "../state/store.ts";
 import { Icon } from "./Icon.tsx";
 
 /**
@@ -307,27 +307,5 @@ function ResolvedAsk({ ask }: { ask: AskInfo }) {
         </div>
       )}
     </section>
-  );
-}
-
-/** On the composer: a compact pill while a question waits, which scrolls to it. */
-export function AskPendingPill() {
-  const pending = currentAsks.value.filter((a) => a.status === "pending");
-  if (pending.length === 0) return null;
-  const first = pending[0]!;
-  const count = pending.reduce((n, a) => n + a.questions.length, 0);
-  return (
-    <button
-      type="button"
-      class="ask-pending-pill"
-      onClick={() => {
-        const el = document.getElementById(`ask-${first.id}`);
-        el?.scrollIntoView({ behavior: "smooth", block: "center" });
-        el?.focus({ preventScroll: true });
-      }}
-    >
-      <span class="ask-pending-dot" aria-hidden="true" />
-      <span>{count === 1 ? "A question is waiting" : `${count} questions waiting`}</span>
-    </button>
   );
 }
