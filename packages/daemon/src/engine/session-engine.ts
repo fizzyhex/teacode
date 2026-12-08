@@ -3441,8 +3441,9 @@ export class SessionEngine {
         }
 
         // The prompt didn't fit the model's real window. Either the provider
-        // says so, or (Ollama) it cut the oldest messages without a word: the
-        // reported prompt size is far below what was sent. Fold the conversation.
+        // says so, or (an Ollama older than 0.13) it cut the oldest messages
+        // without a word: the reported prompt size is far below what was sent.
+        // Fold the conversation.
         // A step that kept nothing (no text, no writes) is asked again, once per
         // turn; one that already said or wrote something keeps its reply and the
         // next step runs on the folded context.
@@ -3450,7 +3451,7 @@ export class SessionEngine {
           const stepStats = lastCacheStats !== statsBefore ? lastCacheStats : undefined;
           const truncated =
             !turnError &&
-            resolved.model.provider === "ollama" &&
+            this.registry.truncatesSilently(resolved.model) &&
             stepStats !== undefined &&
             promptWasTruncated(
               sentEstimate,

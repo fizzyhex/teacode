@@ -2,12 +2,17 @@
  * Whether a provider's error message says the prompt didn't fit the model's
  * context. Compacting and asking again can fix these; nothing else can.
  *
- * Ollama never says so itself: a prompt past the model's `num_ctx` is truncated
- * from the front, and when that removes the only user message the chat template
- * raises "No user query found in messages" (Qwen) as a 500. Other servers and
- * the vendor APIs name the limit outright.
+ * Ollama's `/api/chat` with `truncate: false, shift: false` (ollama-chat.ts)
+ * refuses such a prompt with a 400, "the prompt is longer than the context
+ * length currently available to the model; ..." (promptTooLongMessage in its
+ * llm/llama_server.go), or passes on llama-server's own "the request exceeds
+ * the available context size" for vision models. Over `/v1` (and before 0.13)
+ * Ollama truncates from the front instead, and when that removes the only user
+ * message the chat template raises "No user query found in messages" (Qwen) as
+ * a 500. Other servers and the vendor APIs name the limit outright.
  */
 const OVERFLOW_PATTERNS: readonly RegExp[] = [
+  /longer than the context length/i,
   /no user query found in messages/i,
   /context[_ ]length[_ ]exceeded/i,
   /(maximum|max(?:imum)?) context (length|window|size)/i,
@@ -42,8 +47,9 @@ export function estimatePromptTokens(req: {
 }
 
 /**
- * Ollama keeps only as much of the prompt as its `num_ctx` holds and says nothing:
- * the reply comes back as if the dropped messages never existed. teacode knows what
+ * An Ollama older than 0.13 keeps only as much of the prompt as its `num_ctx` holds
+ * and says nothing: the reply comes back as if the dropped messages never existed
+ * (newer ones are asked to refuse instead, see ollama-chat.ts). teacode knows what
  * it sent, so a prompt estimated beyond the window whose reported size is clearly
  * smaller was cut. (chars / 4 undercounts code if anything, so this errs towards
  * "not truncated".)

@@ -5,7 +5,9 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createModels } from "@earendil-works/pi-ai";
 import type { ModelInfo } from "@teacode/protocol";
+import { OpenAICompatDiscovery } from "../models/openai-compat.ts";
 import { SessionStore } from "../storage/session-store.ts";
 import { ModelRegistry } from "../models/registry.ts";
 import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "../models/types.ts";
@@ -65,6 +67,10 @@ describe("provider errors that mean the prompt didn't fit", () => {
       "prompt is too long: 215000 tokens > 200000 maximum",
       "Input length and `max_tokens` exceed context limit: 7000 + 4096 > 8192",
       "request exceeds the available context size",
+      // Ollama /api/chat with truncate:false, shift:false (llm/llama_server.go promptTooLongMessage).
+      "Ollama error (400): the prompt is longer than the context length currently available to the model; shorten the prompt, adjust the context length in settings, or use a model with a longer context length",
+      // Older Ollama, as pi-ai lists it.
+      "prompt too long; exceeded max context length by 100 tokens",
     ]) {
       expect(isContextOverflowError(m)).toBe(true);
     }
@@ -89,8 +95,25 @@ describe("compact and retry on a context overflow", () => {
     await rm(root, { recursive: true, force: true }).catch(() => {});
   });
 
-  async function run(adapter: ModelProviderAdapter, m: ModelInfo = model) {
-    const registry = new ModelRegistry({ enableAgyProbe: false, customAdapters: new Map([[m.provider, adapter]]) });
+  /** An Ollama discovery that found a server of this version (only its version matters here). */
+  async function ollamaAt(version: string): Promise<OpenAICompatDiscovery> {
+    const fetchStub = (async (url: string | URL | Request) => {
+      const path = new URL(String(url)).pathname;
+      if (path === "/api/version") return Response.json({ version });
+      if (path === "/v1/models") return Response.json({ data: [{ id: "m", object: "model" }] });
+      if (path === "/api/show") return Response.json({ capabilities: ["completion"], model_info: {} });
+      return Response.json({ models: [] });
+    }) as typeof fetch;
+    const discovery = new OpenAICompatDiscovery(createModels(), {
+      localServers: [{ providerId: "ollama", label: "Ollama", alias: "Ollama", kind: "ollama", baseUrl: "http://127.0.0.1:1/v1" }],
+      fetch: fetchStub,
+    });
+    await discovery.refresh();
+    return discovery;
+  }
+
+  async function run(adapter: ModelProviderAdapter, m: ModelInfo = model, openAICompat: OpenAICompatDiscovery | null = null) {
+    const registry = new ModelRegistry({ enableAgyProbe: false, customAdapters: new Map([[m.provider, adapter]]), openAICompat });
     registry.registerModels([m]);
     engine = new SessionEngine({ store, registry });
     const s = await engine.createSession({ cwd: root });
@@ -167,9 +190,9 @@ describe("compact and retry on a context overflow", () => {
     }
   }
 
-  test("a prompt Ollama silently cut: the step is folded and asked again", async () => {
+  test("a prompt an old Ollama silently cut: the step is folded and asked again", async () => {
     const adapter = new SilentlyCutAdapter("empty");
-    const log = await run(adapter, small);
+    const log = await run(adapter, small, await ollamaAt("0.12.11"));
     expect(turnErrors(log)).toEqual([]);
     expect(adapter.summaries).toBe(1);
     expect(log.filter((e) => e.type === "compaction").length).toBe(1);
@@ -183,7 +206,7 @@ describe("compact and retry on a context overflow", () => {
 
   test("a reply already given from a cut prompt is kept; the next step runs on the folded context", async () => {
     const adapter = new SilentlyCutAdapter("text");
-    const log = await run(adapter, small);
+    const log = await run(adapter, small, await ollamaAt("0.12.11"));
     expect(turnErrors(log)).toEqual([]);
     expect(adapter.summaries).toBe(1);
     expect(log.filter((e) => e.type === "compaction").length).toBe(1);
@@ -192,8 +215,15 @@ describe("compact and retry on a context overflow", () => {
 
   test("a model that isn't Ollama is never taken for truncation", async () => {
     const other = new SilentlyCutAdapter("text");
-    const log = await run(other, { ...small, provider: "vllm", agentAlias: "Vllm" });
+    const log = await run(other, { ...small, provider: "vllm", agentAlias: "Vllm" }, await ollamaAt("0.12.11"));
     expect(other.summaries).toBe(0);
+    expect(log.some((e) => e.type === "compaction")).toBe(false);
+  });
+
+  test("a current Ollama refuses instead of cutting, so a small reported prompt is taken at its word", async () => {
+    const current = new SilentlyCutAdapter("text");
+    const log = await run(current, small, await ollamaAt("0.40.21"));
+    expect(current.summaries).toBe(0);
     expect(log.some((e) => e.type === "compaction")).toBe(false);
   });
 });

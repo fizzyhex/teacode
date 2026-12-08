@@ -122,8 +122,6 @@ export class ModelRegistry {
         : this.enableAgyProbe && process.env.TEACODE_DISABLE_LOCAL_MODELS !== "1"
           ? new OpenAICompatDiscovery(this.piAdapter.models)
           : null;
-    const compat = this.openAICompat;
-    if (compat) this.piAdapter.addPayloadHook((model, payload) => compat.adjustPayload(model, payload));
     this.permissions = new PermissionBroker();
     const native =
       (opts.enableNativeProviders ?? this.enableAgyProbe) && process.env.TEACODE_DISABLE_NATIVE_PROVIDERS !== "1";
@@ -486,6 +484,15 @@ export class ModelRegistry {
   unavailableReason(model: ModelInfo): string | null {
     if (!model.placeholder) return null;
     return this.providers?.unavailableReason(model.provider) ?? `${model.displayName} isn't set up yet.`;
+  }
+
+  /**
+   * Whether `model`'s server may cut a prompt past its window without an error
+   * (an Ollama older than 0.13): only then must the engine compare the prompt
+   * size it reports with what was sent.
+   */
+  truncatesSilently(model: ModelInfo): boolean {
+    return this.openAICompat?.truncatesSilently(model.provider) ?? false;
   }
 
   stream(req: StreamRequest): AsyncIterable<StreamChunk> {

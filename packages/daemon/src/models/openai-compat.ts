@@ -1,6 +1,7 @@
 // From the `models` subpath, not the root: see pi-provider.ts (compiled-daemon init order).
 import { createProvider } from "@earendil-works/pi-ai/models";
 import {
+  type Api,
   type Model,
   type MutableModels,
   type OpenAICompletionsCompat,
@@ -8,6 +9,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import type { ModelInfo, OpenAICompatEndpoint, ReasoningLevel } from "@teacode/protocol";
+import { OLLAMA_CHAT_API, ollamaChatApi, ollamaRootUrl, type OllamaThinkMap } from "./ollama-chat.ts";
 
 /**
  * OpenAI-compatible model servers: local inference servers found by probing
@@ -15,6 +17,10 @@ import type { ModelInfo, OpenAICompatEndpoint, ReasoningLevel } from "@teacode/p
  * owner added in settings.json (`endpoints`). Each reachable server becomes a
  * pi-ai custom provider on the MutableModels the PiAiProviderAdapter streams
  * through, so its models list and stream like any other pi-ai model.
+ *
+ * Models are listed through `/v1/models` everywhere; Ollama's are then served
+ * through its native `/api/chat` (ollama-chat.ts), which can set the context
+ * window, refuse to truncate and take the model's own thinking values.
  */
 
 export type LocalServerKind = "ollama" | "vllm" | "lmstudio" | "llamacpp";
@@ -43,14 +49,13 @@ export const LOCAL_OPENAI_SERVERS: readonly OpenAICompatSource[] = [
 /** Context window when a server doesn't say. */
 const DEFAULT_CONTEXT_WINDOW = 32_768;
 /**
- * Ollama serves the OpenAI API with its own runtime context (num_ctx), which
- * the API can't change; a prompt past it is silently truncated from the front
- * (the oldest messages go, sometimes the only user message, and the chat
- * template then fails). So the window we report is the runtime one, never the
- * trained one. When neither the model (Modelfile `num_ctx`), the loaded model
- * (`/api/ps`) nor OLLAMA_CONTEXT_LENGTH says, this is Ollama's own documented
- * default: newer servers pick more from the VRAM (32k from 24 GiB), but 4096
- * is what every version falls back to.
+ * The window of an Ollama model is the one it would load with anyway (so a
+ * request never forces a reload), and every request sends it as `num_ctx`, so
+ * the window teacode budgets for is the one Ollama uses. When neither the
+ * model (Modelfile `num_ctx`), the loaded model (`/api/ps`) nor
+ * OLLAMA_CONTEXT_LENGTH says, this is Ollama's own documented default: newer
+ * servers pick more from the VRAM (32k from 24 GiB), but 4096 is what every
+ * version falls back to.
  */
 export const OLLAMA_DEFAULT_NUM_CTX = 4_096;
 const LOCAL_PROBE_TIMEOUT_MS = 800;
@@ -113,16 +118,20 @@ export interface DiscoveredModel {
 }
 
 /**
- * The reasoning effort a local model accepts, worked out from its chat template.
- * `levels` is what the pickers offer (`none` = thinking can be turned off);
- * `omitEffort` is the `reasoning_effort` value that equals the template's own
- * default: it is left out of the request instead of sent, so the default turn
- * behaves exactly as it did before efforts existed.
+ * The reasoning effort a local model accepts. `levels` is what the pickers
+ * offer (`none` = thinking can be turned off); `think` is the value Ollama's
+ * `think` gets for each of them, always one the model accepts.
  */
 export interface LocalReasoning {
   levels: ReasoningLevel[];
   defaultLevel: ReasoningLevel;
-  omitEffort?: string;
+  think: OllamaThinkMap;
+}
+
+/** `/api/show` `thinking`: the values the model's `think` accepts and the one used when it is left out. */
+export interface OllamaThinkingInfo {
+  values: Array<boolean | string>;
+  default: boolean | string;
 }
 
 /** What `/api/show` told us about one Ollama model; cached per model revision. */
@@ -133,6 +142,8 @@ interface OllamaDetails {
   numCtx?: number;
   capabilities?: string[];
   template?: string;
+  /** `/api/show` `thinking` (newer servers, models with a renderer or known template). */
+  thinking?: OllamaThinkingInfo;
 }
 
 interface ProbeOptions {
@@ -193,45 +204,95 @@ export function parseEffortTemplate(template: string): { accepted: ReasoningLeve
   return { accepted, defaultLevel };
 }
 
+/** `/api/show` `thinking` when it is usable: distinct bool/name values and a default among them (Ollama's own `Valid`). */
+export function parseThinkingInfo(raw: unknown): OllamaThinkingInfo | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const { values, default: def } = raw as { values?: unknown; default?: unknown };
+  if (!Array.isArray(values) || values.length === 0) return undefined;
+  const seen = new Set<boolean | string>();
+  for (const v of values) {
+    if (!(typeof v === "boolean" || (typeof v === "string" && v)) || seen.has(v)) return undefined;
+    seen.add(v);
+  }
+  if (!(typeof def === "boolean" || typeof def === "string") || !seen.has(def)) return undefined;
+  return { values: values as Array<boolean | string>, default: def };
+}
+
+/** A teacode effort for one of a model's own level names. */
+function levelForName(name: string, names: readonly string[]): ReasoningLevel | undefined {
+  const n = name.toLowerCase();
+  if (n === "minimal") return names.includes("low") ? undefined : "low";
+  if (n === "max") return names.includes("xhigh") ? undefined : "xhigh";
+  return asLevel(n);
+}
+
+/**
+ * Efforts from the model's own thinking controls (`/api/show` `thinking`):
+ * every level is sent as exactly the value listed there. `false` is `none`; a
+ * bare `true` is "medium" on an on/off model. Undefined when it can't think
+ * (`values: [false]`).
+ */
+function reasoningFromThinkingInfo(info: OllamaThinkingInfo): LocalReasoning | undefined {
+  const names = info.values.filter((v): v is string => typeof v === "string");
+  const think: OllamaThinkMap = {};
+  for (const name of names) {
+    const level = levelForName(name, names);
+    if (level && think[level] === undefined) think[level] = name;
+  }
+  if (info.values.includes(false) && think.none === undefined) think.none = false;
+  if (info.values.includes(true) && names.length === 0) think.medium = true;
+  const levels = sortedLevels(Object.keys(think) as ReasoningLevel[]);
+  if (!levels.some((l) => l !== "none")) return undefined;
+  const byDefault = (Object.entries(think) as Array<[ReasoningLevel, boolean | string]>).find(([, v]) => v === info.default)?.[0];
+  const defaultLevel =
+    byDefault ?? (levels.includes("medium") ? "medium" : (levels.find((l) => l !== "none") ?? "medium"));
+  return { levels, defaultLevel, think };
+}
+
 /**
  * Reasoning efforts for one Ollama model from its `/api/show` answer; undefined
  * when it doesn't think.
- *  - template with `reasoning_effort`: exactly the values it accepts (any other
- *    raises inside the template), its own default, and `none` when the template
- *    also has `enable_thinking`;
- *  - otherwise: gpt-oss style models take low/medium/high and can't be switched
- *    off; every other thinking model is on/off, "medium" meaning on.
+ *  - `thinking` metadata: the values listed there, exactly;
+ *  - otherwise Ollama lets only low/medium/high (and booleans) through as
+ *    `think`, and a Jinja template gets them as `reasoning_effort` (true:
+ *    none, so the template's own default; false: `enable_thinking` off). So a
+ *    template with `reasoning_effort` offers the names of low/medium/high it
+ *    accepts, its own default (as `true`), and `none` when it has `enable_thinking`;
+ *  - gpt-oss style models take low/medium/high and can't be switched off;
+ *    every other thinking model is on/off, "medium" meaning on.
  */
 export function ollamaReasoning(
-  details: { capabilities?: string[]; template?: string },
+  details: { capabilities?: string[]; template?: string; thinking?: OllamaThinkingInfo },
   modelId = "",
 ): LocalReasoning | undefined {
   if (!details.capabilities?.includes("thinking")) return undefined;
+  if (details.thinking) return reasoningFromThinkingInfo(details.thinking);
   const template = details.template ?? "";
   const effort = parseEffortTemplate(template);
   if (effort) {
-    const levels = new Set<ReasoningLevel>(effort.accepted);
-    if (/\benable_thinking\b/.test(template)) levels.add("none");
-    const defaultLevel: ReasoningLevel =
-      effort.defaultLevel && effort.defaultLevel !== "none" && levels.has(effort.defaultLevel)
-        ? effort.defaultLevel
-        : levels.has("medium")
-          ? "medium"
-          : (sortedLevels(levels).find((l) => l !== "none") ?? "medium");
-    return {
-      levels: sortedLevels(levels),
-      defaultLevel,
-      omitEffort: effort.defaultLevel === defaultLevel ? defaultLevel : undefined,
-    };
+    const think: OllamaThinkMap = {};
+    for (const level of effort.accepted) if (level === "low" || level === "medium" || level === "high") think[level] = level;
+    if (effort.defaultLevel && effort.defaultLevel !== "none") think[effort.defaultLevel] = true;
+    if (/\benable_thinking\b/.test(template)) think.none = false;
+    const levels = sortedLevels(Object.keys(think) as ReasoningLevel[]);
+    if (levels.some((l) => l !== "none")) {
+      const defaultLevel: ReasoningLevel =
+        effort.defaultLevel && effort.defaultLevel !== "none"
+          ? effort.defaultLevel
+          : levels.includes("medium")
+            ? "medium"
+            : (levels.find((l) => l !== "none") ?? "medium");
+      return { levels, defaultLevel, think };
+    }
   }
   if (/gpt-oss/i.test(modelId) || /\bThinkLevel\b/.test(template)) {
-    return { levels: ["low", "medium", "high"], defaultLevel: "medium", omitEffort: "medium" };
+    return { levels: ["low", "medium", "high"], defaultLevel: "medium", think: { low: "low", medium: "medium", high: "high" } };
   }
-  return { levels: ["none", "medium"], defaultLevel: "medium", omitEffort: "medium" };
+  return { levels: ["none", "medium"], defaultLevel: "medium", think: { none: false, medium: true } };
 }
 
-/** pi-ai's view of a model's levels: which exist and what `reasoning_effort` each one sends. */
-function thinkingLevelMapFor(reasoning: LocalReasoning): NonNullable<Model<"openai-completions">["thinkingLevelMap"]> {
+/** pi-ai's view of a model's levels: which exist (the values are only names; ollama-chat sends `think`). */
+function thinkingLevelMapFor(reasoning: LocalReasoning): NonNullable<Model<Api>["thinkingLevelMap"]> {
   const has = (l: ReasoningLevel) => reasoning.levels.includes(l);
   return {
     off: has("none") ? "none" : null,
@@ -275,7 +336,7 @@ export function parseNumCtx(parameters: unknown): number | undefined {
 
 /** `/api/ps`: the context length each currently loaded model runs with, keyed by model name (no `:latest`). */
 async function ollamaLoadedContexts(source: OpenAICompatSource, opts: ProbeOptions): Promise<Map<string, number>> {
-  const root = source.baseUrl.replace(/\/v\d+[a-z]*$/i, "");
+  const root = ollamaRootUrl(source.baseUrl);
   const body = await fetchJson(`${root}/api/ps`, opts);
   const out = new Map<string, number>();
   const rows = body && typeof body === "object" ? (body as { models?: unknown }).models : undefined;
@@ -311,7 +372,7 @@ export function ollamaRuntimeContext(
   return details?.contextLength ? Math.min(details.contextLength, runtime) : runtime;
 }
 
-/** Ollama's native `/api/show`: trained context length, Modelfile num_ctx, capabilities (vision, thinking, embedding) and chat template. */
+/** Ollama's native `/api/show`: trained context length, Modelfile num_ctx, capabilities (vision, thinking, embedding), thinking controls and chat template. */
 async function ollamaDetails(
   source: OpenAICompatSource,
   id: string,
@@ -321,7 +382,7 @@ async function ollamaDetails(
   const cacheKey = `${source.baseUrl}\n${id}\n${revision}`;
   const cached = revision ? opts.showCache?.get(cacheKey) : undefined;
   if (cached) return cached;
-  const root = source.baseUrl.replace(/\/v\d+[a-z]*$/i, "");
+  const root = ollamaRootUrl(source.baseUrl);
   const body = await fetchJson(`${root}/api/show`, opts, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -333,6 +394,7 @@ async function ollamaDetails(
     capabilities?: unknown;
     template?: unknown;
     parameters?: unknown;
+    thinking?: unknown;
   };
   let contextLength: number | undefined;
   for (const [k, v] of Object.entries(obj.model_info ?? {})) {
@@ -342,9 +404,39 @@ async function ollamaDetails(
     ? obj.capabilities.filter((c): c is string => typeof c === "string")
     : undefined;
   const template = typeof obj.template === "string" ? obj.template : undefined;
-  const details: OllamaDetails = { contextLength, numCtx: parseNumCtx(obj.parameters), capabilities, template };
+  const thinking = parseThinkingInfo(obj.thinking);
+  const details: OllamaDetails = {
+    contextLength,
+    numCtx: parseNumCtx(obj.parameters),
+    capabilities,
+    template,
+    ...(thinking ? { thinking } : {}),
+  };
   if (revision) opts.showCache?.set(cacheKey, details);
   return details;
+}
+
+/** `/api/version` of an Ollama server ("0.13.0"); undefined when it doesn't say. */
+export async function ollamaVersion(source: OpenAICompatSource, opts: Partial<ProbeOptions> = {}): Promise<string | undefined> {
+  const body = await fetchJson(`${ollamaRootUrl(source.baseUrl)}/api/version`, {
+    timeoutMs: opts.timeoutMs ?? LOCAL_PROBE_TIMEOUT_MS,
+    fetch: opts.fetch ?? fetch,
+  });
+  const v = body && typeof body === "object" ? (body as { version?: unknown }).version : undefined;
+  return typeof v === "string" ? v : undefined;
+}
+
+/**
+ * Ollama before 0.13 has no `truncate`/`shift` on `/api/chat`: a prompt past
+ * `num_ctx` is still cut from the front without a word. Unknown versions are
+ * taken as current (no version string, a proxy, a build from source: 0.0.0).
+ */
+export function ollamaTruncatesSilently(version: string | undefined): boolean {
+  const m = version ? /^v?(\d+)\.(\d+)\.(\d+)/.exec(version.trim()) : null;
+  if (!m) return false;
+  const [major, minor, patch] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  if (major === 0 && minor === 0 && patch === 0) return false;
+  return major === 0 && minor < 13;
 }
 
 /**
@@ -435,29 +527,35 @@ export function compatFor(kind: OpenAICompatSource["kind"]): OpenAICompletionsCo
   };
 }
 
-/** The pi-ai provider for one reachable server. */
+/**
+ * The pi-ai provider for one reachable server. Ollama's models go through its
+ * native `/api/chat` (ollama-chat.ts) at the server root; every other server
+ * through `/v1/chat/completions`.
+ */
 export function buildCompatProvider(source: OpenAICompatSource, models: readonly DiscoveredModel[]): Provider {
+  const native = source.kind === "ollama";
+  const baseUrl = native ? ollamaRootUrl(source.baseUrl) : source.baseUrl;
   const compat = compatFor(source.kind);
-  const piModels: Model<"openai-completions">[] = models.map((m) => ({
+  const piModels: Model<Api>[] = models.map((m) => ({
     id: m.id,
     name: m.name,
-    api: "openai-completions",
+    api: native ? OLLAMA_CHAT_API : "openai-completions",
     provider: source.providerId,
-    baseUrl: source.baseUrl,
+    baseUrl,
     reasoning: Boolean(m.reasoning),
     ...(m.reasoning ? { thinkingLevelMap: thinkingLevelMapFor(m.reasoning) } : {}),
     input: m.input,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: m.contextWindow,
     maxTokens: m.maxTokens,
-    // A model with efforts gets `reasoning_effort` in the request (pi-ai maps the level through thinkingLevelMap).
-    compat: m.reasoning ? { ...compat, supportsReasoningEffort: true } : compat,
+    ...(native ? {} : { compat }),
   }));
+  const think = new Map(models.map((m) => [m.id, m.reasoning?.think]));
   const apiKey = source.apiKey || PLACEHOLDER_API_KEY;
   return createProvider({
     id: source.providerId,
     name: source.label,
-    baseUrl: source.baseUrl,
+    baseUrl,
     auth: {
       apiKey: {
         name: source.apiKey ? `${source.label} API key` : `${source.label} (no key)`,
@@ -465,7 +563,9 @@ export function buildCompatProvider(source: OpenAICompatSource, models: readonly
       },
     },
     models: piModels,
-    api: openAICompletionsApi(),
+    api: native
+      ? ollamaChatApi({ thinkFor: (id) => think.get(id), sendApiKey: Boolean(source.apiKey) })
+      : openAICompletionsApi(),
   });
 }
 
@@ -489,6 +589,8 @@ export class OpenAICompatDiscovery {
   private readonly registered = new Map<string, OpenAICompatSource>();
   /** Reasoning efforts of the models found by the last refresh, keyed `provider\n model`. */
   private reasoning = new Map<string, LocalReasoning>();
+  /** Ollama servers too old to refuse an over-long prompt (see ollamaTruncatesSilently). */
+  private silentTruncation = new Set<string>();
   private readonly showCache = new Map<string, OllamaDetails>();
   private inflight: Promise<OpenAICompatSource[]> | null = null;
 
@@ -532,23 +634,26 @@ export class OpenAICompatDiscovery {
     const sources = this.sources();
     const found = await Promise.all(
       sources.map(async (source) => {
-        const models = await listServerModels(source, {
-          timeoutMs: this.opts.timeoutMs,
-          fetch: this.opts.fetch,
-          showCache: this.showCache,
-        });
-        return { source, models };
+        const probe = { timeoutMs: this.opts.timeoutMs, fetch: this.opts.fetch };
+        const [models, version] = await Promise.all([
+          listServerModels(source, { ...probe, showCache: this.showCache }),
+          source.kind === "ollama" ? ollamaVersion(source, probe) : Promise.resolve(undefined),
+        ]);
+        return { source, models, version };
       }),
     );
     const live = new Map<string, OpenAICompatSource>();
     const reasoning = new Map<string, LocalReasoning>();
-    for (const { source, models } of found) {
+    const silentTruncation = new Set<string>();
+    for (const { source, models, version } of found) {
       if (!models || models.length === 0) continue;
       this.models.setProvider(buildCompatProvider(source, models));
       live.set(source.providerId, source);
       for (const m of models) if (m.reasoning) reasoning.set(`${source.providerId}\n${m.id}`, m.reasoning);
+      if (source.kind === "ollama" && ollamaTruncatesSilently(version)) silentTruncation.add(source.providerId);
     }
     this.reasoning = reasoning;
+    this.silentTruncation = silentTruncation;
     for (const id of this.registered.keys()) {
       if (!live.has(id)) this.models.deleteProvider(id);
     }
@@ -557,7 +662,16 @@ export class OpenAICompatDiscovery {
     return [...live.values()];
   }
 
-  /** teacode's view of a model row from one of these servers: alias, description, no prompt cache. */
+  /**
+   * Whether this provider's server may cut an over-long prompt without saying
+   * so (an Ollama older than 0.13), so the engine has to compare the reported
+   * prompt size with what it sent. Current Ollama refuses such a prompt instead.
+   */
+  truncatesSilently(providerId: string): boolean {
+    return this.silentTruncation.has(providerId);
+  }
+
+  /** teacode's view of a model row from one of these servers: alias, description, prompt cache. */
   decorate(info: ModelInfo): ModelInfo {
     const source = this.registered.get(info.provider);
     if (!source) return info;
@@ -572,9 +686,10 @@ export class OpenAICompatDiscovery {
     return {
       ...info,
       agentAlias: source.alias,
-      supportsPromptCache: false,
+      // Ollama reuses the longest matching prompt prefix by itself; the other servers vary.
+      supportsPromptCache: source.kind === "ollama",
       description: `${source.label} at ${host}`,
-      // The levels the model's own template accepts, not pi-ai's generic ladder.
+      // The levels the model itself accepts, not pi-ai's generic ladder.
       ...(reasoning
         ? {
             supportsReasoning: true,
@@ -583,19 +698,5 @@ export class OpenAICompatDiscovery {
           }
         : {}),
     };
-  }
-
-  /**
-   * Last touch on a request body before it goes out: a `reasoning_effort` equal
-   * to the template's own default is dropped, so the model runs exactly as it
-   * does with no effort and a server that doesn't take that value never sees it.
-   */
-  adjustPayload(model: { provider: string; id: string }, payload: unknown): unknown {
-    const omit = this.reasoning.get(`${model.provider}\n${model.id}`)?.omitEffort;
-    if (!omit || !payload || typeof payload !== "object") return payload;
-    const body = payload as Record<string, unknown>;
-    if (body.reasoning_effort !== omit) return payload;
-    const { reasoning_effort: _dropped, ...rest } = body;
-    return rest;
   }
 }

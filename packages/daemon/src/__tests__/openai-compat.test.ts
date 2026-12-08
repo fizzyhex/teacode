@@ -12,6 +12,8 @@ import {
   ollamaRuntimeContext,
   parseEffortTemplate,
   parseNumCtx,
+  parseThinkingInfo,
+  ollamaTruncatesSilently,
   type OpenAICompatSource,
 } from "../models/openai-compat.ts";
 import { PiAiProviderAdapter } from "../models/pi-provider.ts";
@@ -83,6 +85,18 @@ function fakeServer(opts: { requireKey?: string; shows?: FakeShow[]; loaded?: Ar
           parameters: model === HF_ID ? "temperature                    0.7\nnum_ctx                        16384" : undefined,
           model_info: { "qwen35.context_length": 262_144 },
         });
+      }
+      if (url.pathname === "/api/version") return Response.json({ version: "0.40.21" });
+      if (url.pathname === "/api/chat") {
+        // Ollama's native chat: NDJSON lines, the last one `done` with the metrics.
+        const line = (message: Record<string, unknown>, done = false, extra: object = {}) =>
+          `${JSON.stringify({ model: body?.model, created_at: new Date().toISOString(), message: { role: "assistant", content: "", ...message }, done, ...extra })}\n`;
+        const ndjson = [
+          line({ content: "Hello" }),
+          line({ content: " from the peer" }),
+          line({}, true, { done_reason: "stop", prompt_eval_count: 12, eval_count: 4 }),
+        ].join("");
+        return new Response(ndjson, { headers: { "content-type": "application/x-ndjson" } });
       }
       if (url.pathname === "/v1/chat/completions") {
         const chunk = (delta: Record<string, unknown>, finish: string | null = null, extra: object = {}) =>
@@ -193,7 +207,8 @@ describe("registry integration", () => {
       agentAlias: "Ollama",
       displayName: "Qwen3.5-9B-heretic:Q4_K_M",
       supportsReasoning: false,
-      supportsPromptCache: false,
+      // Ollama keeps the prompt prefix cached by itself.
+      supportsPromptCache: true,
       contextWindow: 16_384,
     });
     expect(qwen.description).toContain("Ollama at 127.0.0.1:");
@@ -219,13 +234,29 @@ describe("registry integration", () => {
     expect(chunks.at(-1)).toMatchObject({ type: "done" });
     expect(chunks.some((c) => c.type === "error")).toBe(false);
 
-    const sent = fake.seen.find((s) => s.path === "/v1/chat/completions")!;
+    // Ollama's own chat API, not /v1: the window it runs with travels with the request.
+    expect(fake.seen.some((s) => s.path === "/v1/chat/completions")).toBe(false);
+    const sent = fake.seen.find((s) => s.path === "/api/chat")!;
     expect(sent.body?.model).toBe(HF_ID);
     expect(sent.body?.stream).toBe(true);
-    expect(sent.body).not.toHaveProperty("reasoning_effort");
-    expect(sent.body).not.toHaveProperty("max_completion_tokens");
+    expect(sent.body).toMatchObject({ truncate: false, shift: false, options: { num_ctx: 16_384 } });
+    expect(sent.body).not.toHaveProperty("think");
     const messages = sent.body?.messages as { role: string }[];
     expect(messages[0]!.role).toBe("system");
+  });
+
+  test("other servers still stream through /v1/chat/completions", async () => {
+    const { registry } = registryWith([fake.source("vllm")]);
+    await registry.detect();
+    const model = registry.list().find((m) => m.provider === "vllm")!;
+    const chunks: StreamChunk[] = [];
+    for await (const c of registry.stream({ model, systemPrompt: "s", messages: [{ role: "user", content: "hi" }], tools: [], reasoning: "none" })) {
+      chunks.push(c);
+    }
+    expect(chunks.filter((c) => c.type === "text_delta").map((c) => (c as { delta: string }).delta).join("")).toBe("Hello from the peer");
+    expect(fake.seen.some((s) => s.path === "/v1/chat/completions")).toBe(true);
+    expect(fake.seen.some((s) => s.path === "/api/chat" || s.path === "/api/version")).toBe(false);
+    expect(model.supportsPromptCache).toBe(false);
   });
 
   test("endpoints from settings register and go away again", async () => {
@@ -274,29 +305,60 @@ describe("reasoning effort from the chat template", () => {
     });
   });
 
-  test("levels per model", () => {
+  test("levels per model, and the `think` each one sends", () => {
     const thinking = ["completion", "thinking"];
     expect(ollamaReasoning({ capabilities: ["completion", "tools"], template: QWEN_TEMPLATE })).toBeUndefined();
+    // No thinking metadata: Ollama passes only low/medium/high (and booleans) to the template; `true`
+    // leaves reasoning_effort unset, so the template's own default (xhigh); `false` turns enable_thinking off.
     expect(ollamaReasoning({ capabilities: thinking, template: QWEN_TEMPLATE })).toEqual({
-      levels: ["none", "low", "medium", "xhigh"], // enable_thinking: can be turned off
+      levels: ["none", "low", "medium", "xhigh"],
       defaultLevel: "xhigh",
-      omitEffort: "xhigh",
+      think: { none: false, low: "low", medium: "medium", xhigh: true },
     });
-    // No enable_thinking: no `none`. No template default: medium, and nothing is left out of requests.
+    // No enable_thinking: no `none`. No template default: medium.
     expect(
       ollamaReasoning({ capabilities: thinking, template: `{% if reasoning_effort not in ('low', 'medium', 'high') %}x{% endif %}` }),
-    ).toEqual({ levels: ["low", "medium", "high"], defaultLevel: "medium", omitEffort: undefined });
+    ).toEqual({ levels: ["low", "medium", "high"], defaultLevel: "medium", think: { low: "low", medium: "medium", high: "high" } });
     expect(ollamaReasoning({ capabilities: thinking, template: "{{ .Think }}" }, "gpt-oss:20b")).toEqual({
       levels: ["low", "medium", "high"],
       defaultLevel: "medium",
-      omitEffort: "medium",
+      think: { low: "low", medium: "medium", high: "high" },
     });
     expect(ollamaReasoning({ capabilities: thinking, template: "<think>" }, "qwen3:8b")).toEqual({
       levels: ["none", "medium"],
       defaultLevel: "medium",
-      omitEffort: "medium",
+      think: { none: false, medium: true },
     });
     expect(ollamaReasoning({ capabilities: thinking })).toMatchObject({ levels: ["none", "medium"] });
+  });
+
+  test("thinking metadata from /api/show wins, sent exactly as listed", () => {
+    const thinking = ["completion", "thinking"];
+    const qwen38 = { values: [false, "low", "medium", "xhigh"], default: "medium" };
+    expect(ollamaReasoning({ capabilities: thinking, template: QWEN_TEMPLATE, thinking: qwen38 })).toEqual({
+      levels: ["none", "low", "medium", "xhigh"],
+      defaultLevel: "medium",
+      think: { none: false, low: "low", medium: "medium", xhigh: "xhigh" },
+    });
+    // On/off, default on.
+    expect(ollamaReasoning({ capabilities: thinking, thinking: { values: [false, true], default: true } })).toEqual({
+      levels: ["none", "medium"],
+      defaultLevel: "medium",
+      think: { none: false, medium: true },
+    });
+    // Always thinks; `max` stands in for xhigh, `minimal` for low.
+    expect(ollamaReasoning({ capabilities: thinking, thinking: { values: ["minimal", "medium", "max"], default: "max" } })).toEqual({
+      levels: ["low", "medium", "xhigh"],
+      defaultLevel: "xhigh",
+      think: { low: "minimal", medium: "medium", xhigh: "max" },
+    });
+    // `values: [false]`: it can't think after all.
+    expect(ollamaReasoning({ capabilities: thinking, thinking: { values: [false], default: false } })).toBeUndefined();
+    // Invalid metadata (Ollama's own Valid()) is ignored.
+    expect(parseThinkingInfo({ values: ["low", "low"], default: "low" })).toBeUndefined();
+    expect(parseThinkingInfo({ values: ["low"], default: "high" })).toBeUndefined();
+    expect(parseThinkingInfo({ values: [1], default: 1 })).toBeUndefined();
+    expect(parseThinkingInfo({ values: ["low", true], default: true })).toEqual({ values: ["low", true], default: true });
   });
 });
 
@@ -326,8 +388,8 @@ describe("reasoning effort requests", () => {
     return { registry, discovery };
   }
 
-  /** The `reasoning_effort` a turn at this level puts on the wire (undefined: the field is absent). */
-  async function sentEffort(registry: ModelRegistry, id: string, reasoning: Effort) {
+  /** The `think` a turn at this level puts on the wire (undefined: the field is absent). */
+  async function sentThink(registry: ModelRegistry, id: string, reasoning: Effort) {
     const model = registry.list().find((m) => m.id === id)!;
     fake.seen.length = 0;
     const chunks: StreamChunk[] = [];
@@ -341,8 +403,8 @@ describe("reasoning effort requests", () => {
       chunks.push(c);
     }
     expect(chunks.some((c) => c.type === "error")).toBe(false);
-    const body = fake.seen.find((s) => s.path === "/v1/chat/completions")!.body!;
-    return "reasoning_effort" in body ? body.reasoning_effort : undefined;
+    const body = fake.seen.find((s) => s.path === "/api/chat")!.body!;
+    return "think" in body ? body.think : undefined;
   }
 
   test("thinking models list the levels their template takes", async () => {
@@ -363,28 +425,28 @@ describe("reasoning effort requests", () => {
     expect(rows.get(PLAIN_CHAT)!.supportedReasoningLevels ?? []).toEqual([]);
   });
 
-  test("a chosen effort is sent; the template's own default and unsupported levels are not", async () => {
+  test("a chosen effort is sent as a think value the model takes", async () => {
     const { registry } = setup();
     await registry.detect();
-    expect(await sentEffort(registry, QWEN, "medium")).toBe("medium");
-    expect(await sentEffort(registry, QWEN, "low")).toBe("low");
-    expect(await sentEffort(registry, QWEN, "none")).toBe("none");
-    // The template's default is left out: the model runs as it always did.
-    expect(await sentEffort(registry, QWEN, "xhigh")).toBeUndefined();
+    expect(await sentThink(registry, QWEN, "medium")).toBe("medium");
+    expect(await sentThink(registry, QWEN, "low")).toBe("low");
+    expect(await sentThink(registry, QWEN, "none")).toBe(false);
+    // The template's default: thinking on with no named level, so the template picks xhigh itself.
+    expect(await sentThink(registry, QWEN, "xhigh")).toBe(true);
 
     // `high` is not a level of this template (it would raise inside it): a mention asking for it gets the default.
     const resolved = registry.resolveMention({ agent: "Ollama", model: QWEN, reasoning: "high" })!;
     expect(resolved.reasoning).toBe("xhigh");
-    expect(await sentEffort(registry, QWEN, resolved.reasoning)).toBeUndefined();
-    // A stray `high` that reaches the stream anyway is clamped by pi-ai to the next level the template has (xhigh, its default: left out).
-    expect(await sentEffort(registry, QWEN, "high")).toBeUndefined();
+    expect(await sentThink(registry, QWEN, resolved.reasoning)).toBe(true);
+    // A stray `high` that reaches the stream anyway is clamped by pi-ai to the next level the template has.
+    expect(await sentThink(registry, QWEN, "high")).toBe(true);
 
-    // On/off models: "medium" is on (nothing sent), none turns thinking off.
-    expect(await sentEffort(registry, PLAIN, "medium")).toBeUndefined();
-    expect(await sentEffort(registry, PLAIN, "none")).toBe("none");
-    // Not a thinking model: never an effort.
-    expect(await sentEffort(registry, PLAIN_CHAT, "medium")).toBeUndefined();
-    expect(await sentEffort(registry, PLAIN_CHAT, "none")).toBeUndefined();
+    // On/off models: "medium" is on, none turns thinking off.
+    expect(await sentThink(registry, PLAIN, "medium")).toBe(true);
+    expect(await sentThink(registry, PLAIN, "none")).toBe(false);
+    // Not a thinking model: never a think.
+    expect(await sentThink(registry, PLAIN_CHAT, "medium")).toBeUndefined();
+    expect(await sentThink(registry, PLAIN_CHAT, "none")).toBeUndefined();
   });
 
   test("/api/show runs once per model revision and a failure only costs the levels", async () => {
@@ -441,6 +503,17 @@ describe("Ollama runtime context", () => {
     expect(ollamaRuntimeContext(null)).toBe(OLLAMA_DEFAULT_NUM_CTX);
     expect(ollamaRuntimeContext({ contextLength: 2_048 }, undefined, 32_768)).toBe(2_048);
     expect(ollamaRuntimeContext({ contextLength: 40_960, numCtx: 131_072 })).toBe(40_960);
+  });
+
+  test("only an Ollama before 0.13 (no truncate/shift on /api/chat) cuts a prompt silently", () => {
+    expect(ollamaTruncatesSilently("0.12.11")).toBe(true);
+    expect(ollamaTruncatesSilently("0.6.8")).toBe(true);
+    expect(ollamaTruncatesSilently("0.13.0")).toBe(false);
+    expect(ollamaTruncatesSilently("0.40.21")).toBe(false);
+    expect(ollamaTruncatesSilently("1.0.0")).toBe(false);
+    expect(ollamaTruncatesSilently("0.0.0")).toBe(false); // a build from source: unknown, taken as current
+    expect(ollamaTruncatesSilently(undefined)).toBe(false);
+    expect(ollamaTruncatesSilently("dev")).toBe(false);
   });
 
   test("reply budget is a quarter of the window, at most half of a tiny one", () => {
