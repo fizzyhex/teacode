@@ -10,6 +10,7 @@ import { providerBrandKey, providerLabel, providerLogoUrl } from "../lib/provide
 import { closeModelProfile, modelProfile, openModelProfile, setModelNickname, type ProfileAnchor } from "../state/composer.ts";
 import { activeSession, daemonIdentity, hostName, isOwner, models } from "../state/store.ts";
 import { Icon } from "./Icon.tsx";
+import { useCopyFeedback } from "./MessageActionBar.tsx";
 import { ProviderLogo } from "./ProviderLogo.tsx";
 import { useEscape } from "./useDismiss.ts";
 
@@ -76,6 +77,23 @@ function Banner({ provider }: { provider: string }) {
   );
 }
 
+/** Text that copies itself when tapped, and ticks (the message bars' check) for a moment after. */
+function CopyText({ text, class: cls, children }: { text: string; class?: string; children: ComponentChildren }) {
+  const [copied, copy] = useCopyFeedback();
+  return (
+    <button
+      type="button"
+      class={`mp-copy ${cls ?? ""}`}
+      title={copied ? "Copied" : "Copy"}
+      aria-label={copied ? "Copied" : `Copy ${text}`}
+      onClick={() => copy(text)}
+    >
+      <span class="mp-copy-text">{children}</span>
+      {copied && <Icon name="check" class="icon-xs mp-copy-tick" />}
+    </button>
+  );
+}
+
 function NicknameEditor({ model }: { model: ModelInfo }) {
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState("");
@@ -119,7 +137,9 @@ function NicknameEditor({ model }: { model: ModelInfo }) {
   return (
     <div class="mp-names">
       <div class="mp-name-row">
-        <span class="mp-name">{modelLabel(model)}</span>
+        <CopyText text={modelLabel(model)} class="mp-name">
+          {modelLabel(model)}
+        </CopyText>
         {owner && (
           <button
             type="button"
@@ -175,10 +195,10 @@ function ProfileBody({ handle, model }: { handle: ModelHandle; model: ModelInfo 
         </div>
         <div class="mp-facts">
           <Fact label="Model">
-            <span class="mp-id-pill">
+            <CopyText text={handle.model} class="mp-id-pill">
               <span class="mp-id-provider">{providerLabel(provider)}</span>
               <code class="mp-id">{handle.model}</code>
-            </span>
+            </CopyText>
           </Fact>
           <Fact label="Device">
             {model?.device ? (

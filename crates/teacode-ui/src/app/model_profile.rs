@@ -28,7 +28,17 @@ pub(super) struct ProfileCard {
     pub opened_at: Instant,
     /// The nickname field while it is being edited.
     pub editing: Option<(Entity<TextInput>, Subscription)>,
+    /// What was just copied (the name, or the model id) and when: shows a check for a moment.
+    pub copied: Option<(CopyKind, Instant)>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CopyKind {
+    Name,
+    Id,
+}
+
+const COPIED_FOR: Duration = Duration::from_millis(1500);
 
 /// Banner rasters, by logo, tint, size and scale.
 #[derive(Default)]
@@ -100,7 +110,7 @@ pub(super) fn turns_by(sections: &[ChatSection], provider: &str, model: &str) ->
 
 impl TeaCodeApp {
     pub(super) fn open_model_profile(&mut self, provider: String, model: String, anchor: Point<Pixels>, above: bool, cx: &mut Context<Self>) {
-        self.composer_x.profile = Some(ProfileCard { provider, model, anchor, above, opened_at: Instant::now(), editing: None });
+        self.composer_x.profile = Some(ProfileCard { provider, model, anchor, above, opened_at: Instant::now(), editing: None, copied: None });
         cx.notify();
     }
 
@@ -128,6 +138,25 @@ impl TeaCodeApp {
         true
     }
 
+    /// Copies the card's name or model id; a check beside it says so for a moment.
+    fn copy_from_profile(&mut self, kind: CopyKind, text: String, cx: &mut Context<Self>) {
+        let Some(card) = self.composer_x.profile.as_mut() else { return };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let at = Instant::now();
+        card.copied = Some((kind, at));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPIED_FOR).await;
+            let _ = this.update(cx, |app, cx| {
+                if let Some(card) = app.composer_x.profile.as_mut().filter(|c| c.copied.is_some_and(|(_, t)| t == at)) {
+                    card.copied = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn begin_nickname_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(card) = self.composer_x.profile.as_ref() else { return };
         let current = self
@@ -136,7 +165,13 @@ impl TeaCodeApp {
             .find(|m| m.provider == card.provider && m.id == card.model)
             .and_then(|m| m.nickname.clone())
             .unwrap_or_default();
-        let input = cx.new(|cx| TextInput::new("Nickname", false, cx).with_field_height());
+        let default_name = self
+            .models
+            .iter()
+            .find(|m| m.provider == card.provider && m.id == card.model)
+            .map(|m| m.display_name.clone())
+            .unwrap_or_else(|| "Nickname".to_string());
+        let input = cx.new(|cx| TextInput::new(default_name, false, cx).with_field_height());
         input.update(cx, |i, cx| {
             i.set_value(&current, cx);
             i.select_all(cx);
@@ -235,6 +270,8 @@ impl TeaCodeApp {
             None => (mentions::fallback_handle_label(&handle), Some("Not available now".to_string())),
         };
 
+        let name_copied = card.copied.is_some_and(|(k, t)| k == CopyKind::Name && t.elapsed() < COPIED_FOR);
+        let name_text = title.clone();
         let label = |t: &'static str| div().w(px(76.)).flex_shrink_0().text_size(px(11.)).text_color(colors::TEXT_MUTED()).child(t);
         let row = |t: &'static str, v: AnyElement| {
             div().flex().items_baseline().gap(px(8.)).min_w_0().child(label(t)).child(div().flex_1().min_w_0().child(v)).into_any_element()
@@ -242,10 +279,15 @@ impl TeaCodeApp {
         let text = |s: String| div().truncate().text_size(px(12.)).text_color(colors::TEXT_SECONDARY()).child(s).into_any_element();
 
         let mut facts: Vec<AnyElement> = Vec::new();
+        let id_copied = card.copied.is_some_and(|(k, t)| k == CopyKind::Id && t.elapsed() < COPIED_FOR);
+        let id_text = card.model.clone();
         facts.push(row(
             "Model",
             div()
+                .id("profile-copy-id")
                 .flex()
+                .items_center()
+                .gap(px(5.))
                 .max_w_full()
                 .px(px(6.))
                 .py(px(1.5))
@@ -253,6 +295,12 @@ impl TeaCodeApp {
                 .bg(colors::BG_SURFACE())
                 .border_1()
                 .border_color(colors::BORDER_SUBTLE())
+                .cursor_pointer()
+                .tooltip(tooltip(if id_copied { "Copied" } else { "Copy" }, None))
+                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                    this.copy_from_profile(CopyKind::Id, id_text.clone(), cx);
+                    cx.stop_propagation();
+                }))
                 .child(
                     div()
                         .min_w_0()
@@ -262,6 +310,7 @@ impl TeaCodeApp {
                         .text_color(colors::TEXT_PRIMARY())
                         .child(format!("{}/{}", base_provider(&card.provider), card.model)),
                 )
+                .when(id_copied, |d| d.child(icon(Icon::Check, 11.0, colors::ACCENT_LEAF())))
                 .into_any_element(),
         ));
         if let Some(m) = model {
@@ -327,16 +376,7 @@ impl TeaCodeApp {
         ));
 
         let name_block: AnyElement = match card.editing.as_ref() {
-            Some((input, _)) => div()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .child(input.clone())
-                .child(div().text_size(px(10.5)).text_color(colors::TEXT_MUTED()).child(match model {
-                    Some(m) => format!("Shown instead of {} everywhere", m.display_name),
-                    None => "Shown everywhere".to_string(),
-                }))
-                .into_any_element(),
+            Some((input, _)) => input.clone().into_any_element(),
             None => div()
                 .flex()
                 .items_start()
@@ -347,7 +387,24 @@ impl TeaCodeApp {
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .child(div().truncate().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(colors::TEXT_PRIMARY()).child(title))
+                        .child(
+                            div()
+                                .id("profile-copy-name")
+                                .self_start()
+                                .max_w_full()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .cursor_pointer()
+                                .tooltip(tooltip(if name_copied { "Copied" } else { "Copy" }, None))
+                                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                    this.copy_from_profile(CopyKind::Name, name_text.clone(), cx);
+                                    cx.stop_propagation();
+                                }))
+                                .child(div().min_w_0().truncate().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(colors::TEXT_PRIMARY()).child(title))
+                                .when(name_copied, |d| d.child(icon(Icon::Check, 12.0, colors::ACCENT_LEAF()))),
+                        )
                         .when_some(subtitle, |d, s| d.child(div().truncate().text_size(px(12.)).text_color(colors::TEXT_MUTED()).child(s))),
                 )
                 .when(owner && model.is_some(), |d| {
@@ -409,7 +466,21 @@ impl TeaCodeApp {
                     .relative()
                     .w_full()
                     .h(px(BANNER_H))
-                    .when_some(banner, |d, image| d.child(img(image).absolute().inset_0().size_full().object_fit(ObjectFit::Fill))),
+                    .rounded_tl(px(scale::RADIUS_LG - 1.0))
+                    .rounded_tr(px(scale::RADIUS_LG - 1.0))
+                    .overflow_hidden()
+                    .when_some(banner, |d, image| {
+                        // Rounded to the card's inner corners (gpui clips to rectangles), so the tiles stay inside the border.
+                        d.child(
+                            img(image)
+                                .absolute()
+                                .inset_0()
+                                .size_full()
+                                .rounded_tl(px(scale::RADIUS_LG - 1.0))
+                                .rounded_tr(px(scale::RADIUS_LG - 1.0))
+                                .object_fit(ObjectFit::Fill),
+                        )
+                    }),
             )
             .child(rim_light(0.14))
             .child(avatar)

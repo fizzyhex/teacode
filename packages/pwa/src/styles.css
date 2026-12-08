@@ -6226,18 +6226,6 @@ button.tc-chip:active {
     color var(--dur-slow) var(--ease-out);
 }
 
-.context-ring-num {
-  fill: var(--text-muted);
-  font-family: var(--font-mono);
-  font-size: 7.5px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-}
-
-.context-ring-num-wide {
-  font-size: 6.5px;
-}
-
 .context-ring-low {
   color: var(--text-secondary);
 }
@@ -6246,16 +6234,8 @@ button.tc-chip:active {
   color: var(--accent-amber);
 }
 
-.context-ring-warn .context-ring-num {
-  fill: var(--accent-amber);
-}
-
 .context-ring-high {
   color: var(--accent-red);
-}
-
-.context-ring-high .context-ring-num {
-  fill: var(--accent-red);
 }
 
 .context-ring-high svg {
@@ -6803,6 +6783,48 @@ button.tc-chip:active {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* Click-to-copy text: looks like the text it is; ticks once copied. */
+.mp-copy {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.mp-copy-text {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mp-name .mp-copy-text {
+  display: block;
+}
+
+.mp-copy-tick {
+  align-self: center;
+  flex-shrink: 0;
+  color: var(--accent-leaf);
+}
+
+.mp-copy:focus-visible {
+  outline: 1px solid var(--border-strong);
+  outline-offset: 2px;
+  border-radius: 4px;
 }
 
 .mp-realname {

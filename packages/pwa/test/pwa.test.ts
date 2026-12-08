@@ -34,7 +34,7 @@ describe("buildPwa", () => {
 
     const assets = await readdir(path.join(distDir, "assets"));
     const html = await readFile(path.join(distDir, "index.html"), "utf8");
-    // The entry script and the stylesheets index.html loads (mermaid and
+    // The entry script and the stylesheets index.html loads (Pele and
     // Tree-sitter are chunks of their own, loaded on first use).
     const jsFiles = [/src="\/assets\/([^"]+\.js)"/.exec(html)![1]!];
     const cssFiles = [...html.matchAll(/href="\/assets\/([^"]+\.css)"/g)].map((m) => m[1]!);
@@ -42,7 +42,7 @@ describe("buildPwa", () => {
     expect(cssFiles.length).toBe(2);
     for (const css of cssFiles) expect(assets).toContain(css);
     expect(assets.some((f) => /^treesitter-.*\.js$/.test(f))).toBe(true);
-    expect(assets.some((f) => /^mermaid\.core-.*\.js$/.test(f))).toBe(true);
+    expect(assets.some((f) => /^lazy-.*\.js$/.test(f))).toBe(true);
     expect(assets.some((f) => /^tree-sitter-[0-9a-f]+\.wasm$/.test(f))).toBe(true);
     expect(assets.some((f) => /^hl-python-[0-9a-f]+\.scm$/.test(f))).toBe(true);
     const highlightCss = await readFile(path.join(distDir, "assets", cssFiles[1]!), "utf8");
@@ -63,8 +63,8 @@ describe("buildPwa", () => {
     const jsContent = await readFile(path.join(distDir, "assets", jsFiles[0]), "utf8");
     expect(jsContent).not.toContain("ZodError");
     expect(jsContent).not.toContain("invalid_type");
-    // Nor mermaid or web-tree-sitter: they load on first use.
-    expect(jsContent).not.toContain("flowchart-v2");
+    // Nor Pele or web-tree-sitter: they load on first use.
+    expect(jsContent).not.toContain("pele-flowchart");
     expect(jsContent).not.toContain("ts_parser_new");
 
     // Verify manifest
