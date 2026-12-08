@@ -29,6 +29,38 @@ function routingAlias(model: ModelInfo | undefined, id: string): string {
   return /^[A-Za-z]/.test(word) ? word : `M${word}`;
 }
 
+/** One leading legacy mention (`@Claude`, `@Gemini Researcher #2,`), as the routing code reads them. */
+const LEADING_MENTION = /^\s*@[A-Za-z][A-Za-z0-9._-]*(?:\s+Researcher)?(?:\s+#\d+)?[,:]?(?=\s|$)/i;
+
+/**
+ * A new session's title from its first message (raw, with its model
+ * handles): without the models it starts by addressing, pills and legacy
+ * `@Name` alike, so `@Beta 2 hello there` is titled "hello there". Models
+ * named later read as their labels. A message that is only mentions keeps them.
+ */
+export function sessionTitleFrom(
+  text: string,
+  find: (provider: string, id: string) => ModelInfo | undefined,
+  max = 60,
+): string {
+  const tokens = scanModelHandles(text);
+  let at = 0;
+  for (;;) {
+    const ws = /^\s*/.exec(text.slice(at))![0].length;
+    const token = tokens.find((t) => t.start === at + ws);
+    if (token) {
+      at = token.end + (/^[,:]/.test(text.slice(token.end)) ? 1 : 0);
+      continue;
+    }
+    const legacy = LEADING_MENTION.exec(text.slice(at));
+    if (!legacy) break;
+    at += legacy[0].length;
+  }
+  const rest = expandModelHandles(text.slice(at), find).labelText.trim();
+  const title = rest || expandModelHandles(text, find).labelText.trim();
+  return title.slice(0, max).trim();
+}
+
 /** Rewrites `text`'s model handles; `find` looks a model up by provider and id. */
 export function expandModelHandles(
   text: string,

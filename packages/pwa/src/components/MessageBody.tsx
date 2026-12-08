@@ -2,6 +2,7 @@
 // lib/markdown.ts) and sent messages (lib/chips.ts tokenizeUserText).
 
 import { displayPath, fileBaseName } from "@teacode/protocol/file-links";
+import { opensInViewer, parseLineRange } from "@teacode/protocol/file-viewer";
 import { render, type ComponentChild } from "preact";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { parseColor, templateDefaultText, tokenizeUserText, cssColor, type UserPart } from "../lib/chips.ts";
@@ -9,7 +10,9 @@ import { modelForMention, reasoningLabel } from "../lib/composer.ts";
 import { highlightAliases, modelTitle, splitPills, type ModelHandle, type PillPart } from "../lib/pills.ts";
 import { openModelProfile } from "../state/composer.ts";
 import { fetchSessionFile, fileUnavailableCopy, probeSessionFile, type FileUnavailable } from "../lib/files.ts";
+import { bindLongPress } from "../lib/long-press.ts";
 import { isImagePath, renderMarkdown } from "../lib/markdown.ts";
+import { openFileView } from "../lib/viewer.ts";
 import type { ChatSection, FileRef, FilesStatResult, UserMessage } from "../lib/protocol.ts";
 import { canChat, canDrive, isOwner, macros, models, rpc, sendChatMessage, showToast, storedAuth } from "../state/store.ts";
 import { useDismiss } from "./useDismiss.ts";
@@ -25,7 +28,7 @@ import { MermaidBlock, upgradeCodeBlocks } from "./RichCode.tsx";
  * pending forever (a permission nobody is asked for), so give up after a
  * moment and show `instead` (or the text itself) rather than nothing.
  */
-async function copyText(text: string, done: string, instead?: string): Promise<void> {
+export async function copyText(text: string, done: string, instead?: string): Promise<void> {
   const copied = await Promise.race([
     navigator.clipboard?.writeText(text).then(
       () => true,
@@ -65,7 +68,7 @@ function markChipUnavailable(chip: HTMLElement, reason: FileUnavailable): void {
 }
 
 /** Say, in words, why a file can't be opened. */
-function explainUnavailable(reason: FileUnavailable): void {
+export function explainUnavailable(reason: FileUnavailable): void {
   showToast(fileUnavailableCopy(reason).detail);
 }
 
@@ -75,7 +78,7 @@ function explainUnavailable(reason: FileUnavailable): void {
  * deleted, too big, a secret, outside a guest's reach), mark the chip and say
  * why. Resolves to the lasting reason it can't be opened, if any.
  */
-async function openSessionFile(sessionId: string, path: string, chip?: HTMLElement): Promise<FileUnavailable | null> {
+export async function openSessionFile(sessionId: string, path: string, chip?: HTMLElement): Promise<FileUnavailable | null> {
   chip?.classList.add("is-busy");
   const { file, unavailable } = await fetchSessionFile(sessionId, path, storedAuth.value?.token ?? "");
   chip?.classList.remove("is-busy");
@@ -256,13 +259,36 @@ function hydratePathChips(root: HTMLElement, sessionId: string, live: () => bool
   });
 }
 
-/** A file chip's menu: open in a new tab, copy its full path. (No "reveal": the folder is on another computer.) */
+/**
+ * A file chip's menu: open it in a new tab (the viewer for code and text,
+ * a browser tab for pictures and the like), open it in the device's own app,
+ * copy its full path. (No "reveal": the folder is on another computer.)
+ */
 interface ChipMenu {
   x: number;
   y: number;
   path: string;
   full: string;
   openable: boolean;
+  chip: HTMLElement;
+}
+
+/** The lines a chip points at (`data-tc-lines="12-40"`), if any. */
+function chipLines(chip: HTMLElement): [number, number] | null {
+  return chip.dataset.tcLines ? parseLineRange(chip.dataset.tcLines) : null;
+}
+
+/** Opens a file chip's file in the viewer, at its lines. */
+function viewChip(sessionId: string, chip: HTMLElement): void {
+  const path = chip.dataset.tcFile!;
+  const label = chip.querySelector(".md-chip-label")?.textContent?.trim();
+  openFileView({
+    sessionId,
+    path,
+    display: chip.dataset.tcPath !== undefined && label ? label : displayPath(chip.dataset.full ?? path),
+    full: chip.dataset.full ?? path,
+    range: chipLines(chip),
+  });
 }
 
 /** Open a linked file's bytes in a new browser tab, or say why it can't be. */
@@ -360,6 +386,7 @@ export function MarkdownBody({ sessionId, section }: { sessionId: string; sectio
     if (d.tcFile !== undefined) {
       if (d.dir !== undefined) showToast("Folders open on the computer running the session.");
       else if (d.tcPath !== undefined && d.unavailable) explainUnavailable(d.unavailable as FileUnavailable);
+      else if (opensInViewer(d.tcFile)) viewChip(sessionId, el);
       else void openSessionFile(sessionId, d.tcFile, el);
     } else if (d.tcCopy !== undefined) {
       const code = el.closest(".md-code")?.querySelector("pre")?.textContent ?? "";
@@ -398,18 +425,30 @@ export function MarkdownBody({ sessionId, section }: { sessionId: string; sectio
   const [menu, setMenu] = useState<ChipMenu | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   useDismiss(menuRef, menu !== null, () => setMenu(null));
+  const openChipMenu = (chip: HTMLElement, clientX: number, clientY: number) => {
+    const d = chip.dataset;
+    // Placed in the reply's own box (a transformed ancestor would throw off `position: fixed`).
+    const box = wrapRef.current!.getBoundingClientRect();
+    const x = Math.max(0, Math.min(clientX - box.left, box.width - 208));
+    const y = Math.max(0, clientY - box.top + 4);
+    setMenu({ x, y, path: d.tcFile!, full: d.full ?? d.tcFile!, openable: d.dir === undefined && !d.unavailable, chip });
+  };
   const onContextMenu = (e: MouseEvent) => {
     const chip = (e.target as Element | null)?.closest<HTMLElement>("[data-tc-file]");
     if (!chip || !ref.current?.contains(chip)) return;
     e.preventDefault();
-    const d = chip.dataset;
-    // Placed in the reply's own box (a transformed ancestor would throw off `position: fixed`).
-    const box = wrapRef.current!.getBoundingClientRect();
-    const x = Math.max(0, Math.min(e.clientX - box.left, box.width - 208));
-    const y = Math.max(0, e.clientY - box.top + 4);
-    setMenu({ x, y, path: d.tcFile!, full: d.full ?? d.tcFile!, openable: d.dir === undefined && !d.unavailable });
+    openChipMenu(chip, e.clientX, e.clientY);
   };
   const wrapRef = useRef<HTMLDivElement>(null);
+  // iOS never sends contextmenu for a long-press: the chip menu gets its own.
+  const openMenuRef = useRef(openChipMenu);
+  openMenuRef.current = openChipMenu;
+  useEffect(() => {
+    const root = ref.current;
+    if (!root) return;
+    return bindLongPress(root, "[data-tc-file]", (chip, x, y) => openMenuRef.current(chip, x, y));
+  }, []);
+  const viewable = menu !== null && menu.openable && opensInViewer(menu.path);
 
   return (
     <div ref={wrapRef} class="md-body-wrap">
@@ -429,11 +468,26 @@ export function MarkdownBody({ sessionId, section }: { sessionId: string; sectio
               role="menuitem"
               onClick={() => {
                 setMenu(null);
-                void openFileInNewTab(sessionId, menu.path);
+                if (viewable) viewChip(sessionId, menu.chip);
+                else void openFileInNewTab(sessionId, menu.path);
               }}
             >
               <Icon name="file" class="icon-sm" />
               <span>Open in new tab</span>
+            </button>
+          )}
+          {viewable && (
+            <button
+              type="button"
+              class="menu-item"
+              role="menuitem"
+              onClick={() => {
+                setMenu(null);
+                void openSessionFile(sessionId, menu.path, menu.chip);
+              }}
+            >
+              <Icon name="download-simple" class="icon-sm" />
+              <span>Open in default app</span>
             </button>
           )}
           <button
@@ -478,9 +532,19 @@ export function FileChip({ sessionId, file, suffix }: { sessionId: string; file:
       data-unavailable={unavailable ?? undefined}
       title={unavailable ? fileUnavailableCopy(unavailable).label : file.path}
       aria-label={unavailable ? `${label}: ${fileUnavailableCopy(unavailable).label}` : undefined}
-      onClick={(e) =>
-        void openSessionFile(sessionId, file.path, e.currentTarget as HTMLElement).then((reason) => setUnavailable(reason))
-      }
+      onClick={(e) => {
+        if (!unavailable && opensInViewer(file.path)) {
+          openFileView({
+            sessionId,
+            path: file.path,
+            display: displayPath(file.path),
+            full: file.path,
+            range: suffix ? parseLineRange(suffix) : null,
+          });
+          return;
+        }
+        void openSessionFile(sessionId, file.path, e.currentTarget as HTMLElement).then((reason) => setUnavailable(reason));
+      }}
     >
       <Icon name={isImagePath(file.path) ? "image" : "file"} class="icon-xs" />
       <span>{label}</span>

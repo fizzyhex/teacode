@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { formatModelHandle, RpcErrorCodes, type ModelInfo } from "@teacode/protocol";
 import { mentionPath, withFilePaths } from "../context/system-prompt.ts";
-import { expandModelHandles } from "../engine/model-handles.ts";
+import { expandModelHandles, sessionTitleFrom } from "../engine/model-handles.ts";
 import { SessionEngine } from "../engine/session-engine.ts";
 import { toRemoteRows } from "../mesh/remote-models.ts";
 import { ModelRegistry } from "../models/registry.ts";
@@ -73,6 +73,25 @@ describe("model handles in messages", () => {
     const out = expandModelHandles("@ClaudeCode #2 fix it", (p, id) => r.findModel(p, id));
     expect(out).toEqual({ routing: "@ClaudeCode #2 fix it", labelText: "@ClaudeCode #2 fix it", agentText: "@ClaudeCode #2 fix it", mentions: [] });
     expect(r.resolveMention({ agent: "ClaudeCode" })?.model.id).toBe("opus");
+  });
+
+  test("session titles drop the mentions a message starts with, pills and legacy @Name alike", () => {
+    const r = registryWithModels();
+    const title = (text: string) => sessionTitleFrom(text, (p, id) => r.findModel(p, id));
+    const sonnet = formatModelHandle({ provider: "claude-code", model: "sonnet" });
+    const qwen = formatModelHandle({ provider: "ollama", model: "qwen3:9b" });
+    expect(title(`${sonnet} hello there`)).toBe("hello there");
+    expect(title(`${sonnet} ${qwen}, compare notes`)).toBe("compare notes");
+    expect(title("@Claude hello there")).toBe("hello there");
+    expect(title("@ClaudeCode #2: fix it")).toBe("fix it");
+    expect(title("@Gemini Researcher find papers")).toBe("find papers");
+    expect(title("  @Codex @Claude  review this")).toBe("review this");
+    // Only leading ones: a model named later stays in the title.
+    expect(title(`ask ${qwen} too`)).toBe("ask @Qwen 9B too");
+    expect(title("email me@example.com")).toBe("email me@example.com");
+    // A message that is only a mention keeps its label rather than going blank.
+    expect(title(sonnet)).toBe("@Sonnet 5.5");
+    expect(title("x".repeat(100))).toHaveLength(60);
   });
 });
 
@@ -153,7 +172,7 @@ describe("chat.send with model handles", () => {
     await rm(root, { recursive: true, force: true });
   });
 
-  test("a leading handle picks its exact model; the agent and the title read labels", async () => {
+  test("a leading handle picks its exact model; the agent reads labels, the title drops the pill", async () => {
     const session = await engine.createSession({ title: "New Session" });
     const text = `${formatModelHandle({ provider: "mock", model: "beta" })} hello there`;
     const { done } = await engine.submitChat({ sessionId: session.id, text, mentions: [], author: { kind: "owner", name: "me" } } as never);
@@ -163,7 +182,7 @@ describe("chat.send with model handles", () => {
     expect(user.content).toContain("hello there");
     expect(user.content).not.toContain("@model:");
     const meta = await engine.store.loadMeta(session.id);
-    expect(meta?.title).toBe("@Beta 2 hello there");
+    expect(meta?.title).toBe("hello there");
     expect(meta?.activeAgents[0]).toMatchObject({ provider: "mock", model: "beta" });
   });
 });

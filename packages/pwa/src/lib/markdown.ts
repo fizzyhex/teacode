@@ -23,6 +23,7 @@ import {
   textPaths,
   type NamedPath,
 } from "@teacode/protocol/file-links";
+import { parseLineRange } from "@teacode/protocol/file-viewer";
 import MarkdownIt, { type StateBlock, type StateCore, type StateInline, type Token } from "markdown-it";
 import {
   classifyLinkTarget,
@@ -327,8 +328,9 @@ function renderPathChip(named: NamedPath): string {
   const ico = folder ? "folder" : isImagePath(named.path) ? "image" : "file";
   const [a, b] = named.lines ?? [0, 0];
   const suffix = named.lines ? `<span class="tc-chip-suffix">${a === b ? `:${a}` : `:${a}-${b}`}</span>` : "";
+  const lines = named.lines ? ` data-tc-lines="${a}-${b}"` : "";
   return (
-    `<button type="button" class="md-chip md-chip-file md-chip-path" data-tc-file="${attr(named.path)}" data-tc-path` +
+    `<button type="button" class="md-chip md-chip-file md-chip-path" data-tc-file="${attr(named.path)}" data-tc-path${lines}` +
     ` title="${attr(named.path)}">${icon(ico)}<span class="md-chip-label">${escapeHtml(displayPath(named.path))}</span>${suffix}</button>`
   );
 }
@@ -384,7 +386,10 @@ function createMarkdownRenderer(): MarkdownIt {
     const kind = (token.meta?.kind as LinkKind | undefined) ?? linkKind(href);
     if (kind === "file") {
       const path = fileLinkPath(href)!;
-      return `<button type="button" class="md-chip md-chip-file" data-tc-file="${attr(path)}" title="${attr(path)}">${icon(isImagePath(path) ? "image" : "file")}<span class="md-chip-label">`;
+      // `#L12-L40` on the link: where the viewer opens.
+      const range = parseLineRange(/#(L\d+(?:-L?\d+)?)$/i.exec(href)?.[1] ?? "");
+      const lines = range ? ` data-tc-lines="${range[0]}-${range[1]}"` : "";
+      return `<button type="button" class="md-chip md-chip-file" data-tc-file="${attr(path)}"${lines} title="${attr(path)}">${icon(isImagePath(path) ? "image" : "file")}<span class="md-chip-label">`;
     }
     if (kind === "dead") return "<span>";
     const external = /^(?:https?:|mailto:)/i.test(href);

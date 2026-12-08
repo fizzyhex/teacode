@@ -109,6 +109,7 @@ mod run_on;
 mod schedules;
 mod session_status;
 mod titlebar;
+mod viewer;
 mod workspace;
 
 use commands::CommandPicker;
@@ -125,6 +126,7 @@ use titlebar::{drag_region, TITLE_BAR_H};
 pub(crate) use titlebar::CUSTOM_CHROME;
 use workspace::{ConvScroll, DropHint, TileMotion, Tiling};
 use docs::{DocOp, DocTab};
+use viewer::Viewers;
 use files::{FileHit, FileIndex, FileMention};
 
 const GROUP_CHAT: u8 = 0;
@@ -209,6 +211,8 @@ enum ActiveTab {
     Browser(String),
     /// A markdown document (note, file or popped-out section).
     Doc(String),
+    /// A read-only code or text file (app/viewer.rs).
+    Viewer(String),
 }
 
 impl ActiveTab {
@@ -219,6 +223,7 @@ impl ActiveTab {
     /// - `<session_id>:term:<terminal_id>`
     /// - `<session_id>:browser:<browser_id>`
     /// - `<session_id>:doc:<doc_id>`
+    /// - `<session_id>:view:<viewer_id>`
     fn tab_id(&self, session_id: &str) -> String {
         let prefix = if session_id.is_empty() { "none" } else { session_id };
         match self {
@@ -227,6 +232,7 @@ impl ActiveTab {
             Self::Terminal(term_id) => format!("{}:term:{}", prefix, term_id),
             Self::Browser(browser_id) => format!("{}:browser:{}", prefix, browser_id),
             Self::Doc(doc_id) => format!("{}:doc:{}", prefix, doc_id),
+            Self::Viewer(view_id) => format!("{}:view:{}", prefix, view_id),
         }
     }
 }
@@ -619,6 +625,9 @@ enum MenuAction {
     RevealInFolder(PathBuf),
     /// Open a markdown file in a tab of its own (not tiled beside).
     OpenDocTab(PathBuf),
+    /// Open a code or text file in a viewer tab of its own, at its lines.
+    OpenViewerTab(PathBuf, Option<(u32, u32)>),
+    CloseViewer(String),
     ScrollToBottom,
     NewNote,
     OpenMarkdown,
@@ -903,6 +912,8 @@ pub struct TeaCodeApp {
     next_terminal_number: usize,
     /// Open markdown documents, across sessions.
     docs: Vec<DocTab>,
+    /// Open read-only file viewers, across sessions.
+    viewers: Viewers,
     next_doc: usize,
     /// The document with keyboard focus, as of this frame.
     focused_doc: Option<String>,
@@ -1290,6 +1301,7 @@ impl TeaCodeApp {
             running_codeblocks: HashMap::new(),
             next_terminal_number: 1,
             docs: Vec::new(),
+            viewers: Viewers::default(),
             next_doc: 0,
             focused_doc: None,
             pending_doc_focus: None,
@@ -1417,6 +1429,7 @@ impl TeaCodeApp {
                 last_turn_tick = Instant::now();
                 let updated = this.update(cx, |app, cx| {
                     app.tick_docs(cx);
+                    app.tick_viewers(cx);
                     if app.is_active_streaming() {
                         cx.notify();
                     }
@@ -1841,6 +1854,10 @@ impl TeaCodeApp {
                     }
                     Some(ActiveTab::Doc(id)) => {
                         self.close_doc(id, cx);
+                        true
+                    }
+                    Some(ActiveTab::Viewer(id)) => {
+                        self.close_viewer(id, cx);
                         true
                     }
                     _ => false,
@@ -4560,6 +4577,8 @@ impl TeaCodeApp {
             MenuAction::OpenDocTab(path) => {
                 self.open_doc_path(path, false, cx);
             }
+            MenuAction::OpenViewerTab(path, lines) => self.open_viewer(path, lines, false, cx),
+            MenuAction::CloseViewer(id) => self.close_viewer(id, cx),
             MenuAction::ScrollToBottom => self.chat_scroll.scroll_to_bottom(),
             MenuAction::NewNote => self.new_note(cx),
             MenuAction::OpenMarkdown => self.open_markdown_dialog(cx),
@@ -5508,6 +5527,16 @@ impl TeaCodeApp {
                     false
                 }
             }
+            "view" if parts.len() >= 3 => {
+                let id = parts[2].to_string();
+                if self.viewer(&id).is_some() {
+                    self.active_tab = Some(ActiveTab::Viewer(id));
+                    cx.notify();
+                    true
+                } else {
+                    false
+                }
+            }
             _ => false,
         }
     }
@@ -5603,6 +5632,10 @@ impl TeaCodeApp {
                     let at = e.path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "unsaved".into());
                     lines.push(format!("{} {} (doc) \"{}\" — {}", mark(&id), id, e.title(), at));
                 }
+                for v in self.session_viewers(&sid) {
+                    let id = ActiveTab::Viewer(v.id.clone()).tab_id(&sid);
+                    lines.push(format!("{} {} (file) \"{}\" — {}", mark(&id), id, v.display, v.full));
+                }
                 reply(true, Some(json!({ "output": lines.join("\n") })), None);
             }
             "focus" => {
@@ -5635,6 +5668,10 @@ impl TeaCodeApp {
                             }
                             "doc" if self.doc(parts[2]).is_some() => {
                                 self.close_doc(parts[2].to_string(), cx);
+                                reply(true, Some(json!({ "output": format!("Closed tab {tid}") })), None);
+                            }
+                            "view" if self.viewer(parts[2]).is_some() => {
+                                self.close_viewer(parts[2].to_string(), cx);
                                 reply(true, Some(json!({ "output": format!("Closed tab {tid}") })), None);
                             }
                             _ => reply(false, None, Some(format!("Cannot close tab {tid}"))),
@@ -9836,6 +9873,7 @@ impl TeaCodeApp {
         let present_tabs: Vec<String> = std::iter::once("chat".to_string())
             .chain(open_subagents.iter().map(|s| format!("sub:{}", s.id)))
             .chain(self.docs.iter().filter(|d| d.session_id == active_sid).map(|d| format!("doc:{}", d.id)))
+            .chain(self.session_viewers(&active_sid).map(|v| format!("view:{}", v.id)))
             .chain(session_terminals.iter().map(|t| format!("term:{}", t.id)))
             .chain(session_browsers.iter().map(|b| format!("br:{}", b.0)))
             .collect();
@@ -10023,6 +10061,7 @@ impl TeaCodeApp {
                         out
                     }))
                     .children(self.render_doc_tabs(&active_sid, &present_tabs, cx))
+                    .children(self.render_viewer_tabs(&active_sid, &present_tabs, cx))
                     .children(session_terminals.into_iter().flat_map(|t| {
                         let (tid, tid_close, tid_mid, tid_menu) =
                             (t.id.clone(), t.id.clone(), t.id.clone(), t.id.clone());
