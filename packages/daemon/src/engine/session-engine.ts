@@ -98,6 +98,7 @@ import {
 import { formatSize } from "../tools/file-tools.ts";
 import { bunScriptCommand } from "../runtime.ts";
 import { ShellManager } from "../tools/shell.ts";
+import { parseYieldArg } from "../tools/bash-tool-schema.ts";
 import { resolveFilePath } from "../tools/file-tools.ts";
 import { executeWebFetch, executeWebSearch } from "../tools/web-tools.ts";
 import { executeReadFile } from "../tools/file-tools.ts";
@@ -1058,7 +1059,8 @@ export class SessionEngine {
   async runBashFromMcp(opts: {
     sessionId: string;
     command: string;
-    yieldSeconds: number;
+    /** Missing: the default wait (see ShellManager.runShell). */
+    yieldSeconds?: number;
     background?: boolean;
     title: string;
     subagentId?: string;
@@ -1074,7 +1076,7 @@ export class SessionEngine {
     const res = await this.shells.runShell({
       sessionId: opts.sessionId,
       command: opts.command,
-      yieldSeconds: Number.isFinite(opts.yieldSeconds) ? opts.yieldSeconds : 10,
+      yieldSeconds: opts.yieldSeconds,
       background: opts.background === true,
       title: opts.title || "Run bash command",
       cwd: meta?.cwd,
@@ -3514,12 +3516,11 @@ export class SessionEngine {
             }
           } else if (call.name === "bash" || call.name === "shell") {
             const command = String(call.arguments.command ?? "");
-            const yieldSec = Number(call.arguments.yield ?? 10);
             const title = String(call.arguments.title ?? "Run bash command");
             const res = await this.shells.runShell({
               sessionId,
               command,
-              yieldSeconds: Number.isFinite(yieldSec) ? yieldSec : 10,
+              yieldSeconds: parseYieldArg(call.arguments.yield),
               background: call.arguments.background === true,
               title,
               cwd: freshMeta.cwd,

@@ -2,6 +2,7 @@ import type { AgentRole } from "@teacode/protocol";
 import type { SessionLogEntry } from "../storage/session-store.ts";
 import type { CanonicalMessage, ToolDefinition, ToolResultMedia } from "../models/types.ts";
 import { activeContext } from "./active-context.ts";
+import { BASH_TOOL_DESCRIPTION, BASH_TOOL_INPUT_SCHEMA } from "../tools/bash-tool-schema.ts";
 import { LICENSING_SYSTEM_PROMPT, RESEARCHER_SYSTEM_PROMPT, STATIC_SYSTEM_PROMPT } from "./system-prompt.ts";
 
 /**
@@ -41,34 +42,7 @@ export function buildLicensingToolDefinitions(): ToolDefinition[] {
  */
 export function buildToolDefinitions(): ToolDefinition[] {
   return [
-    {
-      name: "bash",
-      description:
-        "Run a bash command (or chained commands). The `teacode` (alias `tc`) CLI is on PATH; run `tc --help` for file/session tools.",
-      parameters: {
-        type: "object",
-        properties: {
-          command: {
-            type: "string",
-            description: "The bash command (or chained commands) to run.",
-          },
-          yield: {
-            type: "number",
-            description:
-              "Seconds to wait for it to finish; 0 waits until it does. If it is still running when they run out, it carries on in the background and the result says so.",
-          },
-          background: {
-            type: "boolean",
-            description: "true to start it in the background straight away; you'll be notified when it finishes.",
-          },
-          title: {
-            type: "string",
-            description: "Why? 2-12 words.",
-          },
-        },
-        required: ["command", "yield", "title"],
-      },
-    },
+    { name: "bash", description: BASH_TOOL_DESCRIPTION, parameters: BASH_TOOL_INPUT_SCHEMA },
   ];
 }
 

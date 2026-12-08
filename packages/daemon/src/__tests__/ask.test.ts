@@ -449,3 +449,84 @@ describe("tc ask: who may answer", () => {
     expect(elsewhere.events.some((e) => e.type === "ask.created")).toBe(false);
   });
 });
+
+describe("blocking tc commands keep their shell in the foreground", () => {
+  let prevFloor: string | undefined;
+  beforeEach(() => {
+    prevFloor = process.env.TEACODE_SHELL_YIELD_FLOOR;
+    process.env.TEACODE_SHELL_YIELD_FLOOR = "1";
+  });
+  afterEach(() => {
+    if (prevFloor === undefined) delete process.env.TEACODE_SHELL_YIELD_FLOOR;
+    else process.env.TEACODE_SHELL_YIELD_FLOOR = prevFloor;
+  });
+
+  test("an unanswered tc ask outlives any yield and returns the answer in the foreground", async () => {
+    engine = makeEngine(new ScriptedAdapter([]));
+    const url = startServer();
+    const o = await owner(url);
+    const session = await engine.createSession({ cwd: root });
+    const run = engine.shells.runShell({
+      sessionId: session.id,
+      command: "tc ask --file q.json",
+      yieldSeconds: 0.1,
+      title: "Ask",
+      cwd: root,
+    });
+    const created = await o.waitForEvent<Extract<DaemonEvent, { type: "ask.created" }>>((e) => e.type === "ask.created", 15_000);
+    // Well past the 1s floor (and a long-poll's hold grace) before the user answers.
+    await sleep(7_000);
+    await o.call("ask.answer", {
+      sessionId: session.id,
+      askId: created.ask.id,
+      answers: { [DB_Q]: ["SQLite"], [FEAT_Q]: ["Auth"] },
+    });
+    const res = await run;
+    expect(res.backgrounded).toBe(false);
+    expect(res.outputForAgent).toContain(`"${DB_Q}" = SQLite`);
+  });
+
+  test("tc wait blocks on a background shell and prints its result; no finished note follows", async () => {
+    engine = makeEngine(new ScriptedAdapter([]));
+    startServer();
+    const session = await engine.createSession({ cwd: root });
+    const bg = await engine.shells.runShell({
+      sessionId: session.id,
+      command: "echo started; sleep 4; echo built-ok",
+      yieldSeconds: 0.1,
+      title: "Build",
+      cwd: root,
+    });
+    expect(bg.backgrounded).toBe(true);
+    const waited = await engine.shells.runShell({
+      sessionId: session.id,
+      command: `tc wait ${bg.tool.id}`,
+      yieldSeconds: 0.1,
+      title: "Wait for the build",
+      cwd: root,
+    });
+    expect(waited.backgrounded).toBe(false);
+    expect(waited.outputForAgent).toContain("built-ok");
+    expect(waited.outputForAgent).toContain("[exit 0]");
+    await sleep(300);
+    const log = await store.readLog(session.id);
+    expect(log.some((e) => e.type === "note" && String((e as { note?: string }).note).includes('Background shell "Build"'))).toBe(false);
+
+    // Waiting again answers at once; a timeout says it is still running; an unknown id is refused.
+    const again = await engine.shells.runShell({ sessionId: session.id, command: `tc wait ${bg.tool.id}`, yieldSeconds: 0, title: "Again", cwd: root });
+    expect(again.outputForAgent).toContain("built-ok");
+    const slow = await engine.shells.runShell({ sessionId: session.id, command: "sleep 30", background: true, title: "Server", cwd: root });
+    const timedOut = await engine.shells.runShell({
+      sessionId: session.id,
+      command: `tc wait ${slow.tool.id} --timeout 1`,
+      yieldSeconds: 0,
+      title: "Peek",
+      cwd: root,
+    });
+    expect(timedOut.outputForAgent).toContain(`${slow.tool.id} is still running after 1s`);
+    const unknown = await engine.shells.runShell({ sessionId: session.id, command: "tc wait sh-nope1234", yieldSeconds: 0, title: "Unknown", cwd: root });
+    expect(unknown.tool.exitCode).toBe(1);
+    expect(unknown.outputForAgent).toContain("No shell sh-nope1234 in this session.");
+    engine.shells.killShell(session.id, slow.tool.id);
+  });
+});
