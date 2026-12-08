@@ -8,6 +8,7 @@ use crate::protocol::{
     AccessLevel, AuthorKind, ScheduleItemState, ScheduleState, ScheduleTrigger,
     ScheduledMessage, UserMessage,
 };
+use crate::localtime::{civil_of_wall, to_local_wall, wall_of_civil, wall_to_unix};
 use crate::util::{parse_rfc3339, unique_aliases};
 
 /// Payload of a `turnEnd` scheduled message being dragged to reorder.
@@ -193,8 +194,13 @@ pub(super) fn format_unix_rfc3339(unix_secs: i64) -> String {
     format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:00Z")
 }
 
+/// The same instant on the user's wall clock (the "At..." field and the chips read local time).
+fn civil_local(unix_secs: i64) -> (i64, u32, u32, u32, u32, u32) {
+    civil_of_wall(to_local_wall(unix_secs))
+}
+
 pub(super) fn format_unix_at_input(unix_secs: i64) -> String {
-    let (y, mo, d, h, mi, _) = civil_from_unix(unix_secs);
+    let (y, mo, d, h, mi, _) = civil_local(unix_secs);
     format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}")
 }
 
@@ -204,7 +210,8 @@ pub(super) fn default_at_input(now_secs: i64) -> String {
     format_unix_at_input(target)
 }
 
-/// Parses user input for the "At…" field (`YYYY-MM-DD HH:MM`, `HH:MM`, or RFC3339) into RFC3339 UTC.
+/// Parses user input for the "At…" field into RFC3339 UTC. `YYYY-MM-DD HH:MM` and `HH:MM` are the
+/// user's local time; an RFC3339 stamp names its own zone.
 pub(super) fn parse_at_input(raw: &str, now_secs: i64) -> Option<String> {
     let s = raw.trim();
     if s.is_empty() {
@@ -214,17 +221,20 @@ pub(super) fn parse_at_input(raw: &str, now_secs: i64) -> Option<String> {
         let ts = parse_rfc3339(s)?;
         return Some(format_unix_rfc3339(ts));
     }
-    // `HH:MM` -> today (or tomorrow if already passed) in UTC.
+    // `HH:MM` -> today (or tomorrow if already passed), local.
     if s.len() == 5 && s.as_bytes().get(2) == Some(&b':') {
         let h: u32 = s.get(0..2)?.parse().ok()?;
         let mi: u32 = s.get(3..5)?.parse().ok()?;
         if h > 23 || mi > 59 {
             return None;
         }
-        let (y, mo, d, _, _, _) = civil_from_unix(now_secs);
-        let iso = format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:00Z");
-        let ts = parse_rfc3339(&iso)?;
-        let ts = if ts <= now_secs { ts + 86_400 } else { ts };
+        let (y, mo, d, _, _, _) = civil_local(now_secs);
+        let wall = wall_of_civil(y, mo, d, h, mi);
+        let mut ts = wall_to_unix(wall);
+        if ts <= now_secs {
+            // Tomorrow's wall time (not +24h of instants, which a DST change would shift).
+            ts = wall_to_unix(wall + 86_400);
+        }
         return Some(format_unix_rfc3339(ts));
     }
     // `YYYY-MM-DD HH:MM`
@@ -248,8 +258,7 @@ pub(super) fn parse_at_input(raw: &str, now_secs: i64) -> Option<String> {
             {
                 return None;
             }
-            let iso = format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:00Z");
-            let ts = parse_rfc3339(&iso)?;
+            let ts = wall_to_unix(wall_of_civil(y, mo, d, h, mi));
             return Some(format_unix_rfc3339(ts));
         }
     }
@@ -279,7 +288,7 @@ pub(super) fn format_trigger_chip(
         ScheduleTrigger::At { at } => {
             let iso = fire_at.unwrap_or(at.as_str());
             if let Some(ts) = parse_rfc3339(iso) {
-                let (_, _, _, h, mi, wd) = civil_from_unix(ts);
+                let (_, _, _, h, mi, wd) = civil_local(ts);
                 const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
                 let day = DAYS[wd as usize];
                 format!("{day} {h:02}:{mi:02}")
@@ -725,9 +734,9 @@ impl TeaCodeApp {
             .as_ref()
             .and_then(|ls| ls.iter().find_map(|l| l.resets_at.as_deref()))?;
         let ts = parse_rfc3339(resets_at)?;
-        let (_, _, _, h, mi, wd) = civil_from_unix(ts);
+        let (_, _, _, h, mi, wd) = civil_local(ts);
         const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-        Some(format!("Resets {} {h:02}:{mi:02} UTC", DAYS[wd as usize]))
+        Some(format!("Resets {} {h:02}:{mi:02}", DAYS[wd as usize]))
     }
 
     pub(super) fn open_schedule_popover_for_draft(
@@ -1156,7 +1165,7 @@ impl TeaCodeApp {
                         div()
                             .text_size(px(10.5))
                             .text_color(colors::TEXT_MUTED())
-                            .child("UTC date and time (YYYY-MM-DD HH:MM or HH:MM)"),
+                            .child("Your local date and time (YYYY-MM-DD HH:MM or HH:MM)"),
                     )
                     .into_any_element(),
             ),
@@ -2070,7 +2079,42 @@ mod tests {
     }
 
     #[test]
+    fn schedule_times_are_local() {
+        use crate::localtime::test_offset::with;
+        let now = parse_rfc3339("2026-12-06T12:00:00Z").unwrap();
+        let at = ScheduleTrigger::At { at: "2026-12-08T22:30:00Z".into() };
+        // 22:30Z Tuesday is 00:30 Wednesday at UTC+2, and 17:30 Tuesday at UTC-5.
+        with(2 * 3600, || {
+            assert_eq!(format_trigger_chip(&at, None, now), "Wed 00:30");
+            assert_eq!(format_unix_at_input(parse_rfc3339("2026-12-08T22:30:00Z").unwrap()), "2026-12-09 00:30");
+            // Typed local times become UTC on the wire.
+            assert_eq!(parse_at_input("2026-12-09 00:30", now).as_deref(), Some("2026-12-08T22:30:00Z"));
+            // It is 14:00 local; 15:30 is later today, 09:00 is tomorrow.
+            assert_eq!(parse_at_input("15:30", now).as_deref(), Some("2026-12-06T13:30:00Z"));
+            assert_eq!(parse_at_input("09:00", now).as_deref(), Some("2026-12-07T07:00:00Z"));
+            // A stamp with its own zone ignores the local one.
+            assert_eq!(parse_at_input("2026-12-08T09:00:00Z", now).as_deref(), Some("2026-12-08T09:00:00Z"));
+        });
+        with(-5 * 3600, || {
+            assert_eq!(format_trigger_chip(&at, None, now), "Tue 17:30");
+            // 12:00Z is 07:00 local, so 06:00 has passed (tomorrow) and 08:15 is today.
+            assert_eq!(parse_at_input("06:00", now).as_deref(), Some("2026-12-07T11:00:00Z"));
+            assert_eq!(parse_at_input("08:15", now).as_deref(), Some("2026-12-06T13:15:00Z"));
+        });
+        // Local "today" can be a different calendar day than UTC's: 23:00Z is already tomorrow at UTC+2.
+        let late = parse_rfc3339("2026-12-06T23:00:00Z").unwrap();
+        with(2 * 3600, || {
+            assert_eq!(parse_at_input("08:00", late).as_deref(), Some("2026-12-07T06:00:00Z"));
+            assert_eq!(default_at_input(late), "2026-12-07 02:00");
+        });
+    }
+
+    #[test]
     fn formats_trigger_chips_and_parses_at_inputs() {
+        crate::localtime::test_offset::with(0, formats_trigger_chips_and_parses_at_inputs_utc);
+    }
+
+    fn formats_trigger_chips_and_parses_at_inputs_utc() {
         let now = parse_rfc3339("2026-12-06T12:00:00Z").unwrap();
         assert_eq!(
             format_trigger_chip(&ScheduleTrigger::TurnEnd, None, now),

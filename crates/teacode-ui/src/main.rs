@@ -12,6 +12,7 @@ mod doc;
 mod find;
 mod input;
 mod live_md;
+mod localtime;
 mod markdown;
 mod md_edit;
 mod mentions;

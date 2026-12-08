@@ -687,13 +687,10 @@ pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// Days since the Unix epoch for "today" in local-ish (UTC) time.
+/// Days since the Unix epoch for "today" on the user's calendar.
 pub fn today_days() -> i64 {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    secs.div_euclid(86_400)
+    let now = crate::localtime::now_unix();
+    crate::localtime::to_local_wall(now).div_euclid(86_400)
 }
 
 /// 0 = Monday.

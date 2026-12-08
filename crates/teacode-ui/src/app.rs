@@ -65,7 +65,7 @@ use crate::theme::{
     scale, sent_bubble_bg, sent_bubble_border, shimmer_text, sidebar_grain, tint, BackdropGrid, GridLight, PointerGlow, MONO_FONT,
 };
 use crate::util::{
-    clock_utc, complete_directories, cwd_folder_label, elapsed_secs_since_rfc3339, pending_folder_label,
+    clock_local, complete_directories, cwd_folder_label, elapsed_secs_since_rfc3339, pending_folder_label,
     ensure_trailing_sep, format_tokens, format_turn_subtext, is_existing_dir, normalize_cwd_key,
     parse_rfc3339, relative_time, search_picker_entries, strip_ansi, unique_aliases, CwdHistory,
     agent_group_key, base_provider, group_agent_entries, PickerEntry, PickerRowKind,
@@ -8461,7 +8461,7 @@ impl TeaCodeApp {
                                                 .child(icon(Icon::BellSlash, 11.0, colors::TEXT_MUTED())),
                                         )
                                     })
-                                    .child(clock_utc(&msg.timestamp))
+                                    .child(clock_local(&msg.timestamp))
                                     .when(msg.shows_delivery_ticks(), |d| d.child(self.delivery_ticks(msg, cx))),
                             ),
                     )

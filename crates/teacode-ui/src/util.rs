@@ -463,10 +463,18 @@ pub fn relative_from(secs: i64) -> String {
     }
 }
 
-/// Local wall-clock `HH:MM` is not available without a tz database, so
-/// message timestamps show UTC `HH:MM`.
-pub fn clock_utc(iso: &str) -> String {
-    iso.get(11..16).unwrap_or("").to_string()
+/// A message timestamp as the user's local wall-clock `HH:MM` (empty when it doesn't parse).
+pub fn clock_local(iso: &str) -> String {
+    match parse_rfc3339(iso) {
+        Some(t) => clock_of_wall(crate::localtime::to_local_wall(t)),
+        None => String::new(),
+    }
+}
+
+/// `HH:MM` of a wall time (local seconds encoded as if UTC).
+fn clock_of_wall(wall: i64) -> String {
+    let (_, _, _, h, m, _) = crate::localtime::civil_of_wall(wall);
+    format!("{h:02}:{m:02}")
 }
 
 /// Strips ANSI CSI/OSC escape sequences and carriage returns from terminal output.
@@ -1087,6 +1095,21 @@ mod tests {
         assert_eq!(relative_from(7200), "2h ago");
         assert_eq!(format_tokens(1_000_000), "1M");
         assert_eq!(format_tokens(200_000), "200K");
+    }
+
+    #[test]
+    fn clock_shows_the_local_wall_time() {
+        use crate::localtime::test_offset::with;
+        let iso = "2026-12-08T22:41:09.250Z";
+        with(0, || assert_eq!(clock_local(iso), "22:41"));
+        with(3600, || assert_eq!(clock_local(iso), "23:41")); // CET
+        with(2 * 3600, || assert_eq!(clock_local(iso), "00:41")); // next day, still just HH:MM
+        with(-5 * 3600, || assert_eq!(clock_local(iso), "17:41"));
+        with(5 * 3600 + 1800, || assert_eq!(clock_local(iso), "04:11")); // India: half-hour zone
+        // An explicit offset in the stamp names the same instant.
+        with(3600, || assert_eq!(clock_local("2026-12-08T23:41:09+01:00"), "23:41"));
+        with(0, || assert_eq!(clock_local("not a time"), ""));
+        with(0, || assert_eq!(clock_local(""), ""));
     }
 
     #[test]
