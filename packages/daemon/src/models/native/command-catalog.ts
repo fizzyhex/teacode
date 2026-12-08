@@ -60,6 +60,65 @@ export function boundCatalog(rows: Iterable<AgentCommand>): AgentCommand[] {
   return out;
 }
 
+/**
+ * Claude Code built-ins left out of teacode's `/` picker, even when Claude
+ * doesn't mark them hidden or terminal-only. Each either drives Claude's own
+ * terminal UI (settings screens, theme, vim mode, sign-in, IDE and
+ * status-line set-up, exit) or is something teacode does itself: /mcp,
+ * /compact, /model, /resume, /clear and /context have teacode's own
+ * versions, and /agents, /memory, /permissions and /hooks are editors that
+ * only open in a terminal. Skills and custom commands are kept: plugin
+ * skills (`plugin:skill`) never match, though a user's own command named
+ * like one of these is dropped with it (rare; rename it).
+ */
+export const CLAUDE_COMMAND_DENYLIST: ReadonlySet<string> = new Set([
+  // Claude's terminal UI and set-up
+  "add-dir",
+  "bashes",
+  "bug",
+  "color",
+  "config",
+  "doctor",
+  "exit",
+  "export",
+  "feedback",
+  "help",
+  "ide",
+  "install-github-app",
+  "keybindings",
+  "login",
+  "logout",
+  "migrate-installer",
+  "output-style",
+  "plugin",
+  "plugins",
+  "privacy-settings",
+  "quit",
+  "release-notes",
+  "rewind",
+  "settings",
+  "status",
+  "statusline",
+  "terminal-setup",
+  "theme",
+  "upgrade",
+  "vim",
+  // Editors that only open in a terminal
+  "agents",
+  "allowed-tools",
+  "hooks",
+  "memory",
+  "permissions",
+  // teacode's own
+  "clear",
+  "compact",
+  "context",
+  "continue",
+  "mcp",
+  "model",
+  "resume",
+]);
+
 /** Claude Code's command descriptors (`initialize.commands`, `commands_changed.commands`). */
 export function claudeCommands(raw: unknown): AgentCommand[] {
   if (!Array.isArray(raw)) return [];
@@ -77,7 +136,7 @@ export function claudeCommands(raw: unknown): AgentCommand[] {
     const row = normalizeCommand(r);
     if (row) rows.push(row);
   }
-  return boundCatalog(rows);
+  return boundCatalog(rows.filter((row) => !CLAUDE_COMMAND_DENYLIST.has(row.name.toLowerCase())));
 }
 
 /** ACP `available_commands_update.availableCommands` (`{name, description, input?: {hint}}`). */

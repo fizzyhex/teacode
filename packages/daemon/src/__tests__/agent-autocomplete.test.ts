@@ -10,6 +10,7 @@ import {
   ALWAYS_KEPT,
   AgentCommandCatalog,
   boundCatalog,
+  CLAUDE_COMMAND_DENYLIST,
   claudeCommands,
   leadingSlashCommand,
   MAX_CATALOG_BYTES,
@@ -54,6 +55,18 @@ describe("slash command catalog", () => {
       { name: "bare-name", description: "" },
     ]);
     expect(claudeCommands(undefined)).toEqual([]);
+  });
+
+  test("Claude built-ins teacode has no use for, or does itself, are left out; skills and custom commands stay", () => {
+    const names = claudeCommands([
+      ...["clear", "Config", "/theme", "vim", "login", "doctor", "terminal-setup", "statusline", "resume"],
+      ...["memory", "permissions", "hooks", "agents", "model", "mcp", "compact", "exit", "quit"],
+      ...["review", "init", "my-command", "frontend:design", "mcp:tool"],
+    ]).map((c) => c.name);
+    expect(names).toEqual(["review", "init", "my-command", "frontend:design", "mcp:tool"]);
+    for (const name of ["mcp", "compact", "clear", "model", "resume"]) expect(CLAUDE_COMMAND_DENYLIST.has(name)).toBe(true);
+    // Only Claude's catalog: ACP agents' own /model and the like are theirs.
+    expect(acpCommands([{ name: "model", description: "x" }]).map((c) => c.name)).toEqual(["model"]);
   });
 
   test("ACP available_commands_update rows carry the input hint", () => {
