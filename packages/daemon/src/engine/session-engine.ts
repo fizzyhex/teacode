@@ -90,6 +90,7 @@ import {
   sectionPinnedNote,
   sectionUnpinnedNote,
   shellCompletedNote,
+  stepLimitNote,
   tabHelpNote,
   thinkingOnlyNote,
   userCheckboxToggledNote,
@@ -119,6 +120,7 @@ import { deviceNoteBody, type DeviceDirectory } from "../mesh/device-notes.ts";
 import { devicesInContext } from "../context/active-context.ts";
 import { getProviderSpec } from "../providers/catalog.ts";
 import { AskService, askReadyNote, claudeAnswers } from "./asks.ts";
+import { maxTurnSteps, stepLimitMarker } from "./turn-steps.ts";
 import { parseAskQuestions, type AskInfo } from "@teacode/protocol";
 import type { VendorQuestion } from "../models/native/permissions.ts";
 
@@ -205,8 +207,6 @@ const NO_EXECUTOR: Record<ClientCapability, string> = {
   browser: "Open teacode on your desktop to use the browser.",
   tabs: "Open teacode on your desktop to use tabs.",
 };
-
-const MAX_TOOL_ITERATIONS = 16;
 
 /**
  * Whether a file path an agent's `tc` call sent is absolute (or `~`-based).
@@ -3126,9 +3126,19 @@ export class SessionEngine {
     /** A reply that was only thinking got its one re-prompt this turn (see thinkingOnlyNote). */
     let thinkingOnlyNudged = false;
 
+    // Step backstop (see turn-steps.ts): at the limit the model gets one last
+    // call, told to stop and report, instead of the turn ending in silence.
+    const maxSteps = maxTurnSteps();
+    let stepLimitHit = false;
+    let lastStepRanTools = false;
+
     try {
-      for (let iter = 0; iter < MAX_TOOL_ITERATIONS; iter++) {
+      for (let iter = 0; ; iter++) {
         if (abortController.signal.aborted) break;
+        if (iter >= maxSteps) {
+          stepLimitHit = true;
+          await this.injectNote(sessionId, stepLimitNote(maxSteps), opts.subagentId);
+        }
 
         // Unread messages join the turn here, before the log is read for this
         // step. Ones sent without follow-up only at its start, never mid-turn.
@@ -3461,9 +3471,32 @@ export class SessionEngine {
           }
         }
 
+        // The last call at the step limit: nothing more runs. Its calls are
+        // answered as not run, and with no reply of its own the user is told.
+        if (stepLimitHit) {
+          for (const call of completedToolCalls) {
+            await this.store.appendLog(
+              sessionId,
+              { type: "tool_result", toolCallId: call.id, toolName: call.name, content: "Not run: the turn reached its step limit.", isError: true },
+              opts.subagentId,
+            );
+          }
+          if (!turnError && !abortController.signal.aborted && (completedToolCalls.length > 0 || !assistantText.trim())) {
+            const marker = stepLimitMarker(maxSteps);
+            const section = await this.store.writeSection(sessionId, marker, {
+              author: sectionAuthorOf(resolved),
+              subagentId: opts.subagentId,
+            });
+            this.emit({ type: "section.updated", sessionId, section });
+            finalSummaryText = marker;
+          }
+          break;
+        }
+
         // Thinking with nothing said and no tool called would end the turn
-        // with an empty reply (some models stop right after their reasoning):
-        // ask once more, in a hidden note; a second time, the turn ends. Only
+        // with an empty reply (some models stop right after their reasoning),
+        // as would saying nothing at all right after a tool result: ask once
+        // more, in a hidden note; a second time, the turn ends. Only
         // teacode's own loop: vendor agents run their own.
         if (
           !thinkingOnlyNudged &&
@@ -3472,7 +3505,7 @@ export class SessionEngine {
           !turnError &&
           !abortController.signal.aborted &&
           !assistantText.trim() &&
-          assistantThinking.trim()
+          (assistantThinking.trim() || lastStepRanTools)
         ) {
           thinkingOnlyNudged = true;
           await this.injectNote(sessionId, thinkingOnlyNote(), opts.subagentId);
@@ -3610,6 +3643,7 @@ export class SessionEngine {
             );
           }
         }
+        lastStepRanTools = true;
       }
     } catch (err: unknown) {
       turnError = err instanceof Error ? err.message : String(err);

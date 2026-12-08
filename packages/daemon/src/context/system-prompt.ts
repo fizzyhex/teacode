@@ -176,6 +176,17 @@ export function thinkingOnlyNote(): string {
   return formatNote("Continue: call a tool or reply to the user.");
 }
 
+/**
+ * The turn hit its step backstop (see engine/turn-steps.ts) with the model still
+ * wanting to work: its one last call, to tell the user where it got to.
+ */
+export function stepLimitNote(steps: number): string {
+  return formatNote(
+    `This turn has reached its limit of ${steps} steps, so it must stop now and no more tools will run. ` +
+      "Reply to the user: say briefly what you got done, what is left, and that they can send a message to continue.",
+  );
+}
+
 /** Bash exited, but what it started with `&` still runs (as `shellId`, in the background). */
 export function shellLeftRunningNote(shellId: string): string {
   return formatNote(
