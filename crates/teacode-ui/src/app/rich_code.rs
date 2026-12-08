@@ -7,11 +7,17 @@
 //! Diagrams render to SVG in the background (crate::mermaid), cached by their
 //! source, and fall back to their source as a code block when they can't be drawn.
 
+use std::cell::Cell;
 use std::collections::HashSet;
+use std::time::Duration;
 
-use gpui::{HighlightStyle, Hsla, StyledText};
+use gpui::{HighlightStyle, Hsla, PinchEvent, StyledText};
 
 use super::*;
+use crate::diagram_zoom::{
+    can_pan, clamp_view, layout_for, pan_by, percent, raster_target, step_zoom, toggle_zoom, wheel_factor, zoom_about, Layout, View,
+    FIT, MAX_ZOOM, MIN_ZOOM,
+};
 use crate::highlight::{canonical_lang, is_ready, sniff_output_lang, HighlightSpan};
 use crate::mermaid::{render_mermaid_svg, MermaidError};
 use crate::svg_anim::rasterize_svg_at;
@@ -20,12 +26,26 @@ use crate::svg_anim::rasterize_svg_at;
 const SYNC_HIGHLIGHT_BYTES: usize = 8 * 1024;
 /// Longest side of a rasterised diagram, in device pixels.
 const MAX_DIAGRAM_PX: f32 = 4096.0;
+/// How long a zoom holds still before the diagram is drawn again, sharper.
+const SHARP_DEBOUNCE: Duration = Duration::from_millis(160);
+/// The frame's width until it has been measured (a first frame's guess).
+const DEFAULT_FRAME_WIDTH: f32 = 640.0;
+
+/// A zoom change: by a factor, a step, back to fit, or the double-click toggle.
+#[derive(Clone, Copy)]
+enum ZoomTo {
+    Factor(f32),
+    Step(i32),
+    Fit,
+    Toggle,
+}
 
 type Highlighted = Rc<(String, Vec<(Range<usize>, SpanStyle)>)>;
 
 pub(super) enum DiagramEntry {
     Loading,
-    Ready { image: Arc<RenderImage>, width: f32, height: f32 },
+    /// `svg` is kept to draw it again, sharper, when it is zoomed in past `base_px` (the longest side of `image`).
+    Ready { image: Arc<RenderImage>, width: f32, height: f32, svg: Arc<String>, base_px: u32 },
     Failed(MermaidError),
 }
 
@@ -37,6 +57,18 @@ pub(super) struct CodeRender {
     diagrams: RefCell<HashMap<u64, DiagramEntry>>,
     /// Diagrams (by block key) showing their source instead.
     showing_source: HashSet<String>,
+    /// Diagrams (by block key) zoomed or panned; the rest are at fit.
+    views: HashMap<String, View>,
+    /// Each diagram frame's bounds as last painted, by block key.
+    frames: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    /// The width of the frame painted last: the guess for one not yet measured.
+    last_frame_width: Rc<Cell<f32>>,
+    /// A pan under way: the block and where the pointer was last.
+    drag: Option<(String, Point<Pixels>)>,
+    /// A diagram (by cache key) drawn again for its zoom: the longest side, and the bitmap.
+    sharp: RefCell<HashMap<u64, (u32, Arc<RenderImage>)>>,
+    /// The size each diagram is waiting to be drawn at, so only the last request of a zoom goes ahead.
+    sharp_wanted: RefCell<HashMap<u64, u32>>,
 }
 
 fn hash_of(parts: &[&str]) -> u64 {
@@ -187,7 +219,9 @@ impl TeaCodeApp {
         let state = {
             let diagrams = self.code_render.diagrams.borrow();
             match diagrams.get(&cache_key) {
-                Some(DiagramEntry::Ready { image, width, height }) => Some(Ok((image.clone(), *width, *height))),
+                Some(DiagramEntry::Ready { image, width, height, svg, base_px }) => {
+                    Some(Ok((image.clone(), *width, *height, svg.clone(), *base_px)))
+                }
                 Some(DiagramEntry::Failed(e)) => Some(Err(e.clone())),
                 Some(DiagramEntry::Loading) => None,
                 None => {
@@ -205,10 +239,11 @@ impl TeaCodeApp {
                                 let Some((w, h)) = svg_size(&svg) else {
                                     return DiagramEntry::Failed(MermaidError::Invalid("no size".into()));
                                 };
-                                // Twice the natural size (crisp on HiDPI), within a sane cap.
+                                // Twice the natural size (crisp on HiDPI), within a sane cap. Zooming in
+                                // past that draws it again, larger (see `render_diagram_frame`).
                                 let target = (w.max(h) * 2.0).min(MAX_DIAGRAM_PX).max(1.0) as u32;
                                 match rasterize_svg_at(svg.as_bytes(), target) {
-                                    Some(image) => DiagramEntry::Ready { image, width: w, height: h },
+                                    Some(image) => DiagramEntry::Ready { image, width: w, height: h, svg: Arc::new(svg), base_px: target },
                                     None => DiagramEntry::Failed(MermaidError::Invalid("rasterise failed".into())),
                                 }
                             })
@@ -228,7 +263,7 @@ impl TeaCodeApp {
             }
         };
 
-        let (image, width, height) = match state {
+        let (image, width, height, svg, base_px) = match state {
             Some(Ok(ready)) => ready,
             Some(Err(err)) => {
                 // Can't draw it: the source as a code block, and a quiet word why.
@@ -273,6 +308,8 @@ impl TeaCodeApp {
         let showing_source = self.code_render.showing_source.contains(&key);
         let key_diag = key.clone();
         let key_src = key.clone();
+        let layout = self.mermaid_layout(&key, width, height);
+        let view = clamp_view(self.mermaid_view(&key), &layout);
         let seg = |id: String, label: &'static str, active: bool, to_source: bool, k: String| {
             div()
                 .id(SharedString::from(id))
@@ -315,6 +352,7 @@ impl TeaCodeApp {
             .gap(px(2.0))
             .child(seg(format!("mmd-diag-{key}"), "Diagram", !showing_source, false, key_diag))
             .child(seg(format!("mmd-src-btn-{key}"), "Source", showing_source, true, key_src));
+        let zoom_controls = (!showing_source).then(|| self.render_zoom_controls(&key, layout, view, cx));
         let code_for_copy = code.to_string();
         let header = div()
             .w_full()
@@ -328,13 +366,19 @@ impl TeaCodeApp {
             .border_color(colors::BORDER_SUBTLE())
             .child(div().font_family(MONO_FONT).text_size(px(10.5)).text_color(colors::TEXT_MUTED()).child("mermaid"))
             .child(
-                div().flex().items_center().gap(px(6.0)).child(toggle).child(
-                    icon_button(SharedString::from(format!("mmd-copy-{key}")), Icon::Copy, 13.0)
-                        .tooltip(tooltip("Copy source", None))
-                        .on_click(cx.listener(move |this, _ev, _w, cx| {
-                            this.copy_with_toast(code_for_copy.clone(), "diagram source", cx);
-                        })),
-                ),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .children(zoom_controls)
+                    .child(toggle)
+                    .child(
+                        icon_button(SharedString::from(format!("mmd-copy-{key}")), Icon::Copy, 13.0)
+                            .tooltip(tooltip("Copy source", None))
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                this.copy_with_toast(code_for_copy.clone(), "diagram source", cx);
+                            })),
+                    ),
             );
         let body: AnyElement = if showing_source {
             let st = SelectableText::new(&self.selection, key.clone(), group, code.replace('\r', ""));
@@ -352,20 +396,7 @@ impl TeaCodeApp {
                 .child(div().flex().child(div().flex_none().child(st)))
                 .into_any_element()
         } else {
-            // Natural size, shrunk to the chat's width (never stretched).
-            div()
-                .w_full()
-                .p(px(14.0))
-                .flex()
-                .justify_center()
-                .child(
-                    img(image)
-                        .w(px(width))
-                        .max_w_full()
-                        .aspect_ratio(width / height)
-                        .object_fit(ObjectFit::Contain),
-                )
-                .into_any_element()
+            self.render_diagram_frame(&key, cache_key, image, svg, base_px, (width, height), layout, view, cx)
         };
         div()
             .relative()
@@ -379,6 +410,266 @@ impl TeaCodeApp {
             .child(rim_light(0.05))
             .child(header)
             .child(body)
+            .into_any_element()
+    }
+
+    /// The zoom view of block `key` (fit until it is changed; kept for the session, in memory only).
+    fn mermaid_view(&self, key: &str) -> View {
+        self.code_render.views.get(key).copied().unwrap_or(FIT)
+    }
+
+    /// Where block `key`'s diagram sits in its frame at fit. Before the frame has been
+    /// measured, the last frame's width stands in (the chat column is one width).
+    fn mermaid_layout(&self, key: &str, width: f32, height: f32) -> Layout {
+        let measured = self.code_render.frames.borrow().get(key).map(|b| f32::from(b.size.width));
+        let last = self.code_render.last_frame_width.get();
+        let frame_width = measured.unwrap_or(if last > 0.0 { last } else { DEFAULT_FRAME_WIDTH });
+        layout_for(width, height, frame_width)
+    }
+
+    fn set_mermaid_view(&mut self, key: &str, view: View) {
+        if view.is_fit() {
+            self.code_render.views.remove(key);
+        } else {
+            if self.code_render.views.len() > 300 && !self.code_render.views.contains_key(key) {
+                self.code_render.views.clear();
+            }
+            self.code_render.views.insert(key.to_string(), view);
+        }
+    }
+
+    /// Changes block `key`'s zoom, about `at` (a window position) when given, else its centre.
+    fn zoom_mermaid(&mut self, key: &str, layout: Layout, to: ZoomTo, at: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        let view = clamp_view(self.mermaid_view(key), &layout);
+        let (px, py) = at
+            .and_then(|p| {
+                let b = *self.code_render.frames.borrow().get(key)?;
+                let centre = b.center();
+                Some((f32::from(p.x - centre.x), f32::from(p.y - centre.y)))
+            })
+            .unwrap_or((0.0, 0.0));
+        let next = match to {
+            ZoomTo::Factor(f) => zoom_about(view, view.zoom * f, px, py, &layout),
+            ZoomTo::Step(dir) => zoom_about(view, step_zoom(view.zoom, dir), px, py, &layout),
+            ZoomTo::Fit => FIT,
+            ZoomTo::Toggle => toggle_zoom(view, px, py, &layout),
+        };
+        if next != view {
+            self.set_mermaid_view(key, next);
+            cx.notify();
+        }
+    }
+
+    /// Zoom out, the level (click to reset to fit), zoom in, fit: quiet, beside the Source/Diagram toggle.
+    fn render_zoom_controls(&self, key: &str, layout: Layout, view: View, cx: &mut Context<Self>) -> AnyElement {
+        let at_min = view.zoom <= MIN_ZOOM + 1e-4;
+        let at_max = view.zoom >= MAX_ZOOM - 1e-4;
+        let button = |name: &str, which: Icon, tip: &'static str, disabled: bool, to: ZoomTo| {
+            let k = key.to_string();
+            let b = icon_button(SharedString::from(format!("mmd-{name}-{key}")), which, 13.0).tooltip(tooltip(tip, None));
+            if disabled {
+                b.opacity(0.35).cursor_default()
+            } else {
+                b.on_click(cx.listener(move |this, _ev, _w, cx| this.zoom_mermaid(&k, layout, to, None, cx)))
+            }
+        };
+        let out = button("zout", Icon::Minus, "Zoom out", at_min, ZoomTo::Step(-1));
+        let zin = button("zin", Icon::Plus, "Zoom in", at_max, ZoomTo::Step(1));
+        let fit = button("zfit", Icon::ArrowsInSimple, "Fit", view.is_fit(), ZoomTo::Fit);
+        let k = key.to_string();
+        let readout = div()
+            .id(SharedString::from(format!("mmd-zread-{key}")))
+            .min_w(px(38.0))
+            .h(px(24.0))
+            .rounded(px(5.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .font_family(MONO_FONT)
+            .text_size(px(10.5))
+            .text_color(colors::TEXT_MUTED())
+            .cursor_pointer()
+            .hover(|s| s.bg(colors::BG_HOVER()).text_color(colors::TEXT_PRIMARY()))
+            .tooltip(tooltip("Reset to fit", None))
+            .child(format!("{}%", percent(view.zoom)))
+            .on_click(cx.listener(move |this, _ev, _w, cx| this.zoom_mermaid(&k, layout, ZoomTo::Fit, None, cx)));
+        div().flex().items_center().child(out).child(readout).child(zin).child(fit).into_any_element()
+    }
+
+    /// The diagram in its frame: clipped, zoomed with Ctrl+scroll (or a trackpad pinch) about the
+    /// cursor, panned by dragging, double-click for 200% and back. Plain scroll goes to the chat.
+    /// The picture is the SVG drawn again at the zoom (debounced), not a stretched bitmap.
+    #[allow(clippy::too_many_arguments)]
+    fn render_diagram_frame(
+        &self,
+        key: &str,
+        cache_key: u64,
+        image: Arc<RenderImage>,
+        svg: Arc<String>,
+        base_px: u32,
+        (width, height): (f32, f32),
+        layout: Layout,
+        view: View,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (shown_w, shown_h) = (layout.width * view.zoom, layout.height * view.zoom);
+        let left = layout.frame_width / 2.0 - shown_w / 2.0 + view.x;
+        let top = layout.frame_height / 2.0 - shown_h / 2.0 + view.y;
+
+        // Sharp at this zoom: the bitmap it has if it is big enough, else the SVG drawn again.
+        let needed = shown_w.max(shown_h) * 2.0;
+        let aspect = width.max(height) / width.min(height).max(1.0);
+        let sharp = self.code_render.sharp.borrow().get(&cache_key).cloned();
+        let have_px = sharp.as_ref().map_or(base_px, |(px, _)| (*px).max(base_px));
+        match raster_target(needed, have_px, aspect) {
+            Some(want) => {
+                if self.code_render.sharp_wanted.borrow_mut().insert(cache_key, want) != Some(want) {
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(SHARP_DEBOUNCE).await;
+                        let current = this.update(cx, |app, _| app.code_render.sharp_wanted.borrow().get(&cache_key) == Some(&want));
+                        if !matches!(current, Ok(true)) {
+                            return;
+                        }
+                        let drawn = cx.background_executor().spawn(async move { rasterize_svg_at(svg.as_bytes(), want) }).await;
+                        let _ = this.update(cx, |app, cx| {
+                            if let Some(image) = drawn {
+                                let mut sharp = app.code_render.sharp.borrow_mut();
+                                if sharp.len() > 8 {
+                                    sharp.clear();
+                                }
+                                if sharp.get(&cache_key).map_or(true, |(px, _)| *px < want) {
+                                    sharp.insert(cache_key, (want, image));
+                                }
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            }
+            None if needed <= base_px as f32 => {
+                // Back to a size the first drawing covers: let the big one go.
+                if sharp.is_some() {
+                    self.code_render.sharp.borrow_mut().remove(&cache_key);
+                }
+                self.code_render.sharp_wanted.borrow_mut().remove(&cache_key);
+            }
+            None => {}
+        }
+        let picture = match sharp {
+            Some((px, big)) if px > base_px => big,
+            _ => image,
+        };
+
+        let measure = {
+            let frames = self.code_render.frames.clone();
+            let last_width = self.code_render.last_frame_width.clone();
+            let k = key.to_string();
+            let entity = cx.entity_id();
+            canvas(
+                move |bounds, window, cx| {
+                    let mut frames = frames.borrow_mut();
+                    if frames.len() > 256 {
+                        frames.clear();
+                    }
+                    let grew = frames.get(&k).map_or(true, |old| (f32::from(old.size.width) - f32::from(bounds.size.width)).abs() > 0.5);
+                    frames.insert(k.clone(), bounds);
+                    last_width.set(f32::from(bounds.size.width));
+                    if grew {
+                        // The layout above used the width from before: go round again with this one.
+                        window.defer(cx, move |_, cx| cx.notify(entity));
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0()
+        };
+
+        let panning = self.code_render.drag.as_ref().is_some_and(|(k, _)| k == key);
+        let pannable = can_pan(view, &layout);
+        let (k_scroll, k_pinch, k_down, k_move, k_up, k_out) = (key.to_string(), key.to_string(), key.to_string(), key.to_string(), key.to_string(), key.to_string());
+        div()
+            .id(SharedString::from(format!("mmd-frame-{key}")))
+            .relative()
+            .w_full()
+            .h(px(layout.frame_height))
+            .overflow_hidden()
+            .when(pannable && panning, |d| d.cursor_grabbing())
+            .when(pannable && !panning, |d| d.cursor_grab())
+            .child(measure)
+            .child(
+                div()
+                    .absolute()
+                    .left(px(left))
+                    .top(px(top))
+                    .w(px(shown_w))
+                    .h(px(shown_h))
+                    .child(img(picture).size_full().object_fit(ObjectFit::Fill)),
+            )
+            .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _w, cx| {
+                if !ev.modifiers.control {
+                    return; // plain scroll is the chat's
+                }
+                // One wheel notch is three lines; as the browser's deltaY, down is positive.
+                let up = match ev.delta {
+                    ScrollDelta::Lines(p) => p.y * (100.0 / 3.0),
+                    ScrollDelta::Pixels(p) => f32::from(p.y),
+                };
+                this.zoom_mermaid(&k_scroll, layout, ZoomTo::Factor(wheel_factor(-up)), Some(ev.position), cx);
+                cx.stop_propagation();
+            }))
+            .on_pinch(cx.listener(move |this, ev: &PinchEvent, _w, cx| {
+                this.zoom_mermaid(&k_pinch, layout, ZoomTo::Factor((1.0 + ev.delta).max(0.1)), Some(ev.position), cx);
+                cx.stop_propagation();
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                    if ev.click_count >= 2 {
+                        this.code_render.drag = None;
+                        this.zoom_mermaid(&k_down, layout, ZoomTo::Toggle, Some(ev.position), cx);
+                    } else {
+                        this.code_render.drag = Some((k_down.clone(), ev.position));
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _w, cx| {
+                let Some((k, last)) = this.code_render.drag.clone() else { return };
+                if k != k_move {
+                    return;
+                }
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    this.code_render.drag = None;
+                    cx.notify();
+                    return;
+                }
+                this.code_render.drag = Some((k, ev.position));
+                let view = clamp_view(this.mermaid_view(&k_move), &layout);
+                let next = pan_by(view, f32::from(ev.position.x - last.x), f32::from(ev.position.y - last.y), &layout);
+                if next != view {
+                    this.set_mermaid_view(&k_move, next);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _ev: &MouseUpEvent, _w, cx| {
+                    if this.code_render.drag.as_ref().is_some_and(|(k, _)| *k == k_up) {
+                        this.code_render.drag = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(move |this, _ev: &MouseUpEvent, _w, cx| {
+                    if this.code_render.drag.as_ref().is_some_and(|(k, _)| *k == k_out) {
+                        this.code_render.drag = None;
+                        cx.notify();
+                    }
+                }),
+            )
             .into_any_element()
     }
 }
