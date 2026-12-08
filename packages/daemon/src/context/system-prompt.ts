@@ -406,19 +406,23 @@ Control native interactive Browser tabs (all subcommands accept \`-t|--tab <tab_
       Create a new Browser tab and print its Tab ID.
   page [url] [--back] [--forward] [--reload] [-t <tab_id>]
       Navigate to a URL (or history action) and wait for load. Returns title, URL, viewport size, and error count.
-  exec [code] [-t <tab_id>]
-      Execute JavaScript on the page (reads stdin if code omitted). Captures both the return value (supports async/Promise) and any console output directly in the tool result.
-  move <x> <y> [-t <tab_id>] | move --selector <css> [-t <tab_id>]
-      Move the agent's independent on-screen cursor to a viewport point or element center.
+  snapshot [--selector <css>] [-t <tab_id>]
+      Outline the page as text (roles, names, values, states), each element with a ref such as [e12] for input and move. Refs last until the page navigates.
+  exec [code] [--timeout <s>] [-t <tab_id>]
+      Run JavaScript in the page (stdin if code omitted); prints console output and the return value (Promises are awaited). Stopped after 10 s (--timeout up to 60). Use it for quick reads and single actions; for a sequence of moves call input once per step. \`exec --stop\` stops timers an earlier exec left running.
+  move <x> <y> | move --ref <eN> | move --selector <css> [-t <tab_id>]
+      Move the agent's cursor (a real mouse move) to a viewport point or an element's center.
   input [options] [-t <tab_id>]
-      Send clicks/keys/scrolls or a batched stdin sequence (one action per line: \`move x y\`, \`click [x y] [left|right|middle] [hold_ms]\`, \`down [x y] [button]\`, \`up [x y] [button]\`, \`type <text>\`, \`key <key>\`, \`scroll dx dy\`, \`wait <ms>\`).
-      Flags: --click [x,y] --down [x,y] --up [x,y] --hold <ms> --button <left|right|middle> --type <text> --key <key> --scroll <dx,dy> --wait <ms>
+      Send clicks/keys/scrolls or a batched stdin sequence (one action per line: \`move x y\`, \`click [x y|eN] [left|right|middle] [hold_ms]\`, \`down [x y|eN] [button]\`, \`up [x y|eN] [button]\`, \`type <text>\`, \`key <key>\`, \`scroll dx dy\`, \`wait <ms>\`).
+      Flags: --click [x,y|eN] --down [x,y|eN] --up [x,y|eN] --hold <ms> --button <left|right|middle> --type <text> --key <key> --scroll <dx,dy> --wait <ms>
+      Keys go to the focused element. Focus that a cross-origin iframe took by itself (not by your click) is moved back to the page first.
   capture [--video] [--duration <sec>] [--fps <n>] [--grid] [--out <path>] [-t <tab_id>]
       Capture a PNG screenshot (or video with --video/--duration). Captures are auto-attached to your context.
   resize <width> <height> [-t <tab_id>] | resize --reset [-t <tab_id>]
       Set a fixed viewport size for responsive testing and deterministic coordinates, or --reset to fit the window.
   logs [--errors] [--clear] [-t <tab_id>]
       Show captured console logs, uncaught errors, and failed network requests (>=400).
+After move and input, a line reports where focus is, whether the page changed, and any new URL.
 Tabs are listed with \`tc tab list\`.`;
 
 export const TAB_HELP = `Usage: tc tab <list|focus|close|open> [tab_id|path]

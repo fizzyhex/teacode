@@ -4438,7 +4438,7 @@ export class SessionEngine {
     sessionId: string;
     subagentId?: string;
     parentToolId?: string;
-    action: "new" | "page" | "exec" | "move" | "input" | "capture" | "resize" | "logs";
+    action: "new" | "page" | "exec" | "move" | "input" | "capture" | "resize" | "logs" | "snapshot";
     tabId?: string;
     params?: Record<string, unknown>;
   }): Promise<{ ok: boolean; output: string; result?: unknown; isError?: boolean }> {
@@ -4457,6 +4457,11 @@ export class SessionEngine {
 
     const params: Record<string, unknown> = { ...(opts.params ?? {}) };
     let timeoutMs = 30_000;
+
+    // The desktop stops an exec script at its own deadline and says so; wait past that.
+    if (opts.action === "exec" && typeof params.timeoutMs === "number" && params.timeoutMs > 0) {
+      timeoutMs = Math.max(timeoutMs, Math.ceil(params.timeoutMs) + 15_000);
+    }
 
     if (opts.action === "capture") {
       const tmpDir = getSessionTmpDir(this.store.paths, opts.sessionId, opts.subagentId);

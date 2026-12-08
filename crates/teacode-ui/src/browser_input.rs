@@ -412,7 +412,7 @@ fn overlay_expression(x: f64, y: f64, pressed: Option<bool>, ripple: bool) -> St
 }
 
 #[cfg(target_os = "windows")]
-pub use windows_impl::{move_pointer, run_steps};
+pub use windows_impl::{cdp, cdp_within, move_pointer, run_steps};
 
 #[cfg(target_os = "windows")]
 mod windows_impl {
@@ -430,6 +430,19 @@ mod windows_impl {
         params: &Value,
         cx: &gpui::AsyncApp,
     ) -> Result<Value, String> {
+        cdp_within(webview, method, params, CDP_TIMEOUT, cx)
+            .await?
+            .ok_or_else(|| format!("{method} timed out"))
+    }
+
+    /// `cdp`, waiting at most `timeout`: `Ok(None)` when no answer came by then.
+    pub async fn cdp_within(
+        webview: &wry::WebView,
+        method: &str,
+        params: &Value,
+        timeout: Duration,
+        cx: &gpui::AsyncApp,
+    ) -> Result<Option<Value>, String> {
         use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
         use windows::core::{HSTRING, PCWSTR};
         use wry::WebViewExtWindows as _;
@@ -456,11 +469,11 @@ mod windows_impl {
                 .CallDevToolsProtocolMethod(PCWSTR(method_w.as_ptr()), PCWSTR(params_w.as_ptr()), &handler)
         }
         .map_err(|e| format!("{method} failed: {e}"))?;
-        let timeout = cx.background_executor().timer(CDP_TIMEOUT);
+        let timeout = cx.background_executor().timer(timeout);
         match futures_util::future::select(rx, Box::pin(timeout)).await {
-            futures_util::future::Either::Left((Ok(res), _)) => res.map_err(|e| format!("{method} failed: {e}")),
+            futures_util::future::Either::Left((Ok(res), _)) => res.map(Some).map_err(|e| format!("{method} failed: {e}")),
             futures_util::future::Either::Left((Err(_), _)) => Err(format!("{method} got no answer")),
-            futures_util::future::Either::Right(_) => Err(format!("{method} timed out")),
+            futures_util::future::Either::Right(_) => Ok(None),
         }
     }
 

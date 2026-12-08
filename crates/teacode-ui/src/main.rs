@@ -4,6 +4,7 @@
 mod app;
 mod automation;
 mod browser;
+mod browser_agent;
 mod browser_blocking;
 mod browser_input;
 mod frame_stats;

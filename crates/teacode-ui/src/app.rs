@@ -5202,6 +5202,9 @@ impl TeaCodeApp {
                     }
                     let code = cmd.params.get("code").and_then(|v| v.as_str()).unwrap_or("");
                     self.browsers[idx].agent_active = true;
+                    if self.native_browser_exec(idx, &cmd.request_id, &cmd.params, cx) {
+                        continue;
+                    }
                     let ipc_id = cmd.request_id.clone();
                     if let Err(e) = self.browsers[idx].eval_exec(&ipc_id, code, cx) {
                         self.browsers[idx].agent_active = false;
@@ -5228,7 +5231,7 @@ impl TeaCodeApp {
                     let y = cmd.params.get("y").and_then(|v| v.as_f64());
                     let selector = cmd.params.get("selector").and_then(|v| v.as_str());
                     self.browsers[idx].agent_active = true;
-                    if self.native_browser_move(idx, &cmd.request_id, x, y, selector, cx) {
+                    if self.native_browser_move(idx, &cmd.request_id, &cmd.params, cx) {
                         continue;
                     }
                     let ipc_id = cmd.request_id.clone();
@@ -5270,6 +5273,14 @@ impl TeaCodeApp {
                             },
                         );
                     }
+                }
+                "snapshot" => {
+                    let Some(idx) = self.resolve_browser_index(&cmd.session_id, cmd.tab_id.as_deref()) else {
+                        self.send_browser_cmd_result(&cmd.request_id, false, None, Some("No open browser tab found.".into()));
+                        continue;
+                    };
+                    self.browsers[idx].agent_active = true;
+                    self.browser_snapshot(idx, &cmd.request_id, &cmd.params, cx);
                 }
                 "resize" => {
                     let Some(idx) = self.resolve_browser_index(&cmd.session_id, cmd.tab_id.as_deref()) else {
