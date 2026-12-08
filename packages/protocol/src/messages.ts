@@ -2098,7 +2098,7 @@ export const DaemonEventSchema = z.discriminatedUnion("type", [
     requestId: z.string(),
     sessionId: z.string(),
     subagentId: z.string().optional(),
-    action: z.enum(["new", "page", "exec", "move", "input", "capture", "resize", "logs"]),
+    action: z.enum(["new", "page", "exec", "move", "input", "capture", "resize", "logs", "snapshot"]),
     tabId: z.string().optional(),
     params: z.record(z.string(), z.unknown()).default({}),
   }),

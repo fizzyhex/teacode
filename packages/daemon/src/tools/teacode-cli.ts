@@ -63,7 +63,7 @@ Tools:
       Stop running shells of yours.
   delegate [--type <default|researcher|licensing>] [--model <id>] [--effort <level>] [--title <title>] [prompt]
       Spawn a subagent in its own tab (use --type researcher for web research, --type licensing for IP/licensing clearance).
-  browser <new|page|exec|move|input|capture|resize|logs> [args...]
+  browser <new|page|snapshot|exec|move|input|capture|resize|logs> [args...]
       Open and control interactive Browser tabs.
   tab <list|focus|close> [tab_id]
       List, focus, or close tabs in the workspace.
@@ -836,7 +836,15 @@ interface BrowserInputAction {
   dx?: number;
   dy?: number;
   ms?: number;
+  /** A `tc browser snapshot` ref (`e12`) to aim at instead of x/y. */
+  ref?: string;
 }
+
+/** A snapshot ref such as `e12`. */
+const BROWSER_REF = /^e[1-9]\d*$/;
+
+/** Longest `tc browser exec --timeout`, in seconds. */
+const EXEC_MAX_TIMEOUT_S = 60;
 
 function parseCoordsPair(raw: string | undefined): { x: number; y: number } | null {
   if (!raw) return null;
@@ -875,6 +883,9 @@ function parseInputScript(script: string): BrowserInputAction[] {
           action.x = Number(toks[0]);
           action.y = Number(toks[1]);
           idx = 2;
+        } else if (toks[0] && BROWSER_REF.test(toks[0])) {
+          action.ref = toks[0];
+          idx = 1;
         }
         for (; idx < toks.length; idx++) {
           const t = toks[idx]!.toLowerCase();
@@ -907,6 +918,15 @@ function parseInputScript(script: string): BrowserInputAction[] {
     }
   }
   return actions;
+}
+
+/** A `--ref` value, checked: refs look like `e12`. */
+function browserRef(raw: string | undefined): string {
+  const ref = (raw ?? "").trim();
+  if (!BROWSER_REF.test(ref)) {
+    throw new Error(`"${ref}" is not a ref. Refs look like e12; take them from \`tc browser snapshot\`.`);
+  }
+  return ref;
 }
 
 /** Names models guess for a browser subcommand, and the one they mean. */
@@ -986,7 +1006,7 @@ async function cmdBrowser(args: string[]): Promise<void> {
     }
   }
 
-  let action: "new" | "page" | "exec" | "move" | "input" | "capture" | "resize" | "logs";
+  let action: "new" | "page" | "exec" | "move" | "input" | "capture" | "resize" | "logs" | "snapshot";
   const params: Record<string, unknown> = {};
 
   switch (sub) {
@@ -1049,7 +1069,27 @@ async function cmdBrowser(args: string[]): Promise<void> {
     }
     case "exec": {
       action = "exec";
-      let code = filtered.join(" ").trim();
+      const codeArgs: string[] = [];
+      for (let i = 0; i < filtered.length; i++) {
+        const a = filtered[i]!;
+        const timeout = a === "--timeout" ? filtered[++i] : a.startsWith("--timeout=") ? a.slice("--timeout=".length) : null;
+        if (timeout !== null) {
+          const secs = Number(timeout);
+          if (!Number.isFinite(secs) || secs <= 0 || secs > EXEC_MAX_TIMEOUT_S) {
+            throw new Error(`--timeout takes seconds, more than 0 and at most ${EXEC_MAX_TIMEOUT_S}.`);
+          }
+          params.timeoutMs = Math.round(secs * 1000);
+        } else if (a === "--stop") {
+          params.stop = true;
+        } else {
+          codeArgs.push(a);
+        }
+      }
+      if (params.stop) {
+        if (codeArgs.length > 0) throw new Error("`tc browser exec --stop` takes no code: it only stops timers earlier exec calls left running.");
+        break;
+      }
+      let code = codeArgs.join(" ").trim();
       if (!code) {
         const stdin = await readStdinIfPiped();
         code = (stdin ?? "").trim();
@@ -1071,14 +1111,25 @@ async function cmdBrowser(args: string[]): Promise<void> {
           params.selector = a.slice("--selector=".length);
         } else if (a.startsWith("@") && a.length > 1) {
           params.selector = a.slice(1);
+        } else if (a === "--ref") {
+          params.ref = browserRef(filtered[++i]);
+        } else if (a.startsWith("--ref=")) {
+          params.ref = browserRef(a.slice("--ref=".length));
+        } else if (BROWSER_REF.test(a)) {
+          params.ref = a;
         } else {
           const n = Number(a);
           if (Number.isFinite(n)) nums.push(n);
         }
       }
-      if (!params.selector) {
+      // No page has an <e12> element: a selector shaped like a ref is one.
+      if (typeof params.selector === "string" && BROWSER_REF.test(params.selector)) {
+        params.ref = params.selector;
+        delete params.selector;
+      }
+      if (!params.selector && !params.ref) {
         if (nums.length < 2) {
-          throw new Error("Usage: tc browser move <x> <y> | tc browser move --selector <css>");
+          throw new Error("Usage: tc browser move <x> <y> | tc browser move --ref <eN> | tc browser move --selector <css>");
         }
         params.x = nums[0];
         params.y = nums[1];
@@ -1106,14 +1157,23 @@ async function cmdBrowser(args: string[]): Promise<void> {
           const kind = a.slice(2) as "click" | "down" | "up";
           const next = filtered[i + 1];
           const coords = next && !next.startsWith("-") ? parseCoordsPair(next) : null;
-          if (coords) i++;
+          const ref = !coords && next && BROWSER_REF.test(next) ? next : undefined;
+          if (coords || ref) i++;
           actions.push({
             kind,
             x: coords?.x,
             y: coords?.y,
+            ref,
             button: defaultButton,
             holdMs: kind === "click" ? defaultHoldMs : undefined,
           });
+        } else if (a === "--ref" || a.startsWith("--ref=")) {
+          const ref = browserRef(a === "--ref" ? filtered[++i] : a.slice("--ref=".length));
+          const last = actions.at(-1);
+          if (!last || !["click", "down", "up", "move"].includes(last.kind) || last.x !== undefined || last.ref) {
+            throw new Error(`Put --ref after --click, --down or --up, e.g. \`tc browser input --click --ref ${ref}\`.`);
+          }
+          last.ref = ref;
         } else if (a === "--move") {
           const coords = parseCoordsPair(filtered[++i]);
           if (coords) actions.push({ kind: "move", x: coords.x, y: coords.y });
@@ -1155,6 +1215,21 @@ async function cmdBrowser(args: string[]): Promise<void> {
         );
       }
       params.actions = actions;
+      break;
+    }
+    case "snapshot": {
+      action = "snapshot";
+      for (let i = 0; i < filtered.length; i++) {
+        const a = filtered[i]!;
+        if (a === "--selector" || a === "-s") {
+          params.selector = filtered[++i];
+        } else if (a.startsWith("--selector=")) {
+          params.selector = a.slice("--selector=".length);
+        } else {
+          throw new Error(`Unknown option ${a}.\nUsage: tc browser snapshot [--selector <css>] [-t <tab_id>]`);
+        }
+      }
+      if (params.selector !== undefined && !String(params.selector).trim()) throw new Error("Missing value for --selector.");
       break;
     }
     case "capture": {

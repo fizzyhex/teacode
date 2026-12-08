@@ -153,7 +153,8 @@ export async function handleAgentApi(
       | "input"
       | "capture"
       | "resize"
-      | "logs";
+      | "logs"
+      | "snapshot";
     const result = await engine.runBrowserCommand({
       sessionId: String(body.sessionId ?? ""),
       subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,

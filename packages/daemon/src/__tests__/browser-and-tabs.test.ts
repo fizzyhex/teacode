@@ -109,6 +109,22 @@ describe("Tab ID extraction & lazy help inlining", () => {
 });
 
 describe("Browser & Tab CLI <-> Daemon <-> UI RPC bridge", () => {
+  test("the daemon waits past an exec's own deadline, so a slow script never reads as a dead desktop", async () => {
+    const root = await makeTempDir();
+    const engine = new SessionEngine({ store: makeStore(root) });
+    engines.push(engine);
+    const session = await engine.createSession({ title: "Exec wait" });
+    const waits: number[] = [];
+    (engine as unknown as { sendUiCommand: (e: unknown, ms: number) => Promise<unknown> }).sendUiCommand = async (_e, ms) => {
+      waits.push(ms);
+      return { ok: true, result: { output: "=> 1" } };
+    };
+    await engine.runBrowserCommand({ sessionId: session.id, action: "exec", params: { code: "1" } });
+    await engine.runBrowserCommand({ sessionId: session.id, action: "exec", params: { code: "1", timeoutMs: 60_000 } });
+    await engine.runBrowserCommand({ sessionId: session.id, action: "snapshot" });
+    expect(waits).toEqual([30_000, 75_000, 30_000]);
+  });
+
   test("tc browser new/page/exec/move/input/capture/resize/logs and tc tab list/focus/close round-trip cleanly", async () => {
     const root = await makeTempDir();
     const store = makeStore(root);
@@ -280,6 +296,46 @@ describe("Browser & Tab CLI <-> Daemon <-> UI RPC bridge", () => {
       "move 50 60\nclick 50 60 left 120\ntype hello world\nkey Enter\n",
     );
     expect(rInputScript.code).toBe(0);
+
+    // snapshot, and snapshot refs (`e12`) wherever input/move take a point.
+    const rSnap = await runCli(["browser", "snapshot", "--selector", "form"]);
+    expect(rSnap.code).toBe(0);
+    expect(seenCommands.at(-1)).toMatchObject({ action: "snapshot", params: { selector: "form" } });
+    expect((await runCli(["browser", "snapshot", "--depth", "2"])).stderr).toContain("Unknown option --depth");
+    await runCli(["browser", "input", "--click", "e12", "--type", "hi", "--click", "--ref", "e3", "--down", "e4", "--up"]);
+    expect(seenCommands.at(-1)?.params?.actions).toEqual([
+      { kind: "click", ref: "e12", button: "left" },
+      { kind: "type", text: "hi" },
+      { kind: "click", ref: "e3", button: "left" },
+      { kind: "down", ref: "e4", button: "left" },
+      { kind: "up", button: "left" },
+    ]);
+    await runCli(["browser", "input"], "click e7\nclick 5 6\n");
+    expect(seenCommands.at(-1)?.params?.actions).toEqual([{ kind: "click", ref: "e7" }, { kind: "click", x: 5, y: 6 }]);
+    for (const args of [["move", "--ref", "e5"], ["move", "e5"], ["move", "--selector", "e5"], ["move", "@e5"]]) {
+      expect((await runCli(["browser", ...args])).code).toBe(0);
+      expect(seenCommands.at(-1)).toMatchObject({ action: "move", params: { ref: "e5" } });
+      expect(seenCommands.at(-1)?.params?.selector).toBeUndefined();
+    }
+    const sentBeforeBadRefs = seenCommands.length;
+    const rBadRef = await runCli(["browser", "move", "--ref", "button"]);
+    expect(rBadRef.stderr).toContain("is not a ref");
+    const rLoneRef = await runCli(["browser", "input", "--key", "a", "--ref", "e2"]);
+    expect(rLoneRef.stderr).toContain("Put --ref after --click");
+    expect(seenCommands.length).toBe(sentBeforeBadRefs);
+
+    // exec: --timeout in seconds, --stop on its own.
+    await runCli(["browser", "exec", "--timeout", "20", "await go()"]);
+    expect(seenCommands.at(-1)).toMatchObject({ action: "exec", params: { code: "await go()", timeoutMs: 20000 } });
+    await runCli(["browser", "exec", "--timeout=1.5", "x"]);
+    expect(seenCommands.at(-1)?.params?.timeoutMs).toBe(1500);
+    await runCli(["browser", "exec", "--stop"]);
+    expect(seenCommands.at(-1)).toMatchObject({ action: "exec", params: { stop: true } });
+    expect(seenCommands.at(-1)?.params?.code).toBeUndefined();
+    const sentBeforeBadExec = seenCommands.length;
+    expect((await runCli(["browser", "exec", "--timeout", "600", "x"])).stderr).toContain("at most 60");
+    expect((await runCli(["browser", "exec", "--stop", "x"])).stderr).toContain("takes no code");
+    expect(seenCommands.length).toBe(sentBeforeBadExec);
 
     const rResize = await runCli(["browser", "resize", "390", "844"]);
     expect(rResize.code).toBe(0);
