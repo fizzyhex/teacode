@@ -11,6 +11,10 @@ use gpui::{canvas, DispatchPhase, ElementInputHandler, MouseMoveEvent as MoveEv,
 
 /// Widest a document's text column grows.
 const DOC_MAX_W: f32 = 720.0;
+/// Least height of a note's page, so a blank note still reads as a page.
+const NOTE_MIN_H: f32 = 160.0;
+/// What a note's page adds around its text column: the bubble's padding and edge.
+const NOTE_CHROME_W: f32 = 14.0 * 2.0 + 2.0;
 /// Space above a document's first line.
 const DOC_PAD_TOP: f32 = 44.0;
 
@@ -376,29 +380,6 @@ impl TeaCodeApp {
         let editor = cx.new(|cx| DocEditor::new_note(id, dir, cx));
         let id = self.adopt_doc(sid, editor, cx);
         self.show_doc(&id, true, true, cx);
-    }
-
-    /// Ctrl+O: pick markdown files to open.
-    pub(super) fn open_markdown_dialog(&mut self, cx: &mut Context<Self>) {
-        if self.active_session_id.is_none() {
-            self.toast("Open a session first", false, cx);
-            return;
-        }
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some("Open".into()),
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = rx.await else { return };
-            let _ = this.update(cx, |app, cx| {
-                for p in paths {
-                    app.open_doc_path(p, true, cx);
-                }
-            });
-        })
-        .detach();
     }
 
     /// The section (by display path) a file is, if it's one of this session's responses.
@@ -906,6 +887,34 @@ impl TeaCodeApp {
         let mouse_editor = editor.clone();
         let right_editor = editor.clone();
         let doc_id = id.to_string();
+        let is_note = editor.read(cx).kind == DocKind::Note;
+        let column = div()
+            .relative()
+            .when_some(col_w, |d, w| d.w(w))
+            .when(col_w.is_none() && !is_note, |d| d.w_full().max_w(px(DOC_MAX_W)).px(px(48.)))
+            .when(col_w.is_none() && is_note, |d| d.w_full())
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .children(children)
+            .child(reveal);
+        // A note is a page of its own: the fill, edge, radius and padding of a sent message's bubble.
+        let page = if is_note {
+            div()
+                .min_w_0()
+                .min_h(px(NOTE_MIN_H))
+                .px(px(14.))
+                .py(px(10.))
+                .rounded(px(10.))
+                .bg(sent_bubble_bg())
+                .border_1()
+                .border_color(sent_bubble_border())
+                .when_some(col_w, |d, w| d.w(w + px(NOTE_CHROME_W)))
+                .when(col_w.is_none(), |d| d.w_full().max_w(px(DOC_MAX_W + NOTE_CHROME_W)))
+                .child(column)
+        } else {
+            column
+        };
 
         div()
             .id(SharedString::from(format!("doc-pane-{id}")))
@@ -947,17 +956,7 @@ impl TeaCodeApp {
                             .items_center()
                             .pt(px(DOC_PAD_TOP))
                             .pb(px(160.))
-                            .child(
-                                div()
-                                    .relative()
-                                    .when_some(col_w, |d, w| d.w(w))
-                                    .when(col_w.is_none(), |d| d.w_full().max_w(px(DOC_MAX_W)).px(px(48.)))
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .children(children)
-                                    .child(reveal),
-                            ),
+                            .child(page),
                     ),
             )
             .child(plumbing)

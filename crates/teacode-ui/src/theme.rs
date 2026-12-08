@@ -168,6 +168,15 @@ pub fn chat_bottom_fade() -> impl IntoElement {
     .h(px(44.0))
 }
 
+/// The fill and edge of a sent message's bubble; notes sit on the same surface.
+pub fn sent_bubble_bg() -> Rgba {
+    tint(colors::ACCENT_BLUE(), 0.08)
+}
+
+pub fn sent_bubble_border() -> Rgba {
+    tint(colors::ACCENT_BLUE(), 0.22)
+}
+
 pub fn pill_bg(color: Rgba) -> Rgba {
     Rgba {
         r: color.r,
