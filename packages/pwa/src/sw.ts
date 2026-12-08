@@ -1,5 +1,13 @@
 /// <reference lib="webworker" />
 
+import {
+  notificationFor,
+  notificationUrl,
+  parsePushData,
+  sessionOfUrl,
+  sessionOnScreen,
+  type NotificationData,
+} from "./lib/push-notification.ts";
 import { bypassesServiceWorker } from "./lib/sw-bypass.ts";
 
 declare const self: ServiceWorkerGlobalScope;
@@ -11,12 +19,6 @@ const CACHE_NAME = typeof __TEACODE_SW_CACHE__ === "string" ? __TEACODE_SW_CACHE
 const PRECACHE_ASSETS: string[] = Array.isArray(__TEACODE_SW_ASSETS__) ? __TEACODE_SW_ASSETS__ : ["/", "/index.html"];
 const NAVIGATE_TIMEOUT_MS = 2500;
 
-interface PushPayload {
-  title?: string;
-  body?: string;
-  url?: string;
-  tag?: string;
-}
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -162,67 +164,48 @@ self.addEventListener("push", (event) => {
 });
 
 async function handlePush(event: PushEvent): Promise<void> {
+  const payload = parsePushData(event.data);
   const windowClients = await self.clients.matchAll({
     type: "window",
     includeUncontrolled: true,
   });
 
-  // Suppress notification when any TeaCode window is currently focused.
-  if (windowClients.some((client) => client.focused)) {
-    return;
-  }
+  // The app already shows this session: nothing to tell.
+  if (sessionOnScreen(payload, windowClients)) return;
 
-  let payload: PushPayload = {};
-  if (event.data) {
-    try {
-      payload = event.data.json() as PushPayload;
-    } catch {
-      const text = event.data.text();
-      if (text) payload = { body: text };
-    }
-  }
-
-  const title = payload.title || "teacode";
-  const body = payload.body || "Update from teacode";
-  const url = typeof payload.url === "string" && payload.url.startsWith("/") ? payload.url : "/";
-
-  await self.registration.showNotification(title, {
-    body,
-    tag: payload.tag,
-    icon: "/icons/icon-256.png",
-    badge: "/icons/icon-128.png",
-    data: { url },
-  });
+  const maxActions = (self as unknown as { Notification?: { maxActions?: number } }).Notification?.maxActions ?? 0;
+  const { title, options } = notificationFor(payload, { maxActions });
+  await self.registration.showNotification(title, options);
 }
 
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  const data = event.notification.data as { url?: string } | undefined;
-  const targetUrl =
-    typeof data?.url === "string" && data.url.startsWith("/") ? data.url : "/";
-
-  event.waitUntil(focusOrOpen(targetUrl));
+  // The body and "Open" both open the session.
+  const data = (event.notification.data ?? {}) as Partial<NotificationData>;
+  const url = notificationUrl({ url: data.url, sessionId: data.sessionId });
+  event.waitUntil(focusOrOpen(url, data.sessionId));
 });
 
-async function focusOrOpen(targetPath: string): Promise<void> {
+/** Focus a window already open (the one on that session, if any) and show the session; else open one. */
+async function focusOrOpen(targetPath: string, sessionId: string | undefined): Promise<void> {
   const fullUrl = new URL(targetPath, self.location.origin).href;
-  const clients = await self.clients.matchAll({
-    type: "window",
-    includeUncontrolled: true,
-  });
+  const clients = (
+    await self.clients.matchAll({
+      type: "window",
+      includeUncontrolled: true,
+    })
+  ).filter((c) => c.url.startsWith(self.location.origin));
 
-  for (const client of clients) {
-    if (client.url.startsWith(self.location.origin) && "focus" in client) {
-      await client.focus();
-      if ("navigate" in client && client.url !== fullUrl) {
-        try {
-          await client.navigate(fullUrl);
-        } catch {
-          // Some browsers restrict navigate on controlled clients; focus still succeeded.
-        }
-      }
-      return;
+  const client = (sessionId && clients.find((c) => sessionOfUrl(c.url) === sessionId)) || clients[0];
+  if (client) {
+    await client.focus().catch(() => client);
+    if (sessionId && sessionOfUrl(client.url) !== sessionId) {
+      // The app switches sessions itself, without a reload (lib/presence.ts listenForNotificationOpens).
+      client.postMessage({ type: "teacode.openSession", sessionId });
+    } else if (!sessionId && client.url !== fullUrl && "navigate" in client) {
+      await client.navigate(fullUrl).catch(() => null);
     }
+    return;
   }
 
   if (self.clients.openWindow) {
