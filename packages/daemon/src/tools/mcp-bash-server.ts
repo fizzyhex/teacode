@@ -37,12 +37,53 @@ const POLL_MS = Number(process.env.TEACODE_MCP_POLL_MS) || 2000;
 /** The daemon's names start with this; vendors add their own `mcp__teacode__`. */
 const DAEMON_PREFIX = "mcp__";
 
+/**
+ * How often a long `tools/call` reports progress, when the client gave a
+ * progressToken. Claude Code aborts a stdio call after 30 min with neither a
+ * response nor progress, and the MCP SDK's 60s request timeout restarts on
+ * progress when the client asks it to (resetTimeoutOnProgress).
+ */
+const PROGRESS_MS = Number(process.env.TEACODE_MCP_PROGRESS_MS) || 30_000;
+
 function send(msg: Record<string, unknown>): void {
   process.stdout.write(JSON.stringify(msg) + "\n");
 }
 
-async function postDaemon(path: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
+/** Calls still running, by JSON-RPC id: what `notifications/cancelled` stops. */
+const inflight = new Map<string, { abort: AbortController; callId?: string; cancelled: boolean }>();
+
+/** Sends `notifications/progress` every PROGRESS_MS until stopped. */
+function startProgress(params: Record<string, unknown> | undefined): () => void {
+  const meta = params?._meta as Record<string, unknown> | undefined;
+  const token = meta?.progressToken;
+  if (typeof token !== "string" && typeof token !== "number") return () => {};
+  const started = Date.now();
+  const timer = setInterval(() => {
+    const seconds = Math.round((Date.now() - started) / 1000);
+    send({
+      jsonrpc: "2.0",
+      method: "notifications/progress",
+      params: { progressToken: token, progress: seconds, message: `Still running (${seconds}s)` },
+    });
+  }, PROGRESS_MS);
+  return () => clearInterval(timer);
+}
+
+/** The client gave up on a call: stop its shell (or its pending start) and send no reply. */
+function cancelCall(requestId: unknown): void {
+  if (typeof requestId !== "string" && typeof requestId !== "number") return;
+  const call = inflight.get(String(requestId));
+  if (!call || call.cancelled) return;
+  call.cancelled = true;
+  if (call.callId) void postDaemon("/api/shell/stop", { callId: call.callId }).catch(() => {});
+  call.abort.abort();
+}
+
+async function postDaemon(path: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>> {
   const res = await fetch(`${DAEMON_HTTP}${path}`, {
+    // No idle limit: a bash call lasts as long as its yield (up to 30 min).
+    timeout: false,
+    signal,
     method: "POST",
     headers: {
       "content-type": "application/json",
@@ -107,6 +148,87 @@ function startPolling(): void {
   (polling as { unref?: () => void }).unref?.();
 }
 
+const errorResult = (text: string) => ({ content: [{ type: "text", text }], isError: true });
+
+/** One `tools/call`: `bash` through /api/bash, anything else through the daemon's MCP aggregator. */
+async function callTool(
+  params: Record<string, unknown> | undefined,
+  call: { abort: AbortController; callId?: string; cancelled: boolean },
+): Promise<Record<string, unknown>> {
+  const toolName = String(params?.name ?? "");
+  const args = (params?.arguments ?? {}) as Record<string, unknown>;
+  const signal = call.abort.signal;
+
+  if (toolName !== "bash") {
+    // One of the aggregated MCP servers' tools.
+    if (!DAEMON_HTTP || !SESSION_ID) return errorResult(`Unknown tool: ${toolName}`);
+    try {
+      return await postDaemon("/api/mcp/call", { name: `${DAEMON_PREFIX}${toolName}`, arguments: args }, signal);
+    } catch (err) {
+      return errorResult(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  if (!DAEMON_HTTP || !SESSION_ID) {
+    return errorResult("teacode MCP bash server missing TEACODE_DAEMON_HTTP or TEACODE_SESSION_ID");
+  }
+
+  // Names the shell to the daemon, so a cancel can stop it.
+  call.callId = crypto.randomUUID();
+  try {
+    const res = await fetch(`${DAEMON_HTTP}/api/bash`, {
+      // No idle limit: the call lasts as long as the command's wait (up to 30 min).
+      timeout: false,
+      signal,
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(DAEMON_TOKEN ? { authorization: `Bearer ${DAEMON_TOKEN}` } : {}),
+      },
+      body: JSON.stringify({
+        sessionId: SESSION_ID,
+        subagentId: SUBAGENT_ID,
+        agentRole: AGENT_ROLE,
+        callId: call.callId,
+        command: String(args.command ?? ""),
+        yield: parseYieldArg(args.yield),
+        background: args.background === true,
+        title: String(args.title ?? "Run bash command"),
+      }),
+    });
+    const data = (await res.json()) as {
+      outputForAgent?: string;
+      isError?: boolean;
+      error?: string;
+      media?: Array<{
+        kind: "image" | "video" | "audio";
+        mimeType: string;
+        base64: string;
+        uri: string;
+      }>;
+    };
+    if (!res.ok) return errorResult(data.error ?? `HTTP ${res.status}`);
+    const content: Array<Record<string, unknown>> = [{ type: "text", text: data.outputForAgent ?? "" }];
+    if (Array.isArray(data.media)) {
+      for (const item of data.media) {
+        if (item.kind === "image") {
+          content.push({ type: "image", data: item.base64, mimeType: item.mimeType });
+        } else if (item.kind === "audio") {
+          content.push({ type: "audio", data: item.base64, mimeType: item.mimeType });
+        } else if (item.kind === "video") {
+          content.push({
+            type: "resource",
+            resource: { uri: item.uri, mimeType: item.mimeType, blob: item.base64 },
+          });
+        }
+      }
+    }
+    return { content, isError: Boolean(data.isError) };
+  } catch (err) {
+    return errorResult(err instanceof Error ? err.message : String(err));
+  }
+}
+
 async function handleRequest(req: JsonRpcReq): Promise<void> {
   const { id, method, params } = req;
 
@@ -125,6 +247,27 @@ async function handleRequest(req: JsonRpcReq): Promise<void> {
 
   if (method === "notifications/initialized" || method === "initialized") {
     startPolling();
+    return;
+  }
+
+  if (method === "notifications/cancelled") {
+    cancelCall(params?.requestId);
+    return;
+  }
+
+  if (method === "tools/call" && id !== undefined && id !== null) {
+    const key = String(id);
+    const call = { abort: new AbortController(), callId: undefined as string | undefined, cancelled: false };
+    inflight.set(key, call);
+    const stopProgress = startProgress(params);
+    try {
+      const result = await callTool(params, call);
+      // A cancelled call gets no reply (MCP's rule).
+      if (!call.cancelled) send({ jsonrpc: "2.0", id, result });
+    } finally {
+      stopProgress();
+      inflight.delete(key);
+    }
     return;
   }
 
@@ -150,115 +293,6 @@ async function handleRequest(req: JsonRpcReq): Promise<void> {
         ],
       },
     });
-    return;
-  }
-
-  if (method === "tools/call") {
-    const toolName = String(params?.name ?? "");
-    const args = (params?.arguments ?? {}) as Record<string, unknown>;
-
-    if (toolName !== "bash") {
-      // One of the aggregated MCP servers' tools.
-      let result: Record<string, unknown>;
-      if (!DAEMON_HTTP || !SESSION_ID) {
-        result = { content: [{ type: "text", text: `Unknown tool: ${toolName}` }], isError: true };
-      } else {
-        try {
-          result = await postDaemon("/api/mcp/call", { name: `${DAEMON_PREFIX}${toolName}`, arguments: args });
-        } catch (err) {
-          result = { content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }], isError: true };
-        }
-      }
-      send({ jsonrpc: "2.0", id, result });
-      return;
-    }
-
-    if (!DAEMON_HTTP || !SESSION_ID) {
-      send({
-        jsonrpc: "2.0",
-        id,
-        result: {
-          content: [{ type: "text", text: "teacode MCP bash server missing TEACODE_DAEMON_HTTP or TEACODE_SESSION_ID" }],
-          isError: true,
-        },
-      });
-      return;
-    }
-
-    try {
-      const res = await fetch(`${DAEMON_HTTP}/api/bash`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          ...(DAEMON_TOKEN ? { authorization: `Bearer ${DAEMON_TOKEN}` } : {}),
-        },
-        body: JSON.stringify({
-          sessionId: SESSION_ID,
-          subagentId: SUBAGENT_ID,
-          agentRole: AGENT_ROLE,
-          command: String(args.command ?? ""),
-          yield: parseYieldArg(args.yield),
-          background: args.background === true,
-          title: String(args.title ?? "Run bash command"),
-        }),
-      });
-      const data = (await res.json()) as {
-        outputForAgent?: string;
-        isError?: boolean;
-        error?: string;
-        media?: Array<{
-          kind: "image" | "video" | "audio";
-          mimeType: string;
-          base64: string;
-          uri: string;
-        }>;
-      };
-      if (!res.ok) {
-        send({
-          jsonrpc: "2.0",
-          id,
-          result: {
-            content: [{ type: "text", text: data.error ?? `HTTP ${res.status}` }],
-            isError: true,
-          },
-        });
-        return;
-      }
-      const content: Array<Record<string, unknown>> = [
-        { type: "text", text: data.outputForAgent ?? "" },
-      ];
-      if (Array.isArray(data.media)) {
-        for (const item of data.media) {
-          if (item.kind === "image") {
-            content.push({ type: "image", data: item.base64, mimeType: item.mimeType });
-          } else if (item.kind === "audio") {
-            content.push({ type: "audio", data: item.base64, mimeType: item.mimeType });
-          } else if (item.kind === "video") {
-            content.push({
-              type: "resource",
-              resource: { uri: item.uri, mimeType: item.mimeType, blob: item.base64 },
-            });
-          }
-        }
-      }
-      send({
-        jsonrpc: "2.0",
-        id,
-        result: {
-          content,
-          isError: Boolean(data.isError),
-        },
-      });
-    } catch (err) {
-      send({
-        jsonrpc: "2.0",
-        id,
-        result: {
-          content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }],
-          isError: true,
-        },
-      });
-    }
     return;
   }
 

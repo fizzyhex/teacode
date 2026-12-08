@@ -559,6 +559,10 @@ export class DaemonRpcServer implements UiCommandRouter {
       if (req.method !== "POST") {
         return Response.json({ error: "Use POST for this route." }, { status: 405 });
       }
+      // Bun drops a request that sends no bytes for 10s; agent calls are often
+      // silent far longer (`/api/bash` waits up to its yield, `tc delegate`
+      // until the subagent is done, a `tc browser` wait, an MCP tool call).
+      server.timeout(req, 0);
       try {
         const body = (await req.json()) as Record<string, unknown>;
         return await handleAgentApiHolding(this.engine, url.pathname, body);

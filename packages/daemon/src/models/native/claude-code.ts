@@ -357,6 +357,19 @@ function compactSummaryText(msg: Record<string, unknown>): string | null {
  * session, so Claude keeps its own context, caches and todo state between
  * turns exactly as it does in the terminal.
  */
+/**
+ * How Claude Code treats teacode's MCP calls (code.claude.com/docs/en/mcp):
+ * - no idle timeout: a stdio call with no reply or progress for 30 min is
+ *   aborted otherwise, which would cut off a long `tc ask`, `tc delegate` or
+ *   a command's 30 min wait (the bash server also sends progress);
+ * - no automatic backgrounding of MCP calls: teacode's bash backgrounds its
+ *   own commands and tells the model about them.
+ */
+export const CLAUDE_MCP_ENV: Record<string, string> = {
+  CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT: "0",
+  CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS: "0",
+};
+
 class ClaudeCodeSession {
   readonly proc: JsonlProcess;
   /** The folder the process runs in; Claude can't change it mid-session. */
@@ -426,6 +439,7 @@ class ClaudeCodeSession {
     this.proc = new JsonlProcess({
       argv,
       cwd: opts.cwd,
+      env: CLAUDE_MCP_ENV,
       onMessage: (msg) => this.onMessage(msg, opts),
       onExit: (code, stderr) => {
         for (const [, w] of this.controlWaiters) w(false);
