@@ -2635,6 +2635,13 @@ impl TeaCodeApp {
                     live.streaming_sections.push((section_id, display_path, delta));
                 }
             }
+            DaemonEvent::SectionDropped { session_id, section_id, subagent_id } => {
+                let key = Self::live_key(&session_id, subagent_id.as_deref());
+                if let Some(live) = self.live_sessions.get_mut(&key) {
+                    live.streaming_sections.retain(|s| s.0 != section_id);
+                    live.streaming_authors.remove(&section_id);
+                }
+            }
             DaemonEvent::SectionUpdated { session_id, section } => {
                 let key = Self::live_key(&session_id, section.subagent_id.as_deref());
                 if let Some(live) = self.live_sessions.get_mut(&key) {

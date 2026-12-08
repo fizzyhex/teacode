@@ -26,6 +26,16 @@ export interface ToolDefinition {
   parameters: Record<string, unknown>; // JSON Schema
 }
 
+/** Token counts a provider reported for one call (see CanonicalMessage assistant `usage`). */
+export interface MeasuredUsage {
+  /** `provider/id` of the model that was called. */
+  model: string;
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+}
+
 export type CanonicalMessage =
   | {
       role: "user";
@@ -43,6 +53,13 @@ export type CanonicalMessage =
       content: string;
       thinking?: string;
       toolCalls?: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
+      /**
+       * What the provider reported for the call that produced this reply (its
+       * prompt plus the reply), and which model (`provider/id`) measured it.
+       * Only on replies after the latest compaction: the prompt-size estimate
+       * starts from the last one instead of counting characters and images.
+       */
+      usage?: MeasuredUsage;
     }
   | {
       role: "toolResult";

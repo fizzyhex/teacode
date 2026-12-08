@@ -1501,6 +1501,14 @@ pub enum DaemonEvent {
         section: ChatSection,
     },
 
+    /// A streamed reply that will never be written (cut off at the token limit); remove it.
+    #[serde(rename = "section.dropped", rename_all = "camelCase")]
+    SectionDropped {
+        session_id: String,
+        section_id: String,
+        subagent_id: Option<String>,
+    },
+
     #[serde(rename = "section.pinned", rename_all = "camelCase")]
     SectionPinned {
         session_id: String,

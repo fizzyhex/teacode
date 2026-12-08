@@ -728,7 +728,47 @@ export interface OpenAICompatDiscoveryOptions {
   endpoints?: readonly OpenAICompatEndpoint[];
   timeoutMs?: number;
   fetch?: typeof fetch;
+  /** Clock (tests). Default Date.now. */
+  now?: () => number;
+  /** Retry delays after a failed probe (tests). Default RETRY_BACKOFF. */
+  retryBackoff?: RetryBackoff;
+  /** How long a reachable server's model list counts as current (tests). Default LIVE_TTL_MS. */
+  liveTtlMs?: number;
 }
+
+/** Delay before re-probing a server that didn't answer: doubles per failure, from `firstMs` up to `maxMs`. */
+export interface RetryBackoff {
+  firstMs: number;
+  maxMs: number;
+}
+
+/**
+ * A server that didn't answer is tried again after 10 s, 20 s, 40 s… up to
+ * 5 min between tries: one started after the daemon shows up on its own,
+ * and a dead one costs a probe every few minutes. (Codex's model catalog
+ * likewise re-fetches on demand once its 5-minute cache is stale.)
+ */
+export const RETRY_BACKOFF: RetryBackoff = { firstMs: 10_000, maxMs: 300_000 };
+/** A reachable server's model list is re-read in the background when listed after this long (models loaded or removed). */
+export const LIVE_TTL_MS = 300_000;
+
+export function retryDelay(failures: number, backoff: RetryBackoff = RETRY_BACKOFF): number {
+  return Math.min(backoff.maxMs, backoff.firstMs * 2 ** Math.max(0, failures - 1));
+}
+
+/** The last probe of one source. */
+interface SourceHealth {
+  ok: boolean;
+  /** Probes failed in a row. */
+  failures: number;
+  checkedAt: number;
+  /** When a background re-probe is due (failed: the backoff; reachable: the TTL). */
+  dueAt: number;
+  /** The source as it was probed (a changed endpoint is a new source). */
+  key: string;
+}
+
+const sourceKey = (s: OpenAICompatSource) => `${s.kind}\n${s.baseUrl}\n${s.apiKey ?? ""}`;
 
 /**
  * Finds reachable OpenAI-compatible servers and keeps one pi-ai provider per
@@ -743,6 +783,10 @@ export class OpenAICompatDiscovery {
   private silentTruncation = new Set<string>();
   private readonly showCache = new Map<string, OllamaDetails>();
   private inflight: Promise<OpenAICompatSource[]> | null = null;
+  /** A re-probe of some sources (refreshSome); a full refresh waits for it. */
+  private partial: Promise<OpenAICompatSource[]> | null = null;
+  /** The last probe of each source, by provider id (see dueSources). */
+  private readonly health = new Map<string, SourceHealth>();
   /** The models of each registered server (by provider id), kept current as Ollama's chosen windows are learned. */
   private readonly served = new Map<string, DiscoveredModel[]>();
   private readonly contextListeners = new Set<(change: ContextChange & { maxTokens: number }) => void>();
@@ -850,14 +894,85 @@ export class OpenAICompatDiscovery {
 
   /** Probe every source at once and (re)register the reachable ones. Concurrent calls share one probe. */
   refresh(): Promise<OpenAICompatSource[]> {
-    this.inflight ??= this.doRefresh().finally(() => {
-      this.inflight = null;
-    });
+    this.inflight ??= (this.partial ?? Promise.resolve())
+      .catch(() => {})
+      .then(() => this.probe(this.sources(), true))
+      .finally(() => {
+        this.inflight = null;
+      });
     return this.inflight;
   }
 
-  private async doRefresh(): Promise<OpenAICompatSource[]> {
-    const sources = this.sources();
+  /** The discovery's clock (Date.now outside tests). */
+  now(): number {
+    return (this.opts.now ?? Date.now)();
+  }
+
+  /**
+   * Provider ids of the sources a background re-probe is due for: ones that
+   * didn't answer, once their backoff has passed, and (unless `failedOnly`)
+   * reachable ones whose model list is older than the TTL. Sources never probed
+   * yet (an endpoint just added) count as due.
+   */
+  dueSources(opts: { failedOnly?: boolean } = {}): string[] {
+    const now = this.now();
+    return this.sources()
+      .filter((s) => {
+        const h = this.health.get(s.providerId);
+        if (!h || h.key !== sourceKey(s)) return true;
+        if (opts.failedOnly && h.ok) return false;
+        return h.dueAt <= now;
+      })
+      .map((s) => s.providerId);
+  }
+
+  /** When the next re-probe of a failed source among `providerIds` is due (ms since epoch), or null when none failed. */
+  nextRetryAt(providerIds?: readonly string[]): number | null {
+    let next: number | null = null;
+    for (const s of this.sources()) {
+      if (providerIds && !providerIds.includes(s.providerId)) continue;
+      const h = this.health.get(s.providerId);
+      if (!h || h.ok) continue;
+      next = next === null ? h.dueAt : Math.min(next, h.dueAt);
+    }
+    return next;
+  }
+
+  /** Whether the last probe of this source failed (it is retried with backoff). */
+  failed(providerId: string): boolean {
+    return this.health.get(providerId)?.ok === false;
+  }
+
+  /**
+   * Re-probe only these sources, leaving every other server's registration as
+   * it is. Waits for a full refresh already running instead. Resolves with the
+   * provider ids that were probed.
+   */
+  async refreshSome(providerIds: readonly string[]): Promise<string[]> {
+    if (this.inflight) {
+      await this.inflight.catch(() => {});
+      return [];
+    }
+    if (this.partial) await this.partial.catch(() => {});
+    const wanted = new Set(providerIds);
+    const sources = this.sources().filter((s) => wanted.has(s.providerId));
+    if (sources.length === 0) return [];
+    const run = this.probe(sources, false);
+    this.partial = run;
+    try {
+      await run;
+    } finally {
+      if (this.partial === run) this.partial = null;
+    }
+    return sources.map((s) => s.providerId);
+  }
+
+  /**
+   * Probe `sources` and apply what was found to each of them. `full`: they are
+   * every source, so a registered server no longer among them (an endpoint
+   * removed from settings) goes away too.
+   */
+  private async probe(sources: readonly OpenAICompatSource[], full: boolean): Promise<OpenAICompatSource[]> {
     const found = await Promise.all(
       sources.map(async (source) => {
         const probe = { timeoutMs: this.opts.timeoutMs, fetch: this.opts.fetch };
@@ -868,12 +983,38 @@ export class OpenAICompatDiscovery {
         return { source, models, version };
       }),
     );
-    const live = new Map<string, OpenAICompatSource>();
-    const reasoning = new Map<string, LocalReasoning>();
-    const silentTruncation = new Set<string>();
-    const served = new Map<string, DiscoveredModel[]>();
+    const now = this.now();
+    const live: OpenAICompatSource[] = [];
+    const drop = (id: string) => {
+      if (this.registered.has(id)) {
+        this.models.deleteProvider(id);
+        this.contexts.forget(id);
+        this.registered.delete(id);
+      }
+      this.served.delete(id);
+      this.silentTruncation.delete(id);
+      for (const k of [...this.reasoning.keys()]) if (k.startsWith(`${id}\n`)) this.reasoning.delete(k);
+    };
     for (const { source, models, version } of found) {
-      if (!models || models.length === 0) continue;
+      const id = source.providerId;
+      const before = this.health.get(id);
+      // A server that answers with no chat models is up; it is re-read like any other after the TTL.
+      const reachable = models !== null;
+      const failures = reachable ? 0 : (before && before.key === sourceKey(source) ? before.failures : 0) + 1;
+      this.health.set(id, {
+        ok: reachable,
+        failures,
+        checkedAt: now,
+        dueAt: now + (reachable ? (this.opts.liveTtlMs ?? LIVE_TTL_MS) : retryDelay(failures, this.opts.retryBackoff)),
+        key: sourceKey(source),
+      });
+      if (!models || models.length === 0) {
+        drop(id);
+        continue;
+      }
+      // Still there: its learned windows stay; what it says about its models is replaced.
+      this.silentTruncation.delete(id);
+      for (const k of [...this.reasoning.keys()]) if (k.startsWith(`${id}\n`)) this.reasoning.delete(k);
       let rows = models;
       if (source.kind === "ollama") {
         // An Ollama before 0.13 stays pinned to the window teacode picked: its default and /api/ps can't be trusted.
@@ -887,25 +1028,19 @@ export class OpenAICompatDiscovery {
           return contextWindow === m.contextWindow ? m : { ...m, contextWindow, maxTokens: maxTokensFor(contextWindow) };
         });
       }
-      served.set(source.providerId, rows);
+      this.served.set(id, rows);
       this.models.setProvider(buildCompatProvider(source, rows, this.contexts));
-      live.set(source.providerId, source);
-      for (const m of models) if (m.reasoning) reasoning.set(`${source.providerId}\n${m.id}`, m.reasoning);
-      if (source.kind === "ollama" && ollamaTruncatesSilently(version)) silentTruncation.add(source.providerId);
+      this.registered.set(id, source);
+      live.push(source);
+      for (const m of models) if (m.reasoning) this.reasoning.set(`${id}\n${m.id}`, m.reasoning);
+      if (source.kind === "ollama" && ollamaTruncatesSilently(version)) this.silentTruncation.add(id);
     }
-    this.reasoning = reasoning;
-    this.silentTruncation = silentTruncation;
-    this.served.clear();
-    for (const [id, rows] of served) this.served.set(id, rows);
-    for (const id of this.registered.keys()) {
-      if (!live.has(id)) {
-        this.models.deleteProvider(id);
-        this.contexts.forget(id);
-      }
+    if (full) {
+      const current = new Set(sources.map((s) => s.providerId));
+      for (const id of [...this.registered.keys()]) if (!current.has(id)) drop(id);
+      for (const id of [...this.health.keys()]) if (!current.has(id)) this.health.delete(id);
     }
-    this.registered.clear();
-    for (const [id, s] of live) this.registered.set(id, s);
-    return [...live.values()];
+    return live;
   }
 
   /**

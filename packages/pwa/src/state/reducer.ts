@@ -232,6 +232,15 @@ export function applyDaemonEvent(state: SessionViewPatch, event: DaemonEvent): S
       return { ...state, session };
     }
 
+    case "section.dropped": {
+      if (!state.session || state.session.id !== event.sessionId) return state;
+      const drop = (sections: ChatSection[]) => sections.filter((s) => s.id !== event.sectionId);
+      const session = event.subagentId
+        ? updateSubagent(state.session, event.subagentId, (sub) => ({ ...sub, sections: drop(sub.sections) }))
+        : { ...state.session, sections: drop(state.session.sections) };
+      return { ...state, session };
+    }
+
     case "section.pinned": {
       if (!state.session || state.session.id !== event.sessionId) return state;
       const sections = state.session.sections.map((s) =>

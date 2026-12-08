@@ -66,6 +66,7 @@ import { describePreparedImage, prepareImageForModel } from "../models/image-pre
 import { buildLicensingToolDefinitions, buildMessagesFromLog, buildToolDefinitions } from "../context/prompt-builder.ts";
 import { MacroRegistry, type MacroDefinition } from "../context/macros.ts";
 import { estimatePromptTokens, isContextOverflowError, promptWasTruncated } from "../context/context-overflow.ts";
+import { cutOffNote, isDegenerateReply, truncatedReplyError } from "./degenerate-reply.ts";
 import { SKILL_INDEX_MACRO_ID, SkillRegistry } from "../context/skills.ts";
 import { defaultHubInert, McpHub } from "../mcp/mcp-hub.ts";
 import { teacodeHome } from "../models/native/common.ts";
@@ -3232,6 +3233,8 @@ export class SessionEngine {
 
         // What this step sends, to tell afterwards whether the server kept all of it.
         const sentEstimate = estimatePromptTokens({ systemPrompt, messages, tools });
+        /** Why the step's stream ended (`length`: cut at the token limit). */
+        let stepStopReason: string | undefined;
         const statsBefore = lastCacheStats;
         const stream = this.registry.stream({
           sessionKey: turnKey,
@@ -3452,6 +3455,8 @@ export class SessionEngine {
                 subagentId: opts.subagentId,
               });
             }
+          } else if (chunk.type === "done") {
+            stepStopReason = chunk.stopReason;
           } else if (chunk.type === "error") {
             turnError = chunk.message;
           }
@@ -3489,6 +3494,38 @@ export class SessionEngine {
               await this.compactor.compactAfterOverflow(sessionId, resolved.model);
             }
           }
+        }
+
+        // Cut at the token limit before saying anything usable (a 1-token `<tool_call>`, a
+        // half-written command): never the answer, and its calls don't run. Dropped; the
+        // conversation is folded and the step asked again once, as for an overflow.
+        if (
+          !nativeAgent &&
+          !turnError &&
+          !abortController.signal.aborted &&
+          isDegenerateReply({
+            stopReason: stepStopReason,
+            text: assistantText,
+            toolCalls: completedToolCalls.filter((c) => c.name !== "write").length,
+            writes: liveWriteState.size,
+          })
+        ) {
+          if (plainTextSection) {
+            openSections.settle(plainTextSection.id);
+            this.emit({ type: "section.dropped", sessionId, sectionId: plainTextSection.id, subagentId: opts.subagentId });
+          }
+          if (!opts.subagentId && !overflowRetried && (await this.compactor.compactAfterOverflow(sessionId, resolved.model))) {
+            overflowRetried = true;
+            continue;
+          }
+          // Nothing to fold (or already folded): one more try, told to keep it short.
+          if (!thinkingOnlyNudged) {
+            thinkingOnlyNudged = true;
+            await this.injectNote(sessionId, cutOffNote(), opts.subagentId);
+            continue;
+          }
+          turnError = truncatedReplyError(resolved.model.displayName);
+          break;
         }
 
         // The step's text is a reply, whether or not tool calls follow it

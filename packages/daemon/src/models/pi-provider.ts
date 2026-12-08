@@ -15,11 +15,15 @@ import {
   type ThinkingLevel,
   type Tool,
 } from "@earendil-works/pi-ai";
+import { clampMaxTokensToContext } from "@earendil-works/pi-ai/api/simple-options";
+import { estimateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
+import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import type { ModelInfo, ReasoningLevel } from "@teacode/protocol";
 import { withPlainUserTurn } from "../context/context-overflow.ts";
 import { prepareImageForModel } from "./image-prep.ts";
 import { inferModelModalities } from "./modalities.ts";
-import type { CanonicalMessage, ModelProviderAdapter, StreamChunk, StreamRequest } from "./types.ts";
+import { OLLAMA_CHAT_API } from "./ollama-chat.ts";
+import type { CanonicalMessage, MeasuredUsage, ModelProviderAdapter, StreamChunk, StreamRequest } from "./types.ts";
 
 
 function inferAgentAlias(provider: string, modelId: string): string {
@@ -38,6 +42,44 @@ function inferAgentAlias(provider: string, modelId: string): string {
 function toPiThinkingLevel(level: ReasoningLevel): ThinkingLevel | undefined {
   if (level === "none") return undefined;
   return level as ThinkingLevel;
+}
+
+function piUsage(m: MeasuredUsage | undefined): AssistantMessage["usage"] {
+  const input = m?.input ?? 0;
+  const output = m?.output ?? 0;
+  const cacheRead = m?.cacheRead ?? 0;
+  const cacheWrite = m?.cacheWrite ?? 0;
+  return {
+    input,
+    output,
+    cacheRead,
+    cacheWrite,
+    totalTokens: input + output + cacheRead + cacheWrite,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  };
+}
+
+/**
+ * The least reply budget teacode sends: a few thousand tokens, or an eighth of
+ * a small window, never more than the model's own limit. pi-ai fits max_tokens
+ * into what its prompt estimate leaves of the window, down to 1; a request
+ * that would get less than this is refused as too long instead (the engine
+ * compacts and asks again), so the model never answers into a 1-token budget.
+ * Claude Code likewise stops shrinking max_tokens at a floor and compacts.
+ */
+export function minReplyTokens(model: Pick<Model<Api>, "contextWindow" | "maxTokens">): number {
+  const window = model.contextWindow > 0 ? model.contextWindow : 128_000;
+  return Math.min(model.maxTokens > 0 ? model.maxTokens : Infinity, Math.max(1_024, Math.min(4_096, Math.floor(window / 8))));
+}
+
+/** The reply budget pi-ai will send for `context`, and the prompt size it estimated. */
+export function replyBudget(model: Model<Api>, context: Context): { maxTokens: number; promptTokens: number } {
+  // As streamSimple sees it: the system prompt and tools ride in the transcript.
+  const transcript = normalizeContext(context);
+  return {
+    maxTokens: clampMaxTokensToContext(model, transcript, model.maxTokens),
+    promptTokens: estimateContextTokens(transcript).tokens,
+  };
 }
 
 async function toPiMessages(messages: CanonicalMessage[], model: Model<Api>): Promise<Message[]> {
@@ -76,14 +118,10 @@ async function toPiMessages(messages: CanonicalMessage[], model: Model<Api>): Pr
         api: model.api,
         provider: model.provider,
         model: model.id,
-        usage: {
-          input: 0,
-          output: 0,
-          cacheRead: 0,
-          cacheWrite: 0,
-          totalTokens: 0,
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-        },
+        // What the server reported for this reply, when this model measured it: pi-ai sizes the
+        // prompt from the last one (plus an estimate of what followed) instead of characters
+        // and a fixed cost per image, which overcounted image-heavy chats past the window.
+        usage: piUsage(msg.usage?.model === `${model.provider}/${model.id}` ? msg.usage : undefined),
         stopReason: msg.toolCalls && msg.toolCalls.length > 0 ? "toolUse" : "stop",
         timestamp: now,
       });
@@ -193,6 +231,22 @@ export class PiAiProviderAdapter implements ModelProviderAdapter {
       messages: await toPiMessages(withPlainUserTurn(req.messages), piModel),
       tools: piTools,
     };
+
+    // Too little room left for a reply: say the prompt is too long (an overflow the engine
+    // compacts for and retries) rather than let the model answer into a few tokens.
+    // (Not for Ollama's /api/chat, which skips pi-ai's clamp: Ollama ends the reply where the window does.)
+    const budget = piModel.api === OLLAMA_CHAT_API ? null : replyBudget(piModel, context);
+    const floor = minReplyTokens(piModel);
+    if (budget && budget.maxTokens < floor) {
+      yield {
+        type: "error",
+        message:
+          `The prompt is too long for ${piModel.name || piModel.id}'s ${piModel.contextWindow.toLocaleString("en-US")}-token window: ` +
+          `about ${budget.promptTokens.toLocaleString("en-US")} tokens leave only ${Math.max(0, budget.maxTokens).toLocaleString("en-US")} for the reply ` +
+          `(at least ${floor.toLocaleString("en-US")} needed).`,
+      };
+      return;
+    }
 
     const researchPayload =
       req.role === "researcher" &&

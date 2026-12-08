@@ -984,6 +984,10 @@ export const WireMessageSchema = z.discriminatedUnion("role", [
     toolCalls: z
       .array(z.object({ id: z.string(), name: z.string(), arguments: z.record(z.string(), z.unknown()) }))
       .optional(),
+    /** What the server reported for this reply, as the peer names the model (`provider/id`). */
+    usage: z
+      .object({ model: z.string(), input: z.number(), output: z.number(), cacheRead: z.number(), cacheWrite: z.number() })
+      .optional(),
   }),
   z.object({
     role: z.literal("toolResult"),
@@ -1977,6 +1981,17 @@ export const DaemonEventSchema = z.discriminatedUnion("type", [
     type: z.literal("section.updated"),
     sessionId: z.string(),
     section: ChatSectionSchema,
+  }),
+  /**
+   * A reply that streamed (`section.delta`) but will never be written: it was
+   * cut off at the token limit before saying anything usable, and the step is
+   * asked again. Clients remove what they showed of it.
+   */
+  z.object({
+    type: z.literal("section.dropped"),
+    sessionId: z.string(),
+    sectionId: z.string(),
+    subagentId: z.string().optional(),
   }),
   z.object({
     type: z.literal("section.pinned"),
