@@ -393,11 +393,15 @@ const WEBVIEW2_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSm
 fn prepare_browser_webview(
     initial_url: &str,
     ephemeral: bool,
-) -> (wry::WebViewBuilder<'static>, mpsc::Receiver<BrowserIpcEvent>, String) {
+) -> (
+    wry::WebViewBuilder<'static>,
+    mpsc::Receiver<BrowserIpcEvent>,
+    mpsc::Sender<BrowserIpcEvent>,
+    String,
+) {
     let url = normalize_url(initial_url);
     let (ipc_tx, ipc_rx) = mpsc::channel::<BrowserIpcEvent>();
 
-    let tx_ipc = ipc_tx.clone();
     let tx_title = ipc_tx.clone();
     let tx_nav = ipc_tx.clone();
 
@@ -423,90 +427,6 @@ fn prepare_browser_webview(
         // Answers cookie-consent popups with "reject" in every frame (on
         // Windows, init scripts always reach subframes).
         .with_initialization_script(crate::browser_blocking::AUTOCONSENT_SCRIPT)
-        .with_ipc_handler(move |req| {
-            if let Ok(parsed) = serde_json::from_str::<RawIpcMessage>(req.body()) {
-                let ev = match parsed {
-                    RawIpcMessage::ExecResult {
-                        req_id,
-                        ok,
-                        value,
-                        console,
-                        error,
-                    } => BrowserIpcEvent::ExecResult {
-                        req_id,
-                        ok,
-                        value,
-                        console,
-                        error,
-                    },
-                    RawIpcMessage::InputResult {
-                        req_id,
-                        ok,
-                        summary,
-                        error,
-                    } => BrowserIpcEvent::InputResult {
-                        req_id,
-                        ok,
-                        summary,
-                        error,
-                    },
-                    RawIpcMessage::MoveResult {
-                        req_id,
-                        ok,
-                        x,
-                        y,
-                        error,
-                    } => BrowserIpcEvent::MoveResult {
-                        req_id,
-                        ok,
-                        x,
-                        y,
-                        error,
-                    },
-                    RawIpcMessage::ConsoleLog { level, text } => {
-                        BrowserIpcEvent::ConsoleLog { level, text }
-                    }
-                    RawIpcMessage::NetworkError {
-                        method,
-                        url,
-                        status,
-                    } => BrowserIpcEvent::NetworkError {
-                        method,
-                        url,
-                        status,
-                    },
-                    RawIpcMessage::PageLoaded {
-                        url,
-                        title,
-                        width,
-                        height,
-                    } => BrowserIpcEvent::PageLoaded {
-                        url,
-                        title,
-                        width,
-                        height,
-                    },
-                    RawIpcMessage::ElementPicked {
-                        selector,
-                        tag,
-                        text,
-                        x,
-                        y,
-                        width,
-                        height,
-                    } => BrowserIpcEvent::ElementPicked {
-                        selector,
-                        tag,
-                        text,
-                        x,
-                        y,
-                        width,
-                        height,
-                    },
-                };
-                let _ = tx_ipc.send(ev);
-            }
-        })
         .with_document_title_changed_handler(move |t| {
             let _ = tx_title.send(BrowserIpcEvent::TitleChanged { title: t });
         })
@@ -521,7 +441,81 @@ fn prepare_browser_webview(
         builder = builder.with_incognito(true);
     }
 
-    (builder, ipc_rx, url)
+    // Page messages (see `BROWSER_INIT_SCRIPT`). Wry's own IPC handler builds an
+    // `http::Uri` from the sender's URL on Windows and silently drops every
+    // message from a page whose URL it can't parse (file:, data:),
+    // so Windows receives them in `attach_page_messages` instead.
+    #[cfg(not(target_os = "windows"))]
+    {
+        let tx_ipc = ipc_tx.clone();
+        builder = builder.with_ipc_handler(move |req| {
+            if let Some(ev) = parse_ipc_message(req.body()) {
+                let _ = tx_ipc.send(ev);
+            }
+        });
+    }
+
+    (builder, ipc_rx, ipc_tx, url)
+}
+
+/// Decode one message the page's injected script posted.
+fn parse_ipc_message(body: &str) -> Option<BrowserIpcEvent> {
+    Some(match serde_json::from_str::<RawIpcMessage>(body).ok()? {
+        RawIpcMessage::ExecResult { req_id, ok, value, console, error } => {
+            BrowserIpcEvent::ExecResult { req_id, ok, value, console, error }
+        }
+        RawIpcMessage::InputResult { req_id, ok, summary, error } => {
+            BrowserIpcEvent::InputResult { req_id, ok, summary, error }
+        }
+        RawIpcMessage::MoveResult { req_id, ok, x, y, error } => {
+            BrowserIpcEvent::MoveResult { req_id, ok, x, y, error }
+        }
+        RawIpcMessage::ConsoleLog { level, text } => BrowserIpcEvent::ConsoleLog { level, text },
+        RawIpcMessage::NetworkError { method, url, status } => {
+            BrowserIpcEvent::NetworkError { method, url, status }
+        }
+        RawIpcMessage::PageLoaded { url, title, width, height } => {
+            BrowserIpcEvent::PageLoaded { url, title, width, height }
+        }
+        RawIpcMessage::ElementPicked { selector, tag, text, x, y, width, height } => {
+            BrowserIpcEvent::ElementPicked { selector, tag, text, x, y, width, height }
+        }
+    })
+}
+
+/// Receive the page's `window.chrome.webview.postMessage` calls straight from
+/// WebView2, whatever the page's origin. Wry's handler is not used: it parses
+/// the sender's URL as an `http::Uri`, which fails for `file:///...` and
+/// `data:` URLs, and then drops the message, so a local page never
+/// reported its load or anything else. Every message comes from the page's
+/// own script, exactly as with an http page, so a local page gains no power.
+#[cfg(target_os = "windows")]
+fn attach_page_messages(
+    webview: &wry::WebView,
+    tx: mpsc::Sender<BrowserIpcEvent>,
+) -> anyhow::Result<()> {
+    use webview2_com::WebMessageReceivedEventHandler;
+    use windows::core::PWSTR;
+    use wry::WebViewExtWindows as _;
+
+    let handler = WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        let mut raw = PWSTR::null();
+        // Not a string message: not ours.
+        if unsafe { args.TryGetWebMessageAsString(&mut raw) }.is_err() || raw.is_null() {
+            return Ok(());
+        }
+        if let Some(ev) = parse_ipc_message(&webview2_com::take_pwstr(raw)) {
+            let _ = tx.send(ev);
+        }
+        Ok(())
+    }));
+    let mut token = 0i64;
+    // The registration lives as long as the WebView, which owns the handler.
+    unsafe { webview.webview().add_WebMessageReceived(&handler, &mut token)? };
+    Ok(())
 }
 
 fn finish_browser_pane<T: 'static>(
@@ -593,8 +587,9 @@ pub fn build_raw_browser_webview(
         }
     }
 
-    let (builder, ipc_rx, url) = prepare_browser_webview(initial_url, ephemeral);
+    let (builder, ipc_rx, ipc_tx, url) = prepare_browser_webview(initial_url, ephemeral);
     let raw_webview = builder.build_as_child(&BorrowedParentWindow(parent))?;
+    attach_page_messages(&raw_webview, ipc_tx)?;
     if !ephemeral {
         crate::browser_blocking::ensure_installed(&raw_webview);
     }
@@ -648,7 +643,7 @@ pub fn create_browser_pane<T: 'static>(
     window: &mut Window,
     cx: &mut Context<T>,
 ) -> anyhow::Result<BrowserPane> {
-    let (builder, ipc_rx, url) = prepare_browser_webview(initial_url, ephemeral);
+    let (builder, ipc_rx, _ipc_tx, url) = prepare_browser_webview(initial_url, ephemeral);
 
     let webview_entity = cx.new(|cx| {
         let wv = gpui_webview::WebView::build(builder, window, cx)
@@ -958,9 +953,13 @@ pub const BROWSER_INIT_SCRIPT: &str = r##"
 (() => {
   if (window.__teacode) return;
 
+  // WebView2's own bridge works from any origin (file:, data:);
+  // wry's `window.ipc` is the fallback on other platforms. Captured now so the
+  // page can't swap it later.
+  const bridge = (window.chrome && window.chrome.webview) || window.ipc;
   const post = (obj) => {
     try {
-      window.ipc.postMessage(JSON.stringify(obj));
+      bridge.postMessage(JSON.stringify(obj));
     } catch (_) {}
   };
 
@@ -1497,7 +1496,7 @@ pub const BROWSER_INIT_SCRIPT: &str = r##"
 
 #[cfg(test)]
 mod tests {
-    use super::{capture_size, offscreen_bounds};
+    use super::{capture_size, offscreen_bounds, parse_ipc_message, BrowserIpcEvent, BROWSER_INIT_SCRIPT};
 
     #[test]
     fn capture_size_keeps_a_laid_out_tab_and_replaces_a_default_one() {
@@ -1519,5 +1518,55 @@ mod tests {
         let ((x, _), (w, h)) = offscreen_bounds(0, -5);
         assert_eq!((w, h), (1, 1));
         assert!(x + w <= 0);
+    }
+
+    #[test]
+    fn parses_every_message_the_init_script_posts() {
+        let page = parse_ipc_message(
+            r#"{"type":"page_loaded","url":"file:///C:/a.html","title":"Browser","width":800,"height":600}"#,
+        );
+        assert!(matches!(
+            page,
+            Some(BrowserIpcEvent::PageLoaded { ref url, width: 800, height: 600, .. })
+                if url == "file:///C:/a.html"
+        ));
+        let cases = [
+            r#"{"type":"exec_result","req_id":"1","ok":true,"value":"2","console":["x"]}"#,
+            r#"{"type":"input_result","req_id":"1","ok":true,"summary":"ok"}"#,
+            r#"{"type":"move_result","req_id":"1","ok":true,"x":1,"y":2}"#,
+            r#"{"type":"console_log","level":"log","text":"hi"}"#,
+            r#"{"type":"network_error","method":"GET","url":"u","status":404}"#,
+            r#"{"type":"element_picked","selector":"a","tag":"a"}"#,
+        ];
+        for case in cases {
+            assert!(parse_ipc_message(case).is_some(), "{case}");
+        }
+    }
+
+    #[test]
+    fn ignores_messages_that_are_not_ours() {
+        assert!(parse_ipc_message("hello").is_none());
+        assert!(parse_ipc_message(r#"{"type":"nope"}"#).is_none());
+        assert!(parse_ipc_message(r#"{"type":"page_loaded"}"#).is_none());
+    }
+
+    /// Why Windows doesn't use wry's IPC handler: it turns the sender's URL
+    /// into an `http::Uri` and drops the message when that fails, which it does
+    /// for file: and data: pages.
+    #[test]
+    fn wry_ipc_would_reject_local_page_urls() {
+        let parse = |url: &str| wry::http::Request::builder().uri(url).body(()).is_ok();
+        assert!(parse("https://example.com/a"));
+        assert!(!parse("file:///C:/Users/a/page.html"));
+        assert!(!parse("data:text/html,hi"));
+    }
+
+    #[test]
+    fn init_script_uses_the_webview2_bridge_before_wrys() {
+        let bridge = BROWSER_INIT_SCRIPT
+            .find("window.chrome.webview")
+            .expect("script reads WebView2's bridge");
+        let fallback = BROWSER_INIT_SCRIPT.find("|| window.ipc").expect("script falls back to wry's ipc");
+        assert!(bridge < fallback);
     }
 }
