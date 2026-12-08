@@ -63,8 +63,6 @@ pub enum BrowserIpcEvent {
         title: String,
         width: u32,
         height: u32,
-        /// What covers the page (e.g. `dialog "Cookie consent"`); empty when nothing does.
-        overlay: String,
     },
     TitleChanged {
         title: String,
@@ -130,8 +128,6 @@ enum RawIpcMessage {
         width: u32,
         #[serde(default)]
         height: u32,
-        #[serde(default)]
-        overlay: String,
     },
     ElementPicked {
         selector: String,
@@ -417,13 +413,11 @@ fn prepare_browser_webview(
                         title,
                         width,
                         height,
-                        overlay,
                     } => BrowserIpcEvent::PageLoaded {
                         url,
                         title,
                         width,
                         height,
-                        overlay,
                     },
                     RawIpcMessage::ElementPicked {
                         selector,
@@ -864,24 +858,12 @@ pub fn encode_frames_to_video(
     Ok((gif_path, "image/gif"))
 }
 
-/// The warning `tc browser page` appends to its summary when something covers the page, so a
-/// text-only model learns it must dismiss it first; empty when `overlay` is.
-pub fn overlay_note(overlay: &str) -> String {
-    let overlay = overlay.trim();
-    if overlay.is_empty() {
-        String::new()
-    } else {
-        format!(" | covered by {overlay}; dismiss it with exec")
-    }
-}
-
 /// Initialization script injected into every page in a Browser tab.
 /// Provides:
 /// 1. Independent Shadow DOM Agent Cursor + click ripples + optional coordinate grid + element picker
 /// 2. Console/error/failed-network capture
 /// 3. `window.__teacode` RPC bridge for `exec`, `move`, `input`
-pub const BROWSER_INIT_SCRIPT: &str = concat!(
-    r##"
+pub const BROWSER_INIT_SCRIPT: &str = r##"
 (() => {
   if (window.__teacode) return;
 
@@ -1386,24 +1368,14 @@ pub const BROWSER_INIT_SCRIPT: &str = concat!(
     },
   };
 
-"##,
-    include_str!("browser_overlay.js"),
-    r##"
-  // The page counts as loaded when the load event fires; a consent dialog often arrives
-  // moments later, so look again before reporting when nothing covers it yet.
   const reportLoaded = () => {
-    const send = (overlay) =>
-      post({
-        type: "page_loaded",
-        url: location.href,
-        title: document.title || location.hostname || "Browser",
-        width: window.innerWidth,
-        height: window.innerHeight,
-        overlay,
-      });
-    const now = tcOverlay();
-    if (now) send(now);
-    else setTimeout(() => send(tcOverlay()), 400);
+    post({
+      type: "page_loaded",
+      url: location.href,
+      title: document.title || location.hostname || "Browser",
+      width: window.innerWidth,
+      height: window.innerHeight,
+    });
   };
 
   window.addEventListener("load", reportLoaded);
@@ -1411,12 +1383,11 @@ pub const BROWSER_INIT_SCRIPT: &str = concat!(
     setTimeout(reportLoaded, 0);
   }
 })();
-"##
-);
+"##;
 
 #[cfg(test)]
 mod tests {
-    use super::{BROWSER_INIT_SCRIPT, capture_size, offscreen_bounds, overlay_note};
+    use super::{capture_size, offscreen_bounds};
 
     #[test]
     fn capture_size_keeps_a_laid_out_tab_and_replaces_a_default_one() {
@@ -1438,23 +1409,5 @@ mod tests {
         let ((x, _), (w, h)) = offscreen_bounds(0, -5);
         assert_eq!((w, h), (1, 1));
         assert!(x + w <= 0);
-    }
-
-    #[test]
-    fn overlay_note_is_empty_without_an_overlay_and_one_short_line_with() {
-        assert_eq!(overlay_note(""), "");
-        assert_eq!(overlay_note("  "), "");
-        let note = overlay_note(r#"dialog "Cookie consent" #cc"#);
-        assert_eq!(note, r#" | covered by dialog "Cookie consent" #cc; dismiss it with exec"#);
-        assert!(!note.contains('\n'));
-    }
-
-    #[test]
-    fn init_script_carries_the_overlay_check_and_reports_it_with_the_page() {
-        assert!(BROWSER_INIT_SCRIPT.contains("const tcOverlay = () =>"));
-        assert!(BROWSER_INIT_SCRIPT.contains("overlay,"));
-        // The shared snippet sits inside the injected IIFE, not after it.
-        let at = BROWSER_INIT_SCRIPT.find("const tcOverlay").unwrap();
-        assert!(at < BROWSER_INIT_SCRIPT.rfind("})();").unwrap());
     }
 }

@@ -5620,7 +5620,7 @@ impl TeaCodeApp {
                             );
                         }
                     }
-                    BrowserIpcEvent::PageLoaded { url, title, width, height, overlay } => {
+                    BrowserIpcEvent::PageLoaded { url, title, width, height } => {
                         let user_nav = !self.browsers[idx].last_nav_by_agent;
                         self.browsers[idx].loading = false;
                         self.browsers[idx].agent_active = false;
@@ -5655,13 +5655,12 @@ impl TeaCodeApp {
                                 String::new()
                             };
                             let summary = format!(
-                                "Loaded | {} | {} | {}x{}{}{}",
+                                "Loaded | {} | {} | {}x{}{}",
                                 self.browsers[idx].title,
                                 self.browsers[idx].url,
                                 self.browsers[idx].last_viewport_size.0,
                                 self.browsers[idx].last_viewport_size.1,
-                                err_suffix,
-                                crate::browser::overlay_note(&overlay)
+                                err_suffix
                             );
                             for req_id in waiters {
                                 self.send_browser_cmd_result(
