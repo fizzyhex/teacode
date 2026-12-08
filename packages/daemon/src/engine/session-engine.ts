@@ -91,6 +91,7 @@ import {
   sectionUnpinnedNote,
   shellCompletedNote,
   tabHelpNote,
+  thinkingOnlyNote,
   userCheckboxToggledNote,
   userScriptRanNote,
   withFilePaths,
@@ -3113,6 +3114,8 @@ export class SessionEngine {
     let turnError: string | undefined;
 
     let pendingLicensingPrompt = effectiveRole !== "licensing" ? opts.licensingPrompt : undefined;
+    /** A reply that was only thinking got its one re-prompt this turn (see thinkingOnlyNote). */
+    let thinkingOnlyNudged = false;
 
     try {
       for (let iter = 0; iter < MAX_TOOL_ITERATIONS; iter++) {
@@ -3447,6 +3450,24 @@ export class SessionEngine {
           if (writeTip) {
             await this.injectNote(sessionId, writeTip, opts.subagentId);
           }
+        }
+
+        // Thinking with nothing said and no tool called would end the turn
+        // with an empty reply (some models stop right after their reasoning):
+        // ask once more, in a hidden note; a second time, the turn ends. Only
+        // teacode's own loop: vendor agents run their own.
+        if (
+          !thinkingOnlyNudged &&
+          !nativeAgent &&
+          completedToolCalls.length === 0 &&
+          !turnError &&
+          !abortController.signal.aborted &&
+          !assistantText.trim() &&
+          assistantThinking.trim()
+        ) {
+          thinkingOnlyNudged = true;
+          await this.injectNote(sessionId, thinkingOnlyNote(), opts.subagentId);
+          continue;
         }
 
         if (completedToolCalls.length === 0 || turnError || abortController.signal.aborted) {

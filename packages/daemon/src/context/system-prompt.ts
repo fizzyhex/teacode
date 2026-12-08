@@ -171,6 +171,11 @@ export function shellYieldNote(shellId: string, others: RunningShellLine[] = [])
   );
 }
 
+/** The model's reply was only thinking: the one hidden re-prompt before the turn ends. */
+export function thinkingOnlyNote(): string {
+  return formatNote("Continue: call a tool or reply to the user.");
+}
+
 /** Bash exited, but what it started with `&` still runs (as `shellId`, in the background). */
 export function shellLeftRunningNote(shellId: string): string {
   return formatNote(
