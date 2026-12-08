@@ -798,6 +798,28 @@ export class ShellManager {
     return true;
   }
 
+  /** Kill an active shell only if it belongs to `sessionId`. */
+  killShell(sessionId: string, toolId: string): boolean {
+    const entry = this.active.get(toolId);
+    if (!entry || entry.sessionId !== sessionId) return false;
+    return this.killProcess(toolId);
+  }
+
+  /** Kill all active shells belonging to a session (or one of its subagents). */
+  killSessionShells(sessionId: string, subagentId?: string): number {
+    const ids: string[] = [];
+    for (const [id, entry] of this.active) {
+      if (entry.sessionId === sessionId && entry.subagentId === subagentId) {
+        ids.push(id);
+      }
+    }
+    let killed = 0;
+    for (const id of ids) {
+      if (this.killProcess(id)) killed++;
+    }
+    return killed;
+  }
+
   killAll(): void {
     for (const entry of this.active.values()) {
       killProcessTree(entry.proc, this.msysBash());

@@ -3763,6 +3763,7 @@ export class SessionEngine {
     await this.store.saveSubagentMeta({
       id: subagentId,
       sessionId: opts.sessionId,
+      parentSubagentId: opts.subagentId,
       title,
       model: modelFull,
       displayName:
@@ -3789,11 +3790,13 @@ export class SessionEngine {
       type: "subagent.spawned",
       sessionId: opts.sessionId,
       subagentId,
+      parentSubagentId: opts.subagentId,
       title,
       model: modelFull,
       displayName: resolved.model.displayName,
       effort: resolved.reasoning,
       prompt: opts.prompt,
+      createdAt: now,
     });
     void this.emitSessionUpdated(opts.sessionId);
 
@@ -3916,20 +3919,85 @@ export class SessionEngine {
     }
   }
 
+  stopTool(sessionId: string, toolId: string): { stopped: boolean } {
+    const stopped = this.shells.killShell(sessionId, toolId);
+    if (stopped) void this.emitSessionUpdated(sessionId);
+    return { stopped };
+  }
+
   async closeSubagent(sessionId: string, subagentId: string): Promise<{ stopped: boolean }> {
+    // Cascade to nested child subagents first (bottom-up), then stop this subagent and its shells.
+    const allMetas = await this.store.listSubagentMetas(sessionId);
+    const childrenByParent = new Map<string, string[]>();
+    for (const m of allMetas) {
+      if (m.parentSubagentId) {
+        let list = childrenByParent.get(m.parentSubagentId);
+        if (!list) {
+          list = [];
+          childrenByParent.set(m.parentSubagentId, list);
+        }
+        list.push(m.id);
+      }
+    }
+    const descendants: string[] = [];
+    const seen = new Set<string>([subagentId]);
+    const queue = [subagentId];
+    while (queue.length > 0) {
+      const parent = queue.shift()!;
+      for (const childId of childrenByParent.get(parent) ?? []) {
+        if (seen.has(childId)) continue;
+        seen.add(childId);
+        descendants.push(childId);
+        queue.push(childId);
+      }
+    }
+
+    let anyStopped = false;
+    // Stop deepest descendants first
+    for (let i = descendants.length - 1; i >= 0; i--) {
+      const childId = descendants[i]!;
+      const childKey = `${sessionId}:${childId}`;
+      this.closedSubagents.add(childKey);
+      const childTurnRunning = this.stopSession(sessionId, childId);
+      const childShellsKilled = this.shells.killSessionShells(sessionId, childId) > 0;
+      const childMeta = await this.store.loadSubagentMeta(sessionId, childId);
+      const childWasActive = childTurnRunning || childShellsKilled || childMeta?.status === "running";
+      if (childMeta && childWasActive) {
+        childMeta.status = "stopped";
+        childMeta.finishedAt = new Date().toISOString();
+        await this.store.saveSubagentMeta(childMeta);
+      }
+      if (childWasActive) {
+        anyStopped = true;
+        this.activeSubagents.get(sessionId)?.delete(childId);
+        this.emit({
+          type: "subagent.finished",
+          sessionId,
+          subagentId: childId,
+          summary: "",
+          stopped: true,
+          closedByUser: true,
+        });
+      }
+    }
+
     const subKey = `${sessionId}:${subagentId}`;
     this.closedSubagents.add(subKey);
     const wasRunning = this.stopSession(sessionId, subagentId);
+    const shellsKilled = this.shells.killSessionShells(sessionId, subagentId) > 0;
     const subMeta = await this.store.loadSubagentMeta(sessionId, subagentId);
     const title = subMeta?.title ?? subagentId;
+    const wasActive = wasRunning || shellsKilled || subMeta?.status === "running";
 
-    if (subMeta && (wasRunning || subMeta.status === "running")) {
+    if (subMeta && wasActive) {
       subMeta.status = "stopped";
       subMeta.finishedAt = new Date().toISOString();
       await this.store.saveSubagentMeta(subMeta);
     }
 
-    if (wasRunning) {
+    if (wasActive) {
+      anyStopped = true;
+      this.activeSubagents.get(sessionId)?.delete(subagentId);
       this.emit({
         type: "subagent.finished",
         sessionId,
@@ -3945,7 +4013,8 @@ export class SessionEngine {
       this.wakeAgent(sessionId);
     }
 
-    return { stopped: wasRunning };
+    if (anyStopped) void this.emitSessionUpdated(sessionId);
+    return { stopped: anyStopped };
   }
 
   private async executeDelegate(

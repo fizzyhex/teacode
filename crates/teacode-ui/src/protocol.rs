@@ -684,6 +684,8 @@ pub struct TurnInfo {
 pub struct SubagentDetail {
     pub id: String,
     pub session_id: String,
+    #[serde(default)]
+    pub parent_subagent_id: Option<String>,
     pub title: String,
     pub model: String,
     #[serde(default)]
@@ -1492,6 +1494,8 @@ pub enum DaemonEvent {
         session_id: String,
         subagent_id: String,
         #[serde(default)]
+        parent_subagent_id: Option<String>,
+        #[serde(default)]
         title: Option<String>,
         model: String,
         #[serde(default)]
@@ -1499,6 +1503,8 @@ pub enum DaemonEvent {
         #[serde(default)]
         effort: Option<ReasoningLevel>,
         prompt: String,
+        #[serde(default)]
+        created_at: Option<String>,
     },
 
     #[serde(rename = "subagent.finished", rename_all = "camelCase")]

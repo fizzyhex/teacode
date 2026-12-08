@@ -1,0 +1,177 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { DaemonEvent, Principal } from "@teacode/protocol";
+import { authorize } from "../auth/authorization.ts";
+import { SessionEngine } from "../engine/session-engine.ts";
+import { SessionStore } from "../storage/session-store.ts";
+
+let root: string | null = null;
+
+async function makeEngine() {
+  root = await mkdtemp(join(tmpdir(), "teacode-running-tasks-"));
+  const store = new SessionStore({
+    home: join(root, "home"),
+    chatRoot: join(root, "chat"),
+    tmpRoot: join(root, "tmp"),
+  });
+  const engine = new SessionEngine({ store });
+  return { store, engine };
+}
+
+afterEach(async () => {
+  if (root) {
+    await rm(root, { recursive: true, force: true }).catch(() => {});
+    root = null;
+  }
+});
+
+describe("running tasks backend", () => {
+  test("tool.stop is owner-only in authorization rules", () => {
+    const ownerPrincipal: Principal = { kind: "owner", deviceId: "d1", deviceName: "PC" };
+    const guestDrive: Principal = {
+      kind: "guest",
+      inviteId: "inv1",
+      sessionId: "s1",
+      level: "drive",
+      displayName: "Guest",
+    };
+
+    expect(authorize(ownerPrincipal, "tool.stop", { sessionId: "s1", toolId: "t1" }, () => undefined)).toEqual({
+      ok: true,
+      ownItemsOnly: false,
+    });
+    expect(authorize(guestDrive, "tool.stop", { sessionId: "s1", toolId: "t1" }, () => undefined).ok).toBe(false);
+  });
+
+  test("SubagentMeta persists parentSubagentId and exposes it in SessionDetail", async () => {
+    const { store } = await makeEngine();
+    const session = await store.createSession("Nested test");
+    await store.createSubagentDir(session.id, "parent1");
+    await store.saveSubagentMeta({
+      id: "parent1",
+      sessionId: session.id,
+      title: "Parent task",
+      model: "test/m1",
+      prompt: "do parent",
+      status: "running",
+      createdAt: "2026-12-08T01:00:00.000Z",
+    });
+    await store.createSubagentDir(session.id, "child1");
+    await store.saveSubagentMeta({
+      id: "child1",
+      sessionId: session.id,
+      parentSubagentId: "parent1",
+      title: "Child task",
+      model: "test/m2",
+      prompt: "do child",
+      status: "running",
+      createdAt: "2026-12-08T01:01:00.000Z",
+    });
+
+    const detail = await store.getSessionDetail(session.id);
+    expect(detail?.subagents.map((s) => ({ id: s.id, parent: s.parentSubagentId }))).toEqual([
+      { id: "parent1", parent: undefined },
+      { id: "child1", parent: "parent1" },
+    ]);
+  });
+
+  test("tool.stop kills a background shell scoped to its session and emits tool.finished", async () => {
+    const { store, engine } = await makeEngine();
+    const session = await store.createSession("Shell stop test");
+    const events: DaemonEvent[] = [];
+    engine.onEvent((e) => events.push(e));
+
+    const res = await engine.shells.runShell({
+      sessionId: session.id,
+      title: "sleep",
+      command: "sleep 30",
+      yieldSeconds: 1,
+      background: true,
+    });
+    expect(res.backgrounded).toBe(true);
+    expect(engine.shells.isRunning(res.tool.id)).toBe(true);
+
+    // Wrong session id must not stop it
+    expect(engine.stopTool("other-session", res.tool.id)).toEqual({ stopped: false });
+    expect(engine.shells.isRunning(res.tool.id)).toBe(true);
+
+    // Correct session id stops it
+    expect(engine.stopTool(session.id, res.tool.id)).toEqual({ stopped: true });
+    expect(engine.shells.isRunning(res.tool.id)).toBe(false);
+
+    // Wait briefly for proc.exited -> tool.finished
+    const deadline = Date.now() + 3000;
+    while (!events.some((e) => e.type === "tool.finished" && e.tool.id === res.tool.id) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    expect(events.some((e) => e.type === "tool.finished" && e.tool.id === res.tool.id)).toBe(true);
+  });
+
+  test("closeSubagent cascades to nested child subagents and their background shells", async () => {
+    const { store, engine } = await makeEngine();
+    const session = await store.createSession("Cascade test");
+    const events: DaemonEvent[] = [];
+    engine.onEvent((e) => events.push(e));
+
+    await store.createSubagentDir(session.id, "p1");
+    await store.saveSubagentMeta({
+      id: "p1",
+      sessionId: session.id,
+      title: "Parent",
+      model: "test/m1",
+      prompt: "parent",
+      status: "running",
+      createdAt: "2026-12-08T01:00:00.000Z",
+    });
+    await store.createSubagentDir(session.id, "c1");
+    await store.saveSubagentMeta({
+      id: "c1",
+      sessionId: session.id,
+      parentSubagentId: "p1",
+      title: "Child",
+      model: "test/m2",
+      prompt: "child",
+      status: "running",
+      createdAt: "2026-12-08T01:01:00.000Z",
+    });
+    await store.createSubagentDir(session.id, "g1");
+    await store.saveSubagentMeta({
+      id: "g1",
+      sessionId: session.id,
+      parentSubagentId: "c1",
+      title: "Grandchild",
+      model: "test/m3",
+      prompt: "grandchild",
+      status: "running",
+      createdAt: "2026-12-08T01:02:00.000Z",
+    });
+
+    const childShell = await engine.shells.runShell({
+      sessionId: session.id,
+      subagentId: "c1",
+      title: "child bg",
+      command: "sleep 30",
+      yieldSeconds: 1,
+      background: true,
+    });
+    expect(engine.shells.isRunning(childShell.tool.id)).toBe(true);
+
+    const out = await engine.closeSubagent(session.id, "p1");
+    expect(out.stopped).toBe(true);
+    expect(engine.shells.isRunning(childShell.tool.id)).toBe(false);
+
+    const pMeta = await store.loadSubagentMeta(session.id, "p1");
+    const cMeta = await store.loadSubagentMeta(session.id, "c1");
+    const gMeta = await store.loadSubagentMeta(session.id, "g1");
+    expect(pMeta?.status).toBe("stopped");
+    expect(cMeta?.status).toBe("stopped");
+    expect(gMeta?.status).toBe("stopped");
+
+    const finishedIds = events
+      .filter((e): e is Extract<DaemonEvent, { type: "subagent.finished" }> => e.type === "subagent.finished")
+      .map((e) => e.subagentId);
+    expect(finishedIds).toEqual(["g1", "c1", "p1"]);
+  });
+});

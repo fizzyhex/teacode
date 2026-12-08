@@ -232,6 +232,7 @@ export interface SessionMeta {
 export interface SubagentMeta {
   id: string;
   sessionId: string;
+  parentSubagentId?: string;
   title: string;
   model: string;
   displayName?: string;
@@ -444,6 +445,7 @@ export class SessionStore {
       out.push({
         id: subMeta.id,
         sessionId: subMeta.sessionId,
+        parentSubagentId: subMeta.parentSubagentId,
         title: subMeta.title,
         model: subMeta.model,
         displayName: subMeta.displayName,

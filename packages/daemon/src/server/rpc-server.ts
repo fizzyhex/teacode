@@ -1348,6 +1348,11 @@ export class DaemonRpcServer implements UiCommandRouter {
           params.sessionId as string,
           params.subagentId as string,
         );
+      case "tool.stop":
+        return this.engine.stopTool(
+          params.sessionId as string,
+          params.toolId as string,
+        );
       case "section.pin":
         await this.engine.pinSection(params.sessionId as string, params.sectionPath as string);
         return { ok: true };
