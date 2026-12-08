@@ -1731,31 +1731,57 @@ button:disabled {
   color: var(--text-muted);
 }
 
-/* An ended turn's tool calls, folded into its "Worked for …" line. Opened,
-   the run lays its rows out as if it weren't there. Folded, it stays in the
-   page (hidden until found) with no height, and takes back the gap before it. */
+/* An ended turn's tool calls, folded into its "Worked for …" line. A run
+   opens and folds by easing its height (a grid row, 0fr to 1fr), opacity and
+   the gap before it. Folded, it stays in the page (hidden until found, which
+   Transcript.tsx sets once the fold has finished) with no height, and takes
+   back the gap before it. `.open` and `.instant` are set by FoldedTools. */
 .turn-tools {
-  display: contents;
-}
-
-.turn-tools[hidden] {
-  display: block;
+  display: grid;
+  grid-template-rows: 0fr;
   margin-top: -12px;
+  opacity: 0;
+  transition:
+    grid-template-rows var(--dur-slow) var(--ease-out),
+    margin-top var(--dur-slow) var(--ease-out),
+    opacity var(--dur-slow) var(--ease-out);
 }
 
-.turn-end {
+.turn-tools.open {
+  grid-template-rows: 1fr;
+  margin-top: 0;
+  opacity: 1;
+}
+
+.turn-tools.instant,
+.turn-tools.instant .turn-tools-rows {
+  transition: none;
+}
+
+/* The run clips its rows; they slide down from under the line above as it
+   grows, and back up under it as it folds. The line itself never moves. */
+.turn-tools-rows {
+  min-height: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  margin: -4px 0;
+  gap: 12px;
+  transform: translateY(-16px);
+  transition: transform var(--dur-slow) var(--ease-out);
 }
 
+.turn-tools.open .turn-tools-rows {
+  transform: none;
+}
+
+/* The line opens its turn, so it belongs to the reply below it more than to
+   the message above. */
 .turn-line {
   align-self: flex-start;
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  margin: 0;
+  margin: -2px 0 -4px;
   padding: 0 2px;
   background: none;
   border: none;
@@ -1772,7 +1798,7 @@ button:disabled {
 
 .turn-line-caret {
   flex-shrink: 0;
-  transition: transform var(--dur-fast) var(--ease-out);
+  transition: transform var(--dur-slow) var(--ease-out);
 }
 
 .turn-line-toggle[aria-expanded="true"] .turn-line-caret {

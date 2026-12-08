@@ -1,6 +1,7 @@
-// An ended turn's tool calls fold into its "Worked for …" line, which counts
-// them and opens them again in place (desktop: crates/teacode-ui/src/app/turn_tools.rs).
-// A running turn shows its tools live. Text, handovers, delegations, media,
+// An ended turn's tool calls fold into its "Worked for …" line, which sits
+// above the turn's reply (right after the message that started it), counts
+// the tool calls and opens them again in place (desktop:
+// crates/teacode-ui/src/app/turn_tools.rs). A running turn shows its tools live. Text, handovers, delegations, media,
 // asks, errors and tools still running in the background always stay in view.
 
 import { SWITCH_COMMAND } from "./handover.ts";
@@ -22,6 +23,7 @@ export interface FoldTurnInfo {
   id: string;
   startedAt: string;
   finishedAt?: string;
+  error?: string;
   durationMs?: number;
   tokensUsed?: number;
   usagePercent?: number;
@@ -121,6 +123,37 @@ export function groupFolded<T extends FoldItem>(items: readonly T[], plan: TurnT
     else units.push({ kind: "folded", turnId, open: plan.turns.get(turnId)?.expanded ?? false, items: [it] });
   }
   return units;
+}
+
+/**
+ * Where a turn's rows go in the timeline (sorted by `sortKey`, then `order`).
+ * The "Worked for …" line opens the turn: at its start, after the message
+ * that started it (always earlier) and before any tool call or reply that
+ * shares its timestamp. A failed turn says why where it ended, below what
+ * the model got to say.
+ */
+export const TURN_LINE_ORDER = 9_999;
+export const TURN_ERROR_ORDER = 35_000;
+
+export interface TurnEntry<T extends FoldTurnInfo> {
+  kind: "turn" | "turn-error";
+  sortKey: string;
+  order: number;
+  data: T;
+}
+
+/** The timeline entries of `turns`: a line for each ended turn, a note for each failed one. */
+export function turnEntries<T extends FoldTurnInfo>(turns: readonly T[]): TurnEntry<T>[] {
+  const entries: TurnEntry<T>[] = [];
+  turns.forEach((t, idx) => {
+    if (t.finishedAt) {
+      entries.push({ kind: "turn", sortKey: t.startedAt, order: TURN_LINE_ORDER, data: t });
+    }
+    if (t.error?.trim()) {
+      entries.push({ kind: "turn-error", sortKey: t.finishedAt ?? t.startedAt, order: TURN_ERROR_ORDER + idx, data: t });
+    }
+  });
+  return entries;
 }
 
 function plural(n: number, unit: string): string {

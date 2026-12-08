@@ -33,7 +33,8 @@ import { compactionInProgress } from "../state/context.ts";
 import { DeliveryTicks } from "./DeliveryTicks.tsx";
 import { NO_FOLLOW_UP_LABEL, shouldShowDeliveryTicks } from "../lib/delivery.ts";
 import { hiddenSwitchRowIds } from "../lib/handover.ts";
-import { formatTurnSummary, groupFolded, planTurnTools, type TurnFold } from "../lib/turn-tools.ts";
+import { holdLine } from "../lib/line-hold.ts";
+import { formatTurnSummary, groupFolded, planTurnTools, turnEntries, type TurnFold } from "../lib/turn-tools.ts";
 import { reasoningLabel } from "../lib/composer.ts";
 import { sectionByline, type SectionByline } from "../lib/section-author.ts";
 import { ProviderLogo } from "./ProviderLogo.tsx";
@@ -498,7 +499,7 @@ type TimelineItem =
   | { kind: "tool"; sortKey: string; order: number; data: ToolRunInfo }
   | { kind: "ask"; sortKey: string; order: number; data: AskInfo }
   | { kind: "compaction"; sortKey: string; order: number; data: CompactionInfo }
-  | { kind: "turn"; sortKey: string; order: number; data: TurnInfo };
+  | { kind: "turn" | "turn-error"; sortKey: string; order: number; data: TurnInfo };
 
 export function buildTimeline(
   messages: UserMessage[],
@@ -522,12 +523,10 @@ export function buildTimeline(
   sections.forEach((s, idx) =>
     items.push({ kind: "section", sortKey: s.createdAt, order: 20_000 + idx, data: s }),
   );
-  // An ended turn's "Worked for …" line, which folds its tool calls (lib/turn-tools.ts).
-  // A failed turn also says why there, not only in a toast that may never have been seen.
-  turns.forEach((t, idx) => {
-    if (!t.finishedAt && !t.error?.trim()) return;
-    items.push({ kind: "turn", sortKey: t.finishedAt ?? t.startedAt, order: 35_000 + idx, data: t });
-  });
+  // An ended turn's "Worked for …" line opens the turn and folds its tool calls
+  // (lib/turn-tools.ts). A failed turn also says why where it ended, not only in
+  // a toast that may never have been seen.
+  items.push(...turnEntries(turns));
   items.sort((a, b) => {
     const cmp = a.sortKey.localeCompare(b.sortKey);
     return cmp !== 0 ? cmp : a.order - b.order;
@@ -588,7 +587,12 @@ export function Transcript({
   // unread one) sits in the flow below its message.
   const last = items[items.length - 1];
   const lastKey =
-    !last || last.kind === "tool" || last.kind === "ask" || last.kind === "compaction" || last.kind === "turn"
+    !last ||
+    last.kind === "tool" ||
+    last.kind === "ask" ||
+    last.kind === "compaction" ||
+    last.kind === "turn" ||
+    last.kind === "turn-error"
       ? null
       : `${last.kind === "message" ? "m" : "s"}-${last.data.id}`;
   const dockedKey = active ? null : lastKey;
@@ -691,6 +695,13 @@ export function Transcript({
             />
           );
         }
+        if (item.kind === "turn-error") {
+          return (
+            <p key={`turn-error-${item.data.id}`} class="turn-error" role="note">
+              Turn failed: {item.data.error?.trim()}
+            </p>
+          );
+        }
         // The agent's own `tc switch` run: the handover line says it already.
         if (hiddenSwitchRows.has(item.data.id)) return null;
         if (item.data.tool === "handover") {
@@ -717,10 +728,26 @@ function setTurnToolsOpen(key: string, open: boolean) {
   openTurnTools.value = next;
 }
 
+/** True when the reader asked the system for less motion: toggles then snap. */
+function reducedMotion(): boolean {
+  return typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+/** Applies `change` to a fold with its transitions off, and lays it out before they come back on. */
+function withoutEasing(el: HTMLElement, change: () => void) {
+  el.classList.add("instant");
+  change();
+  void el.offsetHeight;
+  el.classList.remove("instant");
+}
+
 /**
- * A run of an ended turn's folded tool rows. They stay in the page, hidden
- * until found, so the browser's find in page still reaches them and opens
- * their turn.
+ * A run of an ended turn's tool rows. Opening and folding ease the run's
+ * height (a grid row going 0fr to 1fr) and opacity while the rows slide down
+ * from under the "Worked for …" line, which stays where it is (see
+ * `.turn-tools` in styles.css; reduced motion snaps instead). Folded, the rows stay in the
+ * page, hidden until found, so the browser's find in page still reaches them
+ * and opens their turn.
  */
 function FoldedTools({
   open,
@@ -734,23 +761,63 @@ function FoldedTools({
   const ref = useRef<HTMLDivElement>(null);
   const reveal = useRef(onReveal);
   reveal.current = onReveal;
-  // Set before paint, so folded rows never flash in.
+  const first = useRef(true);
+  // Set before paint, so folded rows never flash in. The `open` class is the
+  // grid's target size; it is driven here, not by the render, so a toggle can
+  // sequence "show, then grow" and "shrink, then hide".
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
-    if (open) el.removeAttribute("hidden");
-    else el.setAttribute("hidden", "until-found");
+    const snap = first.current || reducedMotion();
+    first.current = false;
+    let hideLater: number | undefined;
+    if (open) {
+      el.removeAttribute("hidden");
+      if (!el.classList.contains("open")) {
+        if (snap) withoutEasing(el, () => el.classList.add("open"));
+        else {
+          void el.offsetHeight; // the folded size is laid out before it grows
+          el.classList.add("open");
+        }
+      }
+    } else if (snap) {
+      withoutEasing(el, () => {
+        el.classList.remove("open");
+        el.setAttribute("hidden", "until-found");
+      });
+    } else {
+      el.classList.remove("open");
+      // `transitionend` hides it; this is for when it never fires (a page in the background).
+      hideLater = window.setTimeout(() => {
+        if (!el.classList.contains("open")) el.setAttribute("hidden", "until-found");
+      }, 400);
+    }
+    return () => window.clearTimeout(hideLater);
   }, [open]);
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const onMatch = () => reveal.current();
+    // The browser has already shown the match's rows (it dropped `hidden`):
+    // open without easing, so it scrolls to where the text will stay.
+    const onMatch = () => {
+      withoutEasing(el, () => el.classList.add("open"));
+      reveal.current();
+    };
+    // Hidden again once the fold has shrunk to nothing.
+    const onEnd = (e: TransitionEvent) => {
+      if (e.target !== el || e.propertyName !== "grid-template-rows") return;
+      if (!el.classList.contains("open")) el.setAttribute("hidden", "until-found");
+    };
     el.addEventListener("beforematch", onMatch);
-    return () => el.removeEventListener("beforematch", onMatch);
+    el.addEventListener("transitionend", onEnd);
+    return () => {
+      el.removeEventListener("beforematch", onMatch);
+      el.removeEventListener("transitionend", onEnd);
+    };
   }, []);
   return (
     <div ref={ref} class="turn-tools">
-      {children}
+      <div class="turn-tools-rows">{children}</div>
     </div>
   );
 }
@@ -758,28 +825,20 @@ function FoldedTools({
 /** An ended turn's line: "Worked for … ∙ 14 tool calls ∙ Burnt …", opening its tool calls when it folds any. */
 function TurnLine({ turn, fold, onToggle }: { turn: TurnInfo; fold?: TurnFold; onToggle: () => void }) {
   const count = fold?.count ?? 0;
-  const error = turn.error?.trim();
-  return (
-    <div class="turn-end">
-      {error && (
-        <p class="turn-error" role="note">
-          Turn failed: {error}
-        </p>
-      )}
-      {turn.finishedAt &&
-        (count > 0 ? (
-          <button
-            type="button"
-            class="turn-line turn-line-toggle"
-            aria-expanded={fold!.expanded}
-            onClick={onToggle}
-          >
-            <span>{formatTurnSummary(turn, count)}</span>
-            <Icon name="caret-right" class="turn-line-caret icon-xs" />
-          </button>
-        ) : (
-          <p class="turn-line">{formatTurnSummary(turn, 0)}</p>
-        ))}
-    </div>
+  return count > 0 ? (
+    <button
+      type="button"
+      class="turn-line turn-line-toggle"
+      aria-expanded={fold!.expanded}
+      onClick={(e) => {
+        holdLine(e.currentTarget);
+        onToggle();
+      }}
+    >
+      <span>{formatTurnSummary(turn, count)}</span>
+      <Icon name="caret-right" class="turn-line-caret icon-xs" />
+    </button>
+  ) : (
+    <p class="turn-line">{formatTurnSummary(turn, 0)}</p>
   );
 }
