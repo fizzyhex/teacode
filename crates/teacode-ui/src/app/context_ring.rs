@@ -9,8 +9,8 @@ use crate::protocol::{AccessLevel, AuthorKind, CompactionInfo, ContextUsage};
 
 /// How long the card stays after the pointer leaves the ring or the card.
 const CARD_LINGER: Duration = Duration::from_millis(180);
-const CARD_W: f32 = 284.0;
-const RING_D: f32 = 18.0;
+const CARD_W: f32 = 288.0;
+const RING_D: f32 = 22.0;
 
 #[derive(Default)]
 pub(super) struct ContextUiState {
@@ -257,16 +257,23 @@ impl TeaCodeApp {
     pub(super) fn render_context_ring(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let usage = self.active_context_usage()?;
         let fill = (usage.used_tokens as f32 / usage.context_window as f32).clamp(0.0, 1.0);
+        let pct = (usage.used_tokens as f64 / usage.context_window as f64 * 100.0).round().min(100.0) as u64;
         let tone = context_ring_tone(usage.used_tokens, usage.context_window, usage.auto_compact_at);
         let color = match tone {
             RingTone::Low => colors::TEXT_SECONDARY(),
             RingTone::Warn => colors::ACCENT_AMBER(),
             RingTone::High => colors::ACCENT_RED(),
         };
+        let label_color = match tone {
+            RingTone::Low => colors::TEXT_MUTED(),
+            RingTone::Warn => colors::ACCENT_AMBER(),
+            RingTone::High => colors::ACCENT_RED(),
+        };
         let arc = color;
         // Red breathes (unless motion is reduced) so it's seen.
         let pulse = tone == RingTone::High && !crate::theme::reduce_motion();
-        let track = colors::BORDER_STRONG();
+        let track = tint(gpui::rgb(0xffffff), 0.14);
+        let center_fill = tint(gpui::rgb(0xffffff), 0.03);
         let open = self.context_ui.card_open();
         Some(
             div()
@@ -293,17 +300,40 @@ impl TeaCodeApp {
                         |_, _, _| {},
                         move |b, _, window, _| {
                             let c = b.center();
-                            let r = RING_D / 2.0 - 1.5;
-                            if let Some(p) = ring_path(c, r, 0.0, 1.0, 2.25) {
+                            let r = RING_D / 2.0 - 1.4;
+                            let inner_r = r - 1.5;
+                            window.paint_quad(gpui::PaintQuad {
+                                bounds: gpui::Bounds::new(
+                                    point(c.x - px(inner_r), c.y - px(inner_r)),
+                                    gpui::size(px(inner_r * 2.0), px(inner_r * 2.0)),
+                                ),
+                                corner_radii: px(inner_r).into(),
+                                background: center_fill.into(),
+                                border_widths: Default::default(),
+                                border_color: gpui::transparent_black(),
+                                border_style: Default::default(),
+                            });
+                            if let Some(p) = ring_path(c, r, 0.0, 1.0, 2.0) {
                                 window.paint_path(p, track);
                             }
-                            if let Some(p) = ring_path(c, r, 0.0, fill.max(0.02), 2.25) {
+                            if let Some(p) = ring_path(c, r, 0.0, fill.max(0.02), 2.0) {
                                 window.paint_path(p, arc);
                             }
                         },
                     )
                     .size(px(RING_D));
-                    let wrap = div().size(px(RING_D)).child(ring);
+                    let pct_text = div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .font_family(MONO_FONT)
+                        .text_size(px(if pct >= 100 { 6.5 } else { 7.5 }))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(label_color)
+                        .child(pct.to_string());
+                    let wrap = div().relative().size(px(RING_D)).child(ring).child(pct_text);
                     if pulse {
                         wrap.with_animation(
                             "context-ring-pulse",
@@ -340,6 +370,12 @@ impl TeaCodeApp {
             }
         };
         let pct = (usage.used_tokens as f64 / total as f64 * 100.0).round() as u64;
+        let tone = context_ring_tone(usage.used_tokens, usage.context_window, usage.auto_compact_at);
+        let pct_accent = match tone {
+            RingTone::Low => colors::TEXT_SECONDARY(),
+            RingTone::Warn => colors::ACCENT_AMBER(),
+            RingTone::High => colors::ACCENT_RED(),
+        };
         let compacting = self.active_session_id.as_ref().is_some_and(|id| self.context_ui.compacting.contains_key(id));
 
         let bar_w = CARD_W - 24.0;
@@ -478,25 +514,46 @@ impl TeaCodeApp {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(colors::TEXT_PRIMARY()).child("Context"))
+                    .gap(px(8.0))
+                    .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(colors::TEXT_PRIMARY()).child("Context"))
                     .child(
                         div()
                             .flex()
-                            .font_family(MONO_FONT)
-                            .text_size(px(11.5))
-                            .text_color(colors::TEXT_PRIMARY())
-                            .child(format!("{} / {}", format_tokens(usage.used_tokens), format_tokens(total)))
-                            .child(div().text_color(colors::TEXT_MUTED()).child(format!(" · {pct}%"))),
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(11.0))
+                                    .text_color(colors::TEXT_SECONDARY())
+                                    .child(format!("{} / {}", format_tokens(usage.used_tokens), format_tokens(total))),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded_full()
+                                    .bg(if tone == RingTone::Low { colors::BG_ACTIVE() } else { tint(pct_accent, 0.14) })
+                                    .border_1()
+                                    .border_color(if tone == RingTone::Low { colors::BORDER_SUBTLE() } else { tint(pct_accent, 0.32) })
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pct_accent)
+                                    .child(format!("{pct}%")),
+                            ),
                     ),
             )
             .child(
                 div()
                     .relative()
                     .w(px(bar_w))
-                    .h(px(6.0))
-                    .rounded(px(3.0))
-                    .bg(colors::BG_ACTIVE())
-                    .child(div().absolute().inset_0().rounded(px(3.0)).overflow_hidden().children(segs))
+                    .h(px(7.0))
+                    .rounded_full()
+                    .bg(colors::BG_VOID())
+                    .border_1()
+                    .border_color(colors::BORDER_SUBTLE())
+                    .child(div().absolute().inset(px(1.0)).rounded_full().overflow_hidden().children(segs))
                     .children(mark),
             )
             .child(div().flex().flex_col().gap(px(4.0)).children(rows))
@@ -556,33 +613,47 @@ impl TeaCodeApp {
         let has_summary = !c.summary.trim().is_empty();
         let id = c.id.clone();
         let session_id = self.active_session_id.clone().unwrap_or_default();
-        let line = || div().flex_1().h(px(1.0)).bg(colors::BORDER_STRONG());
+        let fade = |to_right: bool| {
+            let (a, b) = if to_right { (0.0, 0.85) } else { (0.85, 0.0) };
+            div().flex_1().h(px(1.0)).bg(gpui::linear_gradient(
+                90.,
+                gpui::linear_color_stop(tint(colors::BORDER_STRONG(), a), 0.),
+                gpui::linear_color_stop(tint(colors::BORDER_STRONG(), b), 1.),
+            ))
+        };
+        let pill = div()
+            .flex_shrink_0()
+            .h(px(24.0))
+            .px(px(10.0))
+            .rounded_full()
+            .bg(colors::BG_SURFACE())
+            .border_1()
+            .border_color(if expanded { colors::BORDER_STRONG() } else { colors::BORDER_SUBTLE() })
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .text_size(px(11.5))
+            .text_color(if expanded { colors::TEXT_SECONDARY() } else { colors::TEXT_MUTED() })
+            .when(has_summary, |d| {
+                d.hover(|s| s.bg(colors::BG_HOVER()).border_color(colors::BORDER_STRONG()).text_color(colors::TEXT_PRIMARY()))
+            })
+            .child(icon(Icon::ArrowsInSimple, scale::ICON_SM, if expanded { colors::ACCENT_LEAF() } else { colors::TEXT_MUTED() }))
+            .child(compaction_label(c))
+            .when(has_summary, |d| {
+                d.child(icon(if expanded { Icon::CaretUp } else { Icon::CaretDown }, 10.5, colors::TEXT_MUTED()))
+            });
         let rule = div()
             .id(SharedString::from(format!("compaction-{}", c.id)))
             .w_full()
-            .py(px(4.0))
+            .py(px(6.0))
             .flex()
             .items_center()
             .gap(px(10.0))
-            .text_size(px(11.5))
-            .text_color(colors::TEXT_MUTED())
-            .child(line())
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(icon(Icon::ArrowsInSimple, scale::ICON_SM, colors::TEXT_MUTED()))
-                    .child(compaction_label(c))
-                    .when(has_summary, |d| {
-                        d.child(icon(if expanded { Icon::CaretUp } else { Icon::CaretDown }, scale::ICON_SM, colors::TEXT_MUTED()))
-                    }),
-            )
-            .child(line())
+            .child(fade(true))
+            .child(pill)
+            .child(fade(false))
             .when(has_summary, |d| {
                 d.cursor_pointer()
-                    .hover(|s| s.text_color(colors::TEXT_SECONDARY()))
                     .on_click(cx.listener(move |this, _ev, _w, cx| this.toggle_compaction_summary(&id, cx)))
             })
             .when_some(c.instructions.clone(), |d, ins| d.tooltip(tooltip(format!("Instructions: {ins}"), None)));
@@ -595,13 +666,16 @@ impl TeaCodeApp {
             .when(expanded && has_summary, |d| {
                 d.child(
                     div()
+                        .relative()
+                        .overflow_hidden()
                         .w_full()
-                        .px(px(14.0))
-                        .py(px(10.0))
-                        .rounded(px(scale::RADIUS_CARD))
+                        .px(px(16.0))
+                        .py(px(12.0))
+                        .rounded(px(scale::RADIUS_FLOAT))
                         .border_1()
                         .border_color(colors::BORDER_SUBTLE())
                         .bg(colors::BG_SURFACE())
+                        .child(rim_light(0.06))
                         .child(self.render_markdown_blocks(&format!("compaction:{}", c.id), GROUP_CHAT, &session_id, "", &c.summary, false, cx)),
                 )
             })
@@ -610,31 +684,37 @@ impl TeaCodeApp {
 
     /// Where a running compaction will land.
     pub(super) fn render_compacting_break(&self) -> AnyElement {
+        let leaf = colors::ACCENT_LEAF();
         let fade = |to_right: bool| {
-            let (a, b) = if to_right { (0.0, 1.0) } else { (1.0, 0.0) };
+            let (a, b) = if to_right { (0.0, 0.35) } else { (0.35, 0.0) };
             div().flex_1().h(px(1.0)).bg(gpui::linear_gradient(
                 90.,
-                gpui::linear_color_stop(tint(colors::BORDER_STRONG(), a), 0.),
-                gpui::linear_color_stop(tint(colors::BORDER_STRONG(), b), 1.),
+                gpui::linear_color_stop(tint(leaf, a), 0.),
+                gpui::linear_color_stop(tint(leaf, b), 1.),
             ))
         };
         div()
             .w_full()
-            .py(px(4.0))
+            .py(px(6.0))
             .flex()
             .items_center()
             .gap(px(10.0))
-            .text_size(px(11.5))
-            .text_color(colors::TEXT_MUTED())
             .child(fade(true))
             .child(
                 div()
                     .flex_shrink_0()
+                    .h(px(24.0))
+                    .px(px(11.0))
+                    .rounded_full()
+                    .bg(tint(leaf, 0.07))
+                    .border_1()
+                    .border_color(tint(leaf, 0.28))
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .child(icon(Icon::ArrowsInSimple, scale::ICON_SM, colors::TEXT_MUTED()))
-                    .child(shimmer_text("compacting-label", "Compacting context…", colors::TEXT_MUTED())),
+                    .text_size(px(11.5))
+                    .child(icon(Icon::ArrowsInSimple, scale::ICON_SM, leaf))
+                    .child(shimmer_text("compacting-label", "Compacting context…", colors::TEXT_SECONDARY())),
             )
             .child(fade(false))
             .into_any_element()

@@ -7,9 +7,9 @@
 use super::*;
 use crate::mentions::{self, ModelHandle};
 
-const CARD_W: f32 = 300.0;
-const BANNER_H: f32 = 80.0;
-const AVATAR: f32 = 40.0;
+const CARD_W: f32 = 308.0;
+const BANNER_H: f32 = 84.0;
+const AVATAR: f32 = 44.0;
 
 /// A nickname shown before the daemon confirmed it, and the one it replaced.
 pub(super) struct NicknameUndo {
@@ -74,13 +74,18 @@ pub(super) fn banner_svg(logo: Option<&str>, tint: Rgba, card: Rgba, w: f32, h: 
         ));
         tiles = format!("<rect width=\"{w}\" height=\"{h}\" fill=\"url(#tiles)\" filter=\"url(#tint)\" opacity=\"0.34\"/>");
     }
-    // The wash and the marks fade into the card's own colour toward the bottom.
+    // The wash and the marks fade into the card's own colour toward the bottom,
+    // with a soft radial spotlight so the banner feels like an ID card header.
     format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">\
-         <defs>{defs}<linearGradient id=\"fade\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"{h}\" gradientUnits=\"userSpaceOnUse\">\
-         <stop offset=\"0\" stop-color=\"{card}\" stop-opacity=\"0\"/><stop offset=\"0.4\" stop-color=\"{card}\" stop-opacity=\"0.15\"/>\
+         <defs>{defs}\
+         <radialGradient id=\"glow\" cx=\"0.22\" cy=\"0.15\" r=\"0.85\">\
+         <stop offset=\"0\" stop-color=\"{tint}\" stop-opacity=\"0.28\"/><stop offset=\"1\" stop-color=\"{tint}\" stop-opacity=\"0\"/></radialGradient>\
+         <linearGradient id=\"fade\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"{h}\" gradientUnits=\"userSpaceOnUse\">\
+         <stop offset=\"0\" stop-color=\"{card}\" stop-opacity=\"0\"/><stop offset=\"0.45\" stop-color=\"{card}\" stop-opacity=\"0.18\"/>\
          <stop offset=\"1\" stop-color=\"{card}\" stop-opacity=\"1\"/></linearGradient></defs>\
-         <rect width=\"{w}\" height=\"{h}\" fill=\"{card}\"/><rect width=\"{w}\" height=\"{h}\" fill=\"{tint}\" opacity=\"0.14\"/>{tiles}\
+         <rect width=\"{w}\" height=\"{h}\" fill=\"{card}\"/><rect width=\"{w}\" height=\"{h}\" fill=\"{tint}\" opacity=\"0.10\"/>\
+         <rect width=\"{w}\" height=\"{h}\" fill=\"url(#glow)\"/>{tiles}\
          <rect width=\"{w}\" height=\"{h}\" fill=\"url(#fade)\"/></svg>"
     )
 }
@@ -240,11 +245,23 @@ impl TeaCodeApp {
         facts.push(row(
             "Model",
             div()
-                .truncate()
-                .font_family(MONO_FONT)
-                .text_size(px(11.))
-                .text_color(colors::TEXT_SECONDARY())
-                .child(format!("{}/{}", base_provider(&card.provider), card.model))
+                .flex()
+                .max_w_full()
+                .px(px(6.))
+                .py(px(1.5))
+                .rounded(px(scale::RADIUS_SM))
+                .bg(colors::BG_SURFACE())
+                .border_1()
+                .border_color(colors::BORDER_SUBTLE())
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.))
+                        .text_color(colors::TEXT_PRIMARY())
+                        .child(format!("{}/{}", base_provider(&card.provider), card.model)),
+                )
                 .into_any_element(),
         ));
         if let Some(m) = model {
@@ -265,7 +282,16 @@ impl TeaCodeApp {
                     Some(out) if out > 0 => format!("{} · {} out", format_tokens(m.context_window), format_tokens(out)),
                     _ => format_tokens(m.context_window),
                 };
-                facts.push(row("Context", text(ctx)));
+                facts.push(row(
+                    "Context",
+                    div()
+                        .truncate()
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.5))
+                        .text_color(colors::TEXT_SECONDARY())
+                        .child(ctx)
+                        .into_any_element(),
+                ));
             }
             let levels = m.reasoning_levels();
             if !levels.is_empty() {
@@ -273,10 +299,17 @@ impl TeaCodeApp {
                     let default = l == m.default_reasoning;
                     div()
                         .px(px(6.))
+                        .py(px(1.))
                         .rounded(px(scale::RADIUS_SM))
+                        .border_1()
                         .text_size(px(10.5))
-                        .when(default, |d| d.bg(pill_bg(colors::ACCENT_AMBER())).text_color(colors::ACCENT_AMBER()))
-                        .when(!default, |d| d.border_1().border_color(colors::BORDER_SUBTLE()).text_color(colors::TEXT_SECONDARY()))
+                        .font_weight(if default { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                        .when(default, |d| {
+                            d.bg(pill_bg(colors::ACCENT_AMBER()))
+                                .border_color(tint(colors::ACCENT_AMBER(), 0.35))
+                                .text_color(colors::ACCENT_AMBER())
+                        })
+                        .when(!default, |d| d.border_color(colors::BORDER_SUBTLE()).text_color(colors::TEXT_MUTED()))
                         .child(l.label())
                 }));
                 facts.push(row("Reasoning", chips.into_any_element()));
@@ -329,17 +362,33 @@ impl TeaCodeApp {
 
         let avatar = div()
             .absolute()
-            .left(px(14.))
-            .top(px(BANNER_H - AVATAR / 2.0 - 6.0))
+            .left(px(15.))
+            .top(px(BANNER_H - AVATAR / 2.0 - 4.0))
             .size(px(AVATAR))
-            .rounded(px(scale::RADIUS_CARD))
+            .rounded(px(11.))
             .bg(colors::BG_ELEVATED())
             .border_1()
-            .border_color(tint(brand, 0.45))
+            .border_color(tint(brand, 0.48))
+            .shadow(vec![
+                gpui::BoxShadow {
+                    color: gpui::hsla(0., 0., 0., 0.55),
+                    offset: point(px(0.), px(4.)),
+                    blur_radius: px(12.),
+                    spread_radius: px(-2.),
+                    inset: false,
+                },
+                gpui::BoxShadow {
+                    color: tint(brand, 0.16).into(),
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(10.),
+                    spread_radius: px(0.),
+                    inset: false,
+                },
+            ])
             .flex()
             .items_center()
             .justify_center()
-            .child(self.provider_logo(&card.provider, 22.0));
+            .child(self.provider_logo(&card.provider, 24.0));
 
         let panel = div()
             .id("model-profile")
@@ -348,7 +397,7 @@ impl TeaCodeApp {
             .opacity(presence)
             .occlude()
             .w(px(CARD_W))
-            .rounded(px(scale::RADIUS_FLOAT))
+            .rounded(px(scale::RADIUS_LG))
             .bg(colors::BG_POPOVER())
             .border_1()
             .border_color(colors::BORDER_STRONG())
@@ -362,18 +411,27 @@ impl TeaCodeApp {
                     .h(px(BANNER_H))
                     .when_some(banner, |d, image| d.child(img(image).absolute().inset_0().size_full().object_fit(ObjectFit::Fill))),
             )
-            .child(rim_light(0.09))
+            .child(rim_light(0.14))
             .child(avatar)
             .child(
                 div()
-                    .px(px(14.))
-                    .pt(px(AVATAR / 2.0 - 2.0))
-                    .pb(px(14.))
+                    .px(px(15.))
+                    .pt(px(AVATAR / 2.0))
+                    .pb(px(15.))
                     .flex()
                     .flex_col()
-                    .gap(px(12.))
+                    .gap(px(11.))
                     .child(name_block)
-                    .child(div().flex().flex_col().gap(px(6.)).children(facts)),
+                    .child(
+                        div()
+                            .pt(px(10.))
+                            .border_t_1()
+                            .border_color(colors::BORDER_SUBTLE())
+                            .flex()
+                            .flex_col()
+                            .gap(px(7.))
+                            .children(facts),
+                    ),
             );
 
         let (position, corner) = if card.above {

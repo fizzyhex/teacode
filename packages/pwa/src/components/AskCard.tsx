@@ -105,13 +105,23 @@ function PendingAsk({ ask }: { ask: AskInfo }) {
     }
   };
 
-  const preview = (text: string | undefined, cls: string) =>
-    text ? <pre class={`ask-preview ${cls}`}>{text}</pre> : <div class={`ask-preview ask-preview-empty ${cls}`}>No preview</div>;
+  const preview = (text: string | undefined, cls: string) => (
+    <div class={`ask-preview-box ${cls}`}>
+      <div class="ask-preview-head">PREVIEW</div>
+      {text ? (
+        <pre class="ask-preview">{text}</pre>
+      ) : (
+        <div class="ask-preview ask-preview-empty">No preview</div>
+      )}
+    </div>
+  );
 
   return (
     <section id={`ask-${ask.id}`} class="ask-card" role="group" aria-label={askTitle(ask)} tabIndex={0} onKeyDown={onKeyDown}>
       <header class="ask-head">
-        <Icon name="question" class="ask-icon" />
+        <span class="ask-icon-badge" aria-hidden="true">
+          <Icon name="question" class="ask-icon icon-sm" />
+        </span>
         <div class="ask-heading">
           <div class="ask-title">{askTitle(ask)}</div>
           {ask.background && <div class="ask-meta">Kept working while you decide</div>}
@@ -260,7 +270,9 @@ function ResolvedAsk({ ask }: { ask: AskInfo }) {
   return (
     <section id={`ask-${ask.id}`} class={answered ? "ask-card ask-card-done" : "ask-card ask-card-done ask-card-dismissed"}>
       <button type="button" class="ask-summary" aria-expanded={open} onClick={() => setOpen(!open)}>
-        <Icon name={answered ? "check" : "x"} class="ask-summary-icon icon-sm" />
+        <span class="ask-summary-badge" aria-hidden="true">
+          <Icon name={answered ? "check" : "x"} class="ask-summary-icon icon-xs" />
+        </span>
         <span class="ask-summary-line">{askSummary(ask)}</span>
         <Icon name={open ? "caret-up" : "caret-down"} class="ask-summary-caret icon-xs" />
       </button>
@@ -314,7 +326,7 @@ export function AskPendingPill() {
         el?.focus({ preventScroll: true });
       }}
     >
-      <Icon name="question" class="icon-xs" />
+      <span class="ask-pending-dot" aria-hidden="true" />
       <span>{count === 1 ? "A question is waiting" : `${count} questions waiting`}</span>
     </button>
   );
