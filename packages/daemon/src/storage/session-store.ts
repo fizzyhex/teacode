@@ -37,6 +37,7 @@ import { transcriptMessages } from "./user-messages.ts";
 import { keptOutput } from "../tools/kept-output.ts";
 import { compactionInfos, isContextBoundary } from "../context/active-context.ts";
 import { responseEditedTipNote, responseWrittenTipNote } from "../context/system-prompt.ts";
+import { legacyStepReplies, withStepReplies } from "./step-replies.ts";
 
 /** Section id to author, from a log's `section_author` entries (the last one wins). */
 export function sectionAuthorsFrom(entries: SessionLogEntry[]): Map<string, SectionAuthor> {
@@ -86,6 +87,8 @@ export type SessionLogEntry =
       text: string;
       thinking?: string;
       toolCalls?: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
+      /** The section `text` was written to. Absent from older logs (see step-replies.ts). */
+      sectionId?: string;
       usage?: CacheStats;
       /** The context's size after this reply, as the transport measured it (vendor agents). */
       context?: { tokens: number; window?: number };
@@ -161,6 +164,19 @@ export type SessionLogEntry =
       /** The turn's error, when it failed. */
       error?: string;
     };
+
+/**
+ * With no turn running, a tool the log left running that is not a live shell
+ * (its turn was stopped or the daemon went down mid-run) is shown as
+ * interrupted, as Resume would mark it, not as still working. The log keeps it.
+ */
+export function settleStaleTools(tools: ToolRunInfo[], isShellRunning: (id: string) => boolean): ToolRunInfo[] {
+  return tools.map((t) =>
+    (t.status === "running" || t.status === "backgrounded") && !isShellRunning(t.id)
+      ? { ...t, status: "interrupted" as const, exitCode: undefined }
+      : t,
+  );
+}
 
 /** What an unread message still needs when the agent reads it (attachments are already saved). */
 export interface UnreadPayload {
@@ -524,7 +540,10 @@ export class SessionStore {
       const subTurns = this.reconstructTurns(subLog, subagentId);
       const subMessages = transcriptMessages(subLog);
       const hidden = new Set(subMeta.hiddenSections ?? []);
-      const subSections = allSections.filter((s) => s.subagentId === subagentId && !hidden.has(s.id));
+      const subSections = withStepReplies(
+        allSections.filter((s) => s.subagentId === subagentId),
+        legacyStepReplies(subLog, subagentId),
+      ).filter((s) => !hidden.has(s.id));
       out.push({
         id: subMeta.id,
         sessionId: subMeta.sessionId,
@@ -677,9 +696,12 @@ export class SessionStore {
     if (!meta) return null;
     const allSections = await this.listSections(sessionId, meta.pinnedSections);
     const hiddenSections = new Set(meta.hiddenSections ?? []);
-    const sections = allSections.filter((s) => !s.subagentId && !hiddenSections.has(s.id));
     const subagents = await this.listSubagentDetails(sessionId, allSections);
     const entries = await this.readLog(sessionId);
+    const sections = withStepReplies(
+      allSections.filter((s) => !s.subagentId),
+      legacyStepReplies(entries),
+    ).filter((s) => !hiddenSections.has(s.id));
     const tools = this.reconstructTools(entries);
     const turns = this.reconstructTurns(entries);
     const hasInterruptedWork =
@@ -698,7 +720,7 @@ export class SessionStore {
       compactions: compactionInfos(entries),
       messages,
       sections,
-      tools,
+      tools: isShellRunning && !activeTurn ? settleStaleTools(tools, isShellRunning) : tools,
       turns,
       subagents,
       browsers: meta.browsers ?? [],

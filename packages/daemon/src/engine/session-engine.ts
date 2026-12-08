@@ -122,6 +122,9 @@ import { devicesInContext } from "../context/active-context.ts";
 import { getProviderSpec } from "../providers/catalog.ts";
 import { AskService, askReadyNote, claudeAnswers } from "./asks.ts";
 import { maxTurnSteps, stepLimitMarker } from "./turn-steps.ts";
+import { OpenSections } from "./open-sections.ts";
+import { labelStepReplies } from "../storage/step-replies.ts";
+import { displayNameForModelId } from "../models/openai-compat.ts";
 import { parseAskQuestions, type AskInfo } from "@teacode/protocol";
 import type { VendorQuestion } from "../models/native/permissions.ts";
 
@@ -1292,6 +1295,9 @@ export class SessionEngine {
       (shellId) => this.shells.isRunning(shellId),
     );
     if (!detail) return null;
+    const findModel = (provider: string, modelId: string) => this.registry.findModel(provider, modelId);
+    labelStepReplies(detail.sections, findModel, displayNameForModelId);
+    for (const sub of detail.subagents) labelStepReplies(sub.sections, findModel, displayNameForModelId);
     await this.schedules.ensureLoaded(id);
     detail.schedules = this.schedules.states(id);
     detail.asks = await this.asksSinceClear(id, await this.asks.list(id));
@@ -3136,6 +3142,9 @@ export class SessionEngine {
     const maxSteps = maxTurnSteps();
     let stepLimitHit = false;
     let lastStepRanTools = false;
+    /** Replies streamed but not yet written; the turn's end writes what is left. */
+    const openSections = new OpenSections();
+    const replyAuthor = sectionAuthorOf(resolved);
 
     try {
       for (let iter = 0; ; iter++) {
@@ -3262,12 +3271,14 @@ export class SessionEngine {
                 opts.subagentId,
               );
             }
+            openSections.update(plainTextSection, assistantText);
             this.emit({
               type: "section.delta",
               sessionId,
               sectionId: plainTextSection.id,
               displayPath: plainTextSection.displayPath,
               delta: chunk.delta,
+              author: replyAuthor,
               subagentId: opts.subagentId,
             });
           } else if (chunk.type === "tool_call_start") {
@@ -3286,12 +3297,14 @@ export class SessionEngine {
               if (parsed && typeof parsed.content === "string" && parsed.content.length > state.emittedLen) {
                 const delta = parsed.content.slice(state.emittedLen);
                 state.emittedLen = parsed.content.length;
+                openSections.update(state.preallocated, parsed.content);
                 this.emit({
                   type: "section.delta",
                   sessionId,
                   sectionId: state.preallocated.id,
                   displayPath: state.preallocated.displayPath,
                   delta,
+                  author: replyAuthor,
                   subagentId: opts.subagentId,
                 });
               }
@@ -3478,17 +3491,19 @@ export class SessionEngine {
           }
         }
 
-        // Persist plain text fallback into its allocated markdown section
+        // The step's text is a reply, whether or not tool calls follow it
+        // ("Let me check the tests:"): it lands as a section like any other.
         let persistedPlainTextSection: ChatSection | null = null;
-        if (plainTextSection && assistantText.trim().length > 0 && completedToolCalls.length === 0) {
+        if (plainTextSection && assistantText.trim().length > 0) {
           const section = await this.store.writeSection(sessionId, assistantText, {
-            author: sectionAuthorOf(resolved),
+            author: replyAuthor,
             subagentId: opts.subagentId,
             preallocated: plainTextSection,
           });
+          openSections.settle(plainTextSection.id);
           this.emit({ type: "section.updated", sessionId, section });
-          finalSummaryText = assistantText;
           persistedPlainTextSection = section;
+          if (completedToolCalls.length === 0) finalSummaryText = assistantText;
         }
 
         await this.store.appendLog(
@@ -3500,13 +3515,15 @@ export class SessionEngine {
             text: assistantText,
             thinking: assistantThinking || undefined,
             toolCalls: completedToolCalls.length > 0 ? completedToolCalls : undefined,
+            sectionId: persistedPlainTextSection?.id,
             usage: lastCacheStats,
             context: lastContext,
           },
           opts.subagentId,
         );
 
-        if (persistedPlainTextSection) {
+        // The tip is a note: it may not come between tool calls and their results.
+        if (persistedPlainTextSection && completedToolCalls.length === 0) {
           const writeTip = await this.store.claimResponseWriteTip(
             sessionId,
             opts.subagentId,
@@ -3573,10 +3590,11 @@ export class SessionEngine {
               store: this.store,
               sessionId,
               content,
-              author: sectionAuthorOf(resolved),
+              author: replyAuthor,
               subagentId: opts.subagentId,
               preallocated,
             });
+            if (preallocated) openSections.settle(preallocated.id);
             finalSummaryText = content;
             this.emit({ type: "section.updated", sessionId, section: res.section });
             await this.store.appendLog(
@@ -3708,6 +3726,13 @@ export class SessionEngine {
         }
       }
       this.turnTools.delete(turnKey);
+      // A reply cut off by a stop or an error keeps what was already shown.
+      for (const { target, text } of openSections.take()) {
+        const section = await this.store
+          .writeSection(sessionId, text, { author: replyAuthor, subagentId: opts.subagentId, preallocated: target })
+          .catch(() => null);
+        if (section) this.emit({ type: "section.updated", sessionId, section });
+      }
       // Interrupted to deliver a message: not a stop, and not an error either.
       const interrupted = this.interrupting.delete(turnKey);
       if (interrupted) turnError = undefined;

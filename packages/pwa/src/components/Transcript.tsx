@@ -36,7 +36,7 @@ import { hiddenSwitchRowIds } from "../lib/handover.ts";
 import { holdLine } from "../lib/line-hold.ts";
 import { formatTurnSummary, groupFolded, planTurnTools, turnEntries, type TurnFold } from "../lib/turn-tools.ts";
 import { reasoningLabel } from "../lib/composer.ts";
-import { sectionByline, type SectionByline } from "../lib/section-author.ts";
+import { continuingReplies, sectionByline, type SectionByline } from "../lib/section-author.ts";
 import { ProviderLogo } from "./ProviderLogo.tsx";
 import { AskCard } from "./AskCard.tsx";
 import { Icon, type IconName } from "./Icon.tsx";
@@ -600,6 +600,8 @@ export function Transcript({
     [items, openTurns, sessionId],
   );
   const units = useMemo(() => groupFolded(items, folds), [items, folds]);
+  // A run of replies by one author names it once, on the first.
+  const continuing = useMemo(() => continuingReplies(units), [units]);
   const thinking = currentThinking.value;
   const active = isCurrentTurnActive.value;
   const [focusedKey, setFocusedKey] = useState<string | null>(null);
@@ -713,7 +715,7 @@ export function Transcript({
               key={key}
               sessionId={sessionId}
               section={item.data}
-              byline={sectionByline(item.data, messages, models.value)}
+              byline={continuing.has(item.data.id) ? null : sectionByline(item.data, messages, models.value)}
               actionBarVisible={barVisible(key)}
               actionBarDocked={key === dockedKey}
               onSelect={() => toggleFocus(key)}

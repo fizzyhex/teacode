@@ -1489,6 +1489,9 @@ pub enum DaemonEvent {
         section_id: String,
         display_path: String,
         delta: String,
+        /// Who is writing it; daemons before this was sent have none.
+        #[serde(default)]
+        author: Option<SectionAuthor>,
         subagent_id: Option<String>,
     },
 

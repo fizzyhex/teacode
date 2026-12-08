@@ -393,8 +393,9 @@ export type SectionAuthor = z.infer<typeof SectionAuthorSchema>;
 
 export const ChatSectionSchema = z.object({
   id: z.string(), // e.g. "response-00001"
-  path: z.string(), // absolute path on disk
-  displayPath: z.string(), // e.g. "~/.chat/<id>/response-00001.md"
+  /** Absolute path on disk; empty for a reply kept only in the log (see step-replies.ts). */
+  path: z.string(),
+  displayPath: z.string(), // e.g. "~/.chat/<id>/response-00001.md"; empty with path
   content: z.string(),
   pinned: z.boolean(),
   agentId: z.string().optional(),
@@ -1968,6 +1969,8 @@ export const DaemonEventSchema = z.discriminatedUnion("type", [
     sectionId: z.string(),
     displayPath: z.string(),
     delta: z.string(),
+    /** Who is writing it, so a reply names its author while it streams. */
+    author: SectionAuthorSchema.optional(),
     subagentId: z.string().optional(),
   }),
   z.object({

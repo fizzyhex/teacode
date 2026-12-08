@@ -432,6 +432,7 @@ impl TeaCodeApp {
         let content = section.content.clone();
         let path = section.display_path.clone();
         let sec_id = section.id.clone();
+        let has_file = !section.path.is_empty();
         let key = row_key.clone();
         {
             let key_copy = key.clone();
@@ -472,6 +473,10 @@ impl TeaCodeApp {
                     }))
                     .into_any_element(),
             ]
+            .into_iter()
+            // A reply kept only in the log has no file to open.
+            .take(if has_file { 2 } else { 1 })
+            .collect()
         }
     }
 
@@ -481,7 +486,7 @@ impl TeaCodeApp {
     pub(super) fn render_docked_bar(&self, row: &ConvRow, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (align, buttons) = match row {
             ConvRow::User(msg) if !self.user_bar_in_flow(msg) => (Align::Right, self.user_bar_buttons(msg, cx)),
-            ConvRow::Section(sec) => (Align::Left, self.section_bar_buttons(sec, cx)),
+            ConvRow::Section(sec, _) => (Align::Left, self.section_bar_buttons(sec, cx)),
             _ => return None,
         };
         Some(

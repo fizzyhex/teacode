@@ -46,8 +46,8 @@ use crate::protocol::{
     AuthorKind, BrowserTabInfo, CacheStats, ChatSection, DaemonEvent, GitStatus,
     LicensingPreference, MacroInfo,
     MediaAttachment, MediaKind, Mention, ModelInfo, Principal, ReasoningLevel, ScheduleTrigger,
-    ScheduledMessage, session_folder, SessionDetail, SessionSummary, SubagentDetail, ToolRunInfo, ToolRunStatus,
-    TurnInfo,
+    ScheduledMessage, SectionAuthor, session_folder, SessionDetail, SessionSummary, SubagentDetail, ToolRunInfo,
+    ToolRunStatus, TurnInfo,
     UsageLimit, UserMessage,
 };
 use crate::rpc::{DaemonClient, RpcInbox};
@@ -425,7 +425,8 @@ enum ConvRow {
     /// Consecutive image reads, shown side by side.
     Images(Vec<(ToolRunInfo, PathBuf)>),
     User(UserMessage),
-    Section(ChatSection),
+    /// A reply, and whether it continues a run by the same author (no byline).
+    Section(ChatSection, bool),
     /// A tool call, and the ended turn whose fold it belongs to, if any.
     Tool { tool: ToolRunInfo, children: Vec<ToolRunInfo>, turn: Option<String> },
     TurnActive { id: String, last_user_ts: Option<String> },
@@ -437,8 +438,9 @@ enum ConvRow {
     Ask { ask: crate::protocol::AskInfo, ui: u64 },
     /// The active turn's thinking, in this session.
     Thinking(String),
-    /// A section still streaming in, by id.
-    Streaming(String),
+    /// A section still streaming in, by id, and whether it continues a run
+    /// by the same author (see `Section`).
+    Streaming(String, bool),
     Dots,
     /// A compaction divider, and whether its summary is open (context_ring.rs).
     Compaction(crate::protocol::CompactionInfo, bool),
@@ -457,7 +459,7 @@ impl ConvRow {
             Self::Empty => "empty".into(),
             Self::Images(images) => format!("img:{}", images[0].0.id).into(),
             Self::User(m) => format!("u:{}", m.id).into(),
-            Self::Section(s) => format!("s:{}", s.id).into(),
+            Self::Section(s, _) => format!("s:{}", s.id).into(),
             Self::Tool { tool, .. } => format!("t:{}", tool.id).into(),
             Self::TurnActive { id, .. } => format!("turn:{id}").into(),
             Self::TurnFinished(t, _) => format!("turn:{}", t.id).into(),
@@ -466,7 +468,7 @@ impl ConvRow {
             Self::Thinking(sid) => format!("thinking:{sid}").into(),
             // Shares its key with the section it becomes, so the card does
             // not replay its entrance when it lands.
-            Self::Streaming(id) => format!("s:{id}").into(),
+            Self::Streaming(id, _) => format!("s:{id}").into(),
             Self::Dots => "dots".into(),
             Self::Compaction(c, _) => format!("compaction:{}", c.id).into(),
             Self::Compacting => "compacting".into(),
@@ -493,7 +495,7 @@ impl ConvRow {
                 h.finish()
             }
             Self::User(m) => of(1, m),
-            Self::Section(s) => of(2, s),
+            Self::Section(s, continues) => of(2, &(s, continues)),
             Self::Tool { tool, children, .. } => of(3, &(tool, children)),
             Self::TurnFinished(t, tools) => of(4, &(t, tools)),
             Self::TurnError(id, err) => of(6, &(id, err)),
@@ -850,6 +852,8 @@ struct Toast {
 struct SessionLiveState {
     /// Live sections in arrival order: (section id, display path, buffer).
     streaming_sections: Vec<(String, String, String)>,
+    /// Who is writing each live section, by section id (from its deltas).
+    streaming_authors: HashMap<String, SectionAuthor>,
     streaming_active: bool,
     active_model: Option<String>,
     active_thinking: String,
@@ -2268,6 +2272,7 @@ impl TeaCodeApp {
                             live.streaming_active = detail.active_turn;
                             if !detail.active_turn {
                                 live.streaming_sections.clear();
+                                live.streaming_authors.clear();
                                 live.active_thinking.clear();
                                 live.active_turn_id = None;
                                 live.active_turn_started_at = None;
@@ -2616,9 +2621,12 @@ impl TeaCodeApp {
                 let key = Self::live_key(&session_id, subagent_id.as_deref());
                 self.live_sessions.entry(key).or_default().active_thinking.push_str(&delta);
             }
-            DaemonEvent::SectionDelta { session_id, section_id, display_path, delta, subagent_id } => {
+            DaemonEvent::SectionDelta { session_id, section_id, display_path, delta, author, subagent_id } => {
                 let key = Self::live_key(&session_id, subagent_id.as_deref());
                 let live = self.live_sessions.entry(key).or_default();
+                if let Some(author) = author {
+                    live.streaming_authors.insert(section_id.clone(), author);
+                }
                 if let Some(s) = live.streaming_sections.iter_mut().find(|s| s.0 == section_id) {
                     s.2.push_str(&delta);
                 } else {
@@ -2629,6 +2637,7 @@ impl TeaCodeApp {
                 let key = Self::live_key(&session_id, section.subagent_id.as_deref());
                 if let Some(live) = self.live_sessions.get_mut(&key) {
                     live.streaming_sections.retain(|s| s.0 != section.id);
+                    live.streaming_authors.remove(&section.id);
                 }
                 if let Some(detail) = details_mut!(self).get_mut(&session_id) {
                     if let Some(sub_id) = section.subagent_id.as_deref() {
@@ -2860,6 +2869,7 @@ impl TeaCodeApp {
                         live.streaming_active = false;
                         live.awaiting_reply = false;
                         live.streaming_sections.clear();
+                        live.streaming_authors.clear();
                         live.active_thinking.clear();
                         (s_at, e_ms, toks, u_pct, u_lbl)
                     } else {
@@ -4637,7 +4647,8 @@ impl TeaCodeApp {
         }
         entries.push(MenuEntry::Separator);
         entries.push(item(format!("Copy {copy_label}"), None, MenuAction::CopyText(copy_text, copy_label)));
-        if let Some(sec) = section {
+        // A reply kept only in the log (or still streaming) has no file yet.
+        if let Some(sec) = section.filter(|s| !s.path.is_empty()) {
             entries.push(item("Copy file path", None, MenuAction::CopyText(sec.display_path.clone(), "path")));
             let pinned = self.section_doc(&sec.display_path).is_some();
             entries.push(if pinned {
@@ -5982,11 +5993,12 @@ impl TeaCodeApp {
         let paused = b.paused;
         let picker_active = b.picker_active;
         let agent_active = b.agent_active;
+        let loading = b.loading;
         let viewport = b.viewport;
         let addr_input = b.address_input.clone();
         let webview = b.webview.clone();
 
-        let nav_btn = |id: &'static str, ic: Icon, tip: &'static str| {
+        let nav_btn = |id: &'static str, ic: Icon, tip: &'static str, tone: Rgba| {
             div()
                 .id(SharedString::from(format!("br-{id}-{bid}")))
                 .size(px(26.))
@@ -5997,7 +6009,7 @@ impl TeaCodeApp {
                 .cursor_pointer()
                 .hover(|s| s.bg(colors::BG_HOVER()))
                 .tooltip(tooltip(tip, None))
-                .child(icon(ic, 13.5, colors::TEXT_SECONDARY()))
+                .child(icon(ic, 13.5, tone))
         };
 
         let toolbar = div()
@@ -6011,17 +6023,18 @@ impl TeaCodeApp {
             .flex()
             .items_center()
             .gap(px(6.))
-            .child(nav_btn("back", Icon::ArrowLeft, "Back").on_click(cx.listener(move |this, _, _, cx| {
+            .child(nav_btn("back", Icon::ArrowLeft, "Back", colors::TEXT_SECONDARY()).on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(b) = this.browsers.iter_mut().find(|b| b.id == bid_back) {
                     b.go_back(false, cx);
                 }
             })))
-            .child(nav_btn("fwd", Icon::ArrowRight, "Forward").on_click(cx.listener(move |this, _, _, cx| {
+            .child(nav_btn("fwd", Icon::ArrowRight, "Forward", colors::TEXT_SECONDARY()).on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(b) = this.browsers.iter_mut().find(|b| b.id == bid_fwd) {
                     b.go_forward(false, cx);
                 }
             })))
-            .child(nav_btn("reload", Icon::ArrowClockwise, "Reload").on_click(cx.listener(move |this, _, _, cx| {
+            // A page still loading tints its reload (the tab itself stays quiet).
+            .child(nav_btn("reload", Icon::ArrowClockwise, "Reload", if loading { colors::ACCENT_BLUE() } else { colors::TEXT_SECONDARY() }).on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(b) = this.browsers.iter_mut().find(|b| b.id == bid_reload) {
                     b.reload(false, cx);
                 }
@@ -8709,7 +8722,18 @@ impl TeaCodeApp {
         }
     }
 
-    fn render_section_card(&self, session_id: &str, section: &ChatSection, is_popout: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// A reply: who wrote it, then what it says. `live`: still streaming, so
+    /// it has no file, tray or actions yet, and its markdown may be partial.
+    /// `continues`: it follows a reply by the same author, so it leaves out the byline.
+    fn render_section_card(
+        &self,
+        session_id: &str,
+        section: &ChatSection,
+        is_popout: bool,
+        live: bool,
+        continues: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let path_for_pin = section.display_path.clone();
         let content_for_copy = section.content.clone();
         let is_pinned = self.section_doc(&section.display_path).is_some();
@@ -8731,6 +8755,8 @@ impl TeaCodeApp {
             .and_then(|(p, m)| self.models.iter().find(|x| &x.provider == p && &x.id == m))
             .and_then(|m| m.nickname.clone().filter(|n| !n.trim().is_empty()))
             .unwrap_or(agent_label);
+        // In a run by one author only the first card names it.
+        let headless = continues && !is_popout && !is_pinned;
 
         div()
             .id(SharedString::from(format!("card-{}-{}", where_, section.id)))
@@ -8741,7 +8767,7 @@ impl TeaCodeApp {
             .px(px(16.0))
             .py(px(14.0))
             // Chat cards keep 10px more above the header than pinned ones.
-            .when(!is_popout, |d| d.pt(px(24.0)))
+            .when(!is_popout && !headless, |d| d.pt(px(24.0)))
             .rounded(px(10.0))
             .bg(colors::BG_ELEVATED())
             .border_1()
@@ -8763,7 +8789,7 @@ impl TeaCodeApp {
                     cx.stop_propagation();
                 }),
             )
-            .child(
+            .when(!headless, |d| d.child(
                 div()
                     .w_full()
                     .min_w_0()
@@ -8790,6 +8816,8 @@ impl TeaCodeApp {
                     .when_some(section.subagent_id.clone(), |d, sub| {
                         d.child(pill(format!("sub-agent {sub}"), colors::ACCENT_PURPLE()))
                     })
+                    // A message names its author, not its file; a pinned
+                    // copy in its own tab shows where it lives.
                     .child(
                         div()
                             .flex_1()
@@ -8798,7 +8826,7 @@ impl TeaCodeApp {
                             .font_family(MONO_FONT)
                             .text_size(px(11.0))
                             .text_color(colors::TEXT_MUTED())
-                            .child(section.display_path.clone()),
+                            .when(is_popout, |d| d.child(section.display_path.clone())),
                     )
                     // In the chat, Copy and Open in tab live in the message
                     // bar below the card; the header only marks a pinned one.
@@ -8834,46 +8862,52 @@ impl TeaCodeApp {
                                 })),
                             ),
                     )),
-            )
-            .child(self.render_markdown_blocks(&key_prefix, group, session_id, &section.path, &section.content, false, cx))
-            .when_some(self.render_response_tray(&section.id, cx), |d, tray| d.child(tray))
+            ))
+            // While it streams, links resolve against the section id (no file yet).
+            .child(self.render_markdown_blocks(&key_prefix, group, session_id, if live { &section.id } else { &section.path }, &section.content, live, cx))
+            .when(!live, |d| d.when_some(self.render_response_tray(&section.id, cx), |d, tray| d.child(tray)))
             .into_any_element()
     }
 
-    fn render_streaming_card(&self, session_id: &str, sec_id: &str, display_path: &str, buf: &str, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .w_full()
-            .min_w_0()
-            .flex_shrink_0()
-            .px(px(16.0))
-            .py(px(14.0))
-            .rounded(px(10.0))
-            .bg(colors::BG_ELEVATED())
-            .border_1()
-            .border_color(tint(colors::ACCENT_AMBER(), 0.3))
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(pulse_dot(SharedString::from(format!("pulse-{sec_id}")), colors::ACCENT_AMBER()))
-                    .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(colors::TEXT_PRIMARY()).child("Writing"))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(MONO_FONT)
-                            .text_size(px(11.0))
-                            .text_color(colors::TEXT_MUTED())
-                            .child(display_path.to_string()),
-                    ),
-            )
-            .child(self.render_markdown_blocks(&format!("sec:{sec_id}"), GROUP_CHAT, session_id, sec_id, buf, true, cx))
-            .into_any_element()
+    /// A reply still streaming: drawn as the message it is becoming, under its
+    /// author. The turn's own line says work is going on, so no dot of its own.
+    fn render_streaming_card(
+        &self,
+        session_id: &str,
+        sec_id: &str,
+        display_path: &str,
+        buf: &str,
+        continues: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let live = self.active_live();
+        let author = live
+            .and_then(|l| l.streaming_authors.get(sec_id).cloned())
+            .or_else(|| {
+                // A daemon that doesn't send authors: the turn's model.
+                let raw = live?.active_model.as_deref()?;
+                let m = self.models.iter().find(|m| format!("{}/{}", m.provider, m.id) == raw || m.id == raw)?;
+                Some(SectionAuthor {
+                    agent: m.agent_alias.clone(),
+                    provider: m.provider.clone(),
+                    model: m.id.clone(),
+                    label: crate::mentions::model_label(m),
+                    effort: None,
+                })
+            });
+        let section = ChatSection {
+            id: sec_id.to_string(),
+            path: String::new(),
+            display_path: display_path.to_string(),
+            content: buf.to_string(),
+            pinned: false,
+            agent_id: author.as_ref().map(|a| a.agent.clone()),
+            author,
+            subagent_id: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        self.render_section_card(session_id, &section, false, true, continues, cx)
     }
 
     fn render_thinking(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -9135,10 +9169,11 @@ impl TeaCodeApp {
             ToolRunStatus::Failed => colors::ACCENT_RED(),
             ToolRunStatus::Completed => colors::ACCENT_GREEN(),
         };
+        // A running tool says so once, with its pulsing glyph: no amber
+        // frame or "Running" badge besides.
         let border_color = match t.status {
-            ToolRunStatus::Running => tint(colors::ACCENT_AMBER(), 0.35),
             ToolRunStatus::Backgrounded => tint(colors::ACCENT_BLUE(), 0.25),
-            ToolRunStatus::Interrupted | ToolRunStatus::Failed | ToolRunStatus::Completed => {
+            ToolRunStatus::Running | ToolRunStatus::Interrupted | ToolRunStatus::Failed | ToolRunStatus::Completed => {
                 colors::BORDER_SUBTLE()
             }
         };
@@ -10260,11 +10295,11 @@ impl TeaCodeApp {
             .iter()
             .filter(|t| t.session_id == active_sid || t.session_id.is_empty())
             .collect();
-        let session_browsers: Vec<(String, String, String, bool, bool)> = self
+        let session_browsers: Vec<(String, String, String)> = self
             .browsers
             .iter()
             .filter(|b| b.session_id == active_sid || b.session_id.is_empty())
-            .map(|b| (b.id.clone(), b.title.clone(), b.url.clone(), b.loading, b.agent_active))
+            .map(|b| (b.id.clone(), b.title.clone(), b.url.clone()))
             .collect();
         let present_tabs: Vec<String> = std::iter::once("chat".to_string())
             .chain(open_subagents.iter().map(|s| format!("sub:{}", s.id)))
@@ -10577,14 +10612,16 @@ impl TeaCodeApp {
                         out.push(tab.into_any_element());
                         out
                     }))
-                    .children(session_browsers.into_iter().flat_map(|(bid, btitle, burl, bloading, bagent)| {
+                    .children(session_browsers.into_iter().flat_map(|(bid, btitle, burl)| {
                         let (bid_click, bid_mid, bid_menu, bid_close) =
                             (bid.clone(), bid.clone(), bid.clone(), bid.clone());
                         let is_active = self.active_tab == Some(ActiveTab::Browser(bid.clone()));
                         let group_name = SharedString::from(format!("btab-g-{}", bid));
-                        let icon_color = if bagent {
-                            colors::ACCENT_AMBER()
-                        } else if is_active {
+                        // No dot: the session's tab already says its agent is
+                        // working, the page's own bar says who drives it and
+                        // shows it loading (a hidden page may never say it
+                        // finished, which left a dot on for good).
+                        let icon_color = if is_active {
                             colors::ACCENT_BLUE()
                         } else {
                             tint(colors::ACCENT_BLUE(), 0.7)
@@ -10650,12 +10687,6 @@ impl TeaCodeApp {
                                 cx.stop_propagation();
                             }),
                         )
-                        .when(bloading || bagent, |d| {
-                            d.child(pulse_dot(
-                                SharedString::from(format!("btab-p-{}", bid)),
-                                if bagent { colors::ACCENT_AMBER() } else { colors::ACCENT_BLUE() },
-                            ))
-                        })
                         .child(
                             div()
                                 .id(SharedString::from(format!("btabx-{}", bid)))
@@ -13325,7 +13356,7 @@ impl TeaCodeApp {
         // bar shows on hover only.
         let latest_ix = rows
             .iter()
-            .rposition(|r| matches!(r, ConvRow::User(_) | ConvRow::Section(_)))
+            .rposition(|r| matches!(r, ConvRow::User(_) | ConvRow::Section(..)))
             .filter(|&ix| {
                 rows[ix + 1..]
                     .iter()
@@ -13506,7 +13537,11 @@ impl TeaCodeApp {
                     }
                 }
                 TimelineItem::User(m) => rows.push(ConvRow::User(m)),
-                TimelineItem::Section(s) => rows.push(ConvRow::Section(s)),
+                TimelineItem::Section(s) => {
+                    // A run of replies by one author names it once, on the first.
+                    let continues = matches!(rows.last(), Some(ConvRow::Section(prev, _)) if same_author(prev, &s));
+                    rows.push(ConvRow::Section(s, continues));
+                }
                 TimelineItem::TurnFinished(t) => {
                     let tools = folds.turns.remove(&t.id).unwrap_or_default();
                     rows.push(ConvRow::TurnFinished(t, tools));
@@ -13529,15 +13564,29 @@ impl TeaCodeApp {
         if streaming_active && active_thinking_nonempty {
             rows.push(ConvRow::Thinking(session_id.clone()));
         }
+        let live_authors = self
+            .live_sessions
+            .get(&Self::live_key(&session_id, self.active_subagent_id()))
+            .map(|l| &l.streaming_authors);
         for (sec_id, _, _) in streaming_sections {
             // A section that has landed is drawn as itself.
             if !sections.iter().any(|s| &s.id == sec_id) {
-                rows.push(ConvRow::Streaming(sec_id.clone()));
+                let author = live_authors.and_then(|a| a.get(sec_id));
+                let continues = matches!(
+                    (rows.last(), author),
+                    (Some(ConvRow::Section(prev, _)), Some(a))
+                        if prev.author.as_ref().is_some_and(|p| p.provider == a.provider && p.model == a.model)
+                );
+                rows.push(ConvRow::Streaming(sec_id.clone(), continues));
             }
         }
         // Dots say the turn is still going when its "Working for …" line has
         // scrolled up behind tool rows; right below that line they'd repeat it.
-        let after_turn_line = matches!(rows.last(), Some(ConvRow::TurnActive { .. }));
+        // Nor below a running tool, whose own glyph already pulses.
+        let after_turn_line = matches!(
+            rows.last(),
+            Some(ConvRow::TurnActive { .. }) | Some(ConvRow::Tool { tool: ToolRunInfo { status: ToolRunStatus::Running, .. }, .. })
+        );
         if streaming_active && streaming_sections.is_empty() && !active_thinking_nonempty && !after_turn_line {
             rows.push(ConvRow::Dots);
         }
@@ -13611,8 +13660,8 @@ impl TeaCodeApp {
                 let el = self.render_user_message(msg, cx);
                 self.enter_item(key, el)
             }
-            ConvRow::Section(sec) => {
-                let card = self.render_section_card(&session_id, sec, false, cx);
+            ConvRow::Section(sec, continues) => {
+                let card = self.render_section_card(&session_id, sec, false, false, *continues, cx);
                 let el = self.wrap_section_card(sec, card, cx);
                 self.enter_item(key, el)
             }
@@ -13654,11 +13703,11 @@ impl TeaCodeApp {
                 let el = self.render_thinking(cx);
                 self.enter_item(key, el)
             }
-            ConvRow::Streaming(sec_id) => {
+            ConvRow::Streaming(sec_id, continues) => {
                 let Some((_, path, buf)) = self.active_streaming_sections().iter().find(|s| &s.0 == sec_id) else {
                     return div().into_any_element();
                 };
-                let el = self.render_streaming_card(&session_id, sec_id, path, buf, cx);
+                let el = self.render_streaming_card(&session_id, sec_id, path, buf, *continues, cx);
                 self.enter_item(key, el)
             }
             ConvRow::Dots => typing_dots("waiting-dots".into()).into_any_element(),
@@ -14945,6 +14994,19 @@ fn provider_color(provider: &str) -> Rgba {
 }
 
 /// A section's stored author as (agent alias, label), when the daemon kept one.
+/// Two replies by the same model (or, without stored authors, the same
+/// agent) in the same conversation. Mirrors the PWA's `sameAuthor`.
+fn same_author(a: &ChatSection, b: &ChatSection) -> bool {
+    if a.subagent_id != b.subagent_id || b.pinned {
+        return false;
+    }
+    match (&a.author, &b.author) {
+        (Some(x), Some(y)) => x.provider == y.provider && x.model == y.model,
+        (None, None) => a.agent_id.is_some() && a.agent_id == b.agent_id,
+        _ => false,
+    }
+}
+
 fn stored_section_author(section: &ChatSection) -> Option<(String, String)> {
     section.author.as_ref().map(|a| (a.agent.clone(), a.label.clone()))
 }
@@ -15004,7 +15066,9 @@ fn tool_status_label(t: &ToolRunInfo) -> String {
 /// exit, "Stopped") still shows.
 fn tool_status_badge(t: &ToolRunInfo) -> Option<String> {
     let label = tool_status_label(t);
-    (!(t.status == ToolRunStatus::Completed && label == "Done")).then_some(label)
+    // Running shows in the card's glyph; Done needs no word.
+    let quiet = t.status == ToolRunStatus::Running || (t.status == ToolRunStatus::Completed && label == "Done");
+    (!quiet).then_some(label)
 }
 
 /// `path` relative to the session's working folder when it lies inside it
@@ -15863,6 +15927,26 @@ mod tests {
             ..interrupted
         };
         assert_eq!(tool_status_label(&running), "Running");
+        // The card's pulsing glyph says it; no badge repeats it.
+        assert_eq!(tool_status_badge(&running), None);
+    }
+
+    #[test]
+    fn a_run_of_replies_by_one_model_names_it_once() {
+        let reply = |id: &str, provider: &str, model: &str| -> ChatSection {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "path": "", "displayPath": "", "content": "hi", "pinned": false,
+                "author": { "agent": "Ollama", "provider": provider, "model": model, "label": model },
+                "createdAt": "2026-12-08T16:15:37Z", "updatedAt": "2026-12-08T16:15:37Z"
+            }))
+            .unwrap()
+        };
+        let a = reply("a", "ollama", "qwen");
+        assert!(same_author(&a, &reply("b", "ollama", "qwen")));
+        assert!(!same_author(&a, &reply("c", "ollama", "llama")));
+        assert!(!same_author(&a, &ChatSection { subagent_id: Some("s1".into()), ..reply("d", "ollama", "qwen") }));
+        // A pinned reply keeps its header (it carries the pin mark).
+        assert!(!same_author(&a, &ChatSection { pinned: true, ..reply("e", "ollama", "qwen") }));
     }
 
     #[test]
