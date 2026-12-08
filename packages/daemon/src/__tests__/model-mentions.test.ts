@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { formatModelHandle, RpcErrorCodes, type ModelInfo } from "@teacode/protocol";
 import { mentionPath, withFilePaths } from "../context/system-prompt.ts";
-import { expandModelHandles, sessionTitleFrom } from "../engine/model-handles.ts";
+import { expandModelHandles, sessionTitleFrom, withExplicitReasoning } from "../engine/model-handles.ts";
 import { SessionEngine } from "../engine/session-engine.ts";
 import { toRemoteRows } from "../mesh/remote-models.ts";
 import { ModelRegistry } from "../models/registry.ts";
@@ -59,6 +59,18 @@ describe("model handles in messages", () => {
     // Each mention resolves to exactly its model, the remote one included.
     expect(r.resolveMention(out.mentions[0])?.model.id).toBe("sonnet");
     expect(r.resolveMention(out.mentions[1])?.model.provider).toBe(remote);
+  });
+
+  test("a handle without an effort takes the one an explicit mention of the same model carries", () => {
+    const handle = { agent: "Ollama", provider: "ollama", model: "qwen3:9b" };
+    const explicit = { agent: "Ollama", provider: "ollama", model: "qwen3:9b", reasoning: "medium" as const };
+    expect(withExplicitReasoning([handle], [explicit])).toEqual([{ ...handle, reasoning: "medium" }]);
+    // The handle's own `#level` wins.
+    expect(withExplicitReasoning([{ ...handle, reasoning: "high" }], [explicit])).toEqual([{ ...handle, reasoning: "high" }]);
+    // A different model (or provider), or an explicit mention without an effort, changes nothing.
+    expect(withExplicitReasoning([handle], [{ ...explicit, model: "other" }])).toEqual([handle]);
+    expect(withExplicitReasoning([handle], [{ ...explicit, provider: "remote:x:ollama" }])).toEqual([handle]);
+    expect(withExplicitReasoning([handle], [{ agent: "Ollama", provider: "ollama", model: "qwen3:9b" }])).toEqual([handle]);
   });
 
   test("a model that is gone keeps a readable label", () => {
@@ -163,6 +175,7 @@ describe("chat.send with model handles", () => {
     registry.registerModels([
       model("alpha", { displayName: "Alpha 1", agentAlias: "Mock" }),
       model("beta", { displayName: "Beta 2", agentAlias: "Mock" }),
+      model("thinker", { displayName: "Thinker", agentAlias: "Mock", supportsReasoning: true, defaultReasoning: "low" }),
     ]);
     engine = new SessionEngine({ store: new SessionStore({ chatRoot: join(root, "chat"), tmpRoot: join(root, "tmp") }), registry });
   });
@@ -184,6 +197,21 @@ describe("chat.send with model handles", () => {
     const meta = await engine.store.loadMeta(session.id);
     expect(meta?.title).toBe("hello there");
     expect(meta?.activeAgents[0]).toMatchObject({ provider: "mock", model: "beta" });
+  });
+
+  test("an explicit mention's effort applies to the handle naming the same model; a #level in the handle wins", async () => {
+    const send = async (handle: string, reasoning: "medium" | "high") => {
+      const session = await engine.createSession({ title: "New Session" });
+      const mentions = [{ agent: "Mock", provider: "mock", model: "thinker", reasoning }];
+      const { done } = await engine.submitChat({ sessionId: session.id, text: `${handle} do X`, mentions, author: { kind: "owner", name: "me" } } as never);
+      await done;
+      return seen.at(-1)!;
+    };
+    const plain = await send(formatModelHandle({ provider: "mock", model: "thinker" }), "medium");
+    expect(plain.model.id).toBe("thinker");
+    expect(plain.reasoning).toBe("medium");
+    const own = await send(formatModelHandle({ provider: "mock", model: "thinker", reasoning: "high" }), "medium");
+    expect(own.reasoning).toBe("high");
   });
 });
 

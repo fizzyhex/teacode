@@ -39,6 +39,20 @@ export interface ExpandedHandles {
   any: boolean;
 }
 
+/**
+ * A handle names the model; the client may send the effort beside it as an
+ * explicit mention (`mentions: [{ provider, model, reasoning }]`). Gives each
+ * handle mention without an effort of its own (`#level` in the handle wins)
+ * the effort of the explicit mention naming the same provider and model.
+ */
+export function withExplicitReasoning(handleMentions: Mention[], explicit: Mention[]): Mention[] {
+  return handleMentions.map((h) => {
+    if (h.reasoning) return h;
+    const same = explicit.find((e) => e.reasoning && e.provider === h.provider && e.model === h.model);
+    return same ? { ...h, reasoning: same.reasoning } : h;
+  });
+}
+
 /** A word the legacy `@Alias` patterns match (`[A-Za-z][A-Za-z0-9._-]*`, or `X Researcher`). */
 function routingAlias(model: ModelInfo | undefined, id: string): string {
   const alias = model?.agentAlias ?? "";
