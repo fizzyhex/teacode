@@ -418,10 +418,39 @@ Manage workspace tabs:
 
 export const MCP_HELP = `Usage: tc mcp <list|describe|call>
 Use the tools of the MCP servers the user turned on (in /mcp):
-  list                       List the tools, by server.
+  list                       List the servers, with what each is for and how many tools it has.
+  list <server>              List that server's tools, one line each.
   describe <tool>            Show a tool's description and JSON arguments schema.
   call <tool> ['<json>']     Run a tool with JSON arguments (an object; read from stdin when omitted).
 Tool names look like \`mcp__<server>__<tool>\`; the \`mcp__\` prefix is optional.`;
+
+/** A server as the MCP index and `tc mcp list` show it. */
+export interface McpServerLine {
+  name: string;
+  description?: string;
+  toolCount: number;
+  /** Only for a server on another device: that device's name. */
+  remoteDevice?: string;
+}
+
+/** `- <server> — <what it is> (<N> tools)[ (on <device>)]`; the dash part is left out when the server says nothing. */
+export function formatMcpServerLine(s: McpServerLine): string {
+  const what = s.description ? ` — ${s.description}` : "";
+  const tools = ` (${s.toolCount} ${s.toolCount === 1 ? "tool" : "tools"})`;
+  return `- ${s.name}${what}${tools}${s.remoteDevice ? ` (on ${s.remoteDevice})` : ""}`;
+}
+
+/**
+ * The note teacode's own loop gets once per context window: which MCP servers
+ * are on, as reference (a server, never its tools, so a weak model doesn't
+ * mistake them for part of the request). Null when there are none.
+ */
+export function formatMcpIndexNote(servers: McpServerLine[]): string | null {
+  if (servers.length === 0) return null;
+  return formatNote(
+    `MCP servers the user has turned on (for reference: use one only when the task calls for it). \`tc mcp list <server>\` shows a server's tools, \`tc mcp describe <tool>\` a tool's arguments, \`tc mcp call <tool> '<json>'\` runs it.\n${servers.map(formatMcpServerLine).join("\n")}`,
+  );
+}
 
 export const WAIT_HELP = `Usage: tc wait <sh-id> [--timeout <seconds>]
 Wait for a background shell (\`sh-…\`) to finish and print its result, as if it had run in the foreground.

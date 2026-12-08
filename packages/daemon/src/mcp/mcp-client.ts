@@ -31,6 +31,8 @@ export class McpConnection {
   status: McpServerStatus = "idle";
   error: string | undefined;
   tools: McpToolInfo[] = [];
+  /** What the server says it is (from `initialize`), about 100 characters; undefined when it says nothing. */
+  description: string | undefined;
 
   private client: Client | null = null;
   private transport: Transport | null = null;
@@ -109,6 +111,7 @@ export class McpConnection {
       this.client = null;
       this.transport = null;
       this.pid = null;
+      this.description = undefined;
       // Gone on its own: say why, and reconnect on the next use.
       this.tools = [];
       this.setStatus("error", this.exitReason("The server closed the connection"));
@@ -123,6 +126,7 @@ export class McpConnection {
           const listed = await listAllTools(client, timeoutMs);
           if (this.generation !== gen) return;
           this.tools = listed;
+          this.description = describeServer(client.getServerVersion(), client.getInstructions(), this.def.name);
         })(),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new Error(`Timed out after ${Math.round(timeoutMs / 1000)} s`)), timeoutMs);
@@ -143,6 +147,7 @@ export class McpConnection {
         this.transport = null;
         this.pid = null;
         this.tools = [];
+        this.description = undefined;
         this.setStatus("error", this.exitReason(describeConnectError(err)));
       }
       await closeQuietly(client, transport, pid);
@@ -239,6 +244,7 @@ export class McpConnection {
     this.transport = null;
     this.pid = null;
     this.tools = [];
+    this.description = undefined;
     this.status = next;
     this.error = undefined;
     if (client || transport) await closeQuietly(client, transport, pid);
@@ -267,6 +273,58 @@ async function listAllTools(client: Client, timeoutMs: number): Promise<McpToolI
     if (!cursor) break;
   }
   return tools;
+}
+
+/** Longest server description kept for the index (characters). */
+export const MAX_SERVER_DESCRIPTION = 100;
+
+/**
+ * One short line saying what a server is, from its `initialize` result: the
+ * serverInfo description, else the first sentence of its instructions, else
+ * its title (unless that only repeats the name). Undefined when it says nothing.
+ */
+export function describeServer(
+  info: { name?: string; title?: string; description?: string } | undefined,
+  instructions: string | undefined,
+  configName?: string,
+): string | undefined {
+  const fromDescription = shortSentence(info?.description);
+  if (fromDescription) return fromDescription;
+  const fromInstructions = shortSentence(instructions);
+  if (fromInstructions) return fromInstructions;
+  const title = info?.title?.replace(/\s+/g, " ").trim();
+  const norm = (v: string | undefined) => (v ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+  if (title && norm(title) !== norm(info?.name) && norm(title) !== norm(configName)) {
+    return clip(title, MAX_SERVER_DESCRIPTION);
+  }
+  return undefined;
+}
+
+function clip(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const cut = text.slice(0, max - 1);
+  const space = cut.lastIndexOf(" ");
+  return `${(space > max * 0.6 ? cut.slice(0, space) : cut).replace(/[\s,;:.-]+$/, "")}…`;
+}
+
+/** The first sentence of the first non-empty paragraph, markdown markers dropped, clipped. */
+function shortSentence(text: string | undefined): string | undefined {
+  if (!text) return undefined;
+  const paragraphs = text
+    .split(/\r?\n\s*\r?\n/)
+    .map((p) => p.split(/\r?\n/).map((l) => l.trim()).filter(Boolean))
+    .filter((lines) => lines.length > 0);
+  // A heading ("# Blender MCP") isn't a description: prefer the prose under it.
+  const prose = paragraphs.map((lines) => lines.filter((l) => !l.startsWith("#"))).find((lines) => lines.length > 0);
+  const para = (prose ?? paragraphs[0] ?? [])
+    .join(" ")
+    .replace(/^[\s#>*-]+/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!para) return undefined;
+  const sentence = para.match(/^.*?[.!?](?=\s|$)/)?.[0] ?? para;
+  const line = sentence.replace(/[.!?]$/, "");
+  return line ? clip(line, MAX_SERVER_DESCRIPTION) : undefined;
 }
 
 function toToolInfo(tool: { name: string; description?: string; inputSchema?: unknown }): McpToolInfo {

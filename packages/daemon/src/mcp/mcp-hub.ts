@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { hostname } from "node:os";
 import type { DeviceRef, McpCallResult, McpServerInfo, McpToolInfo } from "@teacode/protocol";
-import { formatNote } from "../context/system-prompt.ts";
+import { formatMcpIndexNote } from "../context/system-prompt.ts";
 import { McpConnection } from "./mcp-client.ts";
 import { displayUrl, McpConfigStore, pathKey, type McpAddInput, type McpConfigOptions, type McpServerDef } from "./mcp-config.ts";
 
@@ -63,6 +63,19 @@ export interface ExposedMcpTool {
   tool: string;
   description?: string;
   inputSchema: Record<string, unknown>;
+}
+
+/** A server whose tools agents get, as the index and `tc mcp list` show it. */
+export interface AgentMcpServer {
+  id: string;
+  name: string;
+  /** Device id hosting the server. */
+  device: string;
+  /** Only for a server on another device: that device's name. */
+  remoteDevice?: string;
+  /** What the server says it is; absent when it says nothing. */
+  description?: string;
+  toolCount: number;
 }
 
 export interface McpHubOptions extends McpConfigOptions {
@@ -212,6 +225,7 @@ export class McpHub {
       if (keys.length) info.headerKeys = [...new Set(keys)].sort();
     }
     if (enabled && conn?.error && conn.status === "error") info.error = conn.error;
+    if (enabled && conn?.status === "ready" && conn.description) info.description = conn.description;
     return info;
   }
 
@@ -398,35 +412,46 @@ export class McpHub {
   /** Run an agent-facing tool wherever its server lives. */
   async callAgentTool(cwd: string | undefined, name: string, args: Record<string, unknown>): Promise<McpCallResult> {
     const tool = await this.findAgentTool(cwd, name);
-    if (!tool) throw new Error(`Unknown MCP tool: ${name}. Run \`tc mcp list\` to see the tools.`);
+    if (!tool) throw new Error(`Unknown MCP tool: ${name}. \`tc mcp list <server>\` shows a server's tools.`);
     if (tool.device === this.device.id) return this.callLocal(tool.serverId, tool.tool, args, cwd);
     return this.peers.callRemote(tool.device, tool.serverId, tool.tool, args);
   }
 
-  /**
-   * For teacode's own model loop (vendor agents get the tools through MCP):
-   * which servers and tools `tc mcp` reaches. Null when there are none.
-   */
-  async indexNote(cwd?: string, waitMs = 5_000): Promise<string | null> {
+  /** The servers whose tools agents get (enabled, connected, with tools), here first and then linked devices'. */
+  async agentServers(cwd?: string, waitMs = 8_000): Promise<AgentMcpServer[]> {
     const tools = await this.agentTools(cwd, waitMs);
-    if (tools.length === 0) return null;
-    const byServer = new Map<string, ExposedMcpTool[]>();
+    const remote = this.remoteServers();
+    const out = new Map<string, AgentMcpServer>();
     for (const t of tools) {
       const key = `${t.device}\0${t.serverId}`;
-      byServer.set(key, [...(byServer.get(key) ?? []), t]);
+      const known = out.get(key);
+      if (known) {
+        known.toolCount++;
+        continue;
+      }
+      const local = t.device === this.device.id;
+      const peer = local ? undefined : remote.find((s) => s.device.id === t.device && s.id === t.serverId);
+      const description = local ? this.connections.get(t.serverId)?.description : peer?.description;
+      out.set(key, {
+        id: t.serverId,
+        name: t.serverName,
+        device: t.device,
+        ...(local ? {} : { remoteDevice: peer?.device.name ?? t.device }),
+        ...(description ? { description } : {}),
+        toolCount: 1,
+      });
     }
-    const PER_SERVER = 25;
-    const lines: string[] = [];
-    for (const list of byServer.values()) {
-      const first = list[0]!;
-      const where = first.device === this.device.id ? "" : ` (on ${this.remoteServers().find((s) => s.device.id === first.device)?.device.name ?? first.device})`;
-      const names = list.slice(0, PER_SERVER).map((t) => t.name).join(", ");
-      const more = list.length > PER_SERVER ? `, … (+${list.length - PER_SERVER} more)` : "";
-      lines.push(`- ${first.serverName}${where}: ${names}${more}`);
-    }
-    return formatNote(
-      `MCP tools available through bash: \`tc mcp describe <tool>\` shows a tool's arguments, \`tc mcp call <tool> '<json>'\` runs it, \`tc mcp list\` lists them all.\n${lines.join("\n")}`,
-    );
+    return [...out.values()];
+  }
+
+  /**
+   * For teacode's own model loop (vendor agents get the tools through MCP):
+   * the servers `tc mcp` reaches, one line each, no tool names (a model
+   * should look a server's tools up only when the task calls for it).
+   * Null when there are none.
+   */
+  async indexNote(cwd?: string, waitMs = 5_000): Promise<string | null> {
+    return formatMcpIndexNote(await this.agentServers(cwd, waitMs));
   }
 
   /** Close every connection and stop every server process. */

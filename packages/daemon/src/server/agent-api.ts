@@ -367,7 +367,7 @@ async function handleAskApi(engine: SessionEngine, pathname: string, body: Recor
 /**
  * The MCP aggregator (`mcp-bash-server`) and `tc mcp`:
  *  - /api/mcp/version: { version }, cheap, polled to notice toggles and tool changes
- *  - /api/mcp/tools:   { version, tools } the session's agents get
+ *  - /api/mcp/tools:   { version, tools, servers } the session's agents get
  *  - /api/mcp/call:    { name, arguments } -> the MCP tools/call result
  */
 async function handleMcpApi(engine: SessionEngine, pathname: string, body: Record<string, unknown>): Promise<Response> {
@@ -379,7 +379,9 @@ async function handleMcpApi(engine: SessionEngine, pathname: string, body: Recor
   if (pathname === "/api/mcp/tools") {
     const version = engine.mcp.version;
     const tools = await engine.mcp.agentTools(cwd);
-    return Response.json({ version, tools });
+    // `servers` is the index `tc mcp list` prints (one entry per server, with its tool count).
+    const servers = await engine.mcp.agentServers(cwd);
+    return Response.json({ version, tools, servers });
   }
   if (pathname === "/api/mcp/call") {
     const name = String(body.name ?? "");

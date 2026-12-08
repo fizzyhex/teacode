@@ -1122,6 +1122,8 @@ export const McpServerInfoSchema = z.object({
   enabled: z.boolean(),
   status: McpServerStatusSchema,
   error: z.string().optional(),
+  /** What the server says it is (its `initialize` description or instructions), one short line. */
+  description: z.string().optional(),
   tools: z.array(McpToolInfoSchema).default([]),
 });
 export type McpServerInfo = z.infer<typeof McpServerInfoSchema>;

@@ -5,6 +5,8 @@ import { join, resolve } from "node:path";
 import type { DaemonEvent, McpServerInfo, McpCallResult } from "@teacode/protocol";
 import { SessionEngine } from "../engine/session-engine.ts";
 import { codexImportedServerNames, McpConfigStore } from "../mcp/mcp-config.ts";
+import { formatMcpIndexNote } from "../context/system-prompt.ts";
+import { describeServer } from "../mcp/mcp-client.ts";
 import { exposedToolName, MAX_EXPOSED_TOOL_NAME, McpHub } from "../mcp/mcp-hub.ts";
 import { DAEMON_CAPABILITIES } from "../mesh/device-identity.ts";
 import { ModelRegistry } from "../models/registry.ts";
@@ -348,10 +350,86 @@ describe("daemon: mcp.* RPCs, the aggregator and tc mcp", () => {
       const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
       return { code, out, err };
     };
-    const list = await tc("list");
-    expect(list.code).toBe(0);
-    expect(list.out).toContain("fixture:");
-    expect(list.out).toContain("mcp__fixture__add - Add two numbers.");
+    // A second server that says what it is, and a linked device's, so the index shows all three shapes.
+    await owner.call<McpServerInfo>("mcp.add", {
+      name: "paint",
+      transport: "stdio",
+      command: process.execPath,
+      args: ["run", FIXTURE],
+      env: { FIXTURE_DESCRIPTION: "Draws and edits pictures." },
+    });
+    const remote: McpServerInfo = {
+      id: "teacode:blender",
+      name: "blender",
+      device: { id: "laptop", name: "Laptop" },
+      source: "teacode",
+      transport: "stdio",
+      enabled: true,
+      status: "ready",
+      description: "Drives a live Blender session",
+      tools: [{ name: "get_scene_info" }, { name: "execute_code" }, { name: "look" }],
+    };
+    engine.mcp.setPeerProvider({
+      listRemote: () => [remote],
+      callRemote: async () => ({ content: [] }),
+    });
+    try {
+      const until = Date.now() + 10_000;
+      while ((await engine.mcp.agentServers(project)).length < 3 && Date.now() < until) await Bun.sleep(50);
+
+      // Without a server: one line per server, the same as the index note, no tool names.
+      const list = await tc("list");
+      expect(list.code).toBe(0);
+      expect(list.out).toContain("- fixture (2 tools)\n");
+      expect(list.out).toContain("- paint \u2014 Draws and edits pictures (2 tools)\n");
+      expect(list.out).toContain("- blender \u2014 Drives a live Blender session (3 tools) (on Laptop)\n");
+      expect(list.out).toContain("`tc mcp list <server>`");
+      expect(list.out).not.toContain("mcp__");
+
+      // With a server: just its tools, one line each (case does not matter).
+      const one = await tc("list", "Fixture");
+      expect(one.code).toBe(0);
+      expect(one.out.split("\n")[0]).toBe("fixture (2 tools)");
+      expect(one.out).toContain("  mcp__fixture__add - Add two numbers.");
+      expect(one.out).toContain("  mcp__fixture__echo - Echo the text back.");
+      expect(one.out).not.toContain("paint");
+      expect(one.out).not.toContain("blender");
+
+      const remoteOne = await tc("list", "blender");
+      expect(remoteOne.code).toBe(0);
+      expect(remoteOne.out.split("\n")[0]).toBe("blender \u2014 Drives a live Blender session (3 tools) (on Laptop)");
+      expect(remoteOne.out).toMatch(/^ {2}mcp__blender_Laptop__get_scene_info$/m);
+
+      // An unknown server says which ones exist; a tool name is pointed at `describe`.
+      const unknown = await tc("list", "photoshop");
+      expect(unknown.code).toBe(1);
+      expect(unknown.out).toBe("");
+      expect(unknown.err).toContain("Unknown MCP server: photoshop");
+      expect(unknown.err).toContain("Servers that are on: fixture, paint, blender");
+      const asTool = await tc("list", "mcp__fixture__add");
+      expect(asTool.code).toBe(1);
+      expect(asTool.err).toContain("`tc mcp describe mcp__fixture__add`");
+
+      // The note: servers only, framed as reference, in teacode's note format.
+      const note = (await engine.mcp.indexNote(project))!;
+      expect(note.startsWith("<note>\n ")).toBe(true);
+      expect(note.endsWith("\n</note>")).toBe(true);
+      expect(note).toContain("for reference: use one only when the task calls for it");
+      expect(note).toContain("`tc mcp list <server>`");
+      expect(note).toContain("`tc mcp call <tool> '<json>'`");
+      const lines = note.split("\n").filter((l) => l.startsWith("- "));
+      expect(lines).toEqual([
+        "- fixture (2 tools)",
+        "- paint \u2014 Draws and edits pictures (2 tools)",
+        "- blender \u2014 Drives a live Blender session (3 tools) (on Laptop)",
+      ]);
+      expect(note).not.toContain("mcp__");
+      expect(note).not.toContain("echo");
+      expect(note).not.toContain("get_scene_info");
+    } finally {
+      engine.mcp.setPeerProvider(null);
+      await owner.call("mcp.remove", { serverId: "teacode:paint" });
+    }
 
     const describe_ = await tc("describe", "fixture__add");
     expect(describe_.code).toBe(0);
@@ -365,9 +443,9 @@ describe("daemon: mcp.* RPCs, the aggregator and tc mcp", () => {
     expect(bad.code).toBe(1);
     expect(bad.err).toContain("Unknown MCP tool");
 
-    const note = await engine.mcp.indexNote(project);
-    expect(note).toContain("tc mcp call");
-    expect(note).toContain("- fixture: mcp__fixture__echo, mcp__fixture__add");
+    // `mcp.list` carries a server's description to clients and linked devices.
+    const listed = await owner.call<McpServerInfo[]>("mcp.list", {});
+    expect(listed.find((s) => s.id === serverId)?.description).toBeUndefined();
   }, 30_000);
 
   test("mcp.restart reconnects; mcp.remove only removes teacode's own entries", async () => {
@@ -379,4 +457,59 @@ describe("daemon: mcp.* RPCs, the aggregator and tc mcp", () => {
     expect(list.some((s) => s.id === serverId)).toBe(false);
     expect(JSON.parse(readFileSync(join(teacodeHomeDir, "mcp.json"), "utf8")).mcpServers).toEqual({});
   }, 30_000);
+});
+
+describe("mcp index: what a server says it is", () => {
+  test("describeServer: description, else the first sentence of the instructions, else a title that adds something", () => {
+    expect(describeServer({ name: "x", description: "Drives Blender." }, "Ignored. More.")).toBe("Drives Blender");
+    expect(describeServer({ name: "x" }, "Controls a live Blender session. Call get_addon_status first.\n\nMore text.")).toBe(
+      "Controls a live Blender session",
+    );
+    // A heading is not a description: the prose under it is.
+    expect(describeServer({ name: "x" }, "# Blender MCP\n\nPaints in 3D! Second sentence.")).toBe("Paints in 3D");
+    expect(describeServer({ name: "x" }, "  \n ")).toBeUndefined();
+    expect(describeServer({ name: "blender", title: "Blender" }, undefined, "blender")).toBeUndefined();
+    expect(describeServer({ name: "bl", title: "Blender (3D modelling)" }, undefined, "blender")).toBe("Blender (3D modelling)");
+    expect(describeServer(undefined, undefined)).toBeUndefined();
+    const long = describeServer({ name: "x", description: `${"word ".repeat(40)}end` }, undefined)!;
+    expect(long.length).toBeLessThanOrEqual(100);
+    expect(long.endsWith("\u2026")).toBe(true);
+  });
+
+  test("formatMcpIndexNote: server lines only; singular tool; nothing when there are no servers", () => {
+    expect(formatMcpIndexNote([])).toBeNull();
+    const note = formatMcpIndexNote([{ name: "solo", toolCount: 1 }])!;
+    expect(note).toContain("- solo (1 tool)");
+    expect(note).not.toContain("1 tools");
+  });
+
+  test("a server's initialize description and instructions reach mcp.list and the index", async () => {
+    const hub = new McpHub({
+      home: join(root, "idx-home"),
+      chatRoot: join(root, "idx-chat"),
+      homeDir: join(root, "idx-user"),
+      codexHome: join(root, "idx-codex"),
+    });
+    try {
+      const stdio = { transport: "stdio" as const, command: process.execPath, args: ["run", FIXTURE] };
+      await hub.add({ ...stdio, name: "viaDescription", env: { FIXTURE_DESCRIPTION: "Says it in serverInfo." } });
+      await hub.add({
+        ...stdio,
+        name: "viaInstructions",
+        env: { FIXTURE_INSTRUCTIONS: "Use this to do the thing. Then do the other thing." },
+      });
+      await hub.add({ ...stdio, name: "silent" });
+      const listed = await hub.list({ waitMs: 15_000 });
+      const by = new Map(listed.map((s) => [s.name, s]));
+      expect(by.get("viaDescription")?.description).toBe("Says it in serverInfo");
+      expect(by.get("viaInstructions")?.description).toBe("Use this to do the thing");
+      expect(by.get("silent")?.description).toBeUndefined();
+      const note = (await hub.indexNote(undefined, 15_000))!;
+      expect(note).toContain("- viaDescription \u2014 Says it in serverInfo (2 tools)");
+      expect(note).toContain("- viaInstructions \u2014 Use this to do the thing (2 tools)");
+      expect(note).toContain("- silent (2 tools)");
+    } finally {
+      await hub.shutdown();
+    }
+  }, 40_000);
 });

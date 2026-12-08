@@ -1,13 +1,24 @@
 #!/usr/bin/env bun
 /**
  * A stdio MCP server for tests: `echo` and `add`. `echo` also reports
- * whether FIXTURE_TOKEN reached it (never its value).
+ * whether FIXTURE_TOKEN reached it (never its value). FIXTURE_DESCRIPTION and
+ * FIXTURE_INSTRUCTIONS make it say what it is, as real servers do.
  */
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 
-const server = new Server({ name: "fixture", version: "1.0.0" }, { capabilities: { tools: { listChanged: true } } });
+const server = new Server(
+  {
+    name: "fixture",
+    version: "1.0.0",
+    ...(process.env.FIXTURE_DESCRIPTION ? { description: process.env.FIXTURE_DESCRIPTION } : {}),
+  },
+  {
+    capabilities: { tools: { listChanged: true } },
+    ...(process.env.FIXTURE_INSTRUCTIONS ? { instructions: process.env.FIXTURE_INSTRUCTIONS } : {}),
+  },
+);
 
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: [
