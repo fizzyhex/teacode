@@ -653,7 +653,8 @@ impl TeaCodeApp {
             .min_w_0()
             .flex()
             .flex_col()
-            .bg(colors::BG_VOID())
+            // The same opaque page as notes and other documents.
+            .bg(colors::BG_ELEVATED())
             .child(header)
             .children(notice.map(|n| {
                 div()
