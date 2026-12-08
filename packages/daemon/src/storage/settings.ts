@@ -9,6 +9,7 @@ import {
   type OpenAICompatEndpoint,
 } from "@teacode/protocol";
 import { writePrivateFileAtomic } from "../auth/tokens.ts";
+import { cleanIdleMinutes } from "../push/attendance.ts";
 
 /** Daemon-wide settings kept in `<TEACODE_HOME>/settings.json`. */
 export interface DaemonSettings {
@@ -25,6 +26,8 @@ export interface DaemonSettings {
   endpoints: OpenAICompatEndpoint[];
   /** Model nicknames by `<provider>/<model id>` (see models.setNickname). */
   nicknames: Record<string, string>;
+  /** Phone notifications wait until this machine has had no input for this many minutes. */
+  pushIdleMinutes: number;
 }
 
 export function settingsPath(home: string): string {
@@ -87,6 +90,7 @@ export function readSettings(home: string): DaemonSettings {
     availableToDevices: raw.availableToDevices === true,
     endpoints: parseEndpoints(raw.endpoints),
     nicknames: parseNicknames(raw.nicknames),
+    pushIdleMinutes: cleanIdleMinutes(raw.pushIdleMinutes),
   };
 }
 
@@ -124,5 +128,6 @@ export function settingsInfo(s: DaemonSettings): DaemonSettingsInfo {
     licensing: s.licensing,
     availableToDevices: s.availableToDevices,
     endpoints: s.endpoints.map((e) => ({ name: e.name, baseUrl: e.baseUrl, hasApiKey: Boolean(e.apiKey) })),
+    pushIdleMinutes: s.pushIdleMinutes,
   };
 }

@@ -686,6 +686,23 @@ export class MeshService {
     return peer ? this.displayName(peer) : this.links.get(deviceId)?.identity?.deviceName || deviceId;
   }
 
+  /** A linked device's session as last listed (`@<deviceId>/<id>`), for notification titles. */
+  cachedSession(ref: string): SessionSummary | undefined {
+    const m = /^@([^/]+)\/(.+)$/.exec(ref);
+    return m ? this.sessionCache.get(m[1]!)?.find((s) => s.id === m[2]) : undefined;
+  }
+
+  /**
+   * Whether anyone is at a linked device (its `presence.get`), for notifying
+   * about a session that runs there. Null: unreachable, or too old to say.
+   */
+  async peerUnattended(deviceId: string): Promise<boolean | null> {
+    const link = this.links.get(deviceId);
+    if (!link?.isOpen) return null;
+    const info = await link.call<{ unattended?: unknown }>("presence.get", {}, 5_000).catch(() => null);
+    return typeof info?.unattended === "boolean" ? info.unattended : null;
+  }
+
   private deviceRef(deviceId: string): DeviceRef {
     return { id: deviceId, name: this.deviceName(deviceId) };
   }
