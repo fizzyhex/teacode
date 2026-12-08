@@ -779,6 +779,23 @@ export class DaemonRpcServer implements UiCommandRouter {
     return best.data.connId;
   }
 
+  /**
+   * An executor answered a UI command with params that don't validate: fail the
+   * command now, rather than leave the agent waiting out the timeout. Only the
+   * connection the command went to can fail it.
+   */
+  private failUnreadableUiAnswer(ws: ServerWebSocket<ClientState>, method: string, params: unknown): void {
+    if (method !== "browser.commandResult" && method !== "tab.commandResult") return;
+    if (ws.data.principal?.kind !== "owner") return;
+    const requestId = (params as { requestId?: unknown } | null | undefined)?.requestId;
+    if (typeof requestId !== "string") return;
+    this.engine.resolveUiCommand(
+      requestId,
+      { ok: false, error: "The teacode desktop app sent an answer teacode couldn't read. Update the desktop app and try again." },
+      ws.data.connId,
+    );
+  }
+
   // ---------------------------------------------------------------------------
   // Access: devices, invites, revocation
   // ---------------------------------------------------------------------------
@@ -952,6 +969,7 @@ export class DaemonRpcServer implements UiCommandRouter {
 
     const paramsParsed = schema.safeParse(req.params ?? {});
     if (!paramsParsed.success) {
+      this.failUnreadableUiAnswer(ws, method, req.params);
       this.sendError(ws, req.id, -32602, "Invalid params", paramsParsed.error.flatten());
       return;
     }

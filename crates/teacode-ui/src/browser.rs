@@ -164,6 +164,10 @@ pub struct BrowserPane {
     pub error_count: usize,
     pub last_nav_by_agent: bool,
     pub created_at: String,
+    /// Captures in flight. While any is, the capture owns the webview's
+    /// visibility: a hidden tab is shown off screen to render a frame, and the
+    /// frames painted meanwhile mustn't hide it again.
+    pub captures: u32,
 }
 
 impl BrowserPane {
@@ -465,6 +469,7 @@ fn finish_browser_pane<T: 'static>(
         paused: false,
         picker_active: false,
         agent_active: false,
+        captures: 0,
         viewport,
         last_viewport_size: viewport.unwrap_or((1280, 800)),
         webview: webview_entity,
@@ -586,7 +591,14 @@ pub fn capture_webview_png(webview: &wry::WebView, out_path: &Path) -> anyhow::R
     use windows::Win32::System::Com::{IStream, STREAM_SEEK_SET};
     use wry::WebViewExtWindows as _;
 
+    if !top_level_window_shown(webview) {
+        // Nothing renders in a minimized or hidden window: CapturePreview would only time out.
+        anyhow::bail!("the teacode window is minimized or hidden. Restore it, then capture again");
+    }
     let core = webview.webview();
+    // A hidden WebView2 (a tab that isn't on screen) renders no frames, so
+    // CapturePreview never completes. Show it off screen for the capture.
+    let _shown = OffscreenShow::new(webview);
     let stream: IStream = unsafe { CreateStreamOnHGlobal(Default::default(), true)? };
     let (tx, rx) = mpsc::channel::<Result<(), String>>();
 
@@ -643,6 +655,73 @@ pub fn capture_webview_png(webview: &wry::WebView, out_path: &Path) -> anyhow::R
     }
     std::fs::write(out_path, &bytes)?;
     Ok(bytes)
+}
+
+/// Whether the top-level window holding `webview` is on screen (not minimized or hidden).
+#[cfg(target_os = "windows")]
+fn top_level_window_shown(webview: &wry::WebView) -> bool {
+    use wry::WebViewExtWindows as _;
+    extern "system" {
+        fn GetAncestor(hwnd: isize, flags: u32) -> isize;
+        fn IsIconic(hwnd: isize) -> i32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+    }
+    const GA_ROOT: u32 = 2;
+    let mut parent = Default::default();
+    if unsafe { webview.controller().ParentWindow(&mut parent) }.is_err() {
+        return true;
+    }
+    let root = unsafe { GetAncestor(parent.0 as isize, GA_ROOT) };
+    root == 0 || unsafe { IsIconic(root) == 0 && IsWindowVisible(root) != 0 }
+}
+
+/// While alive, a hidden webview is shown but moved outside its parent's client
+/// area, so it renders (and can be captured) without the user seeing it.
+/// Dropping it puts the bounds back and hides it again.
+#[cfg(target_os = "windows")]
+struct OffscreenShow<'a> {
+    webview: &'a wry::WebView,
+    bounds: wry::Rect,
+}
+
+#[cfg(target_os = "windows")]
+impl<'a> OffscreenShow<'a> {
+    fn new(webview: &'a wry::WebView) -> Option<Self> {
+        use wry::WebViewExtWindows as _;
+        let mut visible = Default::default();
+        unsafe { webview.controller().IsVisible(&mut visible).ok()? };
+        if visible.as_bool() {
+            return None;
+        }
+        let bounds = webview.bounds().ok()?;
+        let size = bounds.size.to_physical::<i32>(1.0);
+        let ((x, y), (w, h)) = offscreen_bounds(size.width, size.height);
+        webview
+            .set_bounds(wry::Rect {
+                position: wry::dpi::PhysicalPosition::new(x, y).into(),
+                size: wry::dpi::PhysicalSize::new(w, h).into(),
+            })
+            .ok()?;
+        let shown = Self { webview, bounds };
+        shown.webview.set_visible(true).ok()?;
+        Some(shown)
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for OffscreenShow<'_> {
+    fn drop(&mut self) {
+        let _ = self.webview.set_visible(false);
+        let _ = self.webview.set_bounds(self.bounds);
+    }
+}
+
+/// Where a `width` x `height` webview goes to render unseen: the same size
+/// (at least 1x1, so there's a frame), just left of the parent's client area.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn offscreen_bounds(width: i32, height: i32) -> ((i32, i32), (i32, i32)) {
+    let (w, h) = (width.max(1), height.max(1));
+    ((-w - 64, 0), (w, h))
 }
 
 #[cfg(target_os = "windows")]
@@ -1266,3 +1345,23 @@ pub const BROWSER_INIT_SCRIPT: &str = r##"
   }
 })();
 "##;
+
+#[cfg(test)]
+mod tests {
+    use super::offscreen_bounds;
+
+    #[test]
+    fn offscreen_bounds_keep_the_size_and_clear_the_client_area() {
+        let ((x, y), (w, h)) = offscreen_bounds(1092, 774);
+        assert_eq!((w, h), (1092, 774));
+        assert_eq!(y, 0);
+        assert!(x + w <= 0, "must end left of the parent's client area");
+    }
+
+    #[test]
+    fn offscreen_bounds_never_collapse_to_nothing() {
+        let ((x, _), (w, h)) = offscreen_bounds(0, -5);
+        assert_eq!((w, h), (1, 1));
+        assert!(x + w <= 0);
+    }
+}
