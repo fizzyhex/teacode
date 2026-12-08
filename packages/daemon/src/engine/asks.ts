@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile } from "node:fs/promises";
+import { writeFileAtomic } from "../storage/atomic-write.ts";
 import { join } from "node:path";
 import {
   askAnswerProblems,
@@ -223,9 +224,8 @@ export class AskService {
   private async save(ask: AskInfo): Promise<void> {
     const file = this.absolutePath(ask);
     await mkdir(join(file, ".."), { recursive: true });
-    const tmp = `${file}.${randomBytes(4).toString("hex")}.tmp`;
-    await writeFile(tmp, renderAskFile(ask), "utf8");
-    await rename(tmp, file);
+    // Retried while Windows holds the file (an indexer or antivirus): EPERM on the rename.
+    await writeFileAtomic(file, renderAskFile(ask));
   }
 
   // ---- Waiting -------------------------------------------------------------

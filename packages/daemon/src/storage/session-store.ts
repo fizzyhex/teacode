@@ -1,4 +1,5 @@
 import { copyFile, mkdir, readdir, readFile, rename, rm, stat, writeFile, appendFile } from "node:fs/promises";
+import { writeFileAtomic } from "./atomic-write.ts";
 import { basename, extname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import type {
@@ -871,9 +872,7 @@ export class SessionStore {
     }
     if (lastId !== id) return false;
     const rest = lines.slice(0, -1).map((l) => `${l}\n`).join("");
-    const tmp = `${logPath}.${randomUUID().slice(0, 8)}.tmp`;
-    await writeFile(tmp, rest, "utf8");
-    await rename(tmp, logPath);
+    await writeFileAtomic(logPath, rest);
     return true;
   }
 
@@ -1223,26 +1222,3 @@ export class SessionStore {
   }
 }
 
-/**
- * Writes through a temp file and renames it into place, so a reader never sees
- * a half-written file. Windows refuses the rename while another handle has the
- * target open, so that is retried briefly.
- */
-async function writeFileAtomic(path: string, data: string): Promise<void> {
-  const tmp = `${path}.${randomUUID().slice(0, 8)}.tmp`;
-  await writeFile(tmp, data, "utf8");
-  for (let attempt = 0; ; attempt++) {
-    try {
-      await rename(tmp, path);
-      return;
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (attempt < 8 && (code === "EPERM" || code === "EACCES" || code === "EBUSY")) {
-        await new Promise((r) => setTimeout(r, 5 * (attempt + 1)));
-        continue;
-      }
-      await rm(tmp, { force: true }).catch(() => {});
-      throw err;
-    }
-  }
-}
