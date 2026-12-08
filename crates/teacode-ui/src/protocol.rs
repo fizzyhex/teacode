@@ -637,6 +637,9 @@ pub struct UserMessage {
     /// Sent without follow-up: a note for the agent's next turn that never starts one.
     #[serde(default)]
     pub no_follow_up: bool,
+    /// Devices its text names (`@device:"<id>"`), once each, in order.
+    #[serde(default)]
+    pub devices: Vec<String>,
 }
 
 impl UserMessage {

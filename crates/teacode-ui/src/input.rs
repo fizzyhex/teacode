@@ -628,6 +628,8 @@ pub struct TextInput {
     scroll_ctl: crate::scroll::ScrollCtl,
     reveal_cursor: bool,
     preferred_x: Option<Pixels>,
+    /// The pill a right-click landed on, for the app's menu (see `take_context_pill`).
+    context_pill: Option<String>,
     max_height: Pixels,
     leading_icon: Option<Icon>,
     /// Sized like the other 32px fields (search, sheet fields) instead of a
@@ -666,6 +668,7 @@ impl TextInput {
             scroll_ctl: Default::default(),
             reveal_cursor: false,
             preferred_x: None,
+            context_pill: None,
             max_height: if multiline { px(220.) } else { px(22.) },
             leading_icon: None,
             field: false,
@@ -737,6 +740,11 @@ impl TextInput {
         &self.ed.pills
     }
 
+    /// The handle of the pill the last right-click landed on (taken once).
+    pub fn take_context_pill(&mut self) -> Option<String> {
+        self.context_pill.take()
+    }
+
     /// Loads canonical text (handles become pills labelled by `label_for`, and
     /// instance handles by `instance_for`).
     pub fn set_canonical(
@@ -744,9 +752,10 @@ impl TextInput {
         text: &str,
         label_for: impl Fn(&ModelHandle) -> String,
         instance_for: impl Fn(&str) -> String,
+        device_for: impl Fn(&str) -> String,
         cx: &mut Context<Self>,
     ) {
-        let d = crate::mentions::to_display_with(text, label_for, instance_for);
+        let d = crate::mentions::to_display_all(text, label_for, instance_for, device_for);
         self.ed.set_display(d);
         self.changed(cx);
     }
@@ -756,12 +765,13 @@ impl TextInput {
         &mut self,
         label_for: impl Fn(&ModelHandle) -> String,
         instance_for: impl Fn(&str) -> String,
+        device_for: impl Fn(&str) -> String,
         cx: &mut Context<Self>,
     ) {
         if self.ed.pills.is_empty() {
             return;
         }
-        let d = crate::mentions::to_display_with(&self.ed.canonical(), label_for, instance_for);
+        let d = crate::mentions::to_display_all(&self.ed.canonical(), label_for, instance_for, device_for);
         if d.text != self.ed.text {
             self.ed.text = d.text;
             self.ed.pills = d.pills;
@@ -932,7 +942,12 @@ impl TextInput {
         let text = &self.ed.text;
         let mut tokens: Vec<(Range<usize>, Rgba, Option<Range<usize>>)> = Vec::new();
         // Model pills first: they are atomic, and their ` · device` reads muted.
+        // Device pills (`@device:"…"`) read as a device: their own colour, no suffix.
         for p in &self.ed.pills {
+            if p.handle.starts_with(crate::mentions::DEVICE_HANDLE_PREFIX) {
+                tokens.push((p.range(), colors::ACCENT_LEAF(), None));
+                continue;
+            }
             let suffix = pill_device_suffix(text, p);
             tokens.push((p.range(), colors::ACCENT_BLUE(), suffix));
         }
@@ -1177,6 +1192,7 @@ impl TextInput {
                 self.preferred_x = None;
             }
             MouseButton::Right => {
+                self.context_pill = self.ed.pills.iter().find(|p| ix >= p.start && ix < p.end).map(|p| p.handle.clone());
                 if !(self.ed.sel.start <= ix && ix <= self.ed.sel.end && !self.ed.sel.is_empty()) {
                     self.ed.move_to(ix);
                 }

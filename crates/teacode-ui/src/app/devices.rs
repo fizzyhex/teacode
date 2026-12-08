@@ -54,6 +54,10 @@ pub(super) struct DevicesUiState {
     // teacode Mesh state
     pub peers: Vec<PeerInfo>,
     pub peers_loading: bool,
+    /// The peer list was asked for once (the `@` picker's Devices need it).
+    pub peers_requested: bool,
+    /// The device a device pill opened the sheet for: its row is marked.
+    pub focus_device: Option<String>,
     pub mesh_not_implemented: bool,
     pub settings: DaemonSettingsInfo,
     pub settings_not_implemented: bool,
@@ -88,6 +92,8 @@ impl DevicesUiState {
             copied_at: None,
             peers: Vec::new(),
             peers_loading: false,
+            peers_requested: false,
+            focus_device: None,
             mesh_not_implemented: false,
             settings: DaemonSettingsInfo {
                 approvals: false,
@@ -573,6 +579,8 @@ impl TeaCodeApp {
         self.run_on_ui.open = false;
         self.devices_ui.open = true;
         self.devices_ui.opened_at = Instant::now();
+        self.devices_ui.focus_device = None;
+        self.devices_ui.peers_requested = true;
         self.devices_ui.loading = true;
         self.devices_ui.renaming_id = None;
         self.devices_ui.confirm_revoke_id = None;
@@ -1580,6 +1588,7 @@ impl TeaCodeApp {
                 let pid_confirm = peer.device_id.clone();
                 let pid_arm = peer.device_id.clone();
                 let health = peer_health_color(peer);
+                let focused = live && self.devices_ui.focus_device.as_deref() == Some(peer.device_id.as_str());
                 let rtt = peer
                     .rtt_ms
                     .map(|r| format!("{} ms", r.round() as u32))
@@ -1605,6 +1614,8 @@ impl TeaCodeApp {
                     .border_1()
                     .border_color(if is_confirming {
                         tint(colors::ACCENT_RED(), 0.35)
+                    } else if focused {
+                        tint(colors::ACCENT_LEAF(), 0.6)
                     } else {
                         colors::BORDER_SUBTLE()
                     })
@@ -2205,6 +2216,7 @@ impl TeaCodeApp {
                         .into_any_element()
                 });
 
+                let focused = live && self.devices_ui.focus_device.as_deref() == Some(peer.device_id.as_str());
                 div()
                     .id(SharedString::from(format!("{id_pfx}-ts-{}", peer.device_id)))
                     .w_full()
@@ -2213,8 +2225,8 @@ impl TeaCodeApp {
                     .rounded(px(scale::RADIUS_CARD))
                     .bg(colors::BG_SURFACE())
                     .border_1()
-                    .border_color(colors::BORDER_SUBTLE())
-                    .when(peer.state == PeerLinkState::Offline, |d| d.opacity(0.65))
+                    .border_color(if focused { tint(colors::ACCENT_LEAF(), 0.6) } else { colors::BORDER_SUBTLE() })
+                    .when(peer.state == PeerLinkState::Offline && !focused, |d| d.opacity(0.65))
                     .flex()
                     .flex_col()
                     .child(

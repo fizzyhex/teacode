@@ -88,6 +88,7 @@ mod agent_commands;
 mod asks;
 mod commands;
 mod context_ring;
+mod device_pills;
 mod devices;
 mod docs;
 mod file_chips;
@@ -611,6 +612,8 @@ enum LinkAction {
     LinkedFile(String),
     /// A model pill (its `@model:"…"` handle): opens the model's profile card.
     ModelProfile(String),
+    /// A device pill (its device id): opens Devices focused on it.
+    Device(String),
 }
 
 #[derive(Clone)]
@@ -676,6 +679,9 @@ enum MenuAction {
     EqualizeTiles,
     FocusPane(i32, i32),
     OpenDevices,
+    /// A device pill's menu: put its pill in the composer / open Devices at it.
+    MentionDevice(String),
+    OpenDeviceFocus(String),
     AttachFile,
     OpenSchedulePopover(Point<Pixels>),
     ScheduleSendNow {
@@ -1798,7 +1804,8 @@ impl TeaCodeApp {
             let items = self.picker_items();
             let files = self.picker_file_items(cx);
             let instances = self.picker_instance_items();
-            let count = items.len() + files.len() + instances.len();
+            let devices = self.picker_device_items();
+            let count = items.len() + files.len() + instances.len() + devices.len();
             if count == 0 && key != "escape" {
                 return;
             }
@@ -1829,6 +1836,8 @@ impl TeaCodeApp {
                         self.choose_file(hit, window, cx);
                     } else if let Some(hit) = instances.get(hi - items.len() - files.len()).cloned() {
                         self.choose_instance(hit, window, cx);
+                    } else if let Some(hit) = devices.get(hi - items.len() - files.len() - instances.len()).cloned() {
+                        self.choose_device(hit, window, cx);
                     }
                 }
                 "escape" => self.dismiss_picker(),
@@ -2997,9 +3006,10 @@ impl TeaCodeApp {
             let token_names: Vec<String> = self.pending_attachments.iter().map(|a| a.name.clone()).collect();
             let label = self.pill_labeler();
             let instance = self.instance_labeler_for(&id);
+            let device = self.device_labeler();
             self.chat_input.update(cx, |i, cx| {
                 i.set_media_tokens(token_names);
-                i.set_canonical(&next_draft, label, instance, cx);
+                i.set_canonical(&next_draft, label, instance, device, cx);
             });
         }
 
@@ -3528,6 +3538,7 @@ impl TeaCodeApp {
                 self.open_profile_for_handle(&handle, anchor.unwrap_or(fallback), false, cx);
                 return;
             }
+            LinkAction::Device(id) => self.open_devices_focused(&id, cx),
         }
         cx.notify();
     }
@@ -4008,6 +4019,7 @@ impl TeaCodeApp {
                     anchor,
                     expanded_group,
                 });
+                self.ensure_device_list();
             }
             Some(_) => {}
             None => {
@@ -4384,6 +4396,10 @@ impl TeaCodeApp {
     }
 
     fn open_input_menu(&mut self, input: Entity<TextInput>, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if let Some(id) = input.update(cx, |i, _| i.take_context_pill()).and_then(|h| crate::mentions::parse_device_handle(&h)) {
+            self.open_device_menu(&id, position, cx);
+            return;
+        }
         let (has_sel, empty) = {
             let i = input.read(cx);
             (i.has_selection(), i.value().is_empty())
@@ -4485,6 +4501,7 @@ impl TeaCodeApp {
                         entries.push(item("Show model", None, MenuAction::Link(link.clone())));
                         entries.push(item("Copy handle", None, MenuAction::CopyText(handle.clone(), "handle")));
                     }
+                    LinkAction::Device(_) => {}
                 }
             }
         }
@@ -4643,6 +4660,8 @@ impl TeaCodeApp {
             MenuAction::EqualizeTiles => self.equalize_tiles(cx),
             MenuAction::FocusPane(dx, dy) => self.focus_neighbour(dx, dy, cx),
             MenuAction::OpenDevices => self.open_devices_sheet(cx),
+            MenuAction::MentionDevice(id) => self.mention_device(&id, window, cx),
+            MenuAction::OpenDeviceFocus(id) => self.open_devices_focused(&id, cx),
             MenuAction::AttachFile => self.attach_files_dialog(cx),
             MenuAction::OpenSchedulePopover(anchor) => {
                 self.open_schedule_popover_for_draft(Some(anchor), window, cx);
@@ -7901,6 +7920,19 @@ impl TeaCodeApp {
             let shift = shifts.iter().rev().find(|(end, _)| *end <= p.start).map(|(_, d)| *d).unwrap_or(0);
             let start = (p.start as isize + shift) as usize;
             let range = start..start + p.end - p.start;
+            // A device pill: what it is on hover, Devices on click (see device_pills.rs).
+            if let Some(device_id) = crate::mentions::parse_device_handle(&p.handle) {
+                tokens.push(UserToken {
+                    range,
+                    accent: colors::ACCENT_LEAF(),
+                    suffix: None,
+                    tip: Some((self.device_tip(&device_id).into(), None)),
+                    link: Some(LinkAction::Device(device_id)),
+                    icon: None,
+                    missing: false,
+                });
+                continue;
+            }
             let suffix = crate::input::pill_device_suffix(&text, &crate::mentions::Pill { start: range.start, end: range.end, handle: String::new() });
             // An instance pill: its title on hover, its tab on click.
             let instance = crate::mentions::parse_agent_handle(&p.handle);
@@ -8036,6 +8068,8 @@ impl TeaCodeApp {
         }
         spans.sort_by_key(|(r, _)| r.start);
         color_links.sort_by_key(|(r, ..)| r.start);
+        let link_actions: Vec<LinkAction> = color_links.iter().map(|(_, a, _)| a.clone()).collect();
+        let msg_key = format!("msg:{}", msg.id);
         let text_for_menu = shown.text.clone();
         let is_unread = msg.is_unread();
         // Read in the last moment: the amber "unread" edge fades out once.
@@ -8100,6 +8134,24 @@ impl TeaCodeApp {
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                            // A device pill under the pointer: its own menu.
+                            let device = {
+                                let sel = this.selection.borrow();
+                                sel.context_hit
+                                    .as_ref()
+                                    .filter(|h| h.key.as_ref() == msg_key)
+                                    .and_then(|h| h.link)
+                                    .and_then(|ix| match link_actions.get(ix) {
+                                        Some(LinkAction::Device(id)) => Some(id.clone()),
+                                        _ => None,
+                                    })
+                            };
+                            if let Some(id) = device {
+                                this.selection.borrow_mut().context_hit = None;
+                                this.open_device_menu(&id, ev.position, cx);
+                                cx.stop_propagation();
+                                return;
+                            }
                             if is_unread && (can_send_now || is_own_unread) {
                                 if let Some(sid) = sid_ctx.clone() {
                                     let mut entries = Vec::new();
@@ -12036,6 +12088,22 @@ impl TeaCodeApp {
                 let pos = items.len() + files.len() + k;
                 let id = SharedString::from(format!("{id_pfx}-sub-{k}"));
                 rows.push(self.render_instance_row(hit, pos == picker.highlighted, live, id, cx));
+            }
+        }
+        // This device, linked peers and tailnet devices (see device_pills.rs).
+        let devices = self.picker_devices(&picker.mode, &picker.query);
+        if !devices.is_empty() {
+            rows.push(
+                section_label("Devices")
+                    .px(px(10.))
+                    .pt(px(if rows.is_empty() { 2. } else { 8. }))
+                    .pb(px(4.))
+                    .into_any_element(),
+            );
+            for (k, hit) in devices.iter().enumerate() {
+                let pos = items.len() + files.len() + instances.len() + k;
+                let id = SharedString::from(format!("{id_pfx}-dev-{k}"));
+                rows.push(self.render_device_row(hit, pos == picker.highlighted, live, id, cx));
             }
         }
         if rows.is_empty() {

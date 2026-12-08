@@ -117,6 +117,8 @@ impl TeaCodeApp {
     pub(super) fn open_profile_for_handle(&mut self, handle: &str, anchor: Point<Pixels>, above: bool, cx: &mut Context<Self>) {
         if let Some(h) = mentions::parse_model_handle(handle) {
             self.open_model_profile(h.provider, h.model, anchor, above, cx);
+        } else if let Some(id) = mentions::parse_device_handle(handle) {
+            self.open_devices_focused(&id, cx);
         }
     }
 
