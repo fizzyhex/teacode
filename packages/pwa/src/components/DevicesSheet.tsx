@@ -1,4 +1,4 @@
-import { useState } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
 import { formatRelativeTime } from "../lib/format.ts";
 import type { PeerInfo } from "../lib/protocol.ts";
 import {
@@ -19,6 +19,7 @@ import {
   revokePairedDevice,
   setAvailableToDevices,
   unlinkPeer,
+  devicesFocus,
 } from "../state/store.ts";
 import { Icon, osIconName } from "./Icon.tsx";
 import { useEscape } from "./useDismiss.ts";
@@ -165,6 +166,14 @@ export function DevicesSheet() {
   const [epKey, setEpKey] = useState("");
   const [epError, setEpError] = useState<string | null>(null);
 
+  // Opened from a device pill: that device's card, marked and in view.
+  const focus = devicesFocus.value;
+  useEffect(() => {
+    if (!open || !focus) return;
+    const el = document.querySelector<HTMLElement>(`.mesh-card[data-device-id="${CSS.escape(focus)}"]`);
+    el?.scrollIntoView({ block: "center", behavior: "smooth" });
+  }, [open, focus, peers.value]);
+
   if (!open) return null;
 
   const localName = daemonIdentity.value?.deviceName || hostName.value || "This device";
@@ -257,7 +266,11 @@ export function DevicesSheet() {
                   const health = peerHealthClass(peer);
                   const confirming = confirmUnlinkId === peer.deviceId;
                   return (
-                    <div key={peer.deviceId} class="mesh-card">
+                    <div
+                      key={peer.deviceId}
+                      class={`mesh-card ${focus === peer.deviceId ? "is-focused" : ""}`}
+                      data-device-id={peer.deviceId}
+                    >
                       <div class="mesh-row">
                         <div class={`mesh-avatar mesh-avatar-${health}`} title={osName(peer.os) ?? undefined}>
                           <Icon name={osIconName(peer.os)} class="icon-sm" />
@@ -374,7 +387,11 @@ export function DevicesSheet() {
                           : { label: "Offline", cls: "" };
 
                   return (
-                    <div key={peer.deviceId} class={`mesh-card ${peer.state === "offline" ? "mesh-card-offline" : ""}`}>
+                    <div
+                      key={peer.deviceId}
+                      class={`mesh-card ${peer.state === "offline" ? "mesh-card-offline" : ""} ${focus === peer.deviceId ? "is-focused" : ""}`}
+                      data-device-id={peer.deviceId}
+                    >
                       <div class="mesh-row">
                         <div class="mesh-avatar" title={osName(peer.os) ?? undefined}>
                           <Icon name={osIconName(peer.os)} class="icon-sm" />

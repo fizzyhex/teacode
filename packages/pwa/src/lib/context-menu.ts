@@ -44,7 +44,8 @@ export type MenuAction =
   | { type: "scheduleRemove"; itemId: string }
   // Elsewhere
   | { type: "scrollToBottom" }
-  | { type: "openDevices" }
+  | { type: "openDevices"; deviceId?: string }
+  | { type: "mentionDevice"; deviceId: string }
   | { type: "closeViewer" };
 
 export interface MenuItem {

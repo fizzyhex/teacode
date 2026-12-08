@@ -2,15 +2,18 @@
 // actions any surface shares. Surfaces handle their own first (MenuRequest.handle).
 
 import { opensInViewer } from "@teacode/protocol/file-viewer";
+import { formatDeviceHandle } from "@teacode/protocol/mentions";
+import { deviceMenuFacts } from "../lib/devices.ts";
 import type { MenuAction } from "../lib/context-menu.ts";
 import { formatSessionHash, navigateToHash } from "../lib/routing.ts";
 import { closeFileView, openFileView } from "../lib/viewer.ts";
-import { openModelProfile } from "../state/composer.ts";
+import { composerPillRequest, openModelProfile } from "../state/composer.ts";
 import {
   activeSubagentId,
   createSession,
   deleteSessionWithUndo,
   openDevicesSheet,
+  peers,
   retractUnreadMessage,
   scheduleMove,
   scheduleRemove,
@@ -18,6 +21,7 @@ import {
   sendChatMessage,
   sendUnreadNow,
   showToast,
+  thisDevice,
 } from "../state/store.ts";
 import type { MenuRequest } from "./ContextMenu.tsx";
 import { copyText, openSessionFile } from "./MessageBody.tsx";
@@ -116,8 +120,13 @@ export function runMenuAction(action: MenuAction, req: MenuRequest): void {
       return;
     }
     case "openDevices":
-      openDevicesSheet();
+      openDevicesSheet(action.deviceId ?? null);
       return;
+    case "mentionDevice": {
+      const facts = deviceMenuFacts(thisDevice.value, peers.value, action.deviceId);
+      composerPillRequest.value = { handle: formatDeviceHandle(action.deviceId), label: facts.name };
+      return;
+    }
     case "closeViewer":
       closeFileView();
       return;
