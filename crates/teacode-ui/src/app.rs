@@ -110,6 +110,7 @@ mod model_profile;
 mod providers;
 mod qr;
 mod remote;
+mod reply_groups;
 mod rich_code;
 mod run_on;
 mod running_tasks;
@@ -425,8 +426,8 @@ enum ConvRow {
     /// Consecutive image reads, shown side by side.
     Images(Vec<(ToolRunInfo, PathBuf)>),
     User(UserMessage),
-    /// A reply, and whether it continues a run by the same author (no byline).
-    Section(ChatSection, bool),
+    /// A reply: on its own or part of a message (reply_groups.rs).
+    Section(ChatSection),
     /// A tool call, and the ended turn whose fold it belongs to, if any.
     Tool { tool: ToolRunInfo, children: Vec<ToolRunInfo>, turn: Option<String> },
     TurnActive { id: String, last_user_ts: Option<String> },
@@ -438,9 +439,8 @@ enum ConvRow {
     Ask { ask: crate::protocol::AskInfo, ui: u64 },
     /// The active turn's thinking, in this session.
     Thinking(String),
-    /// A section still streaming in, by id, and whether it continues a run
-    /// by the same author (see `Section`).
-    Streaming(String, bool),
+    /// A section still streaming in, by id.
+    Streaming(String),
     Dots,
     /// A compaction divider, and whether its summary is open (context_ring.rs).
     Compaction(crate::protocol::CompactionInfo, bool),
@@ -459,7 +459,7 @@ impl ConvRow {
             Self::Empty => "empty".into(),
             Self::Images(images) => format!("img:{}", images[0].0.id).into(),
             Self::User(m) => format!("u:{}", m.id).into(),
-            Self::Section(s, _) => format!("s:{}", s.id).into(),
+            Self::Section(s) => format!("s:{}", s.id).into(),
             Self::Tool { tool, .. } => format!("t:{}", tool.id).into(),
             Self::TurnActive { id, .. } => format!("turn:{id}").into(),
             Self::TurnFinished(t, _) => format!("turn:{}", t.id).into(),
@@ -468,7 +468,7 @@ impl ConvRow {
             Self::Thinking(sid) => format!("thinking:{sid}").into(),
             // Shares its key with the section it becomes, so the card does
             // not replay its entrance when it lands.
-            Self::Streaming(id, _) => format!("s:{id}").into(),
+            Self::Streaming(id) => format!("s:{id}").into(),
             Self::Dots => "dots".into(),
             Self::Compaction(c, _) => format!("compaction:{}", c.id).into(),
             Self::Compacting => "compacting".into(),
@@ -495,7 +495,7 @@ impl ConvRow {
                 h.finish()
             }
             Self::User(m) => of(1, m),
-            Self::Section(s, continues) => of(2, &(s, continues)),
+            Self::Section(s) => of(2, s),
             Self::Tool { tool, children, .. } => of(3, &(tool, children)),
             Self::TurnFinished(t, tools) => of(4, &(t, tools)),
             Self::TurnError(id, err) => of(6, &(id, err)),
@@ -524,8 +524,10 @@ struct ConvModel {
     rows: Vec<ConvRow>,
     keys: Vec<SharedString>,
     sigs: Vec<u64>,
+    /// Each row's part in a message, if any (reply_groups.rs).
+    segs: Vec<Option<reply_groups::Seg>>,
     /// The last message or section, when only turn summaries follow it: its
-    /// action bar is docked in the bottom pad.
+    /// action bar is docked in the bottom pad. A message goes by its key.
     latest: Option<SharedString>,
     /// Row index of `latest`.
     latest_ix: Option<usize>,
@@ -8724,14 +8726,16 @@ impl TeaCodeApp {
 
     /// A reply: who wrote it, then what it says. `live`: still streaming, so
     /// it has no file, tray or actions yet, and its markdown may be partial.
-    /// `continues`: it follows a reply by the same author, so it leaves out the byline.
+    /// `place`: where it sits in its message (reply_groups.rs); only the
+    /// first reply of a message names its author, and only the ends of the
+    /// card have edges.
     fn render_section_card(
         &self,
         session_id: &str,
         section: &ChatSection,
         is_popout: bool,
         live: bool,
-        continues: bool,
+        place: reply_groups::Place,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let path_for_pin = section.display_path.clone();
@@ -8755,12 +8759,14 @@ impl TeaCodeApp {
             .and_then(|(p, m)| self.models.iter().find(|x| &x.provider == p && &x.id == m))
             .and_then(|m| m.nickname.clone().filter(|n| !n.trim().is_empty()))
             .unwrap_or(agent_label);
-        // In a run by one author only the first card names it.
-        let headless = continues && !is_popout && !is_pinned;
+        // A message names its author once, at the top of its card.
+        let place = if is_popout { reply_groups::Place::SOLO } else { place };
+        let headless = !place.first;
 
         div()
             .id(SharedString::from(format!("card-{}-{}", where_, section.id)))
             .group(group_name.clone())
+            .relative()
             .w_full()
             .min_w_0()
             .flex_shrink_0()
@@ -8768,9 +8774,13 @@ impl TeaCodeApp {
             .py(px(14.0))
             // Chat cards keep 10px more above the header than pinned ones.
             .when(!is_popout && !headless, |d| d.pt(px(24.0)))
-            .rounded(px(10.0))
+            // A later reply of a message runs on from the part above it.
+            .when(headless, |d| d.pt(px(if place.after_step { 4.0 } else { 0.0 })))
+            .when(place.first, |d| d.rounded_t(px(reply_groups::CARD_RADIUS)).border_t_1())
+            .when(place.last, |d| d.rounded_b(px(reply_groups::CARD_RADIUS)).border_b_1())
             .bg(colors::BG_ELEVATED())
-            .border_1()
+            .border_l_1()
+            .border_r_1()
             .border_color(if is_highlighted {
                 colors::ACCENT_BLUE()
             } else if is_pinned {
@@ -8863,6 +8873,11 @@ impl TeaCodeApp {
                             ),
                     )),
             ))
+            // A later reply of a message open in its own tab: the pin mark
+            // its header would carry.
+            .when(headless && is_pinned, |d| {
+                d.child(div().absolute().top(px(2.0)).right(px(12.0)).child(icon(Icon::PushPinFill, 12.0, colors::ACCENT_AMBER())))
+            })
             // While it streams, links resolve against the section id (no file yet).
             .child(self.render_markdown_blocks(&key_prefix, group, session_id, if live { &section.id } else { &section.path }, &section.content, live, cx))
             .when(!live, |d| d.when_some(self.render_response_tray(&section.id, cx), |d, tray| d.child(tray)))
@@ -8877,24 +8892,10 @@ impl TeaCodeApp {
         sec_id: &str,
         display_path: &str,
         buf: &str,
-        continues: bool,
+        place: reply_groups::Place,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let live = self.active_live();
-        let author = live
-            .and_then(|l| l.streaming_authors.get(sec_id).cloned())
-            .or_else(|| {
-                // A daemon that doesn't send authors: the turn's model.
-                let raw = live?.active_model.as_deref()?;
-                let m = self.models.iter().find(|m| format!("{}/{}", m.provider, m.id) == raw || m.id == raw)?;
-                Some(SectionAuthor {
-                    agent: m.agent_alias.clone(),
-                    provider: m.provider.clone(),
-                    model: m.id.clone(),
-                    label: crate::mentions::model_label(m),
-                    effort: None,
-                })
-            });
+        let author = self.streaming_author(sec_id);
         let section = ChatSection {
             id: sec_id.to_string(),
             path: String::new(),
@@ -8907,7 +8908,7 @@ impl TeaCodeApp {
             created_at: String::new(),
             updated_at: String::new(),
         };
-        self.render_section_card(session_id, &section, false, true, continues, cx)
+        self.render_section_card(session_id, &section, false, true, place, cx)
     }
 
     fn render_thinking(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -13348,12 +13349,19 @@ impl TeaCodeApp {
         }
         let rows = self.build_conv_rows();
         let keys: Vec<SharedString> = rows.iter().map(ConvRow::key).collect();
-        let sigs: Vec<u64> = rows.iter().map(ConvRow::signature).collect();
+        let segs = self.plan_reply_groups(&rows, &keys);
+        // A row's place in its message decides its edges and padding.
+        let sigs: Vec<u64> = rows
+            .iter()
+            .zip(&segs)
+            .map(|(r, s)| r.signature() ^ s.as_ref().map_or(0, |s| s.signature().rotate_left(7)))
+            .collect();
         // The latest message docks its action bar in the bottom pad, which
         // keeps room for it either way: no row changes height when the bar
         // moves on to a new reply. While anything but a turn summary (or a
         // failed turn's reason) follows that message (a turn is running), its
-        // bar shows on hover only.
+        // bar shows on hover only. A message goes by its key; one ending in
+        // a tool call keeps its bar on hover, as a reply followed by one did.
         let latest_ix = rows
             .iter()
             .rposition(|r| matches!(r, ConvRow::User(_) | ConvRow::Section(..)))
@@ -13362,7 +13370,7 @@ impl TeaCodeApp {
                     .iter()
                     .all(|r| matches!(r, ConvRow::TurnFinished(..) | ConvRow::TurnError(..) | ConvRow::BottomPad))
             });
-        let latest = latest_ix.map(|ix| keys[ix].clone());
+        let latest = latest_ix.map(|ix| segs[ix].as_ref().map_or_else(|| keys[ix].clone(), |s| s.group.key.clone()));
         let list = self.chat_scroll.list();
         match &old {
             Some(old) if list.item_count() == old.keys.len() => {
@@ -13406,7 +13414,7 @@ impl TeaCodeApp {
                 }
             }
         }
-        let model = Rc::new(ConvModel { stamp, rows, keys, sigs, latest, latest_ix });
+        let model = Rc::new(ConvModel { stamp, rows, keys, sigs, segs, latest, latest_ix });
         self.conv_models.borrow_mut().insert(pane_key.to_string(), model.clone());
         model
     }
@@ -13537,11 +13545,8 @@ impl TeaCodeApp {
                     }
                 }
                 TimelineItem::User(m) => rows.push(ConvRow::User(m)),
-                TimelineItem::Section(s) => {
-                    // A run of replies by one author names it once, on the first.
-                    let continues = matches!(rows.last(), Some(ConvRow::Section(prev, _)) if same_author(prev, &s));
-                    rows.push(ConvRow::Section(s, continues));
-                }
+                // A run of replies by one model is one message (reply_groups.rs).
+                TimelineItem::Section(s) => rows.push(ConvRow::Section(s)),
                 TimelineItem::TurnFinished(t) => {
                     let tools = folds.turns.remove(&t.id).unwrap_or_default();
                     rows.push(ConvRow::TurnFinished(t, tools));
@@ -13564,20 +13569,10 @@ impl TeaCodeApp {
         if streaming_active && active_thinking_nonempty {
             rows.push(ConvRow::Thinking(session_id.clone()));
         }
-        let live_authors = self
-            .live_sessions
-            .get(&Self::live_key(&session_id, self.active_subagent_id()))
-            .map(|l| &l.streaming_authors);
         for (sec_id, _, _) in streaming_sections {
             // A section that has landed is drawn as itself.
             if !sections.iter().any(|s| &s.id == sec_id) {
-                let author = live_authors.and_then(|a| a.get(sec_id));
-                let continues = matches!(
-                    (rows.last(), author),
-                    (Some(ConvRow::Section(prev, _)), Some(a))
-                        if prev.author.as_ref().is_some_and(|p| p.provider == a.provider && p.model == a.model)
-                );
-                rows.push(ConvRow::Streaming(sec_id.clone(), continues));
+                rows.push(ConvRow::Streaming(sec_id.clone()));
             }
         }
         // Dots say the turn is still going when its "Working for …" line has
@@ -13611,8 +13606,11 @@ impl TeaCodeApp {
             let outer = this.motion_live.replace(false);
             this.msg_actions.latest = model.latest.clone();
             let el = match row {
-                ConvRow::BottomPad => this.render_bottom_pad(model.latest_ix.and_then(|i| model.rows.get(i)), cx),
-                _ => this.render_conv_row_content(row, key, cx),
+                ConvRow::BottomPad => {
+                    let latest = model.latest_ix.and_then(|i| Some((model.rows.get(i)?, model.segs.get(i)?.as_ref())));
+                    this.render_bottom_pad(latest, cx)
+                }
+                _ => this.render_conv_row_content(row, key, model.segs.get(ix).and_then(Option::as_ref), cx),
             };
             this.selection.borrow_mut().end_item();
             if this.motion_live.get() {
@@ -13623,7 +13621,8 @@ impl TeaCodeApp {
         })
     }
 
-    fn render_conv_row_content(&self, row: &ConvRow, key: &SharedString, cx: &mut Context<Self>) -> AnyElement {
+    /// `seg`: the row's part in a message (reply_groups.rs), drawn as part of its card.
+    fn render_conv_row_content(&self, row: &ConvRow, key: &SharedString, seg: Option<&reply_groups::Seg>, cx: &mut Context<Self>) -> AnyElement {
         let session_id = self.active_session_id.clone().unwrap_or_default();
         let content: AnyElement = match row {
             ConvRow::TopPad => return div().w_full().h(px(CHAT_TOP_PAD - CHAT_ROW_GAP)).into_any_element(),
@@ -13654,23 +13653,25 @@ impl TeaCodeApp {
             ConvRow::Images(images) => {
                 let images: Vec<(&ToolRunInfo, PathBuf)> = images.iter().map(|(t, p)| (t, p.clone())).collect();
                 let el = self.render_image_row(&images, cx);
-                self.enter_item(key, el)
+                self.reply_step_row(key, seg, el, true, cx)
             }
             ConvRow::User(msg) => {
                 let el = self.render_user_message(msg, cx);
                 self.enter_item(key, el)
             }
-            ConvRow::Section(sec, continues) => {
-                let card = self.render_section_card(&session_id, sec, false, false, *continues, cx);
-                let el = self.wrap_section_card(sec, card, cx);
-                self.enter_item(key, el)
+            ConvRow::Section(sec) => {
+                let card = self.render_section_card(&session_id, sec, false, false, seg.map_or(reply_groups::Place::SOLO, |s| s.place), cx);
+                self.reply_row(key, seg, card, cx)
             }
             ConvRow::Tool { tool, children, turn } => {
                 let el = self.render_tool_card(&session_id, tool, children, cx);
                 match turn {
                     // A row of an ended turn's fold appears and leaves with the fold.
-                    Some(turn) => self.turn_tools_row(turn, el),
-                    None => self.enter_item(key, el),
+                    Some(turn) => {
+                        let el = self.turn_tools_row(turn, el);
+                        self.reply_step_row(key, seg, el, false, cx)
+                    }
+                    None => self.reply_step_row(key, seg, el, true, cx),
                 }
             }
             ConvRow::TurnActive { id, last_user_ts } => {
@@ -13701,16 +13702,16 @@ impl TeaCodeApp {
             }
             ConvRow::Thinking(_) => {
                 let el = self.render_thinking(cx);
-                self.enter_item(key, el)
+                self.reply_step_row(key, seg, el, true, cx)
             }
-            ConvRow::Streaming(sec_id, continues) => {
+            ConvRow::Streaming(sec_id) => {
                 let Some((_, path, buf)) = self.active_streaming_sections().iter().find(|s| &s.0 == sec_id) else {
                     return div().into_any_element();
                 };
-                let el = self.render_streaming_card(&session_id, sec_id, path, buf, *continues, cx);
-                self.enter_item(key, el)
+                let card = self.render_streaming_card(&session_id, sec_id, path, buf, seg.map_or(reply_groups::Place::SOLO, |s| s.place), cx);
+                self.reply_row(key, seg, card, cx)
             }
-            ConvRow::Dots => typing_dots("waiting-dots".into()).into_any_element(),
+            ConvRow::Dots => self.reply_step_row(key, seg, typing_dots("waiting-dots".into()).into_any_element(), false, cx),
             ConvRow::Ask { ask, .. } => {
                 let el = self.render_ask_card(&session_id, ask, cx);
                 self.enter_item(key, el)
@@ -13726,15 +13727,16 @@ impl TeaCodeApp {
             .flex_row()
             .justify_center()
             .px(px(20.0))
-            .pt(px(CHAT_ROW_GAP))
+            // The rows of a message run on, as one card.
+            .pt(px(if seg.is_some_and(|s| !s.place.first) { 0.0 } else { CHAT_ROW_GAP }))
             .child(div().flex_1().min_w_0().max_w(px(CHAT_MAX_W)).flex().flex_col().child(content))
             .into_any_element()
     }
 
     /// The room below the last row: the latest message's docked action bar
     /// (`latest`'s), then `CHAT_BOTTOM_PAD`. Always the same height.
-    fn render_bottom_pad(&self, latest: Option<&ConvRow>, cx: &mut Context<Self>) -> AnyElement {
-        let bar = latest.and_then(|row| self.render_docked_bar(row, cx));
+    fn render_bottom_pad(&self, latest: Option<(&ConvRow, Option<&reply_groups::Seg>)>, cx: &mut Context<Self>) -> AnyElement {
+        let bar = latest.and_then(|(row, seg)| self.render_docked_bar(row, seg, cx));
         div()
             .w_full()
             .h(px(message_actions::BAR_SLOT + CHAT_BOTTOM_PAD))
@@ -14994,19 +14996,6 @@ fn provider_color(provider: &str) -> Rgba {
 }
 
 /// A section's stored author as (agent alias, label), when the daemon kept one.
-/// Two replies by the same model (or, without stored authors, the same
-/// agent) in the same conversation. Mirrors the PWA's `sameAuthor`.
-fn same_author(a: &ChatSection, b: &ChatSection) -> bool {
-    if a.subagent_id != b.subagent_id || b.pinned {
-        return false;
-    }
-    match (&a.author, &b.author) {
-        (Some(x), Some(y)) => x.provider == y.provider && x.model == y.model,
-        (None, None) => a.agent_id.is_some() && a.agent_id == b.agent_id,
-        _ => false,
-    }
-}
-
 fn stored_section_author(section: &ChatSection) -> Option<(String, String)> {
     section.author.as_ref().map(|a| (a.agent.clone(), a.label.clone()))
 }
@@ -15931,23 +15920,6 @@ mod tests {
         assert_eq!(tool_status_badge(&running), None);
     }
 
-    #[test]
-    fn a_run_of_replies_by_one_model_names_it_once() {
-        let reply = |id: &str, provider: &str, model: &str| -> ChatSection {
-            serde_json::from_value(serde_json::json!({
-                "id": id, "path": "", "displayPath": "", "content": "hi", "pinned": false,
-                "author": { "agent": "Ollama", "provider": provider, "model": model, "label": model },
-                "createdAt": "2026-12-08T16:15:37Z", "updatedAt": "2026-12-08T16:15:37Z"
-            }))
-            .unwrap()
-        };
-        let a = reply("a", "ollama", "qwen");
-        assert!(same_author(&a, &reply("b", "ollama", "qwen")));
-        assert!(!same_author(&a, &reply("c", "ollama", "llama")));
-        assert!(!same_author(&a, &ChatSection { subagent_id: Some("s1".into()), ..reply("d", "ollama", "qwen") }));
-        // A pinned reply keeps its header (it carries the pin mark).
-        assert!(!same_author(&a, &ChatSection { pinned: true, ..reply("e", "ollama", "qwen") }));
-    }
 
     #[test]
     fn display_path_is_relative_to_the_working_folder() {

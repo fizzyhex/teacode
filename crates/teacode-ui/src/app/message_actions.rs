@@ -12,8 +12,9 @@
 
 use gpui::{ContentMask, Element, GlobalElementId, InspectorElementId, LayoutId};
 
+use super::reply_groups::{ReplyGroup, Seg};
 use super::*;
-use crate::protocol::{ChatSection, UserMessage};
+use crate::protocol::UserMessage;
 use crate::widgets::HoverDiv;
 
 /// How long an armed Retract waits for its second click.
@@ -242,10 +243,27 @@ impl TeaCodeApp {
         buttons: Vec<AnyElement>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.with_action_bar_of(row_key.clone(), row_key, align, mode, body, buttons, cx)
+    }
+
+    /// `with_action_bar` for one row of a message drawn over several
+    /// (reply_groups.rs): the row reports hover as itself, the bar as the
+    /// message's (`bar_key`).
+    #[allow(clippy::too_many_arguments)]
+    fn with_action_bar_of(
+        &self,
+        row_key: SharedString,
+        bar_key: SharedString,
+        align: Align,
+        mode: BarMode,
+        body: HoverDiv,
+        buttons: Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let key_row = row_key.clone();
         let body = match mode {
             BarMode::Floating => {
-                let key_bar = row_key.clone();
+                let key_bar = bar_key;
                 let holder = div()
                     .id(SharedString::from(format!("msg-bar-float-{row_key}")))
                     .absolute()
@@ -416,41 +434,80 @@ impl TeaCodeApp {
         }
     }
 
-    /// A chat section card (`card`, already built) with its bar.
-    pub(super) fn wrap_section_card(&self, section: &ChatSection, card: AnyElement, cx: &mut Context<Self>) -> AnyElement {
-        let row_key: SharedString = format!("s:{}", section.id).into();
-        let mode = self.bar_mode(&row_key, false);
-        let body = div().relative().w_full().min_w_0().child(card);
-        let buttons = if mode == BarMode::Hidden { Vec::new() } else { self.section_bar_buttons(section, cx) };
-        self.with_action_bar(row_key, Align::Left, mode, body, buttons, cx)
+    /// The bar of a message (reply_groups.rs): shown while any of its rows
+    /// or the bar is hovered, unless it is docked at the end of the chat.
+    fn reply_bar_mode(&self, group: &ReplyGroup) -> BarMode {
+        let st = &self.msg_actions;
+        if st.latest.as_ref() == Some(&group.key) {
+            BarMode::Hidden
+        } else if st.hover_bar.as_ref() == Some(&group.key) || st.hover_row.as_ref().is_some_and(|k| group.rows.contains(k)) {
+            BarMode::Floating
+        } else {
+            BarMode::Hidden
+        }
     }
 
-    fn section_bar_buttons(&self, section: &ChatSection, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let row_key: SharedString = format!("s:{}", section.id).into();
-        let copied = self.is_copied(&row_key);
-        let is_pinned = self.section_doc(&section.display_path).is_some();
-        let content = section.content.clone();
-        let path = section.display_path.clone();
-        let sec_id = section.id.clone();
-        let has_file = !section.path.is_empty();
-        let key = row_key.clone();
-        {
-            let key_copy = key.clone();
-            vec![
-                bar_button(
-                    SharedString::from(format!("sec-copy-{sec_id}")),
-                    if copied { Icon::Check } else { Icon::Copy },
-                    if copied { Tone::Leaf } else { Tone::Default },
-                )
-                .tooltip(tooltip(if copied { "Copied" } else { "Copy" }, None))
-                .on_click(cx.listener(move |this, _ev, _w, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(content.clone()));
-                    this.mark_copied(key_copy.clone(), cx);
-                    cx.stop_propagation();
-                }))
-                .into_any_element(),
+    /// A row of a message (`body`, already built) with the message's bar
+    /// below its last row; a row that is in no message, as a reply on its own.
+    fn reply_row_with_bar(&self, row_key: &SharedString, seg: &Seg, body: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        let group = &seg.group;
+        let mode = if seg.place.last { self.reply_bar_mode(group) } else { BarMode::Hidden };
+        let buttons = if mode == BarMode::Hidden { Vec::new() } else { self.reply_bar_buttons(group, cx) };
+        let body = div().relative().w_full().min_w_0().child(body);
+        self.with_action_bar_of(row_key.clone(), group.key.clone(), Align::Left, mode, body, buttons, cx)
+    }
+
+    /// A reply row (`card`, already built): part of its message's card, and
+    /// eased in only when it starts one (a reply joining a card just appears there).
+    pub(super) fn reply_row(&self, key: &SharedString, seg: Option<&Seg>, card: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        let Some(seg) = seg else { return self.enter_item(key, card) };
+        let el = self.reply_row_with_bar(key, seg, card, cx);
+        if seg.place.first {
+            self.enter_item(key, el)
+        } else {
+            el
+        }
+    }
+
+    /// A step row (a tool call, a picture, thinking, the waiting dots): inside
+    /// its message's card when it has one, else on its own, eased in if `enter`.
+    pub(super) fn reply_step_row(&self, key: &SharedString, seg: Option<&Seg>, el: AnyElement, enter: bool, cx: &mut Context<Self>) -> AnyElement {
+        match seg {
+            Some(seg) => {
+                let el = self.reply_step(seg.place, el);
+                self.reply_row_with_bar(key, seg, el, cx)
+            }
+            None if enter => self.enter_item(key, el),
+            None => el,
+        }
+    }
+
+    /// A message's bar: Copy gives all its replies; "Open in tab" is there
+    /// when only one of them has a file (each opens from its own menu too).
+    fn reply_bar_buttons(&self, group: &Rc<ReplyGroup>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let key = group.key.clone();
+        let copied = self.is_copied(&key);
+        let mut out = vec![{
+            let group_copy = group.clone();
+            bar_button(
+                SharedString::from(format!("sec-copy-{key}")),
+                if copied { Icon::Check } else { Icon::Copy },
+                if copied { Tone::Leaf } else { Tone::Default },
+            )
+            .tooltip(tooltip(if copied { "Copied" } else { "Copy" }, None))
+            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                let text = this.reply_text(&group_copy);
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                this.mark_copied(key.clone(), cx);
+                cx.stop_propagation();
+            }))
+            .into_any_element()
+        }];
+        if let Some(path) = group.file.clone() {
+            let is_pinned = self.section_doc(&path).is_some();
+            out.push(
                 div()
-                    .id(SharedString::from(format!("sec-pin-{sec_id}")))
+                    .id(SharedString::from(format!("sec-pin-{}", group.key)))
                     .flex_shrink_0()
                     .size(px(BAR_BUTTON))
                     .rounded_full()
@@ -472,21 +529,18 @@ impl TeaCodeApp {
                         cx.notify();
                     }))
                     .into_any_element(),
-            ]
-            .into_iter()
-            // A reply kept only in the log has no file to open.
-            .take(if has_file { 2 } else { 1 })
-            .collect()
+            );
         }
+        out
     }
 
     /// The latest message's bar, docked in the room the end of the chat
     /// keeps for it (`BAR_SLOT` of `row`'s bottom pad), or `None` when that
     /// message keeps its bar below it.
-    pub(super) fn render_docked_bar(&self, row: &ConvRow, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (align, buttons) = match row {
-            ConvRow::User(msg) if !self.user_bar_in_flow(msg) => (Align::Right, self.user_bar_buttons(msg, cx)),
-            ConvRow::Section(sec, _) => (Align::Left, self.section_bar_buttons(sec, cx)),
+    pub(super) fn render_docked_bar(&self, row: &ConvRow, seg: Option<&Seg>, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (align, buttons) = match (row, seg) {
+            (ConvRow::User(msg), _) if !self.user_bar_in_flow(msg) => (Align::Right, self.user_bar_buttons(msg, cx)),
+            (ConvRow::Section(_), Some(seg)) => (Align::Left, self.reply_bar_buttons(&seg.group, cx)),
             _ => return None,
         };
         Some(
