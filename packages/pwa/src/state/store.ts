@@ -1,5 +1,5 @@
 import { batch, computed, signal } from "@preact/signals";
-import { defaultDeviceName, detectClientKind, isStandalonePwa } from "../lib/format.ts";
+import { defaultDeviceName, detectClientKind, isStandalonePwa, sessionFolder } from "../lib/format.ts";
 import {
   clearInstallHandoff,
   initInstallListeners,
@@ -1030,6 +1030,28 @@ function bindFlushOnHide(): void {
   });
 }
 
+/**
+ * Unset a session's folder, so it works in the home folder (`~`). Shown at once; put back if the
+ * daemon refuses. A new session's pending default folder is dropped too.
+ */
+export async function unsetSessionFolder(id: string): Promise<void> {
+  const before = sessions.value.find((s) => s.id === id) ?? (activeSession.value?.id === id ? activeSession.value : undefined);
+  if (!before) return;
+  const apply = (patch: { cwd: string | undefined; pendingCwd: string | undefined; cwdAuto: boolean | undefined }) =>
+    batch(() => {
+      sessions.value = sessions.value.map((s) => (s.id === id ? { ...s, ...patch } : s));
+      if (activeSession.value?.id === id) activeSession.value = { ...activeSession.value, ...patch };
+    });
+  apply({ cwd: "~", pendingCwd: undefined, cwdAuto: undefined });
+  if (isDemoMesh()) return;
+  try {
+    await rpc.call("session.setCwd", { sessionId: id, cwd: null });
+  } catch (err) {
+    apply({ cwd: before.cwd, pendingCwd: before.pendingCwd, cwdAuto: before.cwdAuto });
+    showToast(err instanceof Error && err.message ? err.message : "Could not change the folder.");
+  }
+}
+
 /** Give a session a new title (shown at once; put back if the daemon refuses). */
 export async function renameSession(id: string, title: string): Promise<void> {
   const next = title.trim().slice(0, 200);
@@ -1558,7 +1580,8 @@ export async function setSkillEnabled(skillId: string, enabled: boolean): Promis
 /** Files and folders in the open session's working folder, for `@` mentions. */
 export async function searchSessionFiles(query: string): Promise<FileSearchHit[]> {
   const session = activeSession.value;
-  if (!session?.cwd) return [];
+  // No folder yet (a new session's default is made at the first message), or home: nothing to search.
+  if (!session || !sessionFolder(session.cwd)) return [];
   try {
     const res = await rpc.call<FileSearchResult>("files.search", { sessionId: session.id, query, limit: 12 });
     return res?.files ?? [];

@@ -461,7 +461,20 @@ export type SessionAgentSummary = z.infer<typeof SessionAgentSummarySchema>;
 export const SessionSummarySchema = z.object({
   id: z.string(),
   title: z.string(),
+  /**
+   * The session's working folder as set: a path, or `~` when the user chose the home folder.
+   * Unset on a session that has none yet (see `pendingCwd`) and on sessions from before folders
+   * were lazy, which work in the home folder.
+   */
   cwd: z.string().optional(),
+  /**
+   * A new session's default folder, shown as `~/teacode/<name>` (on the device that owns the
+   * session). It is made, and becomes `cwd`, when the first message is sent; `session.setCwd`
+   * (null picks `~`) or a chosen folder takes it away. Absent once decided.
+   */
+  pendingCwd: z.string().optional(),
+  /** `cwd` is the default folder teacode made for this session (not one the user picked): a new session shouldn't inherit it. */
+  cwdAuto: z.boolean().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
   pinnedSections: z.array(z.string()),
@@ -1290,6 +1303,7 @@ export const RpcMethods = {
   "session.unsubscribe": z.object({
     id: SessionRefSchema,
   }),
+  /** A folder, or null for the home folder (the session's `cwd` then reads `~`). */
   "session.setCwd": z.object({
     sessionId: SessionRefSchema,
     cwd: z.string().nullable(),

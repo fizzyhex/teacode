@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { formatRelativeTime, shortenCwd } from "../lib/format.ts";
+import { formatRelativeTime, sessionRowFolder } from "../lib/format.ts";
 import { formatSessionHash, navigateToHash } from "../lib/routing.ts";
 import { deriveSessionStatus } from "../lib/session-status.ts";
 import {
@@ -318,7 +318,7 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
               {filtered.map((s) => {
                 const isSelected = s.id === currentId;
                 const isOffline = Boolean(s.offline);
-                const cwdShort = shortenCwd(s.cwd);
+                const cwdShort = sessionRowFolder(s);
                 const status = deriveSessionStatus(s, {
                   models: modelList,
                   permissions: permList,

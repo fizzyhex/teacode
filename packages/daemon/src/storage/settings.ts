@@ -25,7 +25,15 @@ export interface DaemonSettings {
   endpoints: OpenAICompatEndpoint[];
   /** Model nicknames by `<provider>/<model id>` (see models.setNickname). */
   nicknames: Record<string, string>;
+  /**
+   * Where a new session without a folder gets its own (`<sessionsRoot>/<name>`, made at the
+   * first message). `~` starts at the home folder. Edit settings.json to change it.
+   */
+  sessionsRoot: string;
 }
+
+/** The sessions root when settings.json has none (kept here so settings has no dependency on session folders). */
+const DEFAULT_SESSIONS_ROOT = "~/teacode";
 
 export function settingsPath(home: string): string {
   return join(home, "settings.json");
@@ -87,6 +95,7 @@ export function readSettings(home: string): DaemonSettings {
     availableToDevices: raw.availableToDevices === true,
     endpoints: parseEndpoints(raw.endpoints),
     nicknames: parseNicknames(raw.nicknames),
+    sessionsRoot: typeof raw.sessionsRoot === "string" && raw.sessionsRoot.trim() ? raw.sessionsRoot.trim() : DEFAULT_SESSIONS_ROOT,
   };
 }
 

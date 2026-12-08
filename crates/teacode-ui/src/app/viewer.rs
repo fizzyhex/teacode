@@ -304,7 +304,7 @@ impl TeaCodeApp {
     /// How a viewer's header reads a path, and its full native form.
     fn viewer_names(&self, path: &Path) -> (String, String) {
         let full = path.to_string_lossy().into_owned();
-        let cwd = self.active_detail().and_then(|d| d.cwd.clone()).or_else(|| self.active_cwd.clone());
+        let cwd = self.active_detail().and_then(|d| d.folder().map(String::from)).or_else(|| self.active_cwd.clone());
         let cwd_path = cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(crate::util::expand_tilde);
         let repo = cwd_path.as_deref().and_then(file_chips::repo_root_of);
         let home = crate::util::home_dir();

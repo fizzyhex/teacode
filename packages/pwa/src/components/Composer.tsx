@@ -57,6 +57,7 @@ import type {
   ModelInfo,
   ScheduleTrigger,
 } from "../lib/protocol.ts";
+import { sessionFolder } from "../lib/format.ts";
 import { providerBrandKey, providerLabel } from "../lib/providers.ts";
 import {
   activeSession,
@@ -80,8 +81,10 @@ import {
   setSkillEnabled,
   showToast,
   stopCurrentTurn,
+  unsetSessionFolder,
 } from "../state/store.ts";
 import { ComposerMirror } from "./ComposerMirror.tsx";
+import { FolderChip } from "./FolderChip.tsx";
 import { Icon } from "./Icon.tsx";
 import { ModelSheet } from "./ModelSheet.tsx";
 import { ProviderLogo } from "./ProviderLogo.tsx";
@@ -259,7 +262,7 @@ export function Composer() {
   // ---
 
   const allModels = models.value;
-  const sessionCwd = activeSession.value?.cwd;
+  const sessionCwd = sessionFolder(activeSession.value?.cwd);
   const macroList = macros.value;
 
   // Chips (`@agent`, `@file`, `$macro`, `[image #1]`), model pills and live
@@ -1409,6 +1412,10 @@ export function Composer() {
               )}
               <Icon name="caret-down" class="icon-xs" />
             </button>
+          )}
+
+          {isOwner.value && activeSession.value && (
+            <FolderChip session={activeSession.value} onUnset={() => void unsetSessionFolder(activeSession.value!.id)} />
           )}
 
           <div class="composer-actions">

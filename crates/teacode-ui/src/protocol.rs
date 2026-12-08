@@ -553,7 +553,14 @@ pub struct ToolRunInfo {
 pub struct SessionSummary {
     pub id: String,
     pub title: String,
+    /// The working folder as set; `~` when the user chose the home folder.
     pub cwd: Option<String>,
+    /// A new session's default folder (`~/teacode/<name>`), made when the first message is sent.
+    #[serde(default)]
+    pub pending_cwd: Option<String>,
+    /// `cwd` is the folder teacode made for the session, not one the user picked.
+    #[serde(default)]
+    pub cwd_auto: bool,
     pub created_at: String,
     pub updated_at: String,
     pub pinned_sections: Vec<String>,
@@ -827,6 +834,24 @@ pub struct FilesStatResult {
     pub entries: Vec<FileStatEntry>,
 }
 
+/// The folder a session's `cwd` names: a path, or `None` for no folder and for `~` (the
+/// home folder the user chose), which path resolution reads as "no folder" anyway.
+pub fn session_folder(cwd: Option<&str>) -> Option<&str> {
+    cwd.map(str::trim).filter(|c| !c.is_empty() && *c != "~")
+}
+
+impl SessionSummary {
+    pub fn folder(&self) -> Option<&str> {
+        session_folder(self.cwd.as_deref())
+    }
+}
+
+impl SessionDetail {
+    pub fn folder(&self) -> Option<&str> {
+        session_folder(self.cwd.as_deref())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionDetail {
@@ -836,6 +861,10 @@ pub struct SessionDetail {
     pub id: String,
     pub title: String,
     pub cwd: Option<String>,
+    #[serde(default)]
+    pub pending_cwd: Option<String>,
+    #[serde(default)]
+    pub cwd_auto: bool,
     pub created_at: String,
     pub updated_at: String,
     pub pinned_sections: Vec<String>,
@@ -2006,5 +2035,28 @@ mod tests {
                         "share": { "active": false } }
         }));
         assert!(matches!(ev, Some(DaemonEvent::RemoteUpdated { status }) if status.serve.active));
+    }
+
+    #[test]
+    fn session_folder_reads_home_and_blank_as_no_folder() {
+        assert_eq!(session_folder(Some(" /work/proj ")), Some("/work/proj"));
+        assert_eq!(session_folder(Some("~")), None);
+        assert_eq!(session_folder(Some("  ")), None);
+        assert_eq!(session_folder(None), None);
+    }
+
+    #[test]
+    fn a_new_session_carries_its_pending_folder() {
+        let s: SessionSummary = serde_json::from_value(serde_json::json!({
+            "id": "s1", "title": "t", "pendingCwd": "~/teacode/s1",
+            "createdAt": "2026-12-08T10:00:00Z", "updatedAt": "2026-12-08T10:00:00Z",
+            "pinnedSections": [], "activeAgents": [], "delegateUnlocked": false,
+            "runningTools": 0, "runningSubagents": 0
+        }))
+        .unwrap();
+        assert_eq!(s.cwd, None);
+        assert_eq!(s.pending_cwd.as_deref(), Some("~/teacode/s1"));
+        assert!(!s.cwd_auto);
+        assert_eq!(s.folder(), None);
     }
 }
