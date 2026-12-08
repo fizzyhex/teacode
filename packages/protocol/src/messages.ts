@@ -644,6 +644,8 @@ export const UserMessageSchema = z.object({
   steered: z.boolean().optional(),
   /** Sent without follow-up: a note for the agent's next turn that never starts one. */
   noFollowUp: z.boolean().optional(),
+  /** Devices its text names (`@device:"<id>"`), once each, in order. */
+  devices: z.array(z.string()).optional(),
 });
 export type UserMessage = z.infer<typeof UserMessageSchema>;
 

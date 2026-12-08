@@ -245,6 +245,11 @@ export class MeshService {
     return tailnet;
   }
 
+  /** This node's MagicDNS name from the last tailnet read (no new read). */
+  selfTailnetName(): string | undefined {
+    return this.tailnetCache?.tailnet.self?.dnsName || undefined;
+  }
+
   /** The Tailscale login that owns this node, if Tailscale knows. */
   async selfLogin(): Promise<string | undefined> {
     return (await this.tailnet()).self?.user;

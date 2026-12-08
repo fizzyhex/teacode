@@ -1,5 +1,6 @@
-import type { CompactionInfo } from "@teacode/protocol";
+import { mentionedDevices, type CompactionInfo } from "@teacode/protocol";
 import type { SessionLogEntry } from "../storage/session-store.ts";
+import { resolveUserMessages } from "../storage/user-messages.ts";
 
 type CompactionEntry = Extract<SessionLogEntry, { type: "compaction" }>;
 
@@ -63,4 +64,27 @@ export function compactionInfos(entries: readonly SessionLogEntry[]): Compaction
 
 export function compactionInfoOf(entry: SessionLogEntry): CompactionInfo | undefined {
   return entry.type === "compaction" ? compactionInfos([entry])[0] : undefined;
+}
+
+/**
+ * Devices already named (`@device:"…"`) in the agent's current context
+ * window: in user messages it has read since the session started, or since
+ * the latest compaction that cut the context. Each got its device note then,
+ * so a later mention in the same window needs none; after a compaction the
+ * next mention gets the note again.
+ */
+export function devicesInContext(entries: readonly SessionLogEntry[]): Set<string> {
+  const out = new Set<string>();
+  const messages = resolveUserMessages([...entries]);
+  const ids = new Set<string>();
+  for (const e of activeContext(entries).entries) {
+    if (e.type === "user") ids.add(e.id);
+    else if (e.type === "message_state" && e.change === "read") ids.add(e.messageId);
+  }
+  for (const id of ids) {
+    const m = messages.get(id);
+    if (!m || m.delivery === "unread") continue;
+    for (const d of mentionedDevices(m.text)) out.add(d);
+  }
+  return out;
 }

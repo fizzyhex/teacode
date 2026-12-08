@@ -1,6 +1,6 @@
 import type { Server, ServerWebSocket } from "bun";
 import { randomUUID } from "node:crypto";
-import { hostname as osHostname } from "node:os";
+import { hostname as osHostname, release as osRelease } from "node:os";
 import { isNonLocalPath } from "@teacode/protocol/file-links";
 import {
   PROTOCOL_VERSION,
@@ -292,6 +292,24 @@ export class DaemonRpcServer implements UiCommandRouter {
     );
     // Linked devices' MCP servers join this daemon's /mcp list and agent tools.
     this.engine.mcp.setPeerProvider(this.mesh.mcp);
+    // `@device` mentions: notes from this daemon's view of the mesh.
+    this.engine.setDeviceDirectory({
+      self: () => ({
+        deviceId: this.device.id,
+        name: this.device.name,
+        os: process.platform,
+        osRelease: osRelease(),
+        hostName: osHostname(),
+        tailnetName: this.mesh.selfTailnetName(),
+      }),
+      peers: () => this.mesh.list(),
+      modelCount: (id) => this.engine.registry.list().filter((m) => m.device?.id === id).length,
+      mcpServers: (id) =>
+        this.mesh.mcp
+          .listRemote()
+          .filter((s) => s.device.id === id && s.enabled)
+          .map((s) => s.name),
+    });
     // A daemon installed over SSH hands back a token it accepts from us: link it (both ways) straight away.
     setInstallCompletionHandler((r) =>
       this.mesh.completeInstall({

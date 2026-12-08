@@ -1,16 +1,25 @@
-import { modelLabel, scanHandles, fallbackHandleLabel, type Mention, type ModelInfo } from "@teacode/protocol";
+import {
+  fallbackDeviceLabel,
+  fallbackHandleLabel,
+  modelLabel,
+  scanHandles,
+  type Mention,
+  type ModelInfo,
+} from "@teacode/protocol";
 
 /**
  * A message's handles read three ways: model handles
- * (`@model:"claude-code/opus"`) and subagent instance handles
- * (`@agent:"sub-a1b2c3"`, see packages/protocol/src/mentions.ts).
+ * (`@model:"claude-code/opus"`), subagent instance handles
+ * (`@agent:"sub-a1b2c3"`) and device handles (`@device:"dev-…"`, see
+ * packages/protocol/src/mentions.ts).
  */
 export interface ExpandedHandles {
   /**
    * Each model handle as `@<agentAlias>`: the legacy form the routing code
-   * reads (leading mentions answer, later ones are only named). Instance
-   * handles read as their label without the `@`, so routing never takes them
-   * for an agent alias.
+   * reads (leading mentions answer, later ones are only named). Instance and
+   * device handles read as their label without the `@`, so routing never
+   * takes them for an agent alias (a device mention never picks who answers,
+   * and a model named after one isn't leading any more).
    */
   routing: string;
   /** Each handle as `@<label>` (nickname or display name, `Subagent #1`): what people and agents read. */
@@ -24,6 +33,8 @@ export interface ExpandedHandles {
   mentions: Mention[];
   /** One per instance handle, in text order. */
   instances: { subagentId: string; label: string }[];
+  /** Each device named, once, in order of first mention. */
+  devices: { deviceId: string; label: string }[];
   /** Whether any handle was found. */
   any: boolean;
 }
@@ -49,8 +60,10 @@ export function sessionTitleFrom(
   text: string,
   find: (provider: string, id: string) => ModelInfo | undefined,
   max = 60,
+  deviceLabel: (deviceId: string) => string = fallbackDeviceLabel,
 ): string {
-  const tokens = scanHandles(text);
+  // A device isn't an addressee: a title keeps it ("@coi-sim disk is full").
+  const tokens = scanHandles(text).filter((t) => t.kind !== "device");
   let at = 0;
   for (;;) {
     const ws = /^\s*/.exec(text.slice(at))![0].length;
@@ -63,29 +76,33 @@ export function sessionTitleFrom(
     if (!legacy) break;
     at += legacy[0].length;
   }
-  const rest = expandModelHandles(text.slice(at), find).labelText.trim();
-  const title = rest || expandModelHandles(text, find).labelText.trim();
+  const rest = expandModelHandles(text.slice(at), find, undefined, deviceLabel).labelText.trim();
+  const title = rest || expandModelHandles(text, find, undefined, deviceLabel).labelText.trim();
   return title.slice(0, max).trim();
 }
 
 /**
  * Rewrites `text`'s handles; `find` looks a model up by provider and id,
- * `instanceLabel` names a subagent (`Subagent #1`).
+ * `instanceLabel` names a subagent (`Subagent #1`), `deviceLabel` a device.
  */
 export function expandModelHandles(
   text: string,
   find: (provider: string, id: string) => ModelInfo | undefined,
   instanceLabel: (subagentId: string) => string = () => "Subagent",
+  deviceLabel: (deviceId: string) => string = fallbackDeviceLabel,
 ): ExpandedHandles {
   const tokens = scanHandles(text);
   if (tokens.length === 0) {
-    return { routing: text, labelText: text, agentText: text, mentions: [], instances: [], any: false };
+    return { routing: text, labelText: text, agentText: text, mentions: [], instances: [], devices: [], any: false };
   }
   let routing = "";
   let labelText = "";
   let at = 0;
   const mentions: Mention[] = [];
   const instances: ExpandedHandles["instances"] = [];
+  const devices: ExpandedHandles["devices"] = [];
+  // A device named before any model: a model after it isn't leading.
+  let deviceFirst = false;
   // Where the first model handle's label ends in labelText, when it opens the message.
   let leadEnd: number | null = null;
   for (const t of tokens) {
@@ -98,12 +115,22 @@ export function expandModelHandles(
       instances.push({ subagentId: t.subagentId, label });
       continue;
     }
+    if (t.kind === "device") {
+      const label = deviceLabel(t.deviceId);
+      routing += `${between}${label}`;
+      labelText += `${between}@${label}`;
+      if (mentions.length === 0) deviceFirst = true;
+      if (!devices.some((d) => d.deviceId === t.deviceId)) devices.push({ deviceId: t.deviceId, label });
+      continue;
+    }
     const { provider, model: id, reasoning } = t.handle;
     const model = find(provider, id);
     const alias = routingAlias(model, id);
     routing += `${between}@${alias}`;
     labelText += `${between}@${model ? modelLabel(model) : fallbackHandleLabel(t.handle)}`;
-    if (mentions.length === 0 && instances.length === 0 && /^\s*$/.test(text.slice(0, t.start))) leadEnd = labelText.length;
+    if (mentions.length === 0 && instances.length === 0 && !deviceFirst && /^\s*$/.test(text.slice(0, t.start))) {
+      leadEnd = labelText.length;
+    }
     mentions.push({ agent: alias, provider, model: id, ...(reasoning ? { reasoning } : {}) });
   }
   routing += text.slice(at);
@@ -114,5 +141,5 @@ export function expandModelHandles(
     const rest = /^[,:]?\s+([\s\S]+)$/.exec(labelText.slice(leadEnd));
     if (rest) agentText = rest[1]!;
   }
-  return { routing, labelText, agentText, mentions, instances, any: true };
+  return { routing, labelText, agentText, mentions, instances, devices, any: true };
 }

@@ -33,7 +33,7 @@ import type {
   UsageLimit,
   UserMessage,
 } from "@teacode/protocol";
-import { instanceLabel, parseModelHandle, pillLabel, scanAgentHandles } from "@teacode/protocol";
+import { instanceLabel, mentionedDevices, parseModelHandle, pillLabel, scanAgentHandles } from "@teacode/protocol";
 import { SessionStore, type SessionLogEntry, type UnreadPayload } from "../storage/session-store.ts";
 import {
   activitySince,
@@ -73,6 +73,7 @@ import {
   browserHelpNote,
   browserUserNavigatedNote,
   delegateHelpNote,
+  deviceMentionNote,
   formatNote,
   handoverNote,
   interruptedStepLine,
@@ -110,6 +111,8 @@ import { ownerAuthor } from "../auth/principal.ts";
 import { SwitchTickets } from "./switch-tickets.ts";
 import { PromptSuggestions } from "./prompt-suggestions.ts";
 import { expandModelHandles, sessionTitleFrom } from "./model-handles.ts";
+import { deviceNoteBody, type DeviceDirectory } from "../mesh/device-notes.ts";
+import { devicesInContext } from "../context/active-context.ts";
 import { getProviderSpec } from "../providers/catalog.ts";
 import { AskService, askReadyNote, claudeAnswers } from "./asks.ts";
 import { parseAskQuestions, type AskInfo } from "@teacode/protocol";
@@ -281,6 +284,7 @@ export class SessionEngine {
   readonly promptSuggestions: PromptSuggestions;
   /** Whether a message's author may still drive the session (owner, or a chat/drive guest of it). */
   private authorCanChat: (author: Author, sessionId: string) => boolean = (author) => author.kind === "owner";
+  private deviceDirectory: DeviceDirectory | null = null;
   /** A `tc switch` waiting for the current turn to end, by session. */
   private readonly pendingHandovers = new Map<
     string,
@@ -386,6 +390,45 @@ export class SessionEngine {
   onEvent(listener: EventListener): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  /** What device mentions are told about (the mesh's view; set by the server). */
+  setDeviceDirectory(dir: DeviceDirectory | null): void {
+    this.deviceDirectory = dir;
+  }
+
+  /** A device's pill label: this device's or a peer's name, else its id. */
+  deviceLabelOf(deviceId: string): string {
+    const dir = this.deviceDirectory;
+    if (!dir) return deviceId;
+    const self = dir.self();
+    if (self.deviceId === deviceId) return self.name;
+    return dir.peers().find((p) => p.deviceId === deviceId)?.name || deviceId;
+  }
+
+  /**
+   * The note for devices a message names that the agent's context window
+   * hasn't heard of yet (see devicesInContext); null when there are none.
+   * Built from this daemon's view, which is the agent's: a peer session's
+   * message is composed on the peer.
+   */
+  private async deviceNoteFor(
+    sessionId: string,
+    subagentId: string | undefined,
+    devices: readonly { deviceId: string; label: string }[],
+  ): Promise<string | null> {
+    if (devices.length === 0) return null;
+    const known = devicesInContext(await this.store.readLog(sessionId, subagentId));
+    const fresh = devices.filter((d) => !known.has(d.deviceId));
+    if (fresh.length === 0) return null;
+    const dir: DeviceDirectory = this.deviceDirectory ?? {
+      self: () => ({ deviceId: "", name: "", os: process.platform }),
+      peers: () => [],
+      modelCount: () => 0,
+      mcpServers: () => [],
+    };
+    const body = deviceNoteBody(dir, fresh, Date.now());
+    return body ? deviceMentionNote(body) : null;
   }
 
   /** The server's check of a message author's current access (tickets act with it). */
@@ -1510,7 +1553,7 @@ export class SessionEngine {
     const meta = await this.store.renameSession(sessionId, title, async () => {
       const first = (await this.store.readLog(sessionId)).find((e) => e.type === "user" && e.sender !== "parent");
       const text = first && first.type === "user" ? first.text : "";
-      return (text.trim() && sessionTitleFrom(text, (p, id) => this.registry.findModel(p, id))) || "New Session";
+      return (text.trim() && sessionTitleFrom(text, (p, id) => this.registry.findModel(p, id), undefined, (id) => this.deviceLabelOf(id))) || "New Session";
     });
     if (!meta) throw new Error(`Session ${sessionId} not found`);
     const summary = this.enrichSummary(this.store.toSummary(meta, 0, 0));
@@ -2285,6 +2328,9 @@ export class SessionEngine {
       savedAttachments.push(await this.store.saveMediaAttachment(sessionId, att, subagentId));
     }
     const attachments = savedAttachments.length > 0 ? savedAttachments : undefined;
+    // The devices it names, as mention metadata (see devicesInContext for their notes).
+    const named = mentionedDevices(opts.text);
+    const devices = named.length > 0 ? named : undefined;
 
     if (mode === "unread") {
       const mentions = this.mergeMentions(withFilePaths(opts.text, files ?? []), opts.mentions ?? []);
@@ -2306,6 +2352,7 @@ export class SessionEngine {
           ...(flags.noFollowUp ? { noFollowUp: true } : { steered: true }),
           delivery: "unread",
           pending: Object.keys(pending).length > 0 ? pending : undefined,
+          devices,
         },
         subagentId,
       );
@@ -2325,6 +2372,7 @@ export class SessionEngine {
           author,
           delivery: "unread",
           ...(flags.noFollowUp ? { noFollowUp: true } : { steered: true }),
+          ...(devices ? { devices } : {}),
         },
       });
       return { entry, runOpts: null };
@@ -2357,6 +2405,7 @@ export class SessionEngine {
         injectedMacros: composed.injectedMacros,
         sender: flags.sender ?? "user",
         author,
+        devices,
       },
       subagentId,
     );
@@ -2373,6 +2422,7 @@ export class SessionEngine {
         timestamp: entry.timestamp,
         sender: flags.sender ?? "user",
         author,
+        ...(devices ? { devices } : {}),
       },
     });
     if (!subagentId) {
@@ -2428,7 +2478,10 @@ export class SessionEngine {
       msg.text,
       (p, id) => this.registry.findModel(p, id),
       (id) => instanceLabel(subMetas, id),
+      (id) => this.deviceLabelOf(id),
     );
+    // Devices named for the first time in this context window: a note on what each is.
+    const deviceNote = await this.deviceNoteFor(sessionId, subagentId, handles.devices);
     const fileCwd = msg.cwd !== undefined ? (msg.cwd ?? undefined) : meta.cwd;
     const handleAgentText = handles.any
       ? withFilePaths(msg.asNote ? handles.labelText : handles.agentText, msg.files ?? [], fileCwd)
@@ -2494,6 +2547,7 @@ export class SessionEngine {
             subagentId,
           });
       if (subNote) agentText = agentText ? `${agentText}\n\n${subNote}` : subNote;
+      if (deviceNote) agentText = agentText ? `${agentText}\n\n${deviceNote}` : deviceNote;
       const macroApplied = await this.applyMacros(
         sessionId,
         msg.text,
@@ -2530,7 +2584,7 @@ export class SessionEngine {
       meta.cwd = trimmed ? trimmed : undefined;
     }
     if (meta.title === "New Session" && !meta.userTitle && msg.text.trim().length > 0) {
-      meta.title = sessionTitleFrom(rawText, (p, id) => this.registry.findModel(p, id));
+      meta.title = sessionTitleFrom(rawText, (p, id) => this.registry.findModel(p, id), undefined, (id) => this.deviceLabelOf(id));
     }
 
     // Merge explicit mentions + any `@Word` mentions in the text. Only the
@@ -2619,6 +2673,7 @@ export class SessionEngine {
       });
       if (switchNote) agentText = agentText ? `${agentText}\n\n${switchNote}` : switchNote;
     }
+    if (deviceNote) agentText = agentText ? `${agentText}\n\n${deviceNote}` : deviceNote;
     const macroApplied = await this.applyMacros(
       sessionId,
       msg.text,
