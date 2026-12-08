@@ -95,7 +95,7 @@ export const METHOD_RULES = {
   "chat.send": chat("sessionId"),
   "chat.stop": drive("sessionId"),
   "subagent.close": drive("sessionId"),
-  "tool.stop": owner,
+  "tool.stop": drive("sessionId"),
   "section.pin": drive("sessionId"),
   "section.unpin": drive("sessionId"),
   "section.toggleCheckbox": drive("sessionId"),

@@ -28,15 +28,23 @@ afterEach(async () => {
 });
 
 describe("running tasks backend", () => {
-  test("tool.stop is owner-only in authorization rules", () => {
+  test("tool.stop follows subagent.close: whoever may drive, within their own session", () => {
     const ownerPrincipal: Principal = { id: "d1", kind: "owner", name: "PC", deviceId: "d1" };
     const guestDrive: Principal = { id: "inv1", kind: "guest", name: "Guest", sessionId: "s1", level: "drive" };
+    const guestChat: Principal = { id: "inv2", kind: "guest", name: "Chatter", sessionId: "s1", level: "chat" };
+    const stop = { sessionId: "s1", toolId: "t1" };
+    const other = { sessionId: "s2", toolId: "t1" };
+    const none = () => undefined;
 
-    expect(authorize(ownerPrincipal, "tool.stop", { sessionId: "s1", toolId: "t1" }, () => undefined)).toEqual({
-      ok: true,
-      ownItemsOnly: false,
-    });
-    expect(authorize(guestDrive, "tool.stop", { sessionId: "s1", toolId: "t1" }, () => undefined).ok).toBe(false);
+    expect(authorize(ownerPrincipal, "tool.stop", stop, none)).toEqual({ ok: true, ownItemsOnly: false });
+    // A drive guest may stop a tool in the session they were invited to, like closing a subagent...
+    expect(authorize(guestDrive, "tool.stop", stop, none).ok).toBe(true);
+    expect(authorize(guestDrive, "subagent.close", { sessionId: "s1", subagentId: "a1" }, none).ok).toBe(true);
+    // ...but not in another session.
+    expect(authorize(guestDrive, "tool.stop", other, none).ok).toBe(false);
+    expect(authorize(guestDrive, "subagent.close", { sessionId: "s2", subagentId: "a1" }, none).ok).toBe(false);
+    // Chat and view guests cannot drive.
+    expect(authorize(guestChat, "tool.stop", stop, none).ok).toBe(false);
   });
 
   test("SubagentMeta persists parentSubagentId and exposes it in SessionDetail", async () => {

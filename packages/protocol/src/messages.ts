@@ -1388,7 +1388,7 @@ export const RpcMethods = {
     sessionId: SessionRefSchema,
     subagentId: SafeIdSchema,
   }),
-  /** Owner only. Kill a running or backgrounded shell of the session (or one of its subagents). Result: { stopped }. */
+  /** Whoever may drive the session (like `subagent.close`). Kill a running or backgrounded shell of the session (or one of its subagents). Result: { stopped }. */
   "tool.stop": z.object({
     sessionId: SessionRefSchema,
     toolId: z.string().min(1),
