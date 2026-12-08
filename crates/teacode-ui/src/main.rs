@@ -24,6 +24,7 @@ mod svg_anim;
 mod teabag;
 mod tiles;
 mod theme;
+mod user_md;
 mod util;
 mod visual;
 mod widgets;

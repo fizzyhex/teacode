@@ -33,7 +33,7 @@ use crate::input::{
     active_macro_query, active_mention_query_for_models, active_slash_query, macro_ranges,
     leading_mention_ranges, media_token_ranges, mention_ranges, TextInput, TextInputEvent,
 };
-use crate::markdown::{parse_markdown, InlineSpan, MdBlock};
+use crate::markdown::{parse_markdown, InlineSpan, MdBlock, PillKind, PillLink, PillSpan};
 use crate::media::{
     base64_encode, format_bytes, next_attachment_name, prompt_path, IncomingFiles,
     PendingAttachment,
@@ -113,6 +113,7 @@ mod session_removal;
 mod session_status;
 mod titlebar;
 mod turn_tools;
+mod user_md;
 mod viewer;
 mod workspace;
 
@@ -6197,6 +6198,33 @@ impl TeaCodeApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let blocks = self.parsed(content, is_streaming);
+        let children = self.render_md_block_list(&blocks, MdStyle::Reply, key_prefix, group, session_id, section_path, cx);
+
+        div()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .text_size(px(13.5))
+            .line_height(px(21.0))
+            .text_color(colors::TEXT_PRIMARY())
+            .children(children)
+    }
+
+    /// `blocks` drawn one under another: a reply's, a sent message's, or a quote's.
+    #[allow(clippy::too_many_arguments)]
+    fn render_md_block_list(
+        &self,
+        blocks: &[MdBlock],
+        style: MdStyle,
+        key_prefix: &str,
+        group: u8,
+        session_id: &str,
+        section_path: &str,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let cwd = self
             .session_details
             .get(session_id)
@@ -6221,15 +6249,19 @@ impl TeaCodeApp {
             let mut linked_spans: Option<&[InlineSpan]> = None;
             let el = match block {
                 MdBlock::Heading { level, text } => {
-                    let size = match level {
-                        1 => px(18.0),
-                        2 => px(15.5),
-                        _ => px(14.0),
+                    // In a sent message headings step down so they don't dwarf the bubble (h1 is 1.15x its text).
+                    let size = match (style, level) {
+                        (MdStyle::Reply, 1) => px(18.0),
+                        (MdStyle::Reply, 2) => px(15.5),
+                        (MdStyle::Reply, _) => px(14.0),
+                        (MdStyle::Sent, 1) => px(15.5),
+                        (MdStyle::Sent, 2) => px(14.5),
+                        (MdStyle::Sent, _) => px(13.5),
                     };
                     div()
                         .w_full()
                         .min_w_0()
-                        .when(bidx > 0, |d| d.mt(px(6.)))
+                        .when(bidx > 0, |d| d.mt(px(if style == MdStyle::Sent { 3. } else { 6. })))
                         .text_size(size)
                         .line_height(size * 1.4)
                         .font_weight(FontWeight::SEMIBOLD)
@@ -6295,6 +6327,21 @@ impl TeaCodeApp {
                     linked_spans = Some(spans);
                     self.rich_text(key.clone(), group, spans, cx)
                 }
+                MdBlock::Quote { blocks: inner } => {
+                    let held = self.render_md_block_list(inner, style, &key, group, session_id, section_path, cx);
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .pl(px(10.0))
+                        .border_l_2()
+                        .border_color(colors::BORDER_STRONG())
+                        .text_color(colors::TEXT_SECONDARY())
+                        .flex()
+                        .flex_col()
+                        .gap(px(if style == MdStyle::Sent { 6. } else { 8. }))
+                        .children(held)
+                        .into_any_element()
+                }
                 MdBlock::StreamingPending => typing_dots(SharedString::from(key.clone())).into_any_element(),
             };
             children.push(el);
@@ -6333,18 +6380,7 @@ impl TeaCodeApp {
                 }
             }
         }
-
-        div()
-            .w_full()
-            .min_w_0()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .text_size(px(13.5))
-            .line_height(px(21.0))
-            .text_color(colors::TEXT_PRIMARY())
-            .children(children)
+        children
     }
 
     fn svg_file_cache_key(path: &Path) -> u64 {
@@ -7563,7 +7599,8 @@ impl TeaCodeApp {
         let code_for_copy = code.to_string();
         let code_for_menu = code.to_string();
         let code_for_run = code.to_string();
-        let run_shell = runnable_codeblock_shell(lang);
+        // A sent message's code is only shown: running it is for what an agent wrote.
+        let run_shell = runnable_codeblock_shell(lang).filter(|_| !key.starts_with("msg:"));
         let run_key = format!("{session_id}:{}", key.trim_start_matches("pop:"));
         let active_run = self.running_codeblocks.get(&run_key).cloned();
         let is_running = active_run.is_some();
@@ -7794,13 +7831,17 @@ impl TeaCodeApp {
 
     fn render_user_message(&self, msg: &UserMessage, cx: &mut Context<Self>) -> AnyElement {
         let aliases = unique_aliases(&self.models);
+        // Markdown (a heading, a list, code, a diagram) is drawn like a reply, mentions kept as chips;
+        // plain prose keeps the bubble text below.
+        let md = self.user_markdown(msg);
         // Each token once, files first (they outrank a model alias sharing
         // their first word), each a chip in its accent.
         let mut tokens: Vec<UserToken> = Vec::new();
         // A file token `@src/app.rs:12` reads like a reply's file chip: an
         // icon in place of the `@`, the name, the lines dimmed; struck
         // through when the file is gone.
-        let file_labels: Vec<String> = msg.files.iter().map(|f| f.label.clone()).collect();
+        let file_labels: Vec<String> =
+            if md.is_some() { Vec::new() } else { msg.files.iter().map(|f| f.label.clone()).collect() };
         let cwd = self.active_detail().and_then(|d| d.cwd.as_deref());
         // Model handles read as their pills' labels.
         let shown = self.message_display(&msg.text);
@@ -8020,8 +8061,11 @@ impl TeaCodeApp {
             .then(|| msg.mentions.iter().map(|m| format!("To @{}", self.mention_tip(m))).collect::<Vec<_>>().join("
 "));
 
+        let md_el = md.as_ref().map(|m| self.render_user_markdown(&msg.id, m, cx));
         let bubble = div()
                     .max_w(relative_px(0.82))
+                    // A diagram widens the bubble to its most.
+                    .when(md.as_ref().is_some_and(|m| m.has_diagram), |d| d.w(relative_px(0.82)))
                     .min_w_0()
                     .px(px(14.0))
                     .py(px(10.0))
@@ -8184,6 +8228,9 @@ impl TeaCodeApp {
                         )
                     })
                     .when(!is_editing, |d| {
+                        if let Some(el) = md_el {
+                            return d.child(el);
+                        }
                         d.child(
                             div()
                                 .min_w_0()
@@ -13794,7 +13841,7 @@ type FileLookFn<'a> = &'a dyn Fn(&file_chips::FileTarget) -> Option<file_chips::
 fn rich_from_inlines_with(spans: &[InlineSpan], files: FileLookFn) -> RichText {
     let mut text = String::new();
     let mut items: Vec<(Range<usize>, RichItem)> = Vec::new();
-    flatten_inlines(spans, false, files, &mut text, &mut items);
+    flatten_inlines(spans, Fmt::default(), files, &mut text, &mut items);
 
     let link_ranges: Vec<Range<usize>> =
         items.iter().filter(|(_, i)| matches!(i, RichItem::Link(..))).map(|(r, _)| r.clone()).collect();
@@ -13895,15 +13942,89 @@ fn start_push(text: &mut String, s: &str) -> Range<usize> {
     start..text.len()
 }
 
+/// Whose markdown a block list is: a reply's, or one a person sent (smaller headings, tighter).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MdStyle {
+    Reply,
+    Sent,
+}
+
+/// What inline text around a span is: bold, italic, struck through.
+#[derive(Clone, Copy, Default)]
+struct Fmt {
+    bold: bool,
+    italic: bool,
+    strike: bool,
+}
+
+/// A mention in a sent message (crate::user_md) as a chip, looking as it does in a plain
+/// message: a file like a reply's file chip, the rest as tinted words.
+fn push_pill(text: &mut String, items: &mut Vec<(Range<usize>, RichItem)>, p: &PillSpan) {
+    let tip: LinkTip = p.tip.clone().map(|t| (SharedString::from(t), p.tip_hint));
+    // A chip never breaks at its own hyphens.
+    let hold = |s: &str| s.replace('-', &crate::prompt_link::NB_HYPHEN.to_string());
+    let (label_text, suffix_text) = (hold(&p.label), p.suffix.as_deref().map(hold));
+    if let PillLink::File { path, lines, dir, image } = &p.link {
+        let icon = if *dir {
+            Icon::Folder
+        } else if *image {
+            Icon::Image
+        } else {
+            Icon::File
+        };
+        let link = LinkAction::OpenFile(PathBuf::from(path), *lines);
+        let chip = ChipSpec {
+            icon,
+            accent: colors::ACCENT_AMBER(),
+            subtle: true,
+            label: &label_text,
+            suffix: suffix_text.as_deref(),
+            caret: false,
+            bold: false,
+            muted: p.missing,
+            link,
+            tip,
+        };
+        push_chip(text, items, chip);
+        return;
+    }
+    let accent = match p.kind {
+        PillKind::Macro => colors::ACCENT_PURPLE(),
+        PillKind::Media => colors::ACCENT_GREEN(),
+        _ => colors::ACCENT_BLUE(),
+    };
+    let link = match &p.link {
+        PillLink::Model(handle) => Some(LinkAction::ModelProfile(handle.clone())),
+        PillLink::Tab(tab) => Some(LinkAction::FocusTab(tab.clone())),
+        _ => None,
+    };
+    let start = text.len();
+    let label = start_push(text, &label_text);
+    items.push((label, RichItem::Style(chip_text(accent))));
+    if let Some(sfx) = &suffix_text {
+        let r = start_push(text, sfx);
+        let style = if p.kind == PillKind::Model { crate::input::pill_device_text() } else { chip_suffix_text(accent) };
+        items.push((r, RichItem::Style(style)));
+    }
+    let whole = start..text.len();
+    items.push((whole.clone(), RichItem::Chip(accent.into(), false)));
+    if let Some(l) = link {
+        items.push((whole, RichItem::Link(l, tip)));
+    }
+}
+
 
 fn flatten_inlines(
     spans: &[InlineSpan],
-    bold: bool,
+    fmt: Fmt,
     files: FileLookFn,
     text: &mut String,
     items: &mut Vec<(Range<usize>, RichItem)>,
 ) {
+    let bold = fmt.bold;
     let weight = if bold { Some(FontWeight::SEMIBOLD) } else { None };
+    let plain = || SpanStyle { weight, italic: fmt.italic, strikethrough: fmt.strike, ..Default::default() };
+    let is_plain = weight.is_some() || fmt.italic || fmt.strike;
     let style = |items: &mut Vec<(Range<usize>, RichItem)>, r: Range<usize>, st: Option<SpanStyle>| {
         if let Some(st) = st.filter(|_| !r.is_empty()) {
             items.push((r, RichItem::Style(st)));
@@ -13917,11 +14038,18 @@ fn flatten_inlines(
         match span {
             InlineSpan::Text(t) => {
                 let r = start_push(text, t);
-                style(items, r, weight.map(|w| SpanStyle { weight: Some(w), ..Default::default() }));
+                style(items, r, is_plain.then(plain));
             }
             InlineSpan::Bold(inner) => {
-                flatten_inlines(inner, true, files, text, items);
+                flatten_inlines(inner, Fmt { bold: true, ..fmt }, files, text, items);
             }
+            InlineSpan::Italic(inner) => {
+                flatten_inlines(inner, Fmt { italic: true, ..fmt }, files, text, items);
+            }
+            InlineSpan::Strike(inner) => {
+                flatten_inlines(inner, Fmt { strike: true, ..fmt }, files, text, items);
+            }
+            InlineSpan::Pill(pill) => push_pill(text, items, pill),
             InlineSpan::Code(c) => {
                 let r = start_push(text, c);
                 style(items, r, Some(SpanStyle {

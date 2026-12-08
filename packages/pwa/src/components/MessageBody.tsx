@@ -11,7 +11,8 @@ import { highlightAliases, modelTitle, splitPills, type ModelHandle, type PillPa
 import { openModelProfile } from "../state/composer.ts";
 import { fetchSessionFile, fileUnavailableCopy, probeSessionFile, type FileUnavailable } from "../lib/files.ts";
 import { bindLongPress } from "../lib/long-press.ts";
-import { isImagePath, renderMarkdown } from "../lib/markdown.ts";
+import { isImagePath, isPlainUserMarkdown, renderMarkdown, renderUserMarkdown } from "../lib/markdown.ts";
+import { isSlotChar, planUserMarkdown, slotIndex, type UserSlot } from "../lib/user-md.ts";
 import { openFileView } from "../lib/viewer.ts";
 import type { ChatSection, FileRef, FilesStatResult, UserMessage } from "../lib/protocol.ts";
 import { activeSession, activeSubagentId, canChat, canDrive, isOwner, macros, models, rpc, sendChatMessage, showToast, storedAuth } from "../state/store.ts";
@@ -311,6 +312,23 @@ const ACTION_SELECTOR ="[data-tc-file],[data-tc-copy],[data-tc-reply],[data-tc-p
 
 export function MarkdownBody({ sessionId, section }: { sessionId: string; section: ChatSection }) {
   const html = useMemo(() => renderMarkdown(section.content), [section.content]);
+  return <MarkdownView sessionId={sessionId} html={html} slot={`${sessionId}/${section.id}`} section={section} />;
+}
+
+interface MarkdownViewProps {
+  sessionId: string;
+  html: string;
+  /** Names the body for its diagrams' zoom, which outlives re-draws. */
+  slot: string;
+  /** The reply this is, for ticking its task boxes; absent for a sent message (its boxes are read-only). */
+  section?: ChatSection;
+  /** Mentions of a sent message, drawn where their placeholder characters sit in `html` (lib/user-md.ts). */
+  slots?: UserSlot[];
+  renderSlot?: (slot: UserSlot, key: number) => ComponentChild;
+  class?: string;
+}
+
+function MarkdownView({ sessionId, html, slot, section, slots, renderSlot, class: extra }: MarkdownViewProps) {
   const ref = useRef<HTMLDivElement>(null);
 
   // Fill in what markdown.ts leaves as placeholders: icons, pictures, swatch colours.
@@ -324,6 +342,35 @@ export function MarkdownBody({ sessionId, section }: { sessionId: string; sectio
     };
     for (const el of root.querySelectorAll<HTMLElement>(".md-ico[data-ico]")) {
       mount(el, <Icon name={el.dataset.ico as IconName} class="icon-xs" />);
+    }
+    if (slots && renderSlot) {
+      // A mention's placeholder character becomes its chip; in code (an indented block) it is its words again.
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      const hits: Text[] = [];
+      for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+        if (/[-]/.test(n.nodeValue ?? "")) hits.push(n as Text);
+      }
+      for (const node of hits) {
+        const inCode = node.parentElement?.closest("pre, code") != null;
+        const frag = document.createDocumentFragment();
+        for (const piece of (node.nodeValue ?? "").split(/([-])/)) {
+          if (!piece) continue;
+          const found = piece.length === 1 && isSlotChar(piece) ? slots[slotIndex(piece)] : undefined;
+          if (!found) frag.append(piece);
+          else if (inCode) frag.append(found.raw);
+          else {
+            const el = document.createElement("span");
+            el.className = "tc-slot";
+            el.dataset.tcSlot = String(slotIndex(piece));
+            frag.append(el);
+          }
+        }
+        node.replaceWith(frag);
+      }
+      for (const el of root.querySelectorAll<HTMLElement>("[data-tc-slot]")) {
+        const found = slots[Number(el.dataset.tcSlot)];
+        if (found) mount(el, renderSlot(found, Number(el.dataset.tcSlot)));
+      }
     }
     for (const el of root.querySelectorAll<HTMLElement>("[data-tc-img]")) {
       const path = el.dataset.tcImg!;
@@ -366,7 +413,7 @@ export function MarkdownBody({ sessionId, section }: { sessionId: string; sectio
     let diagram = 0;
     for (const el of root.querySelectorAll<HTMLElement>("[data-tc-mermaid]")) {
       // Its zoom is kept by where it sits in the reply, so streaming (which re-draws the body) leaves it be.
-      mount(el, <MermaidBlock code={el.dataset.tcMermaid!} slot={`${sessionId}/${section.id}/${diagram++}`} />);
+      mount(el, <MermaidBlock code={el.dataset.tcMermaid!} slot={`${slot}/${diagram++}`} />);
     }
     upgradeCodeBlocks(root, () => live);
     for (const el of root.querySelectorAll<HTMLElement>("[data-tc-color]")) {
@@ -378,7 +425,7 @@ export function MarkdownBody({ sessionId, section }: { sessionId: string; sectio
       live = false;
       for (const el of mounted) render(null, el);
     };
-  }, [html, sessionId]);
+  }, [html, sessionId, slots]);
 
   const onClick = (e: MouseEvent) => {
     const el = (e.target as Element | null)?.closest<HTMLElement>(ACTION_SELECTOR);
@@ -410,12 +457,13 @@ export function MarkdownBody({ sessionId, section }: { sessionId: string; sectio
     } else if (d.tcTab !== undefined) {
       void copyText(d.tcTab, "Tab id copied. Tabs open on the desktop.");
     } else if (d.tcTask !== undefined) {
-      if (!canDrive.value) return;
+      if (!section || !canDrive.value) return;
+      const { path: sectionPath } = section;
       const checked = el.getAttribute("aria-checked") !== "true";
       el.setAttribute("aria-checked", String(checked));
       el.toggleAttribute("data-checked", checked);
       void rpc
-        .call("section.toggleCheckbox", { sessionId, sectionPath: section.path, line: Number(d.tcTask), checked })
+        .call("section.toggleCheckbox", { sessionId, sectionPath, line: Number(d.tcTask), checked })
         .catch(() => {
           el.setAttribute("aria-checked", String(!checked));
           el.toggleAttribute("data-checked", !checked);
@@ -453,10 +501,10 @@ export function MarkdownBody({ sessionId, section }: { sessionId: string; sectio
   const viewable = menu !== null && menu.openable && opensInViewer(menu.path);
 
   return (
-    <div ref={wrapRef} class="md-body-wrap">
+    <div ref={wrapRef} class={slots ? "md-body-wrap md-body-user" : "md-body-wrap"}>
       <div
         ref={ref}
-        class={canDrive.value ? "md-body" : "md-body md-readonly"}
+        class={`md-body${section && canDrive.value ? "" : " md-readonly"}${extra ? ` ${extra}` : ""}`}
         onClick={onClick}
         onContextMenu={onContextMenu}
         dangerouslySetInnerHTML={{ __html: html }}
@@ -555,22 +603,17 @@ export function FileChip({ sessionId, file, suffix }: { sessionId: string; file:
   );
 }
 
-export function UserText({ sessionId, message }: { sessionId: string; message: UserMessage }) {
+type PartRenderer = (p: UserPart | Extract<PillPart, { kind: "pill" }> | UserSlot, key: number) => ComponentChild;
+
+function subagentsOf(sessionId: string) {
+  return activeSession.value?.id === sessionId ? activeSession.value.subagents : undefined;
+}
+
+/** How each chip of a sent message looks and what it does (the same in a plain message and a markdown one). */
+function useUserPartRenderer(sessionId: string, message: UserMessage): PartRenderer {
   const all = models.value;
   const macroList = macros.value;
-  const subagents = activeSession.value?.id === sessionId ? activeSession.value.subagents : undefined;
-  // Model and instance handles become pills; the plain runs between them get the usual chips.
-  const parts = useMemo(() => {
-    const opts = {
-      aliases: highlightAliases(all),
-      files: message.files ?? [],
-      macroNames: macroList.flatMap((m) => [m.name, ...m.aliases]),
-      mediaNames: (message.attachments ?? []).map((a) => a.name),
-    };
-    return splitPills(message.text, all, subagents).flatMap((seg): Array<UserPart | Extract<PillPart, { kind: "pill" }>> =>
-      seg.kind === "pill" ? [seg] : tokenizeUserText(seg.text, opts),
-    );
-  }, [message.text, message.files, message.attachments, all, macroList, subagents]);
+  const subagents = subagentsOf(sessionId);
 
   const agentTitle = (alias: string): string | undefined => {
     const mention = message.mentions?.find((m) => m.agent.toLowerCase() === alias.toLowerCase());
@@ -589,75 +632,115 @@ export function UserText({ sessionId, message }: { sessionId: string; message: U
     macroList.find((m) => m.name.toLowerCase() === name.toLowerCase() || m.aliases.some((a) => a.toLowerCase() === name.toLowerCase()))
       ?.description;
 
-  return (
-    <p class="msg-user-text">
-      {parts.map((p, i) => {
-        switch (p.kind) {
-          case "text":
-            return p.text;
-          case "pill":
-            if (p.instance) {
-              // `@Subagent #1`: opens that subagent's tab.
-              const sub = subagents?.find((s) => s.id === p.instance);
-              return (
-                <button
-                  key={i}
-                  type="button"
-                  class="tc-chip tc-chip-model"
-                  title={sub?.title || undefined}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (sub) activeSubagentId.value = sub.id;
-                  }}
-                >
-                  {p.label}
-                </button>
-              );
-            }
-            return (
-              <button
-                key={i}
-                type="button"
-                class="tc-chip tc-chip-model"
-                title={pillTitle(p.handle)}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  if (p.handle) openModelProfile(p.handle, e.currentTarget);
-                }}
-              >
-                {p.label}
-                {p.device && <span class="tc-chip-dev">{`· ${p.device}`}</span>}
-              </button>
-            );
-          case "color":
-            return (
-              <span key={i} class="tc-color">
-                <span class="md-swatch" style={{ backgroundColor: cssColor(p.color) }} aria-hidden="true" />
-                {p.text}
-              </span>
-            );
-          case "file":
-            return <FileChip key={i} sessionId={sessionId} file={p.file} suffix={p.suffix} />;
-          case "agent":
-            return (
-              <span key={i} class="tc-chip tc-chip-agent" title={agentTitle(p.alias)}>
-                {p.text}
-              </span>
-            );
-          case "macro":
-            return (
-              <span key={i} class="tc-chip tc-chip-macro" title={macroTitle(p.name)}>
-                {p.text}
-              </span>
-            );
-          case "media":
-            return (
-              <span key={i} class="tc-chip tc-chip-media">
-                {p.text}
-              </span>
-            );
+  return (p, i) => {
+    switch (p.kind) {
+      case "text":
+        return p.text;
+      case "pill":
+        if (p.instance) {
+          // `@Subagent #1`: opens that subagent's tab.
+          const sub = subagents?.find((s) => s.id === p.instance);
+          return (
+            <button
+              key={i}
+              type="button"
+              class="tc-chip tc-chip-model"
+              title={sub?.title || undefined}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (sub) activeSubagentId.value = sub.id;
+              }}
+            >
+              {p.label}
+            </button>
+          );
         }
-      })}
-    </p>
+        return (
+          <button
+            key={i}
+            type="button"
+            class="tc-chip tc-chip-model"
+            title={pillTitle(p.handle)}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (p.handle) openModelProfile(p.handle, e.currentTarget);
+            }}
+          >
+            {p.label}
+            {p.device && <span class="tc-chip-dev">{`· ${p.device}`}</span>}
+          </button>
+        );
+      case "color":
+        return (
+          <span key={i} class="tc-color">
+            <span class="md-swatch" style={{ backgroundColor: cssColor(p.color) }} aria-hidden="true" />
+            {p.text}
+          </span>
+        );
+      case "file":
+        return <FileChip key={i} sessionId={sessionId} file={p.file} suffix={p.suffix} />;
+      case "agent":
+        return (
+          <span key={i} class="tc-chip tc-chip-agent" title={agentTitle(p.alias)}>
+            {p.text}
+          </span>
+        );
+      case "macro":
+        return (
+          <span key={i} class="tc-chip tc-chip-macro" title={macroTitle(p.name)}>
+            {p.text}
+          </span>
+        );
+      case "media":
+        return (
+          <span key={i} class="tc-chip tc-chip-media">
+            {p.text}
+          </span>
+        );
+    }
+  };
+}
+
+export function UserText({ sessionId, message }: { sessionId: string; message: UserMessage }) {
+  const all = models.value;
+  const macroList = macros.value;
+  const subagents = subagentsOf(sessionId);
+  const renderPart = useUserPartRenderer(sessionId, message);
+  const ctx = useMemo(
+    () => ({
+      models: all,
+      subagents,
+      aliases: highlightAliases(all),
+      files: message.files ?? [],
+      macroNames: macroList.flatMap((m) => [m.name, ...m.aliases]),
+      mediaNames: (message.attachments ?? []).map((a) => a.name),
+    }),
+    [all, subagents, message.files, message.attachments, macroList],
   );
+  // Prose with nothing for markdown to draw keeps its plain look; the rest is drawn like a reply.
+  const md = useMemo(() => {
+    const plan = planUserMarkdown(message.text, ctx);
+    return isPlainUserMarkdown(plan.source) ? null : { plan, html: renderUserMarkdown(plan.source) };
+  }, [message.text, ctx]);
+  // Model and instance handles become pills; the plain runs between them get the usual chips.
+  const parts = useMemo(() => {
+    if (md) return [];
+    return splitPills(message.text, all, subagents).flatMap((seg): Array<UserPart | Extract<PillPart, { kind: "pill" }>> =>
+      seg.kind === "pill" ? [seg] : tokenizeUserText(seg.text, ctx),
+    );
+  }, [md, message.text, ctx, all, subagents]);
+
+  if (md) {
+    return (
+      <MarkdownView
+        sessionId={sessionId}
+        html={md.html}
+        slot={`${sessionId}/msg-${message.id}`}
+        slots={md.plan.slots}
+        renderSlot={renderPart}
+        class="md-user"
+      />
+    );
+  }
+  return <p class="msg-user-text">{parts.map(renderPart)}</p>;
 }
