@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "preact/hooks";
+import { followSuspended, lineHoldActive, resumeFollow } from "../lib/line-hold.ts";
 import { navigateToHash } from "../lib/routing.ts";
 import {
   activeSession,
@@ -43,8 +44,11 @@ export function SessionView() {
     asks.length +
     sections.reduce((acc, s) => acc + s.content.length, 0);
 
+  // A new session or subagent view follows the bottom again.
+  useEffect(() => resumeFollow(), [subId, session?.id]);
+
   useEffect(() => {
-    if (!atBottom) return;
+    if (!atBottom || lineHoldActive() || followSuspended()) return;
     const el = scrollRef.current;
     if (el) {
       el.scrollTop = el.scrollHeight;
@@ -60,7 +64,8 @@ export function SessionView() {
     const el = scrollRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(() => {
-      if (atBottomRef.current) el.scrollTop = el.scrollHeight;
+      // Not while a toggled "Worked for …" line is held in place (lib/line-hold.ts).
+      if (atBottomRef.current && !lineHoldActive() && !followSuspended()) el.scrollTop = el.scrollHeight;
     });
     observer.observe(el);
     if (el.firstElementChild) observer.observe(el.firstElementChild);
@@ -71,12 +76,14 @@ export function SessionView() {
     const el = scrollRef.current;
     if (!el) return;
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-    setAtBottom(dist < 80);
+    if (dist < 2) resumeFollow();
+    setAtBottom(dist < 80 && !followSuspended());
   };
 
   const scrollToBottom = () => {
     const el = scrollRef.current;
     if (!el) return;
+    resumeFollow();
     el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
     setAtBottom(true);
   };
