@@ -1032,7 +1032,7 @@ function bindFlushOnHide(): void {
 
 /** Give a session a new title (shown at once; put back if the daemon refuses). */
 export async function renameSession(id: string, title: string): Promise<void> {
-  const next = title.trim().slice(0, 120);
+  const next = title.trim().slice(0, 200);
   const before = sessions.value.find((s) => s.id === id)?.title;
   if (!next || next === before) return;
   const retitle = (t: string) =>

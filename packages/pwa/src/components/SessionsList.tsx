@@ -535,7 +535,7 @@ function RenameField({ initial, onDone }: { initial: string; onDone: (title: str
       type="text"
       class="session-rename-input"
       defaultValue={initial}
-      maxLength={120}
+      maxLength={200}
       enterKeyHint="done"
       aria-label="Session title"
       onKeyDown={(e) => {
