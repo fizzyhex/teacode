@@ -5228,6 +5228,9 @@ impl TeaCodeApp {
                     let y = cmd.params.get("y").and_then(|v| v.as_f64());
                     let selector = cmd.params.get("selector").and_then(|v| v.as_str());
                     self.browsers[idx].agent_active = true;
+                    if self.native_browser_move(idx, &cmd.request_id, x, y, selector, cx) {
+                        continue;
+                    }
                     let ipc_id = cmd.request_id.clone();
                     if let Err(e) = self.browsers[idx].eval_move(&ipc_id, x, y, selector, cx) {
                         self.browsers[idx].agent_active = false;
@@ -5252,6 +5255,9 @@ impl TeaCodeApp {
                     }
                     let actions = cmd.params.get("actions").cloned().unwrap_or_else(|| json!([]));
                     self.browsers[idx].agent_active = true;
+                    if self.native_browser_input(idx, &cmd.request_id, &actions, cx) {
+                        continue;
+                    }
                     let ipc_id = cmd.request_id.clone();
                     if let Err(e) = self.browsers[idx].eval_input(&ipc_id, &actions, cx) {
                         self.browsers[idx].agent_active = false;

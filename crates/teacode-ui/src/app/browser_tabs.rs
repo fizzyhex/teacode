@@ -24,6 +24,90 @@ impl TeaCodeApp {
         let size = self.browsers[idx].viewport.unwrap_or_else(|| self.agent_tab_size(cx));
         self.browsers[idx].park_offscreen(size, cx);
     }
+
+    /// `tc browser input` as real browser input (DevTools on WebView2). Returns
+    /// false where that isn't available, and the caller uses the page's JS path.
+    pub(super) fn native_browser_input(
+        &mut self,
+        idx: usize,
+        request_id: &str,
+        actions: &serde_json::Value,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            let pointer = self.browsers[idx].pointer.clone();
+            let (steps, end, count) = crate::browser_input::plan_input(actions, pointer.get());
+            self.run_native_browser_input(idx, request_id, cx, async move |wv, cx| {
+                let res = crate::browser_input::run_steps(wv, &steps, cx).await;
+                pointer.set(crate::browser_input::AgentPointer { buttons: if res.is_ok() { end.buttons } else { 0 }, ..end });
+                res.map(|()| json!({ "output": crate::browser_input::input_summary(count, end) }))
+            });
+            return true;
+        }
+        #[allow(unreachable_code)]
+        {
+            let _ = (idx, request_id, actions, cx);
+            false
+        }
+    }
+
+    /// `tc browser move` as a real mouse move; see `native_browser_input`.
+    pub(super) fn native_browser_move(
+        &mut self,
+        idx: usize,
+        request_id: &str,
+        x: Option<f64>,
+        y: Option<f64>,
+        selector: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            let pointer = self.browsers[idx].pointer.clone();
+            let selector = selector.map(str::to_string);
+            self.run_native_browser_input(idx, request_id, cx, async move |wv, cx| {
+                let p = crate::browser_input::move_pointer(wv, pointer.get(), x, y, selector.as_deref(), cx).await?;
+                pointer.set(p);
+                Ok(json!({ "x": p.x, "y": p.y, "output": format!("Moved agent cursor to ({:.0}, {:.0})", p.x, p.y) }))
+            });
+            return true;
+        }
+        #[allow(unreachable_code)]
+        {
+            let _ = (idx, request_id, x, y, selector, cx);
+            false
+        }
+    }
+
+    /// Run `work` against the tab's webview off the current borrow, then
+    /// answer the command with its result.
+    #[cfg(target_os = "windows")]
+    fn run_native_browser_input(
+        &mut self,
+        idx: usize,
+        request_id: &str,
+        cx: &mut Context<Self>,
+        work: impl AsyncFnOnce(&wry::WebView, &gpui::AsyncApp) -> Result<serde_json::Value, String> + 'static,
+    ) {
+        let wv = self.browsers[idx].webview.read(cx).handle();
+        let bid = self.browsers[idx].id.clone();
+        let req = request_id.to_string();
+        cx.spawn(async move |this, cx| {
+            let res = work(wv.raw(), cx).await;
+            let _ = this.update(cx, |app, cx| {
+                if let Some(b) = app.browsers.iter_mut().find(|b| b.id == bid) {
+                    b.agent_active = false;
+                }
+                match res {
+                    Ok(result) => app.send_browser_cmd_result(&req, true, Some(result), None),
+                    Err(e) => app.send_browser_cmd_result(&req, false, None, Some(e)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 }
 
 /// A capture needs a window that renders. If teacode is minimized or hidden to
