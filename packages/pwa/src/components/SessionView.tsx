@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "preact/hooks";
+import { subagentTabMenu } from "../lib/context-menus.ts";
 import { navigateToHash } from "../lib/routing.ts";
 import {
   activeSession,
@@ -13,6 +14,7 @@ import { AskPendingPill } from "./AskCard.tsx";
 import { Composer } from "./Composer.tsx";
 import { ModelProfileHost } from "./ModelProfile.tsx";
 import { ConnectionCup, connectionProblem } from "./ConnectionCup.tsx";
+import { useContextMenu } from "./ContextMenu.tsx";
 import { Icon } from "./Icon.tsx";
 import { NotificationButton } from "./NotificationButton.tsx";
 import { ScheduledTray } from "./ScheduledTray.tsx";
@@ -81,6 +83,22 @@ export function SessionView() {
     setAtBottom(true);
   };
 
+  // The Main and subagent pills stand for the desktop's tabs: their menu (Copy Tab ID).
+  const tabsRef = useRef<HTMLElement | null>(null);
+  useContextMenu(
+    tabsRef,
+    (origin) => {
+      const pill = origin.closest<HTMLElement>("[data-sub-id]");
+      const sid = activeSession.value?.id;
+      if (!pill || !sid) return null;
+      return {
+        label: "Tab",
+        entries: subagentTabMenu({ sessionId: sid, subagentId: pill.dataset.subId || null, owner: isOwner.value }),
+      };
+    },
+    { longPress: "[data-sub-id]" },
+  );
+
   if (sessionLoading.value && !session) {
     return (
       <main class="session-pane">
@@ -143,9 +161,10 @@ export function SessionView() {
       </header>
 
       {session.subagents.length > 0 && (
-        <nav class="subagent-bar" aria-label="Subagents">
+        <nav ref={tabsRef} class="subagent-bar" aria-label="Subagents">
           <button
             type="button"
+            data-sub-id=""
             class={!subId ? "subagent-pill subagent-pill-active" : "subagent-pill"}
             onClick={() => {
               activeSubagentId.value = null;
@@ -157,6 +176,7 @@ export function SessionView() {
             <button
               key={sub.id}
               type="button"
+              data-sub-id={sub.id}
               class={subId === sub.id ? "subagent-pill subagent-pill-active" : "subagent-pill"}
               onClick={() => {
                 activeSubagentId.value = sub.id;

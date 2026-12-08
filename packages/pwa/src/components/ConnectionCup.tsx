@@ -1,4 +1,7 @@
-import { connectionStatus } from "../state/store.ts";
+import { useRef } from "preact/hooks";
+import { connectionMenu } from "../lib/context-menus.ts";
+import { connectionStatus, isOwner } from "../state/store.ts";
+import { useContextMenu } from "./ContextMenu.tsx";
 import { Icon } from "./Icon.tsx";
 
 const LABELS = {
@@ -12,8 +15,11 @@ const LABELS = {
 export function ConnectionCup({ class: className }: { class?: string }) {
   const status = connectionStatus.value;
   const label = LABELS[status];
+  // Desktop: the title bar's connection dot opens Devices… (owner only).
+  const ref = useRef<HTMLSpanElement>(null);
+  useContextMenu(ref, () => ({ label: "Connection", entries: connectionMenu({ owner: isOwner.value }) }), { longPress: ".cup-wrap" });
   return (
-    <span class={className ? `cup-wrap ${className}` : "cup-wrap"} title={label} role="img" aria-label={label}>
+    <span ref={ref} class={className ? `cup-wrap ${className}` : "cup-wrap"} title={label} role="img" aria-label={label}>
       <Icon name="teacup-fill" class={`brand-mark cup-status cup-${status}`} />
     </span>
   );

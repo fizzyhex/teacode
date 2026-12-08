@@ -1,5 +1,5 @@
 import { signal } from "@preact/signals";
-import type { ComponentChildren } from "preact";
+import type { ComponentChildren, RefObject } from "preact";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { hasFileToken } from "../lib/composer.ts";
 import { formatClockTime } from "../lib/format.ts";
@@ -21,6 +21,7 @@ import {
   editUnreadMessage,
   isAuthorOf,
   isCurrentTurnActive,
+  isOwner,
   models,
   retractUnreadMessage,
   sendUnreadNow,
@@ -39,7 +40,9 @@ import { sectionByline, type SectionByline } from "../lib/section-author.ts";
 import { ProviderLogo } from "./ProviderLogo.tsx";
 import { AskCard } from "./AskCard.tsx";
 import { Icon, type IconName } from "./Icon.tsx";
-import { FileChip, MarkdownBody, UserText } from "./MessageBody.tsx";
+import { FileChip, MarkdownBody, UserText, useUserMessageMenu } from "./MessageBody.tsx";
+import { useContextMenu, hasTextSelection } from "./ContextMenu.tsx";
+import { imageMenu, toolRowMenu, transcriptMenu } from "../lib/context-menus.ts";
 import { CommandText, OutputText } from "./RichCode.tsx";
 // Model pills and the profile card (composer stream).
 import { implicitRouteTitle, plainText } from "../lib/pills.ts";
@@ -88,6 +91,13 @@ function AuthenticatedImage({
   const [failed, setFailed] = useState(false);
   const token = storedAuth.value?.token ?? "";
   const svg = isSvgPath(rawPath);
+  // Desktop: the picture's menu (an SVG never opens as a page of its own).
+  const picRef = useRef<HTMLElement>(null);
+  useContextMenu(
+    picRef,
+    () => ({ label: "Image", title: alt, sessionId, target: picRef.current, entries: imageMenu({ path: rawPath, canView: !svg }) }),
+    { longPress: ".media-img" },
+  );
 
   useEffect(() => {
     let active = true;
@@ -112,9 +122,14 @@ function AuthenticatedImage({
   }
   const img = <img src={src} alt={alt} class="media-img" loading="lazy" />;
   // An SVG opened as a page would run on the app's origin: inline only.
-  if (svg) return <span class="media-link">{img}</span>;
+  if (svg)
+    return (
+      <span ref={picRef} class="media-link">
+        {img}
+      </span>
+    );
   return (
-    <a href={src} target="_blank" rel="noopener noreferrer" class="media-link">
+    <a ref={picRef as RefObject<HTMLAnchorElement>} href={src} target="_blank" rel="noopener noreferrer" class="media-link">
       {img}
     </a>
   );
@@ -166,6 +181,7 @@ function UserMessageBubble({
   const [busy, setBusy] = useState(false);
   const [copied, triggerCopy] = useCopyFeedback();
   const [retractArmed, retractTap] = useConfirmTap(() => void retractUnreadMessage(message.id));
+  const bubbleRef = useRef<HTMLElement>(null);
 
   const isUnread = message.delivery === "unread";
   const mine = isAuthorOf(message.author?.id);
@@ -190,6 +206,19 @@ function UserMessageBubble({
     }
   };
 
+  const startEdit = () => {
+    setDraft(message.text);
+    setEditing(true);
+  };
+  useUserMessageMenu(bubbleRef, sessionId, {
+    message,
+    plain: plainText(message.text, models.value, activeSession.value?.subagents),
+    mine,
+    canSendNow,
+    editing,
+    onEdit: startEdit,
+  });
+
   const actions: MessageActionItem[] = [
     {
       id: "copy",
@@ -213,10 +242,7 @@ function UserMessageBubble({
         id: "edit",
         label: "Edit",
         icon: "pencil-simple",
-        onAction: () => {
-          setDraft(message.text);
-          setEditing(true);
-        },
+        onAction: startEdit,
       },
     );
   }
@@ -232,6 +258,7 @@ function UserMessageBubble({
 
   return (
     <article
+      ref={bubbleRef}
       class={isUnread ? "msg-row msg-row-user msg-row-unread" : "msg-row msg-row-user"}
       aria-label="User message"
       onClick={(e) => {
@@ -442,9 +469,16 @@ function ToolRunRow({ sessionId, tool }: { sessionId: string; tool: ToolRunInfo 
   );
 
   const label = toolStatusLabel(tool);
+  // Desktop: the tool row's menu (copy its command or log path).
+  const rowRef = useRef<HTMLDivElement>(null);
+  useContextMenu(
+    rowRef,
+    (origin) => (origin.closest(".tool-summary") ? { label: "Tool", sessionId, entries: toolRowMenu(tool) } : null),
+    { longPress: ".tool-summary" },
+  );
 
   return (
-    <div class={`tool-row tool-row-${tool.status}`}>
+    <div ref={rowRef} class={`tool-row tool-row-${tool.status}`}>
       <button
         type="button"
         class="tool-summary"
@@ -599,6 +633,14 @@ export function Transcript({
     setFocusedKey((prev) => (prev === key ? null : key));
   };
 
+  // Desktop: the chat background's menu (empty space and the quiet lines between messages).
+  const itemsRef = useRef<HTMLDivElement>(null);
+  useContextMenu(itemsRef, (origin) =>
+    origin === itemsRef.current || origin.closest(".thinking-row, .turn-end, .handover-line")
+      ? { label: "Chat", sessionId, selectRoot: itemsRef.current, entries: transcriptMenu({ hasSelection: hasTextSelection(), owner: isOwner.value }) }
+      : null,
+  );
+
   if (items.length === 0 && !active) {
     return (
       <div class="transcript-empty">
@@ -611,6 +653,7 @@ export function Transcript({
 
   return (
     <div
+      ref={itemsRef}
       class="transcript-items"
       onClick={(e) => {
         if (e.target === e.currentTarget) setFocusedKey(null);

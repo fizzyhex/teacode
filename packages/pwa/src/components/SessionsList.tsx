@@ -1,6 +1,8 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useRef, useState } from "preact/hooks";
+import { sessionRowMenu } from "../lib/context-menus.ts";
 import { formatRelativeTime, shortenCwd } from "../lib/format.ts";
 import { formatSessionHash, navigateToHash } from "../lib/routing.ts";
+import { keepMenuOpen } from "../lib/pills.ts";
 import { deriveSessionStatus } from "../lib/session-status.ts";
 import {
   activeSession,
@@ -21,15 +23,13 @@ import {
   signOut,
 } from "../state/store.ts";
 import { ConnectionCup } from "./ConnectionCup.tsx";
+import { useContextMenu } from "./ContextMenu.tsx";
 import { Icon } from "./Icon.tsx";
 import { InstallButton } from "./InstallButton.tsx";
 import { NotificationButton } from "./NotificationButton.tsx";
 import { SessionStatusCluster } from "./SessionStatusCluster.tsx";
 import { useConfirmTap } from "./useConfirmTap.ts";
 import { useDismiss } from "./useDismiss.ts";
-
-const LONG_PRESS_MS = 450;
-const POPOVER_TTL_MS = 3000;
 
 export function SessionsList({ compact = false }: { compact?: boolean }) {
   const [query, setQuery] = useState("");
@@ -38,59 +38,33 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
   const filterRef = useRef<HTMLDivElement | null>(null);
   useDismiss(filterRef, filterOpen, () => setFilterOpen(false));
   const [forgetArmed, forgetTap] = useConfirmTap(signOut);
-  const [detailPopover, setDetailPopover] = useState<{ id: string; text: string } | null>(null);
-  const pressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const popoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const longPressedRef = useRef<string | null>(null);
-  const pressOriginRef = useRef<{ x: number; y: number } | null>(null);
-
   const currentId = activeSession.value?.id;
   const modelList = models.value;
   const permList = permissions.value;
 
-  useEffect(() => {
-    return () => {
-      if (pressTimerRef.current) clearTimeout(pressTimerRef.current);
-      if (popoverTimerRef.current) clearTimeout(popoverTimerRef.current);
-    };
-  }, []);
-
-  const cancelLongPress = () => {
-    if (pressTimerRef.current) {
-      clearTimeout(pressTimerRef.current);
-      pressTimerRef.current = null;
-    }
-    pressOriginRef.current = null;
-  };
-
-  const showRowDetail = (id: string, text: string) => {
-    if (!text) return;
-    setDetailPopover({ id, text });
-    if (popoverTimerRef.current) clearTimeout(popoverTimerRef.current);
-    popoverTimerRef.current = setTimeout(() => {
-      setDetailPopover((cur) => (cur?.id === id ? null : cur));
-      popoverTimerRef.current = null;
-    }, POPOVER_TTL_MS);
-  };
-
-  const startLongPress = (id: string, tooltip: string, e: PointerEvent) => {
-    if (!tooltip) return;
-    cancelLongPress();
-    pressOriginRef.current = { x: e.clientX, y: e.clientY };
-    pressTimerRef.current = setTimeout(() => {
-      pressTimerRef.current = null;
-      longPressedRef.current = id;
-      showRowDetail(id, tooltip);
-    }, LONG_PRESS_MS);
-  };
-
-  const moveLongPress = (e: PointerEvent) => {
-    const origin = pressOriginRef.current;
-    if (!origin) return;
-    if (Math.hypot(e.clientX - origin.x, e.clientY - origin.y) > 8) {
-      cancelLongPress();
-    }
-  };
+  // A session's menu (desktop: the sidebar row's), by right-click, a held finger or the menu key.
+  const listRef = useRef<HTMLUListElement | null>(null);
+  useContextMenu(
+    listRef,
+    (origin) => {
+      const row = origin.closest<HTMLElement>("[data-session-id]");
+      const s = row ? sessions.value.find((x) => x.id === row.dataset.sessionId) : undefined;
+      if (!s) return null;
+      const status = deriveSessionStatus(s, {
+        models: models.value,
+        permissions: permissions.value,
+        unread: isSessionUnread(s),
+        isSelected: s.id === activeSession.value?.id,
+        acknowledged: isSessionAcknowledged(s),
+      });
+      return {
+        label: "Session",
+        title: [s.title || "Untitled session", status.tooltip].filter(Boolean).join(" · "),
+        entries: sessionRowMenu({ id: s.id, cwd: s.cwd, owner: isOwner.value }),
+      };
+    },
+    { longPress: "[data-session-id]" },
+  );
 
   const q = query.trim().toLowerCase();
   const filterDevices: Array<{ id: string; name: string }> = [];
@@ -205,9 +179,10 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
                   role="menuitemradio"
                   aria-checked={activeFilter === c.id}
                   class="sessions-filter-item"
-                  onClick={() => {
+                  onClick={(e) => {
                     setDeviceFilter(c.id);
-                    setFilterOpen(false);
+                    // Shift+click: apply and keep the menu open, as on the desktop.
+                    if (!keepMenuOpen(e.shiftKey, (e as unknown as PointerEvent).pointerType)) setFilterOpen(false);
                   }}
                 >
                   {c.link ? (
@@ -235,7 +210,7 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
           </div>
         ) : (
           <>
-            <ul class="session-list" role="list">
+            <ul ref={listRef} class="session-list" role="list">
               {!q && (
                 <li key="__new__" class="session-new-item">
                   <button
@@ -269,7 +244,6 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
                   isSelected,
                   acknowledged: isSessionAcknowledged(s),
                 });
-                const popoverOpen = detailPopover?.id === s.id;
                 const rowCls = [
                   "session-row",
                   isSelected ? "session-row-active" : "",
@@ -283,23 +257,9 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
                       type="button"
                       class={rowCls}
                       aria-current={isSelected ? "page" : undefined}
-                      onPointerDown={(e) => startLongPress(s.id, status.tooltip, e)}
-                      onPointerMove={moveLongPress}
-                      onPointerUp={cancelLongPress}
-                      onPointerCancel={cancelLongPress}
-                      onPointerLeave={cancelLongPress}
-                      onContextMenu={(e) => {
-                        if (status.tooltip) {
-                          e.preventDefault();
-                          showRowDetail(s.id, status.tooltip);
-                        }
-                      }}
+                      data-session-id={s.id}
+                      title={status.tooltip || undefined}
                       onClick={() => {
-                        if (longPressedRef.current === s.id) {
-                          longPressedRef.current = null;
-                          return;
-                        }
-                        if (detailPopover) setDetailPopover(null);
                         if (isOffline) {
                           showToast("This device is offline");
                           return;
@@ -327,15 +287,6 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
                         {!isOffline && <SessionStatusCluster status={status} />}
                       </div>
                     </button>
-                    {popoverOpen && detailPopover && (
-                      <div
-                        class="session-status-popover"
-                        role="tooltip"
-                        onClick={() => setDetailPopover(null)}
-                      >
-                        {detailPopover.text}
-                      </div>
-                    )}
                   </li>
                 );
               })}

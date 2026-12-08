@@ -6,9 +6,11 @@
 
 import { clampLineRange, formatLineRange, viewerLangHint } from "@teacode/protocol/file-viewer";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { viewerMenu } from "../lib/context-menus.ts";
 import { canUpgrade, upgradeHighlight } from "../lib/highlight.ts";
 import { closeFileView, fileView, highlightLines, loadFileText, type ViewerLoad } from "../lib/viewer.ts";
 import { storedAuth } from "../state/store.ts";
+import { useContextMenu } from "./ContextMenu.tsx";
 import { Icon } from "./Icon.tsx";
 import { copyText, explainUnavailable, openSessionFile } from "./MessageBody.tsx";
 import { useEscape } from "./useDismiss.ts";
@@ -94,6 +96,17 @@ export function FileViewer() {
     body.scrollTop = span < room ? first.offsetTop - (room - span) / 2 : first.offsetTop - 24;
   }, [lines, range?.[0], range?.[1]]);
 
+  // Desktop: the viewer tab's menu, on its header.
+  const headRef = useRef<HTMLDivElement>(null);
+  useContextMenu(
+    headRef,
+    () => {
+      const v = fileView.value;
+      return v ? { label: "File", title: v.full, sessionId: v.sessionId, entries: viewerMenu({ path: v.path, full: v.full }) } : null;
+    },
+    { longPress: ".file-viewer-head" },
+  );
+
   if (!view) return null;
   const title = view.display + (view.range ? formatLineRange(view.range) : "");
 
@@ -105,7 +118,7 @@ export function FileViewer() {
         aria-label={`File ${view.display}`}
         onClick={(e) => e.stopPropagation()}
       >
-        <div class="modal-header file-viewer-head">
+        <div ref={headRef} class="modal-header file-viewer-head">
           <Icon name="file" class="icon-sm file-viewer-ico" />
           <span class="file-viewer-path" title={view.full}>
             {title}
