@@ -26,6 +26,7 @@
 //!   shot <path.png>
 //!   tab <tab_id>              (focus a tab: `<session>:chat`, `<session>:sub:<id>`; opens the session)
 //!   minimize / restore        (teacode's own window, e.g. to test notifications)
+//!   hide                      (teacode's own window, hidden as if closed to the tray)
 //!   toast <arguments> [text]  (a notification click, as Windows sends it; text fills the reply box)
 //!   sheet devices|mcp         (opens that sheet)
 //!   quit
@@ -220,6 +221,10 @@ async fn run(window: AnyWindowHandle, script: String, cx: &mut AsyncApp) {
             "restore" => {
                 let _ = window.update(cx, |_, w, _| capture::show_window(w, 9));
             }
+            "hide" => {
+                // As closing to the tray does: the window is hidden, not minimized.
+                let _ = window.update(cx, |_, w, _| capture::show_window(w, 0));
+            }
             "sheet" => {
                 let sheet = match rest.trim() {
                     "devices" => Some(crate::app::Sheet::Devices),
@@ -356,7 +361,7 @@ mod capture {
         fn ShowWindow(h: isize, cmd: i32) -> i32;
     }
 
-    /// Minimises (6) or restores (9) teacode's own window.
+    /// Hides (0), minimises (6) or restores (9) teacode's own window.
     pub fn show_window(window: &gpui::Window, cmd: i32) {
         if let Some(hwnd) = hwnd_of(window) {
             unsafe {

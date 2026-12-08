@@ -268,12 +268,17 @@ pub fn update_prefs(cx: &mut App, change: impl FnOnce(&mut UiPrefs)) {
 
 /// Hiding to the tray: the HWND is hidden, not destroyed, so the app keeps its state.
 #[cfg(target_os = "windows")]
-mod win32_window {
+pub(crate) mod win32_window {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
-        IsIconic, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW,
+        IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW,
     };
+
+    /// Whether the window is minimized or hidden to the tray, so nothing in it renders.
+    pub fn is_down(window: &gpui::Window) -> bool {
+        hwnd(window).is_some_and(|h| unsafe { IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() })
+    }
 
     pub fn hwnd(window: &gpui::Window) -> Option<HWND> {
         let handle = HasWindowHandle::window_handle(window).ok()?;

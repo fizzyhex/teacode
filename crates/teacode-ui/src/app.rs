@@ -86,6 +86,7 @@ macro_rules! details_mut {
 
 mod agent_commands;
 mod asks;
+mod browser_tabs;
 mod command_replies;
 mod commands;
 mod context_ring;
@@ -5020,6 +5021,7 @@ impl TeaCodeApp {
         let res_url = pane.url.clone();
         let res_title = pane.title.clone();
         self.browsers.push(pane);
+        self.park_browser(self.browsers.len() - 1, cx);
         if focus {
             self.active_tab = Some(ActiveTab::Browser(bid.clone()));
         }
@@ -5272,6 +5274,9 @@ impl TeaCodeApp {
                     let bid = self.browsers[idx].id.clone();
                     if reset {
                         self.browsers[idx].viewport = None;
+                        if !self.browsers[idx].webview.read(cx).visible() {
+                            self.park_browser(idx, cx);
+                        }
                         self.send_browser_cmd_result(
                             &cmd.request_id,
                             true,
@@ -5288,6 +5293,9 @@ impl TeaCodeApp {
                         let h = cmd.params.get("height").and_then(|v| v.as_u64()).unwrap_or(800) as u32;
                         self.browsers[idx].viewport = Some((w, h));
                         self.browsers[idx].last_viewport_size = (w, h);
+                        if !self.browsers[idx].webview.read(cx).visible() {
+                            self.park_browser(idx, cx);
+                        }
                         self.send_browser_cmd_result(
                             &cmd.request_id,
                             true,
@@ -5335,12 +5343,19 @@ impl TeaCodeApp {
                         self.send_browser_cmd_result(&cmd.request_id, false, None, Some("No open browser tab found.".into()));
                         continue;
                     };
-                    let out_path = PathBuf::from(
-                        cmd.params
-                            .get("outPath")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("browser-capture.png"),
-                    );
+                    let out_path = match browser_tabs::capture_out_path(&cmd.params) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            self.send_browser_cmd_result(&cmd.request_id, false, None, Some(e));
+                            continue;
+                        }
+                    };
+                    // A tab that was never laid out renders at the agent-tab size (physical px).
+                    let fallback = {
+                        let (w, h) = self.browsers[idx].viewport.unwrap_or_else(|| self.agent_tab_size(cx));
+                        let scale = window.scale_factor();
+                        ((w as f32 * scale).round() as u32, (h as f32 * scale).round() as u32)
+                    };
                     let grid = cmd.params.get("grid").and_then(|v| v.as_bool()).unwrap_or(false);
                     let is_video = cmd.params.get("video").and_then(|v| v.as_bool()).unwrap_or(false);
                     let duration_sec = cmd.params.get("duration").and_then(|v| v.as_f64()).unwrap_or(3.0).clamp(0.5, 30.0);
@@ -5353,13 +5368,15 @@ impl TeaCodeApp {
                         self.browsers[idx].set_grid_overlay(true, cx);
                     }
                     self.browsers[idx].captures += 1;
+                    let raised = browser_tabs::raise_for_capture(window);
 
                     if !is_video {
                         let req_id = cmd.request_id.clone();
                         cx.spawn(async move |this, cx| {
+                            browser_tabs::await_raised(raised, cx).await;
                             // Run CapturePreview outside any GPUI App borrow so its Win32
                             // message pump cannot re-entrantly collide with App's RefCell.
-                            let res = capture_webview_png(wv_handle.raw(), &out_path);
+                            let res = capture_webview_png(wv_handle.raw(), &out_path, fallback);
                             let _ = this.update(cx, |app, cx| {
                                 app.end_browser_capture(&bid_for_grid, cx);
                                 if grid {
@@ -5401,11 +5418,12 @@ impl TeaCodeApp {
                         let _ = std::fs::create_dir_all(&frames_dir);
                         let req_id = cmd.request_id.clone();
                         cx.spawn(async move |this, cx| {
+                            browser_tabs::await_raised(raised, cx).await;
                             let mut frame_paths = Vec::with_capacity(total_frames);
                             let mut first_error = None;
                             for i in 0..total_frames {
                                 let frame_path = frames_dir.join(format!("frame-{:04}.png", i));
-                                match capture_webview_png(wv_handle.raw(), &frame_path) {
+                                match capture_webview_png(wv_handle.raw(), &frame_path, fallback) {
                                     Ok(_) => frame_paths.push(frame_path),
                                     // The first frame failing (a minimized window) fails them all: stop now.
                                     Err(e) if frame_paths.is_empty() => {
@@ -5896,10 +5914,19 @@ impl TeaCodeApp {
             }
             "open" => {
                 let sid = if session_id.is_empty() { self.active_session_id.clone().unwrap_or_default() } else { session_id };
-                let Some(path) = path.map(PathBuf::from).filter(|p| p.is_file()) else {
+                let Some(path) = path.map(PathBuf::from) else {
                     reply(false, None, Some("No such file".into()));
                     return;
                 };
+                // `tc` resolves the path in the agent's shell; a relative one would be ours.
+                if !path.is_absolute() {
+                    reply(false, None, Some(format!("Path must be absolute, not \"{}\".", path.display())));
+                    return;
+                }
+                if !path.is_file() {
+                    reply(false, None, Some("No such file".into()));
+                    return;
+                }
                 match self.open_doc_in(&sid, path, true, cx) {
                     Ok(id) => {
                         // The agent opened it for the user to read: don't steal the composer.

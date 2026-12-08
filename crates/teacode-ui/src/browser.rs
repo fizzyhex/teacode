@@ -231,6 +231,21 @@ impl BrowserPane {
         });
     }
 
+    /// Give a webview that isn't laid out on screen a real page size, off to
+    /// the left of the window. Wry builds it 200x200 and gpui-webview then
+    /// zeroes it, so a tab that was never shown would otherwise lay its page
+    /// out (and capture) at that size. Painting the tab replaces these bounds.
+    pub fn park_offscreen(&self, (width, height): (u32, u32), cx: &mut gpui::App) {
+        let ((x, y), (w, h)) = offscreen_bounds(width as i32, height as i32);
+        let rect = wry::Rect {
+            position: wry::dpi::LogicalPosition::new(x, y).into(),
+            size: wry::dpi::LogicalSize::new(w, h).into(),
+        };
+        self.webview.update(cx, |wv, _| {
+            let _ = wv.set_bounds(rect);
+        });
+    }
+
     pub fn eval_exec(&self, req_id: &str, code: &str, cx: &mut gpui::App) -> anyhow::Result<()> {
         let script = format!(
             "window.__teacode && window.__teacode.exec({}, {});",
@@ -583,7 +598,11 @@ pub fn create_browser_pane<T: 'static>(
 /// On Windows, this pumps Win32 messages while waiting for WebView2's async COM callback, so
 /// callers MUST invoke it on the main UI thread without holding a GPUI `App` borrow.
 #[cfg(target_os = "windows")]
-pub fn capture_webview_png(webview: &wry::WebView, out_path: &Path) -> anyhow::Result<Vec<u8>> {
+pub fn capture_webview_png(
+    webview: &wry::WebView,
+    out_path: &Path,
+    fallback_size: (u32, u32),
+) -> anyhow::Result<Vec<u8>> {
     use std::sync::mpsc;
     use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
     use webview2_com::CapturePreviewCompletedHandler;
@@ -592,13 +611,13 @@ pub fn capture_webview_png(webview: &wry::WebView, out_path: &Path) -> anyhow::R
     use wry::WebViewExtWindows as _;
 
     if !top_level_window_shown(webview) {
-        // Nothing renders in a minimized or hidden window: CapturePreview would only time out.
-        anyhow::bail!("the teacode window is minimized or hidden. Restore it, then capture again");
+        // The app raises the window first; if it is still down, CapturePreview would only time out.
+        anyhow::bail!("the teacode window is minimized or hidden and could not be shown");
     }
     let core = webview.webview();
     // A hidden WebView2 (a tab that isn't on screen) renders no frames, so
     // CapturePreview never completes. Show it off screen for the capture.
-    let _shown = OffscreenShow::new(webview);
+    let _shown = OffscreenShow::new(webview, fallback_size);
     let stream: IStream = unsafe { CreateStreamOnHGlobal(Default::default(), true)? };
     let (tx, rx) = mpsc::channel::<Result<(), String>>();
 
@@ -686,7 +705,8 @@ struct OffscreenShow<'a> {
 
 #[cfg(target_os = "windows")]
 impl<'a> OffscreenShow<'a> {
-    fn new(webview: &'a wry::WebView) -> Option<Self> {
+    /// `fallback` (physical pixels) sizes a webview that was never laid out.
+    fn new(webview: &'a wry::WebView, fallback: (u32, u32)) -> Option<Self> {
         use wry::WebViewExtWindows as _;
         let mut visible = Default::default();
         unsafe { webview.controller().IsVisible(&mut visible).ok()? };
@@ -695,7 +715,8 @@ impl<'a> OffscreenShow<'a> {
         }
         let bounds = webview.bounds().ok()?;
         let size = bounds.size.to_physical::<i32>(1.0);
-        let ((x, y), (w, h)) = offscreen_bounds(size.width, size.height);
+        let (width, height) = capture_size((size.width, size.height), fallback);
+        let ((x, y), (w, h)) = offscreen_bounds(width, height);
         webview
             .set_bounds(wry::Rect {
                 position: wry::dpi::PhysicalPosition::new(x, y).into(),
@@ -722,6 +743,20 @@ impl Drop for OffscreenShow<'_> {
 fn offscreen_bounds(width: i32, height: i32) -> ((i32, i32), (i32, i32)) {
     let (w, h) = (width.max(1), height.max(1));
     ((-w - 64, 0), (w, h))
+}
+
+/// Smallest side a laid-out tab has; anything less is wry's 200x200 default
+/// or gpui-webview's 0x0, never a page the agent meant to see.
+const MIN_LAID_OUT_PX: i32 = 240;
+
+/// The size to render a hidden tab at: its own, unless it was never laid out.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn capture_size((width, height): (i32, i32), fallback: (u32, u32)) -> (i32, i32) {
+    if width >= MIN_LAID_OUT_PX && height >= MIN_LAID_OUT_PX {
+        (width, height)
+    } else {
+        (fallback.0 as i32, fallback.1 as i32)
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -757,7 +792,11 @@ fn pump_win32_messages_briefly() {
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn capture_webview_png(_webview: &wry::WebView, _out_path: &Path) -> anyhow::Result<Vec<u8>> {
+pub fn capture_webview_png(
+    _webview: &wry::WebView,
+    _out_path: &Path,
+    _fallback_size: (u32, u32),
+) -> anyhow::Result<Vec<u8>> {
     anyhow::bail!("Native WebView capture is currently implemented for Windows WebView2")
 }
 
@@ -1348,7 +1387,14 @@ pub const BROWSER_INIT_SCRIPT: &str = r##"
 
 #[cfg(test)]
 mod tests {
-    use super::offscreen_bounds;
+    use super::{capture_size, offscreen_bounds};
+
+    #[test]
+    fn capture_size_keeps_a_laid_out_tab_and_replaces_a_default_one() {
+        assert_eq!(capture_size((1092, 774), (1280, 800)), (1092, 774));
+        assert_eq!(capture_size((200, 200), (1280, 800)), (1280, 800));
+        assert_eq!(capture_size((0, 0), (2560, 1600)), (2560, 1600));
+    }
 
     #[test]
     fn offscreen_bounds_keep_the_size_and_clear_the_client_area() {
