@@ -226,6 +226,91 @@ pub fn leading_handles(text: &str) -> Vec<ModelHandle> {
 }
 
 // ---------------------------------------------------------------------------
+// Subagent instances (`@agent:"sub-<id>"`)
+// ---------------------------------------------------------------------------
+
+pub const AGENT_HANDLE_PREFIX: &str = "@agent:\"";
+const SUB_PREFIX: &str = "@agent:\"sub-";
+
+fn is_subagent_id_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
+
+/// The handle for one of the session's subagents (`@agent:"sub-<id>"`).
+pub fn format_agent_handle(subagent_id: &str) -> String {
+    format!("{SUB_PREFIX}{subagent_id}\"")
+}
+
+/// The subagent id a whole handle token (`@agent:"sub-…"`) names.
+pub fn parse_agent_handle(token: &str) -> Option<String> {
+    let id = token.strip_prefix(SUB_PREFIX)?.strip_suffix('"')?;
+    (!id.is_empty() && id.chars().all(is_subagent_id_char)).then(|| id.to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentHandleToken {
+    pub range: Range<usize>,
+    pub subagent_id: String,
+}
+
+/// Every instance handle in `text`, in order (placed like model handles).
+pub fn scan_agent_handles(text: &str) -> Vec<AgentHandleToken> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(pos) = text[from..].find(SUB_PREFIX) {
+        let start = from + pos;
+        let id_start = start + SUB_PREFIX.len();
+        let id_len: usize = text[id_start..].chars().take_while(|c| is_subagent_id_char(*c)).map(char::len_utf8).sum();
+        let close = id_start + id_len;
+        if id_len == 0 || !text[close..].starts_with('"') {
+            from = start + 1;
+            continue;
+        }
+        let end = close + 1;
+        from = end;
+        if text[..start].chars().next_back().is_some_and(|c| !(c.is_whitespace() || c == '(')) {
+            continue;
+        }
+        out.push(AgentHandleToken { range: start..end, subagent_id: text[id_start..close].to_string() });
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnyHandle {
+    Model(HandleToken),
+    Agent(AgentHandleToken),
+}
+
+impl AnyHandle {
+    pub fn range(&self) -> Range<usize> {
+        match self {
+            AnyHandle::Model(t) => t.range.clone(),
+            AnyHandle::Agent(t) => t.range.clone(),
+        }
+    }
+}
+
+/// Model and instance handles together, in text order.
+pub fn scan_handles(text: &str) -> Vec<AnyHandle> {
+    let mut all: Vec<AnyHandle> = scan_model_handles(text).into_iter().map(AnyHandle::Model).collect();
+    all.extend(scan_agent_handles(text).into_iter().map(AnyHandle::Agent));
+    all.sort_by_key(|t| t.range().start);
+    all
+}
+
+/// An instance's pill label: `Subagent #<n>`, numbered from 1 in spawn order
+/// (`created_at`) among the session's subagents; `Subagent` when it isn't listed.
+pub fn instance_label<'a>(subagents: impl IntoIterator<Item = (&'a str, &'a str)>, subagent_id: &str) -> String {
+    let mut ordered: Vec<(&str, &str)> = subagents.into_iter().collect();
+    ordered.sort_by(|a, b| a.1.cmp(b.1));
+    match ordered.iter().position(|(id, _)| *id == subagent_id) {
+        Some(ix) => format!("Subagent #{}", ix + 1),
+        None => "Subagent".to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Display text (labels) <-> canonical text (handles)
 // ---------------------------------------------------------------------------
 
@@ -251,16 +336,30 @@ pub struct DisplayText {
 }
 
 /// Canonical text → what an editor shows (`@Opus 5.5`) plus the pills over it.
+/// Instance handles read `@Subagent`; see `to_display_with` to number them.
+#[allow(dead_code)]
 pub fn to_display(text: &str, label_for: impl Fn(&ModelHandle) -> String) -> DisplayText {
+    to_display_with(text, label_for, |_| "Subagent".to_string())
+}
+
+/// `to_display` with labels for instance handles too (`@Subagent #1`).
+pub fn to_display_with(
+    text: &str,
+    label_for: impl Fn(&ModelHandle) -> String,
+    instance_label_for: impl Fn(&str) -> String,
+) -> DisplayText {
     let mut pills = Vec::new();
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
-    for t in scan_model_handles(text) {
-        out.push_str(&text[at..t.range.start]);
-        let shown = format!("@{}", label_for(&t.handle));
-        pills.push(Pill { start: out.len(), end: out.len() + shown.len(), handle: text[t.range.clone()].to_string() });
+    for t in scan_handles(text) {
+        out.push_str(&text[at..t.range().start]);
+        let shown = match &t {
+            AnyHandle::Model(m) => format!("@{}", label_for(&m.handle)),
+            AnyHandle::Agent(a) => format!("@{}", instance_label_for(&a.subagent_id)),
+        };
+        pills.push(Pill { start: out.len(), end: out.len() + shown.len(), handle: text[t.range()].to_string() });
         out.push_str(&shown);
-        at = t.range.end;
+        at = t.range().end;
     }
     out.push_str(&text[at..]);
     DisplayText { text: out, pills }
@@ -525,5 +624,25 @@ mod tests {
         let (t, _) = reconcile_pills(&d, "@Opus hi!", Some(9));
         assert_eq!(t.pills, d.pills);
         assert_eq!(to_canonical(&t.text, &t.pills), "@model:\"a/b\" hi!");
+    }
+
+    #[test]
+    fn instance_handles_mirror_the_protocol() {
+        assert_eq!(format_agent_handle("a1b2c3"), "@agent:\"sub-a1b2c3\"");
+        assert_eq!(parse_agent_handle("@agent:\"sub-a1b2c3\"").as_deref(), Some("a1b2c3"));
+        assert_eq!(parse_agent_handle("@agent:\"main\""), None);
+        let text = "ask @agent:\"sub-aaa\" and x@agent:\"sub-bbb\" then (@agent:\"sub-bbb\")";
+        let ids: Vec<String> = scan_agent_handles(text).into_iter().map(|t| t.subagent_id).collect();
+        assert_eq!(ids, vec!["aaa", "bbb"]);
+
+        let subs = [("bbb", "2026-01-02"), ("aaa", "2026-01-01")];
+        assert_eq!(instance_label(subs, "aaa"), "Subagent #1");
+        assert_eq!(instance_label(subs, "bbb"), "Subagent #2");
+        assert_eq!(instance_label(subs, "zzz"), "Subagent");
+        let canonical = "@agent:\"sub-bbb\" ask @model:\"p/m\"";
+        let d = to_display_with(canonical, |_| "M".into(), |id| instance_label(subs, id));
+        assert_eq!(d.text, "@Subagent #2 ask @M");
+        assert_eq!(to_canonical(&d.text, &d.pills), canonical);
+        assert_eq!(to_display(canonical, |_| "M".into()).text, "@Subagent ask @M");
     }
 }

@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import {
+  formatAgentHandle,
   formatModelHandle,
+  instanceLabel,
+  parseAgentHandle,
+  scanAgentHandles,
+  scanHandles,
   handleLabel,
   insertPill,
   parseModelHandle,
@@ -110,5 +115,32 @@ describe("pills", () => {
     // Pasting before it shifts it.
     const p = reconcilePills(d, "so @Opus 5.5 hi", 3);
     expect(toCanonical(p.text, p.pills)).toBe(`so ${opus} hi`);
+  });
+});
+
+describe("instance handles", () => {
+  const subs = [
+    { id: "bbb", createdAt: "2026-01-02" },
+    { id: "aaa", createdAt: "2026-01-01" },
+  ];
+
+  test("format, parse and scan", () => {
+    expect(formatAgentHandle("a1b2c3")).toBe('@agent:"sub-a1b2c3"');
+    expect(parseAgentHandle('@agent:"sub-a1b2c3"')).toBe("a1b2c3");
+    expect(parseAgentHandle('@agent:"main"')).toBeNull();
+    const text = 'ask @agent:"sub-aaa" and x@agent:"sub-bbb" then (@agent:"sub-bbb")';
+    expect(scanAgentHandles(text).map((t) => t.subagentId)).toEqual(["aaa", "bbb"]);
+  });
+
+  test("labels number instances by spawn order; display and canonical round-trip with model pills", () => {
+    expect(instanceLabel(subs, "aaa")).toBe("Subagent #1");
+    expect(instanceLabel(subs, "bbb")).toBe("Subagent #2");
+    expect(instanceLabel(subs, "zzz")).toBe("Subagent");
+    const canonical = `@agent:"sub-bbb" ask ${formatModelHandle({ provider: "p", model: "m" })}`;
+    const d = toDisplay(canonical, () => "M", (id) => instanceLabel(subs, id));
+    expect(d.text).toBe("@Subagent #2 ask @M");
+    expect(d.pills.map((p) => p.handle)).toEqual(['@agent:"sub-bbb"', '@model:"p/m"']);
+    expect(toCanonical(d.text, d.pills)).toBe(canonical);
+    expect(scanHandles(canonical).map((t) => t.kind)).toEqual(["agent", "model"]);
   });
 });
