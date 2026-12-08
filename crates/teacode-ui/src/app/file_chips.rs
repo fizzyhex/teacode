@@ -528,23 +528,23 @@ impl TeaCodeApp {
         (cwd, section_path)
     }
 
-    /// A file chip's menu: open it (a markdown file in a new tab of its own,
-    /// code and text in a viewer tab at the chip's lines, with the OS app a
-    /// second choice; anything else with its app), copy its full native path,
-    /// reveal it in the file manager. A missing file only offers its path.
+    /// A file chip's menu: open it in a tab (`open_file::route_for_file` picks it:
+    /// markdown in its editor, code and text in a viewer at the chip's lines, anything
+    /// else in a browser tab), or with the OS app; copy its full native path, reveal it
+    /// in the file manager. A missing file only offers its path.
     pub(super) fn linked_file_menu(&self, link: &LinkAction, url: &str, section_id: Option<&str>) -> Vec<MenuEntry> {
         let Some(target) = file_link_target(url) else { return Vec::new() };
         let (cwd, section_path) = self.link_base(section_id);
         let look = look_up_file(&target.path, cwd.as_deref(), section_path.as_deref());
         let mut out = Vec::new();
         if look.exists {
-            if !look.dir && super::docs::is_markdown_path(&look.path) {
-                out.push(item("Open in new tab", None, MenuAction::OpenDocTab(look.path.clone())));
-            } else if !look.dir && super::viewer::opens_in_viewer(&look.path) {
-                out.push(item("Open in new tab", None, MenuAction::OpenViewerTab(look.path.clone(), target.lines)));
-                out.push(item("Open in default app", None, MenuAction::OpenPathExternal(look.path.clone())));
+            if look.dir {
+                out.push(item("Open folder", None, MenuAction::Link(link.clone())));
             } else {
-                out.push(item(if look.dir { "Open folder" } else { "Open file" }, None, MenuAction::Link(link.clone())));
+                out.push(item("Open in new tab", None, MenuAction::OpenFileTab(look.path.clone(), target.lines)));
+                if !super::docs::is_markdown_path(&look.path) {
+                    out.push(item("Open in default app", None, MenuAction::OpenPathExternal(look.path.clone())));
+                }
             }
         }
         out.push(item("Copy path", None, MenuAction::CopyText(look.full.clone(), "path")));

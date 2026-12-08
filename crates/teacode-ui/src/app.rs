@@ -62,7 +62,7 @@ use crate::svg_anim::{
 };
 use crate::theme::{
     chat_bottom_fade, colors, dither_overlay, ease_out, float_shadow, Fade, leaf_glow, mix, pill_bg, rim_light,
-    scale, shimmer_text, sidebar_grain, tint, BackdropGrid, GridLight, PointerGlow, MONO_FONT,
+    scale, sent_bubble_bg, sent_bubble_border, shimmer_text, sidebar_grain, tint, BackdropGrid, GridLight, PointerGlow, MONO_FONT,
 };
 use crate::util::{
     clock_utc, complete_directories, cwd_folder_label, elapsed_secs_since_rfc3339,
@@ -98,6 +98,7 @@ mod git_switcher;
 mod instance_pills;
 mod mcp;
 mod md_blocks;
+mod open_file;
 mod mesh_demo;
 mod message_actions;
 mod model_pills;
@@ -547,16 +548,28 @@ impl Render for DragMediaPreview {
 
 fn path_to_file_url(path: &Path) -> String {
     let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut s = abs.to_string_lossy().replace('\\', "/");
+    file_url_from_native(&abs.to_string_lossy())
+}
+
+/// `file:///C:/dir/a%20b.pdf` for `C:\dir\a b.pdf`; `file:///home/me/a.pdf`
+/// for a Unix path; `file://server/share/a.pdf` for a network share.
+fn file_url_from_native(native: &str) -> String {
+    let mut s = native.replace('\\', "/");
     if let Some(stripped) = s.strip_prefix("//?/") {
-        s = stripped.to_string();
+        // The extended prefix: `//?/C:/x`, or `//?/UNC/server/share/x` for a share.
+        s = match stripped.strip_prefix("UNC/") {
+            Some(share) => format!("//{share}"),
+            None => stripped.to_string(),
+        };
     }
     let encoded = s
         .replace('%', "%25")
         .replace(' ', "%20")
         .replace('#', "%23")
         .replace('?', "%3F");
-    if encoded.starts_with('/') {
+    if encoded.starts_with("//") {
+        format!("file:{encoded}")
+    } else if encoded.starts_with('/') {
         format!("file://{encoded}")
     } else {
         format!("file:///{encoded}")
@@ -624,14 +637,13 @@ enum MenuAction {
     CopyImage(PathBuf),
     OpenPathExternal(PathBuf),
     RevealInFolder(PathBuf),
-    /// Open a markdown file in a tab of its own (not tiled beside).
-    OpenDocTab(PathBuf),
-    /// Open a code or text file in a viewer tab of its own, at its lines.
-    OpenViewerTab(PathBuf, Option<(u32, u32)>),
+    /// Open a file in a tab of its own (not tiled beside), by `open_file::route_for_file`:
+    /// markdown in the editor, text and code in the viewer at its lines, the rest in a browser tab.
+    OpenFileTab(PathBuf, Option<(u32, u32)>),
     CloseViewer(String),
     ScrollToBottom,
     NewNote,
-    OpenMarkdown,
+    OpenFile,
     CloseDoc(String),
     DocEdit(String, DocOp),
     MentionFile(PathBuf),
@@ -1811,7 +1823,7 @@ impl TeaCodeApp {
                     true
                 }
                 "o" => {
-                    self.open_markdown_dialog(cx);
+                    self.open_file_dialog(cx);
                     true
                 }
                 // Ctrl+K / Ctrl+B are link / bold while the composer or a doc
@@ -4319,7 +4331,7 @@ impl TeaCodeApp {
             icon_item(Icon::Globe, "Browser", None, MenuAction::NewBrowserTab),
             icon_item(Icon::Terminal, "Terminal", None, MenuAction::NewTerminalTab),
             icon_item(Icon::FilePlus, "Note", Some("Ctrl+Shift+N"), MenuAction::NewNote),
-            icon_item(Icon::FileText, "Open markdown…", Some("Ctrl+O"), MenuAction::OpenMarkdown),
+            icon_item(Icon::FileText, "Open file…", Some("Ctrl+O"), MenuAction::OpenFile),
         ];
         self.context_menu = Some(ContextMenu {
             opened_at: Instant::now(),
@@ -4587,14 +4599,11 @@ impl TeaCodeApp {
                     self.toast(format!("Could not reveal file: {err}"), true, cx);
                 }
             }
-            MenuAction::OpenDocTab(path) => {
-                self.open_doc_path(path, false, cx);
-            }
-            MenuAction::OpenViewerTab(path, lines) => self.open_viewer(path, lines, false, cx),
+            MenuAction::OpenFileTab(path, lines) => self.open_file_in_tab(path, lines, false, cx),
             MenuAction::CloseViewer(id) => self.close_viewer(id, cx),
             MenuAction::ScrollToBottom => self.chat_scroll.scroll_to_bottom(),
             MenuAction::NewNote => self.new_note(cx),
-            MenuAction::OpenMarkdown => self.open_markdown_dialog(cx),
+            MenuAction::OpenFile => self.open_file_dialog(cx),
             MenuAction::CloseDoc(id) => self.close_doc(id, cx),
             MenuAction::DocEdit(id, op) => self.doc_edit(&id, op, window, cx),
             MenuAction::MentionFile(path) => self.mention_file(path, None, window, cx),
@@ -8031,12 +8040,12 @@ impl TeaCodeApp {
                     .px(px(14.0))
                     .py(px(10.0))
                     .rounded(px(10.0))
-                    .bg(tint(colors::ACCENT_BLUE(), 0.08))
+                    .bg(sent_bubble_bg())
                     .border_1()
                     .border_color(if is_unread {
                         tint(colors::ACCENT_AMBER(), 0.34)
                     } else {
-                        tint(colors::ACCENT_BLUE(), 0.22)
+                        sent_bubble_border()
                     })
                     .relative()
                     .when_some(route_tip, |d, tip| {
