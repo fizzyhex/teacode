@@ -25,6 +25,9 @@
 //!   fileleave                 (the file drag leaves the window)
 //!   shot <path.png>
 //!   tab <tab_id>              (focus a tab: `<session>:chat`, `<session>:sub:<id>`; opens the session)
+//!   minimize / restore        (teacode's own window, e.g. to test notifications)
+//!   toast <arguments> [text]  (a notification click, as Windows sends it; text fills the reply box)
+//!   sheet devices|mcp         (opens that sheet)
 //!   quit
 
 use std::time::Duration;
@@ -205,6 +208,35 @@ async fn run(window: AnyWindowHandle, script: String, cx: &mut AsyncApp) {
                     eprintln!("[automation] line {}: no tab `{tab_id}`", lineno + 1);
                 }
             }
+            "toast" => {
+                // `toast <arguments> [reply text…]`: a toast click, as Windows would send it.
+                let (args, reply) = rest.trim().split_once(' ').unwrap_or((rest.trim(), ""));
+                let inputs = if reply.is_empty() { Vec::new() } else { vec![("reply".to_string(), reply.to_string())] };
+                crate::notify::platform::inject_activation(args.to_string(), inputs);
+            }
+            "minimize" => {
+                let _ = window.update(cx, |_, w, _| capture::show_window(w, 6));
+            }
+            "restore" => {
+                let _ = window.update(cx, |_, w, _| capture::show_window(w, 9));
+            }
+            "sheet" => {
+                let sheet = match rest.trim() {
+                    "devices" => Some(crate::app::Sheet::Devices),
+                    "mcp" => Some(crate::app::Sheet::Mcp),
+                    _ => None,
+                };
+                match sheet {
+                    Some(sheet) => {
+                        let _ = window.update(cx, |root, _, cx| {
+                            if let Ok(app) = root.downcast::<crate::app::TeaCodeApp>() {
+                                app.update(cx, |app, cx| app.run_command(crate::app::AppCommand::OpenSheet(sheet), cx));
+                            }
+                        });
+                    }
+                    None => eprintln!("[automation] line {}: no sheet `{}`", lineno + 1, rest.trim()),
+                }
+            }
             "quit" => {
                 let _ = cx.update(|cx| cx.quit());
                 return;
@@ -321,6 +353,16 @@ mod capture {
     #[link(name = "user32")]
     extern "system" {
         fn PostMessageW(h: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+        fn ShowWindow(h: isize, cmd: i32) -> i32;
+    }
+
+    /// Minimises (6) or restores (9) teacode's own window.
+    pub fn show_window(window: &gpui::Window, cmd: i32) {
+        if let Some(hwnd) = hwnd_of(window) {
+            unsafe {
+                ShowWindow(hwnd, cmd);
+            }
+        }
     }
 
     fn hwnd_of(window: &gpui::Window) -> Option<isize> {
@@ -423,6 +465,7 @@ mod capture {
 mod capture {
     pub fn post_mouse(_: &gpui::Window, _: u32, _: usize, _: gpui::Point<gpui::Pixels>) {}
     pub fn post_wheel(_: &gpui::Window, _: i32, _: gpui::Point<gpui::Pixels>) {}
+    pub fn show_window(_: &gpui::Window, _: i32) {}
     pub fn capture_window(_: &gpui::Window, _: &str) -> Result<(), String> {
         Err("capture is only implemented on Windows".into())
     }

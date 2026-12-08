@@ -97,6 +97,17 @@ fn fallback_logo_key(provider: &str) -> Option<&'static str> {
     })
 }
 
+/// A provider's vendor mark (SVG) without the app's provider list: the id
+/// itself when it names a mark, else the API-provider fallback. For toasts.
+pub(crate) fn provider_logo_svg(provider: &str) -> Option<&'static [u8]> {
+    let effective = match provider.strip_prefix("remote:") {
+        Some(rest) => rest.split_once(':').map(|(_, p)| p).unwrap_or(provider),
+        None => provider,
+    };
+    let find = |key: &str| LOGOS.iter().find(|(k, _)| *k == key).map(|(_, b)| *b);
+    find(effective).or_else(|| fallback_logo_key(effective).and_then(find))
+}
+
 fn fmt_bytes(n: u64) -> String {
     const MB: f64 = 1024.0 * 1024.0;
     if n as f64 >= MB {

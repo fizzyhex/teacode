@@ -30,6 +30,8 @@ mod visual;
 mod widgets;
 
 mod daemon_supervisor;
+mod notify;
+mod notify_content;
 mod tray;
 mod ui_prefs;
 
@@ -52,6 +54,8 @@ pub struct Shell {
     /// Started with `--background` (e.g. at sign-in): the tray is the app.
     started_background: bool,
     window: Option<WindowHandle<TeaCodeApp>>,
+    /// The main window's native handle (Windows), for notifications' window state and flash.
+    pub hwnd: Option<isize>,
     automation_started: bool,
     supervisor: DaemonSupervisor,
 }
@@ -59,6 +63,11 @@ pub struct Shell {
 impl Global for Shell {}
 
 impl Shell {
+    /// Whether the main window exists (it may be hidden to the tray).
+    pub fn has_window(&self) -> bool {
+        self.window.is_some()
+    }
+
     /// The tray is shown only for people who opted in (or started teacode in the background).
     pub fn tray_wanted(&self) -> bool {
         self.started_background || self.prefs.run_in_background || self.prefs.launch_at_startup
@@ -96,6 +105,7 @@ fn main() {
             prefs_path,
             started_background,
             window: None,
+            hwnd: None,
             automation_started: false,
             supervisor,
         });
@@ -103,6 +113,7 @@ fn main() {
             let shell = cx.global_mut::<Shell>();
             if shell.window.is_some_and(|w| w.window_id() == closed) {
                 shell.window = None;
+                shell.hwnd = None;
             }
             if cx.windows().is_empty() && !tray::is_active(cx) {
                 cx.quit();
@@ -123,6 +134,7 @@ fn main() {
         })
         .detach();
 
+        notify::start(cx);
         tray::sync(cx);
         // `--background` starts with no window, unless there's no tray to come back from.
         if !started_background || !tray::is_active(cx) {
@@ -183,8 +195,13 @@ fn open_main_window(cx: &mut App) -> Option<WindowHandle<TeaCodeApp>> {
         )
         .map_err(|err| eprintln!("failed to open teacode window: {err}"))
         .ok()?;
+    #[cfg(target_os = "windows")]
+    let hwnd = window.update(cx, |_, w, _| win32_window::hwnd(w).map(|h| h.0 as isize)).ok().flatten();
+    #[cfg(not(target_os = "windows"))]
+    let hwnd = None;
     let shell = cx.global_mut::<Shell>();
     shell.window = Some(window);
+    shell.hwnd = hwnd;
     if !std::mem::replace(&mut shell.automation_started, true) {
         automation::spawn_if_requested(window.into(), cx);
     }
@@ -204,6 +221,19 @@ fn hide_on_close(cx: &App) -> bool {
 pub fn run_app_command(cx: &mut App, command: AppCommand) {
     if let Some(handle) = show_main_window(cx) {
         let _ = handle.update(cx, |app, _, cx| app.run_command(command, cx));
+    }
+}
+
+/// Sends an RPC on whichever daemon connection is up: the window's, else the tray's.
+pub fn call_daemon(cx: &mut App, tag: &str, method: &str, params: serde_json::Value) {
+    if let Some(handle) = cx.global::<Shell>().window {
+        let sent = handle.update(cx, |app, _, _| app.client.call(tag, method, params.clone())).is_ok();
+        if sent {
+            return;
+        }
+    }
+    if !tray::call_daemon(cx, tag, method, params) {
+        eprintln!("[notify] no daemon connection for {method}");
     }
 }
 
@@ -227,7 +257,7 @@ mod win32_window {
         IsIconic, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW,
     };
 
-    fn hwnd(window: &gpui::Window) -> Option<HWND> {
+    pub fn hwnd(window: &gpui::Window) -> Option<HWND> {
         let handle = HasWindowHandle::window_handle(window).ok()?;
         let RawWindowHandle::Win32(win32) = handle.as_raw() else {
             return None;

@@ -6,6 +6,9 @@
 //! - `launchAtStartup`: the OS starts `teacode-ui --background` at sign-in
 //!   (HKCU `...\CurrentVersion\Run` on Windows; an XDG autostart entry on Linux
 //!   and a LaunchAgent on macOS, which are written but not yet tested).
+//!
+//! The notification options (`notifications`, `notificationSound`,
+//! `flashOnDone`; see `crate::notify`) are on by default.
 
 use std::path::{Path, PathBuf};
 
@@ -14,11 +17,29 @@ use serde::{Deserialize, Serialize};
 /// The command-line flag that starts teacode in the tray with no window.
 pub const BACKGROUND_FLAG: &str = "--background";
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct UiPrefs {
     pub run_in_background: bool,
     pub launch_at_startup: bool,
+    /// Toasts for handoffs, questions and failures while teacode isn't in front (on by default).
+    pub notifications: bool,
+    /// The toasts' sound cue (on by default).
+    pub notification_sound: bool,
+    /// The tray icon and taskbar button flash when an agent finishes (on by default).
+    pub flash_on_done: bool,
+}
+
+impl Default for UiPrefs {
+    fn default() -> Self {
+        Self {
+            run_in_background: false,
+            launch_at_startup: false,
+            notifications: true,
+            notification_sound: true,
+            flash_on_done: true,
+        }
+    }
 }
 
 impl UiPrefs {
@@ -243,9 +264,9 @@ pub fn launch_agent_plist(label: &str, exe: &Path) -> String {
     )
 }
 
-/// Minimal HKCU string-value helpers.
+/// Minimal HKCU string-value helpers (also used by the toast registration).
 #[cfg(target_os = "windows")]
-mod registry {
+pub(crate) mod registry {
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR};
     use windows::Win32::System::Registry::{
@@ -363,11 +384,14 @@ mod tests {
         assert!(!UiPrefs::default().run_in_background);
         assert!(!UiPrefs::default().launch_at_startup);
 
-        let prefs = UiPrefs { run_in_background: true, launch_at_startup: false };
+        let prefs = UiPrefs { run_in_background: true, notification_sound: false, ..UiPrefs::default() };
         prefs.save(&path).unwrap();
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(raw.contains("\"runInBackground\": true"), "{raw}");
         assert!(raw.contains("\"launchAtStartup\": false"), "{raw}");
+        assert!(raw.contains("\"notifications\": true"), "{raw}");
+        assert!(raw.contains("\"notificationSound\": false"), "{raw}");
+        assert!(raw.contains("\"flashOnDone\": true"), "{raw}");
         assert_eq!(UiPrefs::load(&path), prefs);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -378,9 +402,27 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("ui.json");
         std::fs::write(&path, r#"{"launchAtStartup":true,"somethingElse":1}"#).unwrap();
-        assert_eq!(UiPrefs::load(&path), UiPrefs { run_in_background: false, launch_at_startup: true });
+        assert_eq!(UiPrefs::load(&path), UiPrefs { launch_at_startup: true, ..UiPrefs::default() });
         std::fs::write(&path, "not json").unwrap();
         assert_eq!(UiPrefs::load(&path), UiPrefs::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notification_prefs_default_on_and_persist() {
+        let d = UiPrefs::default();
+        assert!(d.notifications && d.notification_sound && d.flash_on_done);
+        let dir = scratch_dir("notify");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ui.json");
+        // A file from before these options keeps them on.
+        std::fs::write(&path, r#"{"runInBackground":true,"launchAtStartup":false}"#).unwrap();
+        let old = UiPrefs::load(&path);
+        assert!(old.run_in_background && old.notifications && old.notification_sound && old.flash_on_done);
+        // Turning them off sticks.
+        let off = UiPrefs { notifications: false, notification_sound: false, flash_on_done: false, ..old };
+        off.save(&path).unwrap();
+        assert_eq!(UiPrefs::load(&path), off);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
