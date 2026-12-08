@@ -103,7 +103,7 @@ export async function buildPwa(): Promise<string> {
     target: "browser",
     format: "esm",
     minify: true,
-    // Heavy, rarely needed parts (mermaid, Tree-sitter) load as their own chunks.
+    // Heavy, rarely needed parts (Pele, Tree-sitter) load as their own chunks.
     splitting: true,
     define: {
       __TEACODE_HL__: "true",

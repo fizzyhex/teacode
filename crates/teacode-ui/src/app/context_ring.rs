@@ -257,15 +257,9 @@ impl TeaCodeApp {
     pub(super) fn render_context_ring(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let usage = self.active_context_usage()?;
         let fill = (usage.used_tokens as f32 / usage.context_window as f32).clamp(0.0, 1.0);
-        let pct = (usage.used_tokens as f64 / usage.context_window as f64 * 100.0).round().min(100.0) as u64;
         let tone = context_ring_tone(usage.used_tokens, usage.context_window, usage.auto_compact_at);
         let color = match tone {
             RingTone::Low => colors::TEXT_SECONDARY(),
-            RingTone::Warn => colors::ACCENT_AMBER(),
-            RingTone::High => colors::ACCENT_RED(),
-        };
-        let label_color = match tone {
-            RingTone::Low => colors::TEXT_MUTED(),
             RingTone::Warn => colors::ACCENT_AMBER(),
             RingTone::High => colors::ACCENT_RED(),
         };
@@ -322,18 +316,7 @@ impl TeaCodeApp {
                         },
                     )
                     .size(px(RING_D));
-                    let pct_text = div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .font_family(MONO_FONT)
-                        .text_size(px(if pct >= 100 { 6.5 } else { 7.5 }))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(label_color)
-                        .child(pct.to_string());
-                    let wrap = div().relative().size(px(RING_D)).child(ring).child(pct_text);
+                    let wrap = div().relative().size(px(RING_D)).child(ring);
                     if pulse {
                         wrap.with_animation(
                             "context-ring-pulse",

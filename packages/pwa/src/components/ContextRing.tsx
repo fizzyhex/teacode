@@ -72,15 +72,6 @@ export function ContextRing() {
             stroke-dasharray={`${CIRC * Math.max(fill, 0.02)} ${CIRC}`}
             transform="rotate(-90 12 12)"
           />
-          <text
-            x="12"
-            y="12.5"
-            text-anchor="middle"
-            dominant-baseline="central"
-            class={pct >= 100 ? "context-ring-num context-ring-num-wide" : "context-ring-num"}
-          >
-            {pct}
-          </text>
         </svg>
       </button>
       {open && <ContextCard usage={usage} />}

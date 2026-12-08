@@ -13,7 +13,7 @@ import {
   tokensNow,
   upgradeHighlight,
 } from "../src/lib/highlight.ts";
-import { isMermaidFence, sized } from "../src/lib/mermaid.ts";
+import { isMermaidFence, PELE_THEME, renderMermaid, themed } from "../src/lib/mermaid.ts";
 import { renderMarkdown } from "../src/lib/markdown.ts";
 import { createTreeHighlighter } from "../src/lib/treesitter.ts";
 
@@ -142,10 +142,38 @@ describe("mermaid", () => {
     expect(renderMarkdown("```\nx = 1\n```\n")).not.toContain("data-hl");
   });
 
-  test("sizes the drawn SVG from its viewBox", () => {
-    const out = sized('<svg id="m" width="100%" style="max-width: 320.5px;" viewBox="0 0 320.5 180">…</svg>');
+  test("writes the palette into the SVG's root style and fixes its size", () => {
+    const out = themed('<svg id="m" width="100%" style="max-width:100%" viewBox="0 0 320.5 180">…</svg>', 320.5, 180);
     expect(out.width).toBe(321);
     expect(out.height).toBe(180);
-    expect(out.svg.startsWith('<svg id="m" viewBox="0 0 320.5 180" width="321" height="180">')).toBe(true);
+    expect(out.svg).toContain('width="321" height="180">');
+    expect(out.svg).not.toContain('width="100%"');
+    expect(out.svg).toContain(`style="--pele-bg:${PELE_THEME["--pele-bg"]};`);
+    expect(out.svg).toContain(";max-width:100%\"");
+    // Without a style of its own, it gets one.
+    expect(themed('<svg viewBox="0 0 1 1"></svg>', 1, 1).svg).toContain('style="--pele-bg:');
+  });
+
+  test("draws the common diagram kinds with Pele, in teacode's colours", async () => {
+    const sources = {
+      flowchart: "flowchart LR\n  A[Start] --> B{Ok?}\n  B -->|yes| C[Done]",
+      sequence: "sequenceDiagram\n  Alice->>Bob: Hi\n  Bob-->>Alice: Hello",
+      class: "classDiagram\n  Animal <|-- Dog\n  Animal : +name",
+      state: "stateDiagram-v2\n  [*] --> Idle\n  Idle --> Busy",
+      gantt: "gantt\n  title Plan\n  dateFormat YYYY-MM-DD\n  section A\n  Task :a1, 2024-01-01, 5d",
+    };
+    for (const [kind, code] of Object.entries(sources)) {
+      const d = await renderMermaid(code);
+      expect(d.svg.startsWith("<svg"), kind).toBe(true);
+      expect(d.svg, kind).toContain("--pele-surface:#141416");
+      expect(d.width, kind).toBeGreaterThan(0);
+      expect(d.height, kind).toBeGreaterThan(0);
+      expect(d.svg, kind).not.toContain("<script");
+    }
+  });
+
+  test("rejects what Pele can't draw, so the source is shown instead", async () => {
+    await expect(renderMermaid("flowchart LR\n  A -->")).rejects.toThrow();
+    await expect(renderMermaid("not a diagram at all")).rejects.toThrow();
   });
 });

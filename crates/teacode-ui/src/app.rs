@@ -8240,7 +8240,8 @@ impl TeaCodeApp {
                     img(path.clone())
                         .w(px(36.0))
                         .h(px(36.0))
-                        .object_fit(ObjectFit::Contain),
+                        .object_fit(ObjectFit::Cover)
+                        .rounded(px(4.0)),
                 )
                 .into_any_element()
         } else {
@@ -9157,7 +9158,7 @@ impl TeaCodeApp {
                                 img(path.clone())
                                     .w_full()
                                     .h_full()
-                                    .object_fit(ObjectFit::Contain)
+                                    .object_fit(ObjectFit::Cover)
                                     .with_fallback(|| {
                                         div()
                                             .size_full()
@@ -10628,7 +10629,8 @@ impl TeaCodeApp {
                                             img(att.preview_path.clone())
                                                 .w(px(34.0))
                                                 .h(px(34.0))
-                                                .object_fit(ObjectFit::Contain),
+                                                .object_fit(ObjectFit::Cover)
+                                                .rounded(px(4.0)),
                                         )
                                         .into_any_element()
                                 } else {
