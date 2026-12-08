@@ -1,7 +1,7 @@
 import { useRef, useState } from "preact/hooks";
 import { reconcilePills, toCanonical } from "@teacode/protocol/mentions";
 import { displayOf, settleSelection, type DisplayText } from "../lib/pills.ts";
-import { models } from "../state/store.ts";
+import { activeSession, models } from "../state/store.ts";
 
 interface PillFieldProps {
   /** Canonical text (handles); read once, when the field opens. */
@@ -21,7 +21,7 @@ interface PillFieldProps {
  * goes back out.
  */
 export function PillField({ value, onChange, multiline, class: cls, rows, ariaLabel, onKeyDown }: PillFieldProps) {
-  const [d, setD] = useState<DisplayText>(() => displayOf(value, models.value));
+  const [d, setD] = useState<DisplayText>(() => displayOf(value, models.value, activeSession.value?.subagents));
   const ref = useRef<HTMLTextAreaElement & HTMLInputElement>(null);
 
   const onInput = (e: Event) => {

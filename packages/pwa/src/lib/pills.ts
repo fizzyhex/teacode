@@ -5,12 +5,15 @@
 
 import {
   fallbackHandleLabel,
+  formatAgentHandle,
   formatModelHandle,
+  instanceLabel,
   modelForHandle,
+  parseAgentHandle,
   parseModelHandle,
   pillAround,
   pillLabel,
-  scanModelHandles,
+  scanHandles,
   toDisplay,
   type DisplayText,
   type ModelHandle,
@@ -21,6 +24,64 @@ import { providerLabel } from "./providers.ts";
 import type { Mention, ModelInfo, UserMessage } from "./protocol.ts";
 
 export type { DisplayText, ModelHandle, Pill };
+
+// --- Subagent instance pills (`@agent:"sub-<id>"`, shown as `@Subagent #1`) ---
+
+/** A session's subagent as instance pills need it (SubagentDetail fits). */
+export interface SubagentRef {
+  id: string;
+  createdAt: string;
+  title?: string;
+  status?: string;
+}
+
+/** Label lookup for instance handles. */
+export function instanceLookup(subagents: readonly SubagentRef[] = []): (subagentId: string) => string {
+  return (id) => instanceLabel(subagents, id);
+}
+
+/** The handle and label an instance picker row inserts. */
+export function instancePill(subagents: readonly SubagentRef[], subagentId: string): { handle: string; label: string } {
+  return { handle: formatAgentHandle(subagentId), label: instanceLabel(subagents, subagentId) };
+}
+
+/** The subagent a pill names, if it is an instance pill. */
+export function pillInstance(pill: Pill): string | null {
+  return parseAgentHandle(pill.handle);
+}
+
+export interface InstanceRow {
+  id: string;
+  /** `Subagent #2` */
+  label: string;
+  title: string;
+  running: boolean;
+}
+
+/**
+ * The @ picker's Subagents section: the session's instances in spawn order,
+ * filtered by `query` against the label (`sub`, `#2`, `2`) and the title.
+ */
+export function instanceRows(subagents: readonly SubagentRef[], query: string): InstanceRow[] {
+  const q = query.trim().toLowerCase();
+  return [...subagents]
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+    .map((s, i) => ({ id: s.id, label: `Subagent #${i + 1}`, title: s.title ?? "", running: s.status === "running" }))
+    .filter((r) => {
+      if (!q) return true;
+      const label = r.label.toLowerCase();
+      const n = label.slice(label.indexOf("#") + 1);
+      return label.includes(q) || `#${n}` === q || n === q || r.title.toLowerCase().includes(q);
+    });
+}
+
+/** The subagent a message's first token names (an instance pill at its start), if any. */
+export function leadingInstance(d: DisplayText): string | null {
+  const first = d.text.search(/\S/);
+  if (first < 0) return null;
+  const pill = d.pills.find((p) => p.start === first);
+  return pill ? pillInstance(pill) : null;
+}
 
 /** The handle a picker row inserts: reasoning only for a reasoning-variant row. */
 export function handleFor(model: ModelInfo, reasoning?: ModelHandle["reasoning"] | null): string {
@@ -40,8 +101,8 @@ export function labelLookup(models: readonly ModelInfo[]): (h: ModelHandle) => s
 }
 
 /** Canonical text (handles) as the composer shows it. */
-export function displayOf(text: string, models: readonly ModelInfo[]): DisplayText {
-  return toDisplay(text, labelLookup(models));
+export function displayOf(text: string, models: readonly ModelInfo[], subagents: readonly SubagentRef[] = []): DisplayText {
+  return toDisplay(text, labelLookup(models), instanceLookup(subagents));
 }
 
 /** The model a pill names, if listed. */
@@ -75,14 +136,23 @@ export function pillRanges(text: string, pills: readonly Pill[], models: readonl
 }
 
 /** A sent message's text split into plain runs and pills. */
-export type PillPart = { kind: "text"; text: string } | { kind: "pill"; label: string; device: string | null; handle: ModelHandle | null };
+export type PillPart =
+  | { kind: "text"; text: string }
+  /** `instance`: the subagent an instance pill names (its `handle` is null). */
+  | { kind: "pill"; label: string; device: string | null; handle: ModelHandle | null; instance?: string };
 
-export function splitPills(text: string, models: readonly ModelInfo[]): PillPart[] {
-  const d = displayOf(text, models);
+export function splitPills(text: string, models: readonly ModelInfo[], subagents: readonly SubagentRef[] = []): PillPart[] {
+  const d = displayOf(text, models, subagents);
   const out: PillPart[] = [];
   let at = 0;
   for (const p of d.pills) {
     if (p.start > at) out.push({ kind: "text", text: d.text.slice(at, p.start) });
+    const instance = pillInstance(p);
+    if (instance) {
+      out.push({ kind: "pill", label: d.text.slice(p.start, p.end), device: null, handle: null, instance });
+      at = p.end;
+      continue;
+    }
     const { model, handle } = pillModel(p, models);
     const shown = d.text.slice(p.start, p.end);
     const suffix = model?.device ? ` · ${model.device.name}` : "";
@@ -122,14 +192,14 @@ export function modelTitle(
 export function implicitRouteTitle(message: Pick<UserMessage, "text" | "mentions">, models: ModelInfo[]): string | null {
   const first = message.mentions?.[0];
   if (!first) return null;
-  if (scanModelHandles(message.text).length > 0) return null;
+  if (scanHandles(message.text).some((t) => t.kind === "model")) return null;
   if (mentionTokens(message.text, highlightAliases(models)).length > 0) return null;
   return `To ${modelTitle(models, first.provider, first.model, first.reasoning, first.agent)}`;
 }
 
 /** What a copy of the message gives: the labels, not the handles. */
-export function plainText(text: string, models: readonly ModelInfo[]): string {
-  return displayOf(text, models).text;
+export function plainText(text: string, models: readonly ModelInfo[], subagents: readonly SubagentRef[] = []): string {
+  return displayOf(text, models, subagents).text;
 }
 
 /**
@@ -171,6 +241,8 @@ export function leadingMentions(
     const pill = d.pills.find((p) => p.start === pos);
     const token = pill ? null : legacy.find((t) => t.start === pos);
     let end: number;
+    // An instance pill sends the message to that subagent: no model answers it here.
+    if (pill && pillInstance(pill)) break;
     if (pill) {
       const m = mentionForPill(pill, models);
       if (m) out.push(m);
