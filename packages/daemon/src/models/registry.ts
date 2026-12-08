@@ -122,6 +122,8 @@ export class ModelRegistry {
         : this.enableAgyProbe && process.env.TEACODE_DISABLE_LOCAL_MODELS !== "1"
           ? new OpenAICompatDiscovery(this.piAdapter.models)
           : null;
+    // Ollama chose a model's window (or another one): the row, and so the budget, follows.
+    this.openAICompat?.onContextChange((change) => this.applyLearnedContext(change));
     this.permissions = new PermissionBroker();
     const native =
       (opts.enableNativeProviders ?? this.enableAgyProbe) && process.env.TEACODE_DISABLE_NATIVE_PROVIDERS !== "1";
@@ -346,6 +348,35 @@ export class ModelRegistry {
     this.concrete = [...this.concrete.filter((m) => !before.has(m.provider) && !after.has(m.provider)), ...rows];
     this.rebuild();
     this.emit({ type: "models.updated", models: this.all });
+  }
+
+  /** A model's window as Ollama runs it was learned: update its row and tell the clients. */
+  private applyLearnedContext(change: { providerId: string; modelId: string; contextWindow: number; maxTokens: number }): void {
+    let changed = false;
+    this.concrete = this.concrete.map((m) => {
+      if (m.provider !== change.providerId || m.id !== change.modelId) return m;
+      if (m.contextWindow === change.contextWindow && m.maxOutputTokens === change.maxTokens) return m;
+      changed = true;
+      return { ...m, contextWindow: change.contextWindow, maxOutputTokens: change.maxTokens };
+    });
+    if (!changed) return;
+    this.rebuild();
+    this.emit({ type: "models.updated", models: this.all });
+  }
+
+  /**
+   * Before a step of teacode's own loop: for a model whose window the server chooses
+   * (Ollama without a Modelfile `num_ctx`), read what it is loaded with (loading it
+   * first if it isn't, so the first prompt is budgeted with the real window), and
+   * return the model with its current window. Any other model comes back as it was.
+   */
+  async withRuntimeContext(model: ModelInfo, signal?: AbortSignal): Promise<ModelInfo> {
+    const compat = this.openAICompat;
+    if (!compat?.choosesContext(model.provider, model.id)) return model;
+    await compat.refreshContext(model.provider, model.id, { load: true, signal });
+    const now = this.concrete.find((m) => m.provider === model.provider && m.id === model.id);
+    if (!now || (now.contextWindow === model.contextWindow && now.maxOutputTokens === model.maxOutputTokens)) return model;
+    return { ...model, contextWindow: now.contextWindow, maxOutputTokens: now.maxOutputTokens };
   }
 
   /** Models that can take a turn right now (no setup placeholders). */

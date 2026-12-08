@@ -109,11 +109,12 @@ describe("the request", () => {
     ]);
   });
 
-  test("a model without num_ctx gets the window teacode budgets for, which is what it loads with", async () => {
+  test("a model without num_ctx sends none: the window teacode budgets for is the one it is loaded with", async () => {
     const { registry } = await setup(undefined, { loaded: [{ name: LLAVA, context_length: 2_048 }] });
     const llava = registry.list().find((m) => m.id === LLAVA)!;
     expect(llava.contextWindow).toBe(2_048);
     await run(registry, LLAVA);
+    expect(fake.chats.at(-1)!.body.options).not.toHaveProperty("num_ctx");
     expect(fake.chats.at(-1)!.numCtx).toBe(2_048);
   });
 
@@ -264,6 +265,143 @@ describe("the answer", () => {
   });
 });
 
+const AUTO = "auto:8b"; // no num_ctx in its Modelfile: Ollama picks the context
+const AUTO_MODELS: FakeOllamaModel[] = [...MODELS, { id: AUTO, capabilities: ["completion", "tools"] }];
+
+async function until(done: () => boolean, ms = 2_000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!done()) {
+    if (Date.now() > end) throw new Error("timed out waiting");
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
+describe("a model whose Modelfile sets no num_ctx (Ollama chooses)", () => {
+  const rowOf = (registry: ModelRegistry, id = AUTO) => registry.list().find((m) => m.id === id)!;
+  const updates = (registry: ModelRegistry) => {
+    const seen: number[] = [];
+    registry.onEvent((e) => {
+      if (e.type === "models.updated") seen.push(e.models.find((m) => m.id === AUTO)?.contextWindow ?? 0);
+    });
+    return seen;
+  };
+
+  test("no num_ctx is sent, the window is guessed small until Ollama's own is read from /api/ps after the first answer", async () => {
+    const { registry } = await setup(undefined, { models: AUTO_MODELS, defaultNumCtx: 32_768 });
+    const seen = updates(registry);
+    // Not loaded: teacode budgets for Ollama's smallest default.
+    expect(rowOf(registry).contextWindow).toBe(4_096);
+    expect(rowOf(registry).maxOutputTokens).toBe(1_024);
+
+    expect(text(await run(registry, AUTO))).toBe("Hello there");
+    const sent = fake.chats.at(-1)!;
+    expect(sent.body.options).not.toHaveProperty("num_ctx");
+    // Until the window is known the reply isn't capped by a guess either.
+    expect(sent.body.options).not.toHaveProperty("num_predict");
+    expect(sent.body).toMatchObject({ truncate: false, shift: false });
+    expect(sent.numCtx).toBe(32_768); // what Ollama chose
+
+    await until(() => rowOf(registry).contextWindow === 32_768);
+    expect(rowOf(registry).maxOutputTokens).toBe(8_192);
+    expect(seen).toEqual([32_768]); // models.updated, once
+
+    // The next request carries the learned reply budget, still no num_ctx.
+    await run(registry, AUTO);
+    expect(fake.chats.at(-1)!.body.options).toMatchObject({ num_predict: 8_192 });
+    expect(fake.chats.at(-1)!.body.options).not.toHaveProperty("num_ctx");
+    expect(seen).toEqual([32_768]);
+  });
+
+  test("before a request the model is loaded once, so the first prompt is budgeted with the real window", async () => {
+    const { registry } = await setup(undefined, { models: AUTO_MODELS, defaultNumCtx: 32_768 });
+    const seen = updates(registry);
+    const model = await registry.withRuntimeContext(rowOf(registry));
+    expect(fake.generates).toEqual([{ model: AUTO, prompt: "", stream: false }]);
+    expect(model.contextWindow).toBe(32_768);
+    expect(seen).toEqual([32_768]);
+    // Asked again a moment later: nothing more to read or load.
+    const calls = fake.paths.length;
+    expect((await registry.withRuntimeContext(rowOf(registry))).contextWindow).toBe(32_768);
+    expect(fake.paths.length).toBe(calls);
+    // The request then runs on that loaded context.
+    await run(registry, AUTO);
+    expect(fake.chats.at(-1)!.numCtx).toBe(32_768);
+    expect(fake.generates.length).toBe(1);
+  });
+
+  test("an already loaded model is read from /api/ps without loading it again", async () => {
+    const { registry } = await setup(undefined, {
+      models: AUTO_MODELS,
+      defaultNumCtx: 32_768,
+      loaded: [{ name: AUTO, context_length: 16_384 }],
+    });
+    expect(rowOf(registry).contextWindow).toBe(16_384); // already known at discovery
+    await registry.withRuntimeContext(rowOf(registry));
+    expect(fake.generates).toEqual([]);
+  });
+
+  test("a model that can't be loaded ahead stays at the guess and still learns from its first request", async () => {
+    const { registry } = await setup(undefined, { models: AUTO_MODELS, defaultNumCtx: 16_384, failLoad: true });
+    const model = await registry.withRuntimeContext(rowOf(registry));
+    expect(model.contextWindow).toBe(4_096);
+    expect(fake.generates.length).toBe(1);
+    await registry.withRuntimeContext(rowOf(registry)); // not tried again at once
+    expect(fake.generates.length).toBe(1);
+    await run(registry, AUTO);
+    await until(() => rowOf(registry).contextWindow === 16_384);
+  });
+
+  test("a reload with another size is picked up after the next answer, and an unload keeps the last size", async () => {
+    const { registry, discovery } = await setup(undefined, { models: AUTO_MODELS, defaultNumCtx: 32_768 });
+    const seen = updates(registry);
+    await run(registry, AUTO);
+    await until(() => rowOf(registry).contextWindow === 32_768);
+
+    // Unloaded (keep_alive): the row keeps the size it last ran with, a re-probe doesn't reset it to the guess.
+    fake.unload(AUTO);
+    await discovery.refresh();
+    expect(rowOf(registry).contextWindow).toBe(32_768);
+
+    // Loaded again, now with less memory: the server picks 8k, and the answer's /api/ps says so.
+    fake.setDefaultNumCtx(8_192);
+    await run(registry, AUTO);
+    expect(fake.chats.at(-1)!.numCtx).toBe(8_192);
+    await until(() => rowOf(registry).contextWindow === 8_192);
+    expect(rowOf(registry).maxOutputTokens).toBe(2_048);
+    expect(seen).toEqual([32_768, 8_192]);
+  });
+
+  test("/api/ps is not read again within a few seconds before a request", async () => {
+    const { registry } = await setup(undefined, { models: AUTO_MODELS, defaultNumCtx: 32_768 });
+    await registry.withRuntimeContext(rowOf(registry));
+    const reads = () => fake.paths.filter((p) => p === "/api/ps").length;
+    const before = reads();
+    for (let i = 0; i < 5; i++) await registry.withRuntimeContext(rowOf(registry));
+    expect(reads()).toBe(before);
+  });
+
+  test("a model with num_ctx in its Modelfile is unchanged: sent every time, no /api/ps, no load", async () => {
+    const { registry } = await setup(undefined, { models: AUTO_MODELS, defaultNumCtx: 32_768 });
+    const plain = rowOf(registry, PLAIN);
+    expect(plain.contextWindow).toBe(8_192);
+    const before = fake.paths.length;
+    expect(await registry.withRuntimeContext(plain)).toBe(plain);
+    await run(registry, PLAIN);
+    expect(fake.chats.at(-1)!.body.options).toMatchObject({ num_ctx: 8_192, num_predict: 2_048 });
+    expect(fake.paths.slice(before)).toEqual(["/api/chat"]);
+    expect(fake.generates).toEqual([]);
+    expect(rowOf(registry, PLAIN).contextWindow).toBe(8_192);
+  });
+
+  test("an Ollama before 0.13 keeps pinning the window teacode picked", async () => {
+    const { registry } = await setup(undefined, { models: AUTO_MODELS, defaultNumCtx: 32_768, version: "0.12.9" });
+    await run(registry, AUTO);
+    expect(fake.chats.at(-1)!.body.options).toMatchObject({ num_ctx: 4_096 });
+    expect(rowOf(registry).contextWindow).toBe(4_096);
+    expect(fake.generates).toEqual([]);
+  });
+});
+
 describe("overflow and the engine", () => {
   let root: string;
   let engine: SessionEngine | undefined;
@@ -288,6 +426,29 @@ describe("overflow and the engine", () => {
     Boolean(body.tools?.length) &&
     body.messages.filter((m) => m.role === "tool").length >= 2 &&
     !body.messages.some((m) => m.content.includes("<session_summary>"));
+
+  test("the same when the model's window was never pinned and could not be learned ahead", async () => {
+    // Ollama chose 8k; teacode guessed 4k (the load ahead failed), so nothing here can fit more than the guess either.
+    const models = [{ id: AUTO, capabilities: ["completion", "tools"] }];
+    const { registry } = await setup(respond, { overflow, models, defaultNumCtx: 8_192, failLoad: true });
+    const store = new SessionStore({ chatRoot: join(root, "chat"), tmpRoot: join(root, "tmp") });
+    engine = new SessionEngine({ store, registry });
+    const s = await engine.createSession({ cwd: root });
+    await engine.sendMessage({ sessionId: s.id, text: "@Ollama do the long task" });
+    const log = await store.readLog(s.id);
+
+    expect(log.flatMap((e) => (e.type === "turn" && e.error ? [e.error] : []))).toEqual([]);
+    expect(log.filter((e) => e.type === "compaction").length).toBe(1);
+    const last = log.filter((e) => e.type === "assistant").at(-1);
+    expect(last && last.type === "assistant" && last.text).toBe("Recovered.");
+    expect(fake.chats.filter((c) => c.status === 400).length).toBe(1);
+    for (const c of fake.chats) {
+      expect(c.body).toMatchObject({ truncate: false, shift: false });
+      expect(c.body.options).not.toHaveProperty("num_ctx");
+    }
+    // What Ollama loaded was read back, so the budget follows it from here on.
+    expect(registry.list().find((m) => m.id === AUTO)!.contextWindow).toBe(8_192);
+  });
 
   test("Ollama refusing an over-long prompt folds the conversation and the step runs again", async () => {
     const { registry } = await setup(respond, { overflow, models: MODELS.filter((m) => m.id === PLAIN) });

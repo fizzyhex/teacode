@@ -3176,6 +3176,10 @@ export class SessionEngine {
         // Vendor agents manage their own context, so TeaCode leaves theirs alone.
         // The threshold is per model (context/auto-compact.ts), measured with the
         // provider's last reported usage where there is one.
+        if (!nativeAgent) {
+          // A model whose window the server chooses (Ollama without num_ctx): the one it runs with now.
+          resolved = { ...resolved, model: await this.registry.withRuntimeContext(resolved.model, abortController.signal) };
+        }
         if (!opts.subagentId && !nativeAgent) {
           await this.compactor.autoCompact(sessionId, resolved.model);
         }

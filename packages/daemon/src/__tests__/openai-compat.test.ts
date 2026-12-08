@@ -16,6 +16,7 @@ import {
   ollamaTruncatesSilently,
   type OpenAICompatSource,
 } from "../models/openai-compat.ts";
+import { CONTEXT_CHECK_TTL_MS, CONTEXT_LOAD_RETRY_MS, OllamaContextTracker } from "../models/ollama-context.ts";
 import { PiAiProviderAdapter } from "../models/pi-provider.ts";
 import { ModelRegistry } from "../models/registry.ts";
 import type { StreamChunk } from "../models/types.ts";
@@ -556,5 +557,192 @@ describe("Ollama runtime context", () => {
     process.env.OLLAMA_CONTEXT_LENGTH = "24576";
     const rows = await listServerModels(fake.source(), { timeoutMs: 1_000 });
     expect(rows![0]!.contextWindow).toBe(24_576);
+  });
+});
+
+describe("Ollama's own context for a model without num_ctx", () => {
+  const mk = (id: string, parameters?: string): FakeShow => ({ id, capabilities: ["completion"], parameters });
+  const savedEnv = process.env.OLLAMA_CONTEXT_LENGTH;
+  beforeEach(() => {
+    delete process.env.OLLAMA_CONTEXT_LENGTH;
+  });
+  afterEach(() => {
+    if (savedEnv === undefined) delete process.env.OLLAMA_CONTEXT_LENGTH;
+    else process.env.OLLAMA_CONTEXT_LENGTH = savedEnv;
+  });
+
+  test("rows say where their window comes from", async () => {
+    fake.server.stop(true);
+    fake = fakeServer({
+      shows: [mk("pinned:8b", "num_ctx 16384"), mk("loaded:8b"), mk("cold:8b")],
+      loaded: [{ name: "loaded:8b", context_length: 32_768 }],
+    });
+    const rows = await listServerModels(fake.source(), { timeoutMs: 1_000 });
+    const row = (id: string) => rows!.find((m) => m.id === id)!;
+    expect(row("pinned:8b")).toMatchObject({ contextBasis: "modelfile", trainedContext: 262_144 });
+    expect(row("loaded:8b")).toMatchObject({ contextBasis: "loaded", contextWindow: 32_768 });
+    expect(row("cold:8b")).toMatchObject({ contextBasis: "assumed", contextWindow: OLLAMA_DEFAULT_NUM_CTX });
+  });
+
+  describe("the tracker", () => {
+    const source = { providerId: "ollama", baseUrl: "http://x/v1" };
+    function tracker(state: { ps: number | undefined; pins?: boolean } = { ps: undefined }) {
+      const clock = { t: 1_000_000 };
+      const calls: string[] = [];
+      const t = new OllamaContextTracker({
+        now: () => clock.t,
+        loadedContext: async () => {
+          calls.push("ps");
+          return state.ps;
+        },
+        load: async () => {
+          calls.push("load");
+          state.ps ??= 32_768; // loading makes Ollama pick
+        },
+      });
+      const changes: number[] = [];
+      t.onChange((c) => changes.push(c.contextWindow));
+      return { t, clock, calls, changes, state };
+    }
+    const row = (id: string, basis: "modelfile" | "loaded" | "assumed", contextWindow: number, trained?: number) => ({
+      id,
+      basis,
+      contextWindow,
+      trained,
+    });
+
+    test("a Modelfile context is pinned and never read back", async () => {
+      const { t, calls } = tracker();
+      t.adopt(source, [row("a", "modelfile", 8_192)]);
+      expect(t.contextFor("ollama", "a")).toEqual({ pin: true, known: true });
+      expect(t.tracks("ollama", "a")).toBe(false);
+      await t.refresh("ollama", "a", { force: true, load: true });
+      expect(calls).toEqual([]);
+    });
+
+    test("a guess is not pinned, and loading plus /api/ps replaces it", async () => {
+      const { t, calls, changes } = tracker();
+      t.adopt(source, [row("a", "assumed", 4_096)]);
+      expect(t.contextFor("ollama", "a")).toEqual({ pin: false, known: false });
+      await t.refresh("ollama", "a", { load: true });
+      expect(calls).toEqual(["ps", "load", "ps"]);
+      expect(t.windowOf("ollama", "a")).toBe(32_768);
+      expect(t.contextFor("ollama", "a")).toEqual({ pin: false, known: true });
+      expect(changes).toEqual([32_768]);
+    });
+
+    test("without asking to load, only /api/ps is read", async () => {
+      const { t, calls } = tracker();
+      t.adopt(source, [row("a", "assumed", 4_096)]);
+      await t.refresh("ollama", "a", { force: true });
+      expect(calls).toEqual(["ps"]);
+      expect(t.windowOf("ollama", "a")).toBe(4_096);
+    });
+
+    test("reads are cached for a few seconds; a request that just ended forces one", async () => {
+      const { t, clock, calls, state, changes } = tracker({ ps: 16_384 });
+      t.adopt(source, [row("a", "assumed", 4_096)]);
+      await t.refresh("ollama", "a");
+      await t.refresh("ollama", "a");
+      expect(calls).toEqual(["ps"]);
+      clock.t += CONTEXT_CHECK_TTL_MS - 1;
+      await t.refresh("ollama", "a");
+      expect(calls).toEqual(["ps"]);
+      clock.t += 2;
+      await t.refresh("ollama", "a");
+      expect(calls).toEqual(["ps", "ps"]);
+      state.ps = 8_192; // reloaded smaller
+      await t.refresh("ollama", "a");
+      expect(t.windowOf("ollama", "a")).toBe(16_384); // still cached
+      await t.refresh("ollama", "a", { force: true });
+      expect(t.windowOf("ollama", "a")).toBe(8_192);
+      expect(changes).toEqual([16_384, 8_192]);
+    });
+
+    test("concurrent reads share one", async () => {
+      const { t, calls } = tracker({ ps: 16_384 });
+      t.adopt(source, [row("a", "assumed", 4_096)]);
+      await Promise.all([t.refresh("ollama", "a"), t.refresh("ollama", "a"), t.refresh("ollama", "a")]);
+      expect(calls).toEqual(["ps"]);
+    });
+
+    test("a model that does not show up is loaded again only after a while; cloud models never", async () => {
+      const clock = { t: 1_000_000 };
+      const calls: string[] = [];
+      // Loading doesn't make the model appear in /api/ps.
+      const t = new OllamaContextTracker({
+        now: () => clock.t,
+        loadedContext: async () => undefined,
+        load: async () => void calls.push("load"),
+      });
+      t.adopt(source, [row("a", "assumed", 4_096), row("big:cloud", "assumed", 4_096)]);
+      await t.refresh("ollama", "a", { load: true });
+      await t.refresh("ollama", "a", { load: true, force: true });
+      expect(calls).toEqual(["load"]);
+      clock.t += CONTEXT_LOAD_RETRY_MS;
+      await t.refresh("ollama", "a", { load: true });
+      expect(calls).toEqual(["load", "load"]);
+      await t.refresh("ollama", "big:cloud", { load: true, force: true });
+      expect(calls).toEqual(["load", "load"]);
+      expect(t.windowOf("ollama", "a")).toBe(4_096);
+    });
+
+    test("a size learned from /api/ps outlives a re-probe that only has the guess, and a new size replaces it", async () => {
+      const { t } = tracker({ ps: 32_768 });
+      t.adopt(source, [row("a", "assumed", 4_096)]);
+      await t.refresh("ollama", "a", { force: true });
+      expect(t.adopt(source, [row("a", "assumed", 4_096)]).get("a")).toBe(32_768);
+      expect(t.adopt(source, [row("a", "loaded", 8_192)]).get("a")).toBe(8_192);
+      // The model's Modelfile gained a num_ctx: now pinned.
+      expect(t.adopt(source, [row("a", "modelfile", 2_048)]).get("a")).toBe(2_048);
+      expect(t.tracks("ollama", "a")).toBe(false);
+    });
+
+    test("never above what the model was trained for; pinAll pins the lot", async () => {
+      const { t } = tracker({ ps: 262_144 });
+      t.adopt(source, [row("a", "assumed", 4_096, 40_960)]);
+      await t.refresh("ollama", "a", { force: true });
+      expect(t.windowOf("ollama", "a")).toBe(40_960);
+      t.adopt(source, [row("a", "assumed", 4_096)], true);
+      expect(t.contextFor("ollama", "a")).toEqual({ pin: true, known: true });
+    });
+
+    test("models that went away are forgotten", () => {
+      const { t } = tracker();
+      t.adopt(source, [row("a", "assumed", 4_096), row("b", "assumed", 4_096)]);
+      t.adopt(source, [row("a", "assumed", 4_096)]);
+      expect(t.windowOf("ollama", "b")).toBeUndefined();
+      t.forget("ollama");
+      expect(t.windowOf("ollama", "a")).toBeUndefined();
+    });
+  });
+
+  test("discovery follows what Ollama loads: the model row, the pi-ai model and a change event", async () => {
+    fake.server.stop(true);
+    const loaded: Array<{ name: string; context_length?: number }> = [];
+    fake = fakeServer({ shows: [mk("auto:8b"), mk("pinned:8b", "num_ctx 16384")], loaded });
+    const pi = new PiAiProviderAdapter(createModels());
+    const discovery = new OpenAICompatDiscovery(pi.models, { localServers: [fake.source()], timeoutMs: 1_000 });
+    const changes: Array<{ modelId: string; contextWindow: number; maxTokens: number }> = [];
+    discovery.onContextChange((c) => changes.push({ modelId: c.modelId, contextWindow: c.contextWindow, maxTokens: c.maxTokens }));
+    await discovery.refresh();
+    const piWindow = (id: string) => pi.models.getModel("ollama", id)!.contextWindow;
+    expect(piWindow("auto:8b")).toBe(OLLAMA_DEFAULT_NUM_CTX);
+    expect(discovery.choosesContext("ollama", "auto:8b")).toBe(true);
+    expect(discovery.choosesContext("ollama", "pinned:8b")).toBe(false);
+
+    // The model gets loaded (by a request) with the context Ollama picked.
+    loaded.push({ name: "auto:8b", context_length: 65_536 }, { name: "pinned:8b", context_length: 4_096 });
+    await discovery.refreshContext("ollama", "auto:8b", { force: true });
+    await discovery.refreshContext("ollama", "pinned:8b", { force: true }); // never read
+    expect(piWindow("auto:8b")).toBe(65_536);
+    expect(pi.models.getModel("ollama", "auto:8b")!.maxTokens).toBe(16_384);
+    expect(piWindow("pinned:8b")).toBe(16_384);
+    expect(changes).toEqual([{ modelId: "auto:8b", contextWindow: 65_536, maxTokens: 16_384 }]);
+
+    // A full re-probe sees the same.
+    await discovery.refresh();
+    expect(piWindow("auto:8b")).toBe(65_536);
+    expect(fake.seen.filter((s) => s.path === "/api/generate").length).toBe(0);
   });
 });

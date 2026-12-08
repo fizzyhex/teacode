@@ -15,7 +15,10 @@
 //    for any other name (ResolveThinking); one without metadata only takes booleans and
 //    low/medium/high/max (ValidateLegacyThinking, a 400 otherwise); a model without the
 //    thinking capability refuses `think: true` with a 400;
-//  - context: the window is `options.num_ctx`, else the Modelfile `num_ctx`, else 4096.
+//  - context: the window is `options.num_ctx`, else the Modelfile `num_ctx`, else what the
+//    model is loaded with, else the server's own pick (`defaultNumCtx`, 4096 unless the test
+//    makes it bigger like a server with a lot of VRAM). A model is loaded by a chat or an
+//    empty /api/generate and then shows in /api/ps with its `context_length`.
 //    With `truncate: false` and `shift: false` a prompt that doesn't fit is a 400 with
 //    promptTooLongMessage. Otherwise the oldest messages are dropped until it fits
 //    (system messages and the last message always stay), without a word.
@@ -91,7 +94,12 @@ export interface ChatSeen {
 export interface FakeOllamaOptions {
   models: FakeOllamaModel[];
   version?: string;
+  /** Models loaded from the start (`/api/ps`). Chats and `load` add more. */
   loaded?: Array<{ name: string; context_length?: number }>;
+  /** The context Ollama picks for a model that sets none and isn't loaded (it depends on the VRAM). Default 4096. */
+  defaultNumCtx?: number;
+  /** /api/generate fails (a server that can't preload, a model that won't load by itself). */
+  failLoad?: boolean;
   /** The model's reply to one request; `n` counts /api/chat requests from 0. */
   respond?: (body: ChatBody, n: number) => Script;
   /** Override the "does it fit" decision (default: characters / 4 against the window). */
@@ -145,6 +153,11 @@ function resolveThink(model: FakeOllamaModel, think: unknown): { value?: boolean
 export function fakeOllama(opts: FakeOllamaOptions) {
   const chats: ChatSeen[] = [];
   const paths: string[] = [];
+  /** Bodies of /api/generate requests (loads). */
+  const generates: Array<Record<string, unknown>> = [];
+  /** Loaded models: name to context_length (as `/api/ps` lists them). */
+  const loaded = new Map<string, number | undefined>((opts.loaded ?? []).map((l) => [l.name, l.context_length]));
+  let defaultNumCtx = opts.defaultNumCtx ?? DEFAULT_NUM_CTX;
   let toolIds = 0;
   const server: Server<undefined> = Bun.serve({
     port: 0,
@@ -154,7 +167,24 @@ export function fakeOllama(opts: FakeOllamaOptions) {
       paths.push(url.pathname);
       const body = req.method === "POST" ? ((await req.json()) as Record<string, unknown>) : undefined;
       if (url.pathname === "/api/version") return Response.json({ version: opts.version ?? "0.40.21" });
-      if (url.pathname === "/api/ps") return Response.json({ models: opts.loaded ?? [] });
+      if (url.pathname === "/api/ps") {
+        return Response.json({
+          models: [...loaded].map(([name, context_length]) => ({ name, model: name, ...(context_length ? { context_length } : {}) })),
+        });
+      }
+      if (url.pathname === "/api/generate") {
+        generates.push(body ?? {});
+        if (opts.failLoad) return Response.json({ error: "no" }, { status: 500 });
+        const m = opts.models.find((x) => x.id === body?.model);
+        if (!m) return Response.json({ error: `model '${String(body?.model)}' not found` }, { status: 404 });
+        // An empty prompt loads the model.
+        if (!body?.prompt) {
+          const requested = Number((body?.options as Record<string, unknown> | undefined)?.num_ctx) || undefined;
+          loaded.set(m.id, requested ?? numCtxOf(m.parameters) ?? loaded.get(m.id) ?? defaultNumCtx);
+          return Response.json({ model: m.id, response: "", done: true, done_reason: "load" });
+        }
+        return Response.json({ error: "not supported by the fake" }, { status: 400 });
+      }
       if (url.pathname === "/v1/models") {
         return Response.json({
           object: "list",
@@ -190,8 +220,9 @@ export function fakeOllama(opts: FakeOllamaOptions) {
     const think = resolveThink(model, body.think);
     if ("error" in think) return fail(think.status, think.error);
     seen.think = think.value;
-    const numCtx = Number(body.options?.num_ctx) || numCtxOf(model.parameters) || DEFAULT_NUM_CTX;
+    const numCtx = Number(body.options?.num_ctx) || numCtxOf(model.parameters) || loaded.get(model.id) || defaultNumCtx;
     seen.numCtx = numCtx;
+    loaded.set(model.id, numCtx);
 
     const truncate = body.truncate === undefined || body.truncate;
     const shift = body.shift === undefined || body.shift;
@@ -268,5 +299,17 @@ export function fakeOllama(opts: FakeOllamaOptions) {
     kind: "ollama" as const,
     baseUrl: `http://127.0.0.1:${server.port}/v1`,
   });
-  return { server, chats, paths, source };
+  return {
+    server,
+    chats,
+    paths,
+    generates,
+    source,
+    /** The models Ollama has in memory now, with their contexts. */
+    loaded: () => new Map(loaded),
+    /** Drop a model from memory (keep_alive ran out). */
+    unload: (id: string) => void loaded.delete(id),
+    /** The server picks another default from now on (more VRAM, an env change). */
+    setDefaultNumCtx: (n: number) => void (defaultNumCtx = n),
+  };
 }

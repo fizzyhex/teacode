@@ -24,7 +24,9 @@ import type { ReasoningLevel } from "@teacode/protocol";
  * Ollama's native chat API (`POST /api/chat`, streamed NDJSON) as a pi-ai API,
  * so Ollama models stream like any other pi-ai model while the request carries
  * what `/v1/chat/completions` can't:
- *  - `options.num_ctx`: the window teacode budgets for is the one Ollama loads;
+ *  - `options.num_ctx`: the window teacode budgets for is the one Ollama loads. Sent
+ *    for a model whose Modelfile sets one; for any other Ollama picks its own default
+ *    and teacode reads it back from `/api/ps` (ollama-context.ts);
  *  - `truncate: false` and `shift: false`: a prompt past that window fails with
  *    an error (which compacts and retries) instead of being cut from the front;
  *  - `think`: the exact value the model accepts (a bool or one of its named levels).
@@ -44,6 +46,13 @@ export interface OllamaChatApiOptions {
   thinkFor(modelId: string): OllamaThinkMap | undefined;
   /** Send `Authorization: Bearer <key>` (only when the owner configured a key). */
   sendApiKey?: boolean;
+  /**
+   * Whether requests for the model carry `num_ctx` (`pin`: the Modelfile sets one; otherwise
+   * Ollama chooses), and whether the window teacode budgets for is known. Default: pinned.
+   */
+  contextFor?(modelId: string): { pin: boolean; known: boolean };
+  /** A request for the model ended, answered or not: Ollama has (or just had) it loaded, so its context can be read. */
+  onServed?(modelId: string): void | Promise<void>;
 }
 
 /** Ollama's root URL from a configured `.../v1` base URL. */
@@ -95,6 +104,8 @@ interface OllamaChatChunk {
 
 interface OllamaStreamOptions extends StreamOptions {
   think?: OllamaThink;
+  /** Send `num_ctx` (default true). False leaves the window to Ollama. */
+  pinContext?: boolean;
 }
 
 /** teacode effort for a pi-ai level, after pi-ai clamped it to the model's levels. */
@@ -201,7 +212,7 @@ export function buildOllamaChatRequest(
   const ollamaOptions: Record<string, unknown> = {
     // Model sampling defaults (Modelfile PARAMETERs) stay unless pi-ai was given explicit ones.
     ...(options?.samplingParams ?? {}),
-    num_ctx: model.contextWindow,
+    ...(options?.pinContext === false ? {} : { num_ctx: model.contextWindow }),
   };
   if (options?.temperature !== undefined) ollamaOptions.temperature = options.temperature;
   if (options?.maxTokens !== undefined) ollamaOptions.num_predict = options.maxTokens;
@@ -436,13 +447,17 @@ async function request(
   return response.body;
 }
 
-function streamWith(sendApiKey: boolean) {
+function streamWith(api: OllamaChatApiOptions) {
+  const sendApiKey = Boolean(api.sendApiKey);
   return (model: Model<Api>, context: TranscriptContext, options?: OllamaStreamOptions): AssistantMessageEventStream => {
     const stream = new AssistantMessageEventStream();
     const output = emptyOutput(model);
     void (async () => {
       try {
-        let payload: unknown = buildOllamaChatRequest(model, context, options);
+        let payload: unknown = buildOllamaChatRequest(model, context, {
+          ...options,
+          pinContext: options?.pinContext ?? api.contextFor?.(model.id).pin ?? true,
+        });
         const replaced = await options?.onPayload?.(payload, model);
         if (replaced !== undefined) payload = replaced;
         const body = await request(model, payload, options, sendApiKey);
@@ -455,6 +470,8 @@ function streamWith(sendApiKey: boolean) {
         output.errorMessage = error instanceof Error ? error.message : String(error);
         stream.push({ type: "error", reason: output.stopReason, error: output });
       }
+      // Loaded now, with whatever context Ollama chose: not waited for, the next request awaits it.
+      if (output.stopReason !== "aborted") void Promise.resolve(api.onServed?.(model.id)).catch(() => {});
       stream.end();
     })();
     return stream;
@@ -463,7 +480,7 @@ function streamWith(sendApiKey: boolean) {
 
 /** The pi-ai API for one Ollama server's models. */
 export function ollamaChatApi(opts: OllamaChatApiOptions): ProviderStreams {
-  const stream = streamWith(Boolean(opts.sendApiKey));
+  const stream = streamWith(opts);
   return {
     stream: (model, context, options) => stream(model, context, options),
     streamSimple: (model, context, options) =>
@@ -471,7 +488,8 @@ export function ollamaChatApi(opts: OllamaChatApiOptions): ProviderStreams {
         ...buildBaseOptions(model, context, options, options?.apiKey),
         // Not pi-ai's estimate-based clamp (on a 4k window it leaves a reply of 1 token): with
         // shift off, Ollama itself stops the reply where the window ends.
-        maxTokens: options?.maxTokens ?? model.maxTokens,
+        // Until the window Ollama chose is known the reply is left uncapped: it ends where the window does.
+        maxTokens: options?.maxTokens ?? (opts.contextFor?.(model.id).known === false ? undefined : model.maxTokens),
         think: thinkForRequest(model, opts.thinkFor(model.id), options?.reasoning),
       }),
   };
