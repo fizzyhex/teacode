@@ -80,7 +80,8 @@ describe("buildPwa", () => {
     expect(sw).toContain(`/assets/${jsFiles[0]}`);
     expect(sw).toContain(`/assets/${cssFiles[0]}`);
     expect(sw).toContain("navigate");
-    expect(sw).toContain("focused");
+    expect(sw).toContain("visibilityState");
+    expect(sw).toContain("renotify");
     expect(sw).toContain("notificationclick");
     expect(sw).toContain("showNotification");
   });

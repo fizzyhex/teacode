@@ -1138,8 +1138,21 @@ export const DaemonSettingsInfoSchema = z.object({
   /** "Available to my devices": keep `tailscale serve` on (and start it at boot) so linked devices can reach this one. Default off. */
   availableToDevices: z.boolean(),
   endpoints: z.array(OpenAICompatEndpointInfoSchema),
+  /** Phone notifications wait until this machine has had no input for this many minutes (default 3). */
+  pushIdleMinutes: z.number().int().min(1).max(240).optional(),
 });
 export type DaemonSettingsInfo = z.infer<typeof DaemonSettingsInfoSchema>;
+
+/** `presence.get`: whether anyone is at this machine. */
+export const PresenceInfoSchema = z.object({
+  unattended: z.boolean(),
+  /** Why: "idle", "locked", "active", "focused-client", "no-focused-client". */
+  reason: z.string(),
+  /** Milliseconds since the last input; null where the OS can't say. */
+  idleMs: z.number().nullable(),
+  idleMinutes: z.number(),
+});
+export type PresenceInfo = z.infer<typeof PresenceInfoSchema>;
 
 export const RpcMethods = {
   // --- Access. Only auth.hello and auth.pair are accepted before auth.hello succeeds. ---
@@ -1263,6 +1276,25 @@ export const RpcMethods = {
     }),
   }),
   "push.unsubscribe": z.object({ endpoint: z.string().url() }),
+  /**
+   * What this client shows and whether its user is there, for the push gate:
+   * pushes wait while someone is at the session's machine or has that session
+   * on screen. Send on focus, visibility and session changes, and now and then
+   * while the user is active. Result: { ok }.
+   */
+  "client.presence": z.object({
+    /** Its window has focus. */
+    focused: z.boolean(),
+    /** It is on screen (not minimised, not a background tab). */
+    visible: z.boolean(),
+    /** The session it shows (a peer session's namespaced id as is). */
+    sessionId: z.string().max(200).nullable().optional(),
+  }),
+  /**
+   * Is anyone at this machine? Linked devices ask before notifying about a
+   * session that runs here. Result: PresenceInfo.
+   */
+  "presence.get": z.object({}),
 
   "session.create": z.object({
     cwd: z.string().optional(),
@@ -1566,6 +1598,7 @@ export const RpcMethods = {
    */
   "settings.set": z.object({
     availableToDevices: z.boolean().optional(),
+    pushIdleMinutes: z.number().int().min(1).max(240).optional(),
     endpoints: z.array(OpenAICompatEndpointSchema).max(32).optional(),
   }),
 
