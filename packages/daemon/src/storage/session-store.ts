@@ -71,6 +71,8 @@ export type SessionLogEntry =
       pending?: UnreadPayload;
       /** Sent without follow-up: never starts or steers a turn (see no-follow-up.ts). */
       noFollowUp?: boolean;
+      /** Devices the text names (`@device:"<id>"`), once each, in order. */
+      devices?: string[];
     }
   | MessageStateEntry
   | {

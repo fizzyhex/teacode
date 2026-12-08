@@ -7233,6 +7233,59 @@ button.tc-chip:active {
   font-weight: 400;
 }
 
+/* Device pills (`@coi-sim`, lib/devices.ts): leaf-tinted, with the device's OS mark in sent messages. */
+.cm-chip-device {
+  --chip: var(--accent-leaf);
+  --chip-bg: color-mix(in srgb, var(--accent-leaf) 10%, transparent);
+  --chip-edge: color-mix(in srgb, var(--accent-leaf) 24%, transparent);
+  color: color-mix(in srgb, var(--accent-leaf) 86%, #ffffff);
+}
+
+.tc-chip-device {
+  --chip: var(--accent-leaf);
+  background: color-mix(in srgb, var(--accent-leaf) 9%, transparent);
+  border-color: color-mix(in srgb, var(--accent-leaf) 24%, transparent);
+  color: color-mix(in srgb, var(--accent-leaf) 86%, #ffffff);
+  -webkit-touch-callout: none;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
+}
+
+.tc-chip-device .icon {
+  opacity: 0.8;
+}
+
+@media (hover: hover) {
+  .tc-chip-device:hover {
+    background: color-mix(in srgb, var(--accent-leaf) 16%, transparent);
+    border-color: color-mix(in srgb, var(--accent-leaf) 40%, transparent);
+  }
+}
+
+/* The @ picker's Devices rows: an online dot after the name. */
+.picker-device-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--text-faint, var(--text-muted));
+  opacity: 0.6;
+}
+
+.picker-device-dot.is-online {
+  background: var(--accent-leaf);
+  opacity: 1;
+  box-shadow: 0 0 6px color-mix(in srgb, var(--accent-leaf) 50%, transparent);
+}
+
+/* Devices: the row a device pill opened it on. */
+.mesh-card.is-focused {
+  border-color: color-mix(in srgb, var(--accent-leaf) 55%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent-leaf) 30%, transparent);
+  opacity: 1;
+}
+
 /* Picker and sheet rows: the nickname, then the model's own name, muted. */
 .picker-model-realname,
 .model-row-realname {

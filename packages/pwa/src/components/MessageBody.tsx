@@ -16,9 +16,25 @@ import { isSlotChar, planUserMarkdown, slotIndex, type UserSlot } from "../lib/u
 import { fileChipMenu, imageMenu, pillMenu, textMenu, userMessageMenu, type LinkHit } from "../lib/context-menus.ts";
 import { openFileView } from "../lib/viewer.ts";
 import type { ChatSection, FileRef, FilesStatResult, UserMessage } from "../lib/protocol.ts";
-import { activeSession, activeSubagentId, canChat, canDrive, isOwner, macros, models, rpc, sendChatMessage, showToast, storedAuth } from "../state/store.ts";
+import {
+  activeSession,
+  activeSubagentId,
+  canChat,
+  canDrive,
+  isOwner,
+  macros,
+  models,
+  openDevicesSheet,
+  peers,
+  rpc,
+  sendChatMessage,
+  showToast,
+  storedAuth,
+  thisDevice,
+} from "../state/store.ts";
+import { deviceMenuFacts, deviceTip } from "../lib/devices.ts";
 import { hasTextSelection, useContextMenu, type MenuRequest } from "./ContextMenu.tsx";
-import { Icon, type IconName } from "./Icon.tsx";
+import { Icon, osIconName, type IconName } from "./Icon.tsx";
 import { MermaidBlock, upgradeCodeBlocks } from "./RichCode.tsx";
 
 // ---------------------------------------------------------------------------
@@ -589,6 +605,10 @@ function pillRequest(
   pill: HTMLElement,
   subagents: ReturnType<typeof subagentsOf>,
 ): MenuRequest | null {
+  if (part.deviceId) {
+    const facts = deviceMenuFacts(thisDevice.value, isOwner.value ? peers.value : [], part.deviceId);
+    return { label: "Device", title: facts.name, sessionId, target: pill, entries: pillMenu({ kind: "device", ...facts }) };
+  }
   const link: LinkHit | null = part.instance
     ? { kind: "instance", subagentId: part.instance, text: instancePill(subagents ?? [], part.instance).handle }
     : part.handle
@@ -675,6 +695,29 @@ function useUserPartRenderer(sessionId: string, message: UserMessage): PartRende
       case "text":
         return p.text;
       case "pill":
+        if (p.deviceId) {
+          // `@coi-sim`: a device; opens Devices on it.
+          const id = p.deviceId;
+          const self = thisDevice.value;
+          const peerList = isOwner.value ? peers.value : [];
+          const os = self?.id === id ? self.os : peerList.find((x) => x.deviceId === id)?.os;
+          return (
+            <button
+              key={i}
+              type="button"
+              class="tc-chip tc-chip-device"
+              data-pill={i}
+              title={deviceTip(self, peerList, id)}
+              onClick={(e) => {
+                e.stopPropagation();
+                openDevicesSheet(id);
+              }}
+            >
+              <Icon name={osIconName(os)} class="icon-2xs" />
+              {p.label}
+            </button>
+          );
+        }
         if (p.instance) {
           // `@Subagent #1`: opens that subagent's tab.
           const sub = subagents?.find((s) => s.id === p.instance);

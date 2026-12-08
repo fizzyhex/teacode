@@ -51,9 +51,10 @@ impl TeaCodeApp {
             None => {
                 let label = self.pill_labeler();
                 let instance = self.instance_labeler_for(&id);
+                let device = self.device_labeler();
                 self.chat_input.update(cx, |i, cx| {
                     i.set_media_tokens(Vec::new());
-                    i.set_canonical("", label, instance, cx);
+                    i.set_canonical("", label, instance, device, cx);
                 });
             }
         }

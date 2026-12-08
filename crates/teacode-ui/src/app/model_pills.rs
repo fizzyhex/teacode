@@ -52,7 +52,10 @@ impl TeaCodeApp {
 
     /// Canonical text as it reads (each handle as `@label`).
     pub(super) fn display_text(&self, canonical: &str) -> String {
-        if !canonical.contains(mentions::MODEL_HANDLE_PREFIX) && !canonical.contains(mentions::AGENT_HANDLE_PREFIX) {
+        if !canonical.contains(mentions::MODEL_HANDLE_PREFIX)
+            && !canonical.contains(mentions::AGENT_HANDLE_PREFIX)
+            && !canonical.contains(mentions::DEVICE_HANDLE_PREFIX)
+        {
             return canonical.to_string();
         }
         self.message_display(canonical).text
@@ -60,7 +63,7 @@ impl TeaCodeApp {
 
     /// Canonical text as it reads, model and instance handles as pills.
     pub(super) fn message_display(&self, canonical: &str) -> mentions::DisplayText {
-        mentions::to_display_with(canonical, |h| mentions::handle_label(&self.models, h), self.instance_labeler())
+        mentions::to_display_all(canonical, |h| mentions::handle_label(&self.models, h), self.instance_labeler(), self.device_labeler())
     }
 
     /// The mentions for the pills `canonical` text starts with: they pick who answers.
@@ -155,7 +158,8 @@ impl TeaCodeApp {
     pub(super) fn relabel_composer_pills(&mut self, cx: &mut Context<Self>) {
         let label = self.pill_labeler();
         let instance = self.instance_labeler();
-        self.chat_input.update(cx, |i, cx| i.relabel_pills(label, instance, cx));
+        let device = self.device_labeler();
+        self.chat_input.update(cx, |i, cx| i.relabel_pills(label, instance, device, cx));
     }
 
     /// Replies to `composer.*` calls: the command catalog, a watched
@@ -185,7 +189,8 @@ impl TeaCodeApp {
     pub(super) fn set_input_canonical(&self, input: &Entity<TextInput>, text: &str, cx: &mut Context<Self>) {
         let label = self.pill_labeler();
         let instance = self.instance_labeler();
-        input.update(cx, |i, cx| i.set_canonical(text, label, instance, cx));
+        let device = self.device_labeler();
+        input.update(cx, |i, cx| i.set_canonical(text, label, instance, device, cx));
     }
 }
 

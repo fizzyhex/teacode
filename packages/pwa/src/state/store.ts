@@ -7,6 +7,8 @@ import {
   prepareInstallHandoff,
 } from "../lib/install.ts";
 import { drafts } from "../lib/drafts.ts";
+import { deviceLookup, thisDeviceOf } from "../lib/devices.ts";
+import { setDeviceLabelSource } from "../lib/pills.ts";
 import { isEmptySession } from "../lib/empty-session.ts";
 import { clearSessionFileCache } from "../lib/files.ts";
 import { clearMediaCache } from "../lib/media.ts";
@@ -110,6 +112,12 @@ export const daemonSettings = signal<DaemonSettingsInfo>({
   endpoints: [],
 });
 export const installProgressByTarget = signal<Record<string, PeerInstallProgress[]>>({});
+/** This device (for `@device` pills), once the daemon said who it is. */
+export const thisDevice = computed(() => thisDeviceOf(daemonIdentity.value, hostName.value || "This device"));
+// Device pills read their labels from this device and the peers (re-rendering when they change).
+setDeviceLabelSource(() => deviceLookup(thisDevice.value, isOwner.value ? peers.value : []));
+/** The device a pill opened Devices on, marked in the sheet. */
+export const devicesFocus = signal<string | null>(null);
 export const mcpServers = signal<McpServerInfo[]>([]);
 export const mcpLoading = signal<boolean>(false);
 export const mcpNotImplemented = signal<boolean>(false);
@@ -1076,8 +1084,9 @@ export async function renameSession(id: string, title: string): Promise<void> {
 // teacode Mesh actions (peers, settings, MCP)
 // ---------------------------------------------------------------------------
 
-export function openDevicesSheet(): void {
+export function openDevicesSheet(focusDevice: string | null = null): void {
   if (!isOwner.value) return;
+  devicesFocus.value = focusDevice;
   mcpSheetOpen.value = false;
   runOnSheetOpen.value = false;
   devicesSheetOpen.value = true;

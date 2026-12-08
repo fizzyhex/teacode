@@ -58,7 +58,9 @@ export type LinkHit =
   | { kind: "color"; raw: string }
   | { kind: "tab"; id: string }
   | { kind: "model"; handle: ModelHandle; text: string }
-  | { kind: "instance"; subagentId: string; text: string };
+  | { kind: "instance"; subagentId: string; text: string }
+  /** A device pill: its name, and the ssh command when one is known. */
+  | { kind: "device"; deviceId: string; name: string; ssh: string | null };
 
 function linkItems(link: LinkHit): MenuEntry[] {
   switch (link.kind) {
@@ -91,10 +93,18 @@ function linkItems(link: LinkHit): MenuEntry[] {
         item("Open subagent", { type: "openSubagent", id: link.subagentId }),
         item("Copy handle", { type: "copy", text: link.text, what: "Handle" }),
       ];
+    case "device":
+      return [
+        item("Mention", { type: "mentionDevice", deviceId: link.deviceId }, { icon: "at" }),
+        item("Open Devices", { type: "openDevices", deviceId: link.deviceId }),
+        SEPARATOR,
+        item("Copy name", { type: "copy", text: link.name, what: "Name" }, { icon: "copy" }),
+        ...(link.ssh ? [item("Copy ssh command", { type: "copy", text: link.ssh, what: "ssh command" })] : []),
+      ];
   }
 }
 
-/** A model or subagent pill in a sent message: its own actions only. */
+/** A model, subagent or device pill: its own actions only. */
 export function pillMenu(link: LinkHit): MenuEntry[] {
   return tidy(linkItems(link));
 }

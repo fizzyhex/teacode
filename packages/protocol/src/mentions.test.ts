@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import {
+  deviceLabel,
+  formatDeviceHandle,
+  mentionedDevices,
+  parseDeviceHandle,
+  scanDeviceHandles,
   formatAgentHandle,
   formatModelHandle,
   instanceLabel,
@@ -142,5 +147,36 @@ describe("instance handles", () => {
     expect(d.pills.map((p) => p.handle)).toEqual(['@agent:"sub-bbb"', '@model:"p/m"']);
     expect(toCanonical(d.text, d.pills)).toBe(canonical);
     expect(scanHandles(canonical).map((t) => t.kind)).toEqual(["agent", "model"]);
+  });
+});
+
+describe("device handles", () => {
+  test("format, parse and scan", () => {
+    expect(formatDeviceHandle("dev-a1b2")).toBe('@device:"dev-a1b2"');
+    expect(parseDeviceHandle('@device:"dev-a1b2"')).toBe("dev-a1b2");
+    expect(parseDeviceHandle('@device:"ts-nAbC123CNTRL"')).toBe("ts-nAbC123CNTRL");
+    expect(parseDeviceHandle('@device:"bad id"')).toBeNull();
+    expect(parseDeviceHandle('@device:""')).toBeNull();
+    expect(parseDeviceHandle('@device:"a/b"')).toBeNull();
+    const text = 'on @device:"dev-1" and x@device:"dev-2" then (@device:"dev-3") @device:"dev-1"';
+    expect(scanDeviceHandles(text).map((t) => t.deviceId)).toEqual(["dev-1", "dev-3", "dev-1"]);
+    expect(mentionedDevices(text)).toEqual(["dev-1", "dev-3"]);
+  });
+
+  test("labels and display", () => {
+    const devices = [
+      { deviceId: "dev-self", name: "cayd-pc" },
+      { deviceId: "dev-coi", name: "coi-sim" },
+    ];
+    expect(deviceLabel(devices, "dev-coi")).toBe("coi-sim");
+    expect(deviceLabel(devices, "dev-gone")).toBe("dev-gone");
+    const canonical = `@device:"dev-coi" ask ${formatModelHandle({ provider: "p", model: "m" })} about @device:"dev-self"`;
+    const d = toDisplay(canonical, () => "M", undefined, (id) => deviceLabel(devices, id));
+    expect(d.text).toBe("@coi-sim ask @M about @cayd-pc");
+    expect(d.pills.map((p) => p.handle)).toEqual(['@device:"dev-coi"', '@model:"p/m"', '@device:"dev-self"']);
+    expect(toCanonical(d.text, d.pills)).toBe(canonical);
+    expect(scanHandles(canonical).map((t) => t.kind)).toEqual(["device", "model", "device"]);
+    // Without a lookup a device reads as its id.
+    expect(toDisplay('@device:"dev-x" hi', () => "M").text).toBe("@dev-x hi");
   });
 });

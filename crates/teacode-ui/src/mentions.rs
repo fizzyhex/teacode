@@ -15,6 +15,10 @@
 //! nickname, else its display name, plus ` · <device>` for a linked device's
 //! model). Its text holds the label; a side table of [`Pill`]s maps it back to
 //! handles when sending ([`to_display`] / [`to_canonical`]).
+//!
+//! A message can also name a subagent instance (`@agent:"sub-<id>"`, shown as
+//! `@Subagent #1`) or one of the user's devices (`@device:"<deviceId>"`, shown
+//! as `@coi-sim`). A device mention never picks who answers.
 
 use std::ops::Range;
 
@@ -276,10 +280,88 @@ pub fn scan_agent_handles(text: &str) -> Vec<AgentHandleToken> {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Devices (`@device:"<deviceId>"`)
+// ---------------------------------------------------------------------------
+
+pub const DEVICE_HANDLE_PREFIX: &str = "@device:\"";
+
+/// Device ids are SafeIds: `[A-Za-z0-9_-]{1,64}` (`dev-…`, `ts-…`).
+fn is_device_id(id: &str) -> bool {
+    (1..=64).contains(&id.len()) && id.chars().all(is_subagent_id_char)
+}
+
+/// The handle for a device (`@device:"<deviceId>"`).
+pub fn format_device_handle(device_id: &str) -> String {
+    format!("{DEVICE_HANDLE_PREFIX}{device_id}\"")
+}
+
+/// The device id a whole handle token (`@device:"…"`) names.
+pub fn parse_device_handle(token: &str) -> Option<String> {
+    let id = token.strip_prefix(DEVICE_HANDLE_PREFIX)?.strip_suffix('"')?;
+    is_device_id(id).then(|| id.to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceHandleToken {
+    pub range: Range<usize>,
+    pub device_id: String,
+}
+
+/// Every device handle in `text`, in order (placed like model handles).
+pub fn scan_device_handles(text: &str) -> Vec<DeviceHandleToken> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(pos) = text[from..].find(DEVICE_HANDLE_PREFIX) {
+        let start = from + pos;
+        let id_start = start + DEVICE_HANDLE_PREFIX.len();
+        let id_len: usize = text[id_start..].chars().take_while(|c| is_subagent_id_char(*c)).map(char::len_utf8).sum();
+        let close = id_start + id_len;
+        if id_len == 0 || id_len > 64 || !text[close..].starts_with('"') {
+            from = start + 1;
+            continue;
+        }
+        let end = close + 1;
+        from = end;
+        if text[..start].chars().next_back().is_some_and(|c| !(c.is_whitespace() || c == '(')) {
+            continue;
+        }
+        out.push(DeviceHandleToken { range: start..end, device_id: text[id_start..close].to_string() });
+    }
+    out
+}
+
+/// The device ids `text` names, each once, in order of first mention.
+#[allow(dead_code)]
+pub fn mentioned_devices(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in scan_device_handles(text) {
+        if !out.contains(&t.device_id) {
+            out.push(t.device_id);
+        }
+    }
+    out
+}
+
+/// A device pill's label when the device isn't known (any more): its id.
+pub fn fallback_device_label(device_id: &str) -> String {
+    device_id.to_string()
+}
+
+/// A device pill's label: its name in `devices` (`(id, name)` pairs), else its id.
+pub fn device_label<'a>(devices: impl IntoIterator<Item = (&'a str, &'a str)>, device_id: &str) -> String {
+    devices
+        .into_iter()
+        .find(|(id, name)| *id == device_id && !name.is_empty())
+        .map(|(_, name)| name.to_string())
+        .unwrap_or_else(|| fallback_device_label(device_id))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnyHandle {
     Model(HandleToken),
     Agent(AgentHandleToken),
+    Device(DeviceHandleToken),
 }
 
 impl AnyHandle {
@@ -287,14 +369,16 @@ impl AnyHandle {
         match self {
             AnyHandle::Model(t) => t.range.clone(),
             AnyHandle::Agent(t) => t.range.clone(),
+            AnyHandle::Device(t) => t.range.clone(),
         }
     }
 }
 
-/// Model and instance handles together, in text order.
+/// Model, instance and device handles together, in text order.
 pub fn scan_handles(text: &str) -> Vec<AnyHandle> {
     let mut all: Vec<AnyHandle> = scan_model_handles(text).into_iter().map(AnyHandle::Model).collect();
     all.extend(scan_agent_handles(text).into_iter().map(AnyHandle::Agent));
+    all.extend(scan_device_handles(text).into_iter().map(AnyHandle::Device));
     all.sort_by_key(|t| t.range().start);
     all
 }
@@ -342,11 +426,23 @@ pub fn to_display(text: &str, label_for: impl Fn(&ModelHandle) -> String) -> Dis
     to_display_with(text, label_for, |_| "Subagent".to_string())
 }
 
-/// `to_display` with labels for instance handles too (`@Subagent #1`).
+/// `to_display` with labels for instance handles too (`@Subagent #1`);
+/// device handles read their id (see [`to_display_all`]).
+#[allow(dead_code)]
 pub fn to_display_with(
     text: &str,
     label_for: impl Fn(&ModelHandle) -> String,
     instance_label_for: impl Fn(&str) -> String,
+) -> DisplayText {
+    to_display_all(text, label_for, instance_label_for, fallback_device_label)
+}
+
+/// `to_display` with labels for instance and device handles (`@coi-sim`).
+pub fn to_display_all(
+    text: &str,
+    label_for: impl Fn(&ModelHandle) -> String,
+    instance_label_for: impl Fn(&str) -> String,
+    device_label_for: impl Fn(&str) -> String,
 ) -> DisplayText {
     let mut pills = Vec::new();
     let mut out = String::with_capacity(text.len());
@@ -356,6 +452,7 @@ pub fn to_display_with(
         let shown = match &t {
             AnyHandle::Model(m) => format!("@{}", label_for(&m.handle)),
             AnyHandle::Agent(a) => format!("@{}", instance_label_for(&a.subagent_id)),
+            AnyHandle::Device(d) => format!("@{}", device_label_for(&d.device_id)),
         };
         pills.push(Pill { start: out.len(), end: out.len() + shown.len(), handle: text[t.range()].to_string() });
         out.push_str(&shown);
@@ -644,5 +741,52 @@ mod tests {
         assert_eq!(d.text, "@Subagent #2 ask @M");
         assert_eq!(to_canonical(&d.text, &d.pills), canonical);
         assert_eq!(to_display(canonical, |_| "M".into()).text, "@Subagent ask @M");
+    }
+
+    #[test]
+    fn device_handles_mirror_the_protocol() {
+        assert_eq!(format_device_handle("dev-a1b2"), "@device:\"dev-a1b2\"");
+        assert_eq!(parse_device_handle("@device:\"dev-a1b2\"").as_deref(), Some("dev-a1b2"));
+        assert_eq!(parse_device_handle("@device:\"ts-nAbC123CNTRL\"").as_deref(), Some("ts-nAbC123CNTRL"));
+        assert_eq!(parse_device_handle("@device:\"bad id\""), None);
+        assert_eq!(parse_device_handle("@device:\"\""), None);
+        assert_eq!(parse_device_handle("@device:\"a/b\""), None);
+        assert_eq!(parse_device_handle(&format!("@device:\"{}\"", "x".repeat(65))), None);
+        let text = "on @device:\"dev-1\" and x@device:\"dev-2\" then (@device:\"dev-3\") @device:\"dev-1\"";
+        let ids: Vec<String> = scan_device_handles(text).into_iter().map(|t| t.device_id).collect();
+        assert_eq!(ids, vec!["dev-1", "dev-3", "dev-1"]);
+        assert_eq!(mentioned_devices(text), vec!["dev-1", "dev-3"]);
+        assert!(scan_device_handles("@device:\"bad id\"").is_empty());
+    }
+
+    #[test]
+    fn device_labels_and_display() {
+        let devices = [("dev-self", "cayd-pc"), ("dev-coi", "coi-sim")];
+        assert_eq!(device_label(devices, "dev-coi"), "coi-sim");
+        assert_eq!(device_label(devices, "dev-gone"), "dev-gone");
+        let canonical = "@device:\"dev-coi\" ask @model:\"p/m\" about @device:\"dev-self\"";
+        let d = to_display_all(canonical, |_| "M".into(), |_| "Subagent".into(), |id| device_label(devices, id));
+        assert_eq!(d.text, "@coi-sim ask @M about @cayd-pc");
+        let handles: Vec<&str> = d.pills.iter().map(|p| p.handle.as_str()).collect();
+        assert_eq!(handles, vec!["@device:\"dev-coi\"", "@model:\"p/m\"", "@device:\"dev-self\""]);
+        assert_eq!(to_canonical(&d.text, &d.pills), canonical);
+        let kinds: Vec<&str> = scan_handles("@agent:\"sub-a\" @device:\"d\" @model:\"p/m\"")
+            .iter()
+            .map(|t| match t {
+                AnyHandle::Model(_) => "model",
+                AnyHandle::Agent(_) => "agent",
+                AnyHandle::Device(_) => "device",
+            })
+            .collect();
+        assert_eq!(kinds, vec!["agent", "device", "model"]);
+        // Without a lookup a device reads as its id.
+        assert_eq!(to_display("@device:\"dev-x\" hi", |_| "M".into()).text, "@dev-x hi");
+    }
+
+    #[test]
+    fn a_leading_device_never_picks_a_model() {
+        // A device first: the model after it is only named.
+        assert!(leading_handles("@device:\"dev-1\" @model:\"p/m\" hi").is_empty());
+        assert_eq!(leading_handles("@model:\"p/m\" @device:\"dev-1\" hi").len(), 1);
     }
 }
