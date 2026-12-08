@@ -114,7 +114,7 @@ import {
 import { ownerAuthor } from "../auth/principal.ts";
 import { SwitchTickets } from "./switch-tickets.ts";
 import { PromptSuggestions } from "./prompt-suggestions.ts";
-import { expandModelHandles, sessionTitleFrom } from "./model-handles.ts";
+import { expandModelHandles, sessionTitleFrom, withExplicitReasoning } from "./model-handles.ts";
 import { deviceNoteBody, type DeviceDirectory } from "../mesh/device-notes.ts";
 import { devicesInContext } from "../context/active-context.ts";
 import { getProviderSpec } from "../providers/catalog.ts";
@@ -2540,6 +2540,8 @@ export class SessionEngine {
     const handleAgentText = handles.any
       ? withFilePaths(msg.asNote ? handles.labelText : handles.agentText, msg.files ?? [], fileCwd)
       : null;
+    // A handle without an effort takes the one an explicit mention of the same model carries.
+    handles.mentions = withExplicitReasoning(handles.mentions, msg.mentions);
     msg = { ...msg, text: handles.routing, mentions: [...handles.mentions, ...msg.mentions] };
     const textForAgent = withFilePaths(msg.text, msg.files ?? [], fileCwd);
     // The message as typed, for a handover ticket.
@@ -4214,7 +4216,7 @@ export class SessionEngine {
   private mergeMentions(rawText: string, rawExplicit: Mention[]): Mention[] {
     const handles = expandModelHandles(rawText, (p, id) => this.registry.findModel(p, id));
     const text = handles.routing;
-    const explicit = [...handles.mentions, ...rawExplicit];
+    const explicit = [...withExplicitReasoning(handles.mentions, rawExplicit), ...rawExplicit];
     const map = new Map<string, Mention>();
     for (const m of explicit) {
       const base = m.agent.replace(/\s+#\d+$/, "");
