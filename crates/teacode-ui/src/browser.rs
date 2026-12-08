@@ -168,6 +168,8 @@ pub struct BrowserPane {
     /// visibility: a hidden tab is shown off screen to render a frame, and the
     /// frames painted meanwhile mustn't hide it again.
     pub captures: u32,
+    /// The agent cursor and held buttons, for real (DevTools) input.
+    pub pointer: std::rc::Rc<std::cell::Cell<crate::browser_input::AgentPointer>>,
 }
 
 impl BrowserPane {
@@ -485,6 +487,7 @@ fn finish_browser_pane<T: 'static>(
         picker_active: false,
         agent_active: false,
         captures: 0,
+        pointer: Default::default(),
         viewport,
         last_viewport_size: viewport.unwrap_or((1280, 800)),
         webview: webview_entity,
@@ -1173,6 +1176,9 @@ pub const BROWSER_INIT_SCRIPT: &str = r##"
     return 0;
   }
 
+  // The synthetic (untrusted) events below are only the fallback for builds
+  // without WebView2: on Windows, `tc browser move/input` go through the
+  // DevTools protocol instead (browser_input.rs) and use `pointer`/`locate`.
   function dispatchMouse(type, x, y, btnName) {
     const target = document.elementFromPoint(x, y) || document.body || document.documentElement;
     const btn = buttonCode(btnName || "left");
@@ -1253,6 +1259,22 @@ pub const BROWSER_INIT_SCRIPT: &str = r##"
   window.__teacode = {
     setGrid,
     setPicker,
+    pointer(x, y, pressed, ripple) {
+      showCursorAt(x, y, pressed === null ? undefined : pressed);
+      if (ripple) triggerRipple(x, y);
+    },
+    locate(selector) {
+      let el;
+      try {
+        el = document.querySelector(selector);
+      } catch (err) {
+        return { error: formatVal(err) };
+      }
+      if (!el) return { error: `Selector not found: ${selector}` };
+      el.scrollIntoView({ block: "nearest", inline: "nearest" });
+      const r = el.getBoundingClientRect();
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    },
     async exec(reqId, code) {
       const captured = [];
       const prev = execCapture;
