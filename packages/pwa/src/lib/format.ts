@@ -107,6 +107,60 @@ export function shortenCwd(cwd?: string): string {
   return `…/${parts.slice(-2).join("/")}`;
 }
 
+/** The folder a session's `cwd` names: a path, or undefined for none and for `~` (home, as the user chose). */
+export function sessionFolder(cwd?: string | null): string | undefined {
+  const trimmed = cwd?.trim();
+  return trimmed && trimmed !== "~" ? trimmed : undefined;
+}
+
+/** A pending default folder's label: its last two segments (`~/teacode/ab12cd34` -> `teacode/ab12cd34`). */
+export function pendingFolderLabel(path: string): string {
+  const parts = path
+    .replaceAll("\\", "/")
+    .split("/")
+    .filter((p) => p && p !== "~");
+  return parts.length === 0 ? "~" : parts.slice(-2).join("/");
+}
+
+export interface FolderChip {
+  /** What the chip says. */
+  label: string;
+  /** Its tooltip: the full path, or what a pending folder is waiting for. */
+  title: string;
+  /** `pending`: the default folder, made at the first message. `set`: a folder. `home`: `~`. */
+  kind: "pending" | "set" | "home";
+  /** Offers the X that unsets it to `~`. */
+  clearable: boolean;
+}
+
+/**
+ * The composer's folder chip for a session. A new session shows its default folder
+ * as pending; a chosen folder shows normally; `~` (or an older session with no folder) reads `~`.
+ */
+export function folderChip(session: { cwd?: string; pendingCwd?: string }): FolderChip {
+  const folder = sessionFolder(session.cwd);
+  if (folder) {
+    const name = folder.replaceAll("\\", "/").split("/").filter(Boolean).pop() ?? folder;
+    return { label: name, title: folder, kind: "set", clearable: true };
+  }
+  if (session.pendingCwd && session.cwd?.trim() !== "~") {
+    return {
+      label: pendingFolderLabel(session.pendingCwd),
+      title: `Created when you send your first message (${session.pendingCwd})`,
+      kind: "pending",
+      clearable: true,
+    };
+  }
+  return { label: "~", title: "Working folder: home", kind: "home", clearable: false };
+}
+
+/** A session row's folder text: the folder, its pending default, or `~`; empty for an older session with none. */
+export function sessionRowFolder(s: { cwd?: string; pendingCwd?: string }): string {
+  if (sessionFolder(s.cwd)) return shortenCwd(s.cwd);
+  if (s.cwd?.trim() === "~") return "~";
+  return s.pendingCwd ? pendingFolderLabel(s.pendingCwd) : "";
+}
+
 export function formatPairingCodeInput(raw: string): string {
   const clean = raw.toUpperCase().replace(/[^0-9A-Z]/g, "").slice(0, 8);
   if (clean.length > 4) {

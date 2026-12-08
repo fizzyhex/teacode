@@ -1,11 +1,14 @@
 import { batch, computed, signal } from "@preact/signals";
-import { defaultDeviceName, detectClientKind, isStandalonePwa } from "../lib/format.ts";
+import { defaultDeviceName, detectClientKind, isStandalonePwa, sessionFolder } from "../lib/format.ts";
 import {
   clearInstallHandoff,
   initInstallListeners,
   installTipRequested,
   prepareInstallHandoff,
 } from "../lib/install.ts";
+import { drafts } from "../lib/drafts.ts";
+import { deviceLookup, thisDeviceOf } from "../lib/devices.ts";
+import { setDeviceLabelSource } from "../lib/pills.ts";
 import { isEmptySession } from "../lib/empty-session.ts";
 import { clearSessionFileCache } from "../lib/files.ts";
 import { clearMediaCache } from "../lib/media.ts";
@@ -109,6 +112,12 @@ export const daemonSettings = signal<DaemonSettingsInfo>({
   endpoints: [],
 });
 export const installProgressByTarget = signal<Record<string, PeerInstallProgress[]>>({});
+/** This device (for `@device` pills), once the daemon said who it is. */
+export const thisDevice = computed(() => thisDeviceOf(daemonIdentity.value, hostName.value || "This device"));
+// Device pills read their labels from this device and the peers (re-rendering when they change).
+setDeviceLabelSource(() => deviceLookup(thisDevice.value, isOwner.value ? peers.value : []));
+/** The device a pill opened Devices on, marked in the sheet. */
+export const devicesFocus = signal<string | null>(null);
 export const mcpServers = signal<McpServerInfo[]>([]);
 export const mcpLoading = signal<boolean>(false);
 export const mcpNotImplemented = signal<boolean>(false);
@@ -233,13 +242,33 @@ async function refreshReachability(): Promise<void> {
   }
 }
 
-export function showToast(msg: string): void {
-  toastMessage.value = msg;
+/** A button on the toast (Undo), shown for as long as the toast is. */
+export const toastAction = signal<{ label: string; run: () => void } | null>(null);
+
+export function showToast(msg: string, opts: { action?: { label: string; run: () => void }; ms?: number } = {}): void {
+  batch(() => {
+    toastMessage.value = msg;
+    toastAction.value = opts.action ?? null;
+  });
   if (toastTimer) clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => {
+  toastTimer = setTimeout(dismissToast, opts.ms ?? 4000);
+}
+
+export function dismissToast(): void {
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = null;
+  batch(() => {
     toastMessage.value = null;
-    toastTimer = null;
-  }, 4000);
+    toastAction.value = null;
+  });
+}
+
+/** Read out by a screen reader (a polite, visually hidden live region in App). */
+export const announcement = signal("");
+export function announce(msg: string): void {
+  // Cleared first so the same words twice are still read twice.
+  announcement.value = "";
+  setTimeout(() => (announcement.value = msg), 30);
 }
 
 // ---------------------------------------------------------------------------
@@ -436,8 +465,57 @@ async function onAfterAuthenticated(hello: AuthHelloResult): Promise<void> {
   }
 }
 
+/**
+ * A session was deleted, by this page's own empty-session cleanup or by anyone
+ * else: drop it from the list and every bit of state kept for it, and leave it
+ * if it is the one on screen.
+ */
+function onSessionDeleted(id: string): void {
+  // A share-link guest's access ends with its session; access.revoked says so.
+  if (principal.value?.kind === "guest") return;
+  const wasOpen = openedSessionId === id || activeSession.value?.id === id;
+  createdHere.delete(id);
+  composerContent.delete(id);
+  drafts.clear(id);
+  if (unreadSessionIds.value[id]) {
+    const { [id]: _gone, ...rest } = unreadSessionIds.value;
+    unreadSessionIds.value = rest;
+  }
+  if (id in sessionViewedAt.value) {
+    const { [id]: _seen, ...rest } = sessionViewedAt.value;
+    sessionViewedAt.value = rest;
+    saveSessionViewedMap(rest);
+  }
+  const next = applyDaemonEvent(
+    {
+      session: activeSession.value,
+      sessions: sessions.value,
+      permissions: permissions.value,
+      thinkingByKey: thinkingByKey.value,
+      toolOutputs: toolOutputs.value,
+    },
+    { type: "session.deleted", sessionId: id },
+  );
+  batch(() => {
+    sessions.value = next.sessions;
+    permissions.value = next.permissions;
+    thinkingByKey.value = next.thinkingByKey;
+    if (!wasOpen) activeSession.value = next.session;
+  });
+  if (!wasOpen) return;
+  // Go home, replacing the entry so Back doesn't return to a session that is gone.
+  closeActiveSession();
+  navigateToHash("#", true);
+  route.value = { kind: "home" };
+  showToast("That session was deleted.");
+}
+
 function handleDaemonEvent(event: DaemonEvent): void {
   if (event.type === "session.updated" && pendingDeletes.has(event.session.id)) return;
+  if (event.type === "session.deleted") {
+    onSessionDeleted(event.sessionId);
+    return;
+  }
   // Slash catalogs and prompt suggestions (state/composer.ts).
   if (applyComposerEvent(event)) return;
   if (event.type === "access.revoked") {
@@ -851,11 +929,164 @@ export async function createSession(opts?: string | { title?: string; cwd?: stri
 }
 
 // ---------------------------------------------------------------------------
+// Rename, and delete with Undo (the sessions list's swipe actions)
+// ---------------------------------------------------------------------------
+
+/** How long a deleted session can be brought back before `session.delete` goes. */
+export const UNDO_DELETE_MS = 5000;
+/** Sessions deleted from the list whose `session.delete` waits out the Undo toast. */
+export const deferredDeletes = signal<ReadonlySet<string>>(new Set());
+/** The session an Undo just brought back: its row plays its way back in, once. */
+export const restoredSessionId = signal<string | null>(null);
+const deferredTimers = new Map<string, ReturnType<typeof setTimeout>>();
+let flushOnHideBound = false;
+
+/** Whether this page may rename and delete `s` from the list: the owner, and its device online. */
+export function canEditSession(s: SessionSummary): boolean {
+  return isOwner.value && !s.offline;
+}
+
+/**
+ * Delete a session, with a few seconds to take it back: it leaves the list at
+ * once and the daemon is told when the Undo toast runs out (or straight away
+ * if the page is hidden or closed first, so the intent is never dropped).
+ */
+export function deleteSessionWithUndo(id: string): void {
+  // One Undo at a time: one still waiting goes now.
+  flushDeferredDeletes();
+  bindFlushOnHide();
+  pendingDeletes.add(id);
+  deferredDeletes.value = new Set([...deferredDeletes.value, id]);
+  if (openedSessionId === id || activeSession.value?.id === id) {
+    // Never discarded as empty on the way out: this delete is the one that goes.
+    openedSessionId = null;
+    closeActiveSession();
+    navigateToHash("#", true);
+    route.value = { kind: "home" };
+  }
+  deferredTimers.set(
+    id,
+    setTimeout(() => commitDeferredDelete(id), UNDO_DELETE_MS),
+  );
+  showToast("Session deleted", { action: { label: "Undo", run: () => undoSessionDelete(id) }, ms: UNDO_DELETE_MS });
+  announce(`Session deleted. Undo is available for ${UNDO_DELETE_MS / 1000} seconds.`);
+}
+
+export function undoSessionDelete(id: string): void {
+  const timer = deferredTimers.get(id);
+  if (!timer) return;
+  clearTimeout(timer);
+  deferredTimers.delete(id);
+  pendingDeletes.delete(id);
+  const next = new Set(deferredDeletes.value);
+  next.delete(id);
+  batch(() => {
+    deferredDeletes.value = next;
+    restoredSessionId.value = id;
+  });
+  dismissToast();
+  announce("Session restored");
+  // A reconnect while it waited listed sessions without it: ask again.
+  if (!sessions.value.some((s) => s.id === id)) void loadSessions();
+}
+
+/** Send every delete still waiting on its Undo, now. */
+export function flushDeferredDeletes(): void {
+  for (const id of [...deferredTimers.keys()]) commitDeferredDelete(id);
+}
+
+function commitDeferredDelete(id: string): void {
+  const timer = deferredTimers.get(id);
+  if (!timer) return;
+  clearTimeout(timer);
+  deferredTimers.delete(id);
+  const settle = () => {
+    pendingDeletes.delete(id);
+    const next = new Set(deferredDeletes.value);
+    next.delete(id);
+    deferredDeletes.value = next;
+  };
+  if (isDemoMesh()) {
+    batch(() => {
+      sessions.value = sessions.value.filter((s) => s.id !== id);
+      settle();
+    });
+    return;
+  }
+  rpc
+    .call("session.delete", { id })
+    .then(() => {
+      onSessionDeleted(id);
+      settle();
+    })
+    .catch((err: unknown) => {
+      // Not deleted after all: it comes back, and the user is told.
+      batch(() => {
+        settle();
+        restoredSessionId.value = id;
+      });
+      showToast(err instanceof Error && err.message ? `Could not delete: ${err.message}` : "Could not delete that session.");
+    });
+}
+
+function bindFlushOnHide(): void {
+  if (flushOnHideBound) return;
+  flushOnHideBound = true;
+  window.addEventListener("pagehide", flushDeferredDeletes);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") flushDeferredDeletes();
+  });
+}
+
+/**
+ * Unset a session's folder, so it works in the home folder (`~`). Shown at once; put back if the
+ * daemon refuses. A new session's pending default folder is dropped too.
+ */
+export async function unsetSessionFolder(id: string): Promise<void> {
+  const before = sessions.value.find((s) => s.id === id) ?? (activeSession.value?.id === id ? activeSession.value : undefined);
+  if (!before) return;
+  const apply = (patch: { cwd: string | undefined; pendingCwd: string | undefined; cwdAuto: boolean | undefined }) =>
+    batch(() => {
+      sessions.value = sessions.value.map((s) => (s.id === id ? { ...s, ...patch } : s));
+      if (activeSession.value?.id === id) activeSession.value = { ...activeSession.value, ...patch };
+    });
+  apply({ cwd: "~", pendingCwd: undefined, cwdAuto: undefined });
+  if (isDemoMesh()) return;
+  try {
+    await rpc.call("session.setCwd", { sessionId: id, cwd: null });
+  } catch (err) {
+    apply({ cwd: before.cwd, pendingCwd: before.pendingCwd, cwdAuto: before.cwdAuto });
+    showToast(err instanceof Error && err.message ? err.message : "Could not change the folder.");
+  }
+}
+
+/** Give a session a new title (shown at once; put back if the daemon refuses). */
+export async function renameSession(id: string, title: string): Promise<void> {
+  const next = title.trim().slice(0, 200);
+  const before = sessions.value.find((s) => s.id === id)?.title;
+  if (!next || next === before) return;
+  const retitle = (t: string) =>
+    batch(() => {
+      sessions.value = sessions.value.map((s) => (s.id === id ? { ...s, title: t } : s));
+      if (activeSession.value?.id === id) activeSession.value = { ...activeSession.value, title: t };
+    });
+  retitle(next);
+  if (isDemoMesh()) return;
+  try {
+    await rpc.call("session.rename", { id, title: next });
+  } catch (err) {
+    if (before !== undefined) retitle(before);
+    showToast(err instanceof Error && err.message ? err.message : "Could not rename that session.");
+  }
+}
+
+// ---------------------------------------------------------------------------
 // teacode Mesh actions (peers, settings, MCP)
 // ---------------------------------------------------------------------------
 
-export function openDevicesSheet(): void {
+export function openDevicesSheet(focusDevice: string | null = null): void {
   if (!isOwner.value) return;
+  devicesFocus.value = focusDevice;
   mcpSheetOpen.value = false;
   runOnSheetOpen.value = false;
   devicesSheetOpen.value = true;
@@ -1256,6 +1487,7 @@ function discardIfEmpty(id: string): void {
   if (!empty) return;
   createdHere.delete(id);
   composerContent.delete(id);
+  drafts.clear(id);
   pendingDeletes.add(id);
   sessions.value = sessions.value.filter((s) => s.id !== id);
   rpc
@@ -1357,7 +1589,8 @@ export async function setSkillEnabled(skillId: string, enabled: boolean): Promis
 /** Files and folders in the open session's working folder, for `@` mentions. */
 export async function searchSessionFiles(query: string): Promise<FileSearchHit[]> {
   const session = activeSession.value;
-  if (!session?.cwd) return [];
+  // No folder yet (a new session's default is made at the first message), or home: nothing to search.
+  if (!session || !sessionFolder(session.cwd)) return [];
   try {
     const res = await rpc.call<FileSearchResult>("files.search", { sessionId: session.id, query, limit: 12 });
     return res?.files ?? [];

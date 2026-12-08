@@ -1,4 +1,4 @@
-import type { Mention, UserMessage } from "@teacode/protocol";
+import { mentionedDevices, type Mention, type UserMessage } from "@teacode/protocol";
 import type { SessionLogEntry } from "./session-store.ts";
 
 type UserEntry = Extract<SessionLogEntry, { type: "user" }>;
@@ -68,6 +68,7 @@ export function unreadMessages(entries: SessionLogEntry[], scope: UnreadScope = 
 
 export function toUserMessage(m: ResolvedUserMessage): UserMessage {
   const e = m.entry;
+  const devices = mentionedDevices(m.text);
   return {
     id: e.id,
     text: m.text,
@@ -81,6 +82,7 @@ export function toUserMessage(m: ResolvedUserMessage): UserMessage {
     readAt: m.readAt,
     steered: e.steered,
     noFollowUp: m.noFollowUp || undefined,
+    ...(devices.length > 0 ? { devices } : {}),
   };
 }
 

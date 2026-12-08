@@ -33,8 +33,9 @@ import type {
   UsageLimit,
   UserMessage,
 } from "@teacode/protocol";
-import { instanceLabel, parseModelHandle, pillLabel, scanAgentHandles } from "@teacode/protocol";
-import { SessionStore, type SessionLogEntry, type UnreadPayload } from "../storage/session-store.ts";
+import { instanceLabel, mentionedDevices, parseModelHandle, pillLabel, scanAgentHandles } from "@teacode/protocol";
+import { SessionStore, type SessionLogEntry, type SessionMeta, type UnreadPayload } from "../storage/session-store.ts";
+import { createLazyFolder, removeEmptyFolder } from "../storage/session-folder.ts";
 import {
   activitySince,
   resolveUserMessages,
@@ -73,6 +74,7 @@ import {
   browserHelpNote,
   browserUserNavigatedNote,
   delegateHelpNote,
+  deviceMentionNote,
   formatNote,
   handoverNote,
   interruptedStepLine,
@@ -110,6 +112,8 @@ import { ownerAuthor } from "../auth/principal.ts";
 import { SwitchTickets } from "./switch-tickets.ts";
 import { PromptSuggestions } from "./prompt-suggestions.ts";
 import { expandModelHandles, sessionTitleFrom } from "./model-handles.ts";
+import { deviceNoteBody, type DeviceDirectory } from "../mesh/device-notes.ts";
+import { devicesInContext } from "../context/active-context.ts";
 import { getProviderSpec } from "../providers/catalog.ts";
 import { AskService, askReadyNote, claudeAnswers } from "./asks.ts";
 import { parseAskQuestions, type AskInfo } from "@teacode/protocol";
@@ -281,6 +285,7 @@ export class SessionEngine {
   readonly promptSuggestions: PromptSuggestions;
   /** Whether a message's author may still drive the session (owner, or a chat/drive guest of it). */
   private authorCanChat: (author: Author, sessionId: string) => boolean = (author) => author.kind === "owner";
+  private deviceDirectory: DeviceDirectory | null = null;
   /** A `tc switch` waiting for the current turn to end, by session. */
   private readonly pendingHandovers = new Map<
     string,
@@ -386,6 +391,45 @@ export class SessionEngine {
   onEvent(listener: EventListener): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  /** What device mentions are told about (the mesh's view; set by the server). */
+  setDeviceDirectory(dir: DeviceDirectory | null): void {
+    this.deviceDirectory = dir;
+  }
+
+  /** A device's pill label: this device's or a peer's name, else its id. */
+  deviceLabelOf(deviceId: string): string {
+    const dir = this.deviceDirectory;
+    if (!dir) return deviceId;
+    const self = dir.self();
+    if (self.deviceId === deviceId) return self.name;
+    return dir.peers().find((p) => p.deviceId === deviceId)?.name || deviceId;
+  }
+
+  /**
+   * The note for devices a message names that the agent's context window
+   * hasn't heard of yet (see devicesInContext); null when there are none.
+   * Built from this daemon's view, which is the agent's: a peer session's
+   * message is composed on the peer.
+   */
+  private async deviceNoteFor(
+    sessionId: string,
+    subagentId: string | undefined,
+    devices: readonly { deviceId: string; label: string }[],
+  ): Promise<string | null> {
+    if (devices.length === 0) return null;
+    const known = devicesInContext(await this.store.readLog(sessionId, subagentId));
+    const fresh = devices.filter((d) => !known.has(d.deviceId));
+    if (fresh.length === 0) return null;
+    const dir: DeviceDirectory = this.deviceDirectory ?? {
+      self: () => ({ deviceId: "", name: "", os: process.platform }),
+      peers: () => [],
+      modelCount: () => 0,
+      mcpServers: () => [],
+    };
+    const body = deviceNoteBody(dir, fresh, Date.now());
+    return body ? deviceMentionNote(body) : null;
   }
 
   /** The server's check of a message author's current access (tickets act with it). */
@@ -1251,8 +1295,12 @@ export class SessionEngine {
     this.armScheduler();
     this.stopSession(id);
     await this.watcher.unwatchSession(id);
+    const autoCwd = (await this.store.loadMeta(id))?.autoCwd;
     await this.store.deleteSession(id);
+    // The folder made for the session goes too, but only when nothing was put in it.
+    if (autoCwd) await removeEmptyFolder(autoCwd);
     this.asks.drop(id);
+    this.emit({ type: "session.deleted", sessionId: id });
   }
 
   async resumeSession(id: string): Promise<SessionDetail | null> {
@@ -1493,9 +1541,46 @@ export class SessionEngine {
   async setSessionCwd(sessionId: string, cwd: string | null): Promise<SessionSummary> {
     const meta = await this.store.loadMeta(sessionId);
     if (!meta) throw new Error(`Session ${sessionId} not found`);
-    const trimmed = cwd?.trim();
-    meta.cwd = trimmed ? trimmed : undefined;
+    // No folder means the home folder, written `~` so it stays apart from a session that has
+    // not got its default folder yet.
+    meta.cwd = cwd?.trim() || "~";
+    meta.cwdPending = false;
     await this.store.saveMeta(meta);
+    const summary = this.enrichSummary(this.store.toSummary(meta, 0, 0));
+    this.emit({ type: "session.updated", session: summary });
+    return summary;
+  }
+
+  /**
+   * A new session's default folder, made now: `<sessionsRoot>/<date>-<words of the
+   * first message>-<id>` (just `<id>` without words), set as the session's cwd. No-op
+   * for a session that has a folder, or didn't start out lazy. Returns the meta.
+   */
+  async ensureSessionFolder(sessionId: string, firstMessage = ""): Promise<SessionMeta> {
+    const meta = await this.store.loadMeta(sessionId);
+    if (!meta) throw new Error(`Session ${sessionId} not found`);
+    if (!meta.cwdPending) return meta;
+    const made = await createLazyFolder(this.store.sessionsRoot(), sessionId, firstMessage);
+    meta.cwd = made.path;
+    meta.cwdPending = false;
+    // Only a folder we made is ours to take away again.
+    if (made.created) meta.autoCwd = made.path;
+    await this.store.saveMeta(meta);
+    this.emit({ type: "session.updated", session: this.enrichSummary(this.store.toSummary(meta, 0, 0), this.isBusy(sessionId)) });
+    return meta;
+  }
+
+  /**
+   * A user-set name: kept against automatic titling. Blank resets to
+   * automatic (from the first message, or "New Session" while there is none).
+   */
+  async renameSession(sessionId: string, title: string): Promise<SessionSummary> {
+    const meta = await this.store.renameSession(sessionId, title, async () => {
+      const first = (await this.store.readLog(sessionId)).find((e) => e.type === "user" && e.sender !== "parent");
+      const text = first && first.type === "user" ? first.text : "";
+      return (text.trim() && sessionTitleFrom(text, (p, id) => this.registry.findModel(p, id), undefined, (id) => this.deviceLabelOf(id))) || "New Session";
+    });
+    if (!meta) throw new Error(`Session ${sessionId} not found`);
     const summary = this.enrichSummary(this.store.toSummary(meta, 0, 0));
     this.emit({ type: "session.updated", session: summary });
     return summary;
@@ -2268,6 +2353,9 @@ export class SessionEngine {
       savedAttachments.push(await this.store.saveMediaAttachment(sessionId, att, subagentId));
     }
     const attachments = savedAttachments.length > 0 ? savedAttachments : undefined;
+    // The devices it names, as mention metadata (see devicesInContext for their notes).
+    const named = mentionedDevices(opts.text);
+    const devices = named.length > 0 ? named : undefined;
 
     if (mode === "unread") {
       const mentions = this.mergeMentions(withFilePaths(opts.text, files ?? []), opts.mentions ?? []);
@@ -2289,6 +2377,7 @@ export class SessionEngine {
           ...(flags.noFollowUp ? { noFollowUp: true } : { steered: true }),
           delivery: "unread",
           pending: Object.keys(pending).length > 0 ? pending : undefined,
+          devices,
         },
         subagentId,
       );
@@ -2308,6 +2397,7 @@ export class SessionEngine {
           author,
           delivery: "unread",
           ...(flags.noFollowUp ? { noFollowUp: true } : { steered: true }),
+          ...(devices ? { devices } : {}),
         },
       });
       return { entry, runOpts: null };
@@ -2340,6 +2430,7 @@ export class SessionEngine {
         injectedMacros: composed.injectedMacros,
         sender: flags.sender ?? "user",
         author,
+        devices,
       },
       subagentId,
     );
@@ -2356,6 +2447,7 @@ export class SessionEngine {
         timestamp: entry.timestamp,
         sender: flags.sender ?? "user",
         author,
+        ...(devices ? { devices } : {}),
       },
     });
     if (!subagentId) {
@@ -2400,8 +2492,20 @@ export class SessionEngine {
     notes: string[];
     runOpts: AgentLoopOptions;
   }> {
-    const meta = await this.store.loadMeta(sessionId);
+    let meta = await this.store.loadMeta(sessionId);
     if (!meta) throw new Error(`Session ${sessionId} not found`);
+    // The first message of a session without a folder makes its default one, before
+    // anything (shells, tools, vendor agents, file paths) looks at the cwd. A client that
+    // sends the folder itself keeps it; one that sends none (or a blank, as clients did when
+    // "no folder" meant home) leaves it to the default.
+    if (meta.cwdPending) {
+      if (msg.cwd?.trim()) {
+        meta.cwdPending = false;
+      } else {
+        meta = await this.ensureSessionFolder(sessionId, msg.text);
+        msg = { ...msg, cwd: undefined };
+      }
+    }
     // `@model:"provider/id"` handles route like `@Alias` (with the exact model
     // as an explicit mention) and read as `@<label>` (see model-handles.ts).
     const rawText = msg.text;
@@ -2411,8 +2515,11 @@ export class SessionEngine {
       msg.text,
       (p, id) => this.registry.findModel(p, id),
       (id) => instanceLabel(subMetas, id),
+      (id) => this.deviceLabelOf(id),
     );
-    const fileCwd = msg.cwd !== undefined ? (msg.cwd ?? undefined) : meta.cwd;
+    // Devices named for the first time in this context window: a note on what each is.
+    const deviceNote = await this.deviceNoteFor(sessionId, subagentId, handles.devices);
+    const fileCwd = msg.cwd?.trim() || meta.cwd;
     const handleAgentText = handles.any
       ? withFilePaths(msg.asNote ? handles.labelText : handles.agentText, msg.files ?? [], fileCwd)
       : null;
@@ -2477,6 +2584,7 @@ export class SessionEngine {
             subagentId,
           });
       if (subNote) agentText = agentText ? `${agentText}\n\n${subNote}` : subNote;
+      if (deviceNote) agentText = agentText ? `${agentText}\n\n${deviceNote}` : deviceNote;
       const macroApplied = await this.applyMacros(
         sessionId,
         msg.text,
@@ -2508,12 +2616,11 @@ export class SessionEngine {
       };
     }
 
-    if (msg.cwd !== undefined) {
-      const trimmed = msg.cwd?.trim();
-      meta.cwd = trimmed ? trimmed : undefined;
-    }
-    if (meta.title === "New Session" && msg.text.trim().length > 0) {
-      meta.title = sessionTitleFrom(rawText, (p, id) => this.registry.findModel(p, id));
+    // A folder sent along sets it. Null or blank leaves it as it is: unsetting the folder is
+    // `session.setCwd` (to `~`), and an older client sends null for a session that has one.
+    if (msg.cwd?.trim()) meta.cwd = msg.cwd.trim();
+    if (meta.title === "New Session" && !meta.userTitle && msg.text.trim().length > 0) {
+      meta.title = sessionTitleFrom(rawText, (p, id) => this.registry.findModel(p, id), undefined, (id) => this.deviceLabelOf(id));
     }
 
     // Merge explicit mentions + any `@Word` mentions in the text. Only the
@@ -2602,6 +2709,7 @@ export class SessionEngine {
       });
       if (switchNote) agentText = agentText ? `${agentText}\n\n${switchNote}` : switchNote;
     }
+    if (deviceNote) agentText = agentText ? `${agentText}\n\n${deviceNote}` : deviceNote;
     const macroApplied = await this.applyMacros(
       sessionId,
       msg.text,

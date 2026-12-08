@@ -268,6 +268,11 @@ export function mentionNote(models: MentionedModel[], instances: MentionedInstan
   return formatFlushNote(lines.join("\n"));
 }
 
+/** The note about devices a message names for the first time in the context window (see mesh/device-notes.ts). */
+export function deviceMentionNote(body: string): string {
+  return formatFlushNote(body);
+}
+
 /** What a model asked to answer as well (`tc switch --background`) reads. */
 export function secondAnswerNote(opts: { from: string; text: string }): string {
   const quoted = opts.text

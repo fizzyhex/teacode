@@ -69,9 +69,26 @@ export function applyDaemonEvent(state: SessionViewPatch, event: DaemonEvent): S
       const sessions = upsertSessionSummary(state.sessions, event.session);
       const session =
         state.session && state.session.id === event.session.id
-          ? { ...state.session, ...event.session }
+          ? // `pendingCwd` and `cwdAuto` leave the summary when they stop applying: a spread alone would keep the old ones.
+            { ...state.session, ...event.session, pendingCwd: event.session.pendingCwd, cwdAuto: event.session.cwdAuto }
           : state.session;
       return { ...state, sessions, session };
+    }
+
+    case "session.deleted": {
+      const id = event.sessionId;
+      const strip = <T,>(rec: Record<string, T>): Record<string, T> => {
+        const out: Record<string, T> = {};
+        for (const [k, v] of Object.entries(rec)) if (k !== id && !k.startsWith(`${id}:`)) out[k] = v;
+        return out;
+      };
+      return {
+        ...state,
+        sessions: state.sessions.filter((s) => s.id !== id),
+        session: state.session?.id === id ? null : state.session,
+        permissions: state.permissions.filter((p) => p.sessionId !== id),
+        thinkingByKey: strip(state.thinkingByKey),
+      };
     }
 
     case "user.message": {

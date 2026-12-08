@@ -3,20 +3,38 @@
 
 import { displayPath, fileBaseName } from "@teacode/protocol/file-links";
 import { opensInViewer, parseLineRange } from "@teacode/protocol/file-viewer";
-import { render, type ComponentChild } from "preact";
+import { render, type ComponentChild, type RefObject } from "preact";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { parseColor, templateDefaultText, tokenizeUserText, cssColor, type UserPart } from "../lib/chips.ts";
 import { modelForMention, reasoningLabel } from "../lib/composer.ts";
-import { highlightAliases, modelTitle, splitPills, type ModelHandle, type PillPart } from "../lib/pills.ts";
+import { formatModelHandle } from "@teacode/protocol/mentions";
+import { highlightAliases, instancePill, modelTitle, splitPills, type ModelHandle, type PillPart } from "../lib/pills.ts";
 import { openModelProfile } from "../state/composer.ts";
 import { fetchSessionFile, fileUnavailableCopy, probeSessionFile, type FileUnavailable } from "../lib/files.ts";
-import { bindLongPress } from "../lib/long-press.ts";
-import { isImagePath, renderMarkdown } from "../lib/markdown.ts";
+import { isImagePath, isPlainUserMarkdown, renderMarkdown, renderUserMarkdown } from "../lib/markdown.ts";
+import { isSlotChar, planUserMarkdown, slotIndex, type UserSlot } from "../lib/user-md.ts";
+import { fileChipMenu, imageMenu, pillMenu, textMenu, userMessageMenu, type LinkHit } from "../lib/context-menus.ts";
 import { openFileView } from "../lib/viewer.ts";
 import type { ChatSection, FileRef, FilesStatResult, UserMessage } from "../lib/protocol.ts";
-import { activeSession, activeSubagentId, canChat, canDrive, isOwner, macros, models, rpc, sendChatMessage, showToast, storedAuth } from "../state/store.ts";
-import { useDismiss } from "./useDismiss.ts";
-import { Icon, type IconName } from "./Icon.tsx";
+import {
+  activeSession,
+  activeSubagentId,
+  canChat,
+  canDrive,
+  isOwner,
+  macros,
+  models,
+  openDevicesSheet,
+  peers,
+  rpc,
+  sendChatMessage,
+  showToast,
+  storedAuth,
+  thisDevice,
+} from "../state/store.ts";
+import { deviceMenuFacts, deviceTip } from "../lib/devices.ts";
+import { hasTextSelection, useContextMenu, type MenuRequest } from "./ContextMenu.tsx";
+import { Icon, osIconName, type IconName } from "./Icon.tsx";
 import { MermaidBlock, upgradeCodeBlocks } from "./RichCode.tsx";
 
 // ---------------------------------------------------------------------------
@@ -259,20 +277,6 @@ function hydratePathChips(root: HTMLElement, sessionId: string, live: () => bool
   });
 }
 
-/**
- * A file chip's menu: open it in a new tab (the viewer for code and text,
- * a browser tab for pictures and the like), open it in the device's own app,
- * copy its full path. (No "reveal": the folder is on another computer.)
- */
-interface ChipMenu {
-  x: number;
-  y: number;
-  path: string;
-  full: string;
-  openable: boolean;
-  chip: HTMLElement;
-}
-
 /** The lines a chip points at (`data-tc-lines="12-40"`), if any. */
 function chipLines(chip: HTMLElement): [number, number] | null {
   return chip.dataset.tcLines ? parseLineRange(chip.dataset.tcLines) : null;
@@ -311,6 +315,23 @@ const ACTION_SELECTOR ="[data-tc-file],[data-tc-copy],[data-tc-reply],[data-tc-p
 
 export function MarkdownBody({ sessionId, section }: { sessionId: string; section: ChatSection }) {
   const html = useMemo(() => renderMarkdown(section.content), [section.content]);
+  return <MarkdownView sessionId={sessionId} html={html} slot={`${sessionId}/${section.id}`} section={section} />;
+}
+
+interface MarkdownViewProps {
+  sessionId: string;
+  html: string;
+  /** Names the body for its diagrams' zoom, which outlives re-draws. */
+  slot: string;
+  /** The reply this is, for ticking its task boxes; absent for a sent message (its boxes are read-only). */
+  section?: ChatSection;
+  /** Mentions of a sent message, drawn where their placeholder characters sit in `html` (lib/user-md.ts). */
+  slots?: UserSlot[];
+  renderSlot?: (slot: UserSlot, key: number) => ComponentChild;
+  class?: string;
+}
+
+function MarkdownView({ sessionId, html, slot, section, slots, renderSlot, class: extra }: MarkdownViewProps) {
   const ref = useRef<HTMLDivElement>(null);
 
   // Fill in what markdown.ts leaves as placeholders: icons, pictures, swatch colours.
@@ -324,6 +345,35 @@ export function MarkdownBody({ sessionId, section }: { sessionId: string; sectio
     };
     for (const el of root.querySelectorAll<HTMLElement>(".md-ico[data-ico]")) {
       mount(el, <Icon name={el.dataset.ico as IconName} class="icon-xs" />);
+    }
+    if (slots && renderSlot) {
+      // A mention's placeholder character becomes its chip; in code (an indented block) it is its words again.
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      const hits: Text[] = [];
+      for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+        if (/[-]/.test(n.nodeValue ?? "")) hits.push(n as Text);
+      }
+      for (const node of hits) {
+        const inCode = node.parentElement?.closest("pre, code") != null;
+        const frag = document.createDocumentFragment();
+        for (const piece of (node.nodeValue ?? "").split(/([-])/)) {
+          if (!piece) continue;
+          const found = piece.length === 1 && isSlotChar(piece) ? slots[slotIndex(piece)] : undefined;
+          if (!found) frag.append(piece);
+          else if (inCode) frag.append(found.raw);
+          else {
+            const el = document.createElement("span");
+            el.className = "tc-slot";
+            el.dataset.tcSlot = String(slotIndex(piece));
+            frag.append(el);
+          }
+        }
+        node.replaceWith(frag);
+      }
+      for (const el of root.querySelectorAll<HTMLElement>("[data-tc-slot]")) {
+        const found = slots[Number(el.dataset.tcSlot)];
+        if (found) mount(el, renderSlot(found, Number(el.dataset.tcSlot)));
+      }
     }
     for (const el of root.querySelectorAll<HTMLElement>("[data-tc-img]")) {
       const path = el.dataset.tcImg!;
@@ -363,8 +413,10 @@ export function MarkdownBody({ sessionId, section }: { sessionId: string; sectio
     for (const el of root.querySelectorAll<HTMLElement>("[data-tc-svg]")) {
       mount(el, <InlineSvg code={el.dataset.tcSvg!} />);
     }
+    let diagram = 0;
     for (const el of root.querySelectorAll<HTMLElement>("[data-tc-mermaid]")) {
-      mount(el, <MermaidBlock code={el.dataset.tcMermaid!} />);
+      // Its zoom is kept by where it sits in the reply, so streaming (which re-draws the body) leaves it be.
+      mount(el, <MermaidBlock code={el.dataset.tcMermaid!} slot={`${slot}/${diagram++}`} />);
     }
     upgradeCodeBlocks(root, () => live);
     for (const el of root.querySelectorAll<HTMLElement>("[data-tc-color]")) {
@@ -376,7 +428,7 @@ export function MarkdownBody({ sessionId, section }: { sessionId: string; sectio
       live = false;
       for (const el of mounted) render(null, el);
     };
-  }, [html, sessionId]);
+  }, [html, sessionId, slots]);
 
   const onClick = (e: MouseEvent) => {
     const el = (e.target as Element | null)?.closest<HTMLElement>(ACTION_SELECTOR);
@@ -408,12 +460,13 @@ export function MarkdownBody({ sessionId, section }: { sessionId: string; sectio
     } else if (d.tcTab !== undefined) {
       void copyText(d.tcTab, "Tab id copied. Tabs open on the desktop.");
     } else if (d.tcTask !== undefined) {
-      if (!canDrive.value) return;
+      if (!section || !canDrive.value) return;
+      const { path: sectionPath } = section;
       const checked = el.getAttribute("aria-checked") !== "true";
       el.setAttribute("aria-checked", String(checked));
       el.toggleAttribute("data-checked", checked);
       void rpc
-        .call("section.toggleCheckbox", { sessionId, sectionPath: section.path, line: Number(d.tcTask), checked })
+        .call("section.toggleCheckbox", { sessionId, sectionPath, line: Number(d.tcTask), checked })
         .catch(() => {
           el.setAttribute("aria-checked", String(!checked));
           el.toggleAttribute("data-checked", !checked);
@@ -422,95 +475,147 @@ export function MarkdownBody({ sessionId, section }: { sessionId: string; sectio
     }
   };
 
-  const [menu, setMenu] = useState<ChipMenu | null>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
-  useDismiss(menuRef, menu !== null, () => setMenu(null));
-  const openChipMenu = (chip: HTMLElement, clientX: number, clientY: number) => {
-    const d = chip.dataset;
-    // Placed in the reply's own box (a transformed ancestor would throw off `position: fixed`).
-    const box = wrapRef.current!.getBoundingClientRect();
-    const x = Math.max(0, Math.min(clientX - box.left, box.width - 208));
-    const y = Math.max(0, clientY - box.top + 4);
-    setMenu({ x, y, path: d.tcFile!, full: d.full ?? d.tcFile!, openable: d.dir === undefined && !d.unavailable, chip });
-  };
-  const onContextMenu = (e: MouseEvent) => {
-    const chip = (e.target as Element | null)?.closest<HTMLElement>("[data-tc-file]");
-    if (!chip || !ref.current?.contains(chip)) return;
-    e.preventDefault();
-    openChipMenu(chip, e.clientX, e.clientY);
-  };
-  const wrapRef = useRef<HTMLDivElement>(null);
-  // iOS never sends contextmenu for a long-press: the chip menu gets its own.
-  const openMenuRef = useRef(openChipMenu);
-  openMenuRef.current = openChipMenu;
-  useEffect(() => {
+  // The desktop's right-click menus: on a chip, a picture, a code block, a
+  // link, or the reply itself. A held finger opens them anywhere in a reply.
+  const resolveMenu = (origin: Element): MenuRequest | null => {
     const root = ref.current;
-    if (!root) return;
-    return bindLongPress(root, "[data-tc-file]", (chip, x, y) => openMenuRef.current(chip, x, y));
-  }, []);
-  const viewable = menu !== null && menu.openable && opensInViewer(menu.path);
+    if (!root) return null;
+    const inside = <T extends HTMLElement>(sel: string) => {
+      const el = origin.closest<T>(sel);
+      return el && root.contains(el) ? el : null;
+    };
+    const hasSelection = hasTextSelection();
+    const chip = inside("[data-tc-file]");
+    if (chip) return fileChipRequest(sessionId, chip, hasSelection);
+    const pic = inside("[data-tc-img]");
+    if (pic?.querySelector("img")) {
+      const path = pic.dataset.tcImg!;
+      return {
+        label: "Image",
+        title: fileBaseName(path),
+        sessionId,
+        target: pic,
+        // An SVG opened as a page would run its script on the app's origin.
+        entries: imageMenu({ path, canView: !/\.svg$/i.test(path) }),
+      };
+    }
+    const pill = inside("[data-pill]");
+    const slot = pill ? slots?.[Number(pill.dataset.pill)] : undefined;
+    if (pill && slot?.kind === "pill") {
+      const req = pillRequest(sessionId, slot, pill, subagentsOf(sessionId));
+      if (req) return req;
+    }
+    const canQuote = canChat.value;
+    const code = inside(".md-code");
+    if (code) {
+      const pre = code.querySelector("pre");
+      return {
+        label: "Code",
+        sessionId,
+        selectRoot: pre ?? code,
+        entries: textMenu({ hasSelection, canQuote, copyWhat: "code", copyText: pre?.textContent ?? code.dataset.tcMermaid ?? "" }),
+      };
+    }
+    // A sent message's own menu (copy the raw text, send now, edit) is the bubble's: see useUserMessageMenu.
+    if (!section) return null;
+    return {
+      label: "Reply",
+      sessionId,
+      selectRoot: root,
+      target: root,
+      entries: textMenu({
+        hasSelection,
+        canQuote,
+        copyWhat: "section",
+        copyText: section.content,
+        link: linkAt(origin, root),
+        section: { path: section.path, displayPath: section.displayPath },
+      }),
+    };
+  };
+  // In a sent message a hold on plain text is the bubble's (it would otherwise be claimed here and open nothing).
+  useContextMenu(ref, resolveMenu, { longPress: section ? ".md-body" : "[data-tc-file],[data-tc-img],.md-code,[data-pill]" });
 
   return (
-    <div ref={wrapRef} class="md-body-wrap">
+    <div class={slots ? "md-body-wrap md-body-user" : "md-body-wrap"}>
       <div
         ref={ref}
-        class={canDrive.value ? "md-body" : "md-body md-readonly"}
+        class={`md-body${section && canDrive.value ? "" : " md-readonly"}${extra ? ` ${extra}` : ""}`}
         onClick={onClick}
-        onContextMenu={onContextMenu}
         dangerouslySetInnerHTML={{ __html: html }}
       />
-      {menu && (
-        <div ref={menuRef} class="popover path-menu" role="menu" aria-label="File" style={{ left: `${menu.x}px`, top: `${menu.y}px` }}>
-          {menu.openable && (
-            <button
-              type="button"
-              class="menu-item"
-              role="menuitem"
-              onClick={() => {
-                setMenu(null);
-                if (viewable) viewChip(sessionId, menu.chip);
-                else void openFileInNewTab(sessionId, menu.path);
-              }}
-            >
-              <Icon name="file" class="icon-sm" />
-              <span>Open in new tab</span>
-            </button>
-          )}
-          {viewable && (
-            <button
-              type="button"
-              class="menu-item"
-              role="menuitem"
-              onClick={() => {
-                setMenu(null);
-                void openSessionFile(sessionId, menu.path, menu.chip);
-              }}
-            >
-              <Icon name="download-simple" class="icon-sm" />
-              <span>Open in default app</span>
-            </button>
-          )}
-          <button
-            type="button"
-            class="menu-item"
-            role="menuitem"
-            onClick={() => {
-              setMenu(null);
-              void copyText(menu.full, "Path copied.");
-            }}
-          >
-            <Icon name="copy" class="icon-sm" />
-            <span>Copy path</span>
-          </button>
-        </div>
-      )}
     </div>
   );
+}
+
+/** The link or chip under the pointer in a reply, with the actions the desktop gives it. */
+export function linkAt(origin: Element, root: HTMLElement): LinkHit | null {
+  const el = origin.closest<HTMLElement>("a[href],[data-tc-reply],[data-tc-prompt],[data-tc-script],[data-tc-tab],[data-tc-color]");
+  if (!el || !root.contains(el)) return null;
+  const d = el.dataset;
+  if (d.tcReply !== undefined) return { kind: "reply", text: d.tcReply, canSend: canChat.value };
+  if (d.tcPrompt !== undefined) return { kind: "prompt", text: templateDefaultText(d.tcPrompt) };
+  if (d.tcScript !== undefined) return { kind: "script", path: d.tcScript };
+  if (d.tcTab !== undefined) return { kind: "tab", id: d.tcTab };
+  if (d.tcColor !== undefined) return { kind: "color", raw: d.tcColor };
+  const href = el.getAttribute("href");
+  return href && /^(?:https?:|mailto:)/i.test(href) ? { kind: "url", url: href } : null;
+}
+
+/**
+ * A file chip's menu (a reply's path chip or a sent message's file): open it
+ * in a new tab (the viewer for code and text, a browser tab for pictures and
+ * the like), in the device's own app, or copy its full path. No "reveal":
+ * the folder is on another computer.
+ */
+export function fileChipRequest(sessionId: string, chip: HTMLElement, hasSelection: boolean): MenuRequest {
+  const d = chip.dataset;
+  const path = d.tcFile!;
+  const openable = d.dir === undefined && !d.unavailable;
+  const viewable = openable && opensInViewer(path);
+  return {
+    label: "File",
+    title: d.full ?? path,
+    sessionId,
+    target: chip,
+    entries: fileChipMenu({ path, full: d.full ?? path, openable, viewable, hasSelection }),
+    handle: (a) => {
+      if (a.type === "openFileTab") {
+        if (viewable) viewChip(sessionId, chip);
+        else void openFileInNewTab(sessionId, path);
+        return true;
+      }
+      if (a.type === "openFileApp") {
+        void openSessionFile(sessionId, path, chip);
+        return true;
+      }
+      return false;
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------
 // Sent messages
 // ---------------------------------------------------------------------------
+
+/** A model or subagent pill's menu (desktop: "Show model" / "Copy handle"); null when it names nothing. */
+function pillRequest(
+  sessionId: string,
+  part: Extract<PillPart, { kind: "pill" }>,
+  pill: HTMLElement,
+  subagents: ReturnType<typeof subagentsOf>,
+): MenuRequest | null {
+  if (part.deviceId) {
+    const facts = deviceMenuFacts(thisDevice.value, isOwner.value ? peers.value : [], part.deviceId);
+    return { label: "Device", title: facts.name, sessionId, target: pill, entries: pillMenu({ kind: "device", ...facts }) };
+  }
+  const link: LinkHit | null = part.instance
+    ? { kind: "instance", subagentId: part.instance, text: instancePill(subagents ?? [], part.instance).handle }
+    : part.handle
+      ? { kind: "model", handle: part.handle, text: formatModelHandle(part.handle) }
+      : null;
+  return link ? { label: "Model", title: part.label, sessionId, target: pill, entries: pillMenu(link) } : null;
+}
 
 /** A file named in a sent message: tap opens it (or copies its path if it isn't available). */
 export function FileChip({ sessionId, file, suffix }: { sessionId: string; file: FileRef; suffix?: string }) {
@@ -530,6 +635,9 @@ export function FileChip({ sessionId, file, suffix }: { sessionId: string; file:
       type="button"
       class={unavailable ? "tc-chip tc-chip-file is-unavailable" : "tc-chip tc-chip-file"}
       data-unavailable={unavailable ?? undefined}
+      // As a reply's chips have them, for the shared file menu (fileChipRequest).
+      data-tc-file={file.path}
+      data-tc-lines={suffix || undefined}
       title={unavailable ? fileUnavailableCopy(unavailable).label : file.path}
       aria-label={unavailable ? `${label}: ${fileUnavailableCopy(unavailable).label}` : undefined}
       onClick={(e) => {
@@ -553,22 +661,17 @@ export function FileChip({ sessionId, file, suffix }: { sessionId: string; file:
   );
 }
 
-export function UserText({ sessionId, message }: { sessionId: string; message: UserMessage }) {
+type PartRenderer = (p: UserPart | Extract<PillPart, { kind: "pill" }> | UserSlot, key: number) => ComponentChild;
+
+function subagentsOf(sessionId: string) {
+  return activeSession.value?.id === sessionId ? activeSession.value.subagents : undefined;
+}
+
+/** How each chip of a sent message looks and what it does (the same in a plain message and a markdown one). */
+function useUserPartRenderer(sessionId: string, message: UserMessage): PartRenderer {
   const all = models.value;
   const macroList = macros.value;
-  const subagents = activeSession.value?.id === sessionId ? activeSession.value.subagents : undefined;
-  // Model and instance handles become pills; the plain runs between them get the usual chips.
-  const parts = useMemo(() => {
-    const opts = {
-      aliases: highlightAliases(all),
-      files: message.files ?? [],
-      macroNames: macroList.flatMap((m) => [m.name, ...m.aliases]),
-      mediaNames: (message.attachments ?? []).map((a) => a.name),
-    };
-    return splitPills(message.text, all, subagents).flatMap((seg): Array<UserPart | Extract<PillPart, { kind: "pill" }>> =>
-      seg.kind === "pill" ? [seg] : tokenizeUserText(seg.text, opts),
-    );
-  }, [message.text, message.files, message.attachments, all, macroList, subagents]);
+  const subagents = subagentsOf(sessionId);
 
   const agentTitle = (alias: string): string | undefined => {
     const mention = message.mentions?.find((m) => m.agent.toLowerCase() === alias.toLowerCase());
@@ -587,75 +690,202 @@ export function UserText({ sessionId, message }: { sessionId: string; message: U
     macroList.find((m) => m.name.toLowerCase() === name.toLowerCase() || m.aliases.some((a) => a.toLowerCase() === name.toLowerCase()))
       ?.description;
 
-  return (
-    <p class="msg-user-text">
-      {parts.map((p, i) => {
-        switch (p.kind) {
-          case "text":
-            return p.text;
-          case "pill":
-            if (p.instance) {
-              // `@Subagent #1`: opens that subagent's tab.
-              const sub = subagents?.find((s) => s.id === p.instance);
-              return (
-                <button
-                  key={i}
-                  type="button"
-                  class="tc-chip tc-chip-model"
-                  title={sub?.title || undefined}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (sub) activeSubagentId.value = sub.id;
-                  }}
-                >
-                  {p.label}
-                </button>
-              );
-            }
-            return (
-              <button
-                key={i}
-                type="button"
-                class="tc-chip tc-chip-model"
-                title={pillTitle(p.handle)}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  if (p.handle) openModelProfile(p.handle, e.currentTarget);
-                }}
-              >
-                {p.label}
-                {p.device && <span class="tc-chip-dev">{`· ${p.device}`}</span>}
-              </button>
-            );
-          case "color":
-            return (
-              <span key={i} class="tc-color">
-                <span class="md-swatch" style={{ backgroundColor: cssColor(p.color) }} aria-hidden="true" />
-                {p.text}
-              </span>
-            );
-          case "file":
-            return <FileChip key={i} sessionId={sessionId} file={p.file} suffix={p.suffix} />;
-          case "agent":
-            return (
-              <span key={i} class="tc-chip tc-chip-agent" title={agentTitle(p.alias)}>
-                {p.text}
-              </span>
-            );
-          case "macro":
-            return (
-              <span key={i} class="tc-chip tc-chip-macro" title={macroTitle(p.name)}>
-                {p.text}
-              </span>
-            );
-          case "media":
-            return (
-              <span key={i} class="tc-chip tc-chip-media">
-                {p.text}
-              </span>
-            );
+  return (p, i) => {
+    switch (p.kind) {
+      case "text":
+        return p.text;
+      case "pill":
+        if (p.deviceId) {
+          // `@coi-sim`: a device; opens Devices on it.
+          const id = p.deviceId;
+          const self = thisDevice.value;
+          const peerList = isOwner.value ? peers.value : [];
+          const os = self?.id === id ? self.os : peerList.find((x) => x.deviceId === id)?.os;
+          return (
+            <button
+              key={i}
+              type="button"
+              class="tc-chip tc-chip-device"
+              data-pill={i}
+              title={deviceTip(self, peerList, id)}
+              onClick={(e) => {
+                e.stopPropagation();
+                openDevicesSheet(id);
+              }}
+            >
+              <Icon name={osIconName(os)} class="icon-2xs" />
+              {p.label}
+            </button>
+          );
         }
-      })}
+        if (p.instance) {
+          // `@Subagent #1`: opens that subagent's tab.
+          const sub = subagents?.find((s) => s.id === p.instance);
+          return (
+            <button
+              key={i}
+              type="button"
+              class="tc-chip tc-chip-model"
+              data-pill={i}
+              title={sub?.title || undefined}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (sub) activeSubagentId.value = sub.id;
+              }}
+            >
+              {p.label}
+            </button>
+          );
+        }
+        return (
+          <button
+            key={i}
+            type="button"
+            class="tc-chip tc-chip-model"
+            data-pill={i}
+            title={pillTitle(p.handle)}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (p.handle) openModelProfile(p.handle, e.currentTarget);
+            }}
+          >
+            {p.label}
+            {p.device && <span class="tc-chip-dev">{`· ${p.device}`}</span>}
+          </button>
+        );
+      case "color":
+        return (
+          <span key={i} class="tc-color">
+            <span class="md-swatch" style={{ backgroundColor: cssColor(p.color) }} aria-hidden="true" />
+            {p.text}
+          </span>
+        );
+      case "file":
+        return <FileChip key={i} sessionId={sessionId} file={p.file} suffix={p.suffix} />;
+      case "agent":
+        return (
+          <span key={i} class="tc-chip tc-chip-agent" title={agentTitle(p.alias)}>
+            {p.text}
+          </span>
+        );
+      case "macro":
+        return (
+          <span key={i} class="tc-chip tc-chip-macro" title={macroTitle(p.name)}>
+            {p.text}
+          </span>
+        );
+      case "media":
+        return (
+          <span key={i} class="tc-chip tc-chip-media">
+            {p.text}
+          </span>
+        );
+    }
+  };
+}
+
+export function UserText({ sessionId, message }: { sessionId: string; message: UserMessage }) {
+  const all = models.value;
+  const macroList = macros.value;
+  const subagents = subagentsOf(sessionId);
+  const renderPart = useUserPartRenderer(sessionId, message);
+  const ctx = useMemo(
+    () => ({
+      models: all,
+      subagents,
+      aliases: highlightAliases(all),
+      files: message.files ?? [],
+      macroNames: macroList.flatMap((m) => [m.name, ...m.aliases]),
+      mediaNames: (message.attachments ?? []).map((a) => a.name),
+    }),
+    [all, subagents, message.files, message.attachments, macroList],
+  );
+  // Prose with nothing for markdown to draw keeps its plain look; the rest is drawn like a reply.
+  const md = useMemo(() => {
+    const plan = planUserMarkdown(message.text, ctx);
+    return isPlainUserMarkdown(plan.source) ? null : { plan, html: renderUserMarkdown(plan.source) };
+  }, [message.text, ctx]);
+  // Model and instance handles become pills; the plain runs between them get the usual chips.
+  const parts = useMemo(() => {
+    if (md) return [];
+    return splitPills(message.text, all, subagents).flatMap((seg): Array<UserPart | Extract<PillPart, { kind: "pill" }>> =>
+      seg.kind === "pill" ? [seg] : tokenizeUserText(seg.text, ctx),
+    );
+  }, [md, message.text, ctx, all, subagents]);
+
+  // A pill's menu; the rest is the message's (useUserMessageMenu). In markdown the pills sit in MarkdownView's.
+  const textRef = useRef<HTMLParagraphElement>(null);
+  useContextMenu(
+    textRef,
+    (origin) => {
+      const pill = origin.closest<HTMLElement>("[data-pill]");
+      const part = pill ? parts[Number(pill.dataset.pill)] : undefined;
+      return pill && part?.kind === "pill" ? pillRequest(sessionId, part, pill, subagents) : null;
+    },
+    { longPress: "[data-pill]" },
+  );
+
+  if (md) {
+    return (
+      <MarkdownView
+        sessionId={sessionId}
+        html={md.html}
+        slot={`${sessionId}/msg-${message.id}`}
+        slots={md.plan.slots}
+        renderSlot={renderPart}
+        class="md-user"
+      />
+    );
+  }
+  return (
+    <p class="msg-user-text" ref={textRef}>
+      {parts.map(renderPart)}
     </p>
+  );
+}
+
+/**
+ * A sent message's menu (desktop: the same): send now, edit or retract while
+ * it waits to be read, otherwise copy and quote; its file chips get the file
+ * menu. A held finger opens it anywhere on the bubble.
+ */
+export function useUserMessageMenu(
+  ref: RefObject<HTMLElement | null>,
+  sessionId: string,
+  m: { message: UserMessage; plain: string; mine: boolean; canSendNow: boolean; editing: boolean; onEdit: () => void },
+): void {
+  useContextMenu(
+    ref,
+    (origin) => {
+      const root = ref.current;
+      if (!root || m.editing) return null;
+      const hasSelection = hasTextSelection();
+      const chip = origin.closest<HTMLElement>("[data-tc-file]");
+      if (chip && root.contains(chip)) return fileChipRequest(sessionId, chip, hasSelection);
+      const swatch = origin.closest<HTMLElement>(".tc-color");
+      const text = root.querySelector<HTMLElement>(".msg-user-text, .md-body");
+      return {
+        label: "Message",
+        sessionId,
+        selectRoot: text ?? root,
+        target: root,
+        entries: userMessageMenu({
+          id: m.message.id,
+          text: m.plain,
+          unread: m.message.delivery === "unread",
+          mine: m.mine,
+          canSendNow: m.canSendNow,
+          hasSelection,
+          canQuote: canChat.value,
+          link: swatch?.textContent ? { kind: "color", raw: swatch.textContent.trim() } : linkAt(origin, root),
+        }),
+        handle: (a) => {
+          if (a.type !== "editUnread") return false;
+          m.onEdit();
+          return true;
+        },
+      };
+    },
+    { longPress: ".msg-user-card" },
   );
 }

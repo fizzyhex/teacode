@@ -7,6 +7,9 @@ import type { AgentCommand, DaemonEvent, ModelInfo } from "../lib/protocol.ts";
 import type { ModelHandle } from "../lib/pills.ts";
 import { models, rpc, showToast } from "./store.ts";
 
+/** A pill to put at the composer's caret ("Mention" on a device pill's menu); the composer takes it. */
+export const composerPillRequest = signal<{ handle: string; label: string } | null>(null);
+
 /** Each vendor agent's commands, by provider id. */
 export const agentCatalogs = signal<Record<string, AgentCommandCatalog>>({});
 

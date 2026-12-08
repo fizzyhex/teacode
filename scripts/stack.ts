@@ -128,7 +128,7 @@ function findUnmanagedPids(exclude: Set<number>): { ui: number[]; daemon: number
   return { ui, daemon };
 }
 
-async function waitForHealth(healthUrl: string, daemonPid: number, timeoutMs = 15_000): Promise<void> {
+async function waitForHealth(healthUrl: string, daemonPid: number, timeoutMs = 45_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (!isPidAlive(daemonPid)) {

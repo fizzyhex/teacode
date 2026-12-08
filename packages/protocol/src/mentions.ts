@@ -21,6 +21,14 @@
 //
 // Instances are numbered by when they were spawned (instanceLabel).
 //
+// And one of the user's devices (this one, a linked peer, a tailnet device):
+//
+//   @device:"dev-a1b2c3"                 shown as `@coi-sim`
+//
+// A device mention never picks who answers, even at the start of a message:
+// the daemon attaches a note about the device the first time it is named in
+// a context window (see the daemon's device-notes.ts).
+//
 // Pure, with type-only imports: the PWA bundles it without zod. Mirrored in
 // crates/teacode-ui/src/mentions.rs.
 
@@ -176,13 +184,73 @@ export function scanAgentHandles(text: string): AgentHandleToken[] {
   return out;
 }
 
-export type AnyHandleToken = (HandleToken & { kind: "model" }) | (AgentHandleToken & { kind: "agent" });
+// ---------------------------------------------------------------------------
+// Devices (`@device:"<deviceId>"`)
+// ---------------------------------------------------------------------------
 
-/** Model and instance handles together, in text order. */
+/** `@device:"` */
+export const DEVICE_HANDLE_PREFIX = '@device:"';
+
+const DEVICE_ID_SOURCE = "[A-Za-z0-9_-]{1,64}";
+
+/** The handle for a device (`@device:"<deviceId>"`); ids are SafeIds (`dev-…`, `ts-…`). */
+export function formatDeviceHandle(deviceId: string): string {
+  return `${DEVICE_HANDLE_PREFIX}${deviceId}"`;
+}
+
+/** The device id a whole handle token (`@device:"…"`) names, or null. */
+export function parseDeviceHandle(token: string): string | null {
+  const m = new RegExp(`^@device:"(${DEVICE_ID_SOURCE})"$`).exec(token);
+  return m ? m[1]! : null;
+}
+
+export interface DeviceHandleToken {
+  start: number;
+  /** Exclusive. */
+  end: number;
+  deviceId: string;
+}
+
+/** Every device handle in `text`, in order (placed like model handles). */
+export function scanDeviceHandles(text: string): DeviceHandleToken[] {
+  const out: DeviceHandleToken[] = [];
+  const re = new RegExp(`@device:"(${DEVICE_ID_SOURCE})"`, "g");
+  for (let m = re.exec(text); m; m = re.exec(text)) {
+    const start = m.index;
+    if (start > 0 && !/[\s(]/.test(text[start - 1]!)) continue;
+    out.push({ start, end: start + m[0].length, deviceId: m[1]! });
+  }
+  return out;
+}
+
+/** The device ids `text` names, each once, in order of first mention. */
+export function mentionedDevices(text: string): string[] {
+  const out: string[] = [];
+  for (const t of scanDeviceHandles(text)) if (!out.includes(t.deviceId)) out.push(t.deviceId);
+  return out;
+}
+
+/** A device pill's label when the device isn't known (any more): its id. */
+export function fallbackDeviceLabel(deviceId: string): string {
+  return deviceId;
+}
+
+/** A device pill's label (without the `@`): its name in `devices`, else its id. */
+export function deviceLabel(devices: readonly { deviceId: string; name: string }[], deviceId: string): string {
+  return devices.find((d) => d.deviceId === deviceId)?.name || fallbackDeviceLabel(deviceId);
+}
+
+export type AnyHandleToken =
+  | (HandleToken & { kind: "model" })
+  | (AgentHandleToken & { kind: "agent" })
+  | (DeviceHandleToken & { kind: "device" });
+
+/** Model, instance and device handles together, in text order. */
 export function scanHandles(text: string): AnyHandleToken[] {
   const all: AnyHandleToken[] = [
     ...scanModelHandles(text).map((t) => ({ ...t, kind: "model" as const })),
     ...scanAgentHandles(text).map((t) => ({ ...t, kind: "agent" as const })),
+    ...scanDeviceHandles(text).map((t) => ({ ...t, kind: "device" as const })),
   ];
   return all.sort((a, b) => a.start - b.start);
 }
@@ -215,20 +283,24 @@ export interface DisplayText {
 }
 
 /**
- * Canonical text → what an editor shows (`@Opus 5.5`, `@Subagent #1`) plus the
- * pills over it. Instance handles read `@Subagent` without `instanceLabelFor`.
+ * Canonical text → what an editor shows (`@Opus 5.5`, `@Subagent #1`,
+ * `@coi-sim`) plus the pills over it. Instance handles read `@Subagent`
+ * without `instanceLabelFor`; device handles read their id without `deviceLabelFor`.
  */
 export function toDisplay(
   text: string,
   labelFor: (h: ModelHandle) => string,
   instanceLabelFor: (subagentId: string) => string = () => "Subagent",
+  deviceLabelFor: (deviceId: string) => string = fallbackDeviceLabel,
 ): DisplayText {
   const pills: Pill[] = [];
   let out = "";
   let at = 0;
   for (const t of scanHandles(text)) {
     out += text.slice(at, t.start);
-    const shown = `@${t.kind === "model" ? labelFor(t.handle) : instanceLabelFor(t.subagentId)}`;
+    const label =
+      t.kind === "model" ? labelFor(t.handle) : t.kind === "agent" ? instanceLabelFor(t.subagentId) : deviceLabelFor(t.deviceId);
+    const shown = `@${label}`;
     pills.push({ start: out.length, end: out.length + shown.length, handle: text.slice(t.start, t.end) });
     out += shown;
     at = t.end;

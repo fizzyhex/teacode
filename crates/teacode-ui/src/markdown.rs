@@ -13,7 +13,57 @@ pub enum InlineSpan {
     PromptLink { label: String, template: String },
     WebLink { label: String, url: String },
     TabLink { label: String, tab_id: String },
+    /// `*text*` or `_text_`.
+    Italic(Vec<InlineSpan>),
+    /// `~~text~~`.
+    Strike(Vec<InlineSpan>),
+    /// A mention in a sent message (a model, an agent, a file, a macro, an attachment), put
+    /// where its placeholder landed (see crate::user_md). Replies never hold one.
+    Pill(PillSpan),
     StreamingPending,
+}
+
+/// What a mention in a sent message is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PillKind {
+    /// A model (`@Opus 5.5`).
+    Model,
+    /// One of the session's subagents (`@Subagent #1`).
+    Instance,
+    /// A typed `@Alias`.
+    Agent,
+    /// A `$macro`.
+    Macro,
+    /// An attachment (`[image #1]`).
+    Media,
+    File,
+}
+
+/// Where a mention leads when clicked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PillLink {
+    None,
+    /// A model's profile (its `@model:"…"` handle).
+    Model(String),
+    /// A subagent's tab.
+    Tab(String),
+    File { path: String, lines: Option<(u32, u32)>, dir: bool, image: bool },
+}
+
+/// A mention drawn as a chip: all it needs is resolved, so drawing it needs no app state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PillSpan {
+    pub kind: PillKind,
+    /// What it reads as (`@Opus 5.5`, a file's name).
+    pub label: String,
+    /// A dimmed tail: a linked device (` · coi-sim`), a file's lines (`:12-40`).
+    pub suffix: Option<String>,
+    pub link: PillLink,
+    pub tip: Option<String>,
+    /// What the tooltip says beside the text (a missing file).
+    pub tip_hint: Option<&'static str>,
+    /// A file that isn't there any more.
+    pub missing: bool,
 }
 
 /// Returns `true` if `s` is a valid teacode Tab ID:
@@ -93,6 +143,8 @@ pub enum MdBlock {
     Image { alt: String, src: String },
     Svg { code: String },
     Paragraph { spans: Vec<InlineSpan> },
+    /// `> quoted`, with whatever it holds.
+    Quote { blocks: Vec<MdBlock> },
     StreamingPending,
 }
 
@@ -101,6 +153,14 @@ pub enum MdBlock {
 /// and unclosed trailing markdown tags/links collapse cleanly into `...` (`StreamingPending`)
 /// until the agent closes them or finishes the section.
 pub fn parse_markdown(input: &str, is_streaming: bool) -> Vec<MdBlock> {
+    // A heading that is a single word and ends the text parses as nothing without its line end.
+    let terminated;
+    let input = if input.is_empty() || input.ends_with('\n') {
+        input
+    } else {
+        terminated = format!("{input}\n");
+        &terminated
+    };
     let mut parser = Parser::new();
     if parser.set_language(&tree_sitter_md::LANGUAGE.into()).is_err() {
         return Vec::new();
@@ -185,6 +245,32 @@ fn collect_blocks(node: Node, src: &str, is_streaming: bool, out: &mut Vec<MdBlo
             }
             "list" => collect_list(child, src, is_streaming && is_last, 0, out),
             "pipe_table" => out.push(parse_table(child, src)),
+            "block_quote" => {
+                let inner = unquote(node_text(child, src));
+                let blocks = parse_markdown(&inner, is_streaming && is_last);
+                if !blocks.is_empty() {
+                    out.push(MdBlock::Quote { blocks });
+                }
+            }
+            "setext_heading" => {
+                let raw = node_text(child, src);
+                let level = if raw.trim_end().ends_with('=') { 1 } else { 2 };
+                let text = raw.lines().next().unwrap_or("").trim().to_string();
+                if !text.is_empty() {
+                    out.push(MdBlock::Heading { level, text });
+                }
+            }
+            "indented_code_block" => {
+                let code = node_text(child, src)
+                    .lines()
+                    .map(|l| l.strip_prefix("    ").or_else(|| l.strip_prefix('\t')).unwrap_or(l))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let code = code.trim_matches(['\r', '\n']).to_string();
+                if !code.is_empty() {
+                    out.push(MdBlock::CodeBlock { lang: String::new(), code });
+                }
+            }
             "paragraph" => {
                 let raw = node_text(child, src).trim();
                 if raw.is_empty() {
@@ -209,6 +295,20 @@ fn collect_blocks(node: Node, src: &str, is_streaming: bool, out: &mut Vec<MdBlo
             }
         }
     }
+}
+
+/// A block quote's text without its `>` markers (one level).
+fn unquote(raw: &str) -> String {
+    raw.lines()
+        .map(|l| {
+            let t = l.trim_start();
+            match t.strip_prefix('>') {
+                Some(rest) => rest.strip_prefix(' ').unwrap_or(rest),
+                None => l,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The number of an ordered list marker (`3.`, `12)`), if it is one.
@@ -318,6 +418,7 @@ impl MdBlock {
             MdBlock::Table { header, rows, .. } => {
                 header.iter().chain(rows.iter().flatten()).map(Vec::as_slice).collect()
             }
+            MdBlock::Quote { blocks } => blocks.iter().flat_map(MdBlock::span_runs).collect(),
             _ => Vec::new(),
         }
     }
@@ -591,6 +692,24 @@ pub fn parse_inlines(input: &str, is_streaming_tail: bool) -> Vec<InlineSpan> {
             }
         }
 
+        // Strikethrough: ~~text~~
+        if input[i..].starts_with("~~") {
+            if let Some(end) = input[i + 2..].find("~~").filter(|e| *e > 0) {
+                flush_buf(&mut buf, &mut spans);
+                spans.push(InlineSpan::Strike(parse_inlines(&input[i + 2..i + 2 + end], false)));
+                i = i + 2 + end + 2;
+                continue;
+            }
+        }
+
+        // Italic: *text* or _text_
+        if let Some((from, to)) = italic_at(input, i) {
+            flush_buf(&mut buf, &mut spans);
+            spans.push(InlineSpan::Italic(parse_inlines(&input[from..to], false)));
+            i = to + 1;
+            continue;
+        }
+
         let ch = input[i..].chars().next().unwrap();
         buf.push(ch);
         i += ch.len_utf8();
@@ -598,6 +717,44 @@ pub fn parse_inlines(input: &str, is_streaming_tail: bool) -> Vec<InlineSpan> {
 
     flush_buf(&mut buf, &mut spans);
     spans
+}
+
+/// The inside (start, end) of an `*italic*` or `_italic_` run that opens at `i`, as CommonMark
+/// reads one: the opener hugs a word, the closer hugs one too, and `_` never opens or closes
+/// inside a word (`snake_case_name`). Code spans in between are skipped over.
+fn italic_at(input: &str, i: usize) -> Option<(usize, usize)> {
+    let b = input.as_bytes();
+    let mark = *b.get(i)?;
+    if mark != b'*' && mark != b'_' {
+        return None;
+    }
+    if b.get(i + 1).is_none_or(|c| c.is_ascii_whitespace() || *c == mark) {
+        return None;
+    }
+    if mark == b'_' && input[..i].chars().next_back().is_some_and(|c| c.is_alphanumeric()) {
+        return None;
+    }
+    let mut j = i + 1;
+    while j < b.len() {
+        match b[j] {
+            b'`' => match input[j + 1..].find('`') {
+                Some(n) => j += n + 2,
+                None => j += 1,
+            },
+            b'\n' if b.get(j + 1) == Some(&b'\n') => return None,
+            c if c == mark => {
+                let before = b[j - 1];
+                let after = b.get(j + 1).copied();
+                let word_after = input[j + 1..].chars().next().is_some_and(|c| c.is_alphanumeric());
+                if j > i + 1 && !before.is_ascii_whitespace() && before != mark && after != Some(mark) && !(mark == b'_' && word_after) {
+                    return Some((i + 1, j));
+                }
+                j += 1;
+            }
+            _ => j += 1,
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------

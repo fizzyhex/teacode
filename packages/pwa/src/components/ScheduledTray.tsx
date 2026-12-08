@@ -1,5 +1,6 @@
 import { signal } from "@preact/signals";
-import { useState } from "preact/hooks";
+import { useRef, useState } from "preact/hooks";
+import { scheduledItemMenu } from "../lib/context-menus.ts";
 import { formatScheduleTrigger } from "../lib/format.ts";
 import type { ScheduledMessage } from "../lib/protocol.ts";
 import {
@@ -14,6 +15,7 @@ import {
   scheduleSendNow,
   scheduleUpdate,
 } from "../state/store.ts";
+import { useContextMenu } from "./ContextMenu.tsx";
 import { Icon } from "./Icon.tsx";
 import { ScheduleModal } from "./ScheduleModal.tsx";
 import { plainText } from "../lib/pills.ts";
@@ -45,6 +47,39 @@ export function ScheduledTray() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
+
+  // A scheduled message's menu (desktop: the scheduled row's), by right-click, a held finger or the menu key.
+  const listRef = useRef<HTMLUListElement | null>(null);
+  useContextMenu(
+    listRef,
+    (origin) => {
+      const row = origin.closest<HTMLElement>("[data-item-id]");
+      const items = currentSchedule.value?.items ?? [];
+      const item = row ? items.find((i) => i.id === row.dataset.itemId) : undefined;
+      if (!item) return null;
+      const mine = isAuthorOf(item.author.id);
+      if (!canDrive.value && !mine) return null;
+      const turnEnd = items.filter((i) => i.trigger.kind === "turnEnd");
+      return {
+        label: "Scheduled message",
+        title: plainText(item.text, models.value, activeSession.value?.subagents),
+        entries: scheduledItemMenu({
+          id: item.id,
+          missed: item.state === "missed",
+          canEditText: mine,
+          turnEndIndex: turnEnd.findIndex((t) => t.id === item.id),
+          turnEndCount: turnEnd.length,
+        }),
+        handle: (a) => {
+          if (a.type === "scheduleEditTrigger") setRescheduleItem(item);
+          else if (a.type === "scheduleEditText") startEdit(item);
+          else return false;
+          return true;
+        },
+      };
+    },
+    { longPress: "[data-item-id]" },
+  );
 
   if (!schedule || (schedule.items.length === 0 && !schedule.paused)) {
     return null;
@@ -97,7 +132,7 @@ export function ScheduledTray() {
             </div>
           )}
 
-          <ul class="scheduled-list" role="list">
+          <ul ref={listRef} class="scheduled-list" role="list">
             {schedule.items.map((item) => {
               const mine = isAuthorOf(item.author.id);
               const canTouch = canDrive.value || mine;
@@ -143,6 +178,7 @@ export function ScheduledTray() {
                     <button
                       type="button"
                       class="scheduled-row"
+                      data-item-id={item.id}
                       disabled={!canTouch}
                       aria-expanded={canTouch ? isOpen : undefined}
                       onClick={() => setSelectedId(isOpen ? null : item.id)}

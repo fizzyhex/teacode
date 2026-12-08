@@ -377,6 +377,18 @@ pub fn format_turn_subtext(
     usage_percent: Option<f64>,
     usage_label: Option<&str>,
 ) -> String {
+    format_turn_subtext_with_tools(active, duration_secs, 0, tokens_used, usage_percent, usage_label)
+}
+
+/// The turn line with how many tool calls an ended turn folds ("14 tool calls"), when any.
+pub fn format_turn_subtext_with_tools(
+    active: bool,
+    duration_secs: u64,
+    tool_calls: usize,
+    tokens_used: Option<u64>,
+    usage_percent: Option<f64>,
+    usage_label: Option<&str>,
+) -> String {
     let verb = if active { "Working" } else { "Worked" };
     let dur = if !active && duration_secs == 0 {
         "<1 second".to_string()
@@ -384,6 +396,11 @@ pub fn format_turn_subtext(
         format_turn_duration(duration_secs)
     };
     let mut parts = vec![format!("{verb} for {dur}")];
+    match tool_calls {
+        0 => {}
+        1 => parts.push("1 tool call".to_string()),
+        n => parts.push(format!("{n} tool calls")),
+    }
     if let Some(tokens) = tokens_used.filter(|&t| t > 0) {
         parts.push(format!("Burnt {} tokens", format_burnt_tokens(tokens)));
     }
@@ -626,6 +643,18 @@ pub fn cwd_folder_label(raw: &str) -> String {
         .find(|seg| !seg.is_empty())
         .unwrap_or(&cleaned)
         .to_string()
+}
+
+/// Label for a session's pending default folder: its last two segments
+/// (`~/teacode/ab12cd34` -> `teacode/ab12cd34`), so it reads as a place under the sessions root.
+pub fn pending_folder_label(raw: &str) -> String {
+    let normalized = raw.trim().replace('\\', "/");
+    let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty() && *s != "~").collect();
+    match segments.len() {
+        0 => "~".to_string(),
+        1 => segments[0].to_string(),
+        n => format!("{}/{}", segments[n - 2], segments[n - 1]),
+    }
 }
 
 /// Lists matching subdirectories on disk for path autocomplete.
@@ -1077,6 +1106,16 @@ mod tests {
     }
 
     #[test]
+    fn formats_pending_folder_labels() {
+        assert_eq!(pending_folder_label("~/teacode/ab12cd34"), "teacode/ab12cd34");
+        assert_eq!(pending_folder_label(r"C:\Users\me\teacode\ab12cd34"), "teacode/ab12cd34");
+        assert_eq!(pending_folder_label("/srv/sessions/x/"), "sessions/x");
+        assert_eq!(pending_folder_label("~/ab12cd34"), "ab12cd34");
+        assert_eq!(pending_folder_label("~"), "~");
+        assert_eq!(pending_folder_label(""), "~");
+    }
+
+    #[test]
     fn cwd_history_records_dedupes_and_removes() {
         let mut h = CwdHistory::default();
         h.record(r"E:\Dev\GitHub\teacode");
@@ -1139,5 +1178,10 @@ mod tests {
             format_turn_subtext(false, 125, Some(1_200_000), Some(2.0), Some("5-hour")),
             "Worked for 2 minutes 5 seconds ∙ Burnt 1.2m tokens ∙ 2% of your 5-hour usage"
         );
+        assert_eq!(
+            format_turn_subtext_with_tools(false, 120, 14, Some(42_000), None, None),
+            "Worked for 2 minutes ∙ 14 tool calls ∙ Burnt 42k tokens"
+        );
+        assert_eq!(format_turn_subtext_with_tools(false, 3, 1, None, None, None), "Worked for 3 seconds ∙ 1 tool call");
     }
 }

@@ -77,6 +77,10 @@ export const METHOD_RULES = {
   "push.key": view("none"),
   "push.subscribe": view("none"),
   "push.unsubscribe": view("none"),
+  // A guest's report only counts for its own session (checked by the server).
+  "client.presence": view("none"),
+  // Linked devices ask before notifying about a session that runs here.
+  "presence.get": owner,
 
   "session.create": owner,
   "session.list": view("none"),
@@ -86,6 +90,7 @@ export const METHOD_RULES = {
   "session.subscribe": view("id"),
   "session.unsubscribe": view("id"),
   "session.setCwd": owner,
+  "session.rename": owner,
 
   "chat.send": chat("sessionId"),
   "chat.stop": drive("sessionId"),

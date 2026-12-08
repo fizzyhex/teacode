@@ -1,6 +1,7 @@
 // Composer helpers that need the DOM or the store: the prompt suggestion
 // watch, and finding the pill under a click in the mirror.
 import { useEffect } from "preact/hooks";
+import { parseDeviceHandle } from "@teacode/protocol/mentions";
 import type { Pill } from "../lib/pills.ts";
 import { promptSuggestion, watchPromptSuggestions } from "../state/composer.ts";
 
@@ -43,9 +44,32 @@ export function pillAtPoint(
   if (!mirror) return null;
   const pill = pills.find((p) => caret >= p.start && caret <= p.end);
   if (!pill) return null;
-  for (const span of mirror.querySelectorAll(".cm-chip-model, .cm-chip-model-dev")) {
+  for (const span of mirror.querySelectorAll(".cm-chip-model, .cm-chip-model-dev, .cm-chip-device")) {
     for (const r of span.getClientRects()) {
       if (x >= r.left - 1 && x <= r.right + 1 && y >= r.top && y <= r.bottom) return pill;
+    }
+  }
+  return null;
+}
+
+/**
+ * The device pill under a point of the composer (for its right-click menu,
+ * where the caret hasn't moved): the mirror's device chip there, matched to a
+ * pill by its text.
+ */
+export function devicePillAtPoint(
+  mirror: HTMLElement | null,
+  text: string,
+  pills: readonly Pill[],
+  x: number,
+  y: number,
+): Pill | null {
+  if (!mirror) return null;
+  for (const span of mirror.querySelectorAll(".cm-chip-device")) {
+    for (const r of span.getClientRects()) {
+      if (x < r.left - 1 || x > r.right + 1 || y < r.top || y > r.bottom) continue;
+      const shown = span.textContent ?? "";
+      return pills.find((p) => parseDeviceHandle(p.handle) && text.slice(p.start, p.end).includes(shown)) ?? null;
     }
   }
   return null;

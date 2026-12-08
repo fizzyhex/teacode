@@ -77,39 +77,94 @@ export class LongPress {
   }
 }
 
+/** How long after a long-pressed finger lifts its click is still part of the press. */
+const LIFT_CLICK_MS = 400;
+
+/** Set on a pointerdown an inner long-press took, so an outer one (a message around a chip) leaves it. */
+const CLAIMED = "tcLongPressClaimed";
+
+/**
+ * The class a pressed element wears while the finger is down: no native text
+ * selection or callout for that one press (styles.css), so the menu, not the
+ * system's word selection, answers the held finger. A mouse never gets it, so
+ * press-and-drag still selects text.
+ */
+export const PRESSING_CLASS = "is-pressing";
+
+/** Every bound long-press's "let go", for cancelLongPresses. */
+const held = new Set<() => void>();
+
+/**
+ * Something else took the finger (a row started sliding sideways before the
+ * long-press's own tolerance noticed): no menu opens from this press.
+ */
+export function cancelLongPresses(): void {
+  for (const cancel of held) cancel();
+}
+
 /**
  * Long-press on elements matching `selector` inside `root`, by touch only
  * (a mouse has its right button). Returns a function that unbinds it.
- * `onLongPress` gets the element and where the finger is, in client pixels.
+ * `onLongPress` gets the element, where the finger is (client pixels), and
+ * what the finger first touched inside it.
  */
 export function bindLongPress(
   root: HTMLElement,
   selector: string,
-  onLongPress: (el: HTMLElement, x: number, y: number) => void,
+  onLongPress: (el: HTMLElement, x: number, y: number, origin: Element) => boolean | void,
 ): () => void {
   let target: HTMLElement | null = null;
+  let origin: Element | null = null;
+  const release = () => target?.classList.remove(PRESSING_CLASS);
+  // A finger held long after the menu opened still lifts into a click: it's part of the press.
+  let firedThisPress = false;
+  let liftedAt = -Infinity;
   const press = new LongPress((x, y) => {
-    if (!target?.isConnected) return;
-    // A small buzz where the device has one, as a native long-press gives.
-    navigator.vibrate?.(8);
-    onLongPress(target, x, y);
+    firedThisPress = true;
+    if (!target?.isConnected || !origin) return;
+    // A small buzz where the device has one, as a native long-press gives (none when nothing opened).
+    if (onLongPress(target, x, y, origin) !== false) navigator.vibrate?.(8);
   });
+  const cancelHeld = () => {
+    press.cancel();
+    release();
+  };
+  held.add(cancelHeld);
   const onDown = (e: PointerEvent) => {
     if (e.pointerType === "mouse" || !e.isPrimary) return;
-    const el = (e.target as Element | null)?.closest<HTMLElement>(selector);
-    if (!el || !root.contains(el)) return;
+    // An inner long-press (a chip in a message) took this press already.
+    const marks = e as unknown as Record<string, unknown>;
+    if (marks[CLAIMED]) return;
+    const start = e.target as Element | null;
+    const el = start?.closest<HTMLElement>(selector);
+    if (!start || !el || !root.contains(el)) return;
+    // Text being typed keeps the system's own long-press (select, paste).
+    if (start.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])")) return;
+    marks[CLAIMED] = true;
+    release();
+    firedThisPress = false;
     target = el;
+    origin = start;
+    el.classList.add(PRESSING_CLASS);
     press.down(e.clientX, e.clientY);
   };
   const onMove = (e: PointerEvent) => {
-    if (e.isPrimary) press.move(e.clientX, e.clientY);
+    if (!e.isPrimary) return;
+    press.move(e.clientX, e.clientY);
+    // Scrolling or dragging, not holding: the text is the user's again.
+    if (!press.pending && !press.justFired()) release();
   };
-  const onEnd = () => press.up();
+  const onEnd = () => {
+    press.up();
+    release();
+    if (firedThisPress) liftedAt = Date.now();
+  };
   // A click or native menu right after a long-press is part of it.
   const swallow = (e: Event) => {
     // Android's own long-press menu came first: it is the menu, not ours.
     if (e.type === "contextmenu" && press.pending) press.cancel();
-    if (!press.justFired()) return;
+    const lifting = firedThisPress && Date.now() - liftedAt < LIFT_CLICK_MS;
+    if (!press.justFired() && !lifting) return;
     const el = (e.target as Element | null)?.closest(selector);
     if (!el) return;
     e.preventDefault();
@@ -123,7 +178,9 @@ export function bindLongPress(
   root.addEventListener("click", swallow, true);
   root.addEventListener("contextmenu", swallow, true);
   return () => {
+    held.delete(cancelHeld);
     press.cancel();
+    release();
     root.removeEventListener("pointerdown", onDown);
     root.removeEventListener("pointermove", onMove);
     root.removeEventListener("pointerup", onEnd);

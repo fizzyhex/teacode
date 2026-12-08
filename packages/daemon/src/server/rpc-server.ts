@@ -1,6 +1,6 @@
 import type { Server, ServerWebSocket } from "bun";
 import { randomUUID } from "node:crypto";
-import { hostname as osHostname } from "node:os";
+import { hostname as osHostname, release as osRelease } from "node:os";
 import { isNonLocalPath } from "@teacode/protocol/file-links";
 import {
   PROTOCOL_VERSION,
@@ -19,6 +19,7 @@ import {
   type InviteInfo,
   type MediaAttachmentInput,
   type PairingCode,
+  type PresenceInfo,
   type Principal,
   type ReasoningLevel,
   type RpcMethodName,
@@ -61,6 +62,7 @@ import { MeshRpcError, MeshService, type MeshOptions } from "../mesh/mesh-servic
 import { PeerInstaller, setInstallCompletionHandler } from "../mesh/ssh-installer.ts";
 import { sshTargetName } from "../mesh/peer-names.ts";
 import { PushService } from "../push/push-service.ts";
+import { machineAttendance, systemIdleProbe, type ClientPresence, type IdleProbe } from "../push/attendance.ts";
 import { RemoteManager, type ListenerGrant, type ListenerKind } from "../remote/remote-manager.ts";
 import type { McpAddInput } from "../mcp/mcp-config.ts";
 import { handleAgentApi } from "./agent-api.ts";
@@ -96,6 +98,8 @@ interface ClientState {
   gateway: Gateway;
   /** "serve" only: the Tailscale-User-Login header tailscaled set (teacode Mesh linking). */
   tailscaleUser?: string;
+  /** Its latest `client.presence` report (the push gate). */
+  presence?: { focused: boolean; visible: boolean; sessionId?: string; activeAt: number };
 }
 
 type Gateway = "main" | ListenerKind;
@@ -152,6 +156,13 @@ export interface RpcServerOptions {
   pwa?: PwaSource | null;
   /** Which Web Push endpoints may be used. Default: the browsers' push services over HTTPS. */
   pushEndpointAllowed?: (url: URL) => boolean;
+  /**
+   * Is anyone at this machine (the push gate)? Default: the OS probe
+   * (attendance.ts). Null: none; client focus stands in.
+   */
+  idleProbe?: IdleProbe | null;
+  /** How long a handoff push waits for a next turn. Default 1.5 s. */
+  pushSettleMs?: number;
   /** teacode Mesh overrides (tests: peer connector, discovery probes). */
   mesh?: MeshOptions;
 }
@@ -255,7 +266,16 @@ export class DaemonRpcServer implements UiCommandRouter {
     this.pairing = new PairingManager(now);
     this.handoff = new HandoffManager(now);
     this.pwa = new PwaAssets(opts.pwa);
-    this.push = new PushService({ home, access: this.access, endpointAllowed: opts.pushEndpointAllowed });
+    this.push = new PushService({
+      home,
+      access: this.access,
+      endpointAllowed: opts.pushEndpointAllowed,
+      idleProbe: opts.idleProbe === undefined ? systemIdleProbe() : opts.idleProbe,
+      presence: () => this.clientPresence(),
+      idleMinutes: () => readSettings(this.home).pushIdleMinutes,
+      peerUnattended: (deviceId) => this.peerUnattended(deviceId),
+      settleMs: opts.pushSettleMs,
+    });
     this.remote = new RemoteManager(
       home,
       {
@@ -277,7 +297,11 @@ export class DaemonRpcServer implements UiCommandRouter {
         tailscale: opts.tailscale,
         serveUrl: () => this.remote.serveUrl,
         redeemPairingCode: (code, remote) => this.pairing.redeem(code, remote),
-        broadcast: (event) => this.broadcastEvent(event),
+        broadcast: (event) => {
+          this.broadcastEvent(event);
+          // A linked device's handoffs and questions notify the phones paired here.
+          this.push.observe(event);
+        },
         deviceOnline: (id) => [...this.clients].some((ws) => ws.data.principal?.deviceId === id),
         revokeDevice: (id) => this.revokeDevice(id),
         devicesChanged: () => this.emitDevicesUpdated(),
@@ -292,6 +316,24 @@ export class DaemonRpcServer implements UiCommandRouter {
     );
     // Linked devices' MCP servers join this daemon's /mcp list and agent tools.
     this.engine.mcp.setPeerProvider(this.mesh.mcp);
+    // `@device` mentions: notes from this daemon's view of the mesh.
+    this.engine.setDeviceDirectory({
+      self: () => ({
+        deviceId: this.device.id,
+        name: this.device.name,
+        os: process.platform,
+        osRelease: osRelease(),
+        hostName: osHostname(),
+        tailnetName: this.mesh.selfTailnetName(),
+      }),
+      peers: () => this.mesh.list(),
+      modelCount: (id) => this.engine.registry.list().filter((m) => m.device?.id === id).length,
+      mcpServers: (id) =>
+        this.mesh.mcp
+          .listRemote()
+          .filter((s) => s.device.id === id && s.enabled)
+          .map((s) => s.name),
+    });
     // A daemon installed over SSH hands back a token it accepts from us: link it (both ways) straight away.
     setInstallCompletionHandler((r) =>
       this.mesh.completeInstall({
@@ -341,7 +383,25 @@ export class DaemonRpcServer implements UiCommandRouter {
     this.hosts = new HostPolicy(hostname, boundPort);
     this.engine.setDaemonHttpUrl(`http://${HostPolicy.callbackHost(hostname)}:${boundPort}`, this.access.agentToken);
     this.sweepTimer = setInterval(() => this.sweepExpired(), this.opts.sweepIntervalMs ?? 30_000);
-    this.detachPush = this.push.attach(this.engine);
+    this.detachPush = this.push.attach(this.engine, {
+      sessionTitle: async (id) =>
+        localizeSessionRef(id, this.device.id)?.deviceId
+          ? this.mesh.cachedSession(id)?.title
+          : (await this.engine.store.loadMeta(id).catch(() => null))?.title,
+      agentInfo: (author) => {
+        const model =
+          author.provider && author.model
+            ? this.engine.registry.findModel(author.provider, author.model)
+            : author.model
+              ? this.engine.registry.list().find((m) => m.id === author.model)
+              : undefined;
+        return {
+          name: author.label,
+          ...(model?.nickname ? { nickname: model.nickname } : {}),
+          ...(model?.role ? { role: model.role } : {}),
+        };
+      },
+    });
     // Undo Tailscale settings a previous daemon left behind (only ever our own).
     void this.remote.cleanupStale().catch(() => {});
     // "Available to my devices": served on the tailnet from the start.
@@ -610,11 +670,13 @@ export class DaemonRpcServer implements UiCommandRouter {
       // Only their session; nothing global (providers, models) and no terminals.
       return eventSessionId !== null && eventSessionId === p.sessionId && !OWNER_SESSION_EVENTS.has(event.type);
     }
-    // Owner: provider/model events are global; session.updated feeds the sidebar;
-    // other session events go to subscribers (or everyone, if not subscribed to any).
+    // Owner: provider/model events are global; session.updated and session.deleted
+    // feed the sidebar; other session events go to subscribers (or everyone, if
+    // not subscribed to any).
     return (
       eventSessionId === null ||
       event.type === "session.updated" ||
+      event.type === "session.deleted" ||
       ws.data.subscribedSessions.size === 0 ||
       ws.data.subscribedSessions.has(eventSessionId)
     );
@@ -1320,6 +1382,8 @@ export class DaemonRpcServer implements UiCommandRouter {
           params.sessionId as string,
           (params.cwd as string | null) ?? null,
         );
+      case "session.rename":
+        return this.engine.renameSession(params.id as string, params.title as string);
       case "chat.send": {
         // A mention names a file on this machine; a network share or device
         // path never is one, and clients would otherwise look it up.
@@ -1389,7 +1453,8 @@ export class DaemonRpcServer implements UiCommandRouter {
         return { ok: true };
       case "terminal.open": {
         const sessionId = params.sessionId as string;
-        const meta = await this.engine.store.loadMeta(sessionId);
+        // A terminal needs a real folder to start in, so it makes a new session's default one.
+        const meta = await this.engine.store.loadMeta(sessionId).then((m) => (m?.cwdPending && !params.cwd ? this.engine.ensureSessionFolder(sessionId) : m));
         const cwd = (params.cwd as string | undefined) || meta?.cwd;
         const opened = await this.engine.shells.openTerminal({
           sessionId,
@@ -1429,7 +1494,8 @@ export class DaemonRpcServer implements UiCommandRouter {
         return { ok: this.engine.shells.killProcess(params.terminalId as string) };
       case "terminal.run": {
         const sessionId = params.sessionId as string;
-        const meta = await this.engine.store.loadMeta(sessionId);
+        // A terminal needs a real folder to start in, so it makes a new session's default one.
+        const meta = await this.engine.store.loadMeta(sessionId).then((m) => (m?.cwdPending && !params.cwd ? this.engine.ensureSessionFolder(sessionId) : m));
         const cwd = (params.cwd as string | undefined) || meta?.cwd;
         return this.engine.shells.runCodeBlockInTerminal({
           sessionId,
@@ -1547,7 +1613,8 @@ export class DaemonRpcServer implements UiCommandRouter {
         const meta = await this.engine.store.loadMeta(params.sessionId as string);
         if (!meta) throw new Error("Session not found.");
         const cwd = meta.cwd?.trim();
-        if (!cwd) return { files: [] } satisfies FileSearchResult;
+        // `~` is the user's choice to work in home: as with none, nothing to offer (not a walk of home).
+        if (!cwd || cwd === "~") return { files: [] } satisfies FileSearchResult;
         const files = await this.fileSearch.search(
           resolveCwd(cwd),
           params.query as string,
@@ -1648,8 +1715,13 @@ export class DaemonRpcServer implements UiCommandRouter {
       case "settings.get":
         return settingsInfo(readSettings(this.home));
       case "settings.set": {
-        const patch: { availableToDevices?: boolean; endpoints?: ReturnType<typeof mergeEndpointKeys> } = {};
+        const patch: {
+          availableToDevices?: boolean;
+          endpoints?: ReturnType<typeof mergeEndpointKeys>;
+          pushIdleMinutes?: number;
+        } = {};
         if (typeof params.availableToDevices === "boolean") patch.availableToDevices = params.availableToDevices;
+        if (typeof params.pushIdleMinutes === "number") patch.pushIdleMinutes = params.pushIdleMinutes;
         if (Array.isArray(params.endpoints)) {
           patch.endpoints = mergeEndpointKeys(
             readSettings(this.home).endpoints,
@@ -1737,7 +1809,44 @@ export class DaemonRpcServer implements UiCommandRouter {
         return { ok: true };
       case "push.unsubscribe":
         return { ok: this.push.unsubscribe(principal!, params.endpoint as string) };
+      case "client.presence": {
+        const raw = typeof params.sessionId === "string" ? params.sessionId : undefined;
+        // A guest only ever shows its own session.
+        const sessionId = isGuest && raw !== principal?.sessionId ? undefined : raw;
+        ws.data.presence = {
+          focused: params.focused === true,
+          visible: params.visible === true,
+          ...(sessionId ? { sessionId } : {}),
+          activeAt: Date.now(),
+        };
+        return { ok: true };
+      }
+      case "presence.get":
+        return this.presenceInfo();
     }
+  }
+
+  /** Every signed-in client's latest presence report, for the push gate. */
+  private clientPresence(): ClientPresence[] {
+    const out: ClientPresence[] = [];
+    for (const ws of this.clients) {
+      const p = ws.data.presence;
+      if (!p || !ws.data.principal) continue;
+      out.push({ ...p, local: ws.data.gateway === "main" && isLoopbackAddress(ws.data.remoteAddress) });
+    }
+    return out;
+  }
+
+  /** `presence.get`: is anyone at this machine? */
+  private async presenceInfo(): Promise<PresenceInfo> {
+    const system = await this.push.systemIdle();
+    const idleMinutes = this.push.idleMinutes();
+    const m = machineAttendance(system, this.clientPresence(), idleMinutes * 60_000, Date.now());
+    return { unattended: m.unattended, reason: m.reason, idleMs: system?.idleMs ?? null, idleMinutes };
+  }
+
+  private peerUnattended(deviceId: string): Promise<boolean | null> {
+    return this.mesh.peerUnattended(deviceId);
   }
 
   private requireProviders() {

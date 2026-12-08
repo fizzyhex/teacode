@@ -4,12 +4,14 @@
 // stand for handles (`@model:"claude-code/opus"`) live in a side table.
 
 import {
+  fallbackDeviceLabel,
   fallbackHandleLabel,
   formatAgentHandle,
   formatModelHandle,
   instanceLabel,
   modelForHandle,
   parseAgentHandle,
+  parseDeviceHandle,
   parseModelHandle,
   pillAround,
   pillLabel,
@@ -100,9 +102,31 @@ export function labelLookup(models: readonly ModelInfo[]): (h: ModelHandle) => s
   };
 }
 
+// --- Device pills (`@device:"<id>"`, shown as `@coi-sim`; see devices.ts) ---
+
+let deviceLabels: () => (deviceId: string) => string = () => fallbackDeviceLabel;
+
+/**
+ * Where device pills get their labels (the store: this device and the peers).
+ * Read during render, so a component re-renders when the devices change.
+ */
+export function setDeviceLabelSource(source: () => (deviceId: string) => string): void {
+  deviceLabels = source;
+}
+
+/** The device a pill names, if it is a device pill. */
+export function pillDevice(pill: Pick<Pill, "handle">): string | null {
+  return parseDeviceHandle(pill.handle);
+}
+
 /** Canonical text (handles) as the composer shows it. */
-export function displayOf(text: string, models: readonly ModelInfo[], subagents: readonly SubagentRef[] = []): DisplayText {
-  return toDisplay(text, labelLookup(models), instanceLookup(subagents));
+export function displayOf(
+  text: string,
+  models: readonly ModelInfo[],
+  subagents: readonly SubagentRef[] = [],
+  devices: (deviceId: string) => string = deviceLabels(),
+): DisplayText {
+  return toDisplay(text, labelLookup(models), instanceLookup(subagents), devices);
 }
 
 /** The model a pill names, if listed. */
@@ -114,14 +138,18 @@ export function pillModel(pill: Pill, models: readonly ModelInfo[]): { model: Mo
 export interface PillRange {
   start: number;
   end: number;
-  /** "model" for the `@label` part, "model-dev" for a linked device's ` · name`. */
-  kind: "model" | "model-dev";
+  /** "model" for the `@label` part, "model-dev" for a linked device's ` · name`; "device" for a device pill. */
+  kind: "model" | "model-dev" | "device";
 }
 
 /** Styled ranges for the composer mirror: the label, then the muted device suffix. */
 export function pillRanges(text: string, pills: readonly Pill[], models: readonly ModelInfo[]): PillRange[] {
   const out: PillRange[] = [];
   for (const p of pills) {
+    if (pillDevice(p)) {
+      out.push({ start: p.start, end: p.end, kind: "device" });
+      continue;
+    }
     const { model } = pillModel(p, models);
     const suffix = model?.device ? ` · ${model.device.name}` : "";
     const shown = text.slice(p.start, p.end);
@@ -138,8 +166,11 @@ export function pillRanges(text: string, pills: readonly Pill[], models: readonl
 /** A sent message's text split into plain runs and pills. */
 export type PillPart =
   | { kind: "text"; text: string }
-  /** `instance`: the subagent an instance pill names (its `handle` is null). */
-  | { kind: "pill"; label: string; device: string | null; handle: ModelHandle | null; instance?: string };
+  /**
+   * `instance`: the subagent an instance pill names; `deviceId`: the device a
+   * device pill names (their `handle` is null).
+   */
+  | { kind: "pill"; label: string; device: string | null; handle: ModelHandle | null; instance?: string; deviceId?: string };
 
 export function splitPills(text: string, models: readonly ModelInfo[], subagents: readonly SubagentRef[] = []): PillPart[] {
   const d = displayOf(text, models, subagents);
@@ -150,6 +181,12 @@ export function splitPills(text: string, models: readonly ModelInfo[], subagents
     const instance = pillInstance(p);
     if (instance) {
       out.push({ kind: "pill", label: d.text.slice(p.start, p.end), device: null, handle: null, instance });
+      at = p.end;
+      continue;
+    }
+    const deviceId = pillDevice(p);
+    if (deviceId) {
+      out.push({ kind: "pill", label: d.text.slice(p.start, p.end), device: null, handle: null, deviceId });
       at = p.end;
       continue;
     }
@@ -243,6 +280,8 @@ export function leadingMentions(
     let end: number;
     // An instance pill sends the message to that subagent: no model answers it here.
     if (pill && pillInstance(pill)) break;
+    // A device pill never picks who answers, and a model after it is only named.
+    if (pill && pillDevice(pill)) break;
     if (pill) {
       const m = mentionForPill(pill, models);
       if (m) out.push(m);

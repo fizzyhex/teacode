@@ -13,7 +13,7 @@
     "smoke:daemon": "bun run scripts/smoke-daemon.ts",
     "stack": "bun run scripts/stack.ts",
     "test": "bun test",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit && tsc -p packages/pwa --noEmit"
   },
   "devDependencies": {
     "@types/bun": "latest",

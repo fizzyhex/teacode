@@ -21,7 +21,11 @@ const CELL_PAD_Y: f32 = 6.0;
 
 /// Width of each column, from the longest cell in it.
 pub(super) fn column_widths(header: &[Vec<InlineSpan>], rows: &[Vec<Vec<InlineSpan>>]) -> Vec<f32> {
-    let len = |spans: &[InlineSpan]| rich_from_inlines(spans).0.chars().count() as f32;
+    // A chip (a mention in a sent message) is set in heavier type, with padding: room for two more characters.
+    let len = |spans: &[InlineSpan]| {
+        let chips = spans.iter().filter(|s| matches!(s, InlineSpan::Pill(_))).count() as f32;
+        rich_from_inlines(spans).0.chars().count() as f32 + 2.0 * chips
+    };
     (0..header.len())
         .map(|c| {
             let longest = std::iter::once(&header[c]).chain(rows.iter().filter_map(|r| r.get(c))).map(|s| len(s)).fold(0.0, f32::max);

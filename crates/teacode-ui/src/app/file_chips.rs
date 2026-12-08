@@ -516,7 +516,7 @@ impl TeaCodeApp {
     /// The session folder and reply file a section's relative links resolve against.
     pub(super) fn link_base(&self, section_id: Option<&str>) -> (Option<String>, Option<String>) {
         let detail = self.active_detail();
-        let cwd = detail.and_then(|d| d.cwd.clone()).or_else(|| self.active_cwd.clone());
+        let cwd = detail.and_then(|d| d.folder().map(String::from)).or_else(|| self.active_cwd.clone());
         let section_path = section_id.and_then(|id| {
             let d = detail?;
             d.sections

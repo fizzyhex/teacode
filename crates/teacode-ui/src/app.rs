@@ -33,7 +33,7 @@ use crate::input::{
     active_macro_query, active_mention_query_for_models, active_slash_query, macro_ranges,
     leading_mention_ranges, media_token_ranges, mention_ranges, TextInput, TextInputEvent,
 };
-use crate::markdown::{parse_markdown, InlineSpan, MdBlock};
+use crate::markdown::{parse_markdown, InlineSpan, MdBlock, PillKind, PillLink, PillSpan};
 use crate::media::{
     base64_encode, format_bytes, next_attachment_name, prompt_path, IncomingFiles,
     PendingAttachment,
@@ -46,7 +46,7 @@ use crate::protocol::{
     AuthorKind, BrowserTabInfo, CacheStats, ChatSection, DaemonEvent, GitStatus,
     LicensingPreference, MacroInfo,
     MediaAttachment, MediaKind, Mention, ModelInfo, Principal, ReasoningLevel, ScheduleTrigger,
-    ScheduledMessage, SessionDetail, SessionSummary, SubagentDetail, ToolRunInfo, ToolRunStatus,
+    ScheduledMessage, session_folder, SessionDetail, SessionSummary, SubagentDetail, ToolRunInfo, ToolRunStatus,
     TurnInfo,
     UsageLimit, UserMessage,
 };
@@ -65,7 +65,7 @@ use crate::theme::{
     scale, sent_bubble_bg, sent_bubble_border, shimmer_text, sidebar_grain, tint, BackdropGrid, GridLight, PointerGlow, MONO_FONT,
 };
 use crate::util::{
-    clock_utc, complete_directories, cwd_folder_label, elapsed_secs_since_rfc3339,
+    clock_utc, complete_directories, cwd_folder_label, elapsed_secs_since_rfc3339, pending_folder_label,
     ensure_trailing_sep, format_tokens, format_turn_subtext, is_existing_dir, normalize_cwd_key,
     parse_rfc3339, relative_time, search_picker_entries, strip_ansi, unique_aliases, CwdHistory,
     agent_group_key, base_provider, group_agent_entries, PickerEntry, PickerRowKind,
@@ -88,6 +88,7 @@ mod agent_commands;
 mod asks;
 mod commands;
 mod context_ring;
+mod device_pills;
 mod devices;
 mod docs;
 mod file_chips;
@@ -99,6 +100,7 @@ mod instance_pills;
 mod mcp;
 mod md_blocks;
 mod open_file;
+mod presence;
 mod mesh_demo;
 mod message_actions;
 mod model_pills;
@@ -109,8 +111,12 @@ mod remote;
 mod rich_code;
 mod run_on;
 mod schedules;
+mod session_removal;
+mod session_rename;
 mod session_status;
 mod titlebar;
+mod turn_tools;
+mod user_md;
 mod viewer;
 mod workspace;
 
@@ -121,6 +127,7 @@ use mcp::{McpSheetSnapshot, McpUiState};
 use providers::ProviderUiState;
 use remote::{RemoteFocus, RemoteSheetSnapshot, RemoteUiState};
 use run_on::{RunOnSnapshot, RunOnUiState};
+use session_rename::{RenameSite, SessionRename};
 use session_status::{RowBg, SessionStatusState};
 use schedules::{EditingMessage, EditingScheduleItem, SchedulePopover};
 
@@ -298,7 +305,10 @@ enum TimelineItem {
     },
     Section(ChatSection),
     Tool(ToolRunInfo),
+    /// An ended turn's line, at the turn's start (turn_tools.rs).
     TurnFinished(TurnInfo),
+    /// Why a turn failed, where it ended.
+    TurnFailed(TurnInfo),
     /// An agent's questions (`tc ask`).
     Ask(crate::protocol::AskInfo),
     /// Where the context was compacted (context_ring.rs).
@@ -312,7 +322,8 @@ impl TimelineItem {
             Self::TurnActive { started_at, .. } => started_at,
             Self::Section(s) => &s.created_at,
             Self::Tool(t) => &t.started_at,
-            Self::TurnFinished(t) => t.finished_at.as_deref().unwrap_or(&t.started_at),
+            Self::TurnFinished(t) => &t.started_at,
+            Self::TurnFailed(t) => t.finished_at.as_deref().unwrap_or(&t.started_at),
             Self::Ask(a) => &a.created_at,
             Self::Compaction(c) => &c.timestamp,
         }
@@ -321,11 +332,17 @@ impl TimelineItem {
     fn sort_order(&self) -> u8 {
         match self {
             Self::User(_) => 0,
-            Self::TurnActive { .. } => 1,
+            // The line of a turn, running or ended, comes before what the model does in it.
+            Self::TurnActive { .. } | Self::TurnFinished(_) => 1,
             Self::Tool(_) | Self::Section(_) | Self::Ask(_) => 2,
-            Self::TurnFinished(_) => 3,
+            Self::TurnFailed(_) => 3,
             Self::Compaction(_) => 4,
         }
+    }
+
+    /// Time order; at the same time a message, then a turn's line, then the rest.
+    fn sort(items: &mut [TimelineItem]) {
+        items.sort_by(|a, b| a.timestamp().cmp(b.timestamp()).then_with(|| a.sort_order().cmp(&b.sort_order())));
     }
 }
 
@@ -406,9 +423,13 @@ enum ConvRow {
     Images(Vec<(ToolRunInfo, PathBuf)>),
     User(UserMessage),
     Section(ChatSection),
-    Tool { tool: ToolRunInfo, children: Vec<ToolRunInfo> },
+    /// A tool call, and the ended turn whose fold it belongs to, if any.
+    Tool { tool: ToolRunInfo, children: Vec<ToolRunInfo>, turn: Option<String> },
     TurnActive { id: String, last_user_ts: Option<String> },
-    TurnFinished(TurnInfo),
+    /// An ended turn's line, and the tool calls it folds (turn_tools.rs).
+    TurnFinished(TurnInfo, turn_tools::TurnTools),
+    /// Why a turn failed, below what the model said (turn id, reason).
+    TurnError(String, String),
     /// An agent's questions, with a fingerprint of the card's UI state.
     Ask { ask: crate::protocol::AskInfo, ui: u64 },
     /// The active turn's thinking, in this session.
@@ -436,7 +457,8 @@ impl ConvRow {
             Self::Section(s) => format!("s:{}", s.id).into(),
             Self::Tool { tool, .. } => format!("t:{}", tool.id).into(),
             Self::TurnActive { id, .. } => format!("turn:{id}").into(),
-            Self::TurnFinished(t) => format!("turn:{}", t.id).into(),
+            Self::TurnFinished(t, _) => format!("turn:{}", t.id).into(),
+            Self::TurnError(id, _) => format!("turn-error:{id}").into(),
             Self::Ask { ask, .. } => format!("a:{}", ask.id).into(),
             Self::Thinking(sid) => format!("thinking:{sid}").into(),
             // Shares its key with the section it becomes, so the card does
@@ -469,8 +491,9 @@ impl ConvRow {
             }
             Self::User(m) => of(1, m),
             Self::Section(s) => of(2, s),
-            Self::Tool { tool, children } => of(3, &(tool, children)),
-            Self::TurnFinished(t) => of(4, t),
+            Self::Tool { tool, children, .. } => of(3, &(tool, children)),
+            Self::TurnFinished(t, tools) => of(4, &(t, tools)),
+            Self::TurnError(id, err) => of(6, &(id, err)),
             Self::Ask { ask, ui } => of(5, &(ask, ui)),
             Self::Compaction(c, expanded) => of(5, &(c, expanded)),
             _ => 0,
@@ -591,6 +614,8 @@ enum LinkAction {
     LinkedFile(String),
     /// A model pill (its `@model:"…"` handle): opens the model's profile card.
     ModelProfile(String),
+    /// A device pill (its device id): opens Devices focused on it.
+    Device(String),
 }
 
 #[derive(Clone)]
@@ -656,6 +681,9 @@ enum MenuAction {
     EqualizeTiles,
     FocusPane(i32, i32),
     OpenDevices,
+    /// A device pill's menu: put its pill in the composer / open Devices at it.
+    MentionDevice(String),
+    OpenDeviceFocus(String),
     AttachFile,
     OpenSchedulePopover(Point<Pixels>),
     ScheduleSendNow {
@@ -704,6 +732,8 @@ enum MenuAction {
     },
     /// The send button's menu: send the draft without asking for a reply.
     SendWithoutFollowUp,
+    /// Rename a session in place, in the sidebar row or on its tab.
+    RenameSession(String, RenameSite),
 }
 
 #[derive(Clone)]
@@ -841,9 +871,11 @@ pub enum Sheet {
 }
 
 /// Commands the desktop shell (`tray.rs`, `main.rs`) sends into the app.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppCommand {
     OpenSheet(Sheet),
+    /// A notification was clicked: show that session.
+    OpenSession(String),
 }
 
 impl TeaCodeApp {
@@ -852,9 +884,15 @@ impl TeaCodeApp {
         match command {
             AppCommand::OpenSheet(Sheet::Devices) => self.open_devices_sheet(cx),
             AppCommand::OpenSheet(Sheet::Mcp) => self.open_mcp_sheet(cx),
+            AppCommand::OpenSession(id) => {
+                self.select_session(id, cx);
+                cx.notify();
+            }
         }
     }
 }
+
+pub(crate) use providers::{provider_logo_key, provider_logo_svg};
 
 pub struct TeaCodeApp {
     pub(crate) client: DaemonClient,
@@ -872,6 +910,8 @@ pub struct TeaCodeApp {
     remote_ui: RemoteUiState,
     mcp_ui: McpUiState,
     context_ui: context_ring::ContextUiState,
+    /// Which ended turns' tool calls are open (turn_tools.rs).
+    turn_tools: turn_tools::TurnToolsUi,
     run_on_ui: RunOnUiState,
     /// `None` = all devices, `Some("__local__")` = this device, `Some(device_id)` = peer.
     session_device_filter: Option<String>,
@@ -882,6 +922,8 @@ pub struct TeaCodeApp {
     asks_ui: asks::AsksUi,
     /// Sidebar status clusters: unread tracking and the hovered tooltip.
     session_status: SessionStatusState,
+    /// The session title being edited in place (sidebar row or chat tab).
+    session_rename: SessionRename,
     macros: Vec<MacroInfo>,
     usage_limits: Vec<UsageLimit>,
 
@@ -949,6 +991,9 @@ pub struct TeaCodeApp {
     cwd_picker: Option<CwdPicker>,
     cwd_history: CwdHistory,
     active_cwd: Option<String>,
+    /// A new session's default folder (`~/teacode/<name>`), shown until the first message
+    /// makes it; `None` once the session has a folder or the user chose home.
+    pending_cwd: Option<String>,
     /// Repo status of `active_cwd` (branch switcher); `None` until the daemon answers.
     git_status: Option<GitStatus>,
     /// Normalized cwd of the last `git.status` request, to skip repeats.
@@ -1083,6 +1128,13 @@ impl TeaCodeApp {
         let schedule_edit_input = cx.new(|cx| TextInput::new("Scheduled message…", false, cx).with_field_height());
         let message_edit_input = cx.new(|cx| TextInput::new("Edit message…", true, cx));
         let invite_label_input = cx.new(|cx| TextInput::new("Label (optional)", false, cx).with_field_height());
+
+        let session_rename_input = cx.new(|cx| TextInput::new("Automatic title", false, cx).bare());
+        cx.subscribe(&session_rename_input, |this, input, ev, cx| match ev {
+            TextInputEvent::ContextMenu(pos) => this.open_input_menu(input, *pos, cx),
+            _ => {}
+        })
+        .detach();
 
         cx.subscribe(&rename_device_input, |this, _input, ev, cx| match ev {
             TextInputEvent::Submit(_) => this.commit_rename_device(cx),
@@ -1275,12 +1327,14 @@ impl TeaCodeApp {
             remote_ui: RemoteUiState::new(invite_label_input),
             mcp_ui,
             context_ui: Default::default(),
+            turn_tools: Default::default(),
             run_on_ui: RunOnUiState::new(run_on_cwd_input),
             session_device_filter: None,
             models: initial_models,
             provider_ui: ProviderUiState::default(),
             asks_ui: asks::AsksUi::default(),
             session_status: SessionStatusState::load(),
+            session_rename: SessionRename::new(session_rename_input),
             macros: Vec::new(),
             usage_limits: Vec::new(),
             sessions: initial_sessions,
@@ -1331,6 +1385,7 @@ impl TeaCodeApp {
             cwd_picker: None,
             cwd_history: CwdHistory::load(),
             active_cwd: None,
+            pending_cwd: None,
             git_status: None,
             git_status_key: None,
             git_input,
@@ -1463,6 +1518,11 @@ impl TeaCodeApp {
     /// before the focused input sees them.
     fn on_capture_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = ev.keystroke.key.as_str();
+
+        if matches!(key, "escape" | "enter") && self.session_rename_key(key, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
 
         if key == "escape" && crate::scroll::cancel_autoscroll(cx) {
             cx.stop_propagation();
@@ -1758,7 +1818,8 @@ impl TeaCodeApp {
             let items = self.picker_items();
             let files = self.picker_file_items(cx);
             let instances = self.picker_instance_items();
-            let count = items.len() + files.len() + instances.len();
+            let devices = self.picker_device_items();
+            let count = items.len() + files.len() + instances.len() + devices.len();
             if count == 0 && key != "escape" {
                 return;
             }
@@ -1789,6 +1850,8 @@ impl TeaCodeApp {
                         self.choose_file(hit, window, cx);
                     } else if let Some(hit) = instances.get(hi - items.len() - files.len()).cloned() {
                         self.choose_instance(hit, window, cx);
+                    } else if let Some(hit) = devices.get(hi - items.len() - files.len() - instances.len()).cloned() {
+                        self.choose_device(hit, window, cx);
                     }
                 }
                 "escape" => self.dismiss_picker(),
@@ -1901,6 +1964,8 @@ impl TeaCodeApp {
             };
             self.focus_neighbour(dx, dy, cx);
             true
+        } else if key == "f2" && !m.alt && !m.shift && !ctrl {
+            self.rename_active_session(window, cx)
         } else if key == "escape" {
             if self.is_active_streaming() {
                 self.stop_turn();
@@ -1993,6 +2058,7 @@ impl TeaCodeApp {
             }
             RpcInbox::Connected => {
                 self.connected = true;
+                presence::reset();
                 self.auth_error = None;
                 self.status_error = None;
                 self.client.call("models.list", "models.list", json!({}));
@@ -2025,6 +2091,8 @@ impl TeaCodeApp {
                     live.awaiting_reply = false;
                 }
             }
+            // Presence reports need no answer, and an older daemon refusing one is no news.
+            RpcInbox::Response { tag, .. } if tag == "client.presence" => {}
             RpcInbox::Response { tag, result } if tag.starts_with("git.") => {
                 self.handle_git_response(&tag, result, cx);
             }
@@ -2036,6 +2104,11 @@ impl TeaCodeApp {
                     || tag.starts_with("settings.") =>
             {
                 self.handle_devices_response(&tag, result, cx);
+            }
+            RpcInbox::Response { tag, result } if tag == "session.rename" => {
+                if let Err(err) = result {
+                    self.on_rename_failed(&err.to_string(), cx);
+                }
             }
             RpcInbox::Response { tag, result } if tag.starts_with("ask.") => {
                 self.handle_ask_response(&tag, result, cx);
@@ -2172,7 +2245,7 @@ impl TeaCodeApp {
                             }
                             if self.is_active(&id) {
                                 self.last_cache_stats = detail.cache_stats.clone();
-                                self.sync_cwd_from_session(detail.cwd.as_deref(), cx);
+                                self.sync_cwd_from_session(detail.cwd.as_deref(), detail.pending_cwd.as_deref(), cx);
                                 self.chat_scroll.scroll_to_bottom();
                             }
                             details_mut!(self).insert(id.clone(), detail);
@@ -2397,6 +2470,7 @@ impl TeaCodeApp {
     }
 
     fn handle_daemon_event(&mut self, ev: DaemonEvent, cx: &mut Context<Self>) {
+        crate::notify::observe(cx, &ev);
         match ev {
             DaemonEvent::SessionUpdated { session } => {
                 let was_working = self.sessions.iter().find(|s| s.id == session.id).is_some_and(|s| s.active_turn);
@@ -2408,9 +2482,12 @@ impl TeaCodeApp {
                 let is_active = self.is_active(&session.id);
                 self.session_status.on_session_updated(&session, was_working, is_active);
                 let updated_cwd = session.cwd.clone();
+                let updated_pending = session.pending_cwd.clone();
                 if let Some(detail) = details_mut!(self).get_mut(&session.id) {
                     detail.title = session.title;
                     detail.cwd = session.cwd;
+                    detail.pending_cwd = session.pending_cwd;
+                    detail.cwd_auto = session.cwd_auto;
                     detail.pinned_sections = session.pinned_sections;
                     detail.active_agents = session.active_agents;
                     detail.running_tools = session.running_tools;
@@ -2418,7 +2495,7 @@ impl TeaCodeApp {
                     detail.active_turn = session.active_turn;
                 }
                 if is_active {
-                    self.sync_cwd_from_session(updated_cwd.as_deref(), cx);
+                    self.sync_cwd_from_session(updated_cwd.as_deref(), updated_pending.as_deref(), cx);
                 }
             }
             DaemonEvent::UserMessage { session_id, message, subagent_id } => {
@@ -2888,6 +2965,7 @@ impl TeaCodeApp {
                 self.mcp_ui.servers = servers;
                 self.mcp_ui.loading = false;
             }
+            DaemonEvent::SessionDeleted { session_id } => self.on_session_deleted(session_id, cx),
             _ => {}
         }
     }
@@ -2924,16 +3002,7 @@ impl TeaCodeApp {
 
     fn cleanup_empty_session(&mut self, id: &str) {
         self.client.call("session.delete", "session.delete", json!({ "id": id }));
-        self.sessions.retain(|x| x.id != id);
-        self.session_status.forget_unlisted(&self.sessions);
-        self.live_sessions.remove(id);
-        details_mut!(self).remove(id);
-        self.newly_created_sessions.remove(id);
-        self.drafts.remove(id);
-        self.draft_attachments.remove(id);
-        self.draft_file_mentions.remove(id);
-        self.tilings.remove(id);
-        self.conv_scrolls.remove(id);
+        self.forget_session(id);
     }
 
     fn select_session(&mut self, id: String, cx: &mut Context<Self>) {
@@ -2958,9 +3027,10 @@ impl TeaCodeApp {
             let token_names: Vec<String> = self.pending_attachments.iter().map(|a| a.name.clone()).collect();
             let label = self.pill_labeler();
             let instance = self.instance_labeler_for(&id);
+            let device = self.device_labeler();
             self.chat_input.update(cx, |i, cx| {
                 i.set_media_tokens(token_names);
-                i.set_canonical(&next_draft, label, instance, cx);
+                i.set_canonical(&next_draft, label, instance, device, cx);
             });
         }
 
@@ -2970,6 +3040,7 @@ impl TeaCodeApp {
         }
         let updated_at = self.sessions.iter().find(|s| s.id == id).map(|s| s.updated_at.clone());
         self.session_status.mark_viewed(&id, updated_at.as_deref());
+        crate::notify::session_opened(cx, &id);
         // Keep background sessions running and subscribed — never unsubscribe or clear their live state.
         self.active_session_id = Some(id.clone());
         // Come back to whichever pane had focus in that session.
@@ -2977,12 +3048,17 @@ impl TeaCodeApp {
         self.selection.borrow_mut().clear();
         if let Some(detail) = self.session_details.get(&id).cloned() {
             self.last_cache_stats = detail.cache_stats.clone();
-            self.sync_cwd_from_session(detail.cwd.as_deref(), cx);
+            self.sync_cwd_from_session(detail.cwd.as_deref(), detail.pending_cwd.as_deref(), cx);
             self.sync_session_docs(&id, cx);
         } else {
             self.last_cache_stats = None;
-            let summary_cwd = self.sessions.iter().find(|s| s.id == id).and_then(|s| s.cwd.clone());
-            self.sync_cwd_from_session(summary_cwd.as_deref(), cx);
+            let (summary_cwd, summary_pending) = self
+                .sessions
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| (s.cwd.clone(), s.pending_cwd.clone()))
+                .unwrap_or_default();
+            self.sync_cwd_from_session(summary_cwd.as_deref(), summary_pending.as_deref(), cx);
         }
         self.client.call("session.get", "session.get", json!({ "id": id }));
         self.request_context_usage(&id);
@@ -3005,8 +3081,14 @@ impl TeaCodeApp {
     }
 
     fn create_session(&mut self, _cx: &mut Context<Self>) {
+        // A new session carries on in the folder in use, unless that is only the default one
+        // teacode made for this session: the new one gets a default folder of its own.
+        let default_folder = self
+            .active_session_id
+            .as_ref()
+            .is_some_and(|id| self.sessions.iter().any(|s| s.id == *id && s.cwd_auto));
         let params = match &self.active_cwd {
-            Some(cwd) if !cwd.is_empty() => json!({ "cwd": cwd }),
+            Some(cwd) if !cwd.is_empty() && !default_folder => json!({ "cwd": cwd }),
             _ => json!({}),
         };
         self.client.call("session.create", "session.create", params);
@@ -3015,24 +3097,12 @@ impl TeaCodeApp {
     fn delete_session(&mut self, id: String, cx: &mut Context<Self>) {
         self.confirm_delete = None;
         self.client.call("session.delete", "session.delete", json!({ "id": id }));
-        self.sessions.retain(|x| x.id != id);
-        self.session_status.forget_unlisted(&self.sessions);
-        self.live_sessions.remove(&id);
-        details_mut!(self).remove(&id);
-        self.newly_created_sessions.remove(&id);
-        self.drafts.remove(&id);
-        self.draft_attachments.remove(&id);
-        self.terminals.retain(|t| t.session_id != id);
-        if self.active_session_id.as_deref() == Some(id.as_str()) {
-            self.active_session_id = None;
-            self.active_tab = None;
+        // The daemon's `session.deleted` follows and finds nothing left to do.
+        let was_active = self.active_session_id.as_deref() == Some(id.as_str());
+        self.on_session_deleted(id, cx);
+        if !was_active {
+            self.toast("Session deleted", false, cx);
         }
-        if self.active_session_id.is_none() {
-            if let Some(next) = self.sessions.first().map(|s| s.id.clone()) {
-                self.select_session(next, cx);
-            }
-        }
-        self.toast("Session deleted", false, cx);
     }
 
     fn stop_turn(&mut self) {
@@ -3501,6 +3571,7 @@ impl TeaCodeApp {
                 self.open_profile_for_handle(&handle, anchor.unwrap_or(fallback), false, cx);
                 return;
             }
+            LinkAction::Device(id) => self.open_devices_focused(&id, cx),
         }
         cx.notify();
     }
@@ -3981,6 +4052,7 @@ impl TeaCodeApp {
                     anchor,
                     expanded_group,
                 });
+                self.ensure_device_list();
             }
             Some(_) => {}
             None => {
@@ -4186,14 +4258,18 @@ impl TeaCodeApp {
     // Working directory picker
     // -----------------------------------------------------------------------
 
-    fn sync_cwd_from_session(&mut self, cwd: Option<&str>, cx: &mut Context<Self>) {
-        let next = cwd
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && s != "~");
+    fn sync_cwd_from_session(&mut self, cwd: Option<&str>, pending: Option<&str>, cx: &mut Context<Self>) {
+        let next = session_folder(cwd).map(str::to_string);
         if let Some(ref p) = next {
             self.cwd_history.record(p);
         }
         self.active_cwd = next.clone();
+        // Only while the session has no folder yet.
+        self.pending_cwd = if next.is_none() && cwd.map(str::trim) != Some("~") {
+            pending.map(str::trim).filter(|p| !p.is_empty()).map(str::to_string)
+        } else {
+            None
+        };
         self.refresh_git_status(false);
         if self.cwd_picker.is_none() {
             let val = next.as_deref().unwrap_or("");
@@ -4208,6 +4284,8 @@ impl TeaCodeApp {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty() && s != "~");
         self.active_cwd = next.clone();
+        // A folder picked, or home chosen: either way the default folder isn't coming.
+        self.pending_cwd = None;
         let val = next.as_deref().unwrap_or("");
         self.cwd_input.update(cx, |i, cx| i.set_value(val, cx));
         if let Some(ref p) = next {
@@ -4215,11 +4293,17 @@ impl TeaCodeApp {
             self.cwd_history.save();
         }
         if let Some(sid) = self.active_session_id.clone() {
+            // The daemon keeps "home" as `~`, apart from a session that has no folder yet.
+            let kept = Some(next.clone().unwrap_or_else(|| "~".to_string()));
             if let Some(detail) = details_mut!(self).get_mut(&sid) {
-                detail.cwd = next.clone();
+                detail.cwd = kept.clone();
+                detail.pending_cwd = None;
+                detail.cwd_auto = false;
             }
             if let Some(summary) = self.sessions.iter_mut().find(|s| s.id == sid) {
-                summary.cwd = next.clone();
+                summary.cwd = kept;
+                summary.pending_cwd = None;
+                summary.cwd_auto = false;
             }
             self.client.call(
                 "session.setCwd",
@@ -4279,7 +4363,7 @@ impl TeaCodeApp {
         let session_cwds: Vec<String> = self
             .sessions
             .iter()
-            .filter_map(|s| s.cwd.clone())
+            .filter_map(|s| s.folder().map(String::from))
             .collect();
 
         let recent = self.cwd_history.suggestions(&session_cwds, &query);
@@ -4357,6 +4441,10 @@ impl TeaCodeApp {
     }
 
     fn open_input_menu(&mut self, input: Entity<TextInput>, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if let Some(id) = input.update(cx, |i, _| i.take_context_pill()).and_then(|h| crate::mentions::parse_device_handle(&h)) {
+            self.open_device_menu(&id, position, cx);
+            return;
+        }
         let (has_sel, empty) = {
             let i = input.read(cx);
             (i.has_selection(), i.value().is_empty())
@@ -4458,6 +4546,7 @@ impl TeaCodeApp {
                         entries.push(item("Show model", None, MenuAction::Link(link.clone())));
                         entries.push(item("Copy handle", None, MenuAction::CopyText(handle.clone(), "handle")));
                     }
+                    LinkAction::Device(_) => {}
                 }
             }
         }
@@ -4563,6 +4652,7 @@ impl TeaCodeApp {
             MenuAction::InsertMention => self.begin_mention(window, cx),
             MenuAction::OpenSession(id) => self.select_session(id, cx),
             MenuAction::CloseSubagentTab(sub_id) => self.close_subagent_tab(sub_id, cx),
+            MenuAction::RenameSession(id, site) => self.begin_rename_session(id, site, window, cx),
             MenuAction::DeleteSession(id) => self.open_confirm_delete(id),
             MenuAction::NewSession => self.create_session(cx),
             MenuAction::FilterSessions(filter) => self.session_device_filter = filter,
@@ -4615,6 +4705,8 @@ impl TeaCodeApp {
             MenuAction::EqualizeTiles => self.equalize_tiles(cx),
             MenuAction::FocusPane(dx, dy) => self.focus_neighbour(dx, dy, cx),
             MenuAction::OpenDevices => self.open_devices_sheet(cx),
+            MenuAction::MentionDevice(id) => self.mention_device(&id, window, cx),
+            MenuAction::OpenDeviceFocus(id) => self.open_devices_focused(&id, cx),
             MenuAction::AttachFile => self.attach_files_dialog(cx),
             MenuAction::OpenSchedulePopover(anchor) => {
                 self.open_schedule_popover_for_draft(Some(anchor), window, cx);
@@ -6211,11 +6303,38 @@ impl TeaCodeApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let blocks = self.parsed(content, is_streaming);
+        let children = self.render_md_block_list(&blocks, MdStyle::Reply, key_prefix, group, session_id, section_path, cx);
+
+        div()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .text_size(px(13.5))
+            .line_height(px(21.0))
+            .text_color(colors::TEXT_PRIMARY())
+            .children(children)
+    }
+
+    /// `blocks` drawn one under another: a reply's, a sent message's, or a quote's.
+    #[allow(clippy::too_many_arguments)]
+    fn render_md_block_list(
+        &self,
+        blocks: &[MdBlock],
+        style: MdStyle,
+        key_prefix: &str,
+        group: u8,
+        session_id: &str,
+        section_path: &str,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let cwd = self
             .session_details
             .get(session_id)
-            .and_then(|d| d.cwd.as_deref())
-            .or_else(|| self.active_detail().and_then(|d| d.cwd.as_deref()));
+            .and_then(|d| d.folder())
+            .or_else(|| self.active_detail().and_then(|d| d.folder()));
 
         // Pre-collect explicit `![alt](src)` image paths so we never duplicate them
         // when the same file is also linked inline in a text block.
@@ -6235,15 +6354,19 @@ impl TeaCodeApp {
             let mut linked_spans: Option<&[InlineSpan]> = None;
             let el = match block {
                 MdBlock::Heading { level, text } => {
-                    let size = match level {
-                        1 => px(18.0),
-                        2 => px(15.5),
-                        _ => px(14.0),
+                    // In a sent message headings step down so they don't dwarf the bubble (h1 is 1.15x its text).
+                    let size = match (style, level) {
+                        (MdStyle::Reply, 1) => px(18.0),
+                        (MdStyle::Reply, 2) => px(15.5),
+                        (MdStyle::Reply, _) => px(14.0),
+                        (MdStyle::Sent, 1) => px(15.5),
+                        (MdStyle::Sent, 2) => px(14.5),
+                        (MdStyle::Sent, _) => px(13.5),
                     };
                     div()
                         .w_full()
                         .min_w_0()
-                        .when(bidx > 0, |d| d.mt(px(6.)))
+                        .when(bidx > 0, |d| d.mt(px(if style == MdStyle::Sent { 3. } else { 6. })))
                         .text_size(size)
                         .line_height(size * 1.4)
                         .font_weight(FontWeight::SEMIBOLD)
@@ -6309,6 +6432,21 @@ impl TeaCodeApp {
                     linked_spans = Some(spans);
                     self.rich_text(key.clone(), group, spans, cx)
                 }
+                MdBlock::Quote { blocks: inner } => {
+                    let held = self.render_md_block_list(inner, style, &key, group, session_id, section_path, cx);
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .pl(px(10.0))
+                        .border_l_2()
+                        .border_color(colors::BORDER_STRONG())
+                        .text_color(colors::TEXT_SECONDARY())
+                        .flex()
+                        .flex_col()
+                        .gap(px(if style == MdStyle::Sent { 6. } else { 8. }))
+                        .children(held)
+                        .into_any_element()
+                }
                 MdBlock::StreamingPending => typing_dots(SharedString::from(key.clone())).into_any_element(),
             };
             children.push(el);
@@ -6347,18 +6485,7 @@ impl TeaCodeApp {
                 }
             }
         }
-
-        div()
-            .w_full()
-            .min_w_0()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .text_size(px(13.5))
-            .line_height(px(21.0))
-            .text_color(colors::TEXT_PRIMARY())
-            .children(children)
+        children
     }
 
     fn svg_file_cache_key(path: &Path) -> u64 {
@@ -6579,8 +6706,8 @@ impl TeaCodeApp {
         let cwd = self
             .session_details
             .get(session_id)
-            .and_then(|d| d.cwd.as_deref())
-            .or_else(|| self.active_detail().and_then(|d| d.cwd.as_deref()));
+            .and_then(|d| d.folder())
+            .or_else(|| self.active_detail().and_then(|d| d.folder()));
 
         let Some(visual) = resolve_visual_spec(spec_raw, |rel| {
             resolve_markdown_media_path_for_section(rel, cwd, Some(section_path))
@@ -7207,8 +7334,8 @@ impl TeaCodeApp {
         let cwd = self
             .session_details
             .get(session_id)
-            .and_then(|d| d.cwd.as_deref())
-            .or_else(|| self.active_detail().and_then(|d| d.cwd.as_deref()));
+            .and_then(|d| d.folder())
+            .or_else(|| self.active_detail().and_then(|d| d.folder()));
         let target = file_chips::image_src_target(src);
         let look = target.as_ref().map(|t| file_chips::look_up_file(&t.path, cwd, Some(section_path)));
         let card_name = || {
@@ -7577,7 +7704,8 @@ impl TeaCodeApp {
         let code_for_copy = code.to_string();
         let code_for_menu = code.to_string();
         let code_for_run = code.to_string();
-        let run_shell = runnable_codeblock_shell(lang);
+        // A sent message's code is only shown: running it is for what an agent wrote.
+        let run_shell = runnable_codeblock_shell(lang).filter(|_| !key.starts_with("msg:"));
         let run_key = format!("{session_id}:{}", key.trim_start_matches("pop:"));
         let active_run = self.running_codeblocks.get(&run_key).cloned();
         let is_running = active_run.is_some();
@@ -7808,14 +7936,18 @@ impl TeaCodeApp {
 
     fn render_user_message(&self, msg: &UserMessage, cx: &mut Context<Self>) -> AnyElement {
         let aliases = unique_aliases(&self.models);
+        // Markdown (a heading, a list, code, a diagram) is drawn like a reply, mentions kept as chips;
+        // plain prose keeps the bubble text below.
+        let md = self.user_markdown(msg);
         // Each token once, files first (they outrank a model alias sharing
         // their first word), each a chip in its accent.
         let mut tokens: Vec<UserToken> = Vec::new();
         // A file token `@src/app.rs:12` reads like a reply's file chip: an
         // icon in place of the `@`, the name, the lines dimmed; struck
         // through when the file is gone.
-        let file_labels: Vec<String> = msg.files.iter().map(|f| f.label.clone()).collect();
-        let cwd = self.active_detail().and_then(|d| d.cwd.as_deref());
+        let file_labels: Vec<String> =
+            if md.is_some() { Vec::new() } else { msg.files.iter().map(|f| f.label.clone()).collect() };
+        let cwd = self.active_detail().and_then(|d| d.folder());
         // Model handles read as their pills' labels.
         let shown = self.message_display(&msg.text);
         let src = shown.text.as_str();
@@ -7873,6 +8005,19 @@ impl TeaCodeApp {
             let shift = shifts.iter().rev().find(|(end, _)| *end <= p.start).map(|(_, d)| *d).unwrap_or(0);
             let start = (p.start as isize + shift) as usize;
             let range = start..start + p.end - p.start;
+            // A device pill: what it is on hover, Devices on click (see device_pills.rs).
+            if let Some(device_id) = crate::mentions::parse_device_handle(&p.handle) {
+                tokens.push(UserToken {
+                    range,
+                    accent: colors::ACCENT_LEAF(),
+                    suffix: None,
+                    tip: Some((self.device_tip(&device_id).into(), None)),
+                    link: Some(LinkAction::Device(device_id)),
+                    icon: None,
+                    missing: false,
+                });
+                continue;
+            }
             let suffix = crate::input::pill_device_suffix(&text, &crate::mentions::Pill { start: range.start, end: range.end, handle: String::new() });
             // An instance pill: its title on hover, its tab on click.
             let instance = crate::mentions::parse_agent_handle(&p.handle);
@@ -8008,6 +8153,8 @@ impl TeaCodeApp {
         }
         spans.sort_by_key(|(r, _)| r.start);
         color_links.sort_by_key(|(r, ..)| r.start);
+        let link_actions: Vec<LinkAction> = color_links.iter().map(|(_, a, _)| a.clone()).collect();
+        let msg_key = format!("msg:{}", msg.id);
         let text_for_menu = shown.text.clone();
         let is_unread = msg.is_unread();
         // Read in the last moment: the amber "unread" edge fades out once.
@@ -8034,8 +8181,11 @@ impl TeaCodeApp {
             .then(|| msg.mentions.iter().map(|m| format!("To @{}", self.mention_tip(m))).collect::<Vec<_>>().join("
 "));
 
+        let md_el = md.as_ref().map(|m| self.render_user_markdown(&msg.id, m, cx));
         let bubble = div()
                     .max_w(relative_px(0.82))
+                    // A diagram widens the bubble to its most.
+                    .when(md.as_ref().is_some_and(|m| m.has_diagram), |d| d.w(relative_px(0.82)))
                     .min_w_0()
                     .px(px(14.0))
                     .py(px(10.0))
@@ -8072,6 +8222,24 @@ impl TeaCodeApp {
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                            // A device pill under the pointer: its own menu.
+                            let device = {
+                                let sel = this.selection.borrow();
+                                sel.context_hit
+                                    .as_ref()
+                                    .filter(|h| h.key.as_ref() == msg_key)
+                                    .and_then(|h| h.link)
+                                    .and_then(|ix| match link_actions.get(ix) {
+                                        Some(LinkAction::Device(id)) => Some(id.clone()),
+                                        _ => None,
+                                    })
+                            };
+                            if let Some(id) = device {
+                                this.selection.borrow_mut().context_hit = None;
+                                this.open_device_menu(&id, ev.position, cx);
+                                cx.stop_propagation();
+                                return;
+                            }
                             if is_unread && (can_send_now || is_own_unread) {
                                 if let Some(sid) = sid_ctx.clone() {
                                     let mut entries = Vec::new();
@@ -8198,6 +8366,9 @@ impl TeaCodeApp {
                         )
                     })
                     .when(!is_editing, |d| {
+                        if let Some(el) = md_el {
+                            return d.child(el);
+                        }
                         d.child(
                             div()
                                 .min_w_0()
@@ -8845,7 +9016,7 @@ impl TeaCodeApp {
                 .filter(|s| !s.trim().is_empty())
         };
 
-        let session_cwd = self.sessions.iter().find(|s| s.id == session_id).and_then(|s| s.cwd.clone());
+        let session_cwd = self.sessions.iter().find(|s| s.id == session_id).and_then(|s| s.folder().map(String::from));
         let show_cmd = t
             .path
             .as_deref()
@@ -9612,6 +9783,8 @@ impl TeaCodeApp {
                         let cwd_menu = s.cwd.clone();
                         let is_active = active_id.as_deref() == Some(s.id.as_str());
                         let is_offline = s.offline;
+                        let renaming_here = self.session_rename.editing(&s.id, RenameSite::Sidebar);
+                        let sid_title = s.id.clone();
                         let is_peer = s.device.is_some()
                             || crate::protocol::parse_session_ref(&s.id).is_some_and(|r| r.device_id.is_some());
                         let group_name = SharedString::from(format!("sess-g-{}", s.id));
@@ -9621,7 +9794,13 @@ impl TeaCodeApp {
                         } else {
                             self.render_session_status(s, status, RowBg::new(is_active, group_name.clone()), cx)
                         };
-                        let folder = s.cwd.as_deref().filter(|c| !c.trim().is_empty()).map(cwd_folder_label);
+                        let folder = match (s.folder(), s.pending_cwd.as_deref()) {
+                            (Some(c), _) => Some(cwd_folder_label(c)),
+                            (None, Some(p)) => Some(pending_folder_label(p)),
+                            // The home folder, chosen.
+                            (None, None) if s.cwd.as_deref().map(str::trim) == Some("~") => Some("~".to_string()),
+                            _ => None,
+                        };
                         let enter = self.entrance(&format!("sess:{}", s.id), Duration::from_millis(420));
                         div()
                             .id(SharedString::from(format!("sess-{}", s.id)))
@@ -9662,18 +9841,39 @@ impl TeaCodeApp {
                                     this.toast("This device is offline", false, cx);
                                     return;
                                 }
+                                // A click in the rename field is the field's.
+                                if renaming_here {
+                                    return;
+                                }
                                 this.select_session(sid.clone(), cx);
                                 cx.notify();
                             }))
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                    // The field has its own menu (cut, copy, paste).
+                                    if renaming_here {
+                                        return;
+                                    }
                                     let mut entries = vec![
                                         item("Open", None, MenuAction::OpenSession(sid_menu.clone())),
+                                    ];
+                                    if this.is_owner() {
+                                        entries.push(MenuEntry::Item {
+                                            icon: None,
+                                            label: "Rename".into(),
+                                            hint: is_active.then_some("F2"),
+                                            action: MenuAction::RenameSession(sid_menu.clone(), RenameSite::Sidebar),
+                                            disabled: is_offline,
+                                            danger: false,
+                                            checked: false,
+                                        });
+                                    }
+                                    entries.extend([
                                         item("New session", Some("Ctrl+N"), MenuAction::NewSession),
                                         MenuEntry::Separator,
                                         item("Copy session ID", None, MenuAction::CopyText(sid_menu.clone(), "session ID")),
-                                    ];
+                                    ]);
                                     if let Some(c) = &cwd_menu {
                                         entries.push(item("Copy working directory", None, MenuAction::CopyText(c.clone(), "path")));
                                     }
@@ -9693,8 +9893,11 @@ impl TeaCodeApp {
                                     .flex()
                                     .items_center()
                                     .gap(px(8.))
-                                    .child(
+                                    .child(if renaming_here {
+                                        self.render_rename_field(SharedString::from(format!("sess-rename-{}", s.id)))
+                                    } else {
                                         div()
+                                            .id(SharedString::from(format!("sess-title-{}", s.id)))
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
@@ -9706,9 +9909,17 @@ impl TeaCodeApp {
                                             } else {
                                                 colors::TEXT_SECONDARY()
                                             })
-                                            .child(s.title.clone()),
-                                    )
-                                    .child(
+                                            // Double-click the title to rename it.
+                                            .on_click(cx.listener(move |this, ev: &ClickEvent, w, cx| {
+                                                if ev.click_count() >= 2 && !is_offline {
+                                                    this.begin_rename_session(sid_title.clone(), RenameSite::Sidebar, w, cx);
+                                                    cx.stop_propagation();
+                                                }
+                                            }))
+                                            .child(s.title.clone())
+                                            .into_any_element()
+                                    })
+                                    .when(!renaming_here, |d| d.child(
                                         div()
                                             .flex_shrink_0()
                                             .text_size(px(10.5))
@@ -9720,7 +9931,7 @@ impl TeaCodeApp {
                                             } else {
                                                 relative_time(&s.updated_at)
                                             }),
-                                    ),
+                                    )),
                             )
                             .child(
                                 // Folder on the left, status cluster on the right.
@@ -9763,6 +9974,7 @@ impl TeaCodeApp {
                                     .bg(colors::BG_HOVER())
                                     .text_color(colors::TEXT_MUTED())
                                     .opacity(0.0)
+                                    .when(renaming_here, |d| d.hidden())
                                     .group_hover(group_name, |st| st.opacity(1.0))
                                     .hover(|st| st.text_color(colors::ACCENT_RED()).bg(mix(colors::BG_HOVER(), colors::ACCENT_RED(), 0.16)))
                                     .tooltip(tooltip("Delete", None))
@@ -9945,23 +10157,51 @@ impl TeaCodeApp {
                         let chat_tab_id_menu = chat_tab_id.clone();
                         let chat_tooltip = format!("{} [{}]", chat_title, chat_tab_id);
                         let chat_tile_menu = self.tile_menu_entries(&ActiveTab::Chat);
-                        self.draggable(self.raise_tab("chat", tab_item(
+                        let renaming_tab = self.session_rename.editing(&active_sid, RenameSite::Tab);
+                        let rename_sid = active_sid.clone();
+                        let rename_sid_menu = active_sid.clone();
+                        let can_rename = !active_sid.is_empty() && self.is_owner();
+                        let chat_label: AnyElement = if renaming_tab {
+                            self.render_rename_field(SharedString::from("stab-main-chat-rename"))
+                        } else {
+                            div().flex_1().min_w_0().truncate().child(chat_title).into_any_element()
+                        };
+                        self.draggable(self.raise_tab("chat", tab_item_el(
                             SharedString::from("stab-main-chat"),
                             Icon::ChatCircle,
                             icon_color,
-                            chat_title,
+                            chat_label,
                             chat_active,
                         )), &ActiveTab::Chat, cx)
                         .children(self.tiled_mark(&ActiveTab::Chat, chat_active))
-                        .tooltip(tooltip(chat_tooltip, None))
-                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                        .when(!renaming_tab, |d| d.tooltip(tooltip(chat_tooltip, None)))
+                        .on_click(cx.listener(move |this, ev: &ClickEvent, w, cx| {
+                            if this.session_rename.editing(&rename_sid, RenameSite::Tab) {
+                                return;
+                            }
+                            // Double-click the tab to rename its session.
+                            if ev.click_count() >= 2 && can_rename {
+                                this.begin_rename_session(rename_sid.clone(), RenameSite::Tab, w, cx);
+                                return;
+                            }
                             this.active_tab = Some(ActiveTab::Chat);
                             cx.notify();
                         }))
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                if this.session_rename.editing(&rename_sid_menu, RenameSite::Tab) {
+                                    return;
+                                }
                                 let mut entries = chat_tile_menu.clone();
+                                if can_rename {
+                                    entries.push(icon_item(
+                                        Icon::PencilSimple,
+                                        "Rename session",
+                                        Some("F2"),
+                                        MenuAction::RenameSession(rename_sid_menu.clone(), RenameSite::Tab),
+                                    ));
+                                }
                                 entries.extend([
                                     icon_item(
                                         Icon::Copy,
@@ -10505,6 +10745,7 @@ impl TeaCodeApp {
         let answering_mention = !self.leading_mentions_from_input(&canonical_draft).is_empty();
         let can_send = !draft.trim().is_empty() || !self.pending_attachments.is_empty();
         let active_cwd = self.active_cwd.clone();
+        let pending_cwd = self.pending_cwd.clone();
         let default_model = self.active_default_model_label();
         let target_model = self.target_model_for_composer(&canonical_draft);
         let setup_card = self.render_provider_setup_card(&canonical_draft, cx);
@@ -10938,15 +11179,20 @@ impl TeaCodeApp {
                                     .on_click(cx.listener(|this, _ev, window, cx| this.begin_mention(window, cx))),
                             )
                             .child({
-                                let has_cwd = active_cwd.is_some();
-                                let cwd_label = active_cwd
-                                    .as_deref()
-                                    .map(cwd_folder_label)
-                                    .unwrap_or_else(|| "~".to_string());
-                                let cwd_tooltip = match &active_cwd {
-                                    Some(full) => full.clone(),
-                                    None => "Working folder: home".to_string(),
+                                // A new session's default folder, not made until the first message.
+                                let pending = pending_cwd.clone();
+                                let has_cwd = active_cwd.is_some() || pending.is_some();
+                                let cwd_label = match (&pending, &active_cwd) {
+                                    (Some(p), _) => pending_folder_label(p),
+                                    (None, Some(c)) => cwd_folder_label(c),
+                                    (None, None) => "~".to_string(),
                                 };
+                                let cwd_tooltip = match (&pending, &active_cwd) {
+                                    (Some(p), _) => format!("Created when you send your first message ({p})"),
+                                    (None, Some(full)) => full.clone(),
+                                    (None, None) => "Working folder: home".to_string(),
+                                };
+                                let is_pending = pending.is_some();
                                 let picker_open = self.cwd_picker.is_some();
                                 div()
                                     .flex_shrink_0()
@@ -10974,7 +11220,8 @@ impl TeaCodeApp {
                                             .cursor_pointer()
                                             .hover(|s| s.text_color(colors::TEXT_PRIMARY()))
                                             .text_size(px(12.0))
-                                            .text_color(if has_cwd { colors::TEXT_PRIMARY() } else { colors::TEXT_SECONDARY() })
+                                            .text_color(if has_cwd && !is_pending { colors::TEXT_PRIMARY() } else { colors::TEXT_SECONDARY() })
+                                            .when(is_pending, |d| d.italic())
                                             .when(!picker_open, |d| d.tooltip(tooltip(cwd_tooltip, None)))
                                             .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
                                                 if this.cwd_picker.is_some() {
@@ -10990,7 +11237,7 @@ impl TeaCodeApp {
                                             .child(icon(
                                                 Icon::Folder,
                                                 scale::ICON,
-                                                if has_cwd { colors::ACCENT_BLUE() } else { colors::TEXT_SECONDARY() },
+                                                if has_cwd && !is_pending { colors::ACCENT_BLUE() } else { colors::TEXT_SECONDARY() },
                                             ))
                                             .child(div().min_w_0().truncate().child(cwd_label)),
                                     )
@@ -11947,6 +12194,22 @@ impl TeaCodeApp {
                 rows.push(self.render_instance_row(hit, pos == picker.highlighted, live, id, cx));
             }
         }
+        // This device, linked peers and tailnet devices (see device_pills.rs).
+        let devices = self.picker_devices(&picker.mode, &picker.query);
+        if !devices.is_empty() {
+            rows.push(
+                section_label("Devices")
+                    .px(px(10.))
+                    .pt(px(if rows.is_empty() { 2. } else { 8. }))
+                    .pb(px(4.))
+                    .into_any_element(),
+            );
+            for (k, hit) in devices.iter().enumerate() {
+                let pos = items.len() + files.len() + instances.len() + k;
+                let id = SharedString::from(format!("{id_pfx}-dev-{k}"));
+                rows.push(self.render_device_row(hit, pos == picker.highlighted, live, id, cx));
+            }
+        }
         if rows.is_empty() {
             rows.push(
                 div()
@@ -12761,7 +13024,10 @@ impl TeaCodeApp {
         let streaming_active = self.is_active_streaming();
         let streaming = streaming_active || !self.active_streaming_sections().is_empty();
         let no_pending_jump = self.pending_scroll_section.borrow().is_none();
-        if at_bottom && no_pending_jump && (streaming || grew) {
+        // A toggled "Worked for …" line is held where it is on screen while its
+        // rows come or go: the chat doesn't follow the bottom meanwhile.
+        let holding_line = self.hold_turn_line(&pane_key);
+        if at_bottom && no_pending_jump && (streaming || grew) && !holding_line {
             self.chat_scroll.scroll_to_bottom();
         }
         // A message sent without follow-up starts no turn, so nothing keeps
@@ -12899,12 +13165,17 @@ impl TeaCodeApp {
         let sigs: Vec<u64> = rows.iter().map(ConvRow::signature).collect();
         // The latest message docks its action bar in the bottom pad, which
         // keeps room for it either way: no row changes height when the bar
-        // moves on to a new reply. While anything but a turn summary follows
-        // that message (a turn is running), its bar shows on hover only.
+        // moves on to a new reply. While anything but a turn summary (or a
+        // failed turn's reason) follows that message (a turn is running), its
+        // bar shows on hover only.
         let latest_ix = rows
             .iter()
             .rposition(|r| matches!(r, ConvRow::User(_) | ConvRow::Section(_)))
-            .filter(|&ix| rows[ix + 1..].iter().all(|r| matches!(r, ConvRow::TurnFinished(_) | ConvRow::BottomPad)));
+            .filter(|&ix| {
+                rows[ix + 1..]
+                    .iter()
+                    .all(|r| matches!(r, ConvRow::TurnFinished(..) | ConvRow::TurnError(..) | ConvRow::BottomPad))
+            });
         let latest = latest_ix.map(|ix| keys[ix].clone());
         let list = self.chat_scroll.list();
         match &old {
@@ -13006,6 +13277,11 @@ impl TeaCodeApp {
             if turn.finished_at.is_some() {
                 timeline.push(TimelineItem::TurnFinished(turn.clone()));
             }
+            // A failed turn also says why, where it ended, not only in a toast
+            // the owner may never have seen (another session was open, or none).
+            if turn.error.as_deref().is_some_and(|e| !e.trim().is_empty()) {
+                timeline.push(TimelineItem::TurnFailed(turn.clone()));
+            }
         }
         timeline.extend(self.active_asks().into_iter().cloned().map(TimelineItem::Ask));
         if let (None, Some(d)) = (active_sub, detail) {
@@ -13021,11 +13297,14 @@ impl TeaCodeApp {
                 .and_then(|l| l.active_turn_started_at.clone())
                 .or(last_user_ts.clone())
                 .unwrap_or_default();
-            timeline.push(TimelineItem::TurnActive { id, started_at });
+            // The line of a turn that just ended takes the place of the running one.
+            if !turns.iter().any(|t| t.id == id && t.finished_at.is_some()) {
+                timeline.push(TimelineItem::TurnActive { id, started_at });
+            }
         }
-        timeline.sort_by(|a, b| a.timestamp().cmp(b.timestamp()).then_with(|| a.sort_order().cmp(&b.sort_order())));
+        TimelineItem::sort(&mut timeline);
 
-        let session_cwd = detail.and_then(|d| d.cwd.as_deref());
+        let session_cwd = detail.and_then(|d| d.folder());
         let empty = timeline.is_empty() && streaming_sections.is_empty();
         let mut rows = vec![ConvRow::TopPad];
         if has_interrupted {
@@ -13035,7 +13314,21 @@ impl TeaCodeApp {
             rows.push(ConvRow::Empty);
         }
         let hidden_switches = hidden_switch_rows(&timeline);
-        let mut items = timeline.into_iter().filter(|it| !matches!(it, TimelineItem::Tool(t) if hidden_switches.contains(&t.id))).peekable();
+        // An ended turn's tool calls fold into its "Worked for …" line.
+        let mut folds = turn_tools::plan_turn_tools(
+            &timeline,
+            |turn| self.turn_tools_expanded(turn),
+            |turn| self.turn_tools_closing(turn),
+            // An image read is drawn as the image; a run holding a delegation shows it.
+            |t| {
+                resolve_tool_image_path(t, session_cwd).is_some()
+                    || children_by_parent.get(&t.id).is_some_and(|c| c.iter().any(|c| !turn_tools::folds_away(c)))
+            },
+        );
+        let mut items = timeline
+            .into_iter()
+            .filter(|it| !matches!(it, TimelineItem::Tool(t) if hidden_switches.contains(&t.id) || folds.hidden.contains(&t.id)))
+            .peekable();
         while let Some(item) = items.next() {
             match item {
                 TimelineItem::Tool(tool) => {
@@ -13050,12 +13343,17 @@ impl TeaCodeApp {
                         rows.push(ConvRow::Images(images));
                     } else {
                         let children = children_by_parent.get(&tool.id).cloned().unwrap_or_default();
-                        rows.push(ConvRow::Tool { tool, children });
+                        let turn = folds.turn_of.get(&tool.id).cloned();
+                        rows.push(ConvRow::Tool { tool, children, turn });
                     }
                 }
                 TimelineItem::User(m) => rows.push(ConvRow::User(m)),
                 TimelineItem::Section(s) => rows.push(ConvRow::Section(s)),
-                TimelineItem::TurnFinished(t) => rows.push(ConvRow::TurnFinished(t)),
+                TimelineItem::TurnFinished(t) => {
+                    let tools = folds.turns.remove(&t.id).unwrap_or_default();
+                    rows.push(ConvRow::TurnFinished(t, tools));
+                }
+                TimelineItem::TurnFailed(t) => rows.push(ConvRow::TurnError(t.id, t.error.unwrap_or_default())),
                 TimelineItem::TurnActive { id, .. } => rows.push(ConvRow::TurnActive { id, last_user_ts: last_user_ts.clone() }),
                 TimelineItem::Ask(ask) => {
                     let ui = self.ask_ui_signature(&ask);
@@ -13160,9 +13458,13 @@ impl TeaCodeApp {
                 let el = self.wrap_section_card(sec, card, cx);
                 self.enter_item(key, el)
             }
-            ConvRow::Tool { tool, children } => {
+            ConvRow::Tool { tool, children, turn } => {
                 let el = self.render_tool_card(&session_id, tool, children, cx);
-                self.enter_item(key, el)
+                match turn {
+                    // A row of an ended turn's fold appears and leaves with the fold.
+                    Some(turn) => self.turn_tools_row(turn, el),
+                    None => self.enter_item(key, el),
+                }
             }
             ConvRow::TurnActive { id, last_user_ts } => {
                 // Live figures are read now, not when the row was built.
@@ -13182,46 +13484,12 @@ impl TeaCodeApp {
                 let el = self.render_turn_subtext(id, true, elapsed_secs, tokens_used, usage_percent, usage_label.as_deref());
                 self.enter_item(key, el)
             }
-            ConvRow::TurnFinished(turn) => {
-                let duration_secs = turn
-                    .duration_ms
-                    .map(|ms| ms / 1000)
-                    .or_else(|| {
-                        let s = parse_rfc3339(&turn.started_at)?;
-                        let f = parse_rfc3339(turn.finished_at.as_deref()?)?;
-                        Some((f - s).max(0) as u64)
-                    })
-                    .unwrap_or(0);
-                let subtext = self.render_turn_subtext(
-                    &turn.id,
-                    false,
-                    duration_secs,
-                    turn.tokens_used,
-                    turn.usage_percent,
-                    turn.usage_label.as_deref(),
-                );
-                // A failed turn says why in the transcript, not only in a toast the
-                // owner may never have seen (another session was open, or none).
-                let el = match turn.error.as_deref().filter(|e| !e.trim().is_empty()) {
-                    Some(err) => div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("turn-error-{}", turn.id)))
-                                .w_full()
-                                .min_w_0()
-                                .px(px(2.0))
-                                .text_size(px(12.5))
-                                .text_color(colors::ACCENT_RED())
-                                .child(SharedString::from(format!("Turn failed: {}", err.trim()))),
-                        )
-                        .child(subtext)
-                        .into_any_element(),
-                    None => subtext,
-                };
+            ConvRow::TurnFinished(turn, tools) => {
+                let el = self.render_turn_finished_line(turn, *tools, cx);
+                self.enter_item(key, el)
+            }
+            ConvRow::TurnError(id, error) => {
+                let el = self.render_turn_error(id, error);
                 self.enter_item(key, el)
             }
             ConvRow::Thinking(_) => {
@@ -13454,6 +13722,7 @@ impl TeaCodeApp {
 impl Render for TeaCodeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.viewport_h.set(f32::from(window.viewport_size().height));
+        self.sync_presence(window);
         let frame_stats = crate::frame_stats::enabled();
         if frame_stats {
             crate::frame_stats::begin_frame();
@@ -13808,7 +14077,7 @@ type FileLookFn<'a> = &'a dyn Fn(&file_chips::FileTarget) -> Option<file_chips::
 fn rich_from_inlines_with(spans: &[InlineSpan], files: FileLookFn) -> RichText {
     let mut text = String::new();
     let mut items: Vec<(Range<usize>, RichItem)> = Vec::new();
-    flatten_inlines(spans, false, files, &mut text, &mut items);
+    flatten_inlines(spans, Fmt::default(), files, &mut text, &mut items);
 
     let link_ranges: Vec<Range<usize>> =
         items.iter().filter(|(_, i)| matches!(i, RichItem::Link(..))).map(|(r, _)| r.clone()).collect();
@@ -13909,15 +14178,89 @@ fn start_push(text: &mut String, s: &str) -> Range<usize> {
     start..text.len()
 }
 
+/// Whose markdown a block list is: a reply's, or one a person sent (smaller headings, tighter).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MdStyle {
+    Reply,
+    Sent,
+}
+
+/// What inline text around a span is: bold, italic, struck through.
+#[derive(Clone, Copy, Default)]
+struct Fmt {
+    bold: bool,
+    italic: bool,
+    strike: bool,
+}
+
+/// A mention in a sent message (crate::user_md) as a chip, looking as it does in a plain
+/// message: a file like a reply's file chip, the rest as tinted words.
+fn push_pill(text: &mut String, items: &mut Vec<(Range<usize>, RichItem)>, p: &PillSpan) {
+    let tip: LinkTip = p.tip.clone().map(|t| (SharedString::from(t), p.tip_hint));
+    // A chip never breaks at its own hyphens.
+    let hold = |s: &str| s.replace('-', &crate::prompt_link::NB_HYPHEN.to_string());
+    let (label_text, suffix_text) = (hold(&p.label), p.suffix.as_deref().map(hold));
+    if let PillLink::File { path, lines, dir, image } = &p.link {
+        let icon = if *dir {
+            Icon::Folder
+        } else if *image {
+            Icon::Image
+        } else {
+            Icon::File
+        };
+        let link = LinkAction::OpenFile(PathBuf::from(path), *lines);
+        let chip = ChipSpec {
+            icon,
+            accent: colors::ACCENT_AMBER(),
+            subtle: true,
+            label: &label_text,
+            suffix: suffix_text.as_deref(),
+            caret: false,
+            bold: false,
+            muted: p.missing,
+            link,
+            tip,
+        };
+        push_chip(text, items, chip);
+        return;
+    }
+    let accent = match p.kind {
+        PillKind::Macro => colors::ACCENT_PURPLE(),
+        PillKind::Media => colors::ACCENT_GREEN(),
+        _ => colors::ACCENT_BLUE(),
+    };
+    let link = match &p.link {
+        PillLink::Model(handle) => Some(LinkAction::ModelProfile(handle.clone())),
+        PillLink::Tab(tab) => Some(LinkAction::FocusTab(tab.clone())),
+        _ => None,
+    };
+    let start = text.len();
+    let label = start_push(text, &label_text);
+    items.push((label, RichItem::Style(chip_text(accent))));
+    if let Some(sfx) = &suffix_text {
+        let r = start_push(text, sfx);
+        let style = if p.kind == PillKind::Model { crate::input::pill_device_text() } else { chip_suffix_text(accent) };
+        items.push((r, RichItem::Style(style)));
+    }
+    let whole = start..text.len();
+    items.push((whole.clone(), RichItem::Chip(accent.into(), false)));
+    if let Some(l) = link {
+        items.push((whole, RichItem::Link(l, tip)));
+    }
+}
+
 
 fn flatten_inlines(
     spans: &[InlineSpan],
-    bold: bool,
+    fmt: Fmt,
     files: FileLookFn,
     text: &mut String,
     items: &mut Vec<(Range<usize>, RichItem)>,
 ) {
+    let bold = fmt.bold;
     let weight = if bold { Some(FontWeight::SEMIBOLD) } else { None };
+    let plain = || SpanStyle { weight, italic: fmt.italic, strikethrough: fmt.strike, ..Default::default() };
+    let is_plain = weight.is_some() || fmt.italic || fmt.strike;
     let style = |items: &mut Vec<(Range<usize>, RichItem)>, r: Range<usize>, st: Option<SpanStyle>| {
         if let Some(st) = st.filter(|_| !r.is_empty()) {
             items.push((r, RichItem::Style(st)));
@@ -13931,11 +14274,18 @@ fn flatten_inlines(
         match span {
             InlineSpan::Text(t) => {
                 let r = start_push(text, t);
-                style(items, r, weight.map(|w| SpanStyle { weight: Some(w), ..Default::default() }));
+                style(items, r, is_plain.then(plain));
             }
             InlineSpan::Bold(inner) => {
-                flatten_inlines(inner, true, files, text, items);
+                flatten_inlines(inner, Fmt { bold: true, ..fmt }, files, text, items);
             }
+            InlineSpan::Italic(inner) => {
+                flatten_inlines(inner, Fmt { italic: true, ..fmt }, files, text, items);
+            }
+            InlineSpan::Strike(inner) => {
+                flatten_inlines(inner, Fmt { strike: true, ..fmt }, files, text, items);
+            }
+            InlineSpan::Pill(pill) => push_pill(text, items, pill),
             InlineSpan::Code(c) => {
                 let r = start_push(text, c);
                 style(items, r, Some(SpanStyle {
@@ -14906,6 +15256,17 @@ fn tab_item(
     label: impl Into<SharedString>,
     active: bool,
 ) -> StatefulHoverDiv {
+    tab_item_el(id, which, icon_color, div().flex_1().min_w_0().truncate().child(label.into()).into_any_element(), active)
+}
+
+/// A tab whose label is any element (the chat tab swaps in its rename field).
+fn tab_item_el(
+    id: impl Into<gpui::ElementId>,
+    which: Icon,
+    icon_color: Rgba,
+    label: AnyElement,
+    active: bool,
+) -> StatefulHoverDiv {
     let fg = if active { colors::TEXT_PRIMARY() } else { colors::TEXT_SECONDARY() };
     div()
         .id(id)
@@ -14944,7 +15305,7 @@ fn tab_item(
                 .hover(|s| s.bg(colors::BG_HOVER()).text_color(colors::TEXT_PRIMARY()))
         })
         .child(icon(which, 13.5, icon_color))
-        .child(div().flex_1().min_w_0().truncate().child(label.into()))
+        .child(label)
 }
 
 #[cfg(test)]

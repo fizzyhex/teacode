@@ -434,6 +434,35 @@ describe("guests", () => {
     expect(o.events.some((e) => e.type === "models.updated")).toBe(true);
   });
 
+  test("session.delete broadcasts session.deleted: owners always, a guest only for their session", async () => {
+    const { o, g, mine, other } = await setup("view");
+    const second = await owner("Laptop");
+    // Subscribed elsewhere, an owner still hears of every deletion (it feeds the sidebar).
+    await o.call("session.subscribe", { id: mine });
+    const spare = await o.call<{ id: string }>("session.create", { title: "Spare", cwd: root });
+
+    await second.call("session.delete", { id: other });
+    const seen = await o.waitForEvent<Extract<DaemonEvent, { type: "session.deleted" }>>(
+      (e) => e.type === "session.deleted" && e.sessionId === other,
+    );
+    expect(seen.sessionId).toBe(other);
+    await second.waitForEvent((e) => e.type === "session.deleted" && e.sessionId === other);
+    // Gone from disk too.
+    expect(await o.call<Array<{ id: string }>>("session.list")).not.toContainEqual(expect.objectContaining({ id: other }));
+    await o.call("session.delete", { id: spare.id });
+    await o.waitForEvent((e) => e.type === "session.deleted" && e.sessionId === spare.id);
+
+    // The guest heard nothing of sessions that aren't theirs...
+    await sleep(50);
+    expect(g.events.some((e) => e.type === "session.deleted")).toBe(false);
+    // ...but is told when theirs goes.
+    await o.call("session.delete", { id: mine });
+    const own = await g.waitForEvent<Extract<DaemonEvent, { type: "session.deleted" }>>(
+      (e) => e.type === "session.deleted",
+    );
+    expect(own.sessionId).toBe(mine);
+  });
+
   test("approval prompts can be answered only for the guest's session, at drive", async () => {
     const { g, mine, other } = await setup("drive");
     const broker = engine.registry.permissions;

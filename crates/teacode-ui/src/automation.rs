@@ -16,6 +16,7 @@
 //!   press <x> <y> [left|middle]    (button down and held: later `move`s drag)
 //!   release <x> <y> [left|middle]  (button up)
 //!   scroll <x> <y> <notches>  (mouse wheel; positive = up, one notch = 120)
+//!   ctrlscroll <x> <y> <notches>  (a wheel notch with Ctrl held, dispatched in-app: zooms diagrams)
 //!   type <text...>            (each char dispatched as a keystroke)
 //!   key <keystroke>           (gpui syntax, e.g. `enter`, `ctrl-a`, `shift-enter`)
 //!   fileenter <x> <y> <path...>  (files dragged in from outside, one path per argument)
@@ -24,13 +25,16 @@
 //!   fileleave                 (the file drag leaves the window)
 //!   shot <path.png>
 //!   tab <tab_id>              (focus a tab: `<session>:chat`, `<session>:sub:<id>`; opens the session)
+//!   minimize / restore        (teacode's own window, e.g. to test notifications)
+//!   toast <arguments> [text]  (a notification click, as Windows sends it; text fills the reply box)
+//!   sheet devices|mcp         (opens that sheet)
 //!   quit
 
 use std::time::Duration;
 
 use gpui::{
     point, px, AnyWindowHandle, AsyncApp, ExternalPaths, FileDropEvent, Keystroke, Modifiers,
-    MouseButton, MouseDownEvent, MouseUpEvent, Pixels, PlatformInput, Point,
+    MouseButton, MouseDownEvent, MouseUpEvent, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent,
 };
 
 pub fn spawn_if_requested(window: AnyWindowHandle, cx: &gpui::App) {
@@ -127,6 +131,22 @@ async fn run(window: AnyWindowHandle, script: String, cx: &mut AsyncApp) {
                     sleep(cx, 40).await;
                 }
             }
+            "ctrlscroll" => {
+                let to = point(px(num(0)), px(num(1)));
+                move_to(window, cx, &mut mouse, to, None, 3).await;
+                let notches = num(2) as i32;
+                for _ in 0..notches.unsigned_abs() {
+                    let ev = ScrollEvent {
+                        position: to,
+                        // One notch is three lines, as Windows reports it.
+                        delta: ScrollDelta::Lines(point(0.0, 3.0 * notches.signum() as f32)),
+                        modifiers: Modifiers { control: true, ..Default::default() },
+                        ..Default::default()
+                    };
+                    let _ = window.update(cx, |_, w, cx| w.dispatch_event(PlatformInput::Scroll(ev), cx));
+                    sleep(cx, 40).await;
+                }
+            }
             "type" => {
                 for ch in rest.chars() {
                     let key = if ch == ' ' { "space".to_string() } else { ch.to_lowercase().to_string() };
@@ -186,6 +206,35 @@ async fn run(window: AnyWindowHandle, script: String, cx: &mut AsyncApp) {
                 });
                 if !matches!(res, Ok(true)) {
                     eprintln!("[automation] line {}: no tab `{tab_id}`", lineno + 1);
+                }
+            }
+            "toast" => {
+                // `toast <arguments> [reply text…]`: a toast click, as Windows would send it.
+                let (args, reply) = rest.trim().split_once(' ').unwrap_or((rest.trim(), ""));
+                let inputs = if reply.is_empty() { Vec::new() } else { vec![("reply".to_string(), reply.to_string())] };
+                crate::notify::platform::inject_activation(args.to_string(), inputs);
+            }
+            "minimize" => {
+                let _ = window.update(cx, |_, w, _| capture::show_window(w, 6));
+            }
+            "restore" => {
+                let _ = window.update(cx, |_, w, _| capture::show_window(w, 9));
+            }
+            "sheet" => {
+                let sheet = match rest.trim() {
+                    "devices" => Some(crate::app::Sheet::Devices),
+                    "mcp" => Some(crate::app::Sheet::Mcp),
+                    _ => None,
+                };
+                match sheet {
+                    Some(sheet) => {
+                        let _ = window.update(cx, |root, _, cx| {
+                            if let Ok(app) = root.downcast::<crate::app::TeaCodeApp>() {
+                                app.update(cx, |app, cx| app.run_command(crate::app::AppCommand::OpenSheet(sheet), cx));
+                            }
+                        });
+                    }
+                    None => eprintln!("[automation] line {}: no sheet `{}`", lineno + 1, rest.trim()),
                 }
             }
             "quit" => {
@@ -304,6 +353,16 @@ mod capture {
     #[link(name = "user32")]
     extern "system" {
         fn PostMessageW(h: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+        fn ShowWindow(h: isize, cmd: i32) -> i32;
+    }
+
+    /// Minimises (6) or restores (9) teacode's own window.
+    pub fn show_window(window: &gpui::Window, cmd: i32) {
+        if let Some(hwnd) = hwnd_of(window) {
+            unsafe {
+                ShowWindow(hwnd, cmd);
+            }
+        }
     }
 
     fn hwnd_of(window: &gpui::Window) -> Option<isize> {
@@ -406,6 +465,7 @@ mod capture {
 mod capture {
     pub fn post_mouse(_: &gpui::Window, _: u32, _: usize, _: gpui::Point<gpui::Pixels>) {}
     pub fn post_wheel(_: &gpui::Window, _: i32, _: gpui::Point<gpui::Pixels>) {}
+    pub fn show_window(_: &gpui::Window, _: i32) {}
     pub fn capture_window(_: &gpui::Window, _: &str) -> Result<(), String> {
         Err("capture is only implemented on Windows".into())
     }

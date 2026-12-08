@@ -883,7 +883,6 @@ impl TeaCodeApp {
         let mouse_editor = editor.clone();
         let right_editor = editor.clone();
         let doc_id = id.to_string();
-        let is_note = editor.read(cx).kind == DocKind::Note;
         let column = div()
             .relative()
             .when_some(col_w, |d, w| d.w(w))
@@ -898,8 +897,8 @@ impl TeaCodeApp {
             .id(SharedString::from(format!("doc-pane-{id}")))
             .relative()
             .size_full()
-            // A note is a page of its own: the whole tab is opaque, with no backdrop grid behind it.
-            .when(is_note, |d| d.bg(colors::BG_ELEVATED()))
+            // A document is a page of its own: the whole tab is opaque, with no backdrop grid behind it.
+            .bg(colors::BG_ELEVATED())
             .min_w_0()
             .track_focus(&focus)
             .key_context("Doc")

@@ -1,4 +1,6 @@
-import { useEffect, useMemo, useState } from "preact/hooks";
+import { signal } from "@preact/signals";
+import type { ComponentChildren, RefObject } from "preact";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { hasFileToken } from "../lib/composer.ts";
 import { formatClockTime } from "../lib/format.ts";
 import { fetchAuthenticatedMedia } from "../lib/media.ts";
@@ -31,12 +33,16 @@ import { compactionInProgress } from "../state/context.ts";
 import { DeliveryTicks } from "./DeliveryTicks.tsx";
 import { NO_FOLLOW_UP_LABEL, shouldShowDeliveryTicks } from "../lib/delivery.ts";
 import { hiddenSwitchRowIds } from "../lib/handover.ts";
+import { holdLine } from "../lib/line-hold.ts";
+import { formatTurnSummary, groupFolded, planTurnTools, turnEntries, type TurnFold } from "../lib/turn-tools.ts";
 import { reasoningLabel } from "../lib/composer.ts";
 import { sectionByline, type SectionByline } from "../lib/section-author.ts";
 import { ProviderLogo } from "./ProviderLogo.tsx";
 import { AskCard } from "./AskCard.tsx";
 import { Icon, type IconName } from "./Icon.tsx";
-import { FileChip, MarkdownBody, UserText } from "./MessageBody.tsx";
+import { FileChip, MarkdownBody, UserText, useUserMessageMenu } from "./MessageBody.tsx";
+import { useContextMenu } from "./ContextMenu.tsx";
+import { imageMenu, toolRowMenu } from "../lib/context-menus.ts";
 import { CommandText, OutputText } from "./RichCode.tsx";
 // Model pills and the profile card (composer stream).
 import { implicitRouteTitle, plainText } from "../lib/pills.ts";
@@ -85,6 +91,13 @@ function AuthenticatedImage({
   const [failed, setFailed] = useState(false);
   const token = storedAuth.value?.token ?? "";
   const svg = isSvgPath(rawPath);
+  // Desktop: the picture's menu (an SVG never opens as a page of its own).
+  const picRef = useRef<HTMLElement>(null);
+  useContextMenu(
+    picRef,
+    () => ({ label: "Image", title: alt, sessionId, target: picRef.current, entries: imageMenu({ path: rawPath, canView: !svg }) }),
+    { longPress: ".media-img" },
+  );
 
   useEffect(() => {
     let active = true;
@@ -109,9 +122,14 @@ function AuthenticatedImage({
   }
   const img = <img src={src} alt={alt} class="media-img" loading="lazy" />;
   // An SVG opened as a page would run on the app's origin: inline only.
-  if (svg) return <span class="media-link">{img}</span>;
+  if (svg)
+    return (
+      <span ref={picRef} class="media-link">
+        {img}
+      </span>
+    );
   return (
-    <a href={src} target="_blank" rel="noopener noreferrer" class="media-link">
+    <a ref={picRef as RefObject<HTMLAnchorElement>} href={src} target="_blank" rel="noopener noreferrer" class="media-link">
       {img}
     </a>
   );
@@ -163,6 +181,7 @@ function UserMessageBubble({
   const [busy, setBusy] = useState(false);
   const [copied, triggerCopy] = useCopyFeedback();
   const [retractArmed, retractTap] = useConfirmTap(() => void retractUnreadMessage(message.id));
+  const bubbleRef = useRef<HTMLElement>(null);
 
   const isUnread = message.delivery === "unread";
   const mine = isAuthorOf(message.author?.id);
@@ -187,6 +206,19 @@ function UserMessageBubble({
     }
   };
 
+  const startEdit = () => {
+    setDraft(message.text);
+    setEditing(true);
+  };
+  useUserMessageMenu(bubbleRef, sessionId, {
+    message,
+    plain: plainText(message.text, models.value, activeSession.value?.subagents),
+    mine,
+    canSendNow,
+    editing,
+    onEdit: startEdit,
+  });
+
   const actions: MessageActionItem[] = [
     {
       id: "copy",
@@ -210,10 +242,7 @@ function UserMessageBubble({
         id: "edit",
         label: "Edit",
         icon: "pencil-simple",
-        onAction: () => {
-          setDraft(message.text);
-          setEditing(true);
-        },
+        onAction: startEdit,
       },
     );
   }
@@ -229,6 +258,7 @@ function UserMessageBubble({
 
   return (
     <article
+      ref={bubbleRef}
       class={isUnread ? "msg-row msg-row-user msg-row-unread" : "msg-row msg-row-user"}
       aria-label="User message"
       onClick={(e) => {
@@ -439,9 +469,16 @@ function ToolRunRow({ sessionId, tool }: { sessionId: string; tool: ToolRunInfo 
   );
 
   const label = toolStatusLabel(tool);
+  // Desktop: the tool row's menu (copy its command or log path).
+  const rowRef = useRef<HTMLDivElement>(null);
+  useContextMenu(
+    rowRef,
+    (origin) => (origin.closest(".tool-summary") ? { label: "Tool", sessionId, entries: toolRowMenu(tool) } : null),
+    { longPress: ".tool-summary" },
+  );
 
   return (
-    <div class={`tool-row tool-row-${tool.status}`}>
+    <div ref={rowRef} class={`tool-row tool-row-${tool.status}`}>
       <button
         type="button"
         class="tool-summary"
@@ -495,7 +532,8 @@ type TimelineItem =
   | { kind: "tool"; sortKey: string; order: number; data: ToolRunInfo }
   | { kind: "ask"; sortKey: string; order: number; data: AskInfo }
   | { kind: "compaction"; sortKey: string; order: number; data: CompactionInfo }
-  | { kind: "turnError"; sortKey: string; order: number; data: TurnInfo };
+  | { kind: "turn"; sortKey: string; order: number; data: TurnInfo }
+  | { kind: "turn-error"; sortKey: string; order: number; data: TurnInfo };
 
 export function buildTimeline(
   messages: UserMessage[],
@@ -519,11 +557,10 @@ export function buildTimeline(
   sections.forEach((s, idx) =>
     items.push({ kind: "section", sortKey: s.createdAt, order: 20_000 + idx, data: s }),
   );
-  // A failed turn says why where it ended, not only in a toast that may never have been seen.
-  turns.forEach((t, idx) => {
-    if (!t.error?.trim()) return;
-    items.push({ kind: "turnError", sortKey: t.finishedAt ?? t.startedAt, order: 30_000 + idx, data: t });
-  });
+  // An ended turn's "Worked for …" line opens the turn and folds its tool calls
+  // (lib/turn-tools.ts). A failed turn also says why where it ended, not only in
+  // a toast that may never have been seen.
+  items.push(...turnEntries(turns));
   items.sort((a, b) => {
     const cmp = a.sortKey.localeCompare(b.sortKey);
     return cmp !== 0 ? cmp : a.order - b.order;
@@ -554,6 +591,12 @@ export function Transcript({
   );
   const compacting = compactionInProgress.value?.sessionId === sessionId && !activeSubagentId.value;
   const hiddenSwitchRows = useMemo(() => hiddenSwitchRowIds(items), [items]);
+  const openTurns = openTurnTools.value;
+  const folds = useMemo(
+    () => planTurnTools(items, (turnId) => openTurns.has(`${sessionId}:${turnId}`)),
+    [items, openTurns, sessionId],
+  );
+  const units = useMemo(() => groupFolded(items, folds), [items, folds]);
   const thinking = currentThinking.value;
   const active = isCurrentTurnActive.value;
   const [focusedKey, setFocusedKey] = useState<string | null>(null);
@@ -578,7 +621,12 @@ export function Transcript({
   // unread one) sits in the flow below its message.
   const last = items[items.length - 1];
   const lastKey =
-    !last || last.kind === "tool" || last.kind === "ask" || last.kind === "compaction" || last.kind === "turnError"
+    !last ||
+    last.kind === "tool" ||
+    last.kind === "ask" ||
+    last.kind === "compaction" ||
+    last.kind === "turn" ||
+    last.kind === "turn-error"
       ? null
       : `${last.kind === "message" ? "m" : "s"}-${last.data.id}`;
   const dockedKey = active ? null : lastKey;
@@ -606,7 +654,39 @@ export function Transcript({
         if (e.target === e.currentTarget) setFocusedKey(null);
       }}
     >
-      {items.map((item) => {
+      {units.map((unit) =>
+        unit.kind === "folded" ? (
+          <FoldedTools
+            key={`f-${(unit.items[0]!.data as ToolRunInfo).id}`}
+            open={unit.open}
+            onReveal={() => setTurnToolsOpen(`${sessionId}:${unit.turnId}`, true)}
+          >
+            {unit.items.map(renderItem)}
+          </FoldedTools>
+        ) : (
+          renderItem(unit.item)
+        ),
+      )}
+
+      {compacting && <CompactingBreak />}
+
+      {active && (
+        <div class="thinking-row" role="status" aria-live="polite">
+          <Icon name="sparkle" class="thinking-icon icon-xs" />
+          <span class="shimmer-text">
+            {thinking?.agent ? `${thinking.agent} is working…` : "Working…"}
+          </span>
+          {thinking?.text && (
+            <span class="thinking-snippet">
+              {thinking.text.slice(-120).trim()}
+            </span>
+          )}
+        </div>
+      )}
+    </div>
+  );
+
+  function renderItem(item: TimelineItem) {
         if (item.kind === "message") {
           const key = `m-${item.data.id}`;
           return (
@@ -638,10 +718,21 @@ export function Transcript({
           );
         }
         if (item.kind === "ask") return <AskCard key={`a-${item.data.id}`} ask={item.data} />;
-        if (item.kind === "turnError") {
+        if (item.kind === "turn") {
+          const turnKey = `${sessionId}:${item.data.id}`;
           return (
-            <p key={`e-${item.data.id}`} class="turn-error" role="note">
-              Turn failed: {item.data.error!.trim()}
+            <TurnLine
+              key={`turn-${item.data.id}`}
+              turn={item.data}
+              fold={folds.turns.get(item.data.id)}
+              onToggle={() => setTurnToolsOpen(turnKey, !openTurnTools.value.has(turnKey))}
+            />
+          );
+        }
+        if (item.kind === "turn-error") {
+          return (
+            <p key={`turn-error-${item.data.id}`} class="turn-error" role="note">
+              Turn failed: {item.data.error?.trim()}
             </p>
           );
         }
@@ -657,23 +748,131 @@ export function Transcript({
           );
         }
         return <ToolRunRow key={`t-${item.data.id}`} sessionId={sessionId} tool={item.data} />;
-      })}
+  }
+}
 
-      {compacting && <CompactingBreak />}
+/** Which ended turns' tool calls are open, by `session:turn`. Only for this page load: every turn starts folded. */
+const openTurnTools = signal<ReadonlySet<string>>(new Set());
 
-      {active && (
-        <div class="thinking-row" role="status" aria-live="polite">
-          <Icon name="sparkle" class="thinking-icon icon-xs" />
-          <span class="shimmer-text">
-            {thinking?.agent ? `${thinking.agent} is working…` : "Working…"}
-          </span>
-          {thinking?.text && (
-            <span class="thinking-snippet">
-              {thinking.text.slice(-120).trim()}
-            </span>
-          )}
-        </div>
-      )}
+function setTurnToolsOpen(key: string, open: boolean) {
+  if (openTurnTools.value.has(key) === open) return;
+  const next = new Set(openTurnTools.value);
+  if (open) next.add(key);
+  else next.delete(key);
+  openTurnTools.value = next;
+}
+
+/** True when the reader asked the system for less motion: toggles then snap. */
+function reducedMotion(): boolean {
+  return typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+/** Applies `change` to a fold with its transitions off, and lays it out before they come back on. */
+function withoutEasing(el: HTMLElement, change: () => void) {
+  el.classList.add("instant");
+  change();
+  void el.offsetHeight;
+  el.classList.remove("instant");
+}
+
+/**
+ * A run of an ended turn's tool rows. Opening and folding ease the run's
+ * height (a grid row going 0fr to 1fr) and opacity while the rows slide down
+ * from under the "Worked for …" line, which stays where it is (see
+ * `.turn-tools` in styles.css; reduced motion snaps instead). Folded, the rows stay in the
+ * page, hidden until found, so the browser's find in page still reaches them
+ * and opens their turn.
+ */
+function FoldedTools({
+  open,
+  onReveal,
+  children,
+}: {
+  open: boolean;
+  onReveal: () => void;
+  children: ComponentChildren;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const reveal = useRef(onReveal);
+  reveal.current = onReveal;
+  const first = useRef(true);
+  // Set before paint, so folded rows never flash in. The `open` class is the
+  // grid's target size; it is driven here, not by the render, so a toggle can
+  // sequence "show, then grow" and "shrink, then hide".
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const snap = first.current || reducedMotion();
+    first.current = false;
+    let hideLater: number | undefined;
+    if (open) {
+      el.removeAttribute("hidden");
+      if (!el.classList.contains("open")) {
+        if (snap) withoutEasing(el, () => el.classList.add("open"));
+        else {
+          void el.offsetHeight; // the folded size is laid out before it grows
+          el.classList.add("open");
+        }
+      }
+    } else if (snap) {
+      withoutEasing(el, () => {
+        el.classList.remove("open");
+        el.setAttribute("hidden", "until-found");
+      });
+    } else {
+      el.classList.remove("open");
+      // `transitionend` hides it; this is for when it never fires (a page in the background).
+      hideLater = window.setTimeout(() => {
+        if (!el.classList.contains("open")) el.setAttribute("hidden", "until-found");
+      }, 400);
+    }
+    return () => window.clearTimeout(hideLater);
+  }, [open]);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    // The browser has already shown the match's rows (it dropped `hidden`):
+    // open without easing, so it scrolls to where the text will stay.
+    const onMatch = () => {
+      withoutEasing(el, () => el.classList.add("open"));
+      reveal.current();
+    };
+    // Hidden again once the fold has shrunk to nothing.
+    const onEnd = (e: TransitionEvent) => {
+      if (e.target !== el || e.propertyName !== "grid-template-rows") return;
+      if (!el.classList.contains("open")) el.setAttribute("hidden", "until-found");
+    };
+    el.addEventListener("beforematch", onMatch);
+    el.addEventListener("transitionend", onEnd);
+    return () => {
+      el.removeEventListener("beforematch", onMatch);
+      el.removeEventListener("transitionend", onEnd);
+    };
+  }, []);
+  return (
+    <div ref={ref} class="turn-tools">
+      <div class="turn-tools-rows">{children}</div>
     </div>
+  );
+}
+
+/** An ended turn's line: "Worked for … ∙ 14 tool calls ∙ Burnt …", opening its tool calls when it folds any. */
+function TurnLine({ turn, fold, onToggle }: { turn: TurnInfo; fold?: TurnFold; onToggle: () => void }) {
+  const count = fold?.count ?? 0;
+  return count > 0 ? (
+    <button
+      type="button"
+      class="turn-line turn-line-toggle"
+      aria-expanded={fold!.expanded}
+      onClick={(e) => {
+        holdLine(e.currentTarget);
+        onToggle();
+      }}
+    >
+      <span>{formatTurnSummary(turn, count)}</span>
+      <Icon name="caret-right" class="turn-line-caret icon-xs" />
+    </button>
+  ) : (
+    <p class="turn-line">{formatTurnSummary(turn, 0)}</p>
   );
 }

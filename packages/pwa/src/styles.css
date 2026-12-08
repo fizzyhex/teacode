@@ -1258,6 +1258,11 @@ button:disabled {
   transition: border-color var(--dur-slow) var(--ease-out), background var(--dur-slow) var(--ease-out);
 }
 
+/* A diagram widens its bubble to the most it may be. */
+.msg-user-card:has(.md-mermaid) {
+  width: min(88%, 560px);
+}
+
 .msg-row-unread .msg-user-card {
   border-color: rgba(251, 191, 36, 0.3);
 }
@@ -1729,6 +1734,86 @@ button:disabled {
   padding: 2px 2px;
   font-size: 12px;
   color: var(--text-muted);
+}
+
+/* An ended turn's tool calls, folded into its "Worked for …" line. A run
+   opens and folds by easing its height (a grid row, 0fr to 1fr), opacity and
+   the gap before it. Folded, it stays in the page (hidden until found, which
+   Transcript.tsx sets once the fold has finished) with no height, and takes
+   back the gap before it. `.open` and `.instant` are set by FoldedTools. */
+.turn-tools {
+  display: grid;
+  grid-template-rows: 0fr;
+  margin-top: -12px;
+  opacity: 0;
+  transition:
+    grid-template-rows var(--dur-slow) var(--ease-out),
+    margin-top var(--dur-slow) var(--ease-out),
+    opacity var(--dur-slow) var(--ease-out);
+}
+
+.turn-tools.open {
+  grid-template-rows: 1fr;
+  margin-top: 0;
+  opacity: 1;
+}
+
+.turn-tools.instant,
+.turn-tools.instant .turn-tools-rows {
+  transition: none;
+}
+
+/* The run clips its rows; they slide down from under the line above as it
+   grows, and back up under it as it folds. The line itself never moves. */
+.turn-tools-rows {
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  transform: translateY(-16px);
+  transition: transform var(--dur-slow) var(--ease-out);
+}
+
+.turn-tools.open .turn-tools-rows {
+  transform: none;
+}
+
+/* The line opens its turn, so it belongs to the reply below it more than to
+   the message above. */
+.turn-line {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: -2px 0 -4px;
+  padding: 0 2px;
+  background: none;
+  border: none;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  text-align: left;
+}
+
+.turn-line-toggle {
+  cursor: pointer;
+  transition: color var(--dur-fast) var(--ease-out);
+}
+
+.turn-line-caret {
+  flex-shrink: 0;
+  transition: transform var(--dur-slow) var(--ease-out);
+}
+
+.turn-line-toggle[aria-expanded="true"] .turn-line-caret {
+  transform: rotate(90deg);
+}
+
+@media (hover: hover) {
+  .turn-line-toggle:hover {
+    color: var(--text-secondary);
+  }
 }
 
 /* A failed turn's reason, where the turn ended (desktop: "Turn failed: …"). */
@@ -2717,6 +2802,85 @@ button:disabled {
   color: var(--text-muted);
 }
 
+/* The working folder. A new session's default folder is only named so far: dimmed italic until the first message makes it. */
+.folder-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0.35 auto;
+  min-width: 6rem;
+  max-width: 40%;
+  height: var(--h-sm);
+  padding: 0 10px 0 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  font-size: 13px;
+  line-height: 1;
+}
+
+.folder-chip .icon {
+  flex-shrink: 0;
+  color: var(--accent-blue);
+}
+
+.folder-chip-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.folder-chip-pending,
+.folder-chip-home {
+  color: var(--text-secondary);
+}
+
+.folder-chip-pending {
+  font-style: italic;
+  border-style: dashed;
+}
+
+.folder-chip-pending .icon,
+.folder-chip-home .icon {
+  color: var(--text-muted);
+}
+
+.folder-chip-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  position: relative;
+  width: 16px;
+  height: 16px;
+  margin-right: -4px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.folder-chip-clear .icon {
+  color: inherit;
+}
+
+@media (hover: hover) {
+  .folder-chip-clear:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+}
+
+@media (pointer: coarse) {
+  .folder-chip-clear::after {
+    content: "";
+    position: absolute;
+    inset: -10px;
+  }
+}
+
 .composer-input::placeholder {
   color: var(--text-muted);
 }
@@ -2953,16 +3117,8 @@ button:disabled {
   touch-action: manipulation;
 }
 
-/* A file chip's menu (right-click or long-press), where it was opened. */
 .md-body-wrap {
   position: relative;
-}
-
-.path-menu {
-  min-width: 200px;
-  padding: 4px;
-  transform-origin: top left;
-  z-index: 40;
 }
 
 .send-menu {
@@ -3049,6 +3205,138 @@ button:disabled {
   .menu-item {
     min-height: var(--hit);
   }
+}
+
+/* Context menus (components/ContextMenu.tsx): at the pointer, kept on screen,
+   above sheets and the viewer; on a phone, opened by a finger, a sheet instead. */
+.ctx-menu {
+  position: fixed;
+  z-index: 70;
+  min-width: 200px;
+  max-width: min(320px, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  transform-origin: top left;
+  outline: none;
+}
+
+.ctx-item {
+  flex-shrink: 0;
+}
+
+.ctx-item:focus-visible,
+.ctx-item:focus {
+  outline: none;
+  background: var(--bg-hover);
+}
+
+.ctx-item:disabled {
+  color: var(--text-muted);
+  opacity: 0.55;
+  cursor: default;
+}
+
+.ctx-item:disabled:hover {
+  background: transparent;
+}
+
+.ctx-item-danger,
+.ctx-item-danger .icon {
+  color: var(--accent-red);
+}
+
+.ctx-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ctx-hint {
+  margin-left: 12px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.ctx-icon-gap {
+  width: 16px;
+  flex-shrink: 0;
+}
+
+.ctx-sep {
+  height: 1px;
+  margin: 3px 6px;
+  background: var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.ctx-sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.5);
+  overscroll-behavior: contain;
+  animation: fade-in var(--dur) var(--ease-out);
+}
+
+.ctx-sheet {
+  width: 100%;
+  max-height: 80vh;
+  overflow-y: auto;
+  padding: 6px 8px calc(8px + env(safe-area-inset-bottom));
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  background: var(--bg-popover);
+  border-top: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+  box-shadow: var(--shadow-float);
+  outline: none;
+  animation: sheet-up var(--dur-slow) var(--ease-out);
+}
+
+.ctx-sheet .menu-item {
+  min-height: var(--hit);
+  font-size: 15px;
+}
+
+.ctx-sheet-title {
+  padding: 8px 10px 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A finger held on something with a menu (lib/long-press.ts): the menu answers, not the
+   system's word selection or callout. Only while pressed, so text stays selectable. */
+.is-pressing,
+.is-pressing * {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* Things that are only ever pressed (rows, pills, pictures) never get the system callout. */
+.session-row,
+.scheduled-row,
+.tool-summary,
+.subagent-pill,
+.cup-wrap,
+.tc-chip-model,
+.media-img,
+.md-embed-frame,
+.file-viewer-head {
+  -webkit-touch-callout: none;
 }
 
 /* `@` and `$` pickers, above the composer */
@@ -3614,6 +3902,29 @@ button:disabled {
   animation: toast-in var(--dur-slow) var(--ease-out);
 }
 
+/* Message plus one action (Undo): the button sits at the pill's end. */
+.toast-with-action {
+  padding: 4px 4px 4px 14px;
+  gap: 10px;
+}
+
+.toast-action {
+  min-height: var(--h-xs);
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: rgba(168, 255, 187, 0.1);
+  color: var(--accent-leaf);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+@media (hover: hover) {
+  .toast-action:hover {
+    background: rgba(168, 255, 187, 0.18);
+  }
+}
+
 @keyframes toast-in {
   from {
     opacity: 0;
@@ -3882,6 +4193,90 @@ button.tc-chip:active {
   vertical-align: 0;
 }
 
+/* A sent message drawn as markdown (MessageBody's UserText): a reply's body, scaled to the
+   bubble. Tight spacing, headings that don't dwarf it, code that scrolls inside it. */
+.md-body-user {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.md-user {
+  line-height: inherit;
+  white-space: normal;
+}
+
+.md-user .tc-slot {
+  display: contents;
+}
+
+.md-user .tc-chip {
+  font-size: 0.93em;
+  padding: 0 4px;
+  min-height: 0;
+  vertical-align: 0;
+}
+
+.md-user p {
+  margin: 0 0 6px;
+}
+
+.md-user h1,
+.md-user h2,
+.md-user h3,
+.md-user h4 {
+  margin: 8px 0 4px;
+  line-height: 1.3;
+}
+
+.md-user h1 {
+  font-size: 1.15em;
+}
+
+.md-user h2 {
+  font-size: 1.08em;
+}
+
+.md-user h3,
+.md-user h4 {
+  font-size: 1em;
+}
+
+.md-user ul,
+.md-user ol {
+  margin: 0 0 6px;
+  padding-left: 20px;
+}
+
+.md-user li {
+  margin-bottom: 2px;
+}
+
+.md-user li > p {
+  margin-bottom: 2px;
+}
+
+.md-user blockquote {
+  margin: 4px 0 6px;
+}
+
+.md-user .md-code,
+.md-user .md-embed {
+  margin: 6px 0;
+}
+
+.md-user .md-code {
+  max-width: 100%;
+}
+
+.md-user .md-code pre {
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.md-user table {
+  margin: 4px 0 6px;
+}
+
 /* A file's `:12-40` line range: lighter, so the name reads first. */
 .tc-chip-suffix {
   font-weight: 400;
@@ -4026,11 +4421,17 @@ button.tc-chip:active {
   font-weight: 500;
 }
 
-/* Mermaid: the diagram at its own size, shrunk to fit the column. */
+/* Mermaid: the diagram at its own size, shrunk to fit the column, in a frame
+   that clips it when zoomed (components/DiagramFrame.tsx sets the sizes). */
 
 .md-mermaid-view {
+  position: relative;
   padding: 14px;
-  overflow-x: auto;
+  overflow: hidden;
+  /* A page scroll stays the browser's; once zoomed, a drag pans instead. */
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .md-mermaid-view img {
@@ -4038,6 +4439,87 @@ button.tc-chip:active {
   max-width: 100%;
   height: auto;
   margin: 0 auto;
+  pointer-events: none;
+}
+
+.md-mermaid-view.is-measured {
+  padding: 0;
+}
+
+.md-mermaid-view.is-measured img {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  max-width: none;
+  margin: 0;
+}
+
+.md-mermaid-view.is-pannable {
+  cursor: grab;
+  touch-action: none;
+}
+
+.md-mermaid-view.is-pannable:active {
+  cursor: grabbing;
+}
+
+.md-mermaid-view.is-easing img {
+  transition:
+    width var(--dur-fast) var(--ease-out),
+    height var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+
+/* The zoom controls sit beside the Source/Diagram toggle, as quiet as the copy button. */
+
+.md-zoom {
+  display: inline-flex;
+  align-items: center;
+}
+
+.md-code-copy.md-zoom-btn {
+  width: 24px;
+  height: 24px;
+}
+
+.md-code-copy.md-zoom-btn::after {
+  inset: -2px;
+}
+
+.md-code-copy.md-zoom-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+  pointer-events: none;
+}
+
+.md-zoom-read {
+  min-width: 38px;
+  height: 24px;
+  padding: 0 4px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+@media (hover: hover) {
+  .md-zoom-read:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+}
+
+@media (max-width: 440px) {
+  .md-mermaid-head .md-code-lang {
+    display: none;
+  }
 }
 
 .md-mermaid-note {
@@ -5200,26 +5682,176 @@ button.tc-chip:active {
   }
 }
 
-/* Sits inside its own row (over the cwd line, growing up from the row's bottom edge) so
-   it never covers a neighbouring row's title. */
-.session-status-popover {
+/* Swipe a row left for Rename and Delete (components/swipe-rows.ts moves them).
+   The row slides over its actions inside a clip; only transform and opacity change. */
+.swipe-clip {
+  position: relative;
+  overflow: hidden;
+  border-radius: var(--radius-sm);
+  isolation: isolate;
+}
+
+.swipe-surface {
+  position: relative;
+  z-index: 1;
+  /* Opaque, so the actions behind never show through. */
+  background: var(--row-bg);
+  /* Vertical pans stay the list's; sideways is ours. */
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+/* Inside the clip the ring would be cut off: draw it inside. */
+.swipe-surface:focus-visible {
+  outline-offset: -2px;
+}
+
+/* Dragging or springing: the row follows script, never a CSS transition. */
+.swipe-item[data-swipe-live] .swipe-surface {
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
+  will-change: transform;
+}
+
+.swipe-actions {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.swipe-item:not([data-swipe-live]):not([data-swipe-open]) .swipe-actions {
+  visibility: hidden;
+}
+
+.swipe-action {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 100%;
+  /* Wide enough to stay filled past a full-width pull. */
+  width: 200%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  color: #fff;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  will-change: transform;
+}
+
+.swipe-item[data-swipe-open] .swipe-action {
+  pointer-events: auto;
+}
+
+.swipe-action:focus-visible {
+  outline-offset: -3px;
+  outline-color: rgba(255, 255, 255, 0.7);
+}
+
+/* Icon only: the glyphs say Rename and Delete; the aria-label says it to screen readers. */
+.swipe-action-label {
+  width: 76px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  will-change: transform, opacity;
+}
+
+.swipe-action-icon {
+  width: 26px;
+  height: 26px;
+  transition: transform var(--dur) cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.swipe-action-rename {
+  background: #3a3a41;
+}
+
+.swipe-action-delete {
+  background: #c9353b;
+  transition: background var(--dur) var(--ease-out);
+}
+
+/* Past the line, letting go deletes: Delete takes the whole width, brighter, its glyph swells. */
+.swipe-item[data-swipe-committed] .swipe-action-delete {
+  background: #e5484d;
+}
+
+.swipe-item[data-swipe-committed] .swipe-action-delete .swipe-action-icon {
+  transform: scale(1.15);
+}
+
+/* Keyboard (and a hovering mouse): a way to the same actions without dragging. */
+.session-row-more {
   position: absolute;
   right: 8px;
-  bottom: 6px;
-  max-width: calc(100% - 16px);
-  max-height: calc(100% - 12px);
-  overflow: hidden;
-  padding: 5px 9px;
-  border-radius: var(--radius-xs);
-  background: var(--bg-popover);
+  top: 50%;
+  z-index: 2;
+  width: var(--h-xs);
+  height: var(--h-xs);
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border-radius: var(--radius-pill);
   border: 1px solid var(--border-strong);
-  box-shadow: var(--shadow-float);
-  font-size: 11.5px;
+  background: var(--bg-popover);
+  color: var(--text-secondary);
+  transform: translateY(-50%);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-fast) var(--ease-out);
+}
+
+.session-row-more:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .swipe-item:hover .session-row-more {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .session-row-more:hover {
+    color: var(--text-primary);
+  }
+}
+
+.swipe-item[data-swipe-open] .session-row-more,
+.swipe-item[data-swipe-live] .session-row-more {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.session-rename-input {
+  flex: 1;
+  min-width: 0;
+  /* The field's box grows outwards so the text stays where the title was. */
+  margin: -3px -6px;
+  padding: 2px 5px;
+  line-height: 1.25;
+  font-family: inherit;
+  font-size: 14px;
   font-weight: 500;
-  line-height: 1.35;
   color: var(--text-primary);
-  z-index: 25;
-  animation: pop-in var(--dur-fast) var(--ease-out);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xs);
+  outline: none;
+}
+
+.session-rename-input:focus {
+  border-color: rgba(168, 255, 187, 0.45);
 }
 
 @keyframes agent-spin {
@@ -6599,6 +7231,59 @@ button.tc-chip:active {
 .tc-chip-dev {
   color: var(--text-muted);
   font-weight: 400;
+}
+
+/* Device pills (`@coi-sim`, lib/devices.ts): leaf-tinted, with the device's OS mark in sent messages. */
+.cm-chip-device {
+  --chip: var(--accent-leaf);
+  --chip-bg: color-mix(in srgb, var(--accent-leaf) 10%, transparent);
+  --chip-edge: color-mix(in srgb, var(--accent-leaf) 24%, transparent);
+  color: color-mix(in srgb, var(--accent-leaf) 86%, #ffffff);
+}
+
+.tc-chip-device {
+  --chip: var(--accent-leaf);
+  background: color-mix(in srgb, var(--accent-leaf) 9%, transparent);
+  border-color: color-mix(in srgb, var(--accent-leaf) 24%, transparent);
+  color: color-mix(in srgb, var(--accent-leaf) 86%, #ffffff);
+  -webkit-touch-callout: none;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
+}
+
+.tc-chip-device .icon {
+  opacity: 0.8;
+}
+
+@media (hover: hover) {
+  .tc-chip-device:hover {
+    background: color-mix(in srgb, var(--accent-leaf) 16%, transparent);
+    border-color: color-mix(in srgb, var(--accent-leaf) 40%, transparent);
+  }
+}
+
+/* The @ picker's Devices rows: an online dot after the name. */
+.picker-device-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--text-faint, var(--text-muted));
+  opacity: 0.6;
+}
+
+.picker-device-dot.is-online {
+  background: var(--accent-leaf);
+  opacity: 1;
+  box-shadow: 0 0 6px color-mix(in srgb, var(--accent-leaf) 50%, transparent);
+}
+
+/* Devices: the row a device pill opened it on. */
+.mesh-card.is-focused {
+  border-color: color-mix(in srgb, var(--accent-leaf) 55%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent-leaf) 30%, transparent);
+  opacity: 1;
 }
 
 /* Picker and sheet rows: the nickname, then the model's own name, muted. */

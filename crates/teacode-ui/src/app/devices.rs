@@ -54,6 +54,10 @@ pub(super) struct DevicesUiState {
     // teacode Mesh state
     pub peers: Vec<PeerInfo>,
     pub peers_loading: bool,
+    /// The peer list was asked for once (the `@` picker's Devices need it).
+    pub peers_requested: bool,
+    /// The device a device pill opened the sheet for: its row is marked.
+    pub focus_device: Option<String>,
     pub mesh_not_implemented: bool,
     pub settings: DaemonSettingsInfo,
     pub settings_not_implemented: bool,
@@ -88,12 +92,15 @@ impl DevicesUiState {
             copied_at: None,
             peers: Vec::new(),
             peers_loading: false,
+            peers_requested: false,
+            focus_device: None,
             mesh_not_implemented: false,
             settings: DaemonSettingsInfo {
                 approvals: false,
                 licensing: None,
                 available_to_devices: false,
                 endpoints: Vec::new(),
+                push_idle_minutes: None,
             },
             settings_not_implemented: false,
             linking_peer_id: None,
@@ -573,6 +580,8 @@ impl TeaCodeApp {
         self.run_on_ui.open = false;
         self.devices_ui.open = true;
         self.devices_ui.opened_at = Instant::now();
+        self.devices_ui.focus_device = None;
+        self.devices_ui.peers_requested = true;
         self.devices_ui.loading = true;
         self.devices_ui.renaming_id = None;
         self.devices_ui.confirm_revoke_id = None;
@@ -1211,6 +1220,24 @@ impl TeaCodeApp {
                 };
                 let prefs = cx.global::<crate::Shell>().prefs;
                 let (background, startup) = (prefs.run_in_background, prefs.launch_at_startup);
+                let (notifs, sound, flash) = (prefs.notifications, prefs.notification_sound, prefs.flash_on_done);
+                // A shell pref toggle: saved at once, the tray menu follows.
+                let pref_toggle = |id: &str, on: bool, enabled: bool, tip: &'static str, set: fn(&mut App, bool), cx: &mut Context<Self>| {
+                    toggle_switch(
+                        SharedString::from(format!("{id_pfx}-{id}")),
+                        on,
+                        enabled,
+                        Some(tip),
+                        cx.listener(move |_this, _ev, _w, cx| {
+                            let me = cx.entity();
+                            cx.defer(move |cx| {
+                                set(cx, !on);
+                                me.update(cx, |_, cx| cx.notify());
+                            });
+                        }),
+                    )
+                    .into_any_element()
+                };
                 div()
                     .pt(px(6.0))
                     .border_t_1()
@@ -1266,6 +1293,18 @@ impl TeaCodeApp {
                                 }),
                             )
                             .into_any_element(),
+                        ))
+                        .child(setting(
+                            "Notifications",
+                            pref_toggle("notify-toggle", notifs, true, "Agent replies, questions and failures while teacode is in the background", crate::tray::set_notifications, cx),
+                        ))
+                        .child(setting(
+                            "Notification sound",
+                            pref_toggle("notify-sound-toggle", sound, notifs, "A short chime with each notification", crate::tray::set_notification_sound, cx),
+                        ))
+                        .child(setting(
+                            "Flash when an agent finishes",
+                            pref_toggle("notify-flash-toggle", flash, true, "The tray icon and taskbar button light up", crate::tray::set_flash_on_done, cx),
                         ))
                     })
             });
@@ -1580,6 +1619,7 @@ impl TeaCodeApp {
                 let pid_confirm = peer.device_id.clone();
                 let pid_arm = peer.device_id.clone();
                 let health = peer_health_color(peer);
+                let focused = live && self.devices_ui.focus_device.as_deref() == Some(peer.device_id.as_str());
                 let rtt = peer
                     .rtt_ms
                     .map(|r| format!("{} ms", r.round() as u32))
@@ -1605,6 +1645,8 @@ impl TeaCodeApp {
                     .border_1()
                     .border_color(if is_confirming {
                         tint(colors::ACCENT_RED(), 0.35)
+                    } else if focused {
+                        tint(colors::ACCENT_LEAF(), 0.6)
                     } else {
                         colors::BORDER_SUBTLE()
                     })
@@ -2205,6 +2247,7 @@ impl TeaCodeApp {
                         .into_any_element()
                 });
 
+                let focused = live && self.devices_ui.focus_device.as_deref() == Some(peer.device_id.as_str());
                 div()
                     .id(SharedString::from(format!("{id_pfx}-ts-{}", peer.device_id)))
                     .w_full()
@@ -2213,8 +2256,8 @@ impl TeaCodeApp {
                     .rounded(px(scale::RADIUS_CARD))
                     .bg(colors::BG_SURFACE())
                     .border_1()
-                    .border_color(colors::BORDER_SUBTLE())
-                    .when(peer.state == PeerLinkState::Offline, |d| d.opacity(0.65))
+                    .border_color(if focused { tint(colors::ACCENT_LEAF(), 0.6) } else { colors::BORDER_SUBTLE() })
+                    .when(peer.state == PeerLinkState::Offline && !focused, |d| d.opacity(0.65))
                     .flex()
                     .flex_col()
                     .child(

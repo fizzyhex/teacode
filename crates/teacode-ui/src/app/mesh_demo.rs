@@ -69,6 +69,7 @@ pub fn demo_settings() -> DaemonSettingsInfo {
                 has_api_key: true,
             },
         ],
+        push_idle_minutes: Some(3),
     }
 }
 
@@ -375,6 +376,8 @@ pub fn demo_peer_sessions() -> Vec<SessionSummary> {
             id: "@dev-coi-sim/sim-bench-01".into(),
             title: "Benchmark Qwen3.8 27B on CUDA".into(),
             cwd: Some("C:\\Projects\\coi-sim".into()),
+            pending_cwd: None,
+            cwd_auto: false,
             created_at: "2026-12-07T14:20:00Z".into(),
             updated_at: "2026-12-07T15:01:00Z".into(),
             pinned_sections: vec![],
@@ -400,6 +403,8 @@ pub fn demo_peer_sessions() -> Vec<SessionSummary> {
             id: "@dev-macbook/ios-build-04".into(),
             title: "SwiftUI layout pass".into(),
             cwd: Some("/Users/cayde/code/mobile".into()),
+            pending_cwd: None,
+            cwd_auto: false,
             created_at: "2026-12-07T13:10:00Z".into(),
             updated_at: "2026-12-07T14:42:00Z".into(),
             pinned_sections: vec![],
@@ -425,6 +430,8 @@ pub fn demo_peer_sessions() -> Vec<SessionSummary> {
             id: "@dev-laptop/kernel-trace".into(),
             title: "eBPF trace cleanup".into(),
             cwd: Some("/home/cayde/trace".into()),
+            pending_cwd: None,
+            cwd_auto: false,
             created_at: "2026-12-07T09:00:00Z".into(),
             updated_at: "2026-12-07T11:20:00Z".into(),
             pinned_sections: vec![],

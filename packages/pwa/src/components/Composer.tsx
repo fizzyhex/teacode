@@ -57,6 +57,7 @@ import type {
   ModelInfo,
   ScheduleTrigger,
 } from "../lib/protocol.ts";
+import { sessionFolder } from "../lib/format.ts";
 import { providerBrandKey, providerLabel } from "../lib/providers.ts";
 import {
   activeSession,
@@ -80,8 +81,11 @@ import {
   setSkillEnabled,
   showToast,
   stopCurrentTurn,
+  unsetSessionFolder,
+  thisDevice,
 } from "../state/store.ts";
 import { ComposerMirror } from "./ComposerMirror.tsx";
+import { FolderChip } from "./FolderChip.tsx";
 import { Icon } from "./Icon.tsx";
 import { ModelSheet } from "./ModelSheet.tsx";
 import { ProviderLogo } from "./ProviderLogo.tsx";
@@ -103,6 +107,7 @@ import type { AgentCommand } from "../lib/protocol.ts";
 import { commandInsert, commandProvider, filterAgentCommands } from "../lib/agent-commands.ts";
 import { acceptGhost, ghostVisible } from "../lib/ghost.ts";
 import {
+  displayOf,
   handleFor,
   highlightAliases,
   instancePill,
@@ -119,18 +124,16 @@ import {
   togglePill,
   type Pill,
 } from "../lib/pills.ts";
-import { agentCatalogs, openModelProfile } from "../state/composer.ts";
-import { pillAtPoint, pointerTypeOf, usePromptSuggestion } from "./composer-extras.ts";
+import { drafts, type DraftAttachment } from "../lib/drafts.ts";
+import { agentCatalogs, composerPillRequest, openModelProfile } from "../state/composer.ts";
+import { devicePillAtPoint, pillAtPoint, pointerTypeOf, usePromptSuggestion } from "./composer-extras.ts";
+import { deviceHits, deviceMenuFacts, devicePill, type DeviceHit } from "../lib/devices.ts";
+import { pillDevice } from "../lib/pills.ts";
+import { pillMenu } from "../lib/context-menus.ts";
+import { openContextMenu } from "./ContextMenu.tsx";
+import { osIconName } from "./Icon.tsx";
 
-interface PendingAttachment {
-  id: string;
-  name: string;
-  kind: MediaKind;
-  mimeType: string;
-  base64: string;
-  originalFilename: string;
-  previewUrl?: string;
-}
+type PendingAttachment = DraftAttachment;
 
 type PickerRow =
   | { kind: "slash"; command: SlashCommand }
@@ -140,6 +143,8 @@ type PickerRow =
   | { kind: "file"; hit: FileSearchHit }
   /** One of the session's subagents (`@Subagent #1`). */
   | { kind: "instance"; instance: InstanceRow }
+  /** One of the user's devices (`@coi-sim`): this one, a linked peer, a tailnet device. */
+  | { kind: "device"; device: DeviceHit }
   | { kind: "macro"; macro: MacroInfo };
 
 function fileToBase64(file: File): Promise<string> {
@@ -188,17 +193,30 @@ function modelKey(m: ModelInfo): string {
 const isCoarsePointer = () => window.matchMedia?.("(pointer: coarse)")?.matches ?? false;
 
 export function Composer() {
-  const [draft, setDraft] = useState("");
-  const [cursor, setCursor] = useState(0);
+  // The composer is keyed per session: what was typed or staged when the user left it comes back.
+  const draftSessionId = useRef(activeSession.value?.id ?? null);
+  const restored = useRef<{ text: string; pills: Pill[]; attachments: PendingAttachment[]; fileRefs: FileRef[] } | null>(null);
+  if (restored.current === null) {
+    const saved = draftSessionId.current ? drafts.load(draftSessionId.current) : null;
+    const shown = displayOf(saved?.text ?? "", models.value, activeSession.value?.subagents ?? []);
+    restored.current = {
+      text: shown.text,
+      pills: shown.pills,
+      attachments: saved?.attachments ?? [],
+      fileRefs: saved?.fileRefs ?? [],
+    };
+  }
+  const [draft, setDraft] = useState(restored.current.text);
+  const [cursor, setCursor] = useState(restored.current.text.length);
   const [menuOpen, setMenuOpen] = useState(false);
   const [scheduleOpen, setScheduleOpen] = useState(false);
   const [modelSheetOpen, setModelSheetOpen] = useState(false);
-  const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
+  const [attachments, setAttachments] = useState<PendingAttachment[]>(restored.current.attachments);
   const [sending, setSending] = useState(false);
   // Who the message goes to: per-`@alias` (or `@alias #2`) picks, or one pick from the model chip.
   const [overrides, setOverrides] = useState<MentionOverrides>({});
   const [choice, setChoice] = useState<Mention | null>(null);
-  const [fileRefs, setFileRefs] = useState<FileRef[]>([]);
+  const [fileRefs, setFileRefs] = useState<FileRef[]>(restored.current.fileRefs);
   const [fileHits, setFileHits] = useState<FileSearchHit[]>([]);
   const [highlighted, setHighlighted] = useState(0);
   const [dismissedAt, setDismissedAt] = useState<number | null>(null);
@@ -225,8 +243,8 @@ export function Composer() {
   const searchSeq = useRef(0);
 
   // --- Model pills: the textarea holds labels (`@Opus 5.5`), `pills` the handles behind them.
-  const [pills, setPillsState] = useState<Pill[]>([]);
-  const pillsRef = useRef<Pill[]>([]);
+  const [pills, setPillsState] = useState<Pill[]>(restored.current.pills);
+  const pillsRef = useRef<Pill[]>(restored.current.pills);
   const setPills = (p: Pill[]) => {
     pillsRef.current = p;
     setPillsState(p);
@@ -243,10 +261,16 @@ export function Composer() {
   useEffect(() => {
     if (composerSessionId) reportComposerContent(composerSessionId, hasContent);
   }, [composerSessionId, hasContent]);
+  // Keep the session's draft current (in memory and, for the text, in localStorage).
+  useEffect(() => {
+    const id = draftSessionId.current;
+    if (!id) return;
+    drafts.save(id, { text: toCanonical(draft, pills), fileRefs, attachments });
+  }, [draft, pills, fileRefs, attachments]);
   // ---
 
   const allModels = models.value;
-  const sessionCwd = activeSession.value?.cwd;
+  const sessionCwd = sessionFolder(activeSession.value?.cwd);
   const macroList = macros.value;
 
   // Chips (`@agent`, `@file`, `$macro`, `[image #1]`), model pills and live
@@ -348,10 +372,15 @@ export function Composer() {
     const instances = instanceRows(activeSession.value?.subagents ?? [], active.query)
       .filter((r) => r.id !== activeSubagentId.value)
       .map((instance): PickerRow => ({ kind: "instance", instance }));
+    // This device, linked peers and tailnet devices (peers are the owner's to see).
+    const devices = deviceHits(thisDevice.value, isOwner.value ? peers.value : [], active.query).map(
+      (device): PickerRow => ({ kind: "device", device }),
+    );
     rows = [
       ...modelRows,
       ...instances,
       ...fileHits.map((hit): PickerRow => ({ kind: "file", hit })),
+      ...devices,
     ];
   }
 
@@ -561,10 +590,26 @@ export function Composer() {
     setCursor(caret);
   };
 
+  // "Mention" on a device pill's menu: its pill at the caret.
+  const pillRequest = composerPillRequest.value;
+  useEffect(() => {
+    if (!pillRequest) return;
+    composerPillRequest.value = null;
+    const at = Math.min(cursor, draft.length);
+    const lead = at > 0 && !/\s/.test(draft[at - 1]!) ? " " : "";
+    const base = lead ? spliceText({ text: draft, pills }, at, at, lead) : { text: draft, pills };
+    const next = togglePill(base, at + lead.length, at + lead.length, pillRequest.handle, pillRequest.label, false);
+    setPills(next.pills);
+    pillHistory.current.record(next);
+    setDraftAndCaret(next.text, next.cursor);
+    textareaRef.current?.focus();
+  }, [pillRequest]);
+
   const choose = (row: PickerRow, keepOpen = false) => {
     if (!active) return;
-    if (row.kind === "instance") {
-      const { handle, label } = instancePill(activeSession.value?.subagents ?? [], row.instance.id);
+    if (row.kind === "instance" || row.kind === "device") {
+      const { handle, label } =
+        row.kind === "device" ? devicePill(row.device) : instancePill(activeSession.value?.subagents ?? [], row.instance.id);
       const next = togglePill({ text: draft, pills }, active.start, active.end, handle, label, false);
       activeAtStartRef.current = null;
       setPills(next.pills);
@@ -737,6 +782,8 @@ export function Composer() {
     setFileRefs([]);
     setDismissedAt(null);
     setExpandedModelKey(null);
+    // Sent (or scheduled): the draft is spent.
+    if (draftSessionId.current) drafts.clear(draftSessionId.current);
   };
 
   const handleSend = async (opts: { noFollowUp?: boolean } = {}) => {
@@ -1094,6 +1141,27 @@ export function Composer() {
       );
     }
 
+    if (row.kind === "device") {
+      const d = row.device;
+      return (
+        <button
+          key={`dev-${d.id}`}
+          type="button"
+          role="option"
+          aria-selected={isActive}
+          class={cls}
+          title={d.hostName ? `${d.name} (${d.hostName})` : undefined}
+          onPointerDown={keepFocus}
+          onClick={() => choose(row)}
+        >
+          <Icon name={osIconName(d.os)} class="icon-sm picker-file-icon" />
+          <span class="picker-name">{d.name}</span>
+          <span class={d.online ? "picker-device-dot is-online" : "picker-device-dot"} aria-label={d.online ? "Online" : "Offline"} />
+          <span class="picker-sub picker-place">{d.detail}</span>
+        </button>
+      );
+    }
+
     if (row.kind === "file") {
       const { hit } = row;
       const slash = hit.path.lastIndexOf("/");
@@ -1264,6 +1332,9 @@ export function Composer() {
                     {row.kind === "file" && rows[ix - 1]?.kind !== "file" && (
                       <div class="picker-heading">Files</div>
                     )}
+                    {row.kind === "device" && rows[ix - 1]?.kind !== "device" && (
+                      <div class="picker-heading">Devices</div>
+                    )}
                     {row.kind === "agentCmd" && rows[ix - 1]?.kind !== "agentCmd" && targetModel && (
                       <div class="picker-heading">{providerLabel(targetModel.provider)}</div>
                     )}
@@ -1318,8 +1389,28 @@ export function Composer() {
               const caret = el.selectionStart ?? 0;
               const hit = el.selectionEnd === caret ? pillAtPoint(mirrorRef.current, pills, caret, e.clientX, e.clientY) : null;
               syncCaret();
+              const device = hit ? pillDevice(hit) : null;
+              if (device) {
+                openDevicesSheet(device);
+                return;
+              }
               const h = hit ? parseModelHandle(hit.handle) : null;
               if (h) openModelProfile(h, mirrorRef.current);
+            }}
+            onContextMenu={(e) => {
+              // A device pill: its own menu (Mention, Open Devices, Copy name / ssh command).
+              if (e.shiftKey) return;
+              const hit = devicePillAtPoint(mirrorRef.current, draft, pills, e.clientX, e.clientY);
+              const id = hit ? pillDevice(hit) : null;
+              if (!id) return;
+              e.preventDefault();
+              const facts = deviceMenuFacts(thisDevice.value, isOwner.value ? peers.value : [], id);
+              openContextMenu(
+                { label: "Device", title: facts.name, target: e.currentTarget as HTMLElement, entries: pillMenu({ kind: "device", ...facts }) },
+                { x: e.clientX, y: e.clientY },
+                pointerTypeOf(e) === "touch" ? "touch" : "mouse",
+                e.currentTarget as HTMLElement,
+              );
             }}
             onSelect={() => {
               const el = textareaRef.current;
@@ -1394,6 +1485,10 @@ export function Composer() {
               )}
               <Icon name="caret-down" class="icon-xs" />
             </button>
+          )}
+
+          {isOwner.value && activeSession.value && (
+            <FolderChip session={activeSession.value} onUnset={() => void unsetSessionFolder(activeSession.value!.id)} />
           )}
 
           <div class="composer-actions">

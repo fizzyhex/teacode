@@ -1,4 +1,4 @@
-import { copyFile, mkdir, readdir, readFile, rm, stat, writeFile, appendFile } from "node:fs/promises";
+import { copyFile, mkdir, readdir, readFile, rename, rm, stat, writeFile, appendFile } from "node:fs/promises";
 import { basename, extname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import type {
@@ -31,6 +31,7 @@ import {
   toDisplayPath,
   type StoragePaths,
 } from "./paths.ts";
+import { defaultSessionsRoot, displayFolder, pendingFolderPath } from "./session-folder.ts";
 import { transcriptMessages } from "./user-messages.ts";
 import { keptOutput } from "../tools/kept-output.ts";
 import { compactionInfos, isContextBoundary } from "../context/active-context.ts";
@@ -70,6 +71,8 @@ export type SessionLogEntry =
       pending?: UnreadPayload;
       /** Sent without follow-up: never starts or steers a turn (see no-follow-up.ts). */
       noFollowUp?: boolean;
+      /** Devices the text names (`@device:"<id>"`), once each, in order. */
+      devices?: string[];
     }
   | MessageStateEntry
   | {
@@ -210,7 +213,20 @@ export type NewSessionLogEntry = DistributiveOmit<SessionLogEntry, "id" | "paren
 export interface SessionMeta {
   id: string;
   title: string;
+  /** The user named the session (`session.rename`): automatic titling leaves it alone. */
+  userTitle?: boolean;
+  /** Bumped by every rename, so a stale copy of the meta can't write an older title back. */
+  titleRev?: number;
+  /** The working folder; `~` is the home folder, chosen by the user. Unset: see `cwdPending`. */
   cwd?: string;
+  /**
+   * A new session that hasn't got a folder yet: its default (`<sessionsRoot>/<id>`) is made on
+   * disk, and set as `cwd`, when the first message is sent. Only new sessions carry it; an
+   * older session without a `cwd` keeps working in the home folder.
+   */
+  cwdPending?: boolean;
+  /** The folder the daemon made for this session; removed with the session if it is still empty. */
+  autoCwd?: string;
   createdAt: string;
   updatedAt: string;
   pinnedSections: string[];
@@ -249,9 +265,12 @@ export interface SubagentMeta {
 export class SessionStore {
   readonly paths: StoragePaths;
   private readonly lastCheckboxWrites = new Map<string, string>();
+  /** Where a session's lazy folder goes (settings.json's `sessionsRoot` unless a test says otherwise). */
+  readonly sessionsRoot: () => string;
 
-  constructor(paths: StoragePaths = getDefaultStoragePaths()) {
+  constructor(paths: StoragePaths = getDefaultStoragePaths(), opts: { sessionsRoot?: () => string } = {}) {
     this.paths = paths;
+    this.sessionsRoot = opts.sessionsRoot ?? defaultSessionsRoot;
   }
 
   private pathKey(filePath: string): string {
@@ -375,6 +394,8 @@ export class SessionStore {
       id,
       title: opts.title?.trim() || "New Session",
       cwd: opts.cwd,
+      // No folder given: it gets its default one, made at the first message.
+      ...(opts.cwd?.trim() ? {} : { cwd: undefined, cwdPending: true }),
       createdAt: now,
       updatedAt: now,
       pinnedSections: [],
@@ -466,10 +487,53 @@ export class SessionStore {
     return out;
   }
 
+  /** The latest rename's revision per session (this run), see `SessionMeta.titleRev`. */
+  /** The latest rename per session, so a save of an older copy keeps it. */
+  private readonly titleRevs = new Map<string, { rev: number; title: string; userTitle: boolean }>();
+  /** Each session's meta writes, chained so they land in the order they were issued. */
+  private readonly metaWrites = new Map<string, Promise<void>>();
+
+  /**
+   * Sets (or, with an empty title, resets) the session's name. `auto` is what
+   * automatic titling would pick; it is used for the reset.
+   */
+  async renameSession(sessionId: string, title: string, auto: () => Promise<string>): Promise<SessionMeta | null> {
+    const meta = await this.loadMeta(sessionId);
+    if (!meta) return null;
+    const trimmed = title.replace(/\s+/g, " ").trim();
+    if (trimmed) {
+      meta.title = trimmed;
+      meta.userTitle = true;
+    } else {
+      meta.title = await auto();
+      delete meta.userTitle;
+    }
+    meta.titleRev = Math.max(meta.titleRev ?? 0, this.titleRevs.get(sessionId)?.rev ?? 0) + 1;
+    this.titleRevs.set(sessionId, { rev: meta.titleRev, title: meta.title, userTitle: meta.userTitle === true });
+    await this.saveMeta(meta);
+    return meta;
+  }
+
   async saveMeta(meta: SessionMeta): Promise<void> {
+    const latest = this.titleRevs.get(meta.id);
+    if (latest && (meta.titleRev ?? 0) < latest.rev) {
+      // A rename landed after this copy was loaded: keep its title.
+      meta.title = latest.title;
+      meta.titleRev = latest.rev;
+      if (latest.userTitle) meta.userTitle = true;
+      else delete meta.userTitle;
+    }
     meta.updatedAt = new Date().toISOString();
     const metaPath = join(getSessionChatDir(this.paths, meta.id), "meta.json");
-    await writeFile(metaPath, JSON.stringify(meta, null, 2), "utf8");
+    const data = JSON.stringify(meta, null, 2);
+    const prev = this.metaWrites.get(meta.id) ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(() => writeFileAtomic(metaPath, data));
+    this.metaWrites.set(meta.id, next);
+    try {
+      await next;
+    } finally {
+      if (this.metaWrites.get(meta.id) === next) this.metaWrites.delete(meta.id);
+    }
   }
 
   async loadMeta(sessionId: string): Promise<SessionMeta | null> {
@@ -483,6 +547,7 @@ export class SessionStore {
   }
 
   async deleteSession(sessionId: string): Promise<void> {
+    this.titleRevs.delete(sessionId);
     await rm(getSessionChatDir(this.paths, sessionId), { recursive: true, force: true });
     await rm(getSessionTmpDir(this.paths, sessionId), { recursive: true, force: true });
   }
@@ -524,6 +589,8 @@ export class SessionStore {
       id: meta.id,
       title: meta.title,
       cwd: meta.cwd,
+      pendingCwd: meta.cwdPending ? displayFolder(pendingFolderPath(this.sessionsRoot(), meta.id)) : undefined,
+      cwdAuto: meta.autoCwd && meta.cwd === meta.autoCwd ? true : undefined,
       createdAt: meta.createdAt,
       updatedAt: meta.updatedAt,
       pinnedSections: [...meta.pinnedSections],
@@ -972,5 +1039,29 @@ export class SessionStore {
       sizeBytes,
       originalFilename: input.originalFilename ?? (input.path ? basename(input.path) : undefined),
     };
+  }
+}
+
+/**
+ * Writes through a temp file and renames it into place, so a reader never sees
+ * a half-written file. Windows refuses the rename while another handle has the
+ * target open, so that is retried briefly.
+ */
+async function writeFileAtomic(path: string, data: string): Promise<void> {
+  const tmp = `${path}.${randomUUID().slice(0, 8)}.tmp`;
+  await writeFile(tmp, data, "utf8");
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await rename(tmp, path);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (attempt < 8 && (code === "EPERM" || code === "EACCES" || code === "EBUSY")) {
+        await new Promise((r) => setTimeout(r, 5 * (attempt + 1)));
+        continue;
+      }
+      await rm(tmp, { force: true }).catch(() => {});
+      throw err;
+    }
   }
 }

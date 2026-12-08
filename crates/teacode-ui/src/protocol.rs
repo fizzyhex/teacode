@@ -231,6 +231,9 @@ pub struct DaemonSettingsInfo {
     pub available_to_devices: bool,
     #[serde(default)]
     pub endpoints: Vec<OpenAICompatEndpointInfo>,
+    /// Phone notifications wait until this machine has had no input for this many minutes (default 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push_idle_minutes: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -372,7 +375,7 @@ pub struct ModelInfo {
     /// The linked device the model lives on; `None` for this daemon's own.
     #[serde(default)]
     pub device: Option<DeviceRef>,
-    /// "local" (default), "remote-stream" (output streams from the device, tools run here)
+    /// "local" (default), "remote-stream" (output streams from the device, tools run locally)
     /// or "remote-session" (a vendor agent that runs on the device: "runs on <device>").
     #[serde(default)]
     pub runs_on: Option<String>,
@@ -553,7 +556,14 @@ pub struct ToolRunInfo {
 pub struct SessionSummary {
     pub id: String,
     pub title: String,
+    /// The working folder as set; `~` when the user chose the home folder.
     pub cwd: Option<String>,
+    /// A new session's default folder (`~/teacode/<name>`), made when the first message is sent.
+    #[serde(default)]
+    pub pending_cwd: Option<String>,
+    /// `cwd` is the folder teacode made for the session, not one the user picked.
+    #[serde(default)]
+    pub cwd_auto: bool,
     pub created_at: String,
     pub updated_at: String,
     pub pinned_sections: Vec<String>,
@@ -637,6 +647,9 @@ pub struct UserMessage {
     /// Sent without follow-up: a note for the agent's next turn that never starts one.
     #[serde(default)]
     pub no_follow_up: bool,
+    /// Devices its text names (`@device:"<id>"`), once each, in order.
+    #[serde(default)]
+    pub devices: Vec<String>,
 }
 
 impl UserMessage {
@@ -829,6 +842,24 @@ pub struct FilesStatResult {
     pub entries: Vec<FileStatEntry>,
 }
 
+/// The folder a session's `cwd` names: a path, or `None` for no folder and for `~` (the
+/// home folder the user chose), which path resolution reads as "no folder" anyway.
+pub fn session_folder(cwd: Option<&str>) -> Option<&str> {
+    cwd.map(str::trim).filter(|c| !c.is_empty() && *c != "~")
+}
+
+impl SessionSummary {
+    pub fn folder(&self) -> Option<&str> {
+        session_folder(self.cwd.as_deref())
+    }
+}
+
+impl SessionDetail {
+    pub fn folder(&self) -> Option<&str> {
+        session_folder(self.cwd.as_deref())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionDetail {
@@ -838,6 +869,10 @@ pub struct SessionDetail {
     pub id: String,
     pub title: String,
     pub cwd: Option<String>,
+    #[serde(default)]
+    pub pending_cwd: Option<String>,
+    #[serde(default)]
+    pub cwd_auto: bool,
     pub created_at: String,
     pub updated_at: String,
     pub pinned_sections: Vec<String>,
@@ -1374,6 +1409,10 @@ pub enum DaemonEvent {
     #[serde(rename = "session.updated")]
     SessionUpdated { session: SessionSummary },
 
+    /// A session was deleted, by anyone: drop it from lists, panes and drafts.
+    #[serde(rename = "session.deleted", rename_all = "camelCase")]
+    SessionDeleted { session_id: String },
+
     #[serde(rename = "user.message", rename_all = "camelCase")]
     UserMessage {
         session_id: String,
@@ -1766,6 +1805,13 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn deserializes_session_deleted() {
+        let ev: DaemonEvent =
+            serde_json::from_value(json!({ "type": "session.deleted", "sessionId": "@dev1/abc" })).unwrap();
+        assert!(matches!(ev, DaemonEvent::SessionDeleted { session_id } if session_id == "@dev1/abc"));
+    }
+
+    #[test]
     fn deserializes_ask_events() {
         let ev: DaemonEvent = serde_json::from_value(json!({
             "type": "ask.answered",
@@ -2001,5 +2047,28 @@ mod tests {
                         "share": { "active": false } }
         }));
         assert!(matches!(ev, Some(DaemonEvent::RemoteUpdated { status }) if status.serve.active));
+    }
+
+    #[test]
+    fn session_folder_reads_home_and_blank_as_no_folder() {
+        assert_eq!(session_folder(Some(" /work/proj ")), Some("/work/proj"));
+        assert_eq!(session_folder(Some("~")), None);
+        assert_eq!(session_folder(Some("  ")), None);
+        assert_eq!(session_folder(None), None);
+    }
+
+    #[test]
+    fn a_new_session_carries_its_pending_folder() {
+        let s: SessionSummary = serde_json::from_value(serde_json::json!({
+            "id": "s1", "title": "t", "pendingCwd": "~/teacode/s1",
+            "createdAt": "2026-12-08T10:00:00Z", "updatedAt": "2026-12-08T10:00:00Z",
+            "pinnedSections": [], "activeAgents": [], "delegateUnlocked": false,
+            "runningTools": 0, "runningSubagents": 0
+        }))
+        .unwrap();
+        assert_eq!(s.cwd, None);
+        assert_eq!(s.pending_cwd.as_deref(), Some("~/teacode/s1"));
+        assert!(!s.cwd_auto);
+        assert_eq!(s.folder(), None);
     }
 }

@@ -362,7 +362,11 @@ function renderChip(special: SpecialLink, label: string, bold: boolean): string 
   }
 }
 
-function createMarkdownRenderer(): MarkdownIt {
+/**
+ * `agentLinks` off is for what people type (a sent message): the reply, prompt and
+ * script chips are the agent's to offer, so those link targets stay plain links or text.
+ */
+function createMarkdownRenderer(agentLinks = true): MarkdownIt {
   const md = new MarkdownIt({
     html: false,
     linkify: true,
@@ -375,7 +379,7 @@ function createMarkdownRenderer(): MarkdownIt {
   md.validateLink = (url: string) => linkKind(url) !== "dead" || !/^[A-Za-z][A-Za-z0-9+.-]*:/.test(url.trim());
 
   md.block.ruler.before("paragraph", "tc_svg", svgBlock, { alt: ["paragraph"] });
-  md.inline.ruler.before("link", "tc_special_link", specialLink);
+  if (agentLinks) md.inline.ruler.before("link", "tc_special_link", specialLink);
   md.core.ruler.push("tc_teacode", teacodeCore);
 
   const rules = md.renderer.rules;
@@ -482,7 +486,29 @@ function createMarkdownRenderer(): MarkdownIt {
 }
 
 const renderer = createMarkdownRenderer();
+const userRenderer = createMarkdownRenderer(false);
 
 export function renderMarkdown(source: string): string {
   return renderer.render(source);
+}
+
+/** A sent message, rendered like a reply (same rules, same escaping) minus the agent-only link chips. */
+export function renderUserMarkdown(source: string): string {
+  return userRenderer.render(source);
+}
+
+/** Inline pieces that are still "just text" to the eye: words, line breaks, a colour swatch, a path chip. */
+const PLAIN_INLINE = new Set(["text", "softbreak", "hardbreak", "tc_swatch", "tc_path"]);
+
+/**
+ * Whether a sent message reads as plain prose (paragraphs of words), with nothing for
+ * markdown to draw: those keep their usual plain look (see UserText).
+ */
+export function isPlainUserMarkdown(source: string): boolean {
+  for (const t of userRenderer.parse(source, {})) {
+    if (t.type === "paragraph_open" || t.type === "paragraph_close") continue;
+    if (t.type !== "inline") return false;
+    if (!(t.children ?? []).every((c) => PLAIN_INLINE.has(c.type))) return false;
+  }
+  return true;
 }
