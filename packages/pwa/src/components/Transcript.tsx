@@ -532,7 +532,8 @@ type TimelineItem =
   | { kind: "tool"; sortKey: string; order: number; data: ToolRunInfo }
   | { kind: "ask"; sortKey: string; order: number; data: AskInfo }
   | { kind: "compaction"; sortKey: string; order: number; data: CompactionInfo }
-  | { kind: "turn" | "turn-error"; sortKey: string; order: number; data: TurnInfo };
+  | { kind: "turn"; sortKey: string; order: number; data: TurnInfo }
+  | { kind: "turn-error"; sortKey: string; order: number; data: TurnInfo };
 
 export function buildTimeline(
   messages: UserMessage[],
