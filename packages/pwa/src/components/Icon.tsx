@@ -31,6 +31,7 @@ export type IconName =
   | "question"
   | "pencil-simple"
   | "play-fill"
+  | "minus"
   | "plus"
   | "push-pin-fill"
   | "shield-check"
@@ -302,6 +303,12 @@ export function Icon({ name, class: className }: IconProps): JSX.Element {
       return (
         <svg class={cls} viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">
           <path d="M240,128a15.74,15.74,0,0,1-7.6,13.51L88.32,229.65a16,16,0,0,1-16.2.3A15.86,15.86,0,0,1,64,216.13V39.87a15.86,15.86,0,0,1,8.12-13.82,16,16,0,0,1,16.2.3L232.4,114.49A15.74,15.74,0,0,1,240,128Z" />
+        </svg>
+      );
+    case "minus":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">
+          <path d="M224,128a8,8,0,0,1-8,8H40a8,8,0,0,1,0-16H216A8,8,0,0,1,224,128Z" />
         </svg>
       );
     case "plus":

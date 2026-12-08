@@ -210,6 +210,10 @@ export type NewSessionLogEntry = DistributiveOmit<SessionLogEntry, "id" | "paren
 export interface SessionMeta {
   id: string;
   title: string;
+  /** The user named the session (`session.rename`): automatic titling leaves it alone. */
+  userTitle?: boolean;
+  /** Bumped by every rename, so a stale copy of the meta can't write an older title back. */
+  titleRev?: number;
   cwd?: string;
   createdAt: string;
   updatedAt: string;
@@ -464,7 +468,42 @@ export class SessionStore {
     return out;
   }
 
+  /** The latest rename's revision per session (this run), see `SessionMeta.titleRev`. */
+  private readonly titleRevs = new Map<string, number>();
+
+  /**
+   * Sets (or, with an empty title, resets) the session's name. `auto` is what
+   * automatic titling would pick; it is used for the reset.
+   */
+  async renameSession(sessionId: string, title: string, auto: () => Promise<string>): Promise<SessionMeta | null> {
+    const meta = await this.loadMeta(sessionId);
+    if (!meta) return null;
+    const trimmed = title.replace(/\s+/g, " ").trim();
+    if (trimmed) {
+      meta.title = trimmed;
+      meta.userTitle = true;
+    } else {
+      meta.title = await auto();
+      delete meta.userTitle;
+    }
+    meta.titleRev = (meta.titleRev ?? 0) + 1;
+    this.titleRevs.set(sessionId, meta.titleRev);
+    await this.saveMeta(meta);
+    return meta;
+  }
+
   async saveMeta(meta: SessionMeta): Promise<void> {
+    const latest = this.titleRevs.get(meta.id);
+    if (latest !== undefined && (meta.titleRev ?? 0) < latest) {
+      // A rename landed after this copy was loaded: keep its title.
+      const disk = await this.loadMeta(meta.id);
+      if (disk) {
+        meta.title = disk.title;
+        meta.titleRev = disk.titleRev;
+        if (disk.userTitle) meta.userTitle = true;
+        else delete meta.userTitle;
+      }
+    }
     meta.updatedAt = new Date().toISOString();
     const metaPath = join(getSessionChatDir(this.paths, meta.id), "meta.json");
     await writeFile(metaPath, JSON.stringify(meta, null, 2), "utf8");

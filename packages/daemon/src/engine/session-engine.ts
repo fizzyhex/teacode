@@ -1502,6 +1502,22 @@ export class SessionEngine {
     return summary;
   }
 
+  /**
+   * A user-set name: kept against automatic titling. Blank resets to
+   * automatic (from the first message, or "New Session" while there is none).
+   */
+  async renameSession(sessionId: string, title: string): Promise<SessionSummary> {
+    const meta = await this.store.renameSession(sessionId, title, async () => {
+      const first = (await this.store.readLog(sessionId)).find((e) => e.type === "user" && e.sender !== "parent");
+      const text = first && first.type === "user" ? first.text : "";
+      return (text.trim() && sessionTitleFrom(text, (p, id) => this.registry.findModel(p, id))) || "New Session";
+    });
+    if (!meta) throw new Error(`Session ${sessionId} not found`);
+    const summary = this.enrichSummary(this.store.toSummary(meta, 0, 0));
+    this.emit({ type: "session.updated", session: summary });
+    return summary;
+  }
+
   private formatAttachmentsSection(attachments: MediaAttachment[]): string {
     if (attachments.length === 0) return "";
     const lines = attachments.map(
@@ -2513,7 +2529,7 @@ export class SessionEngine {
       const trimmed = msg.cwd?.trim();
       meta.cwd = trimmed ? trimmed : undefined;
     }
-    if (meta.title === "New Session" && msg.text.trim().length > 0) {
+    if (meta.title === "New Session" && !meta.userTitle && msg.text.trim().length > 0) {
       meta.title = sessionTitleFrom(rawText, (p, id) => this.registry.findModel(p, id));
     }
 

@@ -363,8 +363,10 @@ export function MarkdownBody({ sessionId, section }: { sessionId: string; sectio
     for (const el of root.querySelectorAll<HTMLElement>("[data-tc-svg]")) {
       mount(el, <InlineSvg code={el.dataset.tcSvg!} />);
     }
+    let diagram = 0;
     for (const el of root.querySelectorAll<HTMLElement>("[data-tc-mermaid]")) {
-      mount(el, <MermaidBlock code={el.dataset.tcMermaid!} />);
+      // Its zoom is kept by where it sits in the reply, so streaming (which re-draws the body) leaves it be.
+      mount(el, <MermaidBlock code={el.dataset.tcMermaid!} slot={`${sessionId}/${section.id}/${diagram++}`} />);
     }
     upgradeCodeBlocks(root, () => live);
     for (const el of root.querySelectorAll<HTMLElement>("[data-tc-color]")) {
