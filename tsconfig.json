@@ -12,5 +12,5 @@
     "isolatedModules": true,
     "types": ["bun"]
   },
-  "include": ["packages/**/*.ts"]
+  "include": ["packages/**/*.ts", "scripts/**/*.ts"]
 }

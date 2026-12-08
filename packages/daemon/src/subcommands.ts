@@ -2,7 +2,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { SAFE_ID_RE } from "@teacode/protocol";
 import { AccessStore } from "./auth/access-store.ts";
-import { DAEMON_VERSION, daemonIdentity, loadDeviceIdentity } from "./mesh/device-identity.ts";
+import { BUILD_COMMIT, DAEMON_VERSION, daemonIdentity, loadDeviceIdentity } from "./mesh/device-identity.ts";
 import { teacodeHome } from "./models/native/common.ts";
 import { RemoteStore } from "./remote/remote-store.ts";
 import { publicHost } from "./remote/remote-manager.ts";
@@ -60,7 +60,7 @@ export async function runSubcommand(argv: string[]): Promise<boolean> {
   switch (sub) {
     case "--version":
     case "-v":
-      console.log(DAEMON_VERSION);
+      console.log(BUILD_COMMIT ? `${DAEMON_VERSION} (${BUILD_COMMIT})` : DAEMON_VERSION);
       return true;
     case "--help":
     case "-h":

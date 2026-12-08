@@ -63,6 +63,8 @@ export type DaemonIdentity = z.infer<typeof DaemonIdentitySchema>;
 export const HealthResponseSchema = DaemonIdentitySchema.partial().extend({
   ok: z.literal(true),
   service: z.literal("teacode-daemon"),
+  /** The git commit the daemon was built from, when the build stamped it. */
+  commit: z.string().optional(),
 });
 export type HealthResponse = z.infer<typeof HealthResponseSchema>;
 

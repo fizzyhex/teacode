@@ -1,3 +1,6 @@
+// Release builds are a windowed app on Windows: no console window next to teacode.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod automation;
 mod browser;
@@ -80,7 +83,20 @@ impl Shell {
     }
 }
 
+/// "0.1.0 (abc123def456)": the package version and, when the build stamped it, the git commit.
+pub fn build_label() -> String {
+    match option_env!("TEACODE_BUILD_COMMIT").filter(|c| !c.is_empty()) {
+        Some(commit) => format!("{} ({commit})", env!("CARGO_PKG_VERSION")),
+        None => env!("CARGO_PKG_VERSION").to_string(),
+    }
+}
+
 fn main() {
+    if std::env::args().skip(1).any(|a| a == "--version") {
+        println!("teacode-ui {}", build_label());
+        return;
+    }
+    eprintln!("[teacode-ui] {}", build_label());
     let daemon_url =
         std::env::var("TEACODE_URL").unwrap_or_else(|_| "ws://127.0.0.1:4789".to_string());
     let started_background = std::env::args().skip(1).any(|a| a == BACKGROUND_FLAG);

@@ -3,6 +3,7 @@ import { DaemonRpcServer } from "./server/rpc-server.ts";
 import { runSubcommand } from "./subcommands.ts";
 import { readSettings } from "./storage/settings.ts";
 import { teacodeHome } from "./models/native/common.ts";
+import { BUILD_COMMIT } from "./mesh/device-identity.ts";
 
 export { SessionEngine } from "./engine/session-engine.ts";
 export { DaemonRpcServer } from "./server/rpc-server.ts";
@@ -16,7 +17,7 @@ async function runDaemon(): Promise<void> {
   const server = new DaemonRpcServer(engine);
   const { url } = server.start();
 
-  console.log(`[teacode-daemon] listening on ${url}`);
+  console.log(`[teacode-daemon] listening on ${url}${BUILD_COMMIT ? ` (build ${BUILD_COMMIT})` : ""}`);
   console.log(`[teacode-daemon] owner token: ${server.access.ownerTokenPath}`);
   console.log(
     `[teacode-daemon] detected ${models.length} model(s): ${

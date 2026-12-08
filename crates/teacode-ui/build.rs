@@ -1,4 +1,6 @@
 fn main() {
+    // `main.rs` reads it with `option_env!`: a new commit must rebuild.
+    println!("cargo:rerun-if-env-changed=TEACODE_BUILD_COMMIT");
     #[cfg(target_os = "windows")]
     embed_windows_icon();
 }

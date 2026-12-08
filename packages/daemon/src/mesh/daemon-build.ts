@@ -44,6 +44,8 @@ export interface BuildOptions {
   /** Build the PWA and ship it as `<outDir>/pwa`. Default true. */
   pwa?: boolean;
   log?: (line: string) => void;
+  /** Git commit to stamp into the binary (served as `/health`'s `commit`). */
+  commit?: string;
 }
 
 export interface BuildResult {
@@ -74,6 +76,7 @@ export async function buildDaemonBinary(opts: BuildOptions): Promise<BuildResult
     "--minify-whitespace",
     `--outfile=${binary}`,
   ];
+  if (opts.commit) args.push("--define", `TEACODE_BUILD_COMMIT=${JSON.stringify(opts.commit)}`);
   if (opts.target.startsWith("bun-windows")) {
     // Started at logon by Task Scheduler: no console window for the user to close. Helper
     // subcommands still read and write their pipes, and every child is spawned windowsHide.

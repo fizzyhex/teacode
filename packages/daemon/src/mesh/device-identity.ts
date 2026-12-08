@@ -21,6 +21,17 @@ export const DAEMON_CAPABILITIES: readonly DaemonCapability[] = ["mesh", "mcp", 
 
 export const DAEMON_VERSION: string = pkg.version;
 
+/** Set at `bun build --compile` time (`--define`) by scripts that stamp builds. */
+declare const TEACODE_BUILD_COMMIT: string | undefined;
+
+/**
+ * The git commit this daemon was built from ("abc123def456", "-dirty" when the
+ * tree had changes): compiled in by the build, else `TEACODE_BUILD_COMMIT` from
+ * the environment, else unknown.
+ */
+export const BUILD_COMMIT: string | undefined =
+  (typeof TEACODE_BUILD_COMMIT === "string" && TEACODE_BUILD_COMMIT) || process.env.TEACODE_BUILD_COMMIT?.trim() || undefined;
+
 /** What `<TEACODE_HOME>/device.json` holds. */
 export interface StoredDeviceIdentity {
   /** Stable across restarts and renames; SafeId characters only. */
@@ -95,5 +106,5 @@ export function daemonIdentity(device: StoredDeviceIdentity): DaemonIdentity {
 
 /** `GET /health`: the original `{ ok, service }` plus who this daemon is. */
 export function healthResponse(device: StoredDeviceIdentity): HealthResponse {
-  return { ok: true, service: "teacode-daemon", ...daemonIdentity(device) };
+  return { ok: true, service: "teacode-daemon", ...daemonIdentity(device), ...(BUILD_COMMIT ? { commit: BUILD_COMMIT } : {}) };
 }

@@ -2,6 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { buildPwa } from "../packages/pwa/build.ts";
+import { runDeployCli } from "./deploy.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
 const STATE_DIR = path.join(REPO_ROOT, ".teacode-stack");
@@ -373,6 +374,10 @@ Commands:
   restart  Stop, rebuild, and start again
   status   Show daemon/UI process status and /health reachability
   logs     Print recent daemon and UI log output
+  deploy <ssh-alias>
+           Build the compiled daemon, PWA and release teacode-ui, copy them to a
+           Windows machine running teacode, restart it there (daemon via its
+           scheduled task, UI in the signed-in desktop session) and check /health
 
 Options:
   --release, -r     Build/run teacode-ui in Cargo release mode
@@ -380,7 +385,10 @@ Options:
   --foreground, -f  Keep daemon and UI attached to this terminal (Ctrl+C stops both)
   --pwa-only        (build) Only build the PWA
   --ui-only         (build) Only build teacode-ui
-  --daemon / --ui   (logs) Show only one log`);
+  --daemon / --ui   (logs) Show only one log
+  --no-build        (deploy) Deploy what was last built for that alias
+  --no-ui           (deploy) Daemon and PWA only
+  --shot <png>      (deploy) Capture the remote UI with an in-app automation run`);
 }
 
 async function main(): Promise<void> {
@@ -412,6 +420,9 @@ async function main(): Promise<void> {
       break;
     case "status":
       await runStatus();
+      break;
+    case "deploy":
+      await runDeployCli(args.slice(args.indexOf("deploy") + 1));
       break;
     case "logs":
       runLogs(flags.has("--daemon") ? "daemon" : flags.has("--ui") ? "ui" : "all");
