@@ -56,6 +56,13 @@ export interface MermaidSvg {
 }
 
 const cache = new Map<string, Promise<MermaidSvg>>();
+/** What has finished drawing, so a block that re-mounts (as a streaming reply's do) can show it at once. */
+const drawn = new Map<string, MermaidSvg>();
+
+/** The drawing of `code` if it is already done. */
+export function peekMermaid(code: string): MermaidSvg | undefined {
+  return drawn.get(code);
+}
 
 /** Draws `code`; rejects (a PeleError) when Pele can't: bad syntax, an unsupported kind, or it failed to load. */
 export function renderMermaid(code: string): Promise<MermaidSvg> {
@@ -64,10 +71,15 @@ export function renderMermaid(code: string): Promise<MermaidSvg> {
     p = (async () => {
       const pele = await getPele();
       const { svg, width, height } = await pele.renderAsync(code, { fontFamily: FONT, fontSize: 14 });
-      return themed(svg, width, height);
+      const out = themed(svg, width, height);
+      drawn.set(code, out);
+      return out;
     })();
     p.catch(() => cache.delete(code));
-    if (cache.size > 100) cache.clear();
+    if (cache.size > 100) {
+      cache.clear();
+      drawn.clear();
+    }
     cache.set(code, p);
   }
   return p;

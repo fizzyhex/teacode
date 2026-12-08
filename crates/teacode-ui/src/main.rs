@@ -4,6 +4,7 @@ mod browser;
 mod frame_stats;
 mod highlight;
 mod icons;
+mod diagram_zoom;
 mod doc;
 mod find;
 mod input;

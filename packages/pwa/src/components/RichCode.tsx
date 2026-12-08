@@ -1,9 +1,11 @@
 // Code that outgrows plain text: Tree-sitter colours (lib/highlight.ts) and
 // mermaid diagrams (lib/mermaid.ts), both loaded on first use.
 
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useState } from "preact/hooks";
+import { MAX_ZOOM, MIN_ZOOM, percent } from "../lib/diagramZoom.ts";
 import { canUpgrade, escapeHtml, highlightToHtml, sniffOutputLang, upgradeHighlight } from "../lib/highlight.ts";
-import { renderMermaid } from "../lib/mermaid.ts";
+import { peekMermaid, renderMermaid, type MermaidSvg } from "../lib/mermaid.ts";
+import { DiagramFrame, useDiagramView } from "./DiagramFrame.tsx";
 import { Icon } from "./Icon.tsx";
 
 /** Recolours rendered code blocks (`<code data-hl>`) once their Tree-sitter grammar loads. */
@@ -51,40 +53,71 @@ export function OutputText({ command, output }: { command?: string; output: stri
   return <pre class="tool-pre tc-code" dangerouslySetInnerHTML={{ __html: html }} />;
 }
 
-type Drawn = { url: string; width: number } | "failed" | null;
+type Drawn = MermaidSvg | "failed" | null;
 
-/** A ```mermaid block: the diagram, with its source a tap away (or shown, when it can't be drawn). */
-export function MermaidBlock({ code }: { code: string }) {
-  const [drawn, setDrawn] = useState<Drawn>(null);
+/**
+ * A ```mermaid block: the diagram, with its source a tap away (or shown, when it
+ * can't be drawn). `slot` names the block for its zoom, which outlives re-mounts.
+ */
+export function MermaidBlock({ code, slot }: { code: string; slot: string }) {
+  // Re-drawing the same source (a streaming reply re-mounts its blocks) shows it at once; a changed
+  // source keeps the old drawing up until the new one lands.
+  const [drawn, setDrawn] = useState<Drawn>(() => peekMermaid(code) ?? null);
   const [source, setSource] = useState(false);
   useEffect(() => {
-    let url: string | null = null;
     let live = true;
-    setDrawn(null);
-    renderMermaid(code).then(
-      (d) => {
-        if (!live) return;
-        url = URL.createObjectURL(new Blob([d.svg], { type: "image/svg+xml" }));
-        setDrawn({ url, width: d.width });
-      },
-      (err) => {
-        if (live) setDrawn("failed");
-        console.warn("[mermaid]", err);
-      },
-    );
+    const done = peekMermaid(code);
+    if (done) setDrawn(done);
+    else
+      renderMermaid(code).then(
+        (d) => live && setDrawn(d),
+        (err) => {
+          if (live) setDrawn("failed");
+          console.warn("[mermaid]", err);
+        },
+      );
     return () => {
       live = false;
-      if (url) URL.revokeObjectURL(url);
     };
   }, [code]);
 
   const ok = drawn !== null && drawn !== "failed" ? drawn : null;
+  const [url, setUrl] = useState<string | null>(null);
+  useLayoutEffect(() => {
+    if (!ok) {
+      setUrl(null);
+      return;
+    }
+    const u = URL.createObjectURL(new Blob([ok.svg], { type: "image/svg+xml" }));
+    setUrl(u);
+    return () => URL.revokeObjectURL(u);
+  }, [ok]);
+
   const showDiagram = !!ok && !source;
+  const zoom = useDiagramView(slot, ok, showDiagram && !!url);
+  const atMin = zoom.view.zoom <= MIN_ZOOM + 1e-6;
+  const atMax = zoom.view.zoom >= MAX_ZOOM - 1e-6;
   return (
     <>
-      <div class="md-code-head">
+      <div class="md-code-head md-mermaid-head">
         <span class="md-code-lang">mermaid</span>
         <span class="md-code-actions">
+          {showDiagram && (
+            <span class="md-zoom" role="group" aria-label="Zoom">
+              <button type="button" class="md-code-copy md-zoom-btn" aria-label="Zoom out" disabled={atMin} onClick={zoom.zoomOut}>
+                <Icon name="minus" class="icon-xs" />
+              </button>
+              <button type="button" class="md-zoom-read" aria-label="Reset zoom to fit" title="Reset to fit" onClick={zoom.fit}>
+                {percent(zoom.view.zoom)}%
+              </button>
+              <button type="button" class="md-code-copy md-zoom-btn" aria-label="Zoom in" disabled={atMax} onClick={zoom.zoomIn}>
+                <Icon name="plus" class="icon-xs" />
+              </button>
+              <button type="button" class="md-code-copy md-zoom-btn" aria-label="Fit to width" title="Fit" onClick={zoom.fit}>
+                <Icon name="arrows-in-simple" class="icon-xs" />
+              </button>
+            </span>
+          )}
           {ok && (
             <span class="md-code-seg" role="group" aria-label="View">
               <button
@@ -110,11 +143,7 @@ export function MermaidBlock({ code }: { code: string }) {
           </button>
         </span>
       </div>
-      {ok && showDiagram && (
-        <div class="md-mermaid-view">
-          <img src={ok.url} alt="Diagram" style={{ width: `${ok.width}px` }} />
-        </div>
-      )}
+      {ok && url && showDiagram && <DiagramFrame state={zoom} url={url} width={ok.width} height={ok.height} />}
       {/* Kept (hidden) under the diagram so Copy copies the source. */}
       <pre hidden={showDiagram}>
         <code>{code}</code>

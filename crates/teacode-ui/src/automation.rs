@@ -16,6 +16,7 @@
 //!   press <x> <y> [left|middle]    (button down and held: later `move`s drag)
 //!   release <x> <y> [left|middle]  (button up)
 //!   scroll <x> <y> <notches>  (mouse wheel; positive = up, one notch = 120)
+//!   ctrlscroll <x> <y> <notches>  (a wheel notch with Ctrl held, dispatched in-app: zooms diagrams)
 //!   type <text...>            (each char dispatched as a keystroke)
 //!   key <keystroke>           (gpui syntax, e.g. `enter`, `ctrl-a`, `shift-enter`)
 //!   fileenter <x> <y> <path...>  (files dragged in from outside, one path per argument)
@@ -30,7 +31,7 @@ use std::time::Duration;
 
 use gpui::{
     point, px, AnyWindowHandle, AsyncApp, ExternalPaths, FileDropEvent, Keystroke, Modifiers,
-    MouseButton, MouseDownEvent, MouseUpEvent, Pixels, PlatformInput, Point,
+    MouseButton, MouseDownEvent, MouseUpEvent, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent,
 };
 
 pub fn spawn_if_requested(window: AnyWindowHandle, cx: &gpui::App) {
@@ -124,6 +125,22 @@ async fn run(window: AnyWindowHandle, script: String, cx: &mut AsyncApp) {
                 let notches = num(2) as i32;
                 for _ in 0..notches.unsigned_abs() {
                     let _ = window.update(cx, |_, w, _| capture::post_wheel(w, notches.signum() * 120, to));
+                    sleep(cx, 40).await;
+                }
+            }
+            "ctrlscroll" => {
+                let to = point(px(num(0)), px(num(1)));
+                move_to(window, cx, &mut mouse, to, None, 3).await;
+                let notches = num(2) as i32;
+                for _ in 0..notches.unsigned_abs() {
+                    let ev = ScrollEvent {
+                        position: to,
+                        // One notch is three lines, as Windows reports it.
+                        delta: ScrollDelta::Lines(point(0.0, 3.0 * notches.signum() as f32)),
+                        modifiers: Modifiers { control: true, ..Default::default() },
+                        ..Default::default()
+                    };
+                    let _ = window.update(cx, |_, w, cx| w.dispatch_event(PlatformInput::Scroll(ev), cx));
                     sleep(cx, 40).await;
                 }
             }

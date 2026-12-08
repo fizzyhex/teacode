@@ -4080,11 +4080,17 @@ button.tc-chip:active {
   font-weight: 500;
 }
 
-/* Mermaid: the diagram at its own size, shrunk to fit the column. */
+/* Mermaid: the diagram at its own size, shrunk to fit the column, in a frame
+   that clips it when zoomed (components/DiagramFrame.tsx sets the sizes). */
 
 .md-mermaid-view {
+  position: relative;
   padding: 14px;
-  overflow-x: auto;
+  overflow: hidden;
+  /* A page scroll stays the browser's; once zoomed, a drag pans instead. */
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .md-mermaid-view img {
@@ -4092,6 +4098,87 @@ button.tc-chip:active {
   max-width: 100%;
   height: auto;
   margin: 0 auto;
+  pointer-events: none;
+}
+
+.md-mermaid-view.is-measured {
+  padding: 0;
+}
+
+.md-mermaid-view.is-measured img {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  max-width: none;
+  margin: 0;
+}
+
+.md-mermaid-view.is-pannable {
+  cursor: grab;
+  touch-action: none;
+}
+
+.md-mermaid-view.is-pannable:active {
+  cursor: grabbing;
+}
+
+.md-mermaid-view.is-easing img {
+  transition:
+    width var(--dur-fast) var(--ease-out),
+    height var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+
+/* The zoom controls sit beside the Source/Diagram toggle, as quiet as the copy button. */
+
+.md-zoom {
+  display: inline-flex;
+  align-items: center;
+}
+
+.md-code-copy.md-zoom-btn {
+  width: 24px;
+  height: 24px;
+}
+
+.md-code-copy.md-zoom-btn::after {
+  inset: -2px;
+}
+
+.md-code-copy.md-zoom-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+  pointer-events: none;
+}
+
+.md-zoom-read {
+  min-width: 38px;
+  height: 24px;
+  padding: 0 4px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition:
+    background var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+@media (hover: hover) {
+  .md-zoom-read:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+}
+
+@media (max-width: 440px) {
+  .md-mermaid-head .md-code-lang {
+    display: none;
+  }
 }
 
 .md-mermaid-note {
