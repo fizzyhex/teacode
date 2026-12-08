@@ -1294,6 +1294,15 @@ export const RpcMethods = {
     sessionId: SessionRefSchema,
     cwd: z.string().nullable(),
   }),
+  /**
+   * Names a session. The title sticks: automatic titling never overwrites it.
+   * An empty (or blank) title hands the name back to automatic titling.
+   * Answers with the updated summary and broadcasts `session.updated`.
+   */
+  "session.rename": z.object({
+    id: SessionRefSchema,
+    title: z.string().max(200),
+  }),
   "chat.send": z.object({
     sessionId: SessionRefSchema,
     text: z.string(),
@@ -1671,6 +1680,7 @@ export const SESSION_REF_PARAMS = {
   "session.subscribe": "id",
   "session.unsubscribe": "id",
   "session.setCwd": "sessionId",
+  "session.rename": "id",
   "chat.send": "sessionId",
   "chat.stop": "sessionId",
   "subagent.close": "sessionId",

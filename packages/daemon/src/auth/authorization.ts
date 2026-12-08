@@ -86,6 +86,7 @@ export const METHOD_RULES = {
   "session.subscribe": view("id"),
   "session.unsubscribe": view("id"),
   "session.setCwd": owner,
+  "session.rename": owner,
 
   "chat.send": chat("sessionId"),
   "chat.stop": drive("sessionId"),
