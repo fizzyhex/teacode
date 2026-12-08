@@ -11,7 +11,7 @@ You have \`bash\`. Inside \`bash\`, the \`teacode\` CLI (short alias \`tc\`) pro
 - \`tc edit <path>\`: make precise file edits (stdin \`<<<OLD\` / \`===\` / \`>>>NEW\` blocks, \`--old\`/\`--new\`, or \`--json\`)
 - \`tc write <path>\`: create or overwrite a file (stdin or \`-c\`)
 - \`tc user_send [message]\`: send a markdown message to the user (also accepts stdin)
-- \`tc ask '<json>' [--background]\`: ask the user 1-4 multiple-choice questions in a card (\`tc ask --help\`)
+- \`tc ask '<json>' [--needed-to-continue=false]\`: ask the user 1-4 multiple-choice questions in a card (\`tc ask --help\`)
 - \`tc notify [message]\`: wake the agent with a message (useful from background jobs/scripts)
 - \`tc delegate [--type <default|researcher>] [--model <id>] [--effort <level>] [--title <title>] [prompt]\`: spawn a subagent in a tab (use \`--type researcher\` for web research; defaults to parent model and medium effort)
 - \`tc browser <subcommand> [args...]\`: open and control interactive browser tabs (\`tc browser --help\` for subcommands)
@@ -119,16 +119,81 @@ function formatFlushNote(body: string): string {
   return `<note>\n${body.trim()}\n</note>`;
 }
 
-/** A shell outlived its yield and carries on in the background. */
-export function shellYieldRanOutNote(shellId: string, waitedSeconds: number, logDisplayPath: string): string {
+/** A running shell, as the background notes list it. */
+export interface RunningShellLine {
+  id: string;
+  title: string;
+  /** ISO time it started. */
+  startedAt: string;
+}
+
+/** `45s`, `4m`, `2h10m`. */
+export function shellAge(startedAt: string, now = Date.now()): string {
+  const s = Math.max(0, Math.round((now - Date.parse(startedAt)) / 1000));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  return m % 60 ? `${h}h${m % 60}m` : `${h}h`;
+}
+
+/** "Your other running shells: `sh-a` (Dev server, 4m), …", or "" for none. */
+function otherShellsLine(others: RunningShellLine[]): string {
+  if (others.length === 0) return "";
+  const list = others.map((o) => `\`${o.id}\` (${o.title}, ${shellAge(o.startedAt)})`).join(", ");
+  return `\nYour other running shells: ${list}.`;
+}
+
+/**
+ * A shell outlived its yield and carries on in the background. Says plainly
+ * not to start it again (OpenCode's wording) and how to go on, since a model
+ * that re-runs it is how shells pile up.
+ */
+export function shellYieldRanOutNote(
+  shellId: string,
+  waitedSeconds: number,
+  logDisplayPath: string,
+  others: RunningShellLine[] = [],
+): string {
   return formatNote(
-    `Still running after ${waitedSeconds}s, so it moved to the background as \`${shellId}\`. ` +
-      `You'll be notified when it is done. To wait for it instead, run \`tc wait ${shellId}\`; its output so far is in \`${logDisplayPath}\`.`,
+    `Still running after ${waitedSeconds}s, so it moved to the background as \`${shellId}\`; its output so far is in \`${logDisplayPath}\`. ` +
+      "Do not start another copy of it while it runs. " +
+      `If you have nothing else to do, end your turn: you'll be notified and resumed when it finishes. If you need its result before you can continue, run \`tc wait ${shellId}\` (don't poll the log with sleep).` +
+      otherShellsLine(others),
   );
 }
 
-export function shellYieldNote(shellId: string): string {
-  return formatNote(`You'll be notified when this is done. To wait for it, run \`tc wait ${shellId}\`.`);
+/** A shell started with `background: true`. */
+export function shellYieldNote(shellId: string, others: RunningShellLine[] = []): string {
+  return formatNote(
+    `You'll be notified when this is done. Do not start another copy of it while it runs. To wait for it, run \`tc wait ${shellId}\`; to stop it, \`tc stop ${shellId}\`.` +
+      otherShellsLine(others),
+  );
+}
+
+/** The session has `count` shells in the background, past the soft cap. */
+export function backgroundCapNote(count: number, cap: number, maxSeconds: number): string {
+  return formatNote(
+    `This session now has ${count} shells in the background, over the limit of ${cap}. ` +
+      `Until some end, commands wait in the foreground (up to ${maxSeconds}s) instead of moving to the background. ` +
+      "Stop the ones you no longer need: `tc ps` lists them, `tc stop <sh-id>` stops one.",
+  );
+}
+
+/** A command refused because the same one is still running for this agent. */
+export function shellAlreadyRunningNote(running: RunningShellLine, logDisplayPath: string): string {
+  return (
+    `[teacode] Not started: the same command is already running as \`${running.id}\` (${running.title}, started ${shellAge(running.startedAt)} ago). ` +
+    `To wait for it, run \`tc wait ${running.id}\`; to stop it, \`tc stop ${running.id}\`. Its output so far is in \`${logDisplayPath}\`.`
+  );
+}
+
+/** A `sleep`-led command reached its wait and was stopped (see startsWithSleep). */
+export function shellSleepStoppedNote(waitedSeconds: number, maxSeconds: number): string {
+  return formatNote(
+    `Stopped after ${waitedSeconds}s: a command that starts with \`sleep\` is stopped, not moved to the background, when its wait runs out. ` +
+      `To wait for a background shell, run \`tc wait <sh-id>\`; to sleep longer, pass a larger \`yield\` (up to ${maxSeconds}).`,
+  );
 }
 
 export function sectionPinnedNote(displayPath: string): string {
@@ -342,7 +407,7 @@ export const WAIT_HELP = `Usage: tc wait <sh-id> [--timeout <seconds>]
 Wait for a background shell (\`sh-…\`) to finish and print its result, as if it had run in the foreground.
 --timeout: give up after this many seconds (it keeps running). Default: wait however long it takes.`;
 
-export const ASK_HELP =`Usage: tc ask ['<json>' | --file <path>] [--background]   (JSON from stdin when neither is given)
+export const ASK_HELP =`Usage: tc ask ['<json>' | --file <path>] [--needed-to-continue=false]   (JSON from stdin when neither is given)
        tc ask --wait <id> | --status <id>
 Ask the user 1-4 multiple-choice questions in a card. They can always answer "Other" with their own text, add notes, or dismiss.
 {"questions":[{"question":"Which database should we use?","header":"Database","multiSelect":false,"options":[
@@ -352,7 +417,14 @@ Ask the user 1-4 multiple-choice questions in a card. They can always answer "Ot
 - Put the recommended option first, with "(Recommended)" in its label.
 - preview (optional, monospace/markdown) shows beside the options: use it to compare mockups, snippets or layouts.
 Blocks until answered and prints each answer keyed by question text (the shell waits for the answer however long it takes).
---background: returns at once with the id and the answers file; keep working and a note arrives when it's answered.`;
+--needed-to-continue=false: you can keep working without the answers. Returns at once with the id; a note arrives when they're answered.
+  If you later need them before you can continue, run \`tc ask --wait <id>\`.`;
+
+export const PS_HELP = `Usage: tc ps
+List your running shells (\`sh-…\`): id, title, how long each has run, and its command.`;
+
+export const STOP_HELP = `Usage: tc stop <sh-id>...
+Stop running shells of yours (and everything they started). \`tc ps\` lists them.`;
 
 export const SKILL_HELP = `Usage: tc skill <name|list>
 Load or list agent skills:
@@ -420,7 +492,7 @@ export function responseEditedTipNote(fileName: string, displayPath: string): st
 }
 
 export function longToolResultNote(displayPath: string): string {
-  return formatNote(`Tool result >2048 chars, filter for what you need @ \`${displayPath}\``);
+  return formatNote(`Output too long, so its middle was cut. Filter the full output for what you need @ \`${displayPath}\``);
 }
 
 export function userCheckboxToggledNote(

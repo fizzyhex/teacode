@@ -2,7 +2,7 @@
 import { access } from "node:fs/promises";
 import { basename } from "node:path";
 import { parseAskQuestions } from "@teacode/protocol";
-import { ASK_HELP, BROWSER_HELP, DELEGATE_HELP, MCP_HELP, SKILL_HELP, SWITCH_HELP, TAB_HELP, WAIT_HELP } from "../context/system-prompt.ts";
+import { ASK_HELP, BROWSER_HELP, DELEGATE_HELP, MCP_HELP, PS_HELP, SKILL_HELP, STOP_HELP, SWITCH_HELP, TAB_HELP, WAIT_HELP } from "../context/system-prompt.ts";
 import {
   executeEditFile,
   executeReadFile,
@@ -49,12 +49,16 @@ Tools:
       Create or overwrite a file (auto-creates parent dirs). Reads stdin if -c omitted.
   user_send [message]
       Send a markdown message to the user (accepts positional text or stdin).
-  ask ['<json>'] [--background] | --wait <id> | --status <id>
+  ask ['<json>'] [--needed-to-continue=false] | --wait <id> | --status <id>
       Ask the user 1-4 multiple-choice questions in a card (tc ask --help).
   notify [message]
       Trigger/wake the agent with a message (accepts positional text or stdin).
   wait <sh-id> [--timeout <seconds>]
       Wait for a background shell to finish and print its output.
+  ps
+      List your running shells.
+  stop <sh-id>...
+      Stop running shells of yours.
   delegate [--type <default|researcher|licensing>] [--model <id>] [--effort <level>] [--title <title>] [prompt]
       Spawn a subagent in its own tab (use --type researcher for web research, --type licensing for IP/licensing clearance).
   browser <new|page|exec|move|input|capture|resize|logs> [args...]
@@ -98,6 +102,8 @@ Send a markdown message to the user. Reads stdin if no positional message is giv
 Wake/trigger the agent with a <note> message. Reads stdin if no positional message is given.`,
   ask: ASK_HELP,
   wait: WAIT_HELP,
+  ps: PS_HELP,
+  stop: STOP_HELP,
   delegate: DELEGATE_HELP,
   // Not in the main help on purpose: agents learn of it from the notes that carry tickets.
   switch: SWITCH_HELP,
@@ -124,6 +130,8 @@ async function postDaemon(endpoint: string, body: Record<string, unknown>): Prom
   if (!DAEMON_HTTP || !SESSION_ID) return null;
   try {
     const res = await fetch(`${DAEMON_HTTP}${endpoint}`, {
+      // No idle limit: `tc delegate` and other blocking calls wait as long as they must.
+      timeout: false,
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -503,27 +511,34 @@ async function cmdDelegate(args: string[]): Promise<void> {
 }
 
 /** Poll window per `/api/ask/wait` call; the daemon holds each one at most this long. */
-const ASK_POLL_MS = 8_000;
+const ASK_POLL_MS = 30_000;
 
 async function cmdAsk(args: string[]): Promise<void> {
   if (args.includes("--help") || args.includes("-h")) {
     console.log(TOOL_HELP.ask);
     return;
   }
-  let background = false;
+  // `--needed-to-continue=false`: the agent can keep working without the answers.
+  let neededToContinue = true;
   let file: string | undefined;
   let waitId: string | undefined;
   let statusId: string | undefined;
   const positional: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
-    if (a === "--background" || a === "-b") background = true;
-    else if (a === "--file" || a === "-f") file = args[++i];
+    if (a === NEEDED_FLAG || a.startsWith(`${NEEDED_FLAG}=`)) {
+      let value = a.startsWith(`${NEEDED_FLAG}=`) ? a.slice(NEEDED_FLAG.length + 1) : undefined;
+      if (value === undefined && args[i + 1] !== undefined && /^(true|false|yes|no)$/i.test(args[i + 1]!)) value = args[++i];
+      const parsed = parseBoolFlag(value ?? "true");
+      if (parsed === null) throw new Error(`${NEEDED_FLAG} takes true or false, not "${value}".`);
+      neededToContinue = parsed;
+    } else if (a === "--file" || a === "-f") file = args[++i];
     else if (a.startsWith("--file=")) file = a.slice("--file=".length);
     else if (a === "--wait") waitId = args[++i];
     else if (a.startsWith("--wait=")) waitId = a.slice("--wait=".length);
     else if (a === "--status") statusId = args[++i];
     else if (a.startsWith("--status=")) statusId = a.slice("--status=".length);
+    else if (/^-{1,2}[a-z]/i.test(a)) throw new Error(`Unknown option ${a}.\n\n${TOOL_HELP.ask}`);
     else positional.push(a);
   }
   if (!DAEMON_HTTP || !SESSION_ID) {
@@ -548,16 +563,29 @@ async function cmdAsk(args: string[]): Promise<void> {
     console.error(`tc ask: invalid questions\n${parsed.errors.map((e) => `- ${e}`).join("\n")}\nSee tc ask --help.`);
     process.exit(2);
   }
-  const created = await askCall("/api/ask", { questions: parsed.questions, background });
+  const created = await askCall("/api/ask", { questions: parsed.questions, background: !neededToContinue });
   const id = String(created.id);
-  if (background) {
-    console.log(
-      `ask-${id} is waiting for the user; keep working. A note will say when the answers are ready.\n` +
-        `Answers file: ${String(created.path)}\nBlock for them: tc ask --wait ${id}`,
-    );
+  if (!neededToContinue) {
+    console.log(askStartedText(id, String(created.path)));
     return;
   }
   console.log(await waitForAsk(id));
+}
+
+const NEEDED_FLAG = "--needed-to-continue";
+
+function parseBoolFlag(value: string): boolean | null {
+  if (/^(true|yes|1)$/i.test(value)) return true;
+  if (/^(false|no|0)$/i.test(value)) return false;
+  return null;
+}
+
+/** What `tc ask --needed-to-continue=false` prints: the exact command that waits for the answers. */
+function askStartedText(id: string, path: string): string {
+  return (
+    `ask-${id} is waiting for the user; keep working. A note will say when the answers are ready (answers file: ${path}).\n` +
+    `If you need the answers before you can continue, run: \`tc ask --wait ${id}\``
+  );
 }
 
 function normalizeId(raw: string): string {
@@ -566,6 +594,7 @@ function normalizeId(raw: string): string {
 
 async function askCall(endpoint: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
   const res = await fetch(`${DAEMON_HTTP}${endpoint}`, {
+    timeout: false,
     method: "POST",
     headers: {
       "content-type": "application/json",
@@ -604,7 +633,7 @@ async function waitForAsk(rawId: string): Promise<string> {
 }
 
 /** Poll window per `/api/shell/wait` call; the daemon holds each one at most this long. */
-const SHELL_WAIT_POLL_MS = 8_000;
+const SHELL_WAIT_POLL_MS = 30_000;
 
 async function cmdWait(args: string[]): Promise<void> {
   if (args.length === 0 || args.includes("--help") || args.includes("-h")) {
@@ -658,6 +687,41 @@ async function cmdWait(args: string[]): Promise<void> {
       return;
     }
   }
+}
+
+async function cmdPs(args: string[]): Promise<void> {
+  if (args.includes("--help") || args.includes("-h")) {
+    console.log(PS_HELP);
+    return;
+  }
+  if (!DAEMON_HTTP || !SESSION_ID) {
+    throw new Error("teacode ps requires an active teacode session (TEACODE_DAEMON_HTTP / TEACODE_SESSION_ID not set).");
+  }
+  const res = await postDaemon("/api/shell/list", {});
+  console.log(String(res?.text ?? "No running shells."));
+}
+
+async function cmdStop(args: string[]): Promise<void> {
+  const ids = args.filter((a) => !a.startsWith("-")).map((a) => a.replace(/^`|`$/g, ""));
+  if (ids.length === 0 || args.includes("--help") || args.includes("-h")) {
+    console.log(STOP_HELP);
+    return;
+  }
+  if (!DAEMON_HTTP || !SESSION_ID) {
+    throw new Error("teacode stop requires an active teacode session (TEACODE_DAEMON_HTTP / TEACODE_SESSION_ID not set).");
+  }
+  let failed = false;
+  for (const shellId of ids) {
+    try {
+      const res = await postDaemon("/api/shell/stop", { shellId });
+      console.log(String(res?.text ?? `Stopped ${shellId}.`));
+    } catch (err) {
+      failed = true;
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(/"error":"([^"]*)"/.exec(msg)?.[1] ?? msg);
+    }
+  }
+  if (failed) process.exit(1);
 }
 
 async function cmdSwitch(args: string[]): Promise<void> {
@@ -1306,6 +1370,12 @@ async function main(): Promise<void> {
       break;
     case "wait":
       await cmdWait(rest);
+      break;
+    case "ps":
+      await cmdPs(rest);
+      break;
+    case "stop":
+      await cmdStop(rest);
       break;
     case "switch":
       await cmdSwitch(rest);

@@ -1,11 +1,30 @@
 /**
  * The `bash` tool every agent gets: the built-in loop's only tool and the MCP
  * bash server's. One static definition for both, so prompt caches stay warm and
- * vendor agents see the same semantics (see ShellManager.runShell).
+ * vendor agents see the same semantics (see ShellManager.runShell). Anything
+ * that changes during a session (the shells running) goes in tool results and
+ * notes, never here.
  * Dependency-free: the MCP bash server imports it and must start fast.
  */
+
+/** The least a yield is raised to (s): shorter waits make models abandon a command and start it again. */
+export const DEFAULT_YIELD_FLOOR_SECONDS = 30;
+/** The wait when no yield is given (s): Claude Code's and OpenCode's. */
+export const DEFAULT_YIELD_SECONDS = 120;
+/** The most any wait lasts (s); `yield: 0` means this. */
+export const DEFAULT_YIELD_MAX_SECONDS = 1800;
+/**
+ * Background shells per session at which commands stop moving to the
+ * background on their own. A dev server, a watcher, a database and a build
+ * or two is the most real work needs at once; 8 leaves room for that and
+ * stops a pile of re-runs early (Codex likewise protects its 8 newest sessions).
+ */
+export const DEFAULT_BACKGROUND_SOFT_CAP = 8;
+
 export const BASH_TOOL_DESCRIPTION =
-  "Run a bash command (or chained commands). The `teacode` (alias `tc`) CLI is on PATH; run `tc --help` for file/session tools.";
+  "Run a bash command (or chained commands). The `teacode` (alias `tc`) CLI is on PATH; run `tc --help` for file/session tools. " +
+  `Waits up to ${DEFAULT_YIELD_SECONDS}s by default, then the command moves to the background and you're notified when it ends; ` +
+  "`tc ps` lists your running shells. stdin is empty, so use non-interactive flags (`-y`, `--no-pager`, `CI=1`, `GIT_EDITOR=true`).";
 
 export const BASH_TOOL_INPUT_SCHEMA: Record<string, unknown> = {
   type: "object",
@@ -16,13 +35,12 @@ export const BASH_TOOL_INPUT_SCHEMA: Record<string, unknown> = {
     },
     yield: {
       type: "number",
-      description:
-        "Optional. Seconds you're willing to wait for it before it moves to the background (you're then notified when it ends). Short values are raised to a sensible minimum, so leave it out unless you need longer; 0 waits however long it takes.",
+      description: `Optional. Seconds to wait for it before it moves to the background (you're then notified when it ends). Default ${DEFAULT_YIELD_SECONDS}, at least ${DEFAULT_YIELD_FLOOR_SECONDS}, at most ${DEFAULT_YIELD_MAX_SECONDS} (0 also means ${DEFAULT_YIELD_MAX_SECONDS}). A command that starts with \`sleep\` is stopped instead.`,
     },
     background: {
       type: "boolean",
       description:
-        "true for servers, watchers and other commands that keep running: starts it in the background at once; you're notified when it ends.",
+        "true for servers, watchers and other commands that keep running: starts it in the background and returns its first few seconds of output; you're notified when it ends.",
     },
     title: {
       type: "string",

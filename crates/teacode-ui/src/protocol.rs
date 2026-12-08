@@ -947,7 +947,7 @@ pub struct AskInfo {
     pub subagent_id: Option<String>,
     pub questions: Vec<AskQuestion>,
     pub status: AskStatus,
-    /// The agent kept working while it waits (`tc ask --background`).
+    /// The agent kept working while it waits (`tc ask --needed-to-continue=false`).
     #[serde(default)]
     pub background: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

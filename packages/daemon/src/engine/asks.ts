@@ -392,13 +392,18 @@ export function askSummaryLine(ask: AskInfo): string {
     .join("; ");
 }
 
-/** The note an agent gets when nobody was waiting on its ask (`--background`, or after a restart). */
+/** The command that waits for an ask's answers and prints them in full. */
+export function askWaitCommand(id: string): string {
+  return `tc ask --wait ${id}`;
+}
+
+/** The note an agent gets when nobody was waiting on its ask (`--needed-to-continue=false`, or after a restart). */
 export function askReadyNote(ask: AskInfo): string {
   const head =
     ask.status === "dismissed"
       ? `ask-${ask.id} was dismissed: ${ask.path}`
       : `Answers to ask-${ask.id} are ready: ${ask.path}`;
-  return formatNote(`${head}\n${askSummaryLine(ask)}`);
+  return formatNote(`${head}\n${askSummaryLine(ask)}\nTo print them in full, run: \`${askWaitCommand(ask.id)}\``);
 }
 
 /** Claude's AskUserQuestion result: answers keyed by question text, several joined with ", ". */

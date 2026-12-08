@@ -358,11 +358,12 @@ export class SessionEngine {
       },
       onFinished: async (sessionId, tool, preview, logDisplayPath, wasBackgrounded, subagentId) => {
         this.emit({ type: "tool.finished", sessionId, tool, subagentId });
-        if (wasBackgrounded && !subagentId) {
+        if (wasBackgrounded) {
+          // To whichever agent ran it: a subagent was told it'd be notified too.
           const note = shellCompletedNote(tool.title, tool.exitCode ?? null, preview, logDisplayPath);
-          await this.injectNote(sessionId, note);
+          await this.injectNote(sessionId, note, subagentId);
           // Wake idle agent to react to completed background shell
-          this.wakeAgent(sessionId);
+          this.wakeAgent(sessionId, subagentId);
         }
       },
     });
@@ -586,7 +587,7 @@ export class SessionEngine {
     return active ? this.modelLabel(active.model) : undefined;
   }
 
-  /** Nobody was blocked on the ask (`--background`, a restart): tell the agent with a note. */
+  /** Nobody was blocked on the ask (`--needed-to-continue=false`, a restart): tell the agent with a note. */
   private async onAskResolved(ask: AskInfo, waited: boolean): Promise<void> {
     if (waited) return;
     await this.injectNote(ask.sessionId, askReadyNote(ask), ask.subagentId);
@@ -1065,6 +1066,8 @@ export class SessionEngine {
     title: string;
     subagentId?: string;
     agentRole?: AgentRole;
+    /** The MCP bash server's id for the call, so a cancelled call stops its shell. */
+    callId?: string;
   }): Promise<{
     outputForAgent: string;
     isError: boolean;
@@ -1082,6 +1085,7 @@ export class SessionEngine {
       cwd: meta?.cwd,
       subagentId: opts.subagentId,
       agentRole: isResearcher ? "researcher" : "default",
+      callId: opts.callId,
     });
 
     const collected = this.pendingToolMedia.get(res.tool.id);
@@ -4101,8 +4105,9 @@ export class SessionEngine {
   }
 
   /** `tool.stop`: kill one of the session's running shells (a subagent's too). */
-  stopTool(sessionId: string, toolId: string): { stopped: boolean } {
-    const stopped = this.shells.killShell(sessionId, toolId);
+  stopTool(sessionId: string, toolId: string, opts: { byAgent?: boolean } = {}): { stopped: boolean } {
+    // The agent stopping its own shell (`tc stop`, a cancelled MCP call) needs no note about it.
+    const stopped = this.shells.killShell(sessionId, toolId, { quiet: opts.byAgent });
     if (stopped) void this.emitSessionUpdated(sessionId);
     return { stopped };
   }

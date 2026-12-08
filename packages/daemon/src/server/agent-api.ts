@@ -3,6 +3,7 @@ import type { SessionEngine } from "../engine/session-engine.ts";
 import { formatAskResult, normalizeAskId } from "../engine/asks.ts";
 import { isSafeId, resolveCwd } from "../storage/paths.ts";
 import { parseYieldArg } from "../tools/bash-tool-schema.ts";
+import { shellAge } from "../context/system-prompt.ts";
 
 /**
  * `/api/*` routes that spawned agents (the `tc` CLI, the MCP bash server) call
@@ -87,6 +88,7 @@ export async function handleAgentApi(
       title: String(body.title ?? "Run bash command"),
       subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
       agentRole: body.agentRole === "researcher" ? "researcher" : undefined,
+      callId: typeof body.callId === "string" && body.callId ? body.callId.slice(0, 64) : undefined,
     });
     return Response.json(result);
   }
@@ -190,6 +192,8 @@ export async function handleAgentApi(
   }
   if (pathname === "/api/ask" || pathname.startsWith("/api/ask/")) return handleAskApi(engine, pathname, body);
   if (pathname === "/api/shell/wait") return handleShellWait(engine, body);
+  if (pathname === "/api/shell/list") return handleShellList(engine, body);
+  if (pathname === "/api/shell/stop") return handleShellStop(engine, body);
   if (pathname.startsWith("/api/mcp/")) return handleMcpApi(engine, pathname, body);
   return Response.json({ error: `Unknown API route: ${pathname}` }, { status: 404 });
 }
@@ -198,7 +202,7 @@ export async function handleAgentApi(
  * How long a request's hold on its shell outlasts it (ms): for the `tc`
  * commands that block on purpose by long-polling, the gap before the next
  * poll, so the hold spans the whole wait. Waiting for the user (`tc ask`
- * without --background and its /api/ask/wait polls, `tc ask --wait`) or for a
+ * blocking, and its /api/ask/wait polls, `tc ask --wait`) or for a
  * background shell (`tc wait`). Other requests, `tc delegate` (one request
  * until the subagent is done) and the bounded ones such as `tc browser`
  * (up to its 30s desktop timeout), hold only while open.
@@ -231,8 +235,63 @@ export async function handleAgentApiHolding(
   }
 }
 
-/** Longest one `/api/shell/wait` long-poll is held (`tc wait` polls again until its own timeout). */
-const SHELL_WAIT_POLL_MAX_MS = 8_000;
+/**
+ * Longest one `/api/shell/wait` long-poll is held (`tc wait` polls again until
+ * its own timeout). The server no longer drops idle requests (see
+ * rpc-server's routeHttp), so this only bounds how long a restarted daemon
+ * goes unnoticed.
+ */
+const SHELL_WAIT_POLL_MAX_MS = 30_000;
+
+const agentOf = (body: Record<string, unknown>) =>
+  typeof body.subagentId === "string" && body.subagentId ? body.subagentId : undefined;
+
+/** `tc ps`: the calling agent's running shells, the calling shell aside. -> { shells, text } */
+function handleShellList(engine: SessionEngine, body: Record<string, unknown>): Response {
+  const sessionId = String(body.sessionId ?? "");
+  const shells = engine.shells.listShells(sessionId, {
+    subagentId: agentOf(body),
+    exclude: typeof body.parentToolId === "string" ? body.parentToolId : undefined,
+  });
+  const text =
+    shells.length === 0
+      ? "No running shells."
+      : shells
+          .map((s) => {
+            const where = s.status === "backgrounded" ? "background" : "foreground";
+            const cmd = (s.command ?? "").replace(/\s+/g, " ").trim();
+            return `${s.id}  ${shellAge(s.startedAt)}  ${where}  ${s.title}\n    $ ${cmd.length > 120 ? `${cmd.slice(0, 119)}…` : cmd}\n    log: ${s.logDisplayPath}`;
+          })
+          .join("\n");
+  return Response.json({ ok: true, shells, text });
+}
+
+/**
+ * `tc stop <sh-id>` ({ shellId }), or the MCP bash server passing on a
+ * client's `notifications/cancelled` ({ callId }): stops one of the calling
+ * agent's shells the way the UI's `tool.stop` does.
+ */
+function handleShellStop(engine: SessionEngine, body: Record<string, unknown>): Response {
+  const sessionId = String(body.sessionId ?? "");
+  if (typeof body.callId === "string" && body.callId) {
+    const shellId = engine.shells.cancelCall(sessionId, body.callId.slice(0, 64));
+    const stopped = shellId ? engine.stopTool(sessionId, shellId, { byAgent: true }).stopped : false;
+    return Response.json({ ok: true, stopped, shellId });
+  }
+  const shellId = String(body.shellId ?? "").trim();
+  if (!/^sh-[a-zA-Z0-9]{1,32}$/.test(shellId)) {
+    return Response.json({ error: `Not a shell id: ${shellId || "(none)"}. Shell ids look like sh-1a2b3c4d.` }, { status: 400 });
+  }
+  if (shellId === body.parentToolId) {
+    return Response.json({ error: "A shell can't stop itself." }, { status: 400 });
+  }
+  const owner = engine.shells.shellOwner(shellId);
+  if (!owner || owner.sessionId !== sessionId || owner.subagentId !== agentOf(body)) {
+    return Response.json({ error: `No running shell ${shellId} of yours. \`tc ps\` lists them.` }, { status: 404 });
+  }
+  const { stopped } = engine.stopTool(sessionId, shellId, { byAgent: true });
+  return Response.json({ ok: true, stopped, text: stopped ? `Stopped ${shellId}.` : `${shellId} had already ended.` });
+}
 
 /** `tc wait <sh-id>`: { shellId, timeoutMs? } -> { state: done|running|unknown, exitCode?, text?, logPath? } */
 async function handleShellWait(engine: SessionEngine, body: Record<string, unknown>): Promise<Response> {
@@ -265,7 +324,7 @@ async function handleShellWait(engine: SessionEngine, body: Record<string, unkno
 }
 
 /** Longest a `/api/ask/wait` long-poll is held (the CLI polls again until there's an answer). */
-const ASK_POLL_MAX_MS = 8_000;
+const ASK_POLL_MAX_MS = 30_000;
 
 /**
  * `tc ask`:
