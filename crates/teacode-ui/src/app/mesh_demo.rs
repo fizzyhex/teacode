@@ -69,6 +69,7 @@ pub fn demo_settings() -> DaemonSettingsInfo {
                 has_api_key: true,
             },
         ],
+        push_idle_minutes: Some(3),
     }
 }
 

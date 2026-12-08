@@ -99,6 +99,7 @@ mod instance_pills;
 mod mcp;
 mod md_blocks;
 mod open_file;
+mod presence;
 mod mesh_demo;
 mod message_actions;
 mod model_pills;
@@ -2020,6 +2021,7 @@ impl TeaCodeApp {
             }
             RpcInbox::Connected => {
                 self.connected = true;
+                presence::reset();
                 self.auth_error = None;
                 self.status_error = None;
                 self.client.call("models.list", "models.list", json!({}));
@@ -2052,6 +2054,8 @@ impl TeaCodeApp {
                     live.awaiting_reply = false;
                 }
             }
+            // Presence reports need no answer, and an older daemon refusing one is no news.
+            RpcInbox::Response { tag, .. } if tag == "client.presence" => {}
             RpcInbox::Response { tag, result } if tag.starts_with("git.") => {
                 self.handle_git_response(&tag, result, cx);
             }
@@ -13530,6 +13534,7 @@ impl TeaCodeApp {
 impl Render for TeaCodeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.viewport_h.set(f32::from(window.viewport_size().height));
+        self.sync_presence(window);
         let frame_stats = crate::frame_stats::enabled();
         if frame_stats {
             crate::frame_stats::begin_frame();

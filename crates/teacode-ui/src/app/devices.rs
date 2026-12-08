@@ -94,6 +94,7 @@ impl DevicesUiState {
                 licensing: None,
                 available_to_devices: false,
                 endpoints: Vec::new(),
+                push_idle_minutes: None,
             },
             settings_not_implemented: false,
             linking_peer_id: None,

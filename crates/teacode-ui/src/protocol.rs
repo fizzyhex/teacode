@@ -231,6 +231,9 @@ pub struct DaemonSettingsInfo {
     pub available_to_devices: bool,
     #[serde(default)]
     pub endpoints: Vec<OpenAICompatEndpointInfo>,
+    /// Phone notifications wait until this machine has had no input for this many minutes (default 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push_idle_minutes: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
