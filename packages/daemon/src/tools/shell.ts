@@ -189,6 +189,8 @@ interface ActiveProcess {
   listeners: Set<(chunk: string) => void>;
   isInteractive?: boolean;
   subagentId?: string;
+  /** Killed on request (tool.stop, terminal.stop, a stopped subagent): it never ends "completed". */
+  killed?: boolean;
   /** Set while an agent waits for this shell: ends the wait early, leaving it running in the background. */
   stopWaiting?: () => void;
   /** The user moved it to the background (message.sendNow) rather than the yield running out. */
@@ -449,7 +451,7 @@ export class ShellManager {
       }
       const finished: ToolRunInfo = {
         ...entry.info,
-        status: exitCode === 0 && !truncatedNote ? "completed" : "failed",
+        status: exitCode === 0 && !truncatedNote && !entry.killed ? "completed" : "failed",
         exitCode,
         output: keptOutput(entry.outputBuffer),
         finishedAt: new Date().toISOString(),
@@ -793,6 +795,7 @@ export class ShellManager {
   killProcess(id: string): boolean {
     const entry = this.active.get(id);
     if (!entry) return false;
+    entry.killed = true;
     killProcessTree(entry.proc, this.msysBash());
     this.active.delete(id);
     return true;

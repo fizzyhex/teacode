@@ -478,7 +478,7 @@ function ToolRunRow({ sessionId, tool }: { sessionId: string; tool: ToolRunInfo 
   );
 
   return (
-    <div ref={rowRef} class={`tool-row tool-row-${tool.status}`}>
+    <div ref={rowRef} id={`tool-${tool.id}`} class={`tool-row tool-row-${tool.status}`}>
       <button
         type="button"
         class="tool-summary"

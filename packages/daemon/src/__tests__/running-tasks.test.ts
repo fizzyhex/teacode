@@ -101,6 +101,8 @@ describe("running tasks backend", () => {
       await new Promise((r) => setTimeout(r, 30));
     }
     expect(events.some((e) => e.type === "tool.finished" && e.tool.id === res.tool.id)).toBe(true);
+    const finished = events.find((e) => e.type === "tool.finished" && e.tool.id === res.tool.id);
+    expect(finished?.type === "tool.finished" && finished.tool.status).toBe("failed");
   });
 
   test("closeSubagent cascades to nested child subagents and their background shells", async () => {

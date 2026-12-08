@@ -1,6 +1,8 @@
 // The running-tasks pill above the composer ("2 subagents · 1 command"):
 // tap it and a card opens upward with what is still running, as a tree
-// (lib/running-tasks.ts). Tap a row to open it, ■ to stop it; stopping
+// (lib/running-tasks.ts). Tap a row to open it (a subagent's tab; a shell's
+// row in its owner's transcript, opened to its output; a question's card),
+// ■ to stop it; stopping
 // something with running children asks once more. Desktop:
 // crates/teacode-ui/src/app/running_tasks.rs.
 
@@ -14,7 +16,6 @@ import {
   runningTasksLabel,
   type TaskNode,
 } from "../lib/running-tasks.ts";
-import { openFileView } from "../lib/viewer.ts";
 import { activeSession, activeSubagentId, canChat, canDrive, isOwner, rpc, showToast } from "../state/store.ts";
 import { Icon } from "./Icon.tsx";
 import { useConfirmTap } from "./useConfirmTap.ts";
@@ -59,21 +60,29 @@ async function stopNode(node: TaskNode): Promise<void> {
   }
 }
 
+/** Once the tab has rendered: bring an element of its transcript into view. */
+function reveal(id: string, then?: (el: HTMLElement) => void): void {
+  setTimeout(() => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.scrollIntoView({ behavior: "smooth", block: "center" });
+    then?.(el);
+  }, 60);
+}
+
 function openNode(node: TaskNode): void {
-  const sessionId = activeSession.value?.id;
   open.value = false;
   if (node.kind === "subagent") {
     activeSubagentId.value = node.id;
   } else if (node.kind === "shell") {
-    if (sessionId && node.logPath) {
-      openFileView({ sessionId, path: node.logPath, display: node.title, full: node.logPath, range: null });
-    } else {
-      activeSubagentId.value = node.subagentId ?? null;
-    }
+    // Its row in the owner's transcript, opened: the command and its live output.
+    activeSubagentId.value = node.subagentId ?? null;
+    reveal(`tool-${node.id}`, (row) => {
+      if (!row.querySelector(".tool-details")) row.querySelector<HTMLElement>(".tool-summary")?.click();
+    });
   } else {
     activeSubagentId.value = node.subagentId ?? null;
-    // The ask's card is in that tab's transcript, once it has rendered.
-    setTimeout(() => document.getElementById(`ask-${node.id}`)?.scrollIntoView({ behavior: "smooth", block: "center" }), 60);
+    reveal(`ask-${node.id}`);
   }
 }
 
