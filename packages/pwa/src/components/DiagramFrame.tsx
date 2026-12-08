@@ -1,4 +1,4 @@
-// A mermaid diagram in a frame you can zoom and pan (lib/diagramZoom.ts has the
+// A mermaid diagram (or an SVG block's picture) in a frame you can zoom and pan (lib/diagramZoom.ts has the
 // maths): + and - in the block's header, pinch on touch, Ctrl+wheel (a trackpad's
 // pinch too), drag to pan once zoomed, double-click or double-tap for 200%.
 // At fit, touch scrolls the page as usual.
@@ -246,16 +246,25 @@ export function DiagramFrame({
   url,
   width,
   height,
+  alt = "Diagram",
+  class: extra,
+  onBroken,
   children,
 }: {
   state: DiagramView;
   url: string;
   width: number;
   height: number;
+  alt?: string;
+  /** Extra class for the frame: an SVG block's sits on a checkerboard. */
+  class?: string;
+  /** The browser could not decode the picture. */
+  onBroken?(): void;
   children?: ComponentChildren;
 }) {
   const { view, layout } = state;
   const cls = ["md-mermaid-view"];
+  if (extra) cls.push(extra);
   if (layout) cls.push("is-measured");
   if (state.pannable) cls.push("is-pannable");
   if (state.easing) cls.push("is-easing");
@@ -263,8 +272,9 @@ export function DiagramFrame({
     <div class={cls.join(" ")} ref={state.frameRef} style={layout ? { height: `${layout.frameHeight}px` } : undefined}>
       <img
         src={url}
-        alt="Diagram"
+        alt={alt}
         draggable={false}
+        onError={onBroken}
         style={
           layout
             ? {

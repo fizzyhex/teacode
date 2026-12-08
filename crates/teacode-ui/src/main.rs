@@ -21,6 +21,7 @@ mod rpc;
 mod scroll;
 mod selection;
 mod svg_anim;
+mod svg_block;
 mod teabag;
 mod tiles;
 mod theme;

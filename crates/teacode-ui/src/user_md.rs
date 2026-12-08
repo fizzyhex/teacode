@@ -218,7 +218,7 @@ pub fn is_plain(blocks: &[MdBlock]) -> bool {
 /// Whether any block is a diagram (which widens the bubble).
 pub fn has_diagram(blocks: &[MdBlock]) -> bool {
     blocks.iter().any(|b| match b {
-        MdBlock::Mermaid { .. } => true,
+        MdBlock::Mermaid { .. } | MdBlock::SvgFence { .. } => true,
         MdBlock::Quote { blocks } => has_diagram(blocks),
         _ => false,
     })
@@ -242,6 +242,7 @@ fn block(b: MdBlock, slots: &[Slot]) -> MdBlock {
         },
         MdBlock::CodeBlock { lang, code } => MdBlock::CodeBlock { lang, code: lit(code) },
         MdBlock::Mermaid { code } => MdBlock::Mermaid { code: lit(code) },
+        MdBlock::SvgFence { lang, code } => MdBlock::SvgFence { lang, code: lit(code) },
         MdBlock::Visual { spec } => MdBlock::Visual { spec: lit(spec) },
         MdBlock::Image { alt, src } => MdBlock::Image { alt: lit(alt), src: lit(src) },
         MdBlock::Svg { code } => MdBlock::Svg { code: lit(code) },
@@ -441,6 +442,14 @@ mod tests {
         let (blocks, slots) = parse("```mermaid\ngraph TD\n  A[@Claude] --> B\n```\n- @Claude");
         assert_eq!(slots.len(), 1);
         assert!(matches!(&blocks[0], MdBlock::Mermaid { code } if code.contains("A[@Claude]")));
+        assert!(has_diagram(&blocks));
+    }
+
+    #[test]
+    fn an_svg_block_is_left_alone() {
+        let (blocks, slots) = parse("```svg\n<svg viewBox=\"0 0 4 4\"><text>@Claude</text></svg>\n```\n- @Claude");
+        assert_eq!(slots.len(), 1);
+        assert!(matches!(&blocks[0], MdBlock::SvgFence { code, .. } if code.contains("<text>@Claude</text>")));
         assert!(has_diagram(&blocks));
     }
 
