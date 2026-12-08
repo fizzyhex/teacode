@@ -110,6 +110,7 @@ mod qr;
 mod remote;
 mod rich_code;
 mod run_on;
+mod running_tasks;
 mod schedules;
 mod session_removal;
 mod session_rename;
@@ -1077,6 +1078,8 @@ pub struct TeaCodeApp {
     /// Where the composer sat on the last frame, so the menus and pickers it
     /// opens can float just above it instead of over its edge.
     composer_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    /// The running-tasks pill and card above the composer (app/running_tasks.rs).
+    running_tasks_ui: running_tasks::RunningTasksUi,
     tab_order: RefCell<Vec<String>>,
     ghost_tabs: Vec<GhostTab>,
     /// Files dragged in from outside: the teabag overlay's state.
@@ -1445,6 +1448,7 @@ impl TeaCodeApp {
             motion_live: std::cell::Cell::new(false),
             viewport_h: std::cell::Cell::new(860.0),
             composer_bounds: Rc::default(),
+            running_tasks_ui: Default::default(),
             tab_order: RefCell::new(Vec::new()),
             ghost_tabs: Vec::new(),
             file_drop: None,
@@ -1498,7 +1502,8 @@ impl TeaCodeApp {
                 let updated = this.update(cx, |app, cx| {
                     app.tick_docs(cx);
                     app.tick_viewers(cx);
-                    if app.is_active_streaming() {
+                    // The running-tasks card's elapsed times tick too.
+                    if app.is_active_streaming() || app.running_tasks_ui.open {
                         cx.notify();
                     }
                 });
@@ -1535,6 +1540,12 @@ impl TeaCodeApp {
         }
 
         if self.profile_key(key, cx) {
+            cx.stop_propagation();
+            return;
+        }
+
+        if key == "escape" && self.running_tasks_ui.open {
+            self.close_running_tasks(cx);
             cx.stop_propagation();
             return;
         }
@@ -2688,11 +2699,13 @@ impl TeaCodeApp {
             DaemonEvent::SubagentSpawned {
                 session_id,
                 subagent_id,
+                parent_subagent_id,
                 title,
                 model,
                 display_name,
                 effort,
                 prompt,
+                created_at,
             } => {
                 self.closed_subagent_tabs.remove(&(session_id.clone(), subagent_id.clone()));
                 if let Some(detail) = details_mut!(self).get_mut(&session_id) {
@@ -2700,13 +2713,14 @@ impl TeaCodeApp {
                         detail.subagents.push(SubagentDetail {
                             id: subagent_id.clone(),
                             session_id: session_id.clone(),
+                            parent_subagent_id,
                             title: title.unwrap_or_else(|| subagent_id.clone()),
                             model,
                             display_name,
                             effort,
                             prompt,
                             status: "running".to_string(),
-                            created_at: String::new(),
+                            created_at: created_at.unwrap_or_else(running_tasks::now_rfc3339),
                             finished_at: None,
                             messages: Vec::new(),
                             sections: Vec::new(),
@@ -10753,6 +10767,7 @@ impl TeaCodeApp {
         let ask_pill = self.render_ask_pill(cx);
         let auth_banner = self.render_auth_banner();
         let schedule_tray = self.render_schedule_tray(cx);
+        let running_tasks = self.render_running_tasks(cx);
 
         div()
             .w_full()
@@ -10769,6 +10784,7 @@ impl TeaCodeApp {
             .children(ask_pill)
             .children(setup_card)
             .children(schedule_tray)
+            .children(running_tasks)
             .child(
                 div()
                     .w_full()
