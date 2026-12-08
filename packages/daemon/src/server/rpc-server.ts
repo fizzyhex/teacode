@@ -1322,6 +1322,8 @@ export class DaemonRpcServer implements UiCommandRouter {
           params.sessionId as string,
           (params.cwd as string | null) ?? null,
         );
+      case "session.rename":
+        return this.engine.renameSession(params.id as string, params.title as string);
       case "chat.send": {
         // A mention names a file on this machine; a network share or device
         // path never is one, and clients would otherwise look it up.

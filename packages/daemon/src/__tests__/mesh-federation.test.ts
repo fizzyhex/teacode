@@ -548,6 +548,18 @@ describe("federated sessions", () => {
     expect(await rpcErrorCode(a.owner.call("session.get", { id: ref }))).toBe(-32000);
   });
 
+  test("session.rename on a linked device's session is proxied, and the new title is re-emitted namespaced", async () => {
+    const [a, b] = await linkedPair();
+    const onBeta = await b.owner.call<SessionSummary>("session.create", { title: "Before", cwd: b.root });
+    const ref = `@${b.id}/${onBeta.id}`;
+    await a.owner.call("session.list", { includePeers: true });
+    const res = await a.owner.call<SessionSummary>("session.rename", { id: ref, title: "After" });
+    expect(res.id).toBe(ref);
+    expect(res.title).toBe("After");
+    await a.owner.waitForEvent((e) => e.type === "session.updated" && e.session.id === ref && e.session.title === "After");
+    expect((await b.owner.call<SessionSummary>("session.get", { id: onBeta.id })).title).toBe("After");
+  });
+
   test("a session deleted on a linked device is re-emitted with its namespaced id", async () => {
     const [a, b] = await linkedPair();
     const onBeta = await b.owner.call<SessionSummary>("session.create", { title: "Short lived", cwd: b.root });
