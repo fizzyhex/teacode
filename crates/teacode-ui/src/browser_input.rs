@@ -464,11 +464,69 @@ mod windows_impl {
         }
     }
 
+    /// While alive, the tab shows no native context menu. A real right click
+    /// would otherwise pop WebView2's menu up on the user's screen, where the
+    /// agent can neither see nor use it.
+    struct NoContextMenu {
+        webview: ICoreWebView2_11,
+        token: i64,
+    }
+
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_11;
+
+    impl NoContextMenu {
+        fn new(webview: &wry::WebView) -> Option<Self> {
+            use webview2_com::ContextMenuRequestedEventHandler;
+            use windows::core::Interface as _;
+            use wry::WebViewExtWindows as _;
+            let core: ICoreWebView2_11 = webview.webview().cast().ok()?;
+            let handler = ContextMenuRequestedEventHandler::create(Box::new(|_, args| {
+                if let Some(args) = args {
+                    unsafe { args.SetHandled(true)? };
+                }
+                Ok(())
+            }));
+            let mut token = 0i64;
+            unsafe { core.add_ContextMenuRequested(&handler, &mut token) }.ok()?;
+            Some(Self { webview: core, token })
+        }
+    }
+
+    impl Drop for NoContextMenu {
+        fn drop(&mut self) {
+            let _ = unsafe { self.webview.remove_ContextMenuRequested(self.token) };
+        }
+    }
+
+    /// How long after a right click its menu request may still arrive.
+    const MENU_GRACE: Duration = Duration::from_millis(400);
+
+    fn is_right_press(step: &Step) -> bool {
+        matches!(step, Step::Cdp(_, p) if p["type"] == "mousePressed" && p["button"] == "right")
+    }
+
     /// Run planned steps in order, each DevTools call answered before the next.
     pub async fn run_steps(webview: &wry::WebView, steps: &[Step], cx: &gpui::AsyncApp) -> Result<(), String> {
+        let mut no_menu = None;
+        let res = run_steps_inner(webview, steps, &mut no_menu, cx).await;
+        if no_menu.is_some() {
+            cx.background_executor().timer(MENU_GRACE).await;
+        }
+        res
+    }
+
+    async fn run_steps_inner(
+        webview: &wry::WebView,
+        steps: &[Step],
+        no_menu: &mut Option<Option<NoContextMenu>>,
+        cx: &gpui::AsyncApp,
+    ) -> Result<(), String> {
         for step in steps {
             match step {
                 Step::Cdp(method, params) => {
+                    if no_menu.is_none() && is_right_press(step) {
+                        *no_menu = Some(NoContextMenu::new(webview));
+                    }
                     cdp(webview, method, params, cx).await?;
                 }
                 Step::Overlay { x, y, pressed, ripple } => {
