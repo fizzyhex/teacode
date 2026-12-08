@@ -500,8 +500,8 @@ impl TeaCodeApp {
     /// pins that open until the next click elsewhere.
     pub(super) fn delivery_ticks(&self, msg: &UserMessage, cx: &mut Context<Self>) -> AnyElement {
         let unread = msg.is_unread();
-        let sent = clock_utc(&msg.timestamp);
-        let read = msg.read_at.as_deref().map(clock_utc).filter(|s| !s.is_empty());
+        let sent = clock_local(&msg.timestamp);
+        let read = msg.read_at.as_deref().map(clock_local).filter(|s| !s.is_empty());
         let (primary, secondary) = delivery_lines(unread, &sent, read.as_deref(), msg.no_follow_up);
         let st = &self.msg_actions;
         let open = st.ticks_pinned.as_deref() == Some(msg.id.as_str()) || st.ticks_hover.as_deref() == Some(msg.id.as_str());

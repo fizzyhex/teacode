@@ -87,7 +87,7 @@ pub(super) fn is_clear(c: &CompactionInfo) -> bool {
 /// "Context cleared · 14:05" for a `/clear`.
 pub(super) fn compaction_label(c: &CompactionInfo) -> String {
     if is_clear(c) {
-        let at = clock_utc(&c.timestamp);
+        let at = clock_local(&c.timestamp);
         return if at.is_empty() { "Context cleared".to_string() } else { format!("Context cleared · {at}") };
     }
     let mut parts = vec![match (&c.agent, c.source.as_str()) {
@@ -867,7 +867,7 @@ mod tests {
         assert!(clear_keep_arg("--keep"));
         assert!(!clear_keep_arg("the cache"));
         assert!(!clear_keep_arg(""));
-        let c = CompactionInfo {
+        let mut c = CompactionInfo {
             id: "c".into(),
             timestamp: "2026-01-01T14:05:00Z".into(),
             kind: Some("clear".into()),
@@ -881,7 +881,13 @@ mod tests {
             instructions: None,
         };
         assert!(is_clear(&c));
-        assert_eq!(compaction_label(&c), "Context cleared · 14:05");
+        // The time is the user's wall clock, not UTC.
+        crate::localtime::test_offset::with(0, || assert_eq!(compaction_label(&c), "Context cleared · 14:05"));
+        crate::localtime::test_offset::with(5 * 3600 + 1800, || assert_eq!(compaction_label(&c), "Context cleared · 19:35"));
+        crate::localtime::test_offset::with(-8 * 3600, || assert_eq!(compaction_label(&c), "Context cleared · 06:05"));
+        // Across midnight it is still a plain HH:MM.
+        c.timestamp = "2026-01-01T23:30:00Z".into();
+        crate::localtime::test_offset::with(2 * 3600, || assert_eq!(compaction_label(&c), "Context cleared · 01:30"));
     }
 
     #[test]
