@@ -898,7 +898,7 @@ impl TeaCodeApp {
             .flex_col()
             .children(children)
             .child(reveal);
-        // A note is a page of its own: the fill, edge, radius and padding of a sent message's bubble.
+        // A note is a page of its own: a solid card with a sent message's radius and padding.
         let page = if is_note {
             div()
                 .min_w_0()
@@ -906,9 +906,7 @@ impl TeaCodeApp {
                 .px(px(14.))
                 .py(px(10.))
                 .rounded(px(10.))
-                .bg(sent_bubble_bg())
-                .border_1()
-                .border_color(sent_bubble_border())
+                .bg(colors::BG_ELEVATED())
                 .when_some(col_w, |d, w| d.w(w + px(NOTE_CHROME_W)))
                 .when(col_w.is_none(), |d| d.w_full().max_w(px(DOC_MAX_W + NOTE_CHROME_W)))
                 .child(column)
