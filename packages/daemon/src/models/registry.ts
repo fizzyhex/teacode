@@ -122,6 +122,8 @@ export class ModelRegistry {
         : this.enableAgyProbe && process.env.TEACODE_DISABLE_LOCAL_MODELS !== "1"
           ? new OpenAICompatDiscovery(this.piAdapter.models)
           : null;
+    const compat = this.openAICompat;
+    if (compat) this.piAdapter.addPayloadHook((model, payload) => compat.adjustPayload(model, payload));
     this.permissions = new PermissionBroker();
     const native =
       (opts.enableNativeProviders ?? this.enableAgyProbe) && process.env.TEACODE_DISABLE_NATIVE_PROVIDERS !== "1";
