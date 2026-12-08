@@ -29,6 +29,7 @@
 //!   hide                      (teacode's own window, hidden as if closed to the tray)
 //!   toast <arguments> [text]  (a notification click, as Windows sends it; text fills the reply box)
 //!   sheet devices|mcp         (opens that sheet)
+//!   browser <url> [ephemeral] (opens and focuses a browser tab, as the tab menu does)
 //!   quit
 
 use std::time::Duration;
@@ -224,6 +225,15 @@ async fn run(window: AnyWindowHandle, script: String, cx: &mut AsyncApp) {
             "hide" => {
                 // As closing to the tray does: the window is hidden, not minimized.
                 let _ = window.update(cx, |_, w, _| capture::show_window(w, 0));
+            }
+            "browser" => {
+                let url = args.first().map(|s| s.to_string());
+                let ephemeral = args.get(1) == Some(&"ephemeral");
+                let _ = window.update(cx, |root, _, cx| {
+                    if let Ok(app) = root.downcast::<crate::app::TeaCodeApp>() {
+                        app.update(cx, |app, cx| app.queue_new_browser_tab(url, None, None, ephemeral, true, cx));
+                    }
+                });
             }
             "sheet" => {
                 let sheet = match rest.trim() {

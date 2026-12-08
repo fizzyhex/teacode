@@ -4893,7 +4893,7 @@ impl TeaCodeApp {
     // Browser tabs (`gpui-webview`) & Tab management
     // -----------------------------------------------------------------------
 
-    fn queue_new_browser_tab(
+    pub(crate) fn queue_new_browser_tab(
         &mut self,
         url: Option<String>,
         title: Option<String>,

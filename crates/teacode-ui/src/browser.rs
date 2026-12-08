@@ -354,10 +354,26 @@ fn prepare_browser_webview(
     let tx_title = ipc_tx.clone();
     let tx_nav = ipc_tx.clone();
 
-    let mut builder = wry::WebViewBuilder::new()
-        .with_url(&url)
+    let mut builder = wry::WebViewBuilder::new();
+    // On Windows the caller navigates once uBlock Origin Lite is loaded
+    // (build_raw_browser_webview), so the first page is filtered too.
+    #[cfg(not(target_os = "windows"))]
+    {
+        builder = builder.with_url(&url);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use wry::WebViewBuilderExtWindows as _;
+        // Every webview in the app shares one WebView2 environment, and all of
+        // them must agree on this option, ephemeral tabs included.
+        builder = builder.with_browser_extensions_enabled(true);
+    }
+    let mut builder = builder
         .with_devtools(true)
         .with_initialization_script(BROWSER_INIT_SCRIPT)
+        // Answers cookie-consent popups with "reject" in every frame (on
+        // Windows, init scripts always reach subframes).
+        .with_initialization_script(crate::browser_blocking::AUTOCONSENT_SCRIPT)
         .with_ipc_handler(move |req| {
             if let Ok(parsed) = serde_json::from_str::<RawIpcMessage>(req.body()) {
                 let ev = match parsed {
@@ -451,6 +467,8 @@ fn prepare_browser_webview(
         });
 
     if ephemeral {
+        // InPrivate. WebView2 can't run extensions there (WebView2Feedback
+        // #5081), so ephemeral tabs get autoconsent but no uBlock Origin Lite.
         builder = builder.with_incognito(true);
     }
 
@@ -524,6 +542,10 @@ pub fn build_raw_browser_webview(
 
     let (builder, ipc_rx, url) = prepare_browser_webview(initial_url, ephemeral);
     let raw_webview = builder.build_as_child(&BorrowedParentWindow(parent))?;
+    if !ephemeral {
+        crate::browser_blocking::ensure_installed(&raw_webview);
+    }
+    raw_webview.load_url(&url)?;
     Ok((raw_webview, ipc_rx, url))
 }
 
@@ -763,7 +785,7 @@ fn capture_size((width, height): (i32, i32), fallback: (u32, u32)) -> (i32, i32)
 }
 
 #[cfg(target_os = "windows")]
-fn pump_win32_messages_briefly() {
+pub(crate) fn pump_win32_messages_briefly() {
     // WebView2 COM callbacks fire on the UI thread message queue; dispatch pending messages safely.
     // We use PeekMessage/DispatchMessage via a minimal extern block to avoid extra Win32 feature bloat.
     #[repr(C)]
