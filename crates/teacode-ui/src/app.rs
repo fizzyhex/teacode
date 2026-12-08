@@ -14754,7 +14754,26 @@ fn open_path_external(path: &Path) -> std::io::Result<()> {
     // single argument.
     #[cfg(target_os = "windows")]
     {
-        shell_execute(path, None)
+        // ShellExecuteExW pumps window messages while Explorer starts (DDE),
+        // and on the UI thread that re-enters GPUI mid-click and panics with
+        // "RefCell already borrowed". It runs on its own COM thread instead;
+        // a failure there is logged, there's no caller left to tell.
+        let path = path.to_path_buf();
+        std::thread::Builder::new()
+            .name("shell-open".into())
+            .spawn(move || {
+                use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+                // SAFETY: paired with CoUninitialize on this thread.
+                let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.is_ok();
+                if let Err(e) = shell_execute(&path, None) {
+                    eprintln!("[open] {}: {e}", path.display());
+                }
+                if com {
+                    // SAFETY: matches the successful CoInitializeEx above.
+                    unsafe { CoUninitialize() };
+                }
+            })?;
+        Ok(())
     }
     #[cfg(target_os = "macos")]
     {
