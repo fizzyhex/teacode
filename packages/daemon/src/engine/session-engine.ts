@@ -65,6 +65,7 @@ import type { ResearchBackendKind, ToolResultMedia } from "../models/types.ts";
 import { describePreparedImage, prepareImageForModel } from "../models/image-prep.ts";
 import { buildLicensingToolDefinitions, buildMessagesFromLog, buildToolDefinitions } from "../context/prompt-builder.ts";
 import { MacroRegistry, type MacroDefinition } from "../context/macros.ts";
+import { isContextOverflowError } from "../context/overflow-error.ts";
 import { SKILL_INDEX_MACRO_ID, SkillRegistry } from "../context/skills.ts";
 import { defaultHubInert, McpHub } from "../mcp/mcp-hub.ts";
 import { teacodeHome } from "../models/native/common.ts";
@@ -3127,6 +3128,8 @@ export class SessionEngine {
     let pendingLicensingPrompt = effectiveRole !== "licensing" ? opts.licensingPrompt : undefined;
     /** A reply that was only thinking got its one re-prompt this turn (see thinkingOnlyNote). */
     let thinkingOnlyNudged = false;
+    /** A "prompt didn't fit" error got its one compact-and-retry this turn (see compactAfterOverflow). */
+    let overflowRetried = false;
 
     // Step backstop (see turn-steps.ts): at the limit the model gets one last
     // call, told to stop and report, instead of the turn ending in silence.
@@ -3432,6 +3435,25 @@ export class SessionEngine {
           } else if (chunk.type === "error") {
             turnError = chunk.message;
           }
+        }
+
+        // The provider says the prompt didn't fit (Ollama: its own, smaller
+        // num_ctx truncated it): nothing of this step was kept, so fold the
+        // conversation and ask once more instead of failing the turn.
+        if (
+          turnError &&
+          !overflowRetried &&
+          !nativeAgent &&
+          !opts.subagentId &&
+          !abortController.signal.aborted &&
+          !assistantText.trim() &&
+          completedToolCalls.length === 0 &&
+          isContextOverflowError(turnError) &&
+          (await this.compactor.compactAfterOverflow(sessionId, resolved.model))
+        ) {
+          overflowRetried = true;
+          turnError = undefined;
+          continue;
         }
 
         // Persist plain text fallback into its allocated markdown section

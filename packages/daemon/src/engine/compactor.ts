@@ -121,12 +121,14 @@ export class SessionCompactor {
     model: ModelInfo | null,
     trigger: "manual" | "auto",
     instructions?: string,
+    /** Plan as for a manual compaction (fold all but the recent turns) although the context is under its threshold. */
+    force = false,
   ): Promise<CompactionResult> {
     const entries = await this.deps.store.readLog(sessionId);
     const before = this.usageOf(sessionId, entries, model);
     const policy = model ? autoCompactPolicy(model, undefined) : null;
     const plan =
-      trigger === "manual"
+      trigger === "manual" || force
         ? planCompaction(entries, before?.contextWindow ?? 128_000, { threshold: 0, keepRecentTokens: 4_000 })
         : planCompaction(entries, policy?.contextWindow ?? 128_000, {
             threshold: before.autoCompactAt ?? policy?.threshold,
@@ -135,7 +137,7 @@ export class SessionCompactor {
             keepRecentTokens: Math.min(20_000, Math.floor((before.autoCompactAt ?? policy?.threshold ?? 80_000) / 4)),
           });
     let toCompact = plan.entriesToCompact;
-    if (toCompact.length === 0 && trigger === "manual") {
+    if (toCompact.length === 0 && (trigger === "manual" || force)) {
       // Too little for the planner to cut cleanly: fold all but the last exchange.
       const active = activeEntries(entries);
       let cut = Math.max(0, active.length - 2);
@@ -353,6 +355,29 @@ export class SessionCompactor {
     if (subagentId) await store.saveSubagentMeta(meta as Parameters<SessionStore["saveSubagentMeta"]>[0]);
     else await store.saveMeta(meta as Parameters<SessionStore["saveMeta"]>[0]);
     return true;
+  }
+
+  /**
+   * The provider said the prompt didn't fit although the threshold hadn't been
+   * reached (the window we hold is larger than the one it runs with): fold the
+   * conversation now, so the turn can try again. False when there was nothing to fold.
+   */
+  async compactAfterOverflow(sessionId: string, model: ModelInfo): Promise<boolean> {
+    if (this.running.has(sessionId)) return false;
+    const entries = await this.deps.store.readLog(sessionId);
+    if (activeEntries(entries).length < 4 || latestBoundaryIndex(entries) === entries.length - 1) return false;
+    this.running.add(sessionId);
+    this.deps.emit({ type: "compaction.started", sessionId, startedAt: new Date().toISOString(), trigger: "auto" });
+    try {
+      const res = await this.compactOwn(sessionId, model, "auto", undefined, true);
+      if (!res.compaction) this.finished(sessionId, undefined, res.note);
+      return Boolean(res.compaction);
+    } catch (err) {
+      this.finished(sessionId, undefined, err instanceof Error ? err.message : String(err));
+      return false;
+    } finally {
+      this.running.delete(sessionId);
+    }
   }
 
   /**
