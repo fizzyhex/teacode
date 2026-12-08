@@ -261,7 +261,9 @@ export function UnreachableView() {
     e.preventDefault();
     const normalized = normalizeRecoveryUrl(nextAddress);
     if (!normalized) {
-      setAddressError("Enter a valid https:// or http:// address.");
+      setAddressError(
+        nextAddress.trim() ? "That doesn't look like an address. Try https://my-pc.tail1234.ts.net" : "Enter the new teacode address first.",
+      );
       return;
     }
     setAddressError(null);
@@ -310,11 +312,13 @@ export function UnreachableView() {
         </div>
 
         {showAddressForm && (
-          <form class="auth-form recovery-form" onSubmit={handleOpenAddress}>
+          <form class="auth-form recovery-form" onSubmit={handleOpenAddress} noValidate>
+            {/* noValidate: the browser's own URL check refuses a bare host (my-pc.ts.net) and, in an
+                installed PWA, often silently. handleOpenAddress adds https:// and explains what's wrong. */}
             <label class="field">
               <span class="field-label">New teacode address</span>
               <input
-                type="url"
+                type="text"
                 inputMode="url"
                 class="input input-mono"
                 value={nextAddress}
@@ -326,7 +330,7 @@ export function UnreachableView() {
                 autocapitalize="none"
                 autocorrect="off"
                 spellcheck={false}
-                required
+                aria-invalid={addressError ? "true" : undefined}
               />
             </label>
 
