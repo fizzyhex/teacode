@@ -5,9 +5,9 @@
 //! then the action, "Not now" and "Don't show again".
 //!
 //! Placement: an agent's tip sits where the agent left it (by time, like an
-//! ask). teacode's own, at most one, is the last row of an idle session on
-//! this device; while a turn runs it steps aside, so it never moves as a reply
-//! streams in. Running, the actions give way to "Running…"; a failure says why
+//! ask). teacode's own, at most one, comes last in an idle session on this
+//! device, in the bottom pad under the latest message's docked bar; while a
+//! turn runs it steps aside, so it never moves as a reply streams in. Running, the actions give way to "Running…"; a failure says why
 //! and offers Try again. Done, a tip settles to one line: an agent's stays as a
 //! trace of what was decided, teacode's own fades (the daemon drops it a
 //! moment later). Dismissed, it leaves nothing. Tips are overlaid from the
@@ -174,7 +174,7 @@ impl TeaCodeApp {
                 Some(c) => format!("Didn't work (exit {c})"),
                 None => "Didn't work".to_string(),
             };
-            Some(div().mt(px(2.)).text_size(px(12.)).text_color(mix(muted, colors::ACCENT_RED(), 0.8)).child(text))
+            Some(div().mt(px(2.)).text_size(px(12.)).text_color(mix(muted, colors::ACCENT_RED(), 0.6)).child(text))
         } else {
             None
         };

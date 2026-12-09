@@ -2095,7 +2095,7 @@ button:disabled {
 }
 
 .tip-outcome-fail {
-  color: color-mix(in srgb, var(--accent-red) 80%, var(--text-muted));
+  color: color-mix(in srgb, var(--accent-red) 60%, var(--text-muted));
 }
 
 /* Done: one quiet line. An agent's stays as a trace; teacode's own fades. */
