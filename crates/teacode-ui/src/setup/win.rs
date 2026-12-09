@@ -62,8 +62,19 @@ fn image_path(pid: u32) -> Option<PathBuf> {
     }
 }
 
+/// A path in one comparable spelling: lower case, backslashes, no trailing
+/// slash, and, when it exists, its long form, so an 8.3 short name
+/// (`RUNNER~1`) and the long one compare equal.
 pub fn norm(p: &Path) -> String {
-    p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase()
+    let long = std::fs::canonicalize(p).ok().map(|c| {
+        let s = c.to_string_lossy().into_owned();
+        match s.strip_prefix(r"\\?\UNC\") {
+            Some(rest) => format!(r"\\{rest}"),
+            None => s.strip_prefix(r"\\?\").map(str::to_owned).unwrap_or(s),
+        }
+    });
+    let text = long.unwrap_or_else(|| p.to_string_lossy().into_owned());
+    text.replace('/', "\\").trim_end_matches('\\').to_lowercase()
 }
 
 pub fn alive(pid: u32) -> bool {
