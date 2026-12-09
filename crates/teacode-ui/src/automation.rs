@@ -27,6 +27,7 @@
 //!   iconshot <path.png>       (the window's own icons, big and small, as WM_GETICON returns them)
 //!   tab <tab_id>              (focus a tab: `<session>:chat`, `<session>:sub:<id>`; opens the session)
 //!   minimize / restore        (teacode's own window, e.g. to test notifications)
+//!   resize <w> <h>            (teacode's own window's content size, logical pixels)
 //!   hide                      (teacode's own window, hidden as if closed to the tray)
 //!   toast <arguments> [text]  (a notification click, as Windows sends it; text fills the reply box)
 //!   sheet devices|mcp|approvals (opens that sheet)
@@ -230,6 +231,10 @@ async fn run(window: AnyWindowHandle, script: String, cx: &mut AsyncApp) {
             }
             "restore" => {
                 let _ = window.update(cx, |_, w, _| capture::show_window(w, 9));
+            }
+            "resize" => {
+                // The window's content size (window_min_size still applies), e.g. to see a narrow composer.
+                let _ = window.update(cx, |_, w, _| w.resize(gpui::size(px(num(0)), px(num(1)))));
             }
             "hide" => {
                 // As closing to the tray does: the window is hidden, not minimized.

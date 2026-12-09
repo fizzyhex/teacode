@@ -339,6 +339,7 @@ impl TeaCodeApp {
     pub(super) fn render_approvals_popover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let anchor = self.approvals_ui.popover?;
         let head = self.render_composer_menu_head(cx);
+        let folder = self.render_composer_menu_folder(cx);
         let presence = popover_open_presence(self.approvals_ui.popover_at, &self.motion_live);
         let body = match self.approvals_ui.info.as_ref().and_then(|i| i.session.as_ref().map(|s| (i, s))) {
             Some((info, sess)) => self.render_session_modes(info, sess, "approvals-pop", true, cx),
@@ -367,7 +368,7 @@ impl TeaCodeApp {
                             .relative()
                             .top(px((1.0 - presence) * 6.0))
                             .opacity(presence)
-                            .w(px(300.))
+                            .w(px(320.))
                             .p(px(4.))
                             .rounded(px(scale::RADIUS_CARD))
                             .bg(colors::BG_ELEVATED())
@@ -384,7 +385,8 @@ impl TeaCodeApp {
                             .flex_col()
                             .gap(px(2.0))
                             .child(head)
-                            .child(body),
+                            .child(body)
+                            .children(folder),
                     ),
             )
             .with_priority(5)
@@ -438,61 +440,75 @@ impl TeaCodeApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let current = sess.effective_mode;
+        let in_popover = id_pfx == "approvals-pop";
         let mut rows = div().flex().flex_col().gap(px(2.0));
         for m in ApprovalMode::ALL {
             rows = rows.child(self.mode_option_row(id_pfx, m, m == current, live, cx, move |this, cx| this.set_session_approval_mode(m, cx)));
+            // Who reviews belongs to Auto review: under it, lined up with its label, while it's the mode.
+            if m == ApprovalMode::Auto && current == ApprovalMode::Auto {
+                let cutoff_tag = self.cutoff_tag(format!("{id_pfx}-session-cutoff"), SESSION_NOTE.to_string(), sess.classifier_cutoff.as_ref(), live, cx);
+                let note = |text: String, color: Rgba| div().text_size(px(11.0)).line_height(px(15.0)).text_color(color).child(text);
+                rows = rows.child(
+                    div()
+                        .pl(px(33.0))
+                        .pr(px(10.0))
+                        .pb(px(6.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(11.5))
+                                .child(div().flex_shrink_0().text_color(colors::TEXT_MUTED()).child("Reviewer"))
+                                .child(div().min_w_0().truncate().text_color(colors::TEXT_SECONDARY()).child(sess.reviewer_label.clone()))
+                                .child(div().flex_1())
+                                .child(
+                                    inline_action(SharedString::from(format!("{id_pfx}-session-reviewer")), "Change", ActionTone::Quiet).when(live, |d| {
+                                        d.on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
+                                            if in_popover {
+                                                // The full settings: this session's reviewer and the defaults.
+                                                this.approvals_ui.popover = None;
+                                                this.open_approvals_sheet(cx);
+                                            } else {
+                                                this.open_reviewer_menu(ev.position(), None, true, cx);
+                                            }
+                                            cx.stop_propagation();
+                                        }))
+                                    }),
+                                ),
+                        )
+                        // "Ends 15 Jan 2027" under the name, so the name keeps the row.
+                        .when_some(cutoff_tag, |d, t| d.child(div().flex().child(t)))
+                        .when_some(sess.reviewer_note.clone(), |d, n| d.child(note(n, colors::ACCENT_AMBER())))
+                        .when_some(self.model_note(info, SESSION_NOTE, Some(&sess.agent_id)), |d, n| d.child(note(n, colors::TEXT_SECONDARY()))),
+                );
+            }
         }
+        // One quiet line: whether the mode is the default's or this session's own.
         let follows = sess.mode.is_none();
-        let footer_line = |left: AnyElement, right: AnyElement| {
-            div().px(px(10.0)).py(px(5.0)).flex().items_center().justify_between().gap(px(8.0)).text_size(px(11.5)).child(left).child(right).into_any_element()
-        };
-        let in_popover = id_pfx == "approvals-pop";
-        let cutoff_tag = self.cutoff_tag(format!("{id_pfx}-session-cutoff"), SESSION_NOTE.to_string(), sess.classifier_cutoff.as_ref(), live, cx);
-        rows.child(div().mx(px(6.0)).my(px(2.0)).h(px(1.0)).bg(colors::BORDER_SUBTLE()))
-            .child(footer_line(
-                div()
-                    .min_w_0()
-                    .flex()
-                    .gap(px(4.0))
-                    .child(div().text_color(colors::TEXT_MUTED()).child("Reviewer:"))
-                    .child(div().truncate().text_color(colors::TEXT_SECONDARY()).child(sess.reviewer_label.clone()))
-                    .into_any_element(),
-                inline_action(SharedString::from(format!("{id_pfx}-session-reviewer")), "Change", ActionTone::Quiet)
-                    .when(live, |d| {
-                        d.on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
-                            if in_popover {
-                                // The full settings: this session's reviewer and the defaults.
-                                this.approvals_ui.popover = None;
-                                this.open_approvals_sheet(cx);
-                            } else {
-                                this.open_reviewer_menu(ev.position(), None, true, cx);
-                            }
-                            cx.stop_propagation();
-                        }))
-                    })
-                    .into_any_element(),
-            ))
-            .when_some(sess.reviewer_note.clone(), |d, note| {
-                d.child(div().px(px(10.0)).pb(px(4.0)).text_size(px(11.0)).text_color(colors::ACCENT_AMBER()).child(note))
-            })
-            .when_some(cutoff_tag, |d, tag| d.child(div().px(px(10.0)).pb(px(4.0)).child(tag)))
-            .when_some(self.model_note(info, SESSION_NOTE, Some(&sess.agent_id)), |d, note| {
-                d.child(div().px(px(10.0)).pb(px(4.0)).text_size(px(11.0)).text_color(colors::TEXT_SECONDARY()).child(note))
-            })
-            .child(footer_line(
-                div()
-                    .text_color(colors::TEXT_MUTED())
-                    .child(if follows { format!("Following the default ({})", info.config.mode.label()) } else { "Applies to this session".to_string() })
-                    .into_any_element(),
-                if follows {
-                    div().into_any_element()
-                } else {
-                    inline_action(SharedString::from(format!("{id_pfx}-make-default")), "Make default", ActionTone::Quiet)
-                        .when(live, |d| d.on_click(cx.listener(move |this, _ev, _w, cx| this.make_session_mode_default(current, cx))))
-                        .into_any_element()
-                },
-            ))
-            .into_any_element()
+        rows.child(
+            div()
+                .px(px(10.0))
+                .pt(px(2.0))
+                .min_h(px(scale::CONTROL_SM))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .text_size(px(11.5))
+                .child(div().text_color(colors::TEXT_MUTED()).child(if follows { "Same as your default" } else { "Only this session" }))
+                .when(!follows, |d| {
+                    d.child(
+                        inline_action(SharedString::from(format!("{id_pfx}-make-default")), "Make default", ActionTone::Quiet)
+                            .when(live, |d| d.on_click(cx.listener(move |this, _ev, _w, cx| this.make_session_mode_default(current, cx)))),
+                    )
+                }),
+        )
+        .into_any_element()
     }
 
     /// The note for a greyed model choice the user clicked, under `whose` (an agent row or this session).
@@ -511,8 +527,16 @@ impl TeaCodeApp {
         Some(
             div()
                 .id(SharedString::from(id))
-                .text_size(px(11.0))
-                .text_color(colors::TEXT_MUTED())
+                .flex_shrink_0()
+                .h(px(18.0))
+                .px(px(6.0))
+                .flex()
+                .items_center()
+                .rounded_full()
+                .border_1()
+                .border_color(colors::BORDER_STRONG())
+                .text_size(px(10.5))
+                .text_color(colors::TEXT_SECONDARY())
                 .when(live, |d| {
                     d.cursor_pointer().hover(|s| s.text_color(colors::TEXT_SECONDARY())).tooltip(tooltip("Why it ends", None)).on_click(cx.listener(
                         move |this, _ev: &ClickEvent, _w, cx| {
@@ -785,7 +809,9 @@ impl TeaCodeApp {
                 )
                 .into_any_element();
             // "Ends 15 Jan 2027" where Claude Code's classifier is on a non-Claude model.
-            let tag = self.cutoff_tag(format!("{id_pfx}-cutoff-{}", agent.id), agent.id.clone(), agent.classifier_cutoff.as_ref(), live, cx);
+            let tag = self
+                .cutoff_tag(format!("{id_pfx}-cutoff-{}", agent.id), agent.id.clone(), agent.classifier_cutoff.as_ref(), live, cx)
+                .map(|t| div().pt(px(3.0)).flex().child(t).into_any_element());
             defaults.push(setting_row_with(&format!("agent-{}", agent.id), agent.label.clone(), sub, tag, controls, true));
             // Why its own reviewer can't run as set up (amber), and a greyed model choice's reason once clicked.
             let notes = [

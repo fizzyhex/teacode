@@ -379,7 +379,7 @@ impl TeaCodeApp {
         .detach();
     }
 
-    fn active_context_usage(&self) -> Option<&ContextUsage> {
+    pub(super) fn active_context_usage(&self) -> Option<&ContextUsage> {
         let id = self.active_session_id.as_deref()?;
         self.context_ui.usage.get(id).filter(|u| u.context_window > 0)
     }

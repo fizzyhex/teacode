@@ -72,6 +72,8 @@ pub(super) struct DevicesUiState {
     pub endpoint_error: Option<String>,
     /// The App icon picker is expanded.
     pub app_icon_open: bool,
+    /// The form its grid shows, once picked (else the icon's own): Shape over a glaze icon only shows the pins.
+    pub app_icon_view: Option<crate::protocol::AppIconForm>,
 }
 
 impl DevicesUiState {
@@ -117,6 +119,7 @@ impl DevicesUiState {
             endpoint_key_input,
             endpoint_error: None,
             app_icon_open: false,
+            app_icon_view: None,
         }
     }
 }
