@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/icon/teacode-icon-512.png" width="160" alt="teacode icon: an enamel pin of a cup of tea on a saucer, on a gold tile">
+  <img src="assets/icon/app/glaze-shino-simple-512.png" width="160" alt="teacode icon: a Shino-glazed cup of tea on a saucer">
 </p>
 
 <h1 align="center">teacode</h1>
