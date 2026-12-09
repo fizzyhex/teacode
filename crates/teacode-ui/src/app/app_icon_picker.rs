@@ -85,6 +85,7 @@ impl TeaCodeApp {
                 .when(live, |d| {
                     d.on_click(cx.listener(|this, _ev, _w, cx| {
                         this.devices_ui.app_icon_open = !this.devices_ui.app_icon_open;
+                        this.devices_ui.app_icon_view = None;
                         cx.notify();
                     }))
                 }),
@@ -102,28 +103,34 @@ impl TeaCodeApp {
             return block.into_any_element();
         }
 
+        // The form the grid shows: picking one applies it at once where the
+        // current variant has it; Shape over a glaze or riso icon only shows
+        // the pins to pick from, and greys the rest with what they come in.
+        let view = self.devices_ui.app_icon_view.unwrap_or(form);
         let variant = current.variant.clone();
         let forms = segmented_track().children(FORMS.into_iter().map(|(f, label)| {
-            let available = app_icon::has_form(&variant, f);
-            let selected = form == f;
+            let selected = view == f;
             let v = variant.clone();
-            segment(SharedString::from(format!("{id_pfx}-app-icon-form-{label}")), selected, live && available)
+            segment(SharedString::from(format!("{id_pfx}-app-icon-form-{label}")), selected, live)
                 .child(label)
-                .when(!available, |d| d.text_color(colors::TEXT_MUTED()).opacity(0.5))
-                .when(live && available && !selected, |d| {
+                .when(live && !selected, |d| {
                     d.on_click(cx.listener(move |this, _ev, _w, cx| {
-                        this.set_app_icon(AppIcon { variant: v.clone(), form: f }, cx);
+                        this.devices_ui.app_icon_view = Some(f);
+                        if app_icon::has_form(&v, f) {
+                            this.set_app_icon(AppIcon { variant: v.clone(), form: f }, cx);
+                        }
+                        cx.notify();
                     }))
                 })
         }));
         block = block.child(div().flex().child(forms));
 
         for group in app_icon::GROUPS {
+            let lacks = !group.variants.iter().any(|v| app_icon::has_form(v.id, view));
             let tiles = group.variants.iter().map(|v| {
-                // Each tile previews the chosen form where the variant has it.
-                let tile_form = if app_icon::has_form(v.id, form) { form } else { AppIconForm::Detailed };
-                let icon = AppIcon { variant: v.id.to_string(), form: tile_form };
-                let selected = v.id == current.variant;
+                let has = app_icon::has_form(v.id, view);
+                let icon = AppIcon { variant: v.id.to_string(), form: if has { view } else { AppIconForm::Detailed } };
+                let selected = has && v.id == current.variant && view == form;
                 let pick = icon.clone();
                 div()
                     .id(SharedString::from(format!("{id_pfx}-app-icon-{}", v.id)))
@@ -138,22 +145,33 @@ impl TeaCodeApp {
                     .pb(px(6.0))
                     .px(px(4.0))
                     .rounded(px(scale::RADIUS_CARD))
-                    .bg(colors::BG_ELEVATED())
+                    .when(has, |d| d.bg(colors::BG_ELEVATED()))
                     .border_1()
                     .border_color(if selected { tint(colors::ACCENT_LEAF(), 0.45) } else { colors::BORDER_SUBTLE() })
                     .when(selected, |d| d.shadow(vec![leaf_glow(0.16, 16.0, 0.0)]))
-                    .when(live && !selected, |d| {
+                    .when(live && has && !selected, |d| {
                         d.cursor_pointer().hover(|s| s.bg(colors::BG_HOVER())).on_click(cx.listener(
                             move |this, _ev, _w, cx| this.set_app_icon(pick.clone(), cx),
                         ))
                     })
-                    .child(img(app_icon::thumbnail(&icon)).size(px(48.0)).object_fit(ObjectFit::Contain))
+                    .child(
+                        img(app_icon::thumbnail(&icon))
+                            .size(px(48.0))
+                            .object_fit(ObjectFit::Contain)
+                            .when(!has, |d| d.grayscale(true).opacity(0.3)),
+                    )
                     .child(
                         div()
                             .max_w_full()
                             .truncate()
                             .text_size(px(11.0))
-                            .text_color(if selected { colors::TEXT_PRIMARY() } else { colors::TEXT_SECONDARY() })
+                            .text_color(if selected {
+                                colors::TEXT_PRIMARY()
+                            } else if has {
+                                colors::TEXT_SECONDARY()
+                            } else {
+                                colors::TEXT_MUTED()
+                            })
                             .child(v.title),
                     )
                     .when(v.id == app_icon::DEFAULT_VARIANT, |d| {
@@ -171,12 +189,26 @@ impl TeaCodeApp {
                         )
                     })
             });
+            // A group the shown form skips says which forms it comes in.
+            let comes_in = FORMS
+                .iter()
+                .filter(|(f, _)| group.variants.iter().any(|v| app_icon::has_form(v.id, *f)))
+                .map(|(_, l)| *l)
+                .collect::<Vec<_>>()
+                .join(" and ");
             block = block.child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(5.0))
-                    .child(div().text_size(px(11.0)).text_color(colors::TEXT_MUTED()).child(group.title))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(4.0))
+                            .text_size(px(11.5))
+                            .child(div().text_color(colors::TEXT_SECONDARY()).child(group.title))
+                            .when(lacks, |d| d.child(div().text_color(colors::TEXT_MUTED()).child(format!("· {comes_in} only")))),
+                    )
                     .child(div().flex().gap(px(6.0)).children(tiles)),
             );
         }

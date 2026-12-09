@@ -74,6 +74,45 @@ pub(super) fn model_family(id: &str, display_name: &str, provider: &str, provide
     agent_family(provider).map(str::to_string).unwrap_or_else(|| provider_label(provider))
 }
 
+/// What the composer's row has room for (lib/composer-chip.ts `fitComposerRow`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RowFit {
+    /// The folder chip (and the branch chip after it) have places of their own in the row; else they live in the popover.
+    pub folder: bool,
+    /// The settings chip shows the reasoning after the model's name.
+    pub effort: bool,
+}
+
+/// Drops first to last: the folder and branch chips (to the popover), then
+/// the reasoning; the model's name truncates last. The folder only shows
+/// beside the whole model chip, so it never squeezes the model. `+`, `@`, the
+/// approval glyph, the ring and send always stay. Widths in logical pixels:
+/// `room` is what the settings chip and the folder group share.
+pub(super) fn fit_composer_row(room: f32, chip: f32, effort: f32, folder: f32) -> RowFit {
+    let effort_fits = chip + effort <= room;
+    RowFit { folder: folder > 0.0 && effort_fits && chip + effort + folder <= room, effort: effort_fits }
+}
+
+/// A rough width for UI text: render has no window to shape with, and a
+/// generous guess drops the folder a touch early rather than squeezing.
+fn text_w(text: &str, size: f32) -> f32 {
+    text.chars().count() as f32 * size * 0.56
+}
+
+/// The working folder as the composer shows it.
+pub(super) struct ComposerFolder {
+    /// The chip's text: the folder's own name (`teacode`, `ab12cd34`), `~` for home.
+    pub label: String,
+    /// The chip's tooltip: the full path, or what a new session's folder waits for.
+    pub tooltip: String,
+    /// The popover's second line: where it is.
+    pub path: String,
+    /// A new session's default folder, made at the first message.
+    pub pending: bool,
+    /// Set or pending: it can go back to `~`.
+    pub clearable: bool,
+}
+
 /// Who the next message goes to, as the chip shows it.
 pub(super) struct ComposerTarget {
     pub model: Option<ModelInfo>,
@@ -97,9 +136,65 @@ impl TeaCodeApp {
         ComposerTarget { model, name, reasoning, picked: !lead.is_empty() }
     }
 
+    pub(super) fn composer_folder(&self) -> ComposerFolder {
+        use super::git_switcher::short_path;
+        match (&self.pending_cwd, &self.active_cwd) {
+            (Some(p), _) => ComposerFolder {
+                label: cwd_folder_label(p),
+                tooltip: format!("Created when you send your first message ({p})"),
+                path: format!("{} · made when you send", short_path(p)),
+                pending: true,
+                clearable: true,
+            },
+            (None, Some(c)) => {
+                ComposerFolder { label: cwd_folder_label(c), tooltip: c.clone(), path: short_path(c), pending: false, clearable: true }
+            }
+            (None, None) => ComposerFolder {
+                label: "~".into(),
+                tooltip: "Working folder: home".into(),
+                path: "Your home folder".into(),
+                pending: false,
+                clearable: false,
+            },
+        }
+    }
+
+    /// What the row has room for, by the composer's width (last frame's: a
+    /// change redraws, see `render_chat_bar`). Mirrors the PWA's useRowRoom.
+    pub(super) fn composer_row_fit(&self, cx: &App) -> RowFit {
+        let Some(bounds) = self.composer_bounds.get() else { return RowFit { folder: true, effort: true } };
+        let input = self.chat_input.read(cx);
+        let canonical = input.canonical_value();
+        let can_send = !input.value().trim().is_empty() || !self.pending_attachments.is_empty();
+        let t = self.composer_target(&canonical);
+        // The composer's padding (8 a side) and border; then +, @, the ring, send (and steer) and the gaps between the row's items.
+        let inner = f32::from(bounds.size.width) - 18.0;
+        let ring = self.active_context_usage().is_some();
+        let steer = self.is_active_streaming() && can_send;
+        let fixed = scale::CONTROL * (if ring { 3.0 } else { 2.0 }) + if steer { scale::CONTROL * 2.0 + 6.0 } else { scale::CONTROL };
+        // +, @, the settings chip, the spacer, (the ring), send.
+        let gaps = 6.0 * if ring { 5.0 } else { 4.0 };
+        let room = inner - fixed - gaps;
+        // .px(9) a side, the border, the 14px glyph and its 7px gap; the name stops at 220.
+        let chip = 34.0 + t.name.as_deref().map_or(0.0, |n| text_w(n, 12.0).min(220.0));
+        let effort = match t.reasoning.filter(|r| *r != ReasoningLevel::None) {
+            Some(r) if t.name.is_some() => 7.0 + text_w(r.label(), 11.5),
+            _ => 0.0,
+        };
+        let f = self.composer_folder();
+        // The gap before it, the border, .px(8) a side, the icon and its gap; the name stops at 220; the X.
+        let mut folder = 6.0 + 2.0 + (16.0 + 14.0 + 5.0 + text_w(&f.label, 12.0)).min(220.0) + if f.clearable { 24.0 } else { 0.0 };
+        if let Some(st) = self.active_git() {
+            let branch = st.branch.clone().unwrap_or_else(|| format!("detached @ {}", st.head));
+            let extras = if st.is_linked_worktree { 62.0 } else { 0.0 } + if st.dirty > 0 { 11.0 } else { 0.0 };
+            folder += 6.0 + 2.0 + (16.0 + 13.0 + 5.0 + text_w(&branch, 12.0) + extras).min(240.0);
+        }
+        fit_composer_row(room, chip, effort, folder)
+    }
+
     /// The chip: the approval mode's glyph (the provider's mark for guests, who
-    /// can't change approvals), the model, and its reasoning.
-    pub(super) fn render_settings_chip(&self, canonical: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// can't change approvals), the model, and its reasoning (`show_effort`: room allowing).
+    pub(super) fn render_settings_chip(&self, canonical: &str, show_effort: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
         let owner = self.is_owner();
         let t = self.composer_target(canonical);
         if !owner && t.name.is_none() {
@@ -107,7 +202,7 @@ impl TeaCodeApp {
         }
         let mode = self.active_approval_mode();
         let open = self.approvals_ui.popover.is_some();
-        let effort = t.reasoning.filter(|r| *r != ReasoningLevel::None).map(|r| r.label());
+        let effort = t.reasoning.filter(|r| show_effort && *r != ReasoningLevel::None).map(|r| r.label());
         let tip = match (&t.name, owner) {
             (Some(n), true) => format!("{n} · Approvals: {}", mode.label()),
             (Some(n), false) => n.clone(),
@@ -192,7 +287,7 @@ impl TeaCodeApp {
         let levels = t.model.as_ref().map(|m| m.reasoning_levels()).unwrap_or_default();
         let sub = t.model.as_ref().map(|m| {
             if m.context_window > 0 {
-                format!("{} ctx · {}", format_tokens(m.context_window), m.id)
+                format!("{} context · {}", format_tokens(m.context_window), m.id)
             } else {
                 format!("@{}", m.agent_alias)
             }
@@ -234,14 +329,16 @@ impl TeaCodeApp {
                             .min_w_0()
                             .flex()
                             .flex_col()
+                            .gap(px(1.0))
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(12.5))
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(colors::TEXT_PRIMARY())
                                     .child(t.name.clone().unwrap_or_else(|| "Choose a model".into())),
                             )
-                            .when_some(sub, |d, s| d.child(div().truncate().text_size(px(11.0)).text_color(colors::TEXT_MUTED()).child(s))),
+                            .when_some(sub, |d, s| d.child(div().truncate().text_size(px(11.0)).text_color(colors::TEXT_SECONDARY()).child(s))),
                     )
                     .child(
                         div()
@@ -265,10 +362,12 @@ impl TeaCodeApp {
                         .items_center()
                         .gap(px(10.0))
                         .child(div().flex_shrink_0().text_size(px(11.5)).text_color(colors::TEXT_SECONDARY()).child("Reasoning"))
-                        .child(segmented_track().flex_1().children(levels.into_iter().map(|lvl| {
+                        .child(segmented_track().flex_1().flex_shrink(1.0).min_w_0().children(levels.into_iter().map(|lvl| {
                             let selected = current == Some(lvl);
                             segment(SharedString::from(format!("composer-menu-effort-{}", lvl.label())), selected, true)
                                 .flex_1()
+                                .min_w_0()
+                                .px(px(4.0))
                                 .when(!selected, |d| {
                                     d.on_click(cx.listener(move |this, _ev, _w, cx| {
                                         this.set_composer_reasoning(lvl, cx);
@@ -279,24 +378,108 @@ impl TeaCodeApp {
                         }))),
                 )
             })
-            .child(div().mx(px(6.0)).my(px(2.0)).h(px(1.0)).bg(colors::BORDER_SUBTLE()))
+            .child(menu_divider())
             .child(
                 div()
                     .px(px(10.0))
-                    .pt(px(2.0))
                     .flex()
                     .items_center()
                     .justify_between()
                     .child(section_label("Approvals"))
-                    .child(inline_action("composer-menu-approvals", "All settings", ActionTone::Quiet).on_click(cx.listener(
-                        |this, _ev, _w, cx| {
-                            this.approvals_ui.popover = None;
-                            this.open_approvals_sheet(cx);
-                            cx.stop_propagation();
-                        },
-                    ))),
+                    // A way out, quieter than the label beside it.
+                    .child(
+                        div()
+                            .id("composer-menu-approvals")
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .text_size(px(11.0))
+                            .text_color(colors::TEXT_MUTED())
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(colors::TEXT_PRIMARY()))
+                            .on_click(cx.listener(|this, _ev, _w, cx| {
+                                this.approvals_ui.popover = None;
+                                this.open_approvals_sheet(cx);
+                                cx.stop_propagation();
+                            }))
+                            .child("All settings")
+                            .child(icon(Icon::CaretRight, 10.0, colors::TEXT_MUTED())),
+                    ),
             )
             .into_any_element()
+    }
+
+    /// The popover's working folder (and branch), when the composer's row has
+    /// no room for their chips: the folder opens the folder picker, "Use home"
+    /// unsets it, the branch opens the branch picker.
+    pub(super) fn render_composer_menu_folder(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.is_owner() || self.composer_row_fit(cx).folder {
+            return None;
+        }
+        let f = self.composer_folder();
+        let branch = self.active_git().map(|st| st.branch.clone().unwrap_or_else(|| format!("detached @ {}", st.head)));
+        let row = |id: &'static str| {
+            div()
+                .id(id)
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(scale::RADIUS))
+                .flex()
+                .items_center()
+                .gap(px(9.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(colors::BG_HOVER()))
+        };
+        let folder_row = row("composer-menu-folder")
+            .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
+                this.approvals_ui.popover = None;
+                let p = ev.position();
+                this.open_cwd_picker(point(p.x, p.y - px(16.)), window, cx);
+                cx.stop_propagation();
+            }))
+            .child(icon(Icon::Folder, scale::ICON, if f.pending || !f.clearable { colors::TEXT_MUTED() } else { colors::ACCENT_BLUE() }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .child(div().truncate().text_size(px(12.5)).text_color(colors::TEXT_PRIMARY()).child(f.label))
+                    .child(div().text_size(px(11.0)).line_height(px(15.0)).text_color(colors::TEXT_SECONDARY()).child(f.path)),
+            )
+            .when(f.clearable, |d| {
+                d.child(inline_action("composer-menu-folder-home", "Use home", ActionTone::Quiet).on_click(cx.listener(
+                    |this, _ev, _w, cx| {
+                        this.apply_cwd(None, cx);
+                        cx.stop_propagation();
+                    },
+                )))
+            });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(menu_divider())
+                .child(div().px(px(10.0)).pt(px(2.0)).child(section_label("Working folder")))
+                .child(folder_row)
+                .when_some(branch, |d, b| {
+                    d.child(
+                        row("composer-menu-branch")
+                            .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
+                                this.approvals_ui.popover = None;
+                                let p = ev.position();
+                                this.open_git_picker(point(p.x, p.y - px(16.)), window, cx);
+                                cx.stop_propagation();
+                            }))
+                            .child(icon(Icon::GitBranch, scale::ICON, colors::ACCENT_GREEN()))
+                            .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(colors::TEXT_PRIMARY()).child(b))
+                            .child(icon(Icon::CaretRight, 11.0, colors::TEXT_MUTED())),
+                    )
+                })
+                .into_any_element(),
+        )
     }
 
     /// Reasoning for the next message, as a leading pill (as the `@` picker
@@ -316,9 +499,27 @@ impl TeaCodeApp {
     }
 }
 
+/// The hairline between the popover's sections.
+pub(super) fn menu_divider() -> crate::widgets::HoverDiv {
+    div().mx(px(6.0)).my(px(4.0)).h(px(1.0)).bg(colors::BORDER_SUBTLE())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_folder_drops_first_then_the_reasoning() {
+        // Room for everything.
+        assert_eq!(fit_composer_row(500.0, 200.0, 30.0, 150.0), RowFit { folder: true, effort: true });
+        // The folder would squeeze the model's reasoning: it goes to the popover.
+        assert_eq!(fit_composer_row(300.0, 200.0, 30.0, 150.0), RowFit { folder: false, effort: true });
+        // Then the reasoning; the name truncates last.
+        assert_eq!(fit_composer_row(220.0, 200.0, 30.0, 150.0), RowFit { folder: false, effort: false });
+        assert_eq!(fit_composer_row(120.0, 200.0, 30.0, 0.0), RowFit { folder: false, effort: false });
+        // No folder to show.
+        assert_eq!(fit_composer_row(900.0, 200.0, 30.0, 0.0), RowFit { folder: false, effort: true });
+    }
 
     fn fam(id: &str, name: &str, provider: &str) -> String {
         model_family(id, name, provider, |p| format!("<{p}>"))

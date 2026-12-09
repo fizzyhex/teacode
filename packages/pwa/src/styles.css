@@ -3451,13 +3451,13 @@ button:disabled {
   font-size: 12px;
 }
 
-/* The folder chip in the row: wide screens only (phones find it in the settings sheet). */
+/* The folder chip in the row, when the row has room for it beside the whole model chip (Composer measures). */
 .composer-folder {
   display: contents;
 }
 
 @media (max-width: 640px) {
-  .composer-folder {
+  .composer-toolbar-rest .composer-folder {
     display: none;
   }
 
@@ -3474,12 +3474,6 @@ button:disabled {
   }
 }
 
-@media (max-width: 359px) {
-  .composer-chip-effort {
-    display: none;
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .composer-chip,
   .composer-chip-rest {
@@ -3492,9 +3486,9 @@ button:disabled {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  flex: 0 0.35 auto;
-  min-width: 6rem;
-  max-width: 40%;
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 14rem;
   height: var(--h-sm);
   padding: 0 10px 0 9px;
   border-radius: var(--radius-pill);
@@ -3523,7 +3517,6 @@ button:disabled {
 
 .folder-chip-pending {
   font-style: italic;
-  border-style: dashed;
 }
 
 .folder-chip-pending .icon,
@@ -4435,16 +4428,39 @@ button:disabled {
   gap: 8px;
 }
 
+.composer-sheet-body {
+  gap: 0;
+  padding-top: 6px;
+}
+
+.composer-sheet-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 0;
+}
+
+.composer-sheet-section + .composer-sheet-section {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.composer-sheet-section:last-child {
+  padding-bottom: 2px;
+}
+
+/* Rows sit flush with the section labels; their hover fill bleeds into the gutter. */
 .composer-sheet-row,
 .composer-sheet-folder {
   display: flex;
   align-items: center;
   gap: 10px;
-  width: 100%;
-  padding: 10px 12px;
-  border: 1px solid var(--border-subtle);
+  width: calc(100% + 16px);
+  margin: 0 -8px;
+  min-height: var(--hit);
+  padding: 8px;
+  border: 0;
   border-radius: var(--radius-sm);
-  background: var(--bg-surface);
+  background: transparent;
   color: var(--text-primary);
   font: inherit;
   text-align: left;
@@ -4461,20 +4477,23 @@ button:disabled {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 2px;
 }
 
 .composer-sheet-row-title {
-  font-size: 14px;
+  font-size: 15px;
+  font-weight: 500;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .composer-sheet-row-sub {
-  font-size: 12px;
-  color: var(--text-muted);
-  overflow-wrap: anywhere;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .composer-sheet-row-action {
@@ -4482,19 +4501,61 @@ button:disabled {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  font-size: 12.5px;
+  font-size: 13px;
   color: var(--text-secondary);
 }
 
+/* Reasoning: the levels share the row; on a narrow phone they take a line of their own under the label. */
 .composer-sheet-effort {
-  padding: 2px 2px 0;
-  border-bottom: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  min-width: 0;
+  padding: 4px 0 0;
+}
+
+.composer-sheet-effort .effort-options {
+  flex: 1 1 auto;
+  overflow: visible;
+}
+
+.composer-sheet-effort .effort-chip {
+  flex: 1 0 auto;
+  padding: 0 8px;
+}
+
+.composer-sheet-key {
+  flex-shrink: 0;
+  font-size: 13px;
+  color: var(--text-secondary);
 }
 
 .composer-sheet-label {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  min-height: 24px;
+}
+
+/* "All settings": a way out, quieter than the label it sits by. */
+.composer-sheet-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-right: -4px;
+  padding: 4px;
+  border: 0;
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+}
+
+@media (hover: hover) {
+  .composer-sheet-more:hover {
+    color: var(--text-primary);
+  }
 }
 
 .composer-sheet-folder > .icon {
@@ -4502,18 +4563,31 @@ button:disabled {
   color: var(--accent-blue);
 }
 
-.composer-sheet-folder.folder-chip-pending {
-  border-style: dashed;
-}
-
-.composer-sheet-folder.folder-chip-pending .composer-sheet-row-title {
-  font-style: italic;
-  color: var(--text-secondary);
+/* The folder's path may be long: it wraps rather than hiding its end. */
+.composer-sheet-folder .composer-sheet-row-sub {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .composer-sheet-folder.folder-chip-pending > .icon,
 .composer-sheet-folder.folder-chip-home > .icon {
   color: var(--text-muted);
+}
+
+/* In the sheet the modes are rows of the section, not a card inside it. */
+.composer-sheet .approvals-modes {
+  margin: 0 -8px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.composer-sheet .approvals-mode {
+  padding: 8px;
+}
+
+.composer-sheet .approvals-foot {
+  padding: 6px 0 0;
 }
 
 .modal-body {
@@ -8794,32 +8868,54 @@ button.tc-chip:active {
   flex-shrink: 0;
 }
 
-.approvals-foot {
+/* Who reviews: indented under Auto review, lined up with its label. */
+.approvals-reviewer {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 4px 12px 0;
+  gap: 4px;
+  padding: 0 12px 8px 38px;
 }
 
-.approvals-foot-row {
+.approvals-reviewer-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13px;
+}
+
+.approvals-reviewer-key {
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.approvals-reviewer-value {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.approvals-foot {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  min-height: 28px;
+  padding: 2px 12px 0;
   font-size: 12.5px;
 }
 
 .approvals-foot-key {
-  color: var(--text-muted);
   min-width: 0;
-}
-
-.approvals-foot-value {
-  color: var(--text-secondary);
+  color: var(--text-muted);
 }
 
 .approvals-note {
   font-size: 12px;
+  line-height: 1.4;
   color: var(--accent-amber);
 }
 
@@ -8828,18 +8924,27 @@ button.tc-chip:active {
   color: var(--text-muted);
 }
 
-/* "Ends 15 Jan 2027" next to Claude Code's classifier on a non-Claude model; a tap shows why. */
+/* "Ends 15 Jan 2027" by Claude Code's classifier on a non-Claude model: a small tag; a tap shows why. */
 .approvals-cutoff {
   align-self: flex-start;
-  border: 0;
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  margin-top: 2px;
+  padding: 0 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
   background: none;
-  padding: 2px 0;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   font: inherit;
   font-size: 11.5px;
-  text-align: left;
-  text-decoration: underline dotted;
-  text-underline-offset: 2px;
+  line-height: 1;
+}
+
+@media (hover: hover) {
+  .approvals-cutoff:hover {
+    color: var(--text-primary);
+  }
 }
 
 .approvals-agent-note {
@@ -8862,14 +8967,15 @@ button.tc-chip:active {
   border: 0;
   background: none;
   padding: 4px 0;
-  color: var(--text-primary);
+  color: var(--text-secondary);
   font: inherit;
   font-size: 12.5px;
+  font-weight: 500;
 }
 
 @media (hover: hover) {
   .approvals-link:hover {
-    color: var(--accent-leaf);
+    color: var(--text-primary);
   }
 }
 
@@ -9088,8 +9194,25 @@ button.tc-chip:active {
 }
 
 .app-icon-group-label {
-  font-size: 11px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.app-icon-group-why {
   color: var(--text-muted);
+}
+
+.app-icon-tile:disabled {
+  opacity: 1;
+  cursor: default;
+  background: transparent;
+  border-style: dashed;
+  color: var(--text-muted);
+}
+
+.app-icon-tile:disabled img {
+  filter: grayscale(1);
+  opacity: 0.3;
 }
 
 .app-icon-grid {
@@ -9114,7 +9237,7 @@ button.tc-chip:active {
   min-width: 0;
 }
 
-.app-icon-tile:hover {
+.app-icon-tile:not(:disabled):hover {
   background: var(--bg-hover);
 }
 
@@ -9133,9 +9256,9 @@ button.tc-chip:active {
 .app-icon-tile-name {
   max-width: 100%;
   font-size: 11px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.3;
+  text-align: center;
+  overflow-wrap: anywhere;
 }
 
 .app-icon-default {

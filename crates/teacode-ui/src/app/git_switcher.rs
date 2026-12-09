@@ -37,7 +37,7 @@ fn matches_query(hay: &str, q: &str) -> bool {
     q.is_empty() || hay.to_lowercase().contains(&q.to_lowercase())
 }
 
-fn short_path(p: &str) -> String {
+pub(super) fn short_path(p: &str) -> String {
     let home = dirs_home();
     match home {
         Some(h) if p.to_lowercase().starts_with(&h.to_lowercase()) => format!("~{}", &p[h.len()..]),

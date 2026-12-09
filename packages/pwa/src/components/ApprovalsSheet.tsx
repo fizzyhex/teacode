@@ -1,3 +1,4 @@
+import { Fragment } from "preact";
 import { useRef, useState } from "preact/hooks";
 import type { ApprovalAgentInfo, ApprovalMode, ApprovalsInfo, ClassifierCutoff, ModelInfo, ReviewerConfig } from "../lib/protocol.ts";
 import { APPROVAL_MODES, approvalModeIcon, approvalModeLabel, cutoffModelLabel, isClaudeModel, reviewerChoice, reviewerFromChoice } from "../lib/approvals.ts";
@@ -99,14 +100,17 @@ function ReviewerSelect({
       {list.map((m) => {
         const off = modelOff || (cutoff?.ended && !isClaudeModel(m));
         const name = m.nickname || m.displayName;
+        const choice = `model:${m.provider}/${m.id}`;
+        // The closed select shows the chosen model's bare name (the row says when it ends); the list says it per model.
+        const chosen = choice === value && !off;
         return (
           <option
             key={`${m.provider}/${m.id}`}
-            value={`model:${m.provider}/${m.id}`}
+            value={choice}
             class={off ? "approvals-option-off" : undefined}
             aria-disabled={off ? "true" : undefined}
           >
-            {modelOff ? `${name} · not available` : cutoffModelLabel(name, m, cutoff)}
+            {modelOff ? `${name} · not available` : chosen ? name : cutoffModelLabel(name, m, cutoff)}
           </option>
         );
       })}
@@ -183,48 +187,53 @@ export function SessionApprovals({ info, onChangeReviewer }: { info: ApprovalsIn
         {APPROVAL_MODES.map((m) => {
           const on = current === m.mode;
           return (
-            <button
-              key={m.mode}
-              type="button"
-              role="radio"
-              aria-checked={on}
-              class={on ? "approvals-mode approvals-mode-on" : "approvals-mode"}
-              onClick={() => pick(m.mode)}
-            >
-              <Icon name={approvalModeIcon(m.mode)} class={`icon-sm approval-chip-${m.mode}`} />
-              <span class="approvals-mode-copy">
-                <span class="approvals-mode-label">{m.label}</span>
-                <span class="approvals-mode-blurb">{m.mode === "auto" && on && session ? `Reviewer: ${session.reviewerLabel}` : m.blurb}</span>
-              </span>
-              {on && <Icon name="check" class="icon-sm approvals-mode-check" />}
-            </button>
+            <Fragment key={m.mode}>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={on}
+                class={on ? "approvals-mode approvals-mode-on" : "approvals-mode"}
+                onClick={() => pick(m.mode)}
+              >
+                <Icon name={approvalModeIcon(m.mode)} class={`icon-sm approval-chip-${m.mode}`} />
+                <span class="approvals-mode-copy">
+                  <span class="approvals-mode-label">{m.label}</span>
+                  <span class="approvals-mode-blurb">{m.blurb}</span>
+                </span>
+                {on && <Icon name="check" class="icon-sm approvals-mode-check" />}
+              </button>
+              {/* Who reviews belongs to Auto review: under it, while it's the mode. */}
+              {m.mode === "auto" && on && session && (
+                <div class="approvals-reviewer">
+                  <div class="approvals-reviewer-row">
+                    <span class="approvals-reviewer-key">Reviewer</span>
+                    <span class="approvals-reviewer-value">{session.reviewerLabel}</span>
+                    <button type="button" class="approvals-link" onClick={onChangeReviewer}>
+                      Change
+                    </button>
+                  </div>
+                  <CutoffTag cutoff={session.classifierCutoff} />
+                  {session.reviewerNote && (
+                    <div class="approvals-note" title={session.classifierCutoff?.ended ? session.classifierCutoff.note : undefined}>
+                      {session.reviewerNote}
+                    </div>
+                  )}
+                </div>
+              )}
+            </Fragment>
           );
         })}
       </div>
       {session && info && (
         <div class="approvals-foot">
-          <div class="approvals-foot-row">
-            <span class="approvals-foot-key">
-              Reviewer: <span class="approvals-foot-value">{session.reviewerLabel}</span>
-            </span>
-            <button type="button" class="approvals-link" onClick={onChangeReviewer}>
-              Change
+          <span class="approvals-foot-key" title={session.mode ? undefined : `Your default: ${approvalModeLabel(info.config.mode)}`}>
+            {session.mode ? "Only this session" : "Same as your default"}
+          </span>
+          {session.mode && (
+            <button type="button" class="approvals-link" onClick={() => void makeSessionModeDefault(session.mode!)}>
+              Make default
             </button>
-          </div>
-          {session.reviewerNote && (
-            <div class="approvals-note" title={session.classifierCutoff?.ended ? session.classifierCutoff.note : undefined}>
-              {session.reviewerNote}
-            </div>
           )}
-          <CutoffTag cutoff={session.classifierCutoff} />
-          <div class="approvals-foot-row">
-            <span class="approvals-foot-key">{session.mode ? "Applies to this session" : `Following the default (${approvalModeLabel(info.config.mode)})`}</span>
-            {session.mode && (
-              <button type="button" class="approvals-link" onClick={() => void makeSessionModeDefault(session.mode!)}>
-                Make default
-              </button>
-            )}
-          </div>
         </div>
       )}
     </section>

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { composerRowOpen, keyboardWentDown, modelFamily } from "../src/lib/composer-chip.ts";
+import { composerRowOpen, fitComposerRow, keyboardWentDown, modelFamily } from "../src/lib/composer-chip.ts";
 
 describe("the settings sheet's title", () => {
   test("names the model's family", () => {
@@ -51,5 +51,25 @@ describe("keyboard dismissal", () => {
   test("not a small resize or a rotation", () => {
     expect(keyboardWentDown({ w: 390, h: 760 }, { w: 390, h: 790 })).toBe(false);
     expect(keyboardWentDown({ w: 844, h: 300 }, { w: 390, h: 780 })).toBe(false);
+  });
+});
+
+describe("what the composer's row has room for", () => {
+  test("a wide row shows the folder chip beside the whole model chip", () => {
+    expect(fitComposerRow({ room: 500, chip: 180, effort: 30, folder: 120 })).toEqual({ folder: true, effort: true });
+  });
+
+  test("the folder drops first: it never squeezes the model or its reasoning", () => {
+    expect(fitComposerRow({ room: 300, chip: 180, effort: 30, folder: 120 })).toEqual({ folder: false, effort: true });
+  });
+
+  test("then the reasoning; the name truncates last", () => {
+    expect(fitComposerRow({ room: 200, chip: 180, effort: 30, folder: 120 })).toEqual({ folder: false, effort: false });
+    expect(fitComposerRow({ room: 120, chip: 180, effort: 30, folder: 0 })).toEqual({ folder: false, effort: false });
+  });
+
+  test("no folder to show (a guest) leaves only the reasoning to decide", () => {
+    expect(fitComposerRow({ room: 900, chip: 180, effort: 30, folder: 0 })).toEqual({ folder: false, effort: true });
+    expect(fitComposerRow({ room: 200, chip: 180, effort: 0, folder: 0 })).toEqual({ folder: false, effort: true });
   });
 });

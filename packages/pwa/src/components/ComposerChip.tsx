@@ -16,12 +16,15 @@ export function ComposerChip({
   model,
   name,
   reasoning,
+  showEffort = true,
   picked,
   onOpen,
 }: {
   model: ModelInfo | null;
   name: string | null;
   reasoning: ReasoningLevel | undefined;
+  /** The row has room for the reasoning after the name (it drops before the name truncates). */
+  showEffort?: boolean;
   /** The next message goes to a model picked for it (a pill or the sheet), not the session's. */
   picked: boolean;
   onOpen: () => void;
@@ -47,7 +50,7 @@ export function ComposerChip({
       {name && (
         <span class="composer-chip-rest">
           <span class="composer-chip-name">{name}</span>
-          {effort && <span class={`composer-chip-effort effort-text-${reasoning}`}>{effort}</span>}
+          {effort && showEffort && <span class={`composer-chip-effort effort-text-${reasoning}`}>{effort}</span>}
         </span>
       )}
     </button>

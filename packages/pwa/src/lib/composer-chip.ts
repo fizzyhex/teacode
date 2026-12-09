@@ -62,6 +62,37 @@ export function composerRowOpen(s: ComposerRowState): boolean {
   return s.focused || s.hasDraft || s.modelPicked || s.menuOpen;
 }
 
+/** Natural widths in the composer's row, in CSS pixels. */
+export interface RowWidths {
+  /** What the settings chip and the folder chip share: the row less +, the ring, send and their gaps. */
+  room: number;
+  /** The settings chip with the model's whole name, without its reasoning. */
+  chip: number;
+  /** The reasoning after the name, with its gap (0: none). */
+  effort: number;
+  /** The folder chip with the gap before it (0: no folder to show). */
+  folder: number;
+}
+
+export interface RowFit {
+  /** The folder chip has a place of its own in the row (else it lives in the settings sheet). */
+  folder: boolean;
+  /** The chip shows its reasoning after the model's name. */
+  effort: boolean;
+}
+
+/**
+ * What the composer's row has room for. Drops first to last: the folder chip
+ * (to the settings sheet), then the reasoning; the model's name truncates
+ * last. The folder only shows beside the whole model chip, so it never
+ * squeezes the model. + , the approval glyph, the ring and send always stay.
+ */
+export function fitComposerRow(w: RowWidths): RowFit {
+  const effort = w.chip + w.effort <= w.room;
+  const folder = w.folder > 0 && effort && w.chip + w.effort + w.folder <= w.room;
+  return { folder, effort };
+}
+
 /** The visual viewport grew by at least a keyboard's height without changing width (not a rotation). */
 export function keyboardWentDown(before: { w: number; h: number }, after: { w: number; h: number }): boolean {
   return Math.abs(after.w - before.w) < 1 && after.h - before.h > 120;

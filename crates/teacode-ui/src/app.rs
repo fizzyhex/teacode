@@ -11019,8 +11019,8 @@ impl TeaCodeApp {
         let draft_colors = find_colors(&draft);
         let mentions = self.extract_mentions_from_input(&canonical_draft);
         let can_send = !draft.trim().is_empty() || !self.pending_attachments.is_empty();
-        let active_cwd = self.active_cwd.clone();
-        let pending_cwd = self.pending_cwd.clone();
+        // What the composer's row has room for: the folder and branch chips drop first, then the reasoning.
+        let row_fit = self.composer_row_fit(cx);
         let target_model = self.target_model_for_composer(&canonical_draft);
         let setup_card = self.render_provider_setup_card(&canonical_draft, cx);
         let permission_cards = self.render_permission_cards(cx);
@@ -11069,7 +11069,20 @@ impl TeaCodeApp {
                     .gap(px(6.0))
                     .child({
                         let cell = self.composer_bounds.clone();
-                        canvas(move |b, _, _| cell.set(Some(b)), |_, _, _, _| {}).absolute().inset_0()
+                        let entity = cx.entity_id();
+                        canvas(
+                            move |b, window, cx| {
+                                let resized = cell.get().map_or(true, |old| (f32::from(old.size.width) - f32::from(b.size.width)).abs() > 0.5);
+                                cell.set(Some(b));
+                                if resized {
+                                    // The row's fit (composer_menu.rs) used the old width: go round again with this one.
+                                    window.defer(cx, move |_, cx| cx.notify(entity));
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
                     })
                     .child(rim_light(0.07 + 0.05 * lit))
                     .when(!draft_colors.is_empty(), |d| {
@@ -11455,21 +11468,14 @@ impl TeaCodeApp {
                                     .when(self.picker.is_none(), |d| d.tooltip(tooltip("Mention model", Some("@"))))
                                     .on_click(cx.listener(|this, _ev, window, cx| this.begin_mention(window, cx))),
                             )
-                            .child({
-                                // A new session's default folder, not made until the first message.
-                                let pending = pending_cwd.clone();
-                                let has_cwd = active_cwd.is_some() || pending.is_some();
-                                let cwd_label = match (&pending, &active_cwd) {
-                                    (Some(p), _) => pending_folder_label(p),
-                                    (None, Some(c)) => cwd_folder_label(c),
-                                    (None, None) => "~".to_string(),
-                                };
-                                let cwd_tooltip = match (&pending, &active_cwd) {
-                                    (Some(p), _) => format!("Created when you send your first message ({p})"),
-                                    (None, Some(full)) => full.clone(),
-                                    (None, None) => "Working folder: home".to_string(),
-                                };
-                                let is_pending = pending.is_some();
+                            // The folder and branch chips, when the row has room beside the whole
+                            // settings chip; else the popover holds them (composer_menu.rs).
+                            .children(row_fit.folder.then(|| {
+                                let f = self.composer_folder();
+                                let has_cwd = f.clearable;
+                                let is_pending = f.pending;
+                                let cwd_label = f.label;
+                                let cwd_tooltip = f.tooltip;
                                 let picker_open = self.cwd_picker.is_some();
                                 div()
                                     .flex_shrink_0()
@@ -11538,10 +11544,10 @@ impl TeaCodeApp {
                                                 .child(icon(Icon::X, 11.0, colors::TEXT_MUTED())),
                                         )
                                     })
-                            })
-                            .children(self.render_git_chip(cx))
+                            }))
+                            .children(if row_fit.folder { self.render_git_chip(cx) } else { None })
                             // The approval mode and the model, one chip (app/composer_menu.rs).
-                            .children(self.render_settings_chip(&canonical_draft, cx))
+                            .children(self.render_settings_chip(&canonical_draft, row_fit.effort, cx))
                             .child(div().flex_1())
                             .children(self.render_context_ring(cx))
                             .child({

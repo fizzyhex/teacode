@@ -63,7 +63,7 @@ import type {
   ModelInfo,
   ScheduleTrigger,
 } from "../lib/protocol.ts";
-import { sessionFolder } from "../lib/format.ts";
+import { folderChip, sessionFolder } from "../lib/format.ts";
 import { providerBrandKey, providerLabel } from "../lib/providers.ts";
 import {
   activeSession,
@@ -136,7 +136,15 @@ import {
 } from "../lib/pills.ts";
 import { drafts, type DraftAttachment } from "../lib/drafts.ts";
 import { agentCatalogs, composerPillRequest, openModelProfile } from "../state/composer.ts";
-import { devicePillAtPoint, pillAtPoint, pointerTypeOf, useBlurOnKeyboardHide, usePromptSuggestion } from "./composer-extras.ts";
+import {
+  devicePillAtPoint,
+  pillAtPoint,
+  pointerTypeOf,
+  useBlurOnKeyboardHide,
+  composerRowFit,
+  useRowRoom,
+  usePromptSuggestion,
+} from "./composer-extras.ts";
 import { deviceHits, deviceMenuFacts, devicePill, type DeviceHit } from "../lib/devices.ts";
 import { pillDevice } from "../lib/pills.ts";
 import { pillMenu } from "../lib/context-menus.ts";
@@ -249,6 +257,7 @@ export function Composer() {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const mirrorRef = useRef<HTMLDivElement | null>(null);
   const plusRef = useRef<HTMLDivElement | null>(null);
+  const toolbarRef = useRef<HTMLDivElement | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const pickerListRef = useRef<HTMLDivElement | null>(null);
   const pendingCaret = useRef<number | null>(null);
@@ -270,6 +279,7 @@ export function Composer() {
   const lastPointerType = useRef<string | undefined>(undefined);
   const suggestion = usePromptSuggestion(activeSession.value?.id);
   useBlurOnKeyboardHide(textareaRef);
+  const rowRoom = useRowRoom(toolbarRef);
   useEffect(
     () => () => {
       if (blurTimer.current) clearTimeout(blurTimer.current);
@@ -508,6 +518,15 @@ export function Composer() {
     hasDraft: hasContent || pills.length > 0,
     modelPicked: leadingMentions.length > 0 || Boolean(choice),
     menuOpen: modelSheetOpen || menuOpen || scheduleOpen,
+  });
+  // What the row has room for: the folder chip drops (to the sheet) first, then the reasoning.
+  const chipShownName = chipName && usableModels(allModels).length > 0 ? chipName : null;
+  const rowFolder = isOwner.value && activeSession.value ? folderChip(activeSession.value) : null;
+  const rowFit = composerRowFit(rowRoom, {
+    name: chipShownName,
+    effort: targetReasoning && targetReasoning !== "none" ? reasoningLabel(targetReasoning) : null,
+    folder: rowFolder?.label ?? null,
+    clearable: rowFolder?.clearable ?? false,
   });
 
   /** Keeps the caret out of pills (`from`: where it was, so arrows go on past). */
@@ -1505,7 +1524,7 @@ export function Composer() {
           />
         </div>
 
-        <div class={rowOpen ? "composer-toolbar" : "composer-toolbar composer-toolbar-rest"}>
+        <div ref={toolbarRef} class={rowOpen ? "composer-toolbar" : "composer-toolbar composer-toolbar-rest"}>
           <div class="composer-plus-wrap" ref={plusRef}>
             <button
               type="button"
@@ -1549,13 +1568,14 @@ export function Composer() {
 
           <ComposerChip
             model={targetModel}
-            name={chipName && usableModels(allModels).length > 0 ? chipName : null}
+            name={chipShownName}
             reasoning={targetReasoning}
+            showEffort={rowFit.effort}
             picked={leadingMentions.length > 0 || Boolean(choice)}
             onOpen={() => setModelSheetOpen(true)}
           />
 
-          {isOwner.value && activeSession.value && (
+          {rowFit.folder && activeSession.value && (
             <span class="composer-folder">
               <FolderChip session={activeSession.value} onUnset={() => void unsetSessionFolder(activeSession.value!.id)} />
             </span>
@@ -1600,6 +1620,7 @@ export function Composer() {
           currentReasoning={targetReasoning}
           pilled={pills.map((p) => p.handle)}
           onPick={pickModel}
+          folderInRow={rowFit.folder}
           onUnsetFolder={() => void unsetSessionFolder(activeSession.value!.id)}
           onClose={() => setModelSheetOpen(false)}
         />

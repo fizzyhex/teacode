@@ -1,7 +1,7 @@
 import { useEffect, useState } from "preact/hooks";
 import { clampReasoning, formatContextWindow, reasoningLabel, reasoningLevels, type ReasoningLevel } from "../lib/composer.ts";
 import { modelFamily } from "../lib/composer-chip.ts";
-import { folderChip } from "../lib/format.ts";
+import { folderChip, shortenCwd, type FolderChip } from "../lib/format.ts";
 import type { ModelInfo } from "../lib/protocol.ts";
 import { approvalsInfo, approvalsLoading, loadApprovals, openApprovalsSheet, showApprovalChip } from "../state/approvals.ts";
 import { activeSession, isOwner } from "../state/store.ts";
@@ -20,8 +20,17 @@ interface ComposerSheetProps {
   pilled?: readonly string[];
   /** As ModelSheet's. */
   onPick: (model: ModelInfo, reasoning: ReasoningLevel | undefined, close: boolean, multi?: boolean) => void;
+  /** The composer's row shows the folder chip itself; the sheet leaves it out. */
+  folderInRow?: boolean;
   onUnsetFolder: () => void;
   onClose: () => void;
+}
+
+/** The folder row's second line: where it is, and for a new session's default, when it's made. */
+function folderSub(folder: FolderChip, session: { cwd?: string; pendingCwd?: string } | null): string {
+  if (folder.kind === "home") return "Your home folder";
+  if (folder.kind === "pending") return `${session?.pendingCwd ?? ""} · made when you send`;
+  return shortenCwd(session?.cwd);
 }
 
 /**
@@ -60,6 +69,7 @@ function ComposerSheetHome({
   name,
   currentReasoning,
   onPick,
+  folderInRow,
   onUnsetFolder,
   onClose,
   still,
@@ -90,14 +100,14 @@ function ComposerSheetHome({
           </button>
         </div>
 
-        <div class="mesh-sheet-body">
-          <section class="mesh-section" aria-label="Model">
+        <div class="mesh-sheet-body composer-sheet-body">
+          <section class="composer-sheet-section" aria-label="Model">
             <button type="button" class="composer-sheet-row" onClick={onModels} aria-label={`Model: ${current ? modelLabel(current) : (name ?? "none")}. Change`}>
               <span class="composer-sheet-row-copy">
                 <span class="composer-sheet-row-title">{current ? modelLabel(current) : (name ?? "Choose a model")}</span>
                 {current && (
                   <span class="composer-sheet-row-sub">
-                    {current.contextWindow > 0 ? `${formatContextWindow(current.contextWindow)} ctx · ${current.id}` : `@${current.agentAlias}`}
+                    {current.contextWindow > 0 ? `${formatContextWindow(current.contextWindow)} context · ${current.id}` : `@${current.agentAlias}`}
                   </span>
                 )}
               </span>
@@ -108,8 +118,8 @@ function ComposerSheetHome({
             </button>
 
             {current && levels.length > 1 && (
-              <div class="effort-row composer-sheet-effort" role="radiogroup" aria-label="Reasoning effort">
-                <span class="effort-label">Reasoning</span>
+              <div class="composer-sheet-effort" role="radiogroup" aria-label="Reasoning effort">
+                <span class="composer-sheet-key">Reasoning</span>
                 <div class="effort-options">
                   {levels.map((lvl) => {
                     const on = lvl === effort;
@@ -132,11 +142,12 @@ function ComposerSheetHome({
           </section>
 
           {owner && (
-            <section class="mesh-section" aria-label="Approvals">
+            <section class="composer-sheet-section" aria-label="Approvals">
               <div class="composer-sheet-label">
                 <h3 class="mesh-section-label">Approvals</h3>
-                <button type="button" class="approvals-link" onClick={toApprovals}>
+                <button type="button" class="composer-sheet-more" onClick={toApprovals}>
                   All settings
+                  <Icon name="caret-right" class="icon-xs" />
                 </button>
               </div>
               {approvalsInfo.value || !session ? (
@@ -147,16 +158,15 @@ function ComposerSheetHome({
             </section>
           )}
 
-          {folder && (
-            <section class="mesh-section" aria-label="Working folder">
+          {/* The folder chip moves here when the composer's row has no room for it. */}
+          {folder && !folderInRow && (
+            <section class="composer-sheet-section" aria-label="Working folder">
               <h3 class="mesh-section-label">Working folder</h3>
-              <div class={`composer-sheet-folder folder-chip-${folder.kind}`}>
+              <div class={`composer-sheet-folder folder-chip-${folder.kind}`} title={folder.title}>
                 <Icon name="folder" class="icon-sm" />
                 <span class="composer-sheet-row-copy">
                   <span class="composer-sheet-row-title">{folder.label}</span>
-                  <span class="composer-sheet-row-sub">
-                    {folder.kind === "pending" ? folder.title : folder.kind === "home" ? "Your home folder" : folder.title}
-                  </span>
+                  <span class="composer-sheet-row-sub">{folderSub(folder, session)}</span>
                 </span>
                 {folder.clearable && (
                   <button type="button" class="approvals-link" onClick={onUnsetFolder}>
