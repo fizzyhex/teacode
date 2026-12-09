@@ -1,6 +1,10 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  AppIconSchema,
+  DEFAULT_APP_ICON,
+  appIconHasForm,
+  type AppIcon,
   ApprovalModeSchema,
   ReviewerConfigSchema,
   type ApprovalMode,
@@ -43,6 +47,8 @@ export interface DaemonSettings {
    * first message). `~` starts at the home folder. Edit settings.json to change it.
    */
   sessionsRoot: string;
+  /** The app icon on this device (Devices -> This device -> App icon). */
+  appIcon: AppIcon;
 }
 
 /** The sessions root when settings.json has none (kept here so settings has no dependency on session folders). */
@@ -110,8 +116,17 @@ export function readSettings(home: string): DaemonSettings {
     endpoints: parseEndpoints(raw.endpoints),
     nicknames: parseNicknames(raw.nicknames),
     pushIdleMinutes: cleanIdleMinutes(raw.pushIdleMinutes),
+    appIcon: parseAppIcon(raw.appIcon),
     sessionsRoot: typeof raw.sessionsRoot === "string" && raw.sessionsRoot.trim() ? raw.sessionsRoot.trim() : DEFAULT_SESSIONS_ROOT,
   };
+}
+
+/** A saved app icon, or the default; a form the variant lacks reads as detailed. */
+export function parseAppIcon(raw: unknown): AppIcon {
+  const parsed = AppIconSchema.safeParse(raw);
+  if (!parsed.success) return { ...DEFAULT_APP_ICON };
+  const { variant, form } = parsed.data;
+  return { variant, form: appIconHasForm(variant, form) ? form : "detailed" };
 }
 
 /** The approval settings in settings.json (see DaemonSettings.approvals). */
@@ -196,5 +211,6 @@ export function settingsInfo(s: DaemonSettings): DaemonSettingsInfo {
       ...(e.autostart ? { autostart: e.autostart } : {}),
     })),
     pushIdleMinutes: s.pushIdleMinutes,
+    appIcon: s.appIcon,
   };
 }

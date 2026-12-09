@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { realpathSync, symlinkSync } from "node:fs";
+import { existsSync, realpathSync, symlinkSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, parse } from "node:path";
 import { pathToFileURL } from "node:url";
-import type { ModelInfo } from "@teacode/protocol";
+import { APP_ICON_VARIANTS, appIconHasForm, appIconId, type ModelInfo } from "@teacode/protocol";
 import { fileLinkPath, fileRefId } from "@teacode/protocol/file-links";
 import { SessionStore } from "../storage/session-store.ts";
 import { getSessionChatDir, getSessionTmpDir } from "../storage/paths.ts";
@@ -675,5 +675,88 @@ describe("PWA install handoff and dynamic manifest", () => {
     raw.close();
     devClient.close();
     owner.close();
+  });
+});
+
+describe("app icon", () => {
+  async function withIcons() {
+    await writeFile(
+      join(pwaDir, "index.html"),
+      '<!doctype html><link rel="icon" href="/icons/icon-32.png" /><link rel="apple-touch-icon" href="/icons/icon-256.png" /><link rel="manifest" href="/manifest.webmanifest" />',
+    );
+    await writeFile(
+      join(pwaDir, "manifest.webmanifest"),
+      JSON.stringify({
+        name: "teacode",
+        start_url: "/",
+        icons: [
+          { src: "/icons/icon-256.png", sizes: "256x256", type: "image/png", purpose: "any maskable" },
+          { src: "/icons/icon-512.png", sizes: "512x512", type: "image/png", purpose: "any maskable" },
+        ],
+      }),
+    );
+  }
+
+  test("is saved per device and defaults to the enamel pin", async () => {
+    const owner = await TestClient.connect(url, server.access.getOwnerToken());
+    const before = (await owner.call("settings.get")) as { appIcon: unknown };
+    expect(before.appIcon).toEqual({ variant: "enamel-black-nickel", form: "detailed" });
+
+    const saved = (await owner.call("settings.set", { appIcon: { variant: "glaze-shino", form: "simple" } })) as {
+      appIcon: unknown;
+    };
+    expect(saved.appIcon).toEqual({ variant: "glaze-shino", form: "simple" });
+    // A form the variant doesn't come in reads as detailed.
+    const shape = (await owner.call("settings.set", { appIcon: { variant: "riso-teal-pink", form: "shape" } })) as {
+      appIcon: unknown;
+    };
+    expect(shape.appIcon).toEqual({ variant: "riso-teal-pink", form: "detailed" });
+    await expect(owner.call("settings.set", { appIcon: { variant: "nope", form: "detailed" } })).rejects.toThrow();
+    owner.close();
+
+    // Kept across a restart.
+    await server.stop();
+    startServer(pwaDir);
+    const again = await TestClient.connect(url, server.access.getOwnerToken());
+    expect(((await again.call("settings.get")) as { appIcon: unknown }).appIcon).toEqual({
+      variant: "riso-teal-pink",
+      form: "detailed",
+    });
+    again.close();
+  });
+
+  test("the page and the install manifest use this device's icon", async () => {
+    await withIcons();
+    // The default leaves the shipped files alone.
+    expect(await (await fetch(`${base}/`)).text()).toContain('href="/icons/icon-32.png"');
+
+    const owner = await TestClient.connect(url, server.access.getOwnerToken());
+    await owner.call("settings.set", { appIcon: { variant: "enamel-gold", form: "shape" } });
+    const html = await (await fetch(`${base}/`)).text();
+    expect(html).toContain('rel="icon" href="/icons/app/enamel-gold-shape-32.png"');
+    expect(html).toContain('rel="apple-touch-icon" href="/icons/app/enamel-gold-shape-256.png"');
+    const res = await fetch(`${base}/manifest.webmanifest`);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    const manifest = (await res.json()) as { icons: Array<{ src: string; purpose: string }> };
+    expect(manifest.icons.map((i) => i.src)).toEqual([
+      "/icons/app/enamel-gold-shape-256.png",
+      "/icons/app/enamel-gold-shape-512.png",
+    ]);
+    // A free-standing shape can't be cropped to a launcher's mask.
+    expect(manifest.icons.every((i) => i.purpose === "any")).toBe(true);
+    owner.close();
+  });
+
+  test("every option's files are in the repo", () => {
+    const dir = join(import.meta.dir, "..", "..", "..", "..", "assets", "icon", "app");
+    for (const variant of APP_ICON_VARIANTS) {
+      for (const form of ["detailed", "simple", "shape"] as const) {
+        if (!appIconHasForm(variant, form)) continue;
+        const id = appIconId({ variant, form });
+        for (const file of [`${id}.ico`, ...[32, 128, 256, 512].map((s) => `${id}-${s}.png`)]) {
+          expect(existsSync(join(dir, file)), file).toBe(true);
+        }
+      }
+    }
   });
 });

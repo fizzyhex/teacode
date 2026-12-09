@@ -1,4 +1,5 @@
 import { useEffect, useState } from "preact/hooks";
+import { AppIconPicker } from "./AppIconPicker.tsx";
 import { formatRelativeTime } from "../lib/format.ts";
 import type { PeerInfo } from "../lib/protocol.ts";
 import {
@@ -253,6 +254,7 @@ export function DevicesSheet() {
                 </label>
               </div>
             </div>
+            <AppIconPicker />
           </section>
 
           {/* Linked devices */}

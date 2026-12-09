@@ -28,6 +28,7 @@ import {
   type RpcResponse,
   type ScheduleTrigger,
   type SessionAgentSummary,
+  appIconId,
 } from "@teacode/protocol";
 import type { SessionEngine, UiCommandEvent, UiCommandRouter } from "../engine/session-engine.ts";
 import {
@@ -42,6 +43,7 @@ import { resolveCwd } from "../storage/paths.ts";
 import {
   cleanNickname,
   mergeEndpointKeys,
+  parseAppIcon,
   nicknameKey,
   readSettings,
   settingsInfo,
@@ -641,7 +643,11 @@ export class DaemonRpcServer implements UiCommandRouter {
         (url.pathname === "/" || url.pathname === "/index.html" || url.pathname === "/manifest.webmanifest");
       const rawHandoff = wantsHandoff ? url.searchParams.get("handoff")?.trim() : undefined;
       const handoffToken = rawHandoff && this.handoff.isActive(rawHandoff) ? rawHandoff : undefined;
-      return this.pwa.serve(req, url.pathname, handoffToken ? { handoffToken } : undefined);
+      return this.pwa.serve(req, url.pathname, {
+        ...(handoffToken ? { handoffToken } : {}),
+        // This device's app icon, for the page's favicon and the install manifest.
+        appIcon: () => appIconId(readSettings(this.home).appIcon),
+      });
     }
 
     // Counted per listener, so strangers on a shared link or the tailnet can't
@@ -1837,9 +1843,11 @@ export class DaemonRpcServer implements UiCommandRouter {
           availableToDevices?: boolean;
           endpoints?: ReturnType<typeof mergeEndpointKeys>;
           pushIdleMinutes?: number;
+          appIcon?: ReturnType<typeof parseAppIcon>;
         } = {};
         if (typeof params.availableToDevices === "boolean") patch.availableToDevices = params.availableToDevices;
         if (typeof params.pushIdleMinutes === "number") patch.pushIdleMinutes = params.pushIdleMinutes;
+        if (params.appIcon) patch.appIcon = parseAppIcon(params.appIcon);
         if (Array.isArray(params.endpoints)) {
           patch.endpoints = mergeEndpointKeys(
             readSettings(this.home).endpoints,

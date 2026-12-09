@@ -152,6 +152,12 @@ export async function buildPwa(): Promise<string> {
   for (const icon of ICON_FILES) {
     await cp(path.join(ICON_SRC_DIR, icon.src), path.join(DIST_DIR, "icons", icon.dest));
   }
+  // The other app icon options (Devices -> App icon). Served on demand, never
+  // precached: a page fetches only the thumbnails it shows and the icon chosen.
+  await mkdir(path.join(DIST_DIR, "icons", "app"), { recursive: true });
+  for (const file of (await readdir(path.join(ICON_SRC_DIR, "app"))).filter((f) => f.endsWith(".png"))) {
+    await cp(path.join(ICON_SRC_DIR, "app", file), path.join(DIST_DIR, "icons", "app", file));
+  }
 
   const providerLogoFiles = (await readdir(PROVIDER_LOGO_SRC_DIR))
     .filter((f) => f.endsWith(".svg"))

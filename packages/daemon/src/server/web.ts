@@ -2,7 +2,7 @@ import { closeSync, existsSync, fstatSync, lstatSync, openSync, readSync, realpa
 import { homedir } from "node:os";
 import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Principal } from "@teacode/protocol";
+import { DEFAULT_APP_ICON, appIconId, type Principal } from "@teacode/protocol";
 import {
   fileLinkPath,
   fileRefId,
@@ -135,6 +135,30 @@ async function defaultPwaDir(): Promise<string | null> {
   return typeof mod.buildPwa === "function" ? await mod.buildPwa() : null;
 }
 
+/** The default app icon's asset name: the shipped /icons/icon-*.png are this one. */
+const DEFAULT_APP_ICON_ID = appIconId(DEFAULT_APP_ICON);
+
+/** index.html with the handoff manifest link and/or the chosen app icon's favicon and touch icon. */
+export function rewriteIndexHtml(html: string, handoff: string | null, iconId: string | null): string {
+  let out = html;
+  if (handoff) out = out.replace('href="/manifest.webmanifest"', `href="/manifest.webmanifest?handoff=${handoff}"`);
+  if (iconId) out = out.replace(/href="\/icons\/icon-(\d+)\.png"/g, (_m, size: string) => `href="/icons/app/${iconId}-${size}.png"`);
+  return out;
+}
+
+/** The manifest's icons pointed at the chosen app icon's PNGs (same sizes). */
+export function manifestIcons(icons: unknown, iconId: string): unknown {
+  if (!Array.isArray(icons)) return icons;
+  return icons.map((icon) => {
+    if (!icon || typeof icon !== "object") return icon;
+    const src = (icon as { src?: unknown }).src;
+    const size = typeof src === "string" ? /^\/icons\/icon-(\d+)\.png$/.exec(src)?.[1] : undefined;
+    if (!size) return icon;
+    // A shape has a transparent background, so a launcher can't crop it to its mask.
+    return { ...icon, src: `/icons/app/${iconId}-${size}.png`, ...(iconId.endsWith("-shape") ? { purpose: "any" } : {}) };
+  });
+}
+
 /** File names with a content hash never change; everything else revalidates. */
 const HASHED_NAME = /[-.][A-Za-z0-9_]{8,}\.(?:js|css|woff2?|png|svg|webp|jpg|ico|map|wasm|scm)$/;
 
@@ -170,7 +194,7 @@ export class PwaAssets {
   }
 
   /** Serve `pathname` from the PWA. Not found → 404; no build → 503 for the app's entry. */
-  async serve(req: Request, pathname: string, opts?: { handoffToken?: string }): Promise<Response> {
+  async serve(req: Request, pathname: string, opts?: { handoffToken?: string; appIcon?: () => string }): Promise<Response> {
     // Static files only: anything else is simply not here.
     if (req.method !== "GET" && req.method !== "HEAD") return notFound();
     const isEntry = pathname === "/" || pathname === "/index.html";
@@ -192,14 +216,14 @@ export class PwaAssets {
         ? opts.handoffToken
         : null;
 
-    // Server-rendered dynamic manifest link in index.html so iOS Safari (which reads
-    // <link rel="manifest"> only on initial page load) picks up the handoff manifest.
-    if (isEntry && validHandoff) {
+    // index.html and the manifest are rewritten for a handoff (iOS Safari reads
+    // <link rel="manifest"> only on the first load, so the link carries it) and for
+    // this device's app icon (the favicon, the home-screen icon on install).
+    const iconId = isEntry || pathname === "/manifest.webmanifest" ? opts?.appIcon?.() : undefined;
+    const customIcon = iconId && iconId !== DEFAULT_APP_ICON_ID && /^[a-z0-9-]{1,64}$/.test(iconId) ? iconId : null;
+    if (isEntry && (validHandoff || customIcon)) {
       try {
-        const html = (await body.text()).replace(
-          'href="/manifest.webmanifest"',
-          `href="/manifest.webmanifest?handoff=${validHandoff}"`,
-        );
+        const html = rewriteIndexHtml(await body.text(), validHandoff, customIcon);
         return new Response(req.method === "HEAD" ? null : html, {
           headers: {
             "Content-Type": "text/html; charset=utf-8",
@@ -210,12 +234,11 @@ export class PwaAssets {
         // Fall back to static index.html if reading fails.
       }
     }
-
-    // Dynamic manifest for browser → PWA session handoff (iOS Home Screen isolation).
-    if (pathname === "/manifest.webmanifest" && validHandoff) {
+    if (pathname === "/manifest.webmanifest" && (validHandoff || customIcon)) {
       try {
         const manifest = JSON.parse(await body.text()) as Record<string, unknown>;
-        manifest.start_url = `/?handoff=${validHandoff}`;
+        if (validHandoff) manifest.start_url = `/?handoff=${validHandoff}`;
+        if (customIcon) manifest.icons = manifestIcons(manifest.icons, customIcon);
         const json = `${JSON.stringify(manifest, null, 2)}\n`;
         return new Response(req.method === "HEAD" ? null : json, {
           headers: {
