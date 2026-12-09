@@ -3331,66 +3331,129 @@ button:disabled {
   min-width: 0;
 }
 
-.model-chip {
+/* The settings chip: the approval mode's glyph, then the model (and its reasoning). */
+.composer-chip {
   position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
+  flex: 0 1 auto;
   min-width: 0;
-  max-width: 60%;
+  max-width: 100%;
   height: var(--h-sm);
-  padding: 0 10px 0 12px;
+  padding: 0 12px 0 10px;
+  overflow: hidden;
   border-radius: var(--radius-pill);
   border: 1px solid var(--border-subtle);
   background: transparent;
   color: var(--text-secondary);
   font-size: 13px;
   line-height: 1;
+  white-space: nowrap;
   transition:
     background var(--dur) var(--ease-out),
     border-color var(--dur) var(--ease-out),
     color var(--dur) var(--ease-out),
+    padding var(--dur) var(--ease-out),
+    gap var(--dur) var(--ease-out),
     transform var(--dur-fast) var(--ease-out);
 }
 
 @media (hover: hover) {
-  .model-chip:hover {
+  .composer-chip:hover {
     background: var(--bg-hover);
   }
 }
 
-.model-chip:active {
+.composer-chip:active {
   transform: scale(0.97);
 }
 
 @media (pointer: coarse) {
-  .model-chip::after {
+  .composer-chip::after {
     content: "";
     position: absolute;
     inset: -6px 0;
   }
 }
 
-.model-chip-set {
+.composer-chip-picked {
   border-color: rgba(96, 165, 250, 0.4);
   color: var(--text-primary);
   background: rgba(96, 165, 250, 0.08);
 }
 
-.model-chip-name {
+.composer-chip-bare {
+  justify-content: center;
+  width: var(--h-sm);
+  padding: 0;
+}
+
+.composer-chip-mode {
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+}
+
+.composer-chip-rest {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 16rem;
+  overflow: hidden;
+  opacity: 1;
+  transition:
+    max-width 200ms var(--ease-out),
+    opacity 160ms var(--ease-out);
+}
+
+.composer-chip-name {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.model-chip-effort {
-  color: var(--accent-amber);
+.composer-chip-effort {
   flex-shrink: 0;
+  font-size: 12px;
 }
 
-.model-chip .icon {
-  flex-shrink: 0;
-  color: var(--text-muted);
+/* The folder chip in the row: wide screens only (phones find it in the settings sheet). */
+.composer-folder {
+  display: contents;
+}
+
+@media (max-width: 640px) {
+  .composer-folder {
+    display: none;
+  }
+
+  /* At rest the row folds to +, the mode glyph, the ring and send. */
+  .composer-toolbar-rest .composer-chip {
+    gap: 0;
+    padding: 0 calc((var(--h-sm) - 16px) / 2);
+    border-color: transparent;
+  }
+
+  .composer-toolbar-rest .composer-chip-rest {
+    max-width: 0;
+    opacity: 0;
+  }
+}
+
+@media (max-width: 359px) {
+  .composer-chip-effort {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .composer-chip,
+  .composer-chip-rest {
+    transition: none;
+  }
 }
 
 /* The working folder. A new session's default folder is only named so far: dimmed italic until the first message makes it. */
@@ -4316,6 +4379,110 @@ button:disabled {
   margin: 0;
   font-size: 16px;
   font-weight: 600;
+}
+
+/* A sheet's second page (the model list under the settings sheet): back on the left, no pop-in. */
+.modal-header-back {
+  justify-content: flex-start;
+  gap: 2px;
+  padding-left: 6px;
+}
+
+.modal-header-back .modal-title {
+  flex: 1;
+}
+
+.sheet-page,
+.sheet-page > .modal-sheet {
+  animation: none;
+}
+
+/* The composer chip's sheet: model, reasoning, approvals, folder. */
+.composer-sheet-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.composer-sheet-row,
+.composer-sheet-folder {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+  text-align: left;
+}
+
+@media (hover: hover) {
+  .composer-sheet-row:hover {
+    background: var(--bg-hover);
+  }
+}
+
+.composer-sheet-row-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.composer-sheet-row-title {
+  font-size: 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-sheet-row-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.composer-sheet-row-action {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.composer-sheet-effort {
+  padding: 2px 2px 0;
+  border-bottom: 0;
+}
+
+.composer-sheet-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.composer-sheet-folder > .icon {
+  flex-shrink: 0;
+  color: var(--accent-blue);
+}
+
+.composer-sheet-folder.folder-chip-pending {
+  border-style: dashed;
+}
+
+.composer-sheet-folder.folder-chip-pending .composer-sheet-row-title {
+  font-style: italic;
+  color: var(--text-secondary);
+}
+
+.composer-sheet-folder.folder-chip-pending > .icon,
+.composer-sheet-folder.folder-chip-home > .icon {
+  color: var(--text-muted);
 }
 
 .modal-body {

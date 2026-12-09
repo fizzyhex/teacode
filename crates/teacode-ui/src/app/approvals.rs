@@ -1,7 +1,7 @@
-//! Approval modes on the desktop: the composer's mode chip, the `/approvals`
+//! Approval modes on the desktop: the settings chip's popover, the `/approvals`
 //! sheet (this session's mode, and the defaults: mode and reviewer per agent,
 //! rules, the protected list) and the review marks on tool rows. The PWA's
-//! ApprovalModeChip.tsx / ApprovalsSheet.tsx / Transcript.tsx match it.
+//! ComposerSheet.tsx / ApprovalsSheet.tsx / Transcript.tsx match it.
 
 use std::collections::HashSet;
 
@@ -323,45 +323,6 @@ impl TeaCodeApp {
         }
     }
 
-    /// The composer's mode button: one glyph per mode, shown in every mode
-    /// (icon-only is small enough, and it keeps the setting findable).
-    pub(super) fn render_approval_chip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.is_owner() {
-            return None;
-        }
-        let mode = self.active_approval_mode();
-        let open = self.approvals_ui.popover.is_some();
-        let fg = mode_color(mode);
-        Some(
-            div()
-                .id("approval-mode-chip")
-                .flex_shrink_0()
-                .size(px(scale::CONTROL))
-                .rounded(px(scale::RADIUS))
-                .bg(if open { colors::BG_ACTIVE() } else { colors::BG_SURFACE() })
-                .border_1()
-                .border_color(if open { colors::BORDER_STRONG() } else { colors::BORDER_SUBTLE() })
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(|s| s.bg(colors::BG_HOVER()).border_color(colors::BORDER_STRONG()))
-                .when(!open, |d| d.tooltip(tooltip(format!("Approvals: {}", mode.label()), None)))
-                .on_click(cx.listener(|this, ev: &ClickEvent, _w, cx| {
-                    if this.approvals_ui.popover.is_some() {
-                        this.approvals_ui.popover = None;
-                        cx.notify();
-                    } else {
-                        let pos = ev.position();
-                        this.open_approvals_popover(point(pos.x, pos.y - px(16.)), cx);
-                    }
-                    cx.stop_propagation();
-                }))
-                .child(icon(mode_icon(mode), scale::ICON, fg))
-                .into_any_element(),
-        )
-    }
-
     pub(super) fn open_approvals_popover(&mut self, anchor: Point<Pixels>, cx: &mut Context<Self>) {
         if !self.is_owner() {
             return;
@@ -373,9 +334,11 @@ impl TeaCodeApp {
         self.load_approvals(cx);
     }
 
-    /// The chip's popover: the three modes, the reviewer and "Make default".
+    /// The settings chip's popover: the family-titled head (model, reasoning;
+    /// composer_menu.rs), then the three modes, the reviewer and "Make default".
     pub(super) fn render_approvals_popover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let anchor = self.approvals_ui.popover?;
+        let head = self.render_composer_menu_head(cx);
         let presence = popover_open_presence(self.approvals_ui.popover_at, &self.motion_live);
         let body = match self.approvals_ui.info.as_ref().and_then(|i| i.session.as_ref().map(|s| (i, s))) {
             Some((info, sess)) => self.render_session_modes(info, sess, "approvals-pop", true, cx),
@@ -417,6 +380,10 @@ impl TeaCodeApp {
                                     cx.notify();
                                 }
                             }))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(head)
                             .child(body),
                     ),
             )

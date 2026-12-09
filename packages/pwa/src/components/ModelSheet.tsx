@@ -29,6 +29,8 @@ interface ModelSheetProps {
   /** `multi`: Shift+click adds the model as another pill (or takes it off); the sheet stays. */
   onPick: (model: ModelInfo, reasoning: ReasoningLevel | undefined, close: boolean, multi?: boolean) => void;
   onClose: () => void;
+  /** Opened from the composer's settings sheet: a back arrow returns there (and the sheet doesn't pop in again). */
+  onBack?: () => void;
 }
 
 function modelSubtitle(m: ModelInfo, inAgent = false): string {
@@ -41,8 +43,8 @@ function modelSubtitle(m: ModelInfo, inAgent = false): string {
 }
 
 /** Pick the model and reasoning effort for the next message, grouped by device (or provider). */
-export function ModelSheet({ current, currentReasoning, pilled = [], onPick, onClose }: ModelSheetProps) {
-  useEscape(true, onClose);
+export function ModelSheet({ current, currentReasoning, pilled = [], onPick, onClose, onBack }: ModelSheetProps) {
+  useEscape(true, onBack ?? onClose);
   const listRef = useRef<HTMLDivElement | null>(null);
   const lastPointer = useRef<string | undefined>(undefined);
   useLayoutEffect(() => {
@@ -149,9 +151,14 @@ export function ModelSheet({ current, currentReasoning, pilled = [], onPick, onC
     });
 
   return (
-    <div class="modal-backdrop" onClick={onClose}>
+    <div class={onBack ? "modal-backdrop sheet-page" : "modal-backdrop"} onClick={onClose}>
       <div class="modal-sheet model-sheet" role="dialog" aria-label="Model" onClick={(e) => e.stopPropagation()}>
-        <div class="modal-header">
+        <div class={onBack ? "modal-header modal-header-back" : "modal-header"}>
+          {onBack && (
+            <button type="button" class="icon-btn" onClick={onBack} aria-label="Back">
+              <Icon name="arrow-left" />
+            </button>
+          )}
           <h2 class="modal-title">Model</h2>
           <button type="button" class="icon-btn" onClick={onClose} aria-label="Close">
             <Icon name="x" />
