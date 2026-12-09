@@ -16,6 +16,7 @@ import {
   ensureTeacodeLicensingAgyAgent,
   ensureTeacodeResearcherAgyAgent,
 } from "./agy-acp.ts";
+import { isTestRun } from "../vendor-guard.ts";
 import { buildSyntheticLicensingModels } from "./licensing.ts";
 import { PermissionBroker } from "./native/permissions.ts";
 import { OpenAICompatDiscovery } from "./openai-compat.ts";
@@ -115,7 +116,9 @@ export class ModelRegistry {
       this.agyLicensingClient,
     );
     this.customAdapters = opts.customAdapters ?? new Map();
-    this.enableAgyProbe = opts.enableAgyProbe ?? true;
+    // Under tests a registry built without options probes nothing (no agy, no vendor
+    // CLIs, no local servers): a test that wants a vendor agent passes `providers`.
+    this.enableAgyProbe = opts.enableAgyProbe ?? !isTestRun();
     this.openAICompat =
       opts.openAICompat !== undefined
         ? opts.openAICompat
@@ -279,7 +282,7 @@ export class ModelRegistry {
     }
 
     // 2. Native Gemini detection via official `agy acp`
-    if (this.enableAgyProbe && Bun.which("agy")) {
+    if (this.enableAgyProbe && process.env.TEACODE_DISABLE_NATIVE_PROVIDERS !== "1" && Bun.which("agy")) {
       try {
         const { models } = await this.agyClient.probeModels();
         if (models.length > 0) {

@@ -1,4 +1,5 @@
 import { spawn, type Subprocess } from "bun";
+import { assertVendorSpawnAllowed, trackChild } from "../../vendor-guard.ts";
 
 export interface JsonlProcessOptions {
   argv: string[];
@@ -30,6 +31,7 @@ export class JsonlProcess {
     for (const [k, v] of Object.entries({ ...process.env, ...opts.env })) {
       if (v !== undefined) env[k] = v;
     }
+    assertVendorSpawnAllowed(opts.argv);
     this.proc = spawn(opts.argv, {
       cwd: opts.cwd,
       env,
@@ -39,6 +41,7 @@ export class JsonlProcess {
       windowsHide: true,
     });
     const proc = this.proc;
+    trackChild(proc);
     const stdoutDone = this.readStdout(proc);
     void this.readStderr(proc);
     this.exited = (async () => {
