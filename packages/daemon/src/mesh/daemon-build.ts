@@ -32,6 +32,13 @@ export function hostDaemonTarget(): DaemonTarget {
   return t;
 }
 
+/** `0.0.1` → `0.0.1.0`: the four numbers a Windows version resource holds. */
+export function windowsVersion(version: string): string {
+  const nums = version.split(/[^0-9]+/).filter(Boolean).slice(0, 4);
+  while (nums.length < 4) nums.push("0");
+  return nums.join(".");
+}
+
 /** The repository root, when running from source. */
 function repoRoot(): string {
   return resolve(import.meta.dir, "..", "..", "..", "..");
@@ -80,7 +87,16 @@ export async function buildDaemonBinary(opts: BuildOptions): Promise<BuildResult
   if (opts.target.startsWith("bun-windows")) {
     // Started at logon by Task Scheduler: no console window for the user to close. Helper
     // subcommands still read and write their pipes, and every child is spawned windowsHide.
-    args.push("--windows-hide-console", `--windows-title=teacode daemon`,`--windows-version=${DAEMON_VERSION.replace(/[^0-9.]/g, "")}.0`);
+    // The version resource matches teacode-ui's (crates/teacode-ui/build.rs): code signing
+    // wants the same product name and version on every signed binary.
+    args.push(
+      "--windows-hide-console",
+      "--windows-title=teacode",
+      "--windows-description=teacode daemon",
+      "--windows-publisher=fizzyhex",
+      "--windows-copyright=Copyright (c) 2026 fizzyhex",
+      `--windows-version=${windowsVersion(DAEMON_VERSION)}`,
+    );
   }
   args.push(join(root, "packages", "daemon", "src", "index.ts"));
   log(`[build-daemon] bun build --compile --target=${opts.target}`);

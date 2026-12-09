@@ -69,11 +69,47 @@ jobs:
       - name: Rust tests
         run: cargo test -p teacode-ui --locked
 
-      - name: Build the release
-        run: bun run release --out dist/release
+      # Built in stages so a code signer can step in between them:
+      # binaries -> sign our exes -> package -> sign the setup -> checksums.
+      # Signing is off. The two "Sign" steps run only when the repository variable
+      # SIGNING is "true", and fail until a signer is filled in. Sign only our own files:
+      # dist/release/stage/bin/ holds just teacode-ui.exe and teacode-daemon.exe.
+      # For example, with a cloud-HSM certificate (Azure Artifact Signing, Certum and
+      # SSL.com eSigner all work through signtool):
+      #
+      #   shell: pwsh
+      #   run: |
+      #     $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Select-Object -Last 1
+      #     & $signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 <your signer's options> (Get-ChildItem dist/release/stage/bin/*.exe)
+      #
+      # SignPath instead uploads the files (actions/upload-artifact), submits them with
+      # signpath/github-action-submit-signing-request and downloads the signed copies
+      # back over the same paths.
+      - name: Build our binaries
+        run: bun run release --stage binaries --out dist/release
+
+      - name: Sign our binaries
+        if: vars.SIGNING == 'true'
+        shell: bash
+        run: |
+          echo "::error::SIGNING is on but no signer is set up: sign dist/release/stage/bin/*.exe in this step."
+          exit 1
+
+      - name: Package the setup, zip and install.ps1
+        run: bun run release --stage package --out dist/release
+
+      - name: Sign the setup
+        if: vars.SIGNING == 'true'
+        shell: bash
+        run: |
+          echo "::error::SIGNING is on but no signer is set up: sign dist/release/teacode-setup-*-x64.exe in this step."
+          exit 1
+
+      - name: Checksums (after any signing)
+        run: bun run release --stage checksums --out dist/release
 
       - name: Smoke the compiled daemon
-        run: bun run smoke:daemon --binary dist/release/stage/daemon/teacode-daemon.exe
+        run: bun run smoke:daemon --binary dist/release/stage/bin/teacode-daemon.exe
 
       - name: Smoke the installer (sandboxed install and uninstall)
         shell: bash
@@ -92,20 +128,31 @@ jobs:
       - name: Release notes header
         if: env.TAG != ''
         shell: bash
+        env:
+          SIGNED: ${{ vars.SIGNING == 'true' }}
         run: |
           v="${TAG#v}"
+          smartscreen=""
+          if [ "$SIGNED" != "true" ]; then
+            smartscreen=" Releases aren't code-signed, so Windows may say *\"Windows protected your PC\"* for a setup downloaded in a browser: choose **More info**, then **Run anyway**."
+          fi
           cat > dist/release/NOTES.md <<EOF
           ## Install
 
-          **[Download teacode-setup-$v-x64.exe](https://github.com/${GITHUB_REPOSITORY}/releases/download/$TAG/teacode-setup-$v-x64.exe)**, open it and choose **Install**. It installs for you only (no admin) and adds teacode to Start.
-
-          Or in PowerShell:
+          On Windows 10/11 (x64), in PowerShell:
 
           \`\`\`powershell
           irm https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/install.ps1 | iex
           \`\`\`
 
-          teacode isn't code-signed yet, so Windows may say *"Windows protected your PC"* for the downloaded setup: choose **More info**, then **Run anyway**. Check the download against \`SHA256SUMS.txt\` if you like. Upgrading keeps your sessions, settings and linked devices. Portable: unzip \`teacode-$v-windows-x64.zip\` anywhere and run \`teacode-ui.exe\`.
+          It downloads the setup, checks it against \`SHA256SUMS.txt\` and opens teacode's installer. It installs for you only (no admin), adds teacode to Start, and keeps your sessions, settings and linked devices when it updates. For this version in particular, run \`\$env:TEACODE_VERSION = '$v'\` first.
+
+          Or download:
+
+          - **[teacode-setup-$v-x64.exe](https://github.com/${GITHUB_REPOSITORY}/releases/download/$TAG/teacode-setup-$v-x64.exe)**: open it and choose **Install**.$smartscreen
+          - **teacode-$v-windows-x64.zip**: portable; unzip anywhere and run \`teacode-ui.exe\`.
+
+          **Privacy:** teacode collects no data and sends nothing to its authors; it only checks GitHub for updates and talks to the services you set up. See [PRIVACY.md](https://github.com/fizzyhex/teacode/blob/main/PRIVACY.md).
 
           EOF
           sed -i 's/^          //' dist/release/NOTES.md

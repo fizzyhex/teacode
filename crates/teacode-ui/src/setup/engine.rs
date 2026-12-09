@@ -317,7 +317,9 @@ pub fn install(layout: &Layout, setup: &Path, footer: &Footer, opts: &InstallOpt
         src.seek(SeekFrom::Start(0))?;
         let mut out = std::io::BufWriter::new(std::fs::File::create(dir.join("teacode-ui.exe.new"))?);
         std::io::copy(&mut src.take(footer.app_len), &mut out)?;
-        out.flush()
+        out.flush()?;
+        drop(out);
+        payload::clear_dangling_signature(&dir.join("teacode-ui.exe.new")).map(|_| ())
     })()
     .map_err(|e| format!("Couldn't write teacode-ui.exe: {e}"))?;
     tops.push("teacode-ui.exe".into());

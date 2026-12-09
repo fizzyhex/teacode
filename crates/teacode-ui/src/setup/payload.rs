@@ -14,8 +14,11 @@
 //! Installing copies the first `app_len` bytes as teacode-ui.exe, so the app
 //! and its installer are one build.
 //!
-//! An Authenticode signature, if the file ever gets one, sits after all this:
-//! `data_end` stops before it.
+//! An Authenticode signature, if the setup is signed, sits after all this (after
+//! up to 7 bytes of padding): `data_end` and `read_footer` look past it, and the
+//! installed copy gets the setup's signature entry cleared
+//! (`clear_dangling_signature`). `scripts/release.ts` strips a signed
+//! teacode-ui.exe's own signature before using it as the setup's first part.
 
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
@@ -64,17 +67,17 @@ impl Footer {
     }
 }
 
-/// Where the file's own data ends: before a trailing Authenticode signature
-/// (the PE security directory), else the file's length.
-pub fn data_end(file: &mut (impl Read + Seek)) -> io::Result<u64> {
-    let len = file.seek(SeekFrom::End(0))?;
+/// The PE security directory (where an Authenticode signature is recorded): the
+/// directory entry's file offset and the signature's (offset, size) as recorded,
+/// (0, 0) when unsigned. None when `file` isn't a PE image.
+pub fn security_dir(file: &mut (impl Read + Seek)) -> io::Result<Option<(u64, u64, u64)>> {
     let read_at = |file: &mut dyn ReadSeek, at: u64, buf: &mut [u8]| -> io::Result<()> {
         file.seek(SeekFrom::Start(at))?;
         file.read_exact(buf)
     };
     let mut b4 = [0u8; 4];
     let mut b2 = [0u8; 2];
-    let pe = (|| -> io::Result<Option<u64>> {
+    let found = (|| -> io::Result<Option<(u64, u64, u64)>> {
         read_at(file, 0, &mut b2)?;
         if &b2 != b"MZ" {
             return Ok(None);
@@ -97,10 +100,36 @@ pub fn data_end(file: &mut (impl Read + Seek)) -> io::Result<u64> {
         read_at(file, dirs + 4 * 8, &mut entry)?;
         let at = u32::from_le_bytes(entry[0..4].try_into().unwrap()) as u64;
         let size = u32::from_le_bytes(entry[4..8].try_into().unwrap()) as u64;
-        Ok((at > 0 && size > 0 && at + size == len).then_some(at))
-    })()
-    .unwrap_or(None);
-    Ok(pe.unwrap_or(len))
+        Ok(Some((dirs + 4 * 8, at, size)))
+    })();
+    Ok(found.unwrap_or(None))
+}
+
+/// Where the file's own data ends: before a trailing Authenticode signature
+/// (the PE security directory), else the file's length.
+pub fn data_end(file: &mut (impl Read + Seek)) -> io::Result<u64> {
+    let len = file.seek(SeekFrom::End(0))?;
+    Ok(match security_dir(file)? {
+        Some((_, at, size)) if at > 0 && size > 0 && at + size == len => at,
+        _ => len,
+    })
+}
+
+/// The installed teacode-ui.exe is the setup's first `app_len` bytes. When the setup
+/// was signed, its header records a signature past those bytes: clear that entry so
+/// the copy is a plain unsigned image rather than one with a broken signature.
+pub fn clear_dangling_signature(exe: &Path) -> io::Result<bool> {
+    let mut file = std::fs::OpenOptions::new().read(true).write(true).open(exe)?;
+    let len = file.seek(SeekFrom::End(0))?;
+    match security_dir(&mut file)? {
+        Some((entry_at, at, size)) if (at, size) != (0, 0) && at + size > len => {
+            use std::io::Write;
+            file.seek(SeekFrom::Start(entry_at))?;
+            file.write_all(&[0u8; 8])?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
 }
 
 trait ReadSeek: Read + Seek {}
@@ -109,17 +138,27 @@ impl<T: Read + Seek> ReadSeek for T {}
 /// The footer of the setup at `path`, when it carries a payload.
 pub fn read_footer(path: &Path) -> io::Result<Option<Footer>> {
     let mut file = File::open(path)?;
-    let end = data_end(&mut file)?;
-    if end < FOOTER_LEN {
-        return Ok(None);
+    let signed_end = data_end(&mut file)?;
+    // A signer pads the file to 8 bytes before the signature: look past up to 7 zeros.
+    for pad in 0..8u64 {
+        let Some(end) = signed_end.checked_sub(pad) else { break };
+        if end < FOOTER_LEN {
+            break;
+        }
+        file.seek(SeekFrom::Start(end - FOOTER_LEN))?;
+        let mut raw = [0u8; FOOTER_LEN as usize + 7];
+        let raw = &mut raw[..FOOTER_LEN as usize + pad as usize];
+        file.read_exact(raw)?;
+        let (raw, padding) = raw.split_at(FOOTER_LEN as usize);
+        if padding.iter().any(|&b| b != 0) {
+            break;
+        }
+        let Some(footer) = Footer::decode(raw) else { continue };
+        let consistent = footer.app_len >= 1024
+            && footer.app_len.checked_add(footer.payload_len).and_then(|n| n.checked_add(FOOTER_LEN)) == Some(end);
+        return Ok(consistent.then_some(footer));
     }
-    file.seek(SeekFrom::Start(end - FOOTER_LEN))?;
-    let mut raw = [0u8; FOOTER_LEN as usize];
-    file.read_exact(&mut raw)?;
-    let Some(footer) = Footer::decode(&raw) else { return Ok(None) };
-    let consistent = footer.app_len >= 1024
-        && footer.app_len.checked_add(footer.payload_len).and_then(|n| n.checked_add(FOOTER_LEN)) == Some(end);
-    Ok(consistent.then_some(footer))
+    Ok(None)
 }
 
 /// A relative, `/`-separated path with no `..`, root, drive or empty parts.
@@ -314,5 +353,68 @@ mod tests {
         // Unsigned: the whole file.
         pe[sec..sec + 8].fill(0);
         assert_eq!(data_end(&mut std::io::Cursor::new(&pe)).unwrap(), 512);
+    }
+
+    /// A 4 KiB PE32+ image (unsigned) and the offset of its security directory entry.
+    fn tiny_pe() -> (Vec<u8>, usize) {
+        let mut pe = vec![0u8; 4096];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&64u32.to_le_bytes());
+        pe[64..68].copy_from_slice(b"PE\0\0");
+        let optional = 64 + 24;
+        pe[optional..optional + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        (pe, optional + 112 + 32)
+    }
+
+    /// What a signer does: pad to 8 bytes, append the signature, record it in the header.
+    fn sign(file: &mut Vec<u8>, sec: usize) {
+        while file.len() % 8 != 0 {
+            file.push(0);
+        }
+        let at = file.len() as u32;
+        file.extend_from_slice(&[0xAB; 40]);
+        file[sec..sec + 4].copy_from_slice(&at.to_le_bytes());
+        file[sec + 4..sec + 8].copy_from_slice(&40u32.to_le_bytes());
+    }
+
+    #[test]
+    fn a_signed_setup_still_finds_its_payload_and_installs_a_clean_copy() {
+        let dir = scratch("signed");
+        let (app, sec) = tiny_pe();
+        let mut setup = build_setup(&app, &[("teacode-daemon.exe", b"daemon"), ("pwa/index.html", b"<html>")]);
+        if setup.len() % 8 == 0 {
+            // Make the signer pad: the case that moves the footer off the data's end.
+            setup = build_setup(&app, &[("teacode-daemon.exe", b"daemon!"), ("pwa/index.html", b"<html>")]);
+        }
+        assert_ne!(setup.len() % 8, 0);
+        sign(&mut setup, sec);
+        let path = dir.join("setup.exe");
+        std::fs::write(&path, &setup).unwrap();
+        let footer = read_footer(&path).unwrap().expect("footer past the padding");
+        assert_eq!(footer.app_len, 4096);
+        assert_eq!(footer.files, 2);
+        let n = unpack(&path, &footer, |_, _, r| io::copy(r, &mut io::sink()).map(|_| ())).unwrap();
+        assert_eq!(n, 2);
+
+        // The installed copy: the first app_len bytes, whose header still points at the
+        // setup's signature.
+        let exe = dir.join("teacode-ui.exe");
+        std::fs::write(&exe, &setup[..4096]).unwrap();
+        assert!(clear_dangling_signature(&exe).unwrap());
+        assert_eq!(std::fs::read(&exe).unwrap(), app);
+        assert!(!clear_dangling_signature(&exe).unwrap(), "already clean");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn padding_that_isnt_zero_is_not_a_footer() {
+        let dir = scratch("junk");
+        let (app, _) = tiny_pe();
+        let mut setup = build_setup(&app, &[("a", b"1")]);
+        setup.push(7);
+        let path = dir.join("setup.exe");
+        std::fs::write(&path, &setup).unwrap();
+        assert_eq!(read_footer(&path).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
