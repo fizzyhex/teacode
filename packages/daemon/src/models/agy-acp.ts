@@ -1,4 +1,5 @@
 import { spawn, type Subprocess } from "bun";
+import { assertVendorSpawnAllowed, trackChild } from "../vendor-guard.ts";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -361,17 +362,19 @@ export class AgyAcpClient {
 
   async start(): Promise<void> {
     if (this.proc) return;
+    const argv = [
+      this.agyBinary,
+      "acp",
+      "--agent",
+      this.agentName,
+      "--include-default-customizations=false",
+      "--dangerously-skip-permissions",
+      "--process-per-session",
+    ];
+    assertVendorSpawnAllowed(argv);
     this.ensureAgentFn();
     this.proc = spawn(
-      [
-        this.agyBinary,
-        "acp",
-        "--agent",
-        this.agentName,
-        "--include-default-customizations=false",
-        "--dangerously-skip-permissions",
-        "--process-per-session",
-      ],
+      argv,
       {
         stdin: "pipe",
         stdout: "pipe",
@@ -380,6 +383,7 @@ export class AgyAcpClient {
       },
     );
 
+    trackChild(this.proc);
     this.startReadLoop();
 
     if (!this.initialized) {

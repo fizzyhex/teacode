@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ProviderInstallPhase } from "@teacode/protocol";
 import type { InstallSpec, ProviderSpec } from "./catalog.ts";
+import { assertInstallAllowed } from "../vendor-guard.ts";
 import { readVersion, refreshSystemPath, whichBinary } from "./platform.ts";
 
 /**
@@ -382,11 +383,12 @@ export function scriptDisplay(install: Extract<InstallSpec, { kind: "script" }>)
   return IS_WINDOWS ? `irm ${install.windows} | iex` : (install.posix ?? "");
 }
 
-export function runInstall(
+export async function runInstall(
   spec: ProviderSpec,
   install: InstallSpec,
   signal: AbortSignal,
   report: InstallReporter,
 ): Promise<InstallOutcome> {
+  assertInstallAllowed(spec.id);
   return install.kind === "npm" ? installNpmGlobal(spec, install, signal, report) : installScript(spec, install, signal, report);
 }

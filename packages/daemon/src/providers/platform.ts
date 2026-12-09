@@ -1,6 +1,7 @@
 import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
+import { assertVendorSpawnAllowed } from "../vendor-guard.ts";
 
 const IS_WINDOWS = process.platform === "win32";
 const WINDOWS_EXTS = [".exe", ".cmd", ".bat", ".ps1", ""];
@@ -117,6 +118,7 @@ export function compareVersions(a: string, b: string): number {
 /** Runs `<binary> [...args] --version` with a timeout and returns the parsed version. */
 export async function readVersion(binaryPath: string, preArgs: string[] = [], timeoutMs = 15_000): Promise<string | undefined> {
   try {
+    assertVendorSpawnAllowed([binaryPath, ...preArgs]);
     const proc = Bun.spawn([binaryPath, ...preArgs, "--version"], {
       stdout: "pipe",
       stderr: "pipe",
