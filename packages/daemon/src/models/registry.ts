@@ -21,7 +21,7 @@ import { PermissionBroker } from "./native/permissions.ts";
 import { OpenAICompatDiscovery } from "./openai-compat.ts";
 import { PiAiProviderAdapter } from "./pi-provider.ts";
 import { buildSyntheticResearcherModels } from "./researcher.ts";
-import type { ModelProviderAdapter, SteerRequest, StreamChunk, StreamRequest } from "./types.ts";
+import type { ModelProviderAdapter, SteerRequest, StreamChunk, StreamRequest, ThinkingReplay } from "./types.ts";
 
 export interface ModelRegistryOptions {
   enableAgyProbe?: boolean;
@@ -604,12 +604,12 @@ export class ModelRegistry {
   }
 
   /**
-   * Whether a request to `model` carries earlier replies' thinking. Only
+   * Which earlier replies' thinking a request to `model` carries. Only
    * teacode's own pi-ai loop can tell (it depends on the API, see
    * `replaysThinking`); for every other transport assume it does, so the
    * context is never counted short.
    */
-  resendsThinking(model: ModelInfo): boolean {
+  resendsThinking(model: ModelInfo): ThinkingReplay {
     const custom = this.customAdapters.get(model.provider) ?? this.customAdapters.get("*");
     if (custom || model.transport !== "pi-ai") return true;
     return this.piAdapter.resendsThinking(model);

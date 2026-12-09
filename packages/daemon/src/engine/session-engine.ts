@@ -61,12 +61,14 @@ import {
 } from "../models/modalities.ts";
 import { isLicensingModelRef, resolveLicensingTarget } from "../models/licensing.ts";
 import { isResearcherModelRef, resolveResearcherTarget } from "../models/researcher.ts";
-import type { ResearchBackendKind, ToolResultMedia } from "../models/types.ts";
+import type { ResearchBackendKind, SignedThinking, ToolResultMedia } from "../models/types.ts";
 import { describePreparedImage, prepareImageForModel } from "../models/image-prep.ts";
 import { buildLicensingToolDefinitions, buildMessagesFromLog, buildToolDefinitions } from "../context/prompt-builder.ts";
 import { MacroRegistry, type MacroDefinition } from "../context/macros.ts";
 import { estimatePromptTokens, isContextOverflowError, promptWasTruncated } from "../context/context-overflow.ts";
 import { cutOffNote, isDegenerateReply, truncatedReplyError } from "./degenerate-reply.ts";
+import { toolOutputLimits } from "../context/tool-output.ts";
+import { storedThinkingBlocks } from "../context/signed-thinking.ts";
 import { SKILL_INDEX_MACRO_ID, SkillRegistry } from "../context/skills.ts";
 import { defaultHubInert, McpHub } from "../mcp/mcp-hub.ts";
 import { teacodeHome } from "../models/native/common.ts";
@@ -3208,6 +3210,8 @@ export class SessionEngine {
 
         let assistantText = "";
         let assistantThinking = "";
+        /** The reply's thinking blocks as the provider signed them (Anthropic, Claude on Bedrock). */
+        let thinkingBlocks: SignedThinking[] | undefined;
         const completedToolCalls: Array<{
           id: string;
           name: string;
@@ -3262,7 +3266,9 @@ export class SessionEngine {
           if (abortController.signal.aborted && !this.interrupting.has(turnKey)) break;
           perfMeter.chunk(chunk);
 
-          if (chunk.type === "thinking_delta") {
+          if (chunk.type === "thinking_blocks") {
+            thinkingBlocks = chunk.blocks;
+          } else if (chunk.type === "thinking_delta") {
             assistantThinking += chunk.delta;
             this.emit({
               type: "thinking.delta",
@@ -3557,6 +3563,7 @@ export class SessionEngine {
             model: `${resolved.model.provider}/${resolved.model.id}`,
             text: assistantText,
             thinking: assistantThinking || undefined,
+            thinkingBlocks: storedThinkingBlocks(thinkingBlocks, assistantThinking),
             toolCalls: completedToolCalls.length > 0 ? completedToolCalls : undefined,
             sectionId: persistedPlainTextSection?.id,
             usage: lastCacheStats,
@@ -3700,6 +3707,7 @@ export class SessionEngine {
               cwd: freshMeta.cwd,
               subagentId: opts.subagentId,
               agentRole: effectiveRole,
+              outputLimits: toolOutputLimits(resolved.model.contextWindow),
             });
             const readMedia = this.pendingToolMedia.get(res.tool.id);
             this.pendingToolMedia.delete(res.tool.id);

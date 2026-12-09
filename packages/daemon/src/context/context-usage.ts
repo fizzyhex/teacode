@@ -1,9 +1,10 @@
 import type { ContextCategoryKey, ContextUsage, ModelInfo } from "@teacode/protocol";
 import type { SessionLogEntry } from "../storage/session-store.ts";
-import type { ToolDefinition } from "../models/types.ts";
+import type { ThinkingReplay, ToolDefinition } from "../models/types.ts";
 import { activeContext, latestBoundaryIndex } from "./active-context.ts";
 import { autoCompactPolicy } from "./auto-compact.ts";
-import { estimateEntryTokens, resentOutputTokens } from "./compaction.ts";
+import { estimateEntryTokens, resentOutputTokens, thinkingResent } from "./compaction.ts";
+import { estimateTextTokens } from "./tool-output.ts";
 
 /** What one image costs a vision model, roughly (Anthropic: ~1.6k for a 1092px square). */
 const IMAGE_TOKENS = 1_600;
@@ -28,7 +29,7 @@ export const CONTEXT_LABELS: Record<ContextCategoryKey, string> = {
  * the provider measured plus the part of the reply that goes back to the
  * model (its thinking only when the transport resends it).
  */
-function measuredTokens(e: SessionLogEntry, vendor: boolean, resendsThinking: boolean): { tokens: number; window?: number } | null {
+function measuredTokens(e: SessionLogEntry, vendor: boolean, resendsThinking: ThinkingReplay): { tokens: number; window?: number } | null {
   if (e.type === "compaction") return e.tokensAfter ? { tokens: e.tokensAfter } : null;
   if (e.type !== "assistant") return null;
   if (e.context && e.context.tokens > 0) return e.context;
@@ -70,7 +71,7 @@ export interface ContextSize {
  * The context's size now: the provider's last measurement plus an estimate
  * of what was added since, or the estimate alone when nothing was measured.
  */
-export function currentContextSize(entries: readonly SessionLogEntry[], vendor = false, resendsThinking = true): ContextSize {
+export function currentContextSize(entries: readonly SessionLogEntry[], vendor = false, resendsThinking: ThinkingReplay = true): ContextSize {
   const active = contextEntries(entries, vendor);
   // Replies kept verbatim through a compaction were measured before it, at the old size.
   const boundary = vendor ? -1 : latestBoundaryIndex(entries);
@@ -83,6 +84,30 @@ export function currentContextSize(entries: readonly SessionLogEntry[], vendor =
     return { tokens: m.tokens + after, window: m.window, source: "provider" };
   }
   return { tokens: active.reduce((n, e) => n + estimateEntryTokens(e, resendsThinking), 0), source: "estimate" };
+}
+
+/**
+ * How far the provider's last measurement of teacode's own context ran over
+ * the estimate of the same prompt (`fixedTokens`: the system prompt and tool
+ * definitions, then the entries up to that reply): between 1 and 2, and 1
+ * when nothing was measured since the last compaction. Scales the estimate
+ * of what a compaction keeps, so the size it reports is not low for output
+ * that tokenizes denser than characters / 4.
+ */
+export function measuredOverEstimate(entries: readonly SessionLogEntry[], fixedTokens: number, resendsThinking: ThinkingReplay = true): number {
+  const active = contextEntries(entries, false);
+  const boundary = latestBoundaryIndex(entries);
+  const stale = new Set(boundary >= 0 ? entries.slice(0, boundary).map((e) => e.id) : []);
+  for (let i = active.length - 1; i >= 0; i--) {
+    if (stale.has(active[i]!.id)) break;
+    // A provider's measurement, not a compaction's own estimate.
+    if (active[i]!.type !== "assistant") continue;
+    const m = measuredTokens(active[i]!, false, resendsThinking);
+    if (!m) continue;
+    const estimate = fixedTokens + active.slice(0, i + 1).reduce((n, e) => n + estimateEntryTokens(e, resendsThinking), 0);
+    return estimate > 0 ? Math.min(2, Math.max(1, m.tokens / estimate)) : 1;
+  }
+  return 1;
 }
 
 /** `tc read src/a.ts` → "tc read"; `rg foo` → "rg"; other tools by name. */
@@ -105,8 +130,8 @@ export interface ContextUsageInput {
   tools?: ToolDefinition[];
   /** The model is served by a `/v1` endpoint teacode sizes replies for: it compacts by OpenCode's reserve rule. */
   openCodeReserve?: boolean;
-  /** Earlier replies' thinking goes back to the model (default true); when not, it fills no context. */
-  resendsThinking?: boolean;
+  /** Which earlier thinking goes back to the model (default all); the rest fills no context. */
+  resendsThinking?: ThinkingReplay;
 }
 
 /** What teacode sends as-is each turn: measured, never stretched to fit the provider's total. */
@@ -161,10 +186,10 @@ export function computeContextUsage(input: ContextUsageInput): ContextUsage {
         break;
       case "assistant":
         add("assistant", tok(e.text.length + (e.toolCalls ? JSON.stringify(e.toolCalls).length : 0)));
-        if (resendsThinking) add("thinking", tok(e.thinking?.length ?? 0));
+        if (thinkingResent(e, resendsThinking)) add("thinking", tok(e.thinking?.length ?? 0));
         break;
       case "tool_result":
-        addTool(toolKey(e.toolName, callArgs.get(e.toolCallId)?.command), tok(e.content.length));
+        addTool(toolKey(e.toolName, callArgs.get(e.toolCallId)?.command), estimateTextTokens(e.content));
         add("attachments", (e.media ?? []).filter((m) => m.kind === "image").length * IMAGE_TOKENS);
         break;
       case "tool_state":

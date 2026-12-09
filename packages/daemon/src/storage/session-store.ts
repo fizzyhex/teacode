@@ -14,6 +14,7 @@ import type {
   Mention,
   ReasoningLevel,
   SectionAuthor,
+  SignedThinking,
   SessionDetail,
   SessionSummary,
   SubagentDetail,
@@ -88,6 +89,13 @@ export type SessionLogEntry =
       model: string;
       text: string;
       thinking?: string;
+      /**
+       * The provider's signed thinking blocks (Anthropic, Claude on Bedrock),
+       * resent unchanged; a block without `thinking` stands for all of `thinking`.
+       * Absent from older logs and for providers that don't sign: such
+       * thinking never goes back to a model that checks signatures.
+       */
+      thinkingBlocks?: SignedThinking[];
       toolCalls?: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
       /** The section `text` was written to. Absent from older logs (see step-replies.ts). */
       sectionId?: string;
@@ -131,6 +139,8 @@ export type SessionLogEntry =
       tokensBefore?: number;
       tokensAfter?: number;
       instructions?: string;
+      /** Kept tool results the model gets shortened to these limits, by entry id (see `CompactionPlan.trimmed`). */
+      trimmed?: Record<string, { maxChars: number; maxLines: number }>;
     }
   | {
       id: string;

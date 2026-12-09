@@ -5,9 +5,19 @@ import type {
   ModelInfo,
   ReasoningLevel,
   ServerTimings,
+  SignedThinking,
   UsageLimit,
   WireStreamChunk,
 } from "@teacode/protocol";
+
+export type { SignedThinking };
+
+/**
+ * Which earlier thinking a request carries back to the model: all of it,
+ * none, or only blocks with a provider signature ("signed": Anthropic and
+ * Claude on Bedrock, which verify signatures; unsigned thinking is dropped).
+ */
+export type ThinkingReplay = boolean | "signed";
 
 export interface ToolResultMedia {
   kind: MediaKind;
@@ -55,6 +65,10 @@ export type CanonicalMessage =
       role: "assistant";
       content: string;
       thinking?: string;
+      /** `thinking` as signed blocks, when the provider signed it (see `SignedThinking`). */
+      thinkingBlocks?: SignedThinking[];
+      /** The model that wrote this reply (`provider/id`): signed thinking goes back only to its provider. */
+      model?: string;
       toolCalls?: Array<{ id: string; name: string; arguments: Record<string, unknown> }>;
       /**
        * What the provider reported for the call that produced this reply (its
@@ -75,6 +89,8 @@ export type CanonicalMessage =
 
 export type StreamChunk =
   | { type: "thinking_delta"; delta: string }
+  /** At the end of a reply: its thinking blocks with their signatures (Anthropic, Claude on Bedrock). */
+  | { type: "thinking_blocks"; blocks: SignedThinking[] }
   | { type: "text_delta"; delta: string }
   | { type: "tool_call_start"; id: string; name: string }
   | { type: "tool_call_delta"; id: string; name: string; partialArgs: string }

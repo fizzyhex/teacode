@@ -25,7 +25,30 @@ import { inferModelModalities } from "./modalities.ts";
 import { OLLAMA_CHAT_API } from "./ollama-chat.ts";
 import { fitReply, type ReplyFit } from "./reply-sizing.ts";
 import { parseServerTimings } from "./server-timings.ts";
-import type { CanonicalMessage, MeasuredUsage, ModelProviderAdapter, StreamChunk, StreamRequest } from "./types.ts";
+import type {
+  CanonicalMessage,
+  MeasuredUsage,
+  ModelProviderAdapter,
+  SignedThinking,
+  StreamChunk,
+  StreamRequest,
+  ThinkingReplay,
+} from "./types.ts";
+
+type ThinkingContent = Extract<AssistantMessage["content"][number], { type: "thinking" }>;
+
+/**
+ * A finished reply's thinking blocks, when the provider signed them (or sent
+ * redacted_thinking): all of them, in order, so they can go back unchanged.
+ * None when no block has a signature (other providers, an empty signature).
+ */
+export function signedThinkingOf(content: AssistantMessage["content"]): SignedThinking[] {
+  const blocks = content.filter((b): b is ThinkingContent => b.type === "thinking");
+  if (!blocks.some((b) => b.redacted || (b.thinkingSignature && b.thinkingSignature.trim().length > 0))) return [];
+  return blocks.map((b) =>
+    b.redacted ? { signature: b.thinkingSignature ?? "", redacted: true } : { thinking: b.thinking, signature: b.thinkingSignature ?? "" },
+  );
+}
 
 
 function inferAgentAlias(provider: string, modelId: string): string {
@@ -47,20 +70,27 @@ function toPiThinkingLevel(level: ReasoningLevel): ThinkingLevel | undefined {
 }
 
 /**
- * Whether pi-ai sends an earlier reply's thinking back to `model`. teacode
- * keeps thinking as plain text, with no signature or encrypted reasoning, and
- * each API treats that differently (pi-ai 1.8, api/*.js `convertMessages`):
- *  - Anthropic Messages and Bedrock: sent back as a text block (Bedrock:
- *    unless `supportsReasoningReplay` is off);
- *  - OpenAI Responses (and Azure, Codex): dropped, a reasoning item needs its
+ * Which earlier thinking pi-ai sends back to `model` (pi-ai 1.8, api/*.js
+ * `convertMessages`), as teacode hands it over (`toPiMessages`):
+ *  - Anthropic Messages, and Claude on Bedrock: only signed blocks ("signed").
+ *    teacode keeps the signature (and redacted_thinking's data) and resends
+ *    them unchanged, as Claude Code does; thinking without one (older logs, a
+ *    stopped stream) is dropped, not sent as text: the API verifies
+ *    signatures, and readable thinking sent as text reads as part of the reply.
+ *    Anthropic-compatible servers marked `allowEmptySignature` take it unsigned.
+ *  - Bedrock with `supportsReasoningReplay` off: none.
+ *  - OpenAI Responses (and Azure, Codex): none, a reasoning item needs its
  *    encrypted payload;
- *  - chat completions (`/v1` servers, OpenRouter, DeepSeek…): dropped, as
- *    there is no reasoning field to replay it in, unless the model is marked
+ *  - chat completions (`/v1` servers, OpenRouter, DeepSeek...): none, as there
+ *    is no reasoning field to replay it in, unless the model is marked
  *    `requiresThinkingAsText`;
- *  - Google, Mistral, Ollama's /api/chat and the rest: sent as thinking.
+ *  - Google, Mistral, Ollama's /api/chat, other Bedrock models and the rest:
+ *    all of it, as thinking.
  */
-export function replaysThinking(model: Pick<Model<Api>, "api" | "compat">): boolean {
-  const compat = model.compat as { requiresThinkingAsText?: boolean; supportsReasoningReplay?: boolean } | undefined;
+export function replaysThinking(model: Pick<Model<Api>, "api" | "compat"> & Partial<Pick<Model<Api>, "id" | "name">>): ThinkingReplay {
+  const compat = model.compat as
+    | { requiresThinkingAsText?: boolean; supportsReasoningReplay?: boolean; allowEmptySignature?: boolean }
+    | undefined;
   switch (model.api) {
     case "openai-responses":
     case "azure-openai-responses":
@@ -68,11 +98,47 @@ export function replaysThinking(model: Pick<Model<Api>, "api" | "compat">): bool
       return false;
     case "openai-completions":
       return compat?.requiresThinkingAsText === true;
+    case "anthropic-messages":
+      return compat?.allowEmptySignature === true ? true : "signed";
     case "bedrock-converse-stream":
-      return compat?.supportsReasoningReplay !== false;
+      if (compat?.supportsReasoningReplay === false) return false;
+      // pi-ai sends a signature (and needs one) only for Anthropic's models there.
+      return /claude|anthropic/i.test(`${model.id ?? ""} ${model.name ?? ""}`) ? "signed" : true;
     default:
       return true;
   }
+}
+
+/** The provider part of a `provider/id` model name. */
+function providerOf(model: string | undefined): string | undefined {
+  if (!model) return undefined;
+  const slash = model.indexOf("/");
+  return slash > 0 ? model.slice(0, slash) : undefined;
+}
+
+/**
+ * The thinking blocks of an earlier reply to send to `model`, per `replay`:
+ * the signed blocks when the reply came from the same provider (the same
+ * account: the API drops a block another of its models can't read, without
+ * error or cost, so a switch between Claude models keeps them, as Anthropic
+ * advises); unsigned thinking only where the API takes it.
+ */
+export function thinkingToSend(
+  msg: Extract<CanonicalMessage, { role: "assistant" }>,
+  model: Pick<Model<Api>, "provider">,
+  replay: ThinkingReplay,
+): AssistantMessage["content"] {
+  if (replay === false) return [];
+  const signed = msg.thinkingBlocks?.length && providerOf(msg.model) === model.provider ? msg.thinkingBlocks : undefined;
+  if (signed) {
+    return signed.map((b) =>
+      b.redacted
+        ? { type: "thinking" as const, thinking: "", thinkingSignature: b.signature, redacted: true }
+        : { type: "thinking" as const, thinking: b.thinking ?? msg.thinking ?? "", thinkingSignature: b.signature },
+    );
+  }
+  if (replay === "signed" || !msg.thinking) return [];
+  return [{ type: "thinking", thinking: msg.thinking }];
 }
 
 function piUsage(m: MeasuredUsage | undefined, resendsThinking = true): AssistantMessage["usage"] {
@@ -147,7 +213,7 @@ async function toPiMessages(messages: CanonicalMessage[], model: Model<Api>): Pr
   const out: Message[] = [];
   const now = Date.now();
   const supportsImage = !model.input || model.input.includes("image");
-  const resendsThinking = replaysThinking(model);
+  const replay = replaysThinking(model);
 
   for (const msg of messages) {
     if (msg.role === "user") {
@@ -157,11 +223,9 @@ async function toPiMessages(messages: CanonicalMessage[], model: Model<Api>): Pr
         timestamp: now,
       });
     } else if (msg.role === "assistant") {
-      const content: AssistantMessage["content"] = [];
       // Thinking the API would drop anyway is left out, so pi-ai's prompt estimate leaves it out too.
-      if (msg.thinking && resendsThinking) {
-        content.push({ type: "thinking", thinking: msg.thinking });
-      }
+      const content: AssistantMessage["content"] = thinkingToSend(msg, model, replay);
+      const thinkingResent = content.length > 0;
       if (msg.content) {
         content.push({ type: "text", text: msg.content });
       }
@@ -184,7 +248,7 @@ async function toPiMessages(messages: CanonicalMessage[], model: Model<Api>): Pr
         // What the server reported for this reply, when this model measured it: pi-ai sizes the
         // prompt from the last one (plus an estimate of what followed) instead of characters
         // and a fixed cost per image, which overcounted image-heavy chats past the window.
-        usage: piUsage(msg.usage?.model === `${model.provider}/${model.id}` ? msg.usage : undefined, resendsThinking),
+        usage: piUsage(msg.usage?.model === `${model.provider}/${model.id}` ? msg.usage : undefined, thinkingResent),
         stopReason: msg.toolCalls && msg.toolCalls.length > 0 ? "toolUse" : "stop",
         timestamp: now,
       });
@@ -233,8 +297,8 @@ export class PiAiProviderAdapter implements ModelProviderAdapter {
     this.sizesReplies = predicate;
   }
 
-  /** Whether `model`'s API gets earlier replies' thinking back (`replaysThinking`); true when the model is unknown. */
-  resendsThinking(model: Pick<ModelInfo, "provider" | "id">): boolean {
+  /** Which earlier thinking `model`'s API gets back (`replaysThinking`); all of it when the model is unknown. */
+  resendsThinking(model: Pick<ModelInfo, "provider" | "id">): ThinkingReplay {
     const piModel = this.models.getModel(model.provider, model.id);
     return piModel ? replaysThinking(piModel) : true;
   }
@@ -409,6 +473,8 @@ export class PiAiProviderAdapter implements ModelProviderAdapter {
           arguments: (ev.toolCall.arguments ?? {}) as Record<string, unknown>,
         };
       } else if (ev.type === "done") {
+        const blocks = signedThinkingOf(ev.message.content);
+        if (blocks.length > 0) yield { type: "thinking_blocks", blocks };
         const usage = ev.message.usage;
         const inputTokens = usage.input ?? 0;
         const outputTokens = usage.output ?? 0;
