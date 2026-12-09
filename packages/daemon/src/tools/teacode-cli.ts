@@ -60,13 +60,13 @@ Tools:
   ps
       List your running shells.
   stop <sh-id>...
-      Stop running shells of yours.
+      Stop running shells of yours (use this, not kill, for a stuck or runaway one).
   delegate [--type <default|researcher|licensing>] [--model <id>] [--effort <level>] [--title <title>] [prompt]
       Spawn a subagent in its own tab (use --type researcher for web research, --type licensing for IP/licensing clearance).
   browser <new|page|snapshot|exec|move|input|capture|resize|logs> [args...]
       Open and control interactive Browser tabs.
   tab <list|focus|close> [tab_id]
-      List, focus, or close tabs in the workspace.
+      List, focus, or close tabs in the workspace (shells are not tabs: \`tc stop\`).
   skill <name|list>
       Load a skill's full SKILL.md instructions or list enabled skills.
   mcp <list [server]|describe <tool>|call <tool> [json]>

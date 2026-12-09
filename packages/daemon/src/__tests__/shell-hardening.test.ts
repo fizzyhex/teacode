@@ -6,6 +6,7 @@ import { SessionEngine } from "../engine/session-engine.ts";
 import { ModelRegistry } from "../models/registry.ts";
 import { MCP_BASH_SERVER_PATH } from "../models/native/common.ts";
 import { CLAUDE_MCP_ENV } from "../models/native/claude-code.ts";
+import { shellPidsText } from "../server/agent-api.ts";
 import { DaemonRpcServer } from "../server/rpc-server.ts";
 import { SessionStore } from "../storage/session-store.ts";
 
@@ -78,6 +79,11 @@ describe("shell hardening (daemon)", () => {
     expect(ps.outputForAgent).toContain(server1.tool.id);
     expect(ps.outputForAgent).toContain("background");
     expect(ps.outputForAgent).toContain("$ echo serving; sleep 30");
+    // Its OS process id (and what it started) is listed, with the pointer to `tc stop` rather than killing PIDs.
+    const pids = await engine.shells.shellPids(server1.tool.id);
+    expect(pids.length).toBeGreaterThan(0);
+    expect(ps.outputForAgent).toContain(`pid ${pids[0]}`);
+    expect(ps.outputForAgent).toContain("To end one, run `tc stop <sh-id>`; don't kill or taskkill PIDs");
     expect(ps.outputForAgent).not.toContain(theirs.tool.id);
     expect(ps.outputForAgent).not.toContain(ps.tool.id);
 
@@ -95,6 +101,26 @@ describe("shell hardening (daemon)", () => {
     const log = await store.readLog(sessionId);
     expect(log.some((e) => e.type === "note" && String((e as { note?: string }).note).includes("echo serving"))).toBe(false);
     engine.shells.killProcess(theirs.tool.id);
+  });
+
+  test("tc ps names a shell's root pid and a few of what it started", () => {
+    expect(shellPidsText([])).toBe("");
+    expect(shellPidsText([27220])).toBe("pid 27220");
+    expect(shellPidsText([1, 2, 3])).toBe("pid 1 (+2: 2, 3)");
+    expect(shellPidsText([1, 2, 3, 4, 5, 6, 7, 8])).toBe("pid 1 (+7: 2, 3, 4, 5, 6, …)");
+  });
+
+  test("tc tab close on a shell id points to tc stop and leaves the shell running", async () => {
+    const bg = await run("echo looping; sleep 30", { background: true });
+    expect(bg.backgrounded).toBe(true);
+    const close = await run(`tc tab close ${bg.tool.id}`);
+    expect(close.tool.status).toBe("failed");
+    expect(close.outputForAgent).toContain(`${bg.tool.id} is a shell, not a tab; stop it with \`tc stop ${bg.tool.id}\``);
+    expect(engine.shells.isRunning(bg.tool.id)).toBe(true);
+    const direct = await engine.runTabCommand({ sessionId, action: "focus", tabId: bg.tool.id });
+    expect(direct.isError).toBe(true);
+    expect(direct.output).toContain(`tc stop ${bg.tool.id}`);
+    engine.shells.killProcess(bg.tool.id);
   });
 
   test("a subagent's background shell brings the subagent its finished note", async () => {
