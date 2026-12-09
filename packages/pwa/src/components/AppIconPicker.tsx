@@ -13,8 +13,8 @@ import { daemonSettings } from "../state/store.ts";
 
 const FORMS: Array<{ form: AppIconForm; label: string; tip: string }> = [
   { form: "detailed", label: "Detailed", tip: "Textured, simplified at small sizes" },
-  { form: "simple", label: "Simple", tip: "The flat drawing at every size" },
-  { form: "shape", label: "Shape", tip: "The pin alone, no tile (enamel pins)" },
+  { form: "simple", label: "Simple", tip: "The flat drawing at every size (not oil)" },
+  { form: "shape", label: "Shape", tip: "The art alone, no tile (enamel pins, oil paintings)" },
 ];
 
 /** The forms a group's variants come in: "Detailed and Simple". */
@@ -24,7 +24,7 @@ function groupForms(variants: ReadonlyArray<{ id: AppIconVariant }>): string {
     .join(" and ");
 }
 
-/** Devices -> This device -> App icon: nine variants in three directions, and a form. */
+/** Devices -> This device -> App icon: eleven variants in four directions, and a form. */
 export function AppIconPicker() {
   const icon = currentAppIcon(daemonSettings.value);
   const [open, setOpen] = useState(false);
@@ -32,7 +32,8 @@ export function AppIconPicker() {
   const variant = group?.variants.find((v) => v.id === icon.variant);
   const isDefault = icon.variant === DEFAULT_APP_ICON.variant && icon.form === DEFAULT_APP_ICON.form;
   // The form the grid shows. Picking one applies it at once when the current
-  // variant has it; Shape on a glaze or riso icon only shows the pins to pick from.
+  // variant has it; a form the variant lacks (Shape on riso or glaze, Simple on oil)
+  // only shows the variants that have it to pick from.
   const [viewPicked, setView] = useState<AppIconForm | null>(null);
   const view = viewPicked ?? icon.form;
   const pickForm = (form: AppIconForm) => {
@@ -82,7 +83,7 @@ export function AppIconPicker() {
           </div>
 
           {APP_ICON_GROUPS.map((g) => {
-            // A form some variants lack (Shape: enamel pins only) greys theirs out and says why, once per group.
+            // A form a group lacks (Shape: riso, glaze; Simple: oil) greys it out and says why, once per group.
             const lacks = !g.variants.some((v) => appIconHasForm(v.id, view));
             return (
               <div key={g.direction} class={lacks ? "app-icon-group is-off" : "app-icon-group"}>

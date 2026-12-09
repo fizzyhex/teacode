@@ -4,7 +4,15 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, parse } from "node:path";
 import { pathToFileURL } from "node:url";
-import { APP_ICON_VARIANTS, RpcErrorCodes, appIconHasForm, appIconId, type ModelInfo } from "@teacode/protocol";
+import {
+  APP_ICON_GROUPS,
+  APP_ICON_VARIANTS,
+  RpcErrorCodes,
+  appIconHasForm,
+  appIconId,
+  appIconIsTransparent,
+  type ModelInfo,
+} from "@teacode/protocol";
 import { fileLinkPath, fileRefId } from "@teacode/protocol/file-links";
 import { SessionStore } from "../storage/session-store.ts";
 import { getSessionChatDir, getSessionTmpDir } from "../storage/paths.ts";
@@ -854,6 +862,16 @@ describe("app icon", () => {
       appIcon: unknown;
     };
     expect(shape.appIcon).toEqual({ variant: "riso-teal-pink", form: "detailed" });
+    // The oil paintings come as a shape, but not simple.
+    const oil = (await owner.call("settings.set", { appIcon: { variant: "oil-green-orange", form: "shape" } })) as {
+      appIcon: unknown;
+    };
+    expect(oil.appIcon).toEqual({ variant: "oil-green-orange", form: "shape" });
+    const oilSimple = (await owner.call("settings.set", {
+      appIcon: { variant: "oil-prussian-ochre", form: "simple" },
+    })) as { appIcon: unknown };
+    expect(oilSimple.appIcon).toEqual({ variant: "oil-prussian-ochre", form: "detailed" });
+    await owner.call("settings.set", { appIcon: { variant: "riso-teal-pink", form: "detailed" } });
     await expect(owner.call("settings.set", { appIcon: { variant: "nope", form: "detailed" } })).rejects.toThrow();
     owner.close();
 
@@ -874,19 +892,31 @@ describe("app icon", () => {
     expect(await (await fetch(`${base}/`)).text()).toContain('href="/icons/icon-32.png"');
 
     const owner = await TestClient.connect(url, server.access.getOwnerToken());
-    await owner.call("settings.set", { appIcon: { variant: "enamel-gold", form: "shape" } });
+    await owner.call("settings.set", { appIcon: { variant: "oil-green-orange", form: "shape" } });
     const html = await (await fetch(`${base}/`)).text();
-    expect(html).toContain('rel="icon" href="/icons/app/enamel-gold-shape-32.png"');
-    expect(html).toContain('rel="apple-touch-icon" href="/icons/app/enamel-gold-shape-256.png"');
+    // The tab keeps the transparent art; the iOS touch icon (transparency turns black) stands on its backing.
+    expect(html).toContain('rel="icon" href="/icons/app/oil-green-orange-shape-32.png"');
+    expect(html).toContain('rel="apple-touch-icon" href="/icons/app/oil-green-orange-shape-backed-256.png"');
     const res = await fetch(`${base}/manifest.webmanifest`);
     expect(res.headers.get("cache-control")).toBe("no-store");
     const manifest = (await res.json()) as { icons: Array<{ src: string; purpose: string }> };
-    expect(manifest.icons.map((i) => i.src)).toEqual([
-      "/icons/app/enamel-gold-shape-256.png",
-      "/icons/app/enamel-gold-shape-512.png",
+    // A free-standing shape can't be cropped to a launcher's mask: its own PNGs are
+    // "any" (desktop installs), and its backed PNGs are the maskable ones (Android).
+    expect(manifest.icons.map((i) => [i.src, i.purpose])).toEqual([
+      ["/icons/app/oil-green-orange-shape-256.png", "any"],
+      ["/icons/app/oil-green-orange-shape-512.png", "any"],
+      ["/icons/app/oil-green-orange-shape-backed-256.png", "maskable"],
+      ["/icons/app/oil-green-orange-shape-backed-512.png", "maskable"],
     ]);
-    // A free-standing shape can't be cropped to a launcher's mask.
-    expect(manifest.icons.every((i) => i.purpose === "any")).toBe(true);
+
+    // A tile keeps its own PNGs everywhere, touch icon included.
+    await owner.call("settings.set", { appIcon: { variant: "oil-green-orange", form: "detailed" } });
+    expect(await (await fetch(`${base}/`)).text()).toContain('rel="apple-touch-icon" href="/icons/app/oil-green-orange-256.png"');
+    const tile = (await (await fetch(`${base}/manifest.webmanifest`)).json()) as { icons: Array<{ src: string; purpose: string }> };
+    expect(tile.icons.map((i) => [i.src, i.purpose])).toEqual([
+      ["/icons/app/oil-green-orange-256.png", "any maskable"],
+      ["/icons/app/oil-green-orange-512.png", "any maskable"],
+    ]);
     owner.close();
   });
 
@@ -909,10 +939,22 @@ describe("app icon", () => {
       for (const form of ["detailed", "simple", "shape"] as const) {
         if (!appIconHasForm(variant, form)) continue;
         const id = appIconId({ variant, form });
-        for (const file of [`${id}.ico`, ...[32, 128, 256, 512].map((s) => `${id}-${s}.png`)]) {
+        const files = [`${id}.ico`, ...[32, 128, 256, 512].map((s) => `${id}-${s}.png`)];
+        // A shape's home-screen PNGs, on their backing (appIconHomeScreenUrl).
+        if (appIconIsTransparent(id)) files.push(...[256, 512].map((s) => `${id}-backed-${s}.png`));
+        for (const file of files) {
           expect(existsSync(join(dir, file)), file).toBe(true);
         }
       }
     }
+  });
+
+  test("the picker's groups list every option once, and each group has a form in common", () => {
+    const listed = APP_ICON_GROUPS.flatMap((g) => g.variants.map((v) => v.id));
+    expect([...listed].sort()).toEqual([...APP_ICON_VARIANTS].sort());
+    // Detailed is the form every option has (the fallback for a form it lacks).
+    for (const variant of APP_ICON_VARIANTS) expect(appIconHasForm(variant, "detailed")).toBe(true);
+    const oil = APP_ICON_GROUPS.find((g) => g.direction === "oil");
+    expect(oil?.variants.map((v) => v.id)).toEqual(["oil-green-orange", "oil-prussian-ochre"]);
   });
 });
