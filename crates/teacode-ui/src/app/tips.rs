@@ -166,7 +166,7 @@ impl TeaCodeApp {
                     .gap(px(6.))
                     .text_size(px(12.))
                     .text_color(muted)
-                    .child(pulse_dot(SharedString::from(format!("tip-pulse-{id}")), leaf))
+                    .child(crate::brewing::brewing(format!("tip-brew-{id}"), 14.))
                     .child("Running…"),
             )
         } else if failed {

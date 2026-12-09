@@ -1996,6 +1996,75 @@ button:disabled {
   gap: 8px;
 }
 
+/* The brewing throbber (Brewing.tsx; desktop: brewing.rs): a cup whose tea
+   steeps faint, full, faint while two wisps of steam rise in turn, 2 s a loop.
+   Reduced motion: a still, brewed cup. */
+.brewing {
+  display: inline-block;
+  flex-shrink: 0;
+  color: var(--text-muted);
+  overflow: visible;
+}
+
+.brewing-tea {
+  fill: var(--accent-leaf);
+  opacity: 0.35;
+  animation: brew-steep 2s ease-in-out infinite;
+}
+
+.brewing-steam {
+  stroke: var(--text-muted);
+  opacity: 0;
+  animation: brew-rise 2s linear infinite;
+}
+
+.brewing-steam-late {
+  animation-delay: -1s;
+}
+
+@keyframes brew-steep {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 0.9;
+  }
+}
+
+@keyframes brew-rise {
+  0% {
+    transform: translateY(0);
+    opacity: 0;
+  }
+  25% {
+    opacity: 0.57;
+  }
+  50% {
+    opacity: 0.8;
+  }
+  75% {
+    opacity: 0.57;
+  }
+  100% {
+    transform: translateY(-2.5px);
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .brewing-tea {
+    animation: none;
+    opacity: 0.9;
+  }
+
+  .brewing-steam {
+    animation: none;
+    opacity: 0.76;
+    transform: translateY(-1px);
+  }
+}
+
 /* Tips (`tc tip`, teacode's own): a decision left for the owner, inline in the
    transcript and lighter than a message. No frame, no fill: a small leaf
    sparkle, quiet text, the command in subdued mono (desktop: app/tips.rs). */
@@ -2090,8 +2159,8 @@ button:disabled {
   color: var(--text-muted);
 }
 
-.tip-pulse {
-  background: var(--accent-leaf);
+.tip-brewing {
+  flex-shrink: 0;
 }
 
 .tip-outcome-fail {

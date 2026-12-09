@@ -1,6 +1,7 @@
 import { tipOutcome, tipSource } from "../lib/tips.ts";
 import type { TipInfo } from "../lib/protocol.ts";
 import { acceptTip, dismissTip } from "../state/tips.ts";
+import { Brewing } from "./Brewing.tsx";
 import { Icon } from "./Icon.tsx";
 
 /**
@@ -47,7 +48,7 @@ export function TipNote({ tip }: { tip: TipInfo }) {
 
         {outcome && outcome.tone !== "ok" && (
           <div class={`tip-outcome tip-outcome-${outcome.tone}`} role="status">
-            {outcome.tone === "busy" && <span class="pulse-dot tip-pulse" aria-hidden="true" />}
+            {outcome.tone === "busy" && <Brewing class="tip-brewing" />}
             <span>{outcome.text}</span>
           </div>
         )}

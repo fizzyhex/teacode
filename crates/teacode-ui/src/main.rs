@@ -3,6 +3,7 @@
 
 mod app;
 mod automation;
+mod brewing;
 mod browser;
 mod browser_agent;
 mod browser_blocking;
