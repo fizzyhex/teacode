@@ -10,6 +10,7 @@ import {
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import type { ModelInfo, OpenAICompatEndpoint, ReasoningLevel } from "@teacode/protocol";
 import { OLLAMA_CHAT_API, ollamaChatApi, ollamaRootUrl, type OllamaThinkMap } from "./ollama-chat.ts";
+import { localOutputLimit, maxTokensFor } from "./reply-sizing.ts";
 import {
   OllamaContextTracker,
   type ContextBasis,
@@ -31,6 +32,8 @@ import {
  * run with, vision and the chat template, whose thinking switches are then
  * driven through `chat_template_kwargs`.
  */
+
+export { maxTokensFor };
 
 export type LocalServerKind = "ollama" | "vllm" | "lmstudio" | "llamacpp";
 
@@ -121,7 +124,10 @@ export interface DiscoveredModel {
   id: string;
   name: string;
   contextWindow: number;
+  /** The most one reply may run to (see outputLimitFor). */
   maxTokens: number;
+  /** What the server advertised as its reply limit (`limit.output`), if it did. */
+  outputLimit?: number;
   input: ("text" | "image")[];
   /** Present for a model that thinks (Ollama `thinking` capability): what effort it accepts. */
   reasoning?: LocalReasoning;
@@ -562,11 +568,18 @@ export async function listServerModels(
   const out = await Promise.all(
     rows.map(async (row): Promise<DiscoveredModel | null> => {
       const id = row.id as string;
+      const limit = (row.limit ?? {}) as Record<string, unknown>;
+      const meta = (row.meta ?? {}) as Record<string, unknown>;
       const listedContext =
+        positiveInt(limit.context) ?? // Strata (OpenCode-style `limit`)
         positiveInt(row.max_model_len) ?? // vLLM, Strata
         positiveInt(row.context_length) ?? // OpenRouter-style proxies
         positiveInt(row.max_context_length) ?? // LM Studio
-        positiveInt((row.meta as Record<string, unknown> | undefined)?.n_ctx_train); // llama.cpp
+        positiveInt(meta.n_ctx) ?? // the window it runs with (Strata, llama.cpp-style)
+        positiveInt(meta.n_ctx_train); // llama.cpp (only what it was trained for)
+      // The longest reply the server says it will write (Strata's output_cap, llama-swap).
+      const advertisedOutput =
+        positiveInt(limit.output) ?? positiveInt((meta.llamaswap as Record<string, unknown> | undefined)?.max_output_tokens);
       let contextWindow = listedContext ?? DEFAULT_CONTEXT_WINDOW;
       let input: ("text" | "image")[] = rowTakesImages(row) ? ["text", "image"] : ["text"];
       let reasoning: LocalReasoning | undefined;
@@ -614,7 +627,8 @@ export async function listServerModels(
         id,
         name: displayNameForModelId(id),
         contextWindow,
-        maxTokens: maxTokensFor(contextWindow),
+        maxTokens: outputLimitFor(source.kind, contextWindow, advertisedOutput),
+        ...(advertisedOutput ? { outputLimit: advertisedOutput } : {}),
         input,
         ...(reasoning ? { reasoning } : {}),
         ...(templateThinking ? { templateThinking } : {}),
@@ -627,11 +641,13 @@ export async function listServerModels(
 }
 
 /**
- * Reply budget for a local model: a quarter of its window (the prompt needs the
- * rest), within 1k..16k, and never more than half of a tiny window.
+ * Output limit of a served model. Ollama: a quarter of its window, within
+ * 1k..16k (its server ends the reply where the window does). Every `/v1`
+ * server: what it advertises, else 32k, at most half the window; each request
+ * is then fitted to the room its prompt leaves (pi-provider.ts, reply-sizing.ts).
  */
-export function maxTokensFor(contextWindow: number): number {
-  return Math.min(Math.max(1_024, Math.min(16_384, Math.floor(contextWindow / 4))), Math.floor(contextWindow / 2));
+export function outputLimitFor(kind: OpenAICompatSource["kind"], contextWindow: number, advertised?: number): number {
+  return kind === "ollama" ? maxTokensFor(contextWindow) : localOutputLimit(contextWindow, advertised);
 }
 
 /** Request quirks most OpenAI-compatible servers share. */
@@ -1050,6 +1066,15 @@ export class OpenAICompatDiscovery {
    */
   truncatesSilently(providerId: string): boolean {
     return this.silentTruncation.has(providerId);
+  }
+
+  /**
+   * Whether teacode fits the reply budget of this provider's requests itself
+   * (reply-sizing.ts): every `/v1` server found here, not Ollama's `/api/chat`.
+   */
+  sizesReplies(providerId: string): boolean {
+    const source = this.registered.get(providerId);
+    return Boolean(source && source.kind !== "ollama");
   }
 
   /** teacode's view of a model row from one of these servers: alias, description, prompt cache. */

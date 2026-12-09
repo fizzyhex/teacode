@@ -23,6 +23,7 @@ import { withPlainUserTurn } from "../context/context-overflow.ts";
 import { prepareImageForModel } from "./image-prep.ts";
 import { inferModelModalities } from "./modalities.ts";
 import { OLLAMA_CHAT_API } from "./ollama-chat.ts";
+import { fitReply, type ReplyFit } from "./reply-sizing.ts";
 import type { CanonicalMessage, MeasuredUsage, ModelProviderAdapter, StreamChunk, StreamRequest } from "./types.ts";
 
 
@@ -79,6 +80,35 @@ export function replyBudget(model: Model<Api>, context: Context): { maxTokens: n
   return {
     maxTokens: clampMaxTokensToContext(model, transcript, model.maxTokens),
     promptTokens: estimateContextTokens(transcript).tokens,
+  };
+}
+
+/**
+ * The reply budget teacode itself gives a request to an OpenAI-compatible `/v1`
+ * server (reply-sizing.ts): the window less what the server measured for the
+ * last reply and a padded estimate of what followed, capped at the model's
+ * output limit. `promptTokens` is the prompt as counted (measured + estimated).
+ */
+export function localReplyBudget(model: Model<Api>, context: Context): ReplyFit & { promptTokens: number } {
+  const estimate = estimateContextTokens(normalizeContext(context));
+  const fit = fitReply({
+    window: model.contextWindow,
+    outputLimit: model.maxTokens,
+    measured: estimate.usageTokens,
+    estimated: estimate.trailingTokens,
+  });
+  return { ...fit, promptTokens: estimate.tokens };
+}
+
+/** Put `maxTokens` in the request body pi-ai built, in the field the server takes, after pi-ai's own clamp. */
+function withMaxTokens(model: Model<Api>, maxTokens: number, next?: (payload: unknown) => unknown) {
+  const field =
+    (model.compat as { maxTokensField?: string } | undefined)?.maxTokensField === "max_completion_tokens" ? "max_completion_tokens" : "max_tokens";
+  return (payload: unknown) => {
+    const out = next ? next(payload) : payload;
+    if (!out || typeof out !== "object") return out;
+    const { max_tokens: _a, max_completion_tokens: _b, ...rest } = out as Record<string, unknown>;
+    return { ...rest, [field]: maxTokens };
   };
 }
 
@@ -159,8 +189,15 @@ async function toPiMessages(messages: CanonicalMessage[], model: Model<Api>): Pr
 export class PiAiProviderAdapter implements ModelProviderAdapter {
   readonly models: MutableModels;
 
+  /** Models whose reply budget teacode fits itself instead of pi-ai (the `/v1` servers discovery found). */
+  private sizesReplies: (model: Model<Api>) => boolean = () => false;
+
   constructor(models?: MutableModels) {
     this.models = models ?? createModels();
+  }
+
+  setReplySizing(predicate: (model: Model<Api>) => boolean): void {
+    this.sizesReplies = predicate;
   }
 
   async detectAvailableModels(): Promise<ModelInfo[]> {
@@ -235,15 +272,21 @@ export class PiAiProviderAdapter implements ModelProviderAdapter {
     // Too little room left for a reply: say the prompt is too long (an overflow the engine
     // compacts for and retries) rather than let the model answer into a few tokens.
     // (Not for Ollama's /api/chat, which skips pi-ai's clamp: Ollama ends the reply where the window does.)
-    const budget = piModel.api === OLLAMA_CHAT_API ? null : replyBudget(piModel, context);
-    const floor = minReplyTokens(piModel);
-    if (budget && budget.maxTokens < floor) {
+    // A `/v1` server's budget is fitted here (reply-sizing.ts) and sent past pi-ai's clamp,
+    // whose fixed 4,096-token margin would take half of an 8k window.
+    const local = piModel.api !== OLLAMA_CHAT_API && this.sizesReplies(piModel) ? localReplyBudget(piModel, context) : null;
+    const budget = local
+      ? { maxTokens: local.room, promptTokens: local.promptTokens, floor: local.floor }
+      : piModel.api === OLLAMA_CHAT_API
+        ? null
+        : { ...replyBudget(piModel, context), floor: minReplyTokens(piModel) };
+    if (budget && budget.maxTokens < budget.floor) {
       yield {
         type: "error",
         message:
           `The prompt is too long for ${piModel.name || piModel.id}'s ${piModel.contextWindow.toLocaleString("en-US")}-token window: ` +
           `about ${budget.promptTokens.toLocaleString("en-US")} tokens leave only ${Math.max(0, budget.maxTokens).toLocaleString("en-US")} for the reply ` +
-          `(at least ${floor.toLocaleString("en-US")} needed).`,
+          `(at least ${budget.floor.toLocaleString("en-US")} needed).`,
       };
       return;
     }
@@ -283,11 +326,12 @@ export class PiAiProviderAdapter implements ModelProviderAdapter {
             return { ...obj, tools: existingTools };
           }
         : undefined;
+    const onPayload = local ? withMaxTokens(piModel, local.maxTokens, researchPayload) : researchPayload;
     const eventStream = this.models.streamSimple(piModel, context, {
       reasoning: toPiThinkingLevel(req.reasoning),
       cacheRetention: "long",
       signal: req.signal,
-      ...(researchPayload ? { onPayload: researchPayload } : {}),
+      ...(onPayload ? { onPayload } : {}),
     });
 
     const activeToolCalls = new Map<number, { id: string; name: string }>();

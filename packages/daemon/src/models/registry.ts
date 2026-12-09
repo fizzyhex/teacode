@@ -122,6 +122,9 @@ export class ModelRegistry {
         : this.enableAgyProbe && process.env.TEACODE_DISABLE_LOCAL_MODELS !== "1"
           ? new OpenAICompatDiscovery(this.piAdapter.models)
           : null;
+    // Requests to the `/v1` servers it found are sized by teacode, not pi-ai's 4,096-token margin.
+    const compat = this.openAICompat;
+    if (compat) this.piAdapter.setReplySizing((m) => compat.sizesReplies(m.provider));
     // Ollama chose a model's window (or another one): the row, and so the budget, follows.
     this.openAICompat?.onContextChange((change) => this.applyLearnedContext(change));
     this.permissions = new PermissionBroker();
