@@ -90,6 +90,7 @@ mod asks;
 mod browser_tabs;
 mod command_replies;
 mod commands;
+mod composer_menu;
 mod context_ring;
 mod device_pills;
 mod devices;
@@ -11016,11 +11017,9 @@ impl TeaCodeApp {
         let lit = self.composer_glow_level(!draft.is_empty());
         let draft_colors = find_colors(&draft);
         let mentions = self.extract_mentions_from_input(&canonical_draft);
-        let answering_mention = !self.leading_mentions_from_input(&canonical_draft).is_empty();
         let can_send = !draft.trim().is_empty() || !self.pending_attachments.is_empty();
         let active_cwd = self.active_cwd.clone();
         let pending_cwd = self.pending_cwd.clone();
-        let default_model = self.active_default_model_label();
         let target_model = self.target_model_for_composer(&canonical_draft);
         let setup_card = self.render_provider_setup_card(&canonical_draft, cx);
         let permission_cards = self.render_permission_cards(cx);
@@ -11540,17 +11539,8 @@ impl TeaCodeApp {
                                     })
                             })
                             .children(self.render_git_chip(cx))
-                            .children(self.render_approval_chip(cx))
-                            .when(!answering_mention, |d| {
-                                d.children(default_model.map(|name| {
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(11.5))
-                                        .text_color(colors::TEXT_MUTED())
-                                        .child(name)
-                                }))
-                            })
+                            // The approval mode and the model, one chip (app/composer_menu.rs).
+                            .children(self.render_settings_chip(&canonical_draft, cx))
                             .child(div().flex_1())
                             .children(self.render_context_ring(cx))
                             .child({
