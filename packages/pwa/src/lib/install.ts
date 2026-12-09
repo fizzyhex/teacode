@@ -1,5 +1,6 @@
 import { signal } from "@preact/signals";
 import { isIOS, isStandalonePwa } from "./format.ts";
+import { INSTALL_COOKIE, installCookie, readCookie } from "./reinstall.ts";
 import { consumeHandoffParam, readHandoffParam } from "./routing.ts";
 import type { DaemonRpcClient } from "./rpc.ts";
 
@@ -39,6 +40,32 @@ function saveSessionHandoff(token: string, expiresAt: number): void {
     window.sessionStorage.setItem(HANDOFF_SESSION_KEY, JSON.stringify({ token, expiresAt }));
   } catch {
     // ignore
+  }
+}
+
+/**
+ * iOS 17.2+ copies a site's cookies (only cookies) into a new Home Screen app,
+ * so the install handoff rides in one too: the new app signs in even if iOS
+ * launches it without the handoff URL. Only an installed app reads it.
+ */
+function writeInstallCookie(token: string, expiresAt: number): void {
+  if (typeof document === "undefined") return;
+  try {
+    document.cookie = installCookie(token, (expiresAt - Date.now()) / 1000, window.location.protocol === "https:");
+  } catch {
+    // ignore
+  }
+}
+
+/** The install handoff a new Home Screen app inherited as a cookie, removed as it's read. */
+export function takeInstallCookie(): string | null {
+  if (typeof document === "undefined") return null;
+  try {
+    const token = readCookie(document.cookie, INSTALL_COOKIE);
+    if (token) writeInstallCookie("", 0);
+    return token;
+  } catch {
+    return null;
   }
 }
 
@@ -120,6 +147,7 @@ export async function prepareInstallHandoff(
       if (res?.token) {
         handoffExpiresAt = res.expiresAt;
         saveSessionHandoff(res.token, res.expiresAt);
+        writeInstallCookie(res.token, res.expiresAt);
         const nextUrl = new URL(window.location.href);
         nextUrl.pathname = "/";
         nextUrl.searchParams.set("handoff", res.token);
@@ -154,6 +182,7 @@ export async function prepareInstallHandoff(
 export function clearInstallHandoff(): void {
   handoffExpiresAt = 0;
   clearSessionHandoff();
+  takeInstallCookie();
   setManifestHandoffToken(null);
   consumeHandoffParam();
 }

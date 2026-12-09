@@ -2277,6 +2277,37 @@ button:disabled {
   }
 }
 
+/* Reinstalling for a new home-screen icon (ReinstallPrompt): a tip's voice on a
+   small floating card, above sheets, below toasts. */
+.reinstall-card {
+  position: fixed;
+  left: 50%;
+  bottom: max(16px, calc(env(safe-area-inset-bottom) + 10px));
+  transform: translateX(-50%);
+  z-index: 55;
+  width: min(calc(100vw - 2 * var(--gutter)), 420px);
+  padding: 12px 14px 8px 12px;
+  background: var(--bg-popover);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-float);
+}
+
+.reinstall-card .tip-title {
+  color: var(--text-primary);
+}
+
+.reinstall-steps {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.reinstall-steps li + li {
+  margin-top: 2px;
+}
+
 /* Agents' questions (`tc ask`): the approval card's frame, inline in the transcript. */
 .ask-card {
   position: relative;

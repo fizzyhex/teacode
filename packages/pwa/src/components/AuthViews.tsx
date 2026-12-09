@@ -1,5 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
-import { defaultDeviceName, formatPairingCodeInput } from "../lib/format.ts";
+import { defaultDeviceName, formatPairingCodeInput, isStandalonePwa } from "../lib/format.ts";
+import { wasMovedToNewInstall } from "../lib/reinstall.ts";
 import { navigateToHash, normalizeRecoveryUrl, resolveDaemonEndpoints } from "../lib/routing.ts";
 import { loadGuestName } from "../lib/storage.ts";
 import {
@@ -72,6 +73,13 @@ export function PairView({ initialCode = "" }: { initialCode?: string }) {
           <div class="alert alert-amber" role="alert">
             <Icon name="warning" />
             <span>{revokedReason.value}</span>
+          </div>
+        )}
+
+        {!initialCode && isStandalonePwa() && wasMovedToNewInstall() && (
+          <div class="alert alert-amber" role="note">
+            <Icon name="device-mobile" />
+            <span>teacode moved to your new home-screen icon. You can remove this one.</span>
           </div>
         )}
 

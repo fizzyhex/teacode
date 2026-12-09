@@ -220,6 +220,8 @@ export async function buildPwa(): Promise<string> {
     name: "teacode",
     short_name: "teacode",
     description: "teacode remote and guest client",
+    // A fixed identity: the daemon adds ?icon= (and ?handoff=) to start_url.
+    id: "/",
     start_url: "/",
     scope: "/",
     display: "standalone",

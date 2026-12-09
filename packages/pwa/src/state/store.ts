@@ -5,7 +5,9 @@ import {
   initInstallListeners,
   installTipRequested,
   prepareInstallHandoff,
+  takeInstallCookie,
 } from "../lib/install.ts";
+import { captureLaunchIcon, takeReinstallFragment } from "../lib/reinstall.ts";
 import { drafts } from "../lib/drafts.ts";
 import { deviceLookup, thisDeviceOf } from "../lib/devices.ts";
 import { setDeviceLabelSource } from "../lib/pills.ts";
@@ -666,6 +668,11 @@ export function initStore(): void {
     installTipRequested.value = true;
   }
 
+  // Reinstalling for a new icon (lib/reinstall.ts): the installed app's icon,
+  // and the browser handoff the installed app opened this tab with.
+  captureLaunchIcon(isStandalonePwa());
+  const reinstallToken = takeReinstallFragment();
+
   const initialRoute = parseHashRoute(window.location.hash);
   route.value = initialRoute;
 
@@ -704,6 +711,8 @@ export function initStore(): void {
   // with `saved` auth, keep `?handoff=` in the URL so Share -> Add to Home Screen
   // bookmarks the handoff URL.
   const handoffToken = !saved || isStandalonePwa() ? consumeHandoffParam() : null;
+  // A new iOS Home Screen app inherits Safari's cookies (17.2+), the install handoff among them.
+  const cookieToken = isStandalonePwa() ? takeInstallCookie() : null;
 
   window.addEventListener("hashchange", () => {
     const nextRoute = parseHashRoute(window.location.hash);
@@ -730,8 +739,14 @@ export function initStore(): void {
 
   // If launched from a dynamic manifest `start_url` (?handoff=...) without stored auth,
   // redeem the one-time transfer token automatically so the user never has to re-pair.
-  if (handoffToken && !saved) {
-    void completeHandoff(handoffToken);
+  if (reinstallToken) {
+    // Signed in as the installed app's device; a page already signed in as it keeps its token.
+    void completeHandoff([reinstallToken], saved);
+    return;
+  }
+  const installTokens = [...new Set([handoffToken, cookieToken].filter((t): t is string => Boolean(t)))];
+  if (installTokens.length > 0 && !saved) {
+    void completeHandoff(installTokens, null);
     return;
   }
 
@@ -763,30 +778,46 @@ export function initStore(): void {
   }
 }
 
-async function completeHandoff(token: string): Promise<void> {
+/**
+ * Redeem a handoff (the first of `tokens` that works) and sign in with what it
+ * gives. `saved`: what this page already holds, offered to a browser handoff
+ * and used as it is if every token fails.
+ */
+async function completeHandoff(tokens: string[], saved: StoredAuth | null): Promise<void> {
   handoffInProgress.value = true;
   authError.value = null;
   revokedReason.value = null;
+  const kind = detectClientKind();
+  const current = saved?.mode === "owner" ? saved.token : undefined;
+  let failure: unknown = null;
   try {
-    const kind = detectClientKind();
-    const res = await rpc.redeemHandoff(token, defaultDeviceName(), kind);
-    const auth: StoredAuth = {
-      token: res.token,
-      deviceId: res.deviceId,
-      name: res.name,
-      kind,
-      mode: "owner",
-    };
-    saveStoredAuth(auth);
-    storedAuth.value = auth;
-    route.value = { kind: "home" };
-    armConnectGraceTimer();
-    rpc.connectWithToken(auth.token, auth.name, auth.kind);
-  } catch (err) {
+    for (const token of tokens) {
+      try {
+        const res = await rpc.redeemHandoff(token, defaultDeviceName(), kind, current);
+        const auth: StoredAuth = {
+          token: res.token,
+          deviceId: res.deviceId,
+          name: res.name,
+          kind,
+          mode: "owner",
+        };
+        saveStoredAuth(auth);
+        storedAuth.value = auth;
+        route.value = { kind: "home" };
+        armConnectGraceTimer();
+        rpc.connectWithToken(auth.token, auth.name, auth.kind);
+        return;
+      } catch (err) {
+        failure = err;
+      }
+    }
+    if (saved) {
+      armConnectGraceTimer();
+      rpc.connectWithToken(saved.token, saved.name, saved.kind);
+      return;
+    }
     authError.value =
-      err instanceof Error
-        ? err.message
-        : "Could not transfer your session. Pair with a code instead.";
+      failure instanceof Error ? failure.message : "Could not transfer your session. Pair with a code instead.";
   } finally {
     handoffInProgress.value = false;
   }
