@@ -31,11 +31,26 @@ describe("tips", () => {
     const older = tip("a", { createdAt: "2026-12-09T10:00:01Z" });
     const newer = tip("b", { createdAt: "2026-12-09T10:00:05Z" });
     const mine = tip("m", { source: "agent", sessionId: "s1", createdAt: "2026-12-09T10:00:09Z" });
-    expect(deviceTip([older, newer, mine], "s1")?.id).toBe("b");
+    expect(deviceTip([older, newer, { ...mine, state: "done" }], "s1")?.id).toBe("b");
     expect(deviceTip([{ ...older, state: "running" }, newer], "s1")?.id).toBe("a");
     expect(deviceTip([older, newer], "@laptop/s1")).toBeNull();
     expect(deviceTip([older, newer], null)).toBeNull();
     expect(deviceTip([mine], "s1")).toBeNull();
+  });
+
+  test("teacode's own tip waits while the session has an agent tip open", () => {
+    const own = tip("d");
+    const agent = tip("m", { source: "agent", sessionId: "s1" });
+    expect(deviceTip([own, agent], "s1")).toBeNull();
+    expect(deviceTip([own, { ...agent, state: "failed" }], "s1")).toBeNull();
+    expect(deviceTip([own, { ...agent, state: "running" }], "s1")).toBeNull();
+    expect(deviceTip([own, agent], "s2")?.id).toBe("d");
+    expect(deviceTip([own, { ...agent, subagentId: "a1" }], "s1")?.id).toBe("d");
+    expect(deviceTip([own, { ...agent, state: "done" }], "s1")?.id).toBe("d");
+    expect(deviceTip([own, { ...agent, state: "dismissed" }], "s1")?.id).toBe("d");
+    // One already being run isn't pulled away by a new agent tip.
+    expect(deviceTip([{ ...own, state: "running" }, agent], "s1")?.id).toBe("d");
+    expect(deviceTip([{ ...own, state: "failed" }, agent], "s1")).toBeNull();
   });
 
   test("a tip between replies starts a new message, as an ask does", () => {

@@ -7,7 +7,9 @@
 //! Placement: an agent's tip sits where the agent left it (by time, like an
 //! ask). teacode's own, at most one, comes last in an idle session on this
 //! device, in the bottom pad under the latest message's docked bar; while a
-//! turn runs it steps aside, so it never moves as a reply streams in. Running, the actions give way to "Running…"; a failure says why
+//! turn runs it steps aside, so it never moves as a reply streams in. It also
+//! waits while the session has an agent tip still open (protocol `device_tip`),
+//! so at most one decision shows. Running, the actions give way to "Running…"; a failure says why
 //! and offers Try again. Done, a tip settles to one line: an agent's stays as a
 //! trace of what was decided, teacode's own fades (the daemon drops it a
 //! moment later). Dismissed, it leaves nothing. Tips are overlaid from the

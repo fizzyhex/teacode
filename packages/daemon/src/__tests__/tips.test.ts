@@ -154,7 +154,8 @@ describe("tips: the service", () => {
     await tips.refresh();
     tips.addFromAgent({ sessionId: "s1", title: "Mine" });
     expect(deviceTip(tips.list(), "s9")?.key).toBe("x:one");
-    expect(deviceTip(tips.list(), "s1")?.key).toBe("x:one");
+    // ...but it waits while the session has an agent tip open.
+    expect(deviceTip(tips.list(), "s1")).toBeNull();
     expect(deviceTip(tips.list(), null)).toBeNull();
     // Don't show again: never raised again.
     tips.dismiss(tips.list().find((t) => t.key === "x:one")!.id, true);
