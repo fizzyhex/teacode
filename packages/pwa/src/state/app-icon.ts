@@ -6,13 +6,8 @@
  * reinstalled (or, on Android, when Chrome next updates it).
  */
 import { effect } from "@preact/signals";
-import {
-  DEFAULT_APP_ICON,
-  appIconHasForm,
-  appIconUrl,
-  type AppIcon,
-  type DaemonSettingsInfo,
-} from "@teacode/protocol";
+import type { DaemonSettingsInfo } from "@teacode/protocol";
+import { DEFAULT_APP_ICON, appIconHasForm, appIconUrl, type AppIcon } from "@teacode/protocol/app-icon";
 import { daemonSettings, rpc, showToast } from "./store.ts";
 
 /** The chosen icon, or the default when the daemon has none (or predates the setting). */

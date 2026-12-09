@@ -5,7 +5,7 @@ import {
   appIconHasForm,
   appIconUrl,
   type AppIconForm,
-} from "@teacode/protocol";
+} from "@teacode/protocol/app-icon";
 import { currentAppIcon, setAppIcon } from "../state/app-icon.ts";
 import { daemonSettings } from "../state/store.ts";
 

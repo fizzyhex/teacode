@@ -329,7 +329,7 @@ describe("RPC: hello v2, stubs, session refs, settings", () => {
   test("settings: defaults, saving, key redaction and settings.updated", async () => {
     const o = await owner();
     const initial = await o.call<DaemonSettingsInfo>("settings.get");
-    expect(initial).toEqual({ approvals: false, approvalMode: "unrestricted", licensing: null, availableToDevices: false, endpoints: [], pushIdleMinutes: 3 });
+    expect(initial).toEqual({ approvals: false, approvalMode: "unrestricted", licensing: null, availableToDevices: false, endpoints: [], pushIdleMinutes: 3, appIcon: { variant: "enamel-black-nickel", form: "detailed" } });
 
     const set = await o.call<DaemonSettingsInfo>("settings.set", {
       availableToDevices: true,

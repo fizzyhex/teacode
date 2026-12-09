@@ -4,6 +4,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./app-icon": "./src/app-icon.ts",
     "./file-links": "./src/file-links.ts",
     "./file-viewer": "./src/file-viewer.ts",
     "./mentions": "./src/mentions.ts",
