@@ -1,13 +1,18 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { ToolRunInfo } from "@teacode/protocol";
+import { fileRefId } from "@teacode/protocol/file-links";
 import { SessionStore } from "../storage/session-store.ts";
 import { SessionEngine } from "../engine/session-engine.ts";
 import { DaemonRpcServer } from "../server/rpc-server.ts";
 import { ModelRegistry } from "../models/registry.ts";
 import { msysToWindowsPath, resolveFilePath } from "../tools/file-tools.ts";
+import { transcriptFilePaths } from "../server/web.ts";
+
+// Each `tc` call starts a bun process: a loaded machine takes seconds for a few of them.
+setDefaultTimeout(60_000);
 
 const PNG = Buffer.from("89504e470d0a1a0a", "hex");
 
@@ -46,6 +51,7 @@ describe("tc read inside a shell call reports what it read, linked to that call"
   let server: DaemonRpcServer;
   let engine: SessionEngine;
   let sessionId: string;
+  let httpBase: string;
 
   beforeEach(async () => {
     // The folder's real name: what a shell's `cd` lands in, and so what tc reports.
@@ -53,7 +59,7 @@ describe("tc read inside a shell call reports what it read, linked to that call"
     const store = new SessionStore({ chatRoot: join(root, "chat"), tmpRoot: join(root, "tmp") });
     engine = new SessionEngine({ store, registry: new ModelRegistry({ enableAgyProbe: false }) });
     server = new DaemonRpcServer(engine, { home: join(root, "teacode-home"), port: 0 });
-    server.start();
+    httpBase = server.start().url.replace(/^ws/, "http");
     sessionId = (await engine.createSession({ cwd: root })).id;
     await mkdir(join(root, "sub dir"), { recursive: true });
     await mkdir(join(root, "other"), { recursive: true });
@@ -158,5 +164,55 @@ describe("tc read inside a shell call reports what it read, linked to that call"
     expect(reads[0]!.imagePath).toBeUndefined();
     expect(reads[0]!.mediaPath).toBeUndefined();
     expect(reads[0]!.title).toBe("notes.txt");
+  });
+});
+
+describe("a read's picture can be fetched by the clients that can't see the disk", () => {
+  test("the transcript names the files its tool rows resolved", () => {
+    expect(
+      transcriptFilePaths({
+        sections: [],
+        messages: [],
+        tools: [
+          { imagePath: "C:\\w\\sub dir\\out.png", mediaPath: "C:\\w\\sub dir\\out.png" },
+          { mediaPath: "/w/clip.mp4" },
+          {},
+        ],
+      }),
+    ).toEqual(["C:/w/sub dir/out.png", "/w/clip.mp4"]);
+  });
+
+  test("/files serves a picture a tc read resolved, from outside the session's folder", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "teacode-read-files-")));
+    const store = new SessionStore({ chatRoot: join(root, "chat"), tmpRoot: join(root, "tmp") });
+    const engine = new SessionEngine({ store, registry: new ModelRegistry({ enableAgyProbe: false }) });
+    const server = new DaemonRpcServer(engine, { home: join(root, "teacode-home"), port: 0 });
+    const base = server.start().url.replace(/^ws/, "http");
+    try {
+      const folder = join(root, "work");
+      const elsewhere = join(root, "elsewhere");
+      await mkdir(folder, { recursive: true });
+      await mkdir(elsewhere, { recursive: true });
+      await writeFile(join(elsewhere, "out.png"), PNG);
+      const session = await engine.createSession({ cwd: folder });
+      const token = (await readFile(server.access.ownerTokenPath, "utf8")).trim();
+      const get = (abs: string) =>
+        fetch(`${base}/files/${session.id}/${fileRefId(abs.replaceAll("\\", "/"))}`, { headers: { Authorization: `Bearer ${token}` } });
+
+      // Not read yet: not named, so not served.
+      expect((await get(join(elsewhere, "out.png"))).status).toBe(404);
+      await engine.shells.runShell({ sessionId: session.id, command: `cd "${elsewhere}" && tc read out.png`, yieldSeconds: 20, title: "Look", cwd: folder });
+      const res = await get(join(elsewhere, "out.png"));
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toContain("image/png");
+      expect(Buffer.from(await res.arrayBuffer()).equals(PNG)).toBe(true);
+      // Another file beside it stays unnamed.
+      await writeFile(join(elsewhere, "other.png"), PNG);
+      expect((await get(join(elsewhere, "other.png"))).status).toBe(404);
+    } finally {
+      await server.stop();
+      await engine.shutdown();
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

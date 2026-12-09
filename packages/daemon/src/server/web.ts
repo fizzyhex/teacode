@@ -398,12 +398,14 @@ export interface SessionFileTranscript {
   sections: Array<{ content: string }>;
   /** `author` absent: written before authors were recorded, which only the owner could. */
   messages: Array<{ files?: Array<{ path: string }>; author?: { kind: "owner" | "guest" } }>;
+  /** The tool rows: a read's picture is a file the agent itself linked (`tc read` resolved it). */
+  tools?: Array<{ imagePath?: string; mediaPath?: string }>;
 }
 
 /**
  * Every local file the transcript names: section links/images, paths a
  * section names in inline code, a one-path fence or bare prose, and `@file`
- * mentions. With `forGuest`, a guest's own mentions don't count: a share-link
+ * mentions, and the media files an agent's tool calls read. With `forGuest`, a guest's own mentions don't count: a share-link
  * guest may only fetch what the agents or the owner linked, so naming a path
  * in a message can't make it fetchable (or reveal whether it exists).
  */
@@ -417,6 +419,14 @@ export function transcriptFilePaths(t: SessionFileTranscript, opts: { forGuest?:
     if (opts.forGuest && m.author?.kind === "guest") continue;
     for (const f of m.files ?? []) {
       const p = fileLinkPath(f.path);
+      if (p) out.add(p);
+    }
+  }
+  // What an agent's own tool call read or showed: its picture, video or sound
+  // file, as the tool resolved it. An agent linked it, as in a reply.
+  for (const tool of t.tools ?? []) {
+    for (const raw of [tool.imagePath, tool.mediaPath]) {
+      const p = raw ? fileLinkPath(raw) : null;
       if (p) out.add(p);
     }
   }

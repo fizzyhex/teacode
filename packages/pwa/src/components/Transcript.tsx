@@ -3,7 +3,8 @@ import type { ComponentChildren, RefObject } from "preact";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { hasFileToken } from "../lib/composer.ts";
 import { formatClockTime } from "../lib/format.ts";
-import { fetchAuthenticatedMedia } from "../lib/media.ts";
+import { fetchSessionFile } from "../lib/files.ts";
+import { extractMediaRelativePath, fetchAuthenticatedMedia } from "../lib/media.ts";
 import type {
   AskInfo,
   ChatSection,
@@ -101,7 +102,13 @@ function AuthenticatedImage({
   useEffect(() => {
     let active = true;
     setFailed(false);
-    void fetchAuthenticatedMedia(sessionId, rawPath, token)
+    // A picture in the session's own media folder comes from there; any other
+    // (a `tc read` of a file anywhere) through the file route, which serves what
+    // an agent's tool call read.
+    const load = extractMediaRelativePath(sessionId, rawPath)
+      ? fetchAuthenticatedMedia(sessionId, rawPath, token)
+      : fetchSessionFile(sessionId, rawPath, token).then((r) => r.file?.url ?? null);
+    void load
       .then((url) => (url && svg ? svgImageUrl(url) : url))
       .then((url) => {
         if (!active) return;
