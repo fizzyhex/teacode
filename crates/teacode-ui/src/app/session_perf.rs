@@ -359,14 +359,13 @@ impl TeaCodeApp {
             body = body.child(self.perf_graph(&s, current, width));
         }
         let mut rows: Vec<AnyElement> = Vec::new();
-        let mut turns = vec![s.turns.to_string()];
+        // The header already counts turns: the rows carry what it doesn't.
         if s.tool_calls > 0 {
-            turns.push(if s.tool_calls == 1 { "1 tool call".into() } else { format!("{} tool calls", s.tool_calls) });
+            rows.push(row("Tool calls", s.tool_calls.to_string()));
         }
         if s.failed_turns > 0 {
-            turns.push(format!("{} failed", s.failed_turns));
+            rows.push(row("Failed", if s.failed_turns == 1 { "1 turn".into() } else { format!("{} turns", s.failed_turns) }));
         }
-        rows.push(row("Turns", turns.join(" · ")));
         if let Some(v) = s.ttft_median_ms {
             rows.push(row("First token", format!("{} median", format_ms(v))));
         }

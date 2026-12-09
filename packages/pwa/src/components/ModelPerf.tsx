@@ -133,9 +133,6 @@ export function PerfSection({
   const limit = limitLine(limits);
   const tokens = [`${formatCount(s.inputTokens + s.cacheReadTokens + s.cacheWriteTokens)} in`, `${formatCount(s.outputTokens)} out`];
   if (s.cacheShare !== undefined) tokens.push(`${formatPercent(s.cacheShare)} cached`);
-  const turnText = [s.turns === 1 ? "1" : String(s.turns)];
-  if (s.toolCalls > 0) turnText.push(s.toolCalls === 1 ? "1 tool call" : `${s.toolCalls} tool calls`);
-  if (s.failedTurns > 0) turnText.push(`${s.failedTurns} failed`);
 
   return (
     <section class={open ? "mp-perf mp-perf-open" : "mp-perf"}>
@@ -154,7 +151,8 @@ export function PerfSection({
             </div>
           )}
           <div class="mp-perf-rows">
-            <Row label="Turns">{turnText.join(" · ")}</Row>
+            {s.toolCalls > 0 && <Row label="Tool calls">{String(s.toolCalls)}</Row>}
+            {s.failedTurns > 0 && <Row label="Failed">{s.failedTurns === 1 ? "1 turn" : `${s.failedTurns} turns`}</Row>}
             {s.ttftMedianMs !== undefined && <Row label="First token">{formatMs(s.ttftMedianMs)} median</Row>}
             {s.prefillMedianTps !== undefined && <Row label="Prefill">{formatTps(s.prefillMedianTps)} tok/s</Row>}
             {s.draftRate !== undefined && <Row label="Drafts">{formatPercent(s.draftRate)} accepted</Row>}
