@@ -98,6 +98,8 @@ export interface ContextUsageInput {
   /** teacode's own loop: what it sends ahead of the messages. */
   systemPrompt?: string;
   tools?: ToolDefinition[];
+  /** The model is served by a `/v1` endpoint teacode sizes replies for: it compacts by OpenCode's reserve rule. */
+  openCodeReserve?: boolean;
 }
 
 /** What teacode sends as-is each turn: measured, never stretched to fit the provider's total. */
@@ -208,7 +210,7 @@ export function computeContextUsage(input: ContextUsageInput): ContextUsage {
     .slice(0, 4)
     .map(([name, n]) => ({ name, tokens: Math.round(n * scale.conversation) }));
 
-  const policy = input.model ? autoCompactPolicy(input.model, measured.window) : null;
+  const policy = input.model ? autoCompactPolicy(input.model, measured.window, { openCodeReserve: input.openCodeReserve }) : null;
   return {
     sessionId: input.sessionId,
     model: input.model ? `${input.model.provider}/${input.model.id}` : undefined,

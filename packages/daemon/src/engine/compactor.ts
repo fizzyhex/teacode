@@ -88,7 +88,13 @@ export class SessionCompactor {
       vendor,
       systemPrompt: vendor ? undefined : buildMessagesFromLog([...entries]).systemPrompt,
       tools: vendor ? undefined : buildToolDefinitions(),
+      openCodeReserve: this.servedOverV1(model),
     });
+  }
+
+  /** The model sits on a `/v1` endpoint teacode sizes replies for (not Ollama, not a cloud model). */
+  private servedOverV1(model: ModelInfo | null): boolean {
+    return Boolean(model && this.deps.registry.openAICompat?.sizesReplies(model.provider));
   }
 
   async emitUsage(sessionId: string, model: ModelInfo | null): Promise<void> {
@@ -126,7 +132,7 @@ export class SessionCompactor {
   ): Promise<CompactionResult> {
     const entries = await this.deps.store.readLog(sessionId);
     const before = this.usageOf(sessionId, entries, model);
-    const policy = model ? autoCompactPolicy(model, undefined) : null;
+    const policy = model ? autoCompactPolicy(model, undefined, { openCodeReserve: this.servedOverV1(model) }) : null;
     const plan =
       trigger === "manual" || force
         ? planCompaction(entries, before?.contextWindow ?? 128_000, { threshold: 0, keepRecentTokens: 4_000 })
