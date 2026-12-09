@@ -1,6 +1,7 @@
 import type { ModelInfo } from "@teacode/protocol";
 import type { SessionLogEntry } from "../storage/session-store.ts";
 import type { ModelRegistry } from "../models/registry.ts";
+import { summaryPromptChars } from "../models/reply-sizing.ts";
 import { activeContext } from "./active-context.ts";
 
 export interface CompactionOptions {
@@ -132,6 +133,16 @@ function serializeForSummary(entries: SessionLogEntry[]): string {
     .join("\n\n");
 }
 
+const LEFT_OUT = "\n\n[… part of the conversation left out to fit the context window …]\n\n";
+
+/** `transcript` cut to `maxChars`: its first third and last two thirds, the middle left out. */
+export function fitTranscript(transcript: string, maxChars: number): string {
+  if (transcript.length <= maxChars) return transcript;
+  const keep = Math.max(0, maxChars - LEFT_OUT.length);
+  const start = Math.floor(keep / 3);
+  return `${transcript.slice(0, start)}${LEFT_OUT}${transcript.slice(transcript.length - (keep - start))}`;
+}
+
 /**
  * Generates a structured iterative compaction summary using the active model,
  * falling back to a concise deterministic digest if no model is available.
@@ -142,25 +153,27 @@ export async function summarizeEntries(
   registry: ModelRegistry | null,
   instructions?: string,
 ): Promise<string> {
-  const transcript = serializeForSummary(entries);
-
   if (model && registry) {
-    const prompt = [
+    const systemPrompt = "You produce concise, lossless technical session summaries for context compaction.";
+    const head = [
       "Summarize the conversation history below into a concise, high-signal technical checkpoint.",
       "Preserve: goals, key decisions, file paths edited/created (including ~/.chat/ sections and TODOs), open tasks, and important tool outputs.",
       "Write it as Markdown with short headings and bullet lists.",
       instructions ? `Additional instructions: ${instructions}` : "",
       "---",
-      transcript,
     ]
       .filter(Boolean)
       .join("\n\n");
+    // On a small window the folded conversation alone can outgrow it: keep its start
+    // (the previous summary, the goals) and its end, so the summary request still fits.
+    const room = summaryPromptChars(model.contextWindow, model.maxOutputTokens) - systemPrompt.length - head.length - 2;
+    const prompt = `${head}\n\n${fitTranscript(serializeForSummary(entries), room)}`;
 
     let summary = "";
     try {
       for await (const chunk of registry.stream({
         model,
-        systemPrompt: "You produce concise, lossless technical session summaries for context compaction.",
+        systemPrompt,
         messages: [{ role: "user", content: prompt }],
         tools: [],
         reasoning: "none",

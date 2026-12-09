@@ -1,4 +1,5 @@
 import type { ModelInfo } from "@teacode/protocol";
+import { maxTokensFor } from "../models/reply-sizing.ts";
 
 /**
  * When teacode's own loop compacts a session, per model.
@@ -84,7 +85,10 @@ export function autoCompactPolicy(
   if (rule?.ratio) {
     threshold = Math.floor(window * rule.ratio);
     if (rule.reserveReply && model.maxOutputTokens) {
-      threshold = Math.min(threshold, window - model.maxOutputTokens - Math.min(SAFETY_BUFFER, Math.floor(window / 10)));
+      // A quarter of the window at most: a `/v1` server's output limit is half the window,
+      // but each request's reply is fitted to the room left (reply-sizing.ts).
+      const reply = Math.min(model.maxOutputTokens, maxTokensFor(window));
+      threshold = Math.min(threshold, window - reply - Math.min(SAFETY_BUFFER, Math.floor(window / 10)));
       threshold = Math.max(threshold, Math.floor(window / 2));
     }
   } else {

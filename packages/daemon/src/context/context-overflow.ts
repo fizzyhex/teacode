@@ -9,7 +9,11 @@
  * the available context size" for vision models. Over `/v1` (and before 0.13)
  * Ollama truncates from the front instead, and when that removes the only user
  * message the chat template raises "No user query found in messages" (Qwen) as
- * a 500. Other servers and the vendor APIs name the limit outright.
+ * a 500. Other servers and the vendor APIs name the limit outright: vLLM's 400
+ * says "This model's maximum context length is N tokens. However, your prompt
+ * contains M input tokens…" (current vLLM clamps an oversize max_tokens itself,
+ * api_utils.get_max_tokens; older versions refused one with "…you requested N
+ * tokens (A in the messages, B in the completion)", which matches too).
  */
 const OVERFLOW_PATTERNS: readonly RegExp[] = [
   /longer than the context length/i,
