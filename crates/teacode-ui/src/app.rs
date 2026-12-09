@@ -3253,8 +3253,9 @@ impl TeaCodeApp {
             .active_session_id
             .as_ref()
             .is_some_and(|id| self.sessions.iter().any(|s| s.id == *id && s.cwd_auto));
+        // Nor a scratch folder in the temp dir (a script's or test's): that gets a default one too.
         let params = match &self.active_cwd {
-            Some(cwd) if !cwd.is_empty() && !default_folder => json!({ "cwd": cwd }),
+            Some(cwd) if !cwd.is_empty() && !default_folder && !crate::util::is_temp_folder(cwd) => json!({ "cwd": cwd }),
             _ => json!({}),
         };
         self.client.call("session.create", "session.create", params);
