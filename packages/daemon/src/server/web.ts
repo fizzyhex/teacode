@@ -146,6 +146,19 @@ export function rewriteIndexHtml(html: string, handoff: string | null, iconId: s
   return out;
 }
 
+/**
+ * Where an installed app starts: `?icon=` names the icon it was installed with
+ * (the PWA compares it with the current one to offer a reinstall), and
+ * `?handoff=` carries a browser tab's session into it.
+ */
+export function installStartUrl(handoff: string | null, iconId: string | null): string {
+  const params = new URLSearchParams();
+  if (handoff) params.set("handoff", handoff);
+  if (iconId) params.set("icon", iconId);
+  const query = params.toString();
+  return query ? `/?${query}` : "/";
+}
+
 /** The manifest's icons pointed at the chosen app icon's PNGs (same sizes). */
 export function manifestIcons(icons: unknown, iconId: string): unknown {
   if (!Array.isArray(icons)) return icons;
@@ -234,10 +247,14 @@ export class PwaAssets {
         // Fall back to static index.html if reading fails.
       }
     }
-    if (pathname === "/manifest.webmanifest" && (validHandoff || customIcon)) {
+    const knownIcon = iconId && /^[a-z0-9-]{1,64}$/.test(iconId) ? iconId : null;
+    if (pathname === "/manifest.webmanifest" && (validHandoff || knownIcon)) {
       try {
         const manifest = JSON.parse(await body.text()) as Record<string, unknown>;
-        if (validHandoff) manifest.start_url = `/?handoff=${validHandoff}`;
+        manifest.start_url = installStartUrl(validHandoff, knownIcon);
+        // The app's identity stays "/" whatever the start URL carries, so Chrome
+        // can update an installed app (its icon too) from a later manifest.
+        manifest.id ??= "/";
         if (customIcon) manifest.icons = manifestIcons(manifest.icons, customIcon);
         const json = `${JSON.stringify(manifest, null, 2)}\n`;
         return new Response(req.method === "HEAD" ? null : json, {

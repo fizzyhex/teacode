@@ -1266,6 +1266,16 @@ export class DaemonRpcServer implements UiCommandRouter {
     return this.handoff.create({ deviceId, deviceName });
   }
 
+  /** An installed app opening itself in the browser: only a paired device can, and the token is never logged. */
+  private authHandoffBrowser(ws: ServerWebSocket<ClientState>): { token: string; expiresAt: number } {
+    const deviceId = ws.data.principal?.deviceId;
+    const device = deviceId ? this.access.getDevice(deviceId) : undefined;
+    if (!device) {
+      throw new RpcFailure(RpcErrorCodes.forbidden, "Only a paired device can open itself in the browser.");
+    }
+    return this.handoff.create({ deviceId: device.id, deviceName: device.name, purpose: "browser" });
+  }
+
   private authHandoffRedeem(
     params: Record<string, unknown>,
     remote: string,
@@ -1281,6 +1291,21 @@ export class DaemonRpcServer implements UiCommandRouter {
       throw new Error("That transfer link has expired or was already used. Pair with a code, or re-add from your browser.");
     }
     const device = params.device as { name: string; kind: DeviceInfo["kind"] };
+    if (outcome.purpose === "browser") {
+      // The browser signs in as the installed app's device, which keeps its own
+      // token: a second token for it, or the one this browser already holds for it.
+      const stored = outcome.deviceId ? this.access.getDevice(outcome.deviceId) : undefined;
+      if (!stored) throw new Error("This device was removed by the owner. Pair again on your desktop.");
+      const current = typeof params.current === "string" ? params.current : "";
+      const held = current ? this.access.match(current) : null;
+      if (held?.kind === "owner" && held.deviceId === stored.id) {
+        return { token: current, deviceId: stored.id, name: stored.name };
+      }
+      const added = this.access.addDeviceToken(stored.id);
+      if (!added) throw new Error("This device was removed by the owner. Pair again on your desktop.");
+      this.emitDevicesUpdated();
+      return { token: added.token, deviceId: stored.id, name: stored.name };
+    }
     if (outcome.deviceId) {
       const rotated = this.access.rotateDeviceToken(outcome.deviceId, {
         name: outcome.deviceName || device.name,
@@ -1325,6 +1350,8 @@ export class DaemonRpcServer implements UiCommandRouter {
         return this.authPair(params, ws.data.remoteAddress);
       case "auth.handoff.create":
         return this.authHandoffCreate(ws);
+      case "auth.handoff.browser":
+        return this.authHandoffBrowser(ws);
       case "auth.handoff.redeem":
         return this.authHandoffRedeem(params, ws.data.remoteAddress);
       case "pair.begin": {
