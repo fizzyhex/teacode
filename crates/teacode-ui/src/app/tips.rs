@@ -1,31 +1,28 @@
-//! Tips: decisions left for the owner, from teacode's own detectors (a local
-//! model server nothing starts at sign-in) or an agent's `tc tip`, drawn
-//! inline in the transcript and lighter than a message: no frame or fill, a
-//! small sparkle, the title, one line of why, the exact command in quiet mono,
-//! then the action, "Not now" and "Don't show again".
+//! Tips: decisions left for the owner by teacode's own detectors (a local
+//! model server nothing starts at sign-in, an update), drawn inline in the
+//! transcript and lighter than a message: no frame or fill, a small sparkle,
+//! the title, one line of why, the exact command in quiet mono, then the
+//! action, "Not now" and "Don't show again". Agents can't leave tips.
 //!
-//! Placement: an agent's tip sits where the agent left it (by time, like an
-//! ask). teacode's own, at most one, comes last in an idle session on this
-//! device, in the bottom pad under the latest message's docked bar; while a
-//! turn runs it steps aside, so it never moves as a reply streams in. It also
-//! waits while the session has an agent tip still open (protocol `device_tip`),
-//! so at most one decision shows. Running, the actions give way to "Running…"; a failure says why
-//! and offers Try again. Done, a tip settles to one line: an agent's stays as a
-//! trace of what was decided, teacode's own fades (the daemon drops it a
+//! Placement: at most one, last in an idle session on this device, in the
+//! bottom pad under the latest message's docked bar (protocol `device_tip`);
+//! while a turn runs it steps aside, so it never moves as a reply streams in.
+//! Running, the actions give way to "Running…"; a failure says why and offers
+//! Try again. Done, it settles to one line and fades (the daemon drops it a
 //! moment later). Dismissed, it leaves nothing. Tips are overlaid from the
 //! daemon's tips.json: never in the session log or a model's context. The
 //! PWA's TipNote.tsx is the same item.
 
 use super::*;
-use crate::protocol::{device_tip, session_tips, TipInfo, TipState};
+use crate::protocol::{device_tip, TipInfo, TipState};
 
 #[derive(Default)]
 pub(super) struct TipsUi {
-    /// Every tip the daemon lists (open, running, just run, an agent's that succeeded).
+    /// Every tip the daemon lists (open, running, just run).
     pub tips: Vec<TipInfo>,
 }
 
-/// How long teacode's own tip shows "done" before it has faded (the daemon drops it then).
+/// How long a tip shows "done" before it has faded (the daemon drops it then).
 const FLEETING_MS: u64 = 6_000;
 
 impl TeaCodeApp {
@@ -67,17 +64,6 @@ impl TeaCodeApp {
             }
             _ => {}
         }
-    }
-
-    /// The agent tips in the conversation drawn now (owner only).
-    pub(super) fn transcript_tips(&self) -> Vec<TipInfo> {
-        if !self.is_owner() {
-            return Vec::new();
-        }
-        session_tips(&self.tips_ui.tips, self.active_session_id.as_deref(), self.active_subagent_id())
-            .into_iter()
-            .cloned()
-            .collect()
     }
 
     /// teacode's own tip for this device, if one shows (owner only).
@@ -129,8 +115,8 @@ impl TeaCodeApp {
                 .child(icon(Icon::Check, scale::ICON_SM, tint(colors::ACCENT_GREEN(), 0.7)))
                 .child(div().flex_shrink_0().max_w(relative(0.6)).truncate().child(tip.title.clone()))
                 .when_some(last, |d, t| d.child(div().min_w_0().truncate().opacity(0.75).child(format!("· {t}"))));
-            // teacode's own fades out over its last moments; an agent's stays as a trace.
-            if tip.source == "agent" || crate::theme::reduce_motion() {
+            // It fades out over its last moments.
+            if crate::theme::reduce_motion() {
                 return line.into_any_element();
             }
             return line
@@ -208,10 +194,6 @@ impl TeaCodeApp {
                     text_button(format!("tip-never-{id}"), "Don't show again", muted)
                         .on_click(cx.listener(move |this, _e, _w, cx| this.dismiss_tip(&never, true, cx))),
                 );
-            if tip.source == "agent" {
-                let who = tip.agent.clone().unwrap_or_else(|| "an agent".into());
-                row = row.child(div().ml_auto().text_size(px(11.)).text_color(muted).child(format!("From {who}")));
-            }
             row
         });
 

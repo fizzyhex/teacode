@@ -2119,7 +2119,7 @@ button:disabled {
   }
 }
 
-/* Tips (`tc tip`, teacode's own): a decision left for the owner, inline in the
+/* Tips (teacode's own): a decision left for the owner, inline in the
    transcript and lighter than a message. No frame, no fill: a small leaf
    sparkle, quiet text, the command in subdued mono (desktop: app/tips.rs). */
 .tip-note {
@@ -2195,12 +2195,6 @@ button:disabled {
 }
 
 .tip-quiet {
-  color: var(--text-muted);
-}
-
-.tip-source {
-  margin-left: auto;
-  font-size: 11.5px;
   color: var(--text-muted);
 }
 

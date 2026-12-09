@@ -1,29 +1,28 @@
-import { tipOutcome, tipSource } from "../lib/tips.ts";
+import { tipOutcome } from "../lib/tips.ts";
 import type { TipInfo } from "../lib/protocol.ts";
 import { acceptTip, dismissTip } from "../state/tips.ts";
 import { Brewing } from "./Brewing.tsx";
 import { Icon } from "./Icon.tsx";
 
 /**
- * A tip, inline in the transcript (desktop: crates/teacode-ui/src/app/tips.rs):
- * a decision left for the owner, lighter than a message. No frame or fill: a
+ * teacode's own tip, at the end of the transcript (desktop:
+ * crates/teacode-ui/src/app/tips.rs): a decision left for the owner, lighter
+ * than a message. No frame or fill: a
  * small sparkle, the title, one line of why, the exact command it runs in
  * quiet mono, then the action, "Not now" and "Don't show again". Running, the
  * actions give way to "Running…"; a failure says why and offers Try again.
- * Done, it settles to one line: an agent's stays there as a trace of what was
- * decided, teacode's own fades (the daemon drops it a moment later).
+ * Done, it settles to one line and fades (the daemon drops it a moment later).
  * Dismissed, it leaves nothing.
  */
 export function TipNote({ tip }: { tip: TipInfo }) {
   const outcome = tipOutcome(tip);
-  const source = tipSource(tip);
   const waiting = tip.state === "open";
   const failed = tip.state === "failed";
 
   if (tip.state === "done") {
     return (
       <div
-        class={`tip-note tip-resolved${tip.source === "agent" ? "" : " tip-fleeting"}`}
+        class="tip-note tip-resolved tip-fleeting"
         role="note"
         data-tip-id={tip.id}
       >
@@ -67,7 +66,6 @@ export function TipNote({ tip }: { tip: TipInfo }) {
             <button type="button" class="text-btn text-btn-xs tip-quiet" onClick={() => void dismissTip(tip.id, true)}>
               Don't show again
             </button>
-            {source && <span class="tip-source">{source}</span>}
           </div>
         )}
       </div>

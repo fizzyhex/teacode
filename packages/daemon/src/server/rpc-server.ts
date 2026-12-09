@@ -81,7 +81,6 @@ import {
   type SessionFileTranscript,
 } from "./web.ts";
 import { statTranscriptFiles } from "./file-stat.ts";
-import { handleTipApi } from "./tip-api.ts";
 import { TipService, type TipDetector, type TipRunner } from "../tips/tip-service.ts";
 import { autostartDetector, claudeUpdateDetector } from "../tips/detectors.ts";
 import { updateDetector } from "../tips/update-check.ts";
@@ -257,7 +256,7 @@ export class DaemonRpcServer implements UiCommandRouter {
   readonly mesh: MeshService;
   /** `peer.install` (created on first use). */
   private peerInstaller: PeerInstaller | null = null;
-  /** Decisions left for the owner (`tc tip`, built-in detectors). */
+  /** Decisions left for the owner by teacode's own detectors. */
   readonly tips: TipService;
 
   constructor(
@@ -390,10 +389,7 @@ export class DaemonRpcServer implements UiCommandRouter {
     const port = this.opts.port ?? Number(process.env.TEACODE_PORT ?? 4789);
     const hostname = this.opts.hostname ?? process.env.TEACODE_HOST ?? "127.0.0.1";
 
-    this.unsubscribeEngine = this.engine.onEvent((event) => {
-      this.broadcastEvent(event);
-      if (event.type === "session.deleted") this.tips.dropSession(event.sessionId);
-    });
+    this.unsubscribeEngine = this.engine.onEvent((event) => this.broadcastEvent(event));
     this.tips.start();
     this.engine.setUiCommandRouter(this);
     // `tc switch` tickets act with their message author's access as it is now.
@@ -613,9 +609,6 @@ export class DaemonRpcServer implements UiCommandRouter {
       server.timeout(req, 0);
       try {
         const body = (await req.json()) as Record<string, unknown>;
-        if (url.pathname === "/api/tip" || url.pathname.startsWith("/api/tip/")) {
-          return await handleTipApi(this.tips, this.engine, url.pathname, body);
-        }
         return await handleAgentApiHolding(this.engine, url.pathname, body);
       } catch (err) {
         return Response.json({ error: err instanceof Error ? err.message : String(err) }, { status: 500 });

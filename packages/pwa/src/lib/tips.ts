@@ -20,8 +20,3 @@ function lastLine(output: string | undefined): string | undefined {
   const lines = (output ?? "").split("\n").map((l) => l.trim()).filter(Boolean);
   return lines.length > 0 ? lines[lines.length - 1] : undefined;
 }
-
-/** Who left it, for the card's corner: teacode's own tips say nothing. */
-export function tipSource(tip: TipInfo): string | null {
-  return tip.source === "agent" ? `From ${tip.agent ?? "an agent"}` : null;
-}

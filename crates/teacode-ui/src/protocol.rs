@@ -249,7 +249,6 @@ pub enum TipState {
     Running,
     Done,
     Failed,
-    Dismissed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,74 +269,34 @@ pub struct TipInfo {
     pub id: String,
     #[serde(default)]
     pub key: String,
-    /// "teacode" (a built-in detector) or "agent" (`tc tip`).
-    pub source: String,
     pub title: String,
     #[serde(default)]
     pub why: Option<String>,
     #[serde(default)]
     pub action: Option<TipAction>,
-    /// The session it belongs to; none: every session on this device.
-    #[serde(default)]
-    pub session_id: Option<String>,
-    /// The subagent that left it (its tab shows it); none: the main conversation.
-    #[serde(default)]
-    pub subagent_id: Option<String>,
-    #[serde(default)]
-    pub agent: Option<String>,
     pub state: TipState,
     #[serde(default)]
     pub result: Option<TipResult>,
     #[serde(default)]
-    pub muted: Option<bool>,
-    #[serde(default)]
     pub created_at: String,
 }
 
-/// The agent tips that sit in a transcript, each where its agent left it
-/// (protocol tip-pick.ts): the open session's (in a subagent's tab, that
-/// subagent's) that aren't closed. A successful one stays as a one-line note.
-pub fn session_tips<'a>(tips: &'a [TipInfo], session_id: Option<&str>, subagent_id: Option<&str>) -> Vec<&'a TipInfo> {
-    let Some(session_id) = session_id else { return Vec::new() };
-    tips.iter()
-        .filter(|t| t.session_id.as_deref() == Some(session_id))
-        .filter(|t| t.subagent_id.as_deref() == subagent_id)
-        .filter(|t| t.state != TipState::Dismissed)
-        .collect()
-}
-
-/// The one device-wide tip (teacode's own) a transcript shows at its end
-/// (protocol tip-pick.ts): one being run or just run first, then the newest.
-/// Only in a session on this device, never a linked device's (`@device/id`).
-/// While the session has an agent tip unresolved, teacode's waits (hidden) so
-/// at most one decision shows; one being run or just run is never pulled away.
+/// The one tip (teacode's own, for this device) a transcript shows at its
+/// end (protocol tip-pick.ts): one being run or just run first, then the
+/// newest. Only in a session on this device, never a linked device's
+/// (`@device/id`).
 pub fn device_tip<'a>(tips: &'a [TipInfo], session_id: Option<&str>) -> Option<&'a TipInfo> {
     let session_id = session_id?;
     if session_id.starts_with('@') {
         return None;
     }
-    let visible: Vec<&TipInfo> = tips
-        .iter()
-        .filter(|t| t.session_id.is_none() && t.state != TipState::Dismissed)
-        .collect();
     let newest = |pred: &dyn Fn(&TipInfo) -> bool| {
-        visible
-            .iter()
-            .copied()
-            .filter(|t| pred(t))
-            .fold(None::<&TipInfo>, |best, t| match best {
-                Some(b) if b.created_at >= t.created_at => Some(b),
-                _ => Some(t),
-            })
+        tips.iter().filter(|t| pred(t)).fold(None::<&TipInfo>, |best, t| match best {
+            Some(b) if b.created_at >= t.created_at => Some(b),
+            _ => Some(t),
+        })
     };
-    let pick = newest(&|t| t.state != TipState::Open).or_else(|| newest(&|_| true))?;
-    let waiting = matches!(pick.state, TipState::Open | TipState::Failed);
-    (!(waiting && has_open_agent_tip(tips, session_id))).then_some(pick)
-}
-
-/// The session's own transcript has an agent tip still to decide (not done, not dismissed).
-pub fn has_open_agent_tip(tips: &[TipInfo], session_id: &str) -> bool {
-    session_tips(tips, Some(session_id), None).iter().any(|t| t.source == "agent" && t.state != TipState::Done)
+    newest(&|t| t.state != TipState::Open).or_else(|| newest(&|_| true))
 }
 
 /// `settings.get` / `settings.updated`.
@@ -2104,41 +2063,24 @@ mod tests {
         let ev = parse_daemon_event(json!({
             "type": "tips.updated",
             "tips": [
-                { "id": "dev1", "key": "autostart:strata", "source": "teacode", "title": "Start strata when you sign in?",
+                { "id": "dev1", "key": "autostart:strata", "title": "Start strata when you sign in?",
                   "why": "It's answering at 127.0.0.1:8080, but nothing starts it after a restart.",
                   "action": { "label": "Start at sign-in", "command": "schtasks /Change /TN \\strata-gsq /ENABLE" },
                   "state": "open", "createdAt": "2026-12-09T10:00:05Z" },
-                { "id": "mine", "key": "agent:x", "source": "agent", "title": "Sync?", "sessionId": "s1", "agent": "Claude",
-                  "state": "open", "createdAt": "2026-12-09T10:00:01Z" },
-                { "id": "ran", "key": "agent:y", "source": "agent", "title": "Ran", "sessionId": "s2",
+                { "id": "ran", "key": "claude-update:2.1.302", "title": "Update Claude Code?",
                   "state": "failed", "createdAt": "2026-12-09T10:00:00Z",
                   "result": { "ok": false, "exitCode": 5, "output": "Access is denied.", "finishedAt": "x" } }
             ]
         }));
         let Some(DaemonEvent::TipsUpdated { tips }) = ev else { panic!("wrong variant") };
         assert_eq!(tips[0].action.as_ref().unwrap().command, "schtasks /Change /TN \\strata-gsq /ENABLE");
-        assert_eq!(tips[2].result.as_ref().unwrap().exit_code, Some(5));
-        let ids = |v: Vec<&TipInfo>| v.into_iter().map(|t| t.id.clone()).collect::<Vec<_>>();
-        assert_eq!(ids(session_tips(&tips, Some("s1"), None)), vec!["mine"]);
-        assert_eq!(ids(session_tips(&tips, Some("s2"), None)), vec!["ran"]);
-        assert!(session_tips(&tips, Some("s1"), Some("sub")).is_empty());
-        assert!(session_tips(&tips, None, None).is_empty());
-        // teacode's own: one, in any session on this device, never a linked one's.
+        assert_eq!(tips[1].result.as_ref().unwrap().exit_code, Some(5));
+        // One, in any session on this device, never a linked one's: a run's outcome first, then the newest.
         assert!(device_tip(&tips, Some("@laptop/s1")).is_none());
-        assert_eq!(device_tip(&tips, Some("s9")).map(|t| t.id.as_str()), Some("dev1"));
         assert!(device_tip(&tips, None).is_none());
-        // ...but it waits while the session has an agent tip open (s1), and returns once that's closed.
-        assert!(device_tip(&tips, Some("s1")).is_none());
-        assert!(device_tip(&tips, Some("s2")).is_none(), "an agent's failed tip is still unresolved");
-        let mut later = tips.clone();
-        later[1].state = TipState::Done;
-        assert_eq!(device_tip(&later, Some("s1")).map(|t| t.id.as_str()), Some("dev1"));
-        later[1].state = TipState::Dismissed;
-        assert_eq!(device_tip(&later, Some("s1")).map(|t| t.id.as_str()), Some("dev1"));
-        // A teacode tip already running isn't pulled away by a new agent tip.
-        let mut running = tips.clone();
-        running[0].state = TipState::Running;
-        assert_eq!(device_tip(&running, Some("s1")).map(|t| t.id.as_str()), Some("dev1"));
+        assert_eq!(device_tip(&tips, Some("s9")).map(|t| t.id.as_str()), Some("ran"));
+        assert_eq!(device_tip(&tips[..1], Some("s9")).map(|t| t.id.as_str()), Some("dev1"));
+        assert!(device_tip(&[], Some("s9")).is_none());
         // An endpoint's autostart round-trips; one without it doesn't send null (that would clear it).
         let ep: OpenAICompatEndpointInfo = serde_json::from_value(json!({
             "name": "strata", "baseUrl": "http://127.0.0.1:8080/v1", "hasApiKey": false,
