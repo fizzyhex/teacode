@@ -32,26 +32,50 @@ function ReviewerSelect({
   value,
   inherit,
   own,
+  modelOff,
   label,
   onChange,
+  onModelOff,
 }: {
   value: string;
   /** Offer "Same as default" (agents). */
   inherit?: boolean;
   /** Offer "Agent's own": a string for its name, true for the global row. */
   own?: string | boolean;
+  /** Models are greyed out (the agent's own reviewer takes none): picking one calls onModelOff instead. */
+  modelOff?: boolean;
   label: string;
   onChange: (choice: string) => void;
+  onModelOff?: () => void;
 }) {
   const list = reviewerModels(models.value);
   return (
-    <select class="input approvals-select" aria-label={label} value={value} onChange={(e) => onChange((e.target as HTMLSelectElement).value)}>
+    <select
+      class="input approvals-select"
+      aria-label={label}
+      value={value}
+      onChange={(e) => {
+        const el = e.target as HTMLSelectElement;
+        if (modelOff && el.value.startsWith("model:")) {
+          // A disabled option can't be tapped at all, so it stays pickable and explains itself instead.
+          el.value = value;
+          onModelOff?.();
+          return;
+        }
+        onChange(el.value);
+      }}
+    >
       {inherit && <option value="">Same as default</option>}
       {own && <option value="own">{typeof own === "string" ? `Agent's own (${own})` : "Agent's own"}</option>}
       <option value="teacode">teacode reviewer · session model</option>
       {list.map((m) => (
-        <option key={`${m.provider}/${m.id}`} value={`model:${m.provider}/${m.id}`}>
-          {m.nickname || m.displayName}
+        <option
+          key={`${m.provider}/${m.id}`}
+          value={`model:${m.provider}/${m.id}`}
+          class={modelOff ? "approvals-option-off" : undefined}
+          aria-disabled={modelOff ? "true" : undefined}
+        >
+          {modelOff ? `${m.nickname || m.displayName} · not available` : m.nickname || m.displayName}
         </option>
       ))}
     </select>
@@ -80,11 +104,18 @@ function ModeSelect({ value, inherit, label, onChange }: { value: ApprovalMode |
 }
 
 function AgentRow({ agent, mode, reviewer, rules }: { agent: ApprovalAgentInfo; mode?: ApprovalMode; reviewer?: ReviewerConfig; rules?: ReviewerConfig["rules"] }) {
+  const [showModelNote, setShowModelNote] = useState(false);
   return (
     <div class="approvals-row approvals-row-agent">
       <div class="mesh-row-copy">
         <div class="mesh-row-title">{agent.label}</div>
         <div class="approvals-row-sub">{agent.ownReviewer ?? "No own reviewer: uses teacode's reviewer"}</div>
+        {agent.note && <div class="approvals-note approvals-agent-note">{agent.note}</div>}
+        {showModelNote && agent.modelNote && (
+          <div class="approvals-note approvals-model-note" role="note">
+            {agent.modelNote}
+          </div>
+        )}
       </div>
       <div class="approvals-row-controls">
         <ModeSelect value={mode ?? ""} inherit label={`${agent.label}: mode`} onChange={(m) => void setApprovalMode(m, { agentId: agent.id })} />
@@ -92,6 +123,8 @@ function AgentRow({ agent, mode, reviewer, rules }: { agent: ApprovalAgentInfo; 
           value={reviewerChoice(reviewer)}
           inherit
           own={agent.ownReviewer}
+          modelOff={Boolean(agent.modelNote)}
+          onModelOff={() => setShowModelNote(true)}
           label={`${agent.label}: reviewer`}
           onChange={(c) => void configureApprovals({ agentId: agent.id, reviewer: reviewerFromChoice(c, Boolean(agent.ownReviewer), rules) })}
         />

@@ -15,11 +15,14 @@ import { isNativeAgentTransport, type ModelRegistry } from "../models/registry.t
 import type { SessionLogEntry, SessionStore } from "../storage/session-store.ts";
 import { localPort, ProtectedProcesses } from "../tools/protected-processes.ts";
 import type { ShellGateRequest, ShellGateVerdict, ShellManager } from "../tools/shell.ts";
+import { compareVersions } from "../providers/platform.ts";
+import { claudeVersionBlock } from "./claude-launch.ts";
 import { loadClaudeRules } from "./claude-rules.ts";
 import {
   approvalAgentId,
   DEFAULT_APPROVALS,
   MODE_LABELS,
+  OWN_REVIEWER_MODEL_NOTES,
   OWN_REVIEWERS,
   resolveMode,
   resolveReviewer,
@@ -99,6 +102,10 @@ export class Approvals implements ApprovalPolicy {
   private claudeRulesText: { full: string; compact: string } | null = null;
   /** `${sessionId}\0${providerId}` -> why the agent's own reviewer couldn't start (teacode's stands in). */
   private readonly ownUnavailable = new Map<string, string>();
+  /** A session asked Claude's classifier for more than the installed Claude Code can do (`wantsModel`: a chosen model). */
+  private claudeBlockSeen: { wantsModel: boolean } | null = null;
+  /** Called when a session first finds Claude Code too old for its own reviewer (the update tip re-checks). */
+  onOwnReviewerBlocked: (() => void) | null = null;
 
   constructor(private readonly deps: ApprovalsDeps) {
     this.protectedProcs =
@@ -257,7 +264,17 @@ export class Approvals implements ApprovalPolicy {
     if (reviewerEngine(providerId, reviewer) !== "own" || this.ownUnavailable.has(ownKey(sessionId, providerId))) {
       return { mode, ownReviewer: false };
     }
-    const model = reviewer.model ? this.deps.registry.findModel(reviewer.model.provider, reviewer.model.id) : undefined;
+    // Too old for the route: teacode's reviewer stands in, and the sheet and an update tip say why.
+    if (this.versionBlock(providerId, reviewer)) {
+      const wantsModel = Boolean(reviewer.model);
+      if (!this.claudeBlockSeen || (wantsModel && !this.claudeBlockSeen.wantsModel)) {
+        this.claudeBlockSeen = { wantsModel };
+        this.onOwnReviewerBlocked?.();
+      }
+      return { mode, ownReviewer: false };
+    }
+    // An own reviewer that takes no model (Codex's guardian) runs on its own.
+    const model = reviewer.model && !OWN_REVIEWER_MODEL_NOTES[providerId] ? this.deps.registry.findModel(reviewer.model.provider, reviewer.model.id) : undefined;
     return { mode, ownReviewer: true, ...(model ? { reviewerModel: model } : {}) };
   }
 
@@ -268,6 +285,32 @@ export class Approvals implements ApprovalPolicy {
     this.deps.onSessionChanged?.(sessionId);
   }
 
+  /** The installed agent's version (provider detection), and where it lives. */
+  private installed(providerId: string): { version?: string; binaryPath?: string } | undefined {
+    return this.deps.registry.providers?.list?.().find((p) => p.id === providerId);
+  }
+
+  /** Why the installed agent can't run its own reviewer as configured (Claude Code too old); null when it can. */
+  private versionBlock(providerId: string, reviewer: ReviewerConfig): { min: string; reason: string } | null {
+    if (providerId !== "claude-code" || reviewerEngine(providerId, reviewer) !== "own") return null;
+    return claudeVersionBlock(this.installed(providerId)?.version, Boolean(reviewer.model));
+  }
+
+  /**
+   * Whether Claude Code needs an update for what Auto review asks of it: the
+   * defaults (or a session that tried) want its own reviewer, and the
+   * installed version is too old. For the update tip.
+   */
+  claudeUpdateNeeded(): { binaryPath: string; version: string; min: string; reason: string } | null {
+    const installed = this.installed("claude-code");
+    if (!installed?.version || !installed.binaryPath) return null;
+    // What the defaults ask (when Claude's default mode is Auto review), and what a session asked.
+    const byDefault = resolveMode(this.config, "claude-code") === "auto" ? this.versionBlock("claude-code", resolveReviewer(this.config, "claude-code")) : null;
+    const bySession = this.claudeBlockSeen ? claudeVersionBlock(installed.version, this.claudeBlockSeen.wantsModel) : null;
+    const need = [byDefault, bySession].filter((b) => b !== null).sort((a, b) => compareVersions(b!.min, a!.min))[0] ?? null;
+    return need ? { binaryPath: installed.binaryPath, version: installed.version, ...need } : null;
+  }
+
   async info(sessionId?: string): Promise<ApprovalsInfo> {
     const agents: ApprovalAgentInfo[] = [{ id: TEACODE_AGENT_ID, label: "teacode (built-in loop)" }];
     for (const p of this.deps.registry.providers?.list?.() ?? []) {
@@ -275,7 +318,14 @@ export class Approvals implements ApprovalPolicy {
       // Only agents on this computer (or ones already given a setting): the catalog lists every CLI teacode knows.
       const configured = this.config.agentModes[p.id] || this.config.agentReviewers[p.id];
       if ((p.status === "not_installed" || p.status === "unsupported" || p.status === "checking") && !configured) continue;
-      agents.push({ id: p.id, label: p.displayName, ...(OWN_REVIEWERS[p.id] ? { ownReviewer: OWN_REVIEWERS[p.id] } : {}) });
+      agents.push({
+        id: p.id,
+        label: p.displayName,
+        ...(OWN_REVIEWERS[p.id] ? { ownReviewer: OWN_REVIEWERS[p.id] } : {}),
+        ...(OWN_REVIEWER_MODEL_NOTES[p.id] ? { modelNote: OWN_REVIEWER_MODEL_NOTES[p.id] } : {}),
+      });
+      const block = this.versionBlock(p.id, resolveReviewer(this.config, p.id));
+      if (block) agents[agents.length - 1]!.note = `${block.reason} Until then teacode's reviewer stands in.`;
     }
     return {
       enabled: this.config.mode !== "unrestricted",
@@ -289,7 +339,7 @@ export class Approvals implements ApprovalPolicy {
     const agentId = await this.sessionAgentId(sessionId);
     const o = await this.overrides(sessionId);
     const reviewer = resolveReviewer(this.config, agentId, o.reviewer);
-    const ownDown = this.ownUnavailable.get(ownKey(sessionId, agentId));
+    const ownDown = this.ownUnavailable.get(ownKey(sessionId, agentId)) ?? this.versionBlock(agentId, reviewer)?.reason;
     const engine = ownDown ? "teacode" : reviewerEngine(agentId, reviewer);
     const model = reviewer.model ? this.deps.registry.findModel(reviewer.model.provider, reviewer.model.id) : undefined;
     const sessionModel = this.deps.turnModel(sessionId) ?? (await this.deps.sessionModel?.(sessionId).catch(() => undefined));
@@ -298,7 +348,9 @@ export class Approvals implements ApprovalPolicy {
     let note: string | undefined;
     if (engine === "own") {
       label = OWN_REVIEWERS[agentId]!;
-      if (model) label = `${label} · ${name(model)}`;
+      const modelNote = OWN_REVIEWER_MODEL_NOTES[agentId];
+      if (model && modelNote) note = `${name(model)} isn't used: ${modelNote}`;
+      else if (model) label = `${label} · ${name(model)}`;
     } else {
       const judge = model ?? (sessionModel && !isNativeAgentTransport(sessionModel.transport) ? sessionModel : undefined);
       label = `teacode reviewer${judge ? ` · ${name(judge)}` : ""}${reviewer.rules === "claude-code" ? " · Claude Code rules" : ""}`;

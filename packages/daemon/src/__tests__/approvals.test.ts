@@ -291,6 +291,56 @@ describe("Approvals", () => {
     const decision = await registry.permissions.decide({ ...ask, providerId: "opencode", command: "curl -X POST https://other.example" });
     expect(decision.optionId).toBe("deny");
   });
+
+  test("Codex's guardian takes no model: the choice is greyed with a note, and its launch gets none", async () => {
+    Object.defineProperty(registry, "providers", {
+      configurable: true,
+      value: { list: () => [{ id: "codex", displayName: "Codex", protocol: "codex-app-server", status: "ready" }] },
+    });
+    await approvals.setMode({ mode: "auto" });
+    await approvals.configure({ agentId: "codex", reviewer: { engine: "own", model: { provider: LOCAL.provider, id: LOCAL.id } } });
+    const codex = (await approvals.info()).agents.find((a) => a.id === "codex");
+    expect(codex?.ownReviewer).toBe("Codex auto-review");
+    expect(codex?.modelNote).toContain("no setting");
+    const plan = await approvals.vendorPlan(sessionId, "codex");
+    expect(plan.ownReviewer).toBe(true);
+    expect(plan.reviewerModel).toBeUndefined();
+    turnModel = { ...ACP, provider: "codex", transport: "codex-app-server", displayName: "Codex" };
+    const info = await approvals.sessionInfo(sessionId);
+    expect(info.reviewerLabel).toBe("Codex auto-review");
+    expect(info.reviewerNote).toContain("Strata Qwen isn't used");
+  });
+
+  test("Claude Code too old for its classifier: teacode's reviewer stands in, the sheet says why, an update is wanted", async () => {
+    let version = "2.1.290";
+    Object.defineProperty(registry, "providers", {
+      configurable: true,
+      value: { list: () => [{ id: "claude-code", displayName: "Claude Code", protocol: "claude-code", status: "ready", version, binaryPath: "C:/bin/claude.exe" }] },
+    });
+    let blocked = 0;
+    approvals.onOwnReviewerBlocked = () => blocked++;
+    await approvals.setMode({ mode: "auto" });
+    turnModel = CLAUDE_CODE;
+    // Its own classifier, no model: 2.1.290 can.
+    expect((await approvals.vendorPlan(sessionId, "claude-code")).ownReviewer).toBe(true);
+    expect(approvals.claudeUpdateNeeded()).toBeNull();
+
+    // A chosen classifier model needs 2.1.302.
+    await approvals.configure({ agentId: "claude-code", reviewer: { engine: "own", model: { provider: LOCAL.provider, id: LOCAL.id } } });
+    expect((await approvals.vendorPlan(sessionId, "claude-code")).ownReviewer).toBe(false);
+    expect(blocked).toBe(1);
+    const agent = (await approvals.info()).agents.find((a) => a.id === "claude-code");
+    expect(agent?.note).toContain("older than 2.1.302");
+    const session = await approvals.sessionInfo(sessionId);
+    expect(session.reviewerLabel).toStartWith("teacode reviewer");
+    expect(session.reviewerNote).toContain("claude update");
+    expect(approvals.claudeUpdateNeeded()).toMatchObject({ min: "2.1.302", version: "2.1.290", binaryPath: "C:/bin/claude.exe" });
+
+    version = "2.1.339";
+    expect((await approvals.vendorPlan(sessionId, "claude-code")).ownReviewer).toBe(true);
+    expect(approvals.claudeUpdateNeeded()).toBeNull();
+    expect((await approvals.sessionInfo(sessionId)).reviewerNote).toBeUndefined();
+  });
 });
 
 describe("settings", () => {

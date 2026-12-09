@@ -35,6 +35,15 @@ export const OWN_REVIEWERS: Record<string, string> = {
 };
 
 /**
+ * Own reviewers that can't be given a model, and why: a model choice for that
+ * agent is greyed out in the settings and this note explains it.
+ */
+export const OWN_REVIEWER_MODEL_NOTES: Record<string, string> = {
+  codex:
+    "Codex's guardian (approvals_reviewer = auto_review) has no setting or app-server field that takes a model, so it reviews with Codex's own model.",
+};
+
+/**
  * Who reviews in Auto review: the agent's own (when it has one and the
  * config doesn't ask for teacode's), else teacode's reviewer.
  */
