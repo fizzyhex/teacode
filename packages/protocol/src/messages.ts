@@ -665,6 +665,53 @@ export const UserMessageSchema = z.object({
 });
 export type UserMessage = z.infer<typeof UserMessageSchema>;
 
+/**
+ * What a local server (llama.cpp `timings`, Ollama's final chunk) said about one call.
+ * Speeds in tokens per second, times in milliseconds.
+ */
+export const ServerTimingsSchema = z.object({
+  promptTokens: z.number().optional(),
+  promptMs: z.number().optional(),
+  promptPerSecond: z.number().optional(),
+  predictedTokens: z.number().optional(),
+  predictedMs: z.number().optional(),
+  predictedPerSecond: z.number().optional(),
+  /** Speculative decoding: tokens drafted, and how many of them the model kept. */
+  draftTokens: z.number().optional(),
+  draftAccepted: z.number().optional(),
+});
+export type ServerTimings = z.infer<typeof ServerTimingsSchema>;
+
+/**
+ * How one turn ran, for the model profile's Performance section. Token counts
+ * are sums over the turn's model calls (steps); speeds are over the steps that
+ * measured one. Absent fields were not measured.
+ */
+export const TurnPerfSchema = z.object({
+  /** Model calls in the turn. */
+  steps: z.number(),
+  toolCalls: z.number(),
+  inputTokens: z.number(),
+  outputTokens: z.number(),
+  cacheReadTokens: z.number(),
+  cacheWriteTokens: z.number(),
+  /** Prompt size of the turn's last call (input + cache read + cache write). */
+  promptTokens: z.number().optional(),
+  /** Output tokens per second while generating: the server's figure, else measured first to last token. */
+  decodeTps: z.number().optional(),
+  /** "server": reported by the server; "client": measured by teacode from the stream. */
+  decodeSource: z.enum(["server", "client"]).optional(),
+  /** Request sent to first streamed token, first call of the turn. */
+  ttftMs: z.number().optional(),
+  /** Prompt tokens per second, as the server reported it. */
+  prefillTps: z.number().optional(),
+  draftTokens: z.number().optional(),
+  draftAccepted: z.number().optional(),
+  /** What the provider's price list makes the turn cost, in US dollars (priced cloud models only). */
+  costUsd: z.number().optional(),
+});
+export type TurnPerf = z.infer<typeof TurnPerfSchema>;
+
 export const TurnInfoSchema = z.object({
   id: z.string(),
   startedAt: z.string(),
@@ -674,6 +721,9 @@ export const TurnInfoSchema = z.object({
   usagePercent: z.number().optional(),
   usageLabel: z.string().optional(),
   subagentId: z.string().optional(),
+  /** `provider/id` of the model that ran it; absent on turns from before it was kept. */
+  model: z.string().optional(),
+  perf: TurnPerfSchema.optional(),
   /** Why the turn failed (a provider or peer error), kept so the transcript still shows it later. */
   error: z.string().optional(),
 });
@@ -1062,6 +1112,10 @@ export const WireStreamChunkSchema = z.discriminatedUnion("type", [
     contextTokens: z.number().optional(),
     /** The context window the provider reported for the call. */
     contextWindow: z.number().optional(),
+    /** The call's price in US dollars, for models with a price list. */
+    costUsd: z.number().optional(),
+    /** What a local server reported about the call's speed. */
+    timings: ServerTimingsSchema.optional(),
   }),
   /** A vendor agent compacted its own context (Claude Code compact_boundary, Codex contextCompaction). */
   z.object({
@@ -1948,6 +2002,9 @@ export const DaemonEventSchema = z.discriminatedUnion("type", [
     type: z.literal("turn.finished"),
     sessionId: z.string(),
     turnId: z.string(),
+    /** `provider/id` of the model that ran it. */
+    model: z.string().optional(),
+    perf: TurnPerfSchema.optional(),
     startedAt: z.string().optional(),
     finishedAt: z.string().optional(),
     durationMs: z.number().optional(),

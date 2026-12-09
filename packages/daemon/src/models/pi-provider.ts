@@ -18,12 +18,13 @@ import {
 import { clampMaxTokensToContext } from "@earendil-works/pi-ai/api/simple-options";
 import { estimateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
-import type { ModelInfo, ReasoningLevel } from "@teacode/protocol";
+import type { ModelInfo, ReasoningLevel, ServerTimings } from "@teacode/protocol";
 import { withPlainUserTurn } from "../context/context-overflow.ts";
 import { prepareImageForModel } from "./image-prep.ts";
 import { inferModelModalities } from "./modalities.ts";
 import { OLLAMA_CHAT_API } from "./ollama-chat.ts";
 import { fitReply, type ReplyFit } from "./reply-sizing.ts";
+import { parseServerTimings } from "./server-timings.ts";
 import type { CanonicalMessage, MeasuredUsage, ModelProviderAdapter, StreamChunk, StreamRequest } from "./types.ts";
 
 
@@ -327,10 +328,15 @@ export class PiAiProviderAdapter implements ModelProviderAdapter {
           }
         : undefined;
     const onPayload = local ? withMaxTokens(piModel, local.maxTokens, researchPayload) : researchPayload;
+    // A local server's own speed figures ride on its last raw event (server-timings.ts).
+    let timings: ServerTimings | undefined;
     const eventStream = this.models.streamSimple(piModel, context, {
       reasoning: toPiThinkingLevel(req.reasoning),
       cacheRetention: "long",
       signal: req.signal,
+      onProviderStreamEvent: (raw) => {
+        timings = parseServerTimings(raw) ?? timings;
+      },
       ...(onPayload ? { onPayload } : {}),
     });
 
@@ -371,6 +377,7 @@ export class PiAiProviderAdapter implements ModelProviderAdapter {
         const cacheReadTokens = usage.cacheRead ?? 0;
         const cacheWriteTokens = usage.cacheWrite ?? 0;
         const totalIn = inputTokens + cacheReadTokens;
+        const costUsd = usage.cost?.total;
         yield {
           type: "usage",
           cacheStats: {
@@ -380,6 +387,8 @@ export class PiAiProviderAdapter implements ModelProviderAdapter {
             cacheWriteTokens,
             cacheHitRate: totalIn > 0 ? cacheReadTokens / totalIn : 0,
           },
+          ...(typeof costUsd === "number" && costUsd > 0 ? { costUsd } : {}),
+          ...(timings ? { timings } : {}),
         };
         yield { type: "done", stopReason: ev.reason };
       } else if (ev.type === "error") {

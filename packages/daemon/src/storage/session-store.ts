@@ -20,6 +20,7 @@ import type {
   SubagentStatus,
   ToolRunInfo,
   TurnInfo,
+  TurnPerf,
   FileRef,
 } from "@teacode/protocol";
 import {
@@ -38,6 +39,7 @@ import { keptOutput } from "../tools/kept-output.ts";
 import { compactionInfos, isContextBoundary } from "../context/active-context.ts";
 import { responseEditedTipNote, responseWrittenTipNote } from "../context/system-prompt.ts";
 import { legacyStepReplies, withStepReplies } from "./step-replies.ts";
+import { backfillTurnPerf } from "../engine/turn-perf.ts";
 
 /** Section id to author, from a log's `section_author` entries (the last one wins). */
 export function sectionAuthorsFrom(entries: SessionLogEntry[]): Map<string, SectionAuthor> {
@@ -161,6 +163,10 @@ export type SessionLogEntry =
       tokensUsed?: number;
       usagePercent?: number;
       usageLabel?: string;
+      /** `provider/id` of the model that ran it (absent from older logs). */
+      model?: string;
+      /** How it ran (engine/turn-perf.ts); absent from older logs. */
+      perf?: TurnPerf;
       /** The turn's error, when it failed. */
       error?: string;
     };
@@ -939,9 +945,16 @@ export class SessionStore {
 
   reconstructTurns(entries: SessionLogEntry[], subagentId?: string): TurnInfo[] {
     const map = new Map<string, TurnInfo>();
+    // Older turns: what their replies in the log still say (model, calls, tokens).
+    const older = entries.some((e) => e.type === "turn" && !e.perf) ? backfillTurnPerf(entries) : undefined;
     for (const entry of entries) {
       if (entry.type === "turn") {
+        const known = entry.perf ? undefined : older?.get(entry.turnId);
+        const model = entry.model ?? known?.model;
+        const perf = entry.perf ?? known?.perf;
         map.set(entry.turnId, {
+          ...(model ? { model } : {}),
+          ...(perf ? { perf } : {}),
           id: entry.turnId,
           startedAt: entry.startedAt,
           finishedAt: entry.finishedAt,
