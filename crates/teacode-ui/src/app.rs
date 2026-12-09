@@ -100,6 +100,7 @@ pub(crate) mod ghost_text;
 mod git_switcher;
 mod instance_pills;
 mod mcp;
+mod tips;
 mod md_blocks;
 mod open_file;
 mod presence;
@@ -921,6 +922,8 @@ pub struct TeaCodeApp {
     devices_ui: DevicesUiState,
     remote_ui: RemoteUiState,
     mcp_ui: McpUiState,
+    /// Decisions left for the owner (tips.rs).
+    tips_ui: tips::TipsUi,
     context_ui: context_ring::ContextUiState,
     /// Which ended turns' tool calls are open (turn_tools.rs).
     turn_tools: turn_tools::TurnToolsUi,
@@ -1341,6 +1344,7 @@ impl TeaCodeApp {
             devices_ui,
             remote_ui: RemoteUiState::new(invite_label_input),
             mcp_ui,
+            tips_ui: Default::default(),
             context_ui: Default::default(),
             turn_tools: Default::default(),
             run_on_ui: RunOnUiState::new(run_on_cwd_input),
@@ -2152,6 +2156,7 @@ impl TeaCodeApp {
                         self.client.call("settings.get", "settings.get", json!({}));
                     }
                 }
+                self.refresh_tips();
             }
             RpcInbox::Disconnected(reason) => {
                 if self.connected && self.auth_error.is_none() {
@@ -2198,6 +2203,9 @@ impl TeaCodeApp {
             }
             RpcInbox::Response { tag, result } if tag.starts_with("composer.") => {
                 self.handle_composer_response(&tag, result, cx);
+            }
+            RpcInbox::Response { tag, result } if tag == "tips.list" || tag.starts_with("tip.") => {
+                self.handle_tips_response(&tag, result, cx);
             }
             RpcInbox::Response { tag, result } if tag.starts_with("mcp.") => {
                 self.handle_mcp_response(&tag, result, cx);
@@ -3075,6 +3083,7 @@ impl TeaCodeApp {
                 self.mcp_ui.servers = servers;
                 self.mcp_ui.loading = false;
             }
+            DaemonEvent::TipsUpdated { tips } => self.apply_tips(tips, cx),
             DaemonEvent::SessionDeleted { session_id } => self.on_session_deleted(session_id, cx),
             _ => {}
         }
@@ -10950,6 +10959,7 @@ impl TeaCodeApp {
         let schedule_tray = self.render_schedule_tray(cx);
         let running_tasks = self.render_running_tasks(cx);
         let command_card = self.render_command_card(cx);
+        let tip_card = self.render_tip_card(cx);
 
         div()
             .w_full()
@@ -10966,6 +10976,8 @@ impl TeaCodeApp {
             .children(setup_card)
             .children(schedule_tray)
             .children(running_tasks)
+            // A decision left for the owner (tips.rs), one at a time.
+            .children(tip_card)
             // The slash command's card sits right over the composer; the pills stay above it.
             .children(command_card)
             .child(

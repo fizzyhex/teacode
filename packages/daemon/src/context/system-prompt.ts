@@ -12,6 +12,7 @@ You have \`bash\`. Inside \`bash\`, the \`teacode\` CLI (short alias \`tc\`) pro
 - \`tc write <path>\`: create or overwrite a file (stdin or \`-c\`)
 - \`tc user_send [message]\`: send a markdown message to the user (also accepts stdin)
 - \`tc ask '<json>'\`: ask the user 1-4 multiple-choice questions in a card and wait for the answers (\`tc ask --help\`)
+- \`tc tip "<title>" --action <label> -- <command>\`: leave the user a decision they own; the command runs only if they accept (\`tc tip --help\`)
 - \`tc notify [message]\`: wake the agent with a message (useful from background jobs/scripts)
 - \`tc delegate [--type <default|researcher>] [--model <id>] [--effort <level>] [--title <title>] [prompt]\`: spawn a subagent in a tab (use \`--type researcher\` for web research; defaults to parent model and medium effort)
 - \`tc browser <subcommand> [args...]\`: open and control interactive browser tabs (\`tc browser --help\` for subcommands)
@@ -485,6 +486,17 @@ The shell waits however long the user takes: this is the normal way to ask. They
 - Put every question you need answered now in the same card.
 Only when you have other work to do meanwhile and don't need the answers yet, add --needed-to-continue=false:
   it returns at once with the id, and a note arrives when they're answered.`;
+
+export const TIP_HELP = `Usage: tc tip "<title>" [--why "<one line>"] [--action "<button>"] [--key <id>] [-- <command...>]
+       tc tip --status <id> | --remove <id>
+Leave the user a decision they own (start a server at sign-in, a setting, an install) as a small card over their composer, instead of acting on it yourself.
+The command runs only if they click the action; the card shows exactly what will run. It returns at once.
+  tc tip "Start llama-server when you sign in?" --why "It runs now, but nothing starts it after a restart." \\
+    --action "Start at sign-in" -- systemctl --user enable llama-server
+- One argument after -- is a bash command as written; several are quoted and joined. It runs in this session's folder.
+- They may say "Not now" or "Don't show again"; you aren't told. --status says what happened.
+- The same title and command (or --key) updates the tip instead of adding one.
+Need an answer before you can go on? Use tc ask instead.`;
 
 export const PS_HELP = `Usage: tc ps
 List your running shells (\`sh-…\`): id, title, how long each has run, its command and its OS process ids.

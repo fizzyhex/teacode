@@ -59,6 +59,7 @@ export type {
   SessionSummary,
   SubagentDetail,
   SubagentStatus,
+  TipInfo,
   ToolRunInfo,
   ToolRunStatus,
   TurnInfo,
