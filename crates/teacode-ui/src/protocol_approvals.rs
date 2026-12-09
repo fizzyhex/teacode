@@ -97,6 +97,9 @@ pub struct ApprovalAgentInfo {
     /// Its own reviewer takes no model (Codex's guardian): model choices are greyed out, and this says why.
     #[serde(default)]
     pub model_note: Option<String>,
+    /// Why its own reviewer can't run as set up (e.g. Claude Code too old); teacode's stands in.
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

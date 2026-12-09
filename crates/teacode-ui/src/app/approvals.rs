@@ -770,16 +770,22 @@ impl TeaCodeApp {
                 )
                 .into_any_element();
             defaults.push(setting_row(&format!("agent-{}", agent.id), agent.label.clone(), sub, controls, true));
-            if let Some(note) = self.model_note(info, &agent.id, Some(&agent.id)) {
+            // Why its own reviewer can't run as set up (amber), and a greyed model choice's reason once clicked.
+            let notes = [
+                (agent.note.clone(), "note", colors::ACCENT_AMBER()),
+                (self.model_note(info, &agent.id, Some(&agent.id)), "model-note", colors::TEXT_SECONDARY()),
+            ];
+            for (note, key, color) in notes {
+                let Some(note) = note else { continue };
                 defaults.push(
                     div()
-                        .id(SharedString::from(format!("{id_pfx}-model-note-{}", agent.id)))
+                        .id(SharedString::from(format!("{id_pfx}-{key}-{}", agent.id)))
                         .pl(px(14.0))
                         .py(px(6.0))
                         .border_b_1()
                         .border_color(colors::BORDER_SUBTLE())
                         .text_size(px(11.0))
-                        .text_color(colors::TEXT_SECONDARY())
+                        .text_color(color)
                         .child(note)
                         .into_any_element(),
                 );

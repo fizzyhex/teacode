@@ -110,6 +110,7 @@ function AgentRow({ agent, mode, reviewer, rules }: { agent: ApprovalAgentInfo; 
       <div class="mesh-row-copy">
         <div class="mesh-row-title">{agent.label}</div>
         <div class="approvals-row-sub">{agent.ownReviewer ?? "No own reviewer: uses teacode's reviewer"}</div>
+        {agent.note && <div class="approvals-note approvals-agent-note">{agent.note}</div>}
         {showModelNote && agent.modelNote && (
           <div class="approvals-note approvals-model-note" role="note">
             {agent.modelNote}

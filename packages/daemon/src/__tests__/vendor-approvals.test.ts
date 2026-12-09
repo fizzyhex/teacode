@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { ModelInfo } from "@teacode/protocol";
 import { AnthropicGateway } from "../approvals/anthropic-gateway.ts";
-import { claudeApprovalLaunch } from "../approvals/claude-launch.ts";
+import { CLAUDE_AUTO_MODE_MIN, CLAUDE_AUTO_MODE_MODEL_MIN, claudeApprovalLaunch, claudeVersionBlock } from "../approvals/claude-launch.ts";
 import { codexGuardianReview, codexThreadPolicy, codexTurnPolicy } from "../models/native/codex.ts";
 import type { StreamChunk, StreamRequest } from "../models/types.ts";
 
@@ -127,6 +127,15 @@ describe("Claude launch for an approval plan", () => {
     const none = claudeApprovalLaunch({ mode: "auto", ownReviewer: true, reviewerModel: LOCAL }, { baseUrl: () => null, register: () => "" });
     expect(none.permissionMode).toBe("default");
     expect(none.unavailable).toBeTruthy();
+  });
+  test("version floors: server-checked headless auto mode, then a chosen classifier model", () => {
+    expect(claudeVersionBlock(undefined, true)).toBeNull();
+    expect(claudeVersionBlock("2.1.339", true)).toBeNull();
+    expect(claudeVersionBlock("2.1.250", false)?.min).toBe(CLAUDE_AUTO_MODE_MIN);
+    expect(claudeVersionBlock("2.1.250", false)?.reason).toContain("January 15, 2027");
+    expect(claudeVersionBlock("2.1.290", false)).toBeNull();
+    expect(claudeVersionBlock("2.1.290", true)?.min).toBe(CLAUDE_AUTO_MODE_MODEL_MIN);
+    expect(claudeVersionBlock("2.1.290", true)?.reason).toContain("claude update");
   });
 });
 

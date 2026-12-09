@@ -9,7 +9,7 @@ import { ModelRegistry } from "../models/registry.ts";
 import { SessionEngine } from "../engine/session-engine.ts";
 import { DaemonRpcServer } from "../server/rpc-server.ts";
 import { TipService, TIP_DONE_LINGER_MS, UNLESS_TIMEOUT_MS, type TipCandidate, type TipDetector, type TipRunner } from "../tips/tip-service.ts";
-import { autostartDetector, scheduledTaskEnabled, type Exec } from "../tips/detectors.ts";
+import { autostartDetector, claudeUpdateDetector, scheduledTaskEnabled, type Exec } from "../tips/detectors.ts";
 import { shellQuote, tipCommandFromArgv } from "../tips/command.ts";
 import { mergeEndpointKeys, readSettings, settingsInfo, writeSettings } from "../storage/settings.ts";
 import { METHOD_RULES } from "../auth/authorization.ts";
@@ -275,6 +275,28 @@ describe("tips: autostart detector", () => {
       hasApiKey: false,
       autostart: strata.autostart,
     });
+  });
+});
+
+describe("tips: claude-update detector", () => {
+  const need = { binaryPath: "C:/bin/claude.exe", version: "2.1.290", min: "2.1.302", reason: "Claude Code 2.1.290 is older than 2.1.302. Update it (claude update)." };
+
+  test("too old for what Auto review asks: offers `claude update` with the copy teacode drives", async () => {
+    const d = claudeUpdateDetector({ need: () => need, readVersion: async () => "2.1.290" });
+    const [tip] = await d.detect();
+    expect(tip?.key).toBe("claude-update:2.1.302");
+    expect(tip?.action?.command).toBe("claude update");
+    expect(tip?.run).toEqual({ argv: ["C:/bin/claude.exe", "update"] });
+    expect(tip?.why).toContain("teacode's reviewer");
+    expect(tip?.why).not.toContain("(claude update)");
+  });
+
+  test("nothing needed, or already updated elsewhere: no tip, and teacode re-detects the install", async () => {
+    expect(await claudeUpdateDetector({ need: () => null }).detect()).toEqual([]);
+    let redetected = 0;
+    const d = claudeUpdateDetector({ need: () => need, readVersion: async () => "2.1.339", redetect: () => redetected++ });
+    expect(await d.detect()).toEqual([]);
+    expect(redetected).toBe(1);
   });
 });
 

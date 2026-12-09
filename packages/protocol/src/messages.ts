@@ -482,6 +482,8 @@ export const ApprovalAgentInfoSchema = z.object({
   ownReviewer: z.string().optional(),
   /** Its own reviewer can't take a model (Codex's guardian): model choices are greyed out, and this says why. */
   modelNote: z.string().optional(),
+  /** Why its own reviewer can't run as set up (e.g. Claude Code too old for auto mode); teacode's stands in. */
+  note: z.string().optional(),
 });
 export type ApprovalAgentInfo = z.infer<typeof ApprovalAgentInfoSchema>;
 

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { ModelInfo } from "@teacode/protocol";
 import { writePrivateFileAtomic } from "../auth/tokens.ts";
 import type { VendorApprovalPlan, VendorModelGateway } from "../models/native/permissions.ts";
+import { compareVersions } from "../providers/platform.ts";
 
 /** How a Claude Code process starts for an approval plan. */
 export interface ClaudeApprovalLaunch {
@@ -19,6 +20,36 @@ export interface ClaudeApprovalLaunch {
   key: string;
   /** Why Claude's own reviewer can't be used as asked (teacode's reviewer stands in). */
   unavailable?: string;
+}
+
+/**
+ * The Claude Code versions the auto-mode route needs (code.claude.com/docs/en/permission-modes).
+ * teacode runs Claude headless (`-p`, stream-json): from 2.1.278 such a session
+ * has the server check its actions; older ones make their own classifier
+ * requests, which Claude says end by January 15, 2027 (then every checked
+ * action asks or is denied). `CLAUDE_CODE_AUTO_MODE_MODEL`, for a chosen
+ * classifier model (teacode's models reach it that way, through the gateway),
+ * needs 2.1.302.
+ */
+export const CLAUDE_AUTO_MODE_MIN = "2.1.278";
+export const CLAUDE_AUTO_MODE_MODEL_MIN = "2.1.302";
+
+/** Why the installed Claude Code can't run its own reviewer as asked, and the version that can; null when it can (or the version is unknown). */
+export function claudeVersionBlock(version: string | undefined, wantsModel: boolean): { min: string; reason: string } | null {
+  if (!version) return null;
+  if (compareVersions(version, CLAUDE_AUTO_MODE_MIN) < 0) {
+    return {
+      min: CLAUDE_AUTO_MODE_MIN,
+      reason: `Claude Code ${version} is older than ${CLAUDE_AUTO_MODE_MIN}, the first whose headless auto mode is checked by the server; older ones make their own classifier requests, which end by January 15, 2027. Update it (claude update).`,
+    };
+  }
+  if (wantsModel && compareVersions(version, CLAUDE_AUTO_MODE_MODEL_MIN) < 0) {
+    return {
+      min: CLAUDE_AUTO_MODE_MODEL_MIN,
+      reason: `Claude Code ${version} is older than ${CLAUDE_AUTO_MODE_MODEL_MIN}, the first that runs its classifier on a chosen model (CLAUDE_CODE_AUTO_MODE_MODEL). Update it (claude update).`,
+    };
+  }
+  return null;
 }
 
 /** A model Claude Code can call by its own id (a Claude model on the Anthropic API or Claude Code's own rows). */

@@ -1,5 +1,6 @@
 import type { EndpointAutostart, OpenAICompatEndpoint } from "@teacode/protocol";
 import { normalizeBaseUrl } from "../models/openai-compat.ts";
+import { compareVersions, readVersion } from "../providers/platform.ts";
 import { shellQuote } from "./command.ts";
 import type { TipCandidate, TipDetector } from "./tip-service.ts";
 
@@ -102,6 +103,53 @@ export function autostartTip(endpoint: OpenAICompatEndpoint, autostart: Endpoint
     why: `It's answering at ${hostOf(endpoint.baseUrl)}, but nothing starts it after a restart.`,
     action: { label: "Start at sign-in", command: argv.map(shellQuote).join(" ") },
     run: { argv },
+  };
+}
+
+/** What Auto review needs of Claude Code that the installed copy lacks (Approvals.claudeUpdateNeeded). */
+export interface ClaudeUpdateNeed {
+  binaryPath: string;
+  version: string;
+  /** The first version that can. */
+  min: string;
+  reason: string;
+}
+
+/** The tip: run `claude update` with the copy teacode drives. */
+export function claudeUpdateTip(need: ClaudeUpdateNeed): TipCandidate {
+  return {
+    key: `claude-update:${need.min}`,
+    title: "Update Claude Code for Auto review?",
+    why: `${need.reason.replace(/ Update it \(claude update\)\.$/, "")} Until then teacode's reviewer checks Claude's actions instead.`,
+    action: { label: "Update Claude Code", command: "claude update" },
+    run: { argv: [need.binaryPath, "update"] },
+  };
+}
+
+/**
+ * claude-update: Auto review asks Claude Code for its own classifier (or one
+ * on a chosen model) and the installed version is too old for it. The
+ * version is read again on each check, so an update made elsewhere takes the
+ * tip away (and `redetect` refreshes what teacode knows of the install).
+ */
+export function claudeUpdateDetector(deps: {
+  need: () => ClaudeUpdateNeed | null;
+  readVersion?: (binaryPath: string) => Promise<string | undefined>;
+  redetect?: () => void;
+}): TipDetector {
+  const read = deps.readVersion ?? ((path: string) => readVersion(path));
+  return {
+    id: "claude-update",
+    async detect() {
+      const need = deps.need();
+      if (!need) return [];
+      const now = await read(need.binaryPath);
+      if (now && compareVersions(now, need.min) >= 0) {
+        deps.redetect?.();
+        return [];
+      }
+      return [claudeUpdateTip(now ? { ...need, version: now } : need)];
+    },
   };
 }
 
