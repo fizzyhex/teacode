@@ -5,6 +5,7 @@ export type {
   ApprovalAgentInfo,
   ApprovalMode,
   ApprovalsInfo,
+  ClassifierCutoff,
   ReviewerConfig,
   SessionApprovals,
   ToolReview,

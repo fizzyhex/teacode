@@ -6,7 +6,20 @@
 use std::collections::HashSet;
 
 use super::*;
-use crate::protocol::{ApprovalMode, ApprovalsInfo, ReviewerConfig, ReviewerModel, ToolReview};
+use crate::protocol::{ApprovalMode, ApprovalsInfo, ClassifierCutoff, ReviewerConfig, ReviewerModel, ToolReview};
+
+/// A menu hint that lives as long as the app (`MenuEntry` hints are `&'static str`): one leak per distinct text, e.g. "Ends 15 Jan 2027".
+fn intern(text: &str) -> &'static str {
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<Vec<&'static str>>> = OnceLock::new();
+    let mut seen = SEEN.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(known) = seen.iter().find(|s| **s == text) {
+        return known;
+    }
+    let leaked: &'static str = Box::leak(text.to_string().into_boxed_str());
+    seen.push(leaked);
+    leaked
+}
 
 pub(super) struct ApprovalsUiState {
     pub open: bool,
@@ -467,6 +480,7 @@ impl TeaCodeApp {
             div().px(px(10.0)).py(px(5.0)).flex().items_center().justify_between().gap(px(8.0)).text_size(px(11.5)).child(left).child(right).into_any_element()
         };
         let in_popover = id_pfx == "approvals-pop";
+        let cutoff_tag = self.cutoff_tag(format!("{id_pfx}-session-cutoff"), SESSION_NOTE.to_string(), sess.classifier_cutoff.as_ref(), live, cx);
         rows.child(div().mx(px(6.0)).my(px(2.0)).h(px(1.0)).bg(colors::BORDER_SUBTLE()))
             .child(footer_line(
                 div()
@@ -494,6 +508,7 @@ impl TeaCodeApp {
             .when_some(sess.reviewer_note.clone(), |d, note| {
                 d.child(div().px(px(10.0)).pb(px(4.0)).text_size(px(11.0)).text_color(colors::ACCENT_AMBER()).child(note))
             })
+            .when_some(cutoff_tag, |d, tag| d.child(div().px(px(10.0)).pb(px(4.0)).child(tag)))
             .when_some(self.model_note(info, SESSION_NOTE, Some(&sess.agent_id)), |d, note| {
                 d.child(div().px(px(10.0)).pb(px(4.0)).text_size(px(11.0)).text_color(colors::TEXT_SECONDARY()).child(note))
             })
@@ -518,8 +533,32 @@ impl TeaCodeApp {
         if self.approvals_ui.model_note_for.as_deref() != Some(whose) {
             return None;
         }
-        let agent = agent?;
-        info.agents.iter().find(|x| &x.id == agent)?.model_note.clone()
+        let agent = info.agents.iter().find(|x| Some(&x.id) == agent)?;
+        // Codex's guardian takes no model; Claude Code's classifier takes only Claude models once its own requests end.
+        agent.model_note.clone().or_else(|| agent.classifier_cutoff.as_ref().map(|c| c.note.clone()).filter(|n| !n.is_empty()))
+    }
+
+    /// "Ends 15 Jan 2027", muted, where Claude Code's classifier runs on a non-Claude model; clicking it shows the technical note (`whose`, as for greyed models).
+    fn cutoff_tag(&self, id: String, whose: String, cutoff: Option<&ClassifierCutoff>, live: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let c = cutoff.filter(|c| c.in_use && !c.ended)?;
+        Some(
+            div()
+                .id(SharedString::from(id))
+                .text_size(px(11.0))
+                .text_color(colors::TEXT_MUTED())
+                .when(live, |d| {
+                    d.cursor_pointer().hover(|s| s.text_color(colors::TEXT_SECONDARY())).tooltip(tooltip("Why it ends", None)).on_click(cx.listener(
+                        move |this, _ev: &ClickEvent, _w, cx| {
+                            let same = this.approvals_ui.model_note_for.as_deref() == Some(whose.as_str());
+                            this.approvals_ui.model_note_for = if same { None } else { Some(whose.clone()) };
+                            cx.notify();
+                            cx.stop_propagation();
+                        },
+                    ))
+                })
+                .child(format!("Ends {}", c.label))
+                .into_any_element(),
+        )
     }
 
     pub(super) fn approvals_snapshot(&self) -> ApprovalsSnapshot {
@@ -540,13 +579,13 @@ impl TeaCodeApp {
     }
 
     /// A menu of options under the clicked control.
-    fn approvals_menu(&mut self, pos: Point<Pixels>, options: Vec<(String, bool, ApprovalsMenuAction)>, cx: &mut Context<Self>) {
+    fn approvals_menu(&mut self, pos: Point<Pixels>, options: Vec<(String, Option<String>, bool, ApprovalsMenuAction)>, cx: &mut Context<Self>) {
         let entries = options
             .into_iter()
-            .map(|(label, checked, action)| MenuEntry::Item {
+            .map(|(label, hint, checked, action)| MenuEntry::Item {
                 icon: None,
                 label: label.into(),
-                hint: None,
+                hint: hint.as_deref().map(intern),
                 disabled: action.explains(),
                 action: MenuAction::Approvals(action),
                 danger: false,
@@ -565,10 +604,10 @@ impl TeaCodeApp {
         };
         let mut options = Vec::new();
         if agent.is_some() {
-            options.push((format!("Same as default ({})", info.config.mode.label()), current.is_none(), ApprovalsMenuAction::Mode { agent: agent.clone(), mode: None }));
+            options.push((format!("Same as default ({})", info.config.mode.label()), None, current.is_none(), ApprovalsMenuAction::Mode { agent: agent.clone(), mode: None }));
         }
         for m in ApprovalMode::ALL {
-            options.push((m.label().to_string(), current == Some(m), ApprovalsMenuAction::Mode { agent: agent.clone(), mode: Some(m) }));
+            options.push((m.label().to_string(), None, current == Some(m), ApprovalsMenuAction::Mode { agent: agent.clone(), mode: Some(m) }));
         }
         self.approvals_menu(pos, options, cx);
     }
@@ -582,7 +621,10 @@ impl TeaCodeApp {
         };
         // An own reviewer that takes no model (Codex): its model choices are greyed and explain why.
         let note_agent = if session { info.session.as_ref().map(|s| s.agent_id.clone()) } else { agent.clone() };
-        let model_off = note_agent.as_ref().and_then(|a| info.agents.iter().find(|x| &x.id == a)).is_some_and(|x| x.model_note.is_some());
+        let note_info = note_agent.as_ref().and_then(|a| info.agents.iter().find(|x| &x.id == a));
+        let model_off = note_info.is_some_and(|x| x.model_note.is_some());
+        // Claude Code's classifier: non-Claude models say when they end, and are greyed once they have.
+        let cutoff = note_info.and_then(|x| x.classifier_cutoff.as_ref());
         let note_key = if session { SESSION_NOTE.to_string() } else { agent.clone().unwrap_or_default() };
         let current: Option<ReviewerConfig> = if session {
             info.session.as_ref().and_then(|s| s.reviewer.clone())
@@ -600,22 +642,25 @@ impl TeaCodeApp {
         let reviewer = |r: Option<ReviewerConfig>| ApprovalsMenuAction::Reviewer { agent: agent.clone(), session, reviewer: r };
         let mut options = Vec::new();
         if agent.is_some() || session {
-            options.push(("Same as default".to_string(), current.is_none(), reviewer(None)));
+            options.push(("Same as default".to_string(), None, current.is_none(), reviewer(None)));
         }
         if let Some(own) = &own {
             let label = if own.is_empty() { "Agent's own".to_string() } else { format!("Agent's own ({own})") };
-            options.push((label, is("own", None), reviewer(Some(mk("own", None)))));
+            options.push((label, None, is("own", None), reviewer(Some(mk("own", None)))));
         }
-        options.push(("teacode reviewer · session model".to_string(), is("teacode", None), reviewer(Some(mk("teacode", None)))));
+        options.push(("teacode reviewer · session model".to_string(), None, is("teacode", None), reviewer(Some(mk("teacode", None)))));
         for m in reviewer_models(&self.models) {
             let rm = ReviewerModel { provider: m.provider.clone(), id: m.id.clone() };
             let checked = is("", Some(&rm));
             // A model keeps the agent's own reviewer when it has one (Claude's classifier on that model).
             let engine = if own.is_some() { "own" } else { "teacode" };
+            let (label, hint, cutoff_off) = ClassifierCutoff::model_menu(cutoff, &model_name(m), &m.provider, &m.id);
             if model_off {
-                options.push((format!("{} · not available", model_name(m)), false, ApprovalsMenuAction::ExplainModel(note_key.clone())));
+                options.push((format!("{} · not available", model_name(m)), None, false, ApprovalsMenuAction::ExplainModel(note_key.clone())));
+            } else if cutoff_off {
+                options.push((label, None, false, ApprovalsMenuAction::ExplainModel(note_key.clone())));
             } else {
-                options.push((model_name(m), checked, reviewer(Some(mk(engine, Some(rm))))));
+                options.push((label, hint, checked, reviewer(Some(mk(engine, Some(rm))))));
             }
         }
         self.approvals_menu(pos, options, cx);
@@ -624,8 +669,8 @@ impl TeaCodeApp {
     fn open_rules_menu(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
         let current = self.approvals_ui.info.as_ref().and_then(|i| i.config.reviewer.rules.clone()).unwrap_or_else(|| "teacode".into());
         let options = vec![
-            ("teacode (compact)".to_string(), current == "teacode", ApprovalsMenuAction::Rules("teacode")),
-            ("Claude Code's auto-mode rules".to_string(), current == "claude-code", ApprovalsMenuAction::Rules("claude-code")),
+            ("teacode (compact)".to_string(), None, current == "teacode", ApprovalsMenuAction::Rules("teacode")),
+            ("Claude Code's auto-mode rules".to_string(), None, current == "claude-code", ApprovalsMenuAction::Rules("claude-code")),
         ];
         self.approvals_menu(pos, options, cx);
     }
@@ -666,7 +711,8 @@ impl TeaCodeApp {
         }
 
         // The defaults (Settings → Approvals in the mockup).
-        let setting_row = |key: &str, title: String, sub: String, control: AnyElement, indent: bool| {
+        // `extra` sits under the sub line (an agent's "Ends 15 Jan 2027").
+        let setting_row_with = |key: &str, title: String, sub: String, extra: Option<AnyElement>, control: AnyElement, indent: bool| {
             div()
                 .id(SharedString::from(format!("{id_pfx}-row-{key}")))
                 .w_full()
@@ -684,11 +730,13 @@ impl TeaCodeApp {
                         .flex()
                         .flex_col()
                         .child(div().text_size(px(12.5)).text_color(colors::TEXT_PRIMARY()).child(title))
-                        .child(div().text_size(px(11.0)).text_color(colors::TEXT_MUTED()).child(sub)),
+                        .child(div().text_size(px(11.0)).text_color(colors::TEXT_MUTED()).child(sub))
+                        .children(extra),
                 )
                 .child(control)
                 .into_any_element()
         };
+        let setting_row = |key: &str, title: String, sub: String, control: AnyElement, indent: bool| setting_row_with(key, title, sub, None, control, indent);
         let menu_button = |key: String, label: String| {
             div()
                 .id(SharedString::from(format!("{id_pfx}-menu-{key}")))
@@ -769,7 +817,9 @@ impl TeaCodeApp {
                         }),
                 )
                 .into_any_element();
-            defaults.push(setting_row(&format!("agent-{}", agent.id), agent.label.clone(), sub, controls, true));
+            // "Ends 15 Jan 2027" where Claude Code's classifier is on a non-Claude model.
+            let tag = self.cutoff_tag(format!("{id_pfx}-cutoff-{}", agent.id), agent.id.clone(), agent.classifier_cutoff.as_ref(), live, cx);
+            defaults.push(setting_row_with(&format!("agent-{}", agent.id), agent.label.clone(), sub, tag, controls, true));
             // Why its own reviewer can't run as set up (amber), and a greyed model choice's reason once clicked.
             let notes = [
                 (agent.note.clone(), "note", colors::ACCENT_AMBER()),

@@ -87,6 +87,44 @@ pub struct ApprovalsConfig {
     pub protected_processes: Vec<String>,
 }
 
+/// When Claude Code's own classifier stops working on non-Claude models (the daemon owns the date).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClassifierCutoff {
+    /// "15 Jan 2027", for display.
+    pub label: String,
+    /// The date has passed on the daemon's clock.
+    #[serde(default)]
+    pub ended: bool,
+    /// Claude Code's classifier runs on a non-Claude model here.
+    #[serde(default)]
+    pub in_use: bool,
+    /// The technical note: why it ends, and what happens instead.
+    #[serde(default)]
+    pub note: String,
+}
+
+impl ClassifierCutoff {
+    /// A model Claude Code can call by its own id (isClaudeModel in the daemon's claude-launch.ts): only these stay its classifier.
+    pub fn is_claude_model(provider: &str, id: &str) -> bool {
+        provider == "anthropic" || provider == "claude-code" || id.to_ascii_lowercase().starts_with("claude-")
+    }
+
+    /// A reviewer model's menu text and its muted hint: "Qwen" + "Ends 15 Jan 2027" before the date, "Qwen · not available" after it (non-Claude models only).
+    pub fn model_menu(cutoff: Option<&ClassifierCutoff>, name: &str, provider: &str, id: &str) -> (String, Option<String>, bool) {
+        match cutoff {
+            Some(c) if !Self::is_claude_model(provider, id) => {
+                if c.ended {
+                    (format!("{name} · not available"), None, true)
+                } else {
+                    (name.to_string(), Some(format!("Ends {}", c.label)), false)
+                }
+            }
+            _ => (name.to_string(), None, false),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalAgentInfo {
@@ -100,6 +138,9 @@ pub struct ApprovalAgentInfo {
     /// Why its own reviewer can't run as set up (e.g. Claude Code too old); teacode's stands in.
     #[serde(default)]
     pub note: Option<String>,
+    /// Claude Code only: when its classifier stops working on non-Claude models.
+    #[serde(default)]
+    pub classifier_cutoff: Option<ClassifierCutoff>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +156,9 @@ pub struct SessionApprovals {
     pub reviewer_label: String,
     #[serde(default)]
     pub reviewer_note: Option<String>,
+    /// Claude Code sessions: when its classifier stops working on non-Claude models.
+    #[serde(default)]
+    pub classifier_cutoff: Option<ClassifierCutoff>,
 }
 
 /// `approvals.get` / `approvals.set` / `approvals.configure` result.
@@ -218,6 +262,32 @@ mod tests {
         assert_eq!(info.config.agent_modes.get("codex"), Some(&ApprovalMode::Manual));
         assert_eq!(info.session.unwrap().effective_mode, ApprovalMode::Manual);
         assert_eq!(serde_json::to_value(ApprovalMode::Unrestricted).unwrap(), "unrestricted");
+    }
+
+    #[test]
+    fn classifier_cutoff_parses_and_labels_only_non_claude_models() {
+        let info: ApprovalsInfo = serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "config": { "mode": "auto", "agentModes": {}, "reviewer": { "engine": "own" }, "agentReviewers": {}, "protectedProcesses": [] },
+            "agents": [{ "id": "claude-code", "label": "Claude Code", "ownReviewer": "Claude Code's classifier",
+                "classifierCutoff": { "date": "2027-01-15", "label": "15 Jan 2027", "ended": false, "inUse": true, "note": "why" } }],
+            "session": { "sessionId": "s", "agentId": "claude-code", "effectiveMode": "auto", "reviewerLabel": "x",
+                "classifierCutoff": { "date": "2027-01-15", "label": "15 Jan 2027", "ended": true, "inUse": true, "note": "why" } }
+        }))
+        .unwrap();
+        let before = info.agents[0].classifier_cutoff.as_ref();
+        assert_eq!(before.map(|c| (c.in_use, c.ended)), Some((true, false)));
+        assert!(info.session.as_ref().unwrap().classifier_cutoff.as_ref().unwrap().ended);
+
+        // Before the date: a muted hint on non-Claude models; Claude models are untouched.
+        assert_eq!(ClassifierCutoff::model_menu(before, "Qwen", "strata", "qwen-27b"), ("Qwen".into(), Some("Ends 15 Jan 2027".into()), false));
+        assert_eq!(ClassifierCutoff::model_menu(before, "Sonnet", "anthropic", "claude-sonnet-4-6"), ("Sonnet".into(), None, false));
+        // After it: greyed.
+        let after = info.session.as_ref().unwrap().classifier_cutoff.as_ref();
+        assert_eq!(ClassifierCutoff::model_menu(after, "Qwen", "strata", "qwen-27b"), ("Qwen · not available".into(), None, true));
+        assert_eq!(ClassifierCutoff::model_menu(after, "Haiku", "ollama", "Claude-haiku"), ("Haiku".into(), None, false));
+        // Other agents have no cutoff: nothing changes.
+        assert_eq!(ClassifierCutoff::model_menu(None, "Qwen", "strata", "qwen-27b"), ("Qwen".into(), None, false));
     }
 
     #[test]
