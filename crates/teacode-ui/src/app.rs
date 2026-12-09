@@ -113,6 +113,7 @@ mod qr;
 mod remote;
 mod reply_groups;
 mod rich_code;
+mod svg_stream;
 mod run_on;
 mod running_tasks;
 mod schedules;
@@ -6612,7 +6613,7 @@ impl TeaCodeApp {
                 MdBlock::Table { align, header, rows } => self.render_md_table(key.clone(), group, align, header, rows, cx),
                 MdBlock::CodeBlock { lang, code } => self.render_code_block(session_id, key.clone(), group, lang, code, cx),
                 MdBlock::Mermaid { code } => self.render_mermaid_block(session_id, key.clone(), group, code, cx),
-                MdBlock::SvgFence { lang, code } => self.render_svg_block(session_id, key.clone(), group, lang, code, cx),
+                MdBlock::SvgFence { lang, code, phase } => self.render_svg_block(session_id, key.clone(), group, lang, code, *phase, cx),
                 MdBlock::Visual { spec } => self.render_visual_block(session_id, section_path, key.clone(), group, spec, cx),
                 MdBlock::Image { alt, src } => self.render_markdown_image(session_id, section_path, &key, alt, src, None, cx),
                 MdBlock::Svg { code } => self.render_inline_svg(&key, code, cx),

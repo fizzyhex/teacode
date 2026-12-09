@@ -21,6 +21,7 @@ use crate::diagram_zoom::{
     FIT, MAX_ZOOM, MIN_ZOOM,
 };
 use crate::highlight::{canonical_lang, is_ready, sniff_output_lang, HighlightSpan};
+use crate::markdown::SvgPhase;
 use crate::mermaid::{render_mermaid_svg, MermaidError};
 use crate::svg_anim::{rasterize_svg_at, rasterize_untrusted_svg_at};
 use crate::svg_block;
@@ -52,7 +53,7 @@ enum ZoomTo {
 }
 
 /// Under a block that couldn't be drawn as an image: one quiet line.
-const SVG_NOTE: &str = "Couldn't draw this image";
+pub(super) const SVG_NOTE: &str = "Couldn't draw this image";
 /// One square of the checkerboard behind an SVG, in logical pixels.
 const CHECKER_TILE: f32 = 8.0;
 
@@ -85,6 +86,12 @@ fn paint_checker(bounds: Bounds<Pixels>, window: &mut Window) {
 
 type Highlighted =Rc<(String, Vec<(Range<usize>, SpanStyle)>)>;
 
+/// What a frame shows: one drawing, or (an SVG being written) drawings stacked, each with its opacity.
+enum FrameLayers {
+    Still(Arc<RenderImage>),
+    Fading(Vec<(Arc<RenderImage>, f32)>),
+}
+
 pub(super) enum DiagramEntry {
     Loading,
     /// `svg` is kept to draw it again, sharper, when it is zoomed in past `base_px` (the longest side of `image`).
@@ -114,6 +121,8 @@ pub(super) struct CodeRender {
     sharp: RefCell<HashMap<u64, (u32, Arc<RenderImage>)>>,
     /// The size each diagram is waiting to be drawn at, so only the last request of a zoom goes ahead.
     sharp_wanted: RefCell<HashMap<u64, u32>>,
+    /// SVG blocks drawn as they are written (app/svg_stream.rs), by block key.
+    pub(super) streams: RefCell<HashMap<String, svg_stream::SvgStream>>,
 }
 
 fn hash_of(parts: &[&str]) -> u64 {
@@ -260,38 +269,65 @@ impl TeaCodeApp {
 
     /// A ```mermaid block: the diagram, or its source when asked or when it can't be drawn.
     pub(super) fn render_mermaid_block(&self, session_id: &str, key: String, group: u8, code: &str, cx: &mut Context<Self>) -> AnyElement {
-        self.render_drawn_block(session_id, key, group, Drawn::Mermaid, code, cx)
+        self.render_drawn_block(session_id, key, group, Drawn::Mermaid, code, SvgPhase::Closed, cx)
     }
 
-    /// A closed ```svg fence (or an `xml` / `html` one holding an `<svg>`): the picture, or its source when asked or when it can't be drawn.
-    pub(super) fn render_svg_block(&self, session_id: &str, key: String, group: u8, lang: &str, code: &str, cx: &mut Context<Self>) -> AnyElement {
-        self.render_drawn_block(session_id, key, group, Drawn::Svg(lang), code, cx)
+    /// An ```svg fence (or an `xml` / `html` one holding an `<svg>`): the picture, or its source when asked or when it
+    /// can't be drawn. One still being written is drawn as far as it has come (app/svg_stream.rs); one its reply left
+    /// open is drawn completed.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_svg_block(&self, session_id: &str, key: String, group: u8, lang: &str, code: &str, phase: SvgPhase, cx: &mut Context<Self>) -> AnyElement {
+        self.render_drawn_block(session_id, key, group, Drawn::Svg(lang), code, phase, cx)
     }
 
     /// A block drawn from its source, in a frame with a Diagram/Image | Source toggle, copy and zoom.
-    fn render_drawn_block(&self, session_id: &str, key: String, group: u8, kind: Drawn<'_>, code: &str, cx: &mut Context<Self>) -> AnyElement {
+    #[allow(clippy::too_many_arguments)]
+    fn render_drawn_block(&self, session_id: &str, key: String, group: u8, kind: Drawn<'_>, code: &str, phase: SvgPhase, cx: &mut Context<Self>) -> AnyElement {
+        // What an SVG is drawn from: its code, or (while it is written, or when it was cut off) as much as has come, completed.
+        let markup = match (kind, phase) {
+            (Drawn::Mermaid, _) => None,
+            (Drawn::Svg(_), SvgPhase::Closed) => Some(svg_block::with_namespaces(code).into_owned()),
+            (Drawn::Svg(_), _) => svg_block::complete_partial_svg(code).map(|p| svg_block::with_namespaces(&p.svg).into_owned()),
+        };
         let (cache_key, untrusted) = match kind {
             Drawn::Mermaid => (hash_of(&["mermaid", code]), false),
-            Drawn::Svg(_) => (hash_of(&["svg", code]), true),
+            Drawn::Svg(_) => (hash_of(&["svg", markup.as_deref().unwrap_or(code)]), true),
         };
-        let state = {
+        // Drawn as a stream while it is written, and after, until its final picture has faded in.
+        let mut streamed = None;
+        if matches!(kind, Drawn::Svg(_)) && (phase == SvgPhase::Streaming || self.code_render.streams.borrow().contains_key(&key)) {
+            match self.svg_stream_view(&key, markup.as_deref(), phase != SvgPhase::Streaming, cx) {
+                svg_stream::StreamView::Shown(shown) => streamed = Some(shown),
+                svg_stream::StreamView::Settled(entry) => {
+                    self.code_render.diagrams.borrow_mut().insert(cache_key, entry);
+                }
+                svg_stream::StreamView::Waiting => {}
+            }
+        }
+        let state = if let Some(shown) = streamed {
+            Some(Ok((FrameLayers::Fading(shown.layers), shown.size.0, shown.size.1, shown.svg, shown.base_px, true)))
+        } else if phase == SvgPhase::Streaming {
+            // Nothing drawn yet (its root's start tag is still coming): the quiet placeholder, never the code.
+            None
+        } else if matches!(kind, Drawn::Svg(_)) && markup.is_none() {
+            Some(Err(SVG_NOTE.to_string()))
+        } else {
             let diagrams = self.code_render.diagrams.borrow();
             match diagrams.get(&cache_key) {
                 Some(DiagramEntry::Ready { image, width, height, svg, base_px, untrusted }) => {
-                    Some(Ok((image.clone(), *width, *height, svg.clone(), *base_px, *untrusted)))
+                    Some(Ok((FrameLayers::Still(image.clone()), *width, *height, svg.clone(), *base_px, *untrusted)))
                 }
                 Some(DiagramEntry::Failed(e)) => Some(Err(e.clone())),
                 Some(DiagramEntry::Loading) => None,
                 None => {
                     drop(diagrams);
                     self.code_render.diagrams.borrow_mut().insert(cache_key, DiagramEntry::Loading);
-                    let source = code.to_string();
+                    let source = markup.clone().unwrap_or_else(|| code.to_string());
                     cx.spawn(async move |this, cx| {
                         let entry = cx
                             .background_executor()
                             .spawn(async move {
                                 let (svg, w, h) = if untrusted {
-                                    let source = svg_block::with_namespaces(&source).into_owned();
                                     let Some((w, h)) = svg_block::shown_size(&source) else {
                                         return DiagramEntry::Failed(SVG_NOTE.into());
                                     };
@@ -601,7 +637,7 @@ impl TeaCodeApp {
         &self,
         key: &str,
         cache_key: u64,
-        image: Arc<RenderImage>,
+        image: FrameLayers,
         svg: Arc<String>,
         base_px: u32,
         untrusted: bool,
@@ -613,6 +649,20 @@ impl TeaCodeApp {
         let (shown_w, shown_h) = (layout.width * view.zoom, layout.height * view.zoom);
         let left = layout.frame_width / 2.0 - shown_w / 2.0 + view.x;
         let top = layout.frame_height / 2.0 - shown_h / 2.0 + view.y;
+
+        // An SVG being written: its drawings as they are (it is drawn again often enough), fading in.
+        let image = match image {
+            FrameLayers::Still(image) => image,
+            FrameLayers::Fading(layers) => {
+                let fading = layers.iter().any(|(_, t)| *t < 1.0);
+                let stack = layers.into_iter().map(|(image, t)| {
+                    div().absolute().inset_0().opacity(t).child(img(image).size_full().object_fit(ObjectFit::Fill)).into_any_element()
+                });
+                // Painted again each frame until the fades are done.
+                let ticker = fading.then(|| canvas(|_, window, _| window.request_animation_frame(), |_, _, _, _| {}).absolute().inset_0().into_any_element());
+                return self.diagram_frame_shell(key, layout, view, (shown_w, shown_h, left, top), untrusted, stack.collect(), ticker, cx);
+            }
+        };
 
         // Sharp at this zoom: the bitmap it has if it is big enough, else the SVG drawn again.
         let needed = shown_w.max(shown_h) * 2.0;
@@ -667,7 +717,23 @@ impl TeaCodeApp {
             Some((px, big)) if px > base_px => big,
             _ => image,
         };
+        let picture = img(picture).size_full().object_fit(ObjectFit::Fill).into_any_element();
+        self.diagram_frame_shell(key, layout, view, (shown_w, shown_h, left, top), untrusted, vec![picture], None, cx)
+    }
 
+    /// The frame around a diagram's `pictures` (stacked, at the zoom's box): its gestures and its measuring.
+    #[allow(clippy::too_many_arguments)]
+    fn diagram_frame_shell(
+        &self,
+        key: &str,
+        layout: Layout,
+        view: View,
+        (shown_w, shown_h, left, top): (f32, f32, f32, f32),
+        untrusted: bool,
+        pictures: Vec<AnyElement>,
+        extra: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let measure = {
             let frames = self.code_render.frames.clone();
             let last_width = self.code_render.last_frame_width.clone();
@@ -705,6 +771,7 @@ impl TeaCodeApp {
             .when(pannable && panning, |d| d.cursor_grabbing())
             .when(pannable && !panning, |d| d.cursor_grab())
             .child(measure)
+            .children(extra)
             .child(
                 div()
                     .absolute()
@@ -714,7 +781,7 @@ impl TeaCodeApp {
                     .h(px(shown_h))
                     // Behind a picture that may be transparent, so it shows on the dark page.
                     .when(untrusted, |d| d.child(canvas(|_, _, _| {}, |bounds, _, window, _| paint_checker(bounds, window)).absolute().inset_0()))
-                    .child(img(picture).size_full().object_fit(ObjectFit::Fill)),
+                    .children(pictures),
             )
             .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _w, cx| {
                 if !ev.modifiers.control {

@@ -30,6 +30,7 @@ import {
   sendChatMessage,
   showToast,
   storedAuth,
+  streamingSections,
   thisDevice,
 } from "../state/store.ts";
 import { deviceMenuFacts, deviceTip } from "../lib/devices.ts";
@@ -315,7 +316,8 @@ const ACTION_SELECTOR ="[data-tc-file],[data-tc-copy],[data-tc-reply],[data-tc-p
 
 export function MarkdownBody({ sessionId, section }: { sessionId: string; section: ChatSection }) {
   const html = useMemo(() => renderMarkdown(section.content), [section.content]);
-  return <MarkdownView sessionId={sessionId} html={html} slot={`${sessionId}/${section.id}`} section={section} />;
+  const live = streamingSections.value.has(`${sessionId}/${section.id}`);
+  return <MarkdownView sessionId={sessionId} html={html} slot={`${sessionId}/${section.id}`} section={section} live={live} />;
 }
 
 interface MarkdownViewProps {
@@ -329,9 +331,11 @@ interface MarkdownViewProps {
   slots?: UserSlot[];
   renderSlot?: (slot: UserSlot, key: number) => ComponentChild;
   class?: string;
+  /** A reply still being written: a fence it leaves open is still coming (not cut off). */
+  live?: boolean;
 }
 
-function MarkdownView({ sessionId, html, slot, section, slots, renderSlot, class: extra }: MarkdownViewProps) {
+function MarkdownView({ sessionId, html, slot, section, slots, renderSlot, class: extra, live: writing = false }: MarkdownViewProps) {
   const ref = useRef<HTMLDivElement>(null);
 
   // Fill in what markdown.ts leaves as placeholders: icons, pictures, swatch colours.
@@ -417,7 +421,10 @@ function MarkdownView({ sessionId, html, slot, section, slots, renderSlot, class
     for (const el of root.querySelectorAll<HTMLElement>("[data-tc-mermaid],[data-tc-svg-block]")) {
       // Its zoom is kept by where it sits in the reply, so streaming (which re-draws the body) leaves it be.
       const at = `${slot}/${diagram++}`;
-      if (el.dataset.tcSvgBlock !== undefined) mount(el, <SvgBlock code={el.dataset.tcSvgBlock} lang={el.dataset.lang ?? "svg"} slot={at} />);
+      if (el.dataset.tcSvgBlock !== undefined) {
+        const phase = el.dataset.open === undefined ? "closed" : writing ? "streaming" : "cut";
+        mount(el, <SvgBlock code={el.dataset.tcSvgBlock} lang={el.dataset.lang ?? "svg"} slot={at} phase={phase} />);
+      }
       else mount(el, <MermaidBlock code={el.dataset.tcMermaid!} slot={at} />);
     }
     upgradeCodeBlocks(root, () => live);
@@ -430,7 +437,7 @@ function MarkdownView({ sessionId, html, slot, section, slots, renderSlot, class
       live = false;
       for (const el of mounted) render(null, el);
     };
-  }, [html, sessionId, slots]);
+  }, [html, sessionId, slots, writing]);
 
   const onClick = (e: MouseEvent) => {
     const el = (e.target as Element | null)?.closest<HTMLElement>(ACTION_SELECTOR);

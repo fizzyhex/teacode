@@ -147,6 +147,39 @@ pub fn rasterize_untrusted_svg_at(svg_bytes: &[u8], target_px: u32) -> Option<Ar
     rasterize_with(svg_bytes, target_px, false, sandboxed_options())
 }
 
+/// [`rasterize_untrusted_svg_at`]'s pixels, before they become an image: the width, the height
+/// and premultiplied RGBA. With [`changed_pixels`] and [`rgba_image`], a drawing can be laid over
+/// the one before showing only what is new in it.
+pub fn rasterize_untrusted_rgba(svg_bytes: &[u8], target_px: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let options = sandboxed_options();
+    let tree = usvg::Tree::from_data(svg_bytes, options).ok()?;
+    let longest = tree.size().width().max(tree.size().height());
+    if longest <= 0.0 {
+        return None;
+    }
+    let pixmap = render_svg_pixmap_with(svg_bytes, target_px as f32 / longest, options)?;
+    let (w, h) = (pixmap.width(), pixmap.height());
+    Some((w, h, pixmap.take()))
+}
+
+/// `new`'s pixels where they differ from `old`'s, clear everywhere else (both premultiplied RGBA
+/// of one size): what a drawing adds to the one before it.
+pub fn changed_pixels(old: &[u8], new: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; new.len()];
+    for ((o, n), d) in old.chunks_exact(4).zip(new.chunks_exact(4)).zip(out.chunks_exact_mut(4)) {
+        if o != n {
+            d.copy_from_slice(n);
+        }
+    }
+    out
+}
+
+/// Premultiplied RGBA pixels (as [`rasterize_untrusted_rgba`] gives them) as an image.
+pub fn rgba_image(width: u32, height: u32, premultiplied: Vec<u8>) -> Option<Arc<RenderImage>> {
+    let buffer = pixmap_to_bgra_buffer(width, height, premultiplied)?;
+    Some(Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(buffer), 1))))
+}
+
 fn rasterize_at(svg_bytes: &[u8], target_px: u32, grey: bool) -> Option<Arc<RenderImage>> {
     rasterize_with(svg_bytes, target_px, grey, usvg_options())
 }

@@ -119,19 +119,22 @@ describe("in markdown", () => {
     expect(renderMarkdown("```html\n<div></div>\n```\n")).toContain("<pre>");
   });
 
-  test("while it streams (no closing fence) it is its source, highlighted like code", () => {
+  test("while it streams (no closing fence) it is a picture too, marked open, never raw code", () => {
     const open = `Here:\n\n\`\`\`svg\n<svg viewBox="0 0 10 10">\n  <circle r="3"/>`;
     const html = renderMarkdown(open);
-    expect(html).not.toContain("md-svg-block");
-    expect(html).toContain("<pre>");
-    expect(html).toContain("&lt;circle");
-    // Closed, it is the picture.
-    expect(renderMarkdown(`${open}\n</svg>\n\`\`\`\n`)).toContain("md-svg-block");
+    expect(html).toContain("md-svg-block");
+    expect(html).toContain("data-open");
+    expect(html).not.toContain("<pre>");
+    // Closed, it is no longer open.
+    const closed = renderMarkdown(`${open}\n</svg>\n\`\`\`\n`);
+    expect(closed).toContain("md-svg-block");
+    expect(closed).not.toContain("data-open");
     // A longer opening fence is not closed by a shorter line.
-    expect(renderMarkdown("````svg\n<svg/>\n```\n")).not.toContain("md-svg-block");
-    expect(renderMarkdown("````svg\n<svg/>\n````\n")).toContain("md-svg-block");
-    // A fence with nothing in it yet.
-    expect(renderMarkdown("```svg\n")).not.toContain("md-svg-block");
+    expect(renderMarkdown("````svg\n<svg/>\n```\n")).toContain("data-open");
+    expect(renderMarkdown("````svg\n<svg/>\n````\n")).not.toContain("data-open");
+    // A fence with nothing in it yet: an svg one is already the (waiting) picture; an xml one is code until its <svg comes.
+    expect(renderMarkdown("```svg\n")).toContain("data-open");
+    expect(renderMarkdown("```xml\n<sv")).not.toContain("md-svg-block");
     expect(renderMarkdown("```\n")).not.toContain("md-svg-block");
   });
 

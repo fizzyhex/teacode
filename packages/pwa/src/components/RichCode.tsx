@@ -1,11 +1,12 @@
 // Code that outgrows plain text: Tree-sitter colours (lib/highlight.ts), mermaid
-// diagrams (lib/mermaid.ts) and SVG images (lib/svgBlock.ts).
+// diagrams (lib/mermaid.ts) and SVG images (lib/svgBlock.ts, lib/svgStream.ts while one is written).
 
 import { useEffect, useLayoutEffect, useMemo, useState } from "preact/hooks";
 import { MAX_ZOOM, MIN_ZOOM, percent } from "../lib/diagramZoom.ts";
 import { canUpgrade, escapeHtml, highlightToHtml, sniffOutputLang, upgradeHighlight } from "../lib/highlight.ts";
 import { peekMermaid, renderMermaid, type MermaidSvg } from "../lib/mermaid.ts";
-import { prepareSvg } from "../lib/svgBlock.ts";
+import { preparePartialSvg, prepareSvg } from "../lib/svgBlock.ts";
+import { feedSvgStream, peekSvgStream, watchSvgStream } from "../lib/svgStream.ts";
 import { DiagramFrame, useDiagramView, type DiagramView } from "./DiagramFrame.tsx";
 import { Icon } from "./Icon.tsx";
 
@@ -195,33 +196,60 @@ export function MermaidBlock({ code, slot }: { code: string; slot: string }) {
 }
 
 /**
- * A closed ```svg block (or an `xml` / `html` one holding an `<svg>`): the picture, with its
- * highlighted source a tap away (or shown, when it can't be drawn). The SVG is only ever an
- * `<img>` of a blob, so nothing in it can run, fetch or restyle the page. `slot` names the block
- * for its zoom, which outlives re-mounts.
+ * Where an SVG block's fence is: closed; still open while its reply streams; or left open when
+ * the reply ended (drawn as far as it came, completed, as its final picture).
  */
-export function SvgBlock({ code, lang, slot }: { code: string; lang: string; slot: string }) {
-  const prepared = useMemo(() => prepareSvg(code), [code]);
+export type SvgPhase = "closed" | "streaming" | "cut";
+
+/**
+ * An ```svg block (or an `xml` / `html` one holding an `<svg>`): the picture, with its highlighted
+ * source a tap away (or shown, when it can't be drawn). While it is still being written it is
+ * drawn as far as it has come, each element fading in as it arrives (lib/svgStream.ts). The SVG is
+ * only ever an `<img>` of a blob, so nothing in it can run, fetch or restyle the page. `slot`
+ * names the block for its zoom and its drawings, which outlive re-mounts.
+ */
+export function SvgBlock({ code, lang, slot, phase = "closed" }: { code: string; lang: string; slot: string; phase?: SvgPhase }) {
+  const prepared = useMemo(() => (phase === "closed" ? prepareSvg(code) : preparePartialSvg(code)), [code, phase]);
   const [source, setSource] = useState(false);
   // The browser has the last word: an image it can't decode is source too.
   const [broken, setBroken] = useState(false);
   useEffect(() => setBroken(false), [code]);
-  const ok = prepared && !broken ? prepared : null;
+
+  // Drawn as a stream while it is written, and after, once it has been one (so the last elements
+  // fade in too, and the picture never re-loads).
+  const streamed = phase === "streaming" || (!!peekSvgStream(slot) && !!prepared);
+  const [, setTick] = useState(0);
+  const stream = useMemo(() => (streamed ? feedSvgStream(slot, code, phase !== "streaming") : null), [streamed, slot, code, phase]);
+  useEffect(() => {
+    if (!stream) return;
+    watchSvgStream(slot, () => setTick((n) => n + 1));
+    return () => watchSvgStream(slot, null);
+  }, [stream, slot]);
+
+  const streamBroken = !!stream && phase !== "streaming" && stream.broken;
+  const ok = prepared && !broken && !streamBroken ? prepared : null;
+  const size = stream && stream.width > 0 ? { width: stream.width, height: stream.height } : ok;
 
   const [url, setUrl] = useState<string | null>(null);
   useLayoutEffect(() => {
-    if (!ok) {
+    if (!ok || stream) {
       setUrl(null);
       return;
     }
     const u = URL.createObjectURL(new Blob([ok.svg], { type: "image/svg+xml" }));
     setUrl(u);
     return () => URL.revokeObjectURL(u);
-  }, [ok]);
+  }, [ok, stream]);
 
-  const showPicture = !!ok && !source;
-  const zoom = useDiagramView(slot, ok, showPicture && !!url);
+  // While it streams, the last good drawing stands even when what has come since can't be drawn.
+  const writing = phase === "streaming";
+  const drawable = writing ? !!stream?.drawn : !!ok;
+  const showPicture = drawable && !source;
+  const hasPicture = stream ? stream.drawn : !!url;
+  const zoom = useDiagramView(slot, size, showPicture && hasPicture);
   const html = useHighlightedHtml("html", code);
+  // Nothing drawn yet while it is written (its root's start tag is still coming): a quiet line, never the code.
+  const pending = writing && !drawable && !source;
   return (
     <>
       <DiagramHead
@@ -229,18 +257,22 @@ export function SvgBlock({ code, lang, slot }: { code: string; lang: string; slo
         viewLabel="Image"
         zoom={zoom}
         showPicture={showPicture}
-        canToggle={!!ok}
+        canToggle={drawable || writing}
         source={source}
         setSource={setSource}
       />
-      {ok && url && showPicture && (
+      {showPicture && size && stream?.drawn && (
+        <DiagramFrame state={zoom} url="" width={size.width} height={size.height} alt="SVG image" class="md-svg-view" picture={stream.host} />
+      )}
+      {showPicture && !stream && ok && url && (
         <DiagramFrame state={zoom} url={url} width={ok.width} height={ok.height} alt="SVG image" class="md-svg-view" onBroken={() => setBroken(true)} />
       )}
+      {pending && <div class="md-svg-pending">Drawing image…</div>}
       {/* Kept (hidden) under the picture so Copy copies the source. */}
-      <pre hidden={showPicture}>
+      <pre hidden={showPicture || pending}>
         <code dangerouslySetInnerHTML={{ __html: html }} />
       </pre>
-      {!ok && (
+      {!writing && !ok && (
         <div class="md-mermaid-note">
           <Icon name="warning" class="icon-xs" />
           Couldn't draw this image

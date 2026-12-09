@@ -128,6 +128,16 @@ pub enum TableAlign {
     Right,
 }
 
+/// Where an SVG fence is (packages/pwa's SvgPhase).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SvgPhase {
+    Closed,
+    /// Its reply is still streaming: more of it is coming.
+    Streaming,
+    /// Its reply ended with the fence still open: drawn as far as it came, completed, as its final picture.
+    Cut,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MdBlock {
     Heading { level: u8, text: String },
@@ -139,9 +149,10 @@ pub enum MdBlock {
     CodeBlock { lang: String, code: String },
     /// A ```mermaid fence: drawn as a diagram (see crate::mermaid).
     Mermaid { code: String },
-    /// A closed ```svg fence (or an ```xml / ```html one holding an `<svg>`): drawn as an
-    /// image with its source a tab away (see crate::svg_block). `lang` is the fence's label.
-    SvgFence { lang: String, code: String },
+    /// An ```svg fence (or an ```xml / ```html one holding an `<svg>`): drawn as an image with
+    /// its source a tab away (see crate::svg_block). `lang` is the fence's label. One still being
+    /// written is drawn as far as it has come (app/svg_stream.rs).
+    SvgFence { lang: String, code: String, phase: SvgPhase },
     Visual { spec: String },
     Image { alt: String, src: String },
     Svg { code: String },
@@ -216,15 +227,16 @@ fn collect_blocks(node: Node, src: &str, is_streaming: bool, out: &mut Vec<MdBlo
                     }
                 }
 
-                if delimiter_count < 2 && is_streaming {
-                    // An SVG still being written shows its source as it comes; the picture waits for the fence to close.
-                    if crate::svg_block::is_svg_fence(&lang, &code) {
-                        out.push(MdBlock::CodeBlock { lang, code });
-                    } else {
-                        out.push(MdBlock::StreamingPending);
-                    }
-                } else if crate::svg_block::is_svg_fence(&lang, &code) {
-                    out.push(MdBlock::SvgFence { lang: crate::svg_block::fence_label(&lang), code });
+                if crate::svg_block::is_svg_fence(&lang, &code) {
+                    // An SVG still being written is drawn as far as it has come, never shown as raw code.
+                    let phase = match (delimiter_count >= 2, is_streaming) {
+                        (true, _) => SvgPhase::Closed,
+                        (false, true) => SvgPhase::Streaming,
+                        (false, false) => SvgPhase::Cut,
+                    };
+                    out.push(MdBlock::SvgFence { lang: crate::svg_block::fence_label(&lang), code, phase });
+                } else if delimiter_count < 2 && is_streaming {
+                    out.push(MdBlock::StreamingPending);
                 } else if lang.eq_ignore_ascii_case("visual") || lang.eq_ignore_ascii_case("teacode-visual") {
                     out.push(MdBlock::Visual { spec: code });
                 } else if crate::mermaid::is_mermaid_fence(&lang) {
@@ -1113,9 +1125,9 @@ mod tests {
         assert_eq!(
             blocks,
             vec![
-                MdBlock::SvgFence { lang: "svg".into(), code: svg.into() },
-                MdBlock::SvgFence { lang: "xml".into(), code: format!("<?xml version=\"1.0\"?>\n{svg}") },
-                MdBlock::SvgFence { lang: "html".into(), code: svg.into() },
+                MdBlock::SvgFence { lang: "svg".into(), code: svg.into(), phase: SvgPhase::Closed },
+                MdBlock::SvgFence { lang: "xml".into(), code: format!("<?xml version=\"1.0\"?>\n{svg}"), phase: SvgPhase::Closed },
+                MdBlock::SvgFence { lang: "html".into(), code: svg.into(), phase: SvgPhase::Closed },
                 MdBlock::CodeBlock { lang: "xml".into(), code: "<a/>".into() },
                 MdBlock::CodeBlock { lang: "html".into(), code: format!("<div>{svg}</div>") },
             ]
@@ -1123,16 +1135,19 @@ mod tests {
     }
 
     #[test]
-    fn an_svg_still_streaming_shows_its_source_until_the_fence_closes() {
+    fn an_svg_still_streaming_is_drawn_as_far_as_it_has_come() {
         let open = "Here:\n\n```svg\n<svg viewBox=\"0 0 10 10\">\n  <circle r=\"3\"/>";
+        let code = "<svg viewBox=\"0 0 10 10\">\n  <circle r=\"3\"/>";
         let blocks = parse_markdown(open, true);
-        assert_eq!(blocks.last(), Some(&MdBlock::CodeBlock { lang: "svg".into(), code: "<svg viewBox=\"0 0 10 10\">\n  <circle r=\"3\"/>".into() }));
-        // Once it closes, it is the picture.
+        assert_eq!(blocks.last(), Some(&MdBlock::SvgFence { lang: "svg".into(), code: code.into(), phase: SvgPhase::Streaming }));
+        // The reply ended with it still open: cut off, drawn completed.
+        assert_eq!(parse_markdown(open, false).last(), Some(&MdBlock::SvgFence { lang: "svg".into(), code: code.into(), phase: SvgPhase::Cut }));
+        // Once it closes, it is closed.
         let closed = format!("{open}\n</svg>\n```");
-        assert!(matches!(parse_markdown(&closed, true).last(), Some(MdBlock::SvgFence { .. })));
+        assert!(matches!(parse_markdown(&closed, true).last(), Some(MdBlock::SvgFence { phase: SvgPhase::Closed, .. })));
         // An xml fence is only known as an svg once its first tag has arrived.
         assert_eq!(parse_markdown("```xml\n<sv", true), vec![MdBlock::StreamingPending]);
-        assert!(matches!(parse_markdown("```xml\n<svg ", true).as_slice(), [MdBlock::CodeBlock { .. }]));
+        assert!(matches!(parse_markdown("```xml\n<svg ", true).as_slice(), [MdBlock::SvgFence { phase: SvgPhase::Streaming, .. }]));
     }
 
     #[test]
