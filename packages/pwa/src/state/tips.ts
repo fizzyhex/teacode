@@ -1,16 +1,22 @@
-// Tips: decisions left for the owner (built-in detectors, `tc tip`), one card
-// at a time over the composer. Owner only; never part of any model's context.
+// Tips: decisions left for the owner (built-in detectors, `tc tip`), shown
+// quietly in the transcript (TipNote.tsx). Owner only; never part of any
+// model's context: they're overlaid from the daemon's tips.json, not the log.
 import { computed, signal } from "@preact/signals";
-import { pickTip } from "@teacode/protocol/tip-pick";
+import { deviceTip, sessionTips } from "@teacode/protocol/tip-pick";
 import type { DaemonEvent, TipInfo } from "../lib/protocol.ts";
-import { activeSession, isOwner, rpc, showToast } from "./store.ts";
+import { activeSession, activeSubagentId, isOwner, rpc, showToast } from "./store.ts";
 
-/** Every tip the daemon lists (open, running, just run). */
+/** Every tip the daemon lists (open, running, just run, an agent's that succeeded). */
 export const tips = signal<TipInfo[]>([]);
 
-/** The one tip to show in the open session. */
-export const shownTip = computed<TipInfo | null>(() =>
-  isOwner.value ? pickTip(tips.value, activeSession.value?.id ?? null) : null,
+/** The agent tips in the transcript drawn now, each where its agent left it. */
+export const transcriptTips = computed<TipInfo[]>(() =>
+  isOwner.value ? sessionTips(tips.value, activeSession.value?.id ?? null, activeSubagentId.value ?? null) : [],
+);
+
+/** teacode's own tip for this device, at most one, at the end of an idle session's transcript. */
+export const shownDeviceTip = computed<TipInfo | null>(() =>
+  isOwner.value && !activeSubagentId.value ? deviceTip(tips.value, activeSession.value?.id ?? null) : null,
 );
 
 export async function loadTips(): Promise<void> {
@@ -42,7 +48,7 @@ export async function acceptTip(id: string): Promise<void> {
   }
 }
 
-/** "Not now", or "Don't show again" with `forever`. Also closes a run's card. */
+/** "Not now", or "Don't show again" with `forever`. Also closes a run's tip. */
 export async function dismissTip(id: string, forever = false): Promise<void> {
   const before = tips.value;
   tips.value = before.filter((t) => t.id !== id);

@@ -278,6 +278,9 @@ pub struct TipInfo {
     /// The session it belongs to; none: every session on this device.
     #[serde(default)]
     pub session_id: Option<String>,
+    /// The subagent that left it (its tab shows it); none: the main conversation.
+    #[serde(default)]
+    pub subagent_id: Option<String>,
     #[serde(default)]
     pub agent: Option<String>,
     pub state: TipState,
@@ -289,14 +292,28 @@ pub struct TipInfo {
     pub created_at: String,
 }
 
-/// The one tip a client shows (protocol tip-pick.ts): one being run or just
-/// run first, so its outcome shows; then the open session's newest; then this
-/// device's newest.
-pub fn pick_tip<'a>(tips: &'a [TipInfo], session_id: Option<&str>) -> Option<&'a TipInfo> {
+/// The agent tips that sit in a transcript, each where its agent left it
+/// (protocol tip-pick.ts): the open session's (in a subagent's tab, that
+/// subagent's) that aren't closed. A successful one stays as a one-line note.
+pub fn session_tips<'a>(tips: &'a [TipInfo], session_id: Option<&str>, subagent_id: Option<&str>) -> Vec<&'a TipInfo> {
+    let Some(session_id) = session_id else { return Vec::new() };
+    tips.iter()
+        .filter(|t| t.session_id.as_deref() == Some(session_id))
+        .filter(|t| t.subagent_id.as_deref() == subagent_id)
+        .filter(|t| t.state != TipState::Dismissed)
+        .collect()
+}
+
+/// The one device-wide tip (teacode's own) a transcript shows at its end
+/// (protocol tip-pick.ts): one being run or just run first, then the newest.
+/// Only in a session on this device, never a linked device's (`@device/id`).
+pub fn device_tip<'a>(tips: &'a [TipInfo], session_id: Option<&str>) -> Option<&'a TipInfo> {
+    if session_id?.starts_with('@') {
+        return None;
+    }
     let visible: Vec<&TipInfo> = tips
         .iter()
-        .filter(|t| t.state != TipState::Dismissed)
-        .filter(|t| t.session_id.is_none() || t.session_id.as_deref() == session_id)
+        .filter(|t| t.session_id.is_none() && t.state != TipState::Dismissed)
         .collect();
     let newest = |pred: &dyn Fn(&TipInfo) -> bool| {
         visible
@@ -308,9 +325,7 @@ pub fn pick_tip<'a>(tips: &'a [TipInfo], session_id: Option<&str>) -> Option<&'a
                 _ => Some(t),
             })
     };
-    newest(&|t| t.state != TipState::Open)
-        .or_else(|| newest(&|t| t.session_id.is_some()))
-        .or_else(|| newest(&|_| true))
+    newest(&|t| t.state != TipState::Open).or_else(|| newest(&|_| true))
 }
 
 /// `settings.get` / `settings.updated`.
@@ -2048,10 +2063,16 @@ mod tests {
         let Some(DaemonEvent::TipsUpdated { tips }) = ev else { panic!("wrong variant") };
         assert_eq!(tips[0].action.as_ref().unwrap().command, "schtasks /Change /TN \\strata-gsq /ENABLE");
         assert_eq!(tips[2].result.as_ref().unwrap().exit_code, Some(5));
-        assert_eq!(pick_tip(&tips, Some("s1")).map(|t| t.id.as_str()), Some("mine"));
-        assert_eq!(pick_tip(&tips, Some("s9")).map(|t| t.id.as_str()), Some("dev1"));
-        assert_eq!(pick_tip(&tips, Some("s2")).map(|t| t.id.as_str()), Some("ran"));
-        assert_eq!(pick_tip(&tips, None).map(|t| t.id.as_str()), Some("dev1"));
+        let ids = |v: Vec<&TipInfo>| v.into_iter().map(|t| t.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(session_tips(&tips, Some("s1"), None)), vec!["mine"]);
+        assert_eq!(ids(session_tips(&tips, Some("s2"), None)), vec!["ran"]);
+        assert!(session_tips(&tips, Some("s1"), Some("sub")).is_empty());
+        assert!(session_tips(&tips, None, None).is_empty());
+        // teacode's own: one, in any session on this device, never a linked one's.
+        assert!(device_tip(&tips, Some("@laptop/s1")).is_none());
+        assert_eq!(device_tip(&tips, Some("s1")).map(|t| t.id.as_str()), Some("dev1"));
+        assert_eq!(device_tip(&tips, Some("s9")).map(|t| t.id.as_str()), Some("dev1"));
+        assert!(device_tip(&tips, None).is_none());
         // An endpoint's autostart round-trips; one without it doesn't send null (that would clear it).
         let ep: OpenAICompatEndpointInfo = serde_json::from_value(json!({
             "name": "strata", "baseUrl": "http://127.0.0.1:8080/v1", "hasApiKey": false,

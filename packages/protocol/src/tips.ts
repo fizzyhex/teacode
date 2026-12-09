@@ -1,12 +1,13 @@
 import { z } from "zod";
 
 // ---------------------------------------------------------------------------
-// Tips: small decisions left for the user, shown one at a time as a card over
-// the composer. teacode's own detectors raise some (a local model server
-// nothing starts at sign-in); agents leave others with `tc tip` instead of
-// acting on their own. A tip's action runs only when the owner accepts it, and
-// the card shows exactly what will run. Tips are UI only: never part of any
-// model's context.
+// Tips: small decisions left for the user, shown quietly in the transcript.
+// teacode's own detectors raise some (a local model server nothing starts at
+// sign-in): one at a time, as the latest item of an idle session on this
+// device. Agents leave others with `tc tip` instead of acting on their own:
+// each where the agent left it. A tip's action runs only when the owner
+// accepts it, and the tip shows exactly what will run. Tips are UI only,
+// overlaid from tips.json: never in a session's log or any model's context.
 // ---------------------------------------------------------------------------
 
 export const TIP_LIMITS = {
@@ -38,9 +39,9 @@ export const TipStateSchema = z.enum([
   "open",
   /** Accepted; the command is running. */
   "running",
-  /** The command ran and succeeded (the card shows it briefly, then it's gone). */
+  /** The command ran and succeeded: an agent's tip stays as a one-line note, teacode's own goes after a moment. */
   "done",
-  /** The command failed; the card shows why until closed. */
+  /** The command failed; the tip shows why until closed. */
   "failed",
   /** Closed with "Not now" or "Don't show again" (kept for `tc tip --status`, never listed). */
   "dismissed",
@@ -67,6 +68,8 @@ export const TipInfoSchema = z.object({
   action: TipActionSchema.optional(),
   /** The session the tip belongs to (agent tips). Absent: this device, every session. */
   sessionId: z.string().optional(),
+  /** The subagent that left it (its tab shows it); absent: the main conversation. */
+  subagentId: z.string().optional(),
   /** The agent that left it, for display ("Claude"). */
   agent: z.string().optional(),
   state: TipStateSchema,
@@ -77,4 +80,4 @@ export const TipInfoSchema = z.object({
 });
 export type TipInfo = z.infer<typeof TipInfoSchema>;
 
-export { pickTip } from "./tip-pick.ts";
+export { deviceTip, sessionTips } from "./tip-pick.ts";

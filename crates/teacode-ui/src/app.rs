@@ -317,6 +317,8 @@ enum TimelineItem {
     TurnFailed(TurnInfo),
     /// An agent's questions (`tc ask`).
     Ask(crate::protocol::AskInfo),
+    /// An agent's tip (`tc tip`), where it left it (tips.rs).
+    Tip(crate::protocol::TipInfo),
     /// Where the context was compacted (context_ring.rs).
     Compaction(crate::protocol::CompactionInfo),
 }
@@ -331,6 +333,7 @@ impl TimelineItem {
             Self::TurnFinished(t) => &t.started_at,
             Self::TurnFailed(t) => t.finished_at.as_deref().unwrap_or(&t.started_at),
             Self::Ask(a) => &a.created_at,
+            Self::Tip(t) => &t.created_at,
             Self::Compaction(c) => &c.timestamp,
         }
     }
@@ -340,7 +343,7 @@ impl TimelineItem {
             Self::User(_) => 0,
             // The line of a turn, running or ended, comes before what the model does in it.
             Self::TurnActive { .. } | Self::TurnFinished(_) => 1,
-            Self::Tool(_) | Self::Section(_) | Self::Ask(_) => 2,
+            Self::Tool(_) | Self::Section(_) | Self::Ask(_) | Self::Tip(_) => 2,
             Self::TurnFailed(_) => 3,
             Self::Compaction(_) => 4,
         }
@@ -439,6 +442,8 @@ enum ConvRow {
     TurnError(String, String),
     /// An agent's questions, with a fingerprint of the card's UI state.
     Ask { ask: crate::protocol::AskInfo, ui: u64 },
+    /// An agent's tip, where it left it (tips.rs).
+    Tip(crate::protocol::TipInfo),
     /// The active turn's thinking, in this session.
     Thinking(String),
     /// A section still streaming in, by id.
@@ -448,7 +453,9 @@ enum ConvRow {
     Compaction(crate::protocol::CompactionInfo, bool),
     /// A compaction running now.
     Compacting,
-    BottomPad,
+    /// The room under the last row, with teacode's own tip if one shows
+    /// (tips.rs): under the latest message's docked bar.
+    BottomPad(Option<crate::protocol::TipInfo>),
 }
 
 impl ConvRow {
@@ -456,7 +463,7 @@ impl ConvRow {
     fn key(&self) -> SharedString {
         match self {
             Self::TopPad => "pad:top".into(),
-            Self::BottomPad => "pad:bottom".into(),
+            Self::BottomPad(_) => "pad:bottom".into(),
             Self::Interrupted => "interrupted".into(),
             Self::Empty => "empty".into(),
             Self::Images(images) => format!("img:{}", images[0].0.id).into(),
@@ -467,6 +474,7 @@ impl ConvRow {
             Self::TurnFinished(t, _) => format!("turn:{}", t.id).into(),
             Self::TurnError(id, _) => format!("turn-error:{id}").into(),
             Self::Ask { ask, .. } => format!("a:{}", ask.id).into(),
+            Self::Tip(t) => format!("tip:{}", t.id).into(),
             Self::Thinking(sid) => format!("thinking:{sid}").into(),
             // Shares its key with the section it becomes, so the card does
             // not replay its entrance when it lands.
@@ -502,6 +510,8 @@ impl ConvRow {
             Self::TurnFinished(t, tools) => of(4, &(t, tools)),
             Self::TurnError(id, err) => of(6, &(id, err)),
             Self::Ask { ask, ui } => of(5, &(ask, ui)),
+            Self::Tip(t) => of(7, t),
+            Self::BottomPad(Some(t)) => of(8, t),
             Self::Compaction(c, expanded) => of(5, &(c, expanded)),
             _ => 0,
         }
@@ -10959,7 +10969,6 @@ impl TeaCodeApp {
         let schedule_tray = self.render_schedule_tray(cx);
         let running_tasks = self.render_running_tasks(cx);
         let command_card = self.render_command_card(cx);
-        let tip_card = self.render_tip_card(cx);
 
         div()
             .w_full()
@@ -10976,8 +10985,6 @@ impl TeaCodeApp {
             .children(setup_card)
             .children(schedule_tray)
             .children(running_tasks)
-            // A decision left for the owner (tips.rs), one at a time.
-            .children(tip_card)
             // The slash command's card sits right over the composer; the pills stay above it.
             .children(command_card)
             .child(
@@ -13392,7 +13399,7 @@ impl TeaCodeApp {
             .filter(|&ix| {
                 rows[ix + 1..]
                     .iter()
-                    .all(|r| matches!(r, ConvRow::TurnFinished(..) | ConvRow::TurnError(..) | ConvRow::BottomPad))
+                    .all(|r| matches!(r, ConvRow::TurnFinished(..) | ConvRow::TurnError(..) | ConvRow::BottomPad(_)))
             });
         let latest = latest_ix.map(|ix| segs[ix].as_ref().map_or_else(|| keys[ix].clone(), |s| s.group.key.clone()));
         let list = self.chat_scroll.list();
@@ -13502,6 +13509,7 @@ impl TeaCodeApp {
             }
         }
         timeline.extend(self.active_asks().into_iter().cloned().map(TimelineItem::Ask));
+        timeline.extend(self.transcript_tips().into_iter().map(TimelineItem::Tip));
         // The main conversation's compactions and clears, or the subagent's clears.
         match (active_sub, detail) {
             (None, Some(d)) => timeline.extend(d.compactions.iter().cloned().map(TimelineItem::Compaction)),
@@ -13581,6 +13589,7 @@ impl TeaCodeApp {
                     let ui = self.ask_ui_signature(&ask);
                     rows.push(ConvRow::Ask { ask, ui });
                 }
+                TimelineItem::Tip(tip) => rows.push(ConvRow::Tip(tip)),
                 TimelineItem::Compaction(c) => {
                     let expanded = self.context_ui.expanded.contains(&c.id);
                     rows.push(ConvRow::Compaction(c, expanded));
@@ -13609,7 +13618,9 @@ impl TeaCodeApp {
         if streaming_active && streaming_sections.is_empty() && !active_thinking_nonempty && !after_turn_line {
             rows.push(ConvRow::Dots);
         }
-        rows.push(ConvRow::BottomPad);
+        // teacode's own tip comes last, only while the session is idle (tips.rs).
+        let device_tip = (!empty && !streaming_active && active_sub.is_none()).then(|| self.shown_device_tip()).flatten();
+        rows.push(ConvRow::BottomPad(device_tip));
         rows
     }
 
@@ -13630,9 +13641,9 @@ impl TeaCodeApp {
             let outer = this.motion_live.replace(false);
             this.msg_actions.latest = model.latest.clone();
             let el = match row {
-                ConvRow::BottomPad => {
+                ConvRow::BottomPad(tip) => {
                     let latest = model.latest_ix.and_then(|i| Some((model.rows.get(i)?, model.segs.get(i)?.as_ref())));
-                    this.render_bottom_pad(latest, cx)
+                    this.render_bottom_pad(latest, tip.as_ref(), cx)
                 }
                 _ => this.render_conv_row_content(row, key, model.segs.get(ix).and_then(Option::as_ref), cx),
             };
@@ -13650,7 +13661,7 @@ impl TeaCodeApp {
         let session_id = self.active_session_id.clone().unwrap_or_default();
         let content: AnyElement = match row {
             ConvRow::TopPad => return div().w_full().h(px(CHAT_TOP_PAD - CHAT_ROW_GAP)).into_any_element(),
-            ConvRow::BottomPad => return self.render_bottom_pad(None, cx),
+            ConvRow::BottomPad(tip) => return self.render_bottom_pad(None, tip.as_ref(), cx),
             ConvRow::Interrupted => {
                 let sid_resume = session_id.clone();
                 div()
@@ -13740,6 +13751,10 @@ impl TeaCodeApp {
                 let el = self.render_ask_card(&session_id, ask, cx);
                 self.enter_item(key, el)
             }
+            ConvRow::Tip(tip) => {
+                let el = self.render_tip_note(tip, cx);
+                self.enter_item(key, el)
+            }
             ConvRow::Compaction(c, expanded) => self.render_compaction_break(c, *expanded, cx),
             ConvRow::Compacting => self.render_compacting_break(),
         };
@@ -13758,17 +13773,35 @@ impl TeaCodeApp {
     }
 
     /// The room below the last row: the latest message's docked action bar
-    /// (`latest`'s), then `CHAT_BOTTOM_PAD`. Always the same height.
-    fn render_bottom_pad(&self, latest: Option<(&ConvRow, Option<&reply_groups::Seg>)>, cx: &mut Context<Self>) -> AnyElement {
+    /// (`latest`'s), teacode's own tip if one shows, then `CHAT_BOTTOM_PAD`.
+    /// The same height whether or not the bar shows.
+    fn render_bottom_pad(
+        &self,
+        latest: Option<(&ConvRow, Option<&reply_groups::Seg>)>,
+        tip: Option<&crate::protocol::TipInfo>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let bar = latest.and_then(|(row, seg)| self.render_docked_bar(row, seg, cx));
+        let column = |child: AnyElement| {
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .justify_center()
+                .px(px(20.0))
+                .child(div().flex_1().min_w_0().max_w(px(CHAT_MAX_W)).flex().flex_col().child(child))
+        };
+        let tip = tip.map(|t| {
+            let el = self.render_tip_note(t, cx);
+            column(self.enter_item(&format!("tip:{}", t.id), el))
+        });
         div()
             .w_full()
-            .h(px(message_actions::BAR_SLOT + CHAT_BOTTOM_PAD))
             .flex()
-            .flex_row()
-            .justify_center()
-            .px(px(20.0))
-            .child(div().flex_1().min_w_0().max_w(px(CHAT_MAX_W)).children(bar))
+            .flex_col()
+            .child(column(div().w_full().h(px(message_actions::BAR_SLOT)).children(bar).into_any_element()))
+            .children(tip)
+            .child(div().w_full().h(px(CHAT_BOTTOM_PAD)))
             .into_any_element()
     }
 
