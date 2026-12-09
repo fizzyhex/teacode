@@ -6,6 +6,18 @@
 
 <p align="center">Native GPUI desktop client and Bun-based daemon for the teacode agent harness.</p>
 
+## Install
+
+**Windows 10/11 (x64):** download **[teacode-setup-x64.exe](https://github.com/fizzyhex/teacode/releases/latest)** from the latest release, open it and choose **Install**. It installs for you only, needs no admin, and puts teacode in Start. Or, in PowerShell:
+
+```powershell
+irm https://github.com/fizzyhex/teacode/releases/latest/download/install.ps1 | iex
+```
+
+Releases aren't code-signed yet, so Windows may show *"Windows protected your PC"* for the downloaded setup: choose **More info**, then **Run anyway** (the one-liner checks the download against the release's `SHA256SUMS.txt` first). teacode lives in `%LOCALAPPDATA%\teacode`; your sessions and settings stay in `~/.teacode` and `~/.chat`, so updating or reinstalling keeps them. teacode tells you in chat when a new version is out. Remove it from **Settings > Apps**. A portable zip is on every release too.
+
+macOS and Linux builds aren't released yet: build from source below.
+
 ## Prerequisites
 
 - [Bun](https://bun.sh/) (for the daemon, CLI, and protocol packages)
@@ -92,6 +104,12 @@ cargo run -p teacode-ui --release
 ```
 
 By default, the UI connects to `ws://127.0.0.1:4789`. Set `TEACODE_URL` to point it at a different daemon address.
+
+## Releasing
+
+`bun run release` builds the Windows installer, the portable zip, `install.ps1` and `SHA256SUMS.txt` into `dist/release/`. Pushing a `v*` tag runs `.github/workflows/release.yml`, which checks the tag against the version in `package.json` and `crates/teacode-ui/Cargo.toml`, runs the typecheck and Rust tests, builds, smoke-tests the daemon and the installer (in a sandbox), and publishes the GitHub release.
+
+The installer is teacode-ui itself (`crates/teacode-ui/src/setup/`): `teacode-setup.exe --silent [--no-launch] [--desktop-shortcut] [--launch-at-login]` installs without a window, and `teacode-ui.exe --uninstall [--silent] [--purge]` removes it. `TEACODE_INSTALL_SANDBOX=<folder>` installs into that folder (and a scratch registry key) instead, for tests. A `stack deploy` over a release install turns it into a dev build in place; running the setup again brings the release back.
 
 ## Other Commands
 
