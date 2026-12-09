@@ -1,6 +1,11 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  ApprovalModeSchema,
+  ReviewerConfigSchema,
+  type ApprovalMode,
+  type ApprovalsConfig,
+  type ReviewerConfig,
   LicensingPreferenceSchema,
   MODEL_NICKNAME_MAX,
   OpenAICompatEndpointSchema,
@@ -13,8 +18,13 @@ import { cleanIdleMinutes } from "../push/attendance.ts";
 
 /** Daemon-wide settings kept in `<TEACODE_HOME>/settings.json`. */
 export interface DaemonSettings {
-  /** Vendor agents ask before running tools. Off unless the owner turns it on with /approvals. */
-  approvals: boolean;
+  /**
+   * Approval modes, reviewers and the protected list (Settings -> Approvals,
+   * /approvals). Unrestricted by default. Kept as `approvalMode`,
+   * `agentApprovalModes`, `reviewer`, `agentReviewers` and `protectedProcesses`;
+   * an older file's `approvals: true` reads as Manual approvals.
+   */
+  approvals: ApprovalsConfig;
   /** Preferred model & reasoning level for the Licensing subagent (null = auto default). */
   licensing: LicensingPreference | null;
   /**
@@ -94,7 +104,7 @@ export function readSettings(home: string): DaemonSettings {
   const raw = readRaw(home);
   const parsedLicensing = LicensingPreferenceSchema.safeParse(raw.licensing);
   return {
-    approvals: raw.approvals === true,
+    approvals: parseApprovals(raw),
     licensing: parsedLicensing.success ? parsedLicensing.data : null,
     availableToDevices: raw.availableToDevices === true,
     endpoints: parseEndpoints(raw.endpoints),
@@ -104,9 +114,47 @@ export function readSettings(home: string): DaemonSettings {
   };
 }
 
+/** The approval settings in settings.json (see DaemonSettings.approvals). */
+function parseApprovals(raw: Record<string, unknown>): ApprovalsConfig {
+  const mode = ApprovalModeSchema.safeParse(raw.approvalMode);
+  const record = <T>(value: unknown, schema: { safeParse(v: unknown): { success: boolean; data?: T } }): Record<string, T> => {
+    const out: Record<string, T> = {};
+    if (!value || typeof value !== "object" || Array.isArray(value)) return out;
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      const parsed = schema.safeParse(v);
+      if (parsed.success) out[k] = parsed.data as T;
+    }
+    return out;
+  };
+  const reviewer = ReviewerConfigSchema.safeParse(raw.reviewer);
+  return {
+    mode: mode.success ? mode.data : raw.approvals === true ? "manual" : "unrestricted",
+    agentModes: record<ApprovalMode>(raw.agentApprovalModes, ApprovalModeSchema),
+    reviewer: reviewer.success ? reviewer.data : { engine: "own" },
+    agentReviewers: record<ReviewerConfig>(raw.agentReviewers, ReviewerConfigSchema),
+    protectedProcesses: Array.isArray(raw.protectedProcesses)
+      ? raw.protectedProcesses.filter((p): p is string => typeof p === "string" && p.trim() !== "").map((p) => p.trim())
+      : [],
+  };
+}
+
 /** Saves some settings (0600), keeping any other keys in the file. */
 export function writeSettings(home: string, patch: Partial<DaemonSettings>): DaemonSettings {
-  const next: Record<string, unknown> = { ...readRaw(home), ...patch };
+  const { approvals, ...rest } = patch;
+  const next: Record<string, unknown> = { ...readRaw(home), ...rest };
+  if (approvals) {
+    delete next.approvals;
+    next.approvalMode = approvals.mode;
+    next.agentApprovalModes = approvals.agentModes;
+    next.reviewer = approvals.reviewer;
+    next.agentReviewers = approvals.agentReviewers;
+    next.protectedProcesses = approvals.protectedProcesses;
+    for (const key of ["agentApprovalModes", "agentReviewers"] as const) {
+      if (Object.keys(next[key] as object).length === 0) delete next[key];
+    }
+    if ((next.protectedProcesses as string[]).length === 0) delete next.protectedProcesses;
+    if (approvals.reviewer.engine === "own" && !approvals.reviewer.model && !approvals.reviewer.rules) delete next.reviewer;
+  }
   if (patch.licensing === null) {
     delete next.licensing;
   }
@@ -137,7 +185,8 @@ export function mergeEndpointKeys(
 /** What clients see: keys are never sent. */
 export function settingsInfo(s: DaemonSettings): DaemonSettingsInfo {
   return {
-    approvals: s.approvals,
+    approvals: s.approvals.mode !== "unrestricted",
+    approvalMode: s.approvals.mode,
     licensing: s.licensing,
     availableToDevices: s.availableToDevices,
     endpoints: s.endpoints.map((e) => ({

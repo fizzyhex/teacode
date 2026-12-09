@@ -10,6 +10,7 @@ import type {
   ChatSection,
   CompactionInfo,
   MediaAttachment,
+  ToolReview,
   TipInfo,
   ToolRunInfo,
   TurnInfo,
@@ -47,6 +48,9 @@ import { Icon, type IconName } from "./Icon.tsx";
 import { FileChip, UserText, useUserMessageMenu } from "./MessageBody.tsx";
 import { useContextMenu } from "./ContextMenu.tsx";
 import { imageMenu, toolRowMenu } from "../lib/context-menus.ts";
+import { item as menuItem } from "../lib/context-menu.ts";
+import { reviewDetail, reviewSummary } from "../lib/approvals.ts";
+import { allowDeniedTool } from "../state/approvals.ts";
 import { CommandText, OutputText } from "./RichCode.tsx";
 // Model pills and the profile card (composer stream).
 import { implicitRouteTitle, plainText } from "../lib/pills.ts";
@@ -434,41 +438,63 @@ function ReadImages({ sessionId, tools }: { sessionId: string; tools: ImageTool[
 }
 
 function ToolRunRow({ sessionId, tool }: { sessionId: string; tool: ToolRunInfo }) {
-  const [expanded, setExpanded] = useState(false);
+  const review = tool.review;
+  const denied = review?.decision === "deny";
+  // A denial is open while its turn runs (its reason and the Allow buttons), then folds to one row.
+  const [expanded, setExpanded] = useState(() => denied && isCurrentTurnActive.value);
   // Streamed while this client watched; otherwise what the daemon kept (after a reload).
   const streamedOutput = toolOutputs.value[tool.id] ?? tool.output;
   const mediaPath = tool.mediaPath || tool.imagePath;
   const hasDetails = Boolean(
-    tool.command || tool.detail || tool.diff || streamedOutput || mediaPath || tool.path,
+    denied || tool.command || tool.detail || tool.diff || streamedOutput || mediaPath || tool.path,
   );
 
-  const label = toolStatusLabel(tool);
+  const label = denied ? "denied" : toolStatusLabel(tool);
+  // How it was reviewed: on hover (title) and long-press (the menu's title).
+  const reviewLine = review ? reviewSummary(review) : undefined;
   // Desktop: the tool row's menu (copy its command or log path).
   const rowRef = useRef<HTMLDivElement>(null);
   useContextMenu(
     rowRef,
-    (origin) => (origin.closest(".tool-summary") ? { label: "Tool", sessionId, entries: toolRowMenu(tool) } : null),
+    (origin) => {
+      if (!origin.closest(".tool-summary")) return null;
+      const entries = toolRowMenu(tool);
+      return {
+        label: "Tool",
+        ...(reviewLine ? { title: reviewLine } : {}),
+        sessionId,
+        entries:
+          entries.length === 0 && reviewLine
+            ? [menuItem("Copy review", { type: "copy", text: reviewLine, what: "Review" }, { icon: "copy" })]
+            : entries,
+      };
+    },
     { longPress: ".tool-summary" },
   );
 
   return (
-    <div ref={rowRef} id={`tool-${tool.id}`} class={`tool-row tool-row-${tool.status}`}>
+    <div ref={rowRef} id={`tool-${tool.id}`} class={`tool-row tool-row-${tool.status}${denied ? " tool-row-denied" : ""}`}>
       <button
         type="button"
         class="tool-summary"
         onClick={() => hasDetails && setExpanded((e) => !e)}
         disabled={!hasDetails}
         aria-expanded={hasDetails ? expanded : undefined}
+        title={reviewLine}
       >
-        <span class={`tool-status-icon tool-status-${tool.status}`}>
-          {tool.status === "running" ? (
+        <span class={`tool-status-icon tool-status-${denied ? "denied" : tool.status}`}>
+          {denied ? (
+            <Icon name="shield-fill" class="icon-xs" />
+          ) : tool.status === "running" ? (
             <span class="pulse-dot" aria-hidden="true" />
           ) : (
             <Icon name={toolStatusIcon(tool)} class="icon-xs" />
           )}
         </span>
         <span class="tool-name">{tool.tool}</span>
-        <span class={tool.status === "running" ? "tool-title shimmer-text" : "tool-title"}>
+        <span
+          class={denied ? "tool-title tool-title-denied" : tool.status === "running" ? "tool-title shimmer-text" : "tool-title"}
+        >
           {tool.title}
         </span>
 
@@ -479,13 +505,14 @@ function ToolRunRow({ sessionId, tool }: { sessionId: string; tool: ToolRunInfo 
           </span>
         )}
 
-        {label && <span class={`tool-state tool-state-${tool.status}`}>{label}</span>}
+        {label && <span class={`tool-state tool-state-${denied ? "denied" : tool.status}`}>{label}</span>}
 
         {hasDetails && <Icon name="caret-down" class="tool-chevron icon-xs" />}
       </button>
 
       {expanded && hasDetails && (
         <div class="tool-details">
+          {denied && review && <DeniedReview sessionId={sessionId} toolId={tool.id} review={review} />}
           {tool.command && <CommandText command={tool.command} />}
           {tool.path && !tool.command && <div class="tool-path">{tool.path}</div>}
           {tool.detail && <div class="tool-detail-text">{tool.detail}</div>}
@@ -494,6 +521,39 @@ function ToolRunRow({ sessionId, tool }: { sessionId: string; tool: ToolRunInfo 
           {mediaPath && (!tool.mediaKind || tool.mediaKind === "image") && (
             <AuthenticatedImage sessionId={sessionId} rawPath={mediaPath} alt={tool.title} />
           )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** A reviewer's denial: why, who and how fast, and the way past it (drivers only). */
+function DeniedReview({ sessionId, toolId, review }: { sessionId: string; toolId: string; review: ToolReview }) {
+  const [busy, setBusy] = useState(false);
+  const allow = async (always: boolean) => {
+    setBusy(true);
+    try {
+      await allowDeniedTool(sessionId, toolId, always);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div class="tool-review-denied">
+      {review.reason && (
+        <div class="tool-review-reason">
+          <span class="tool-review-key">Reviewer:</span> {review.reason}
+        </div>
+      )}
+      <div class="tool-review-meta">{reviewDetail(review)}</div>
+      {canDrive.value && (
+        <div class="tool-review-actions">
+          <button type="button" class="btn btn-secondary btn-xs" disabled={busy} onClick={() => void allow(false)}>
+            Allow once
+          </button>
+          <button type="button" class="btn btn-secondary btn-xs" disabled={busy} onClick={() => void allow(true)}>
+            Always allow this
+          </button>
         </div>
       )}
     </div>

@@ -6,6 +6,7 @@ import { RenameSessionDialog } from "./components/RenameSessionDialog.tsx";
 import { FileViewer } from "./components/FileViewer.tsx";
 import { Icon } from "./components/Icon.tsx";
 import { McpSheet } from "./components/McpSheet.tsx";
+import { ApprovalsSheet } from "./components/ApprovalsSheet.tsx";
 import { RunOnSheet } from "./components/RunOnSheet.tsx";
 import { SessionView } from "./components/SessionView.tsx";
 import { SessionsList } from "./components/SessionsList.tsx";
@@ -109,6 +110,7 @@ export function App() {
       {renderBody()}
       <DevicesSheet />
       <McpSheet />
+      <ApprovalsSheet />
       <RunOnSheet />
       <FileViewer />
       <RenameSessionDialog />

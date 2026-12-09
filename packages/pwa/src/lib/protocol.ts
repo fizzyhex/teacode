@@ -2,6 +2,12 @@
 export type {
   AccessLevel,
   AgentCommand,
+  ApprovalAgentInfo,
+  ApprovalMode,
+  ApprovalsInfo,
+  ReviewerConfig,
+  SessionApprovals,
+  ToolReview,
   AskAnswers,
   AskInfo,
   AskNotes,

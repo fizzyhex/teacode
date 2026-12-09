@@ -1,0 +1,285 @@
+import { useRef, useState } from "preact/hooks";
+import type { ApprovalAgentInfo, ApprovalMode, ModelInfo, ReviewerConfig } from "../lib/protocol.ts";
+import { APPROVAL_MODES, approvalModeIcon, approvalModeLabel, reviewerChoice, reviewerFromChoice } from "../lib/approvals.ts";
+import {
+  approvalsInfo,
+  approvalsLoading,
+  approvalsSheetOpen,
+  closeApprovalsSheet,
+  configureApprovals,
+  makeSessionModeDefault,
+  setApprovalMode,
+} from "../state/approvals.ts";
+import { activeSession, models } from "../state/store.ts";
+import { Icon } from "./Icon.tsx";
+import { useEscape } from "./useDismiss.ts";
+
+/** Models a reviewer can run on: real rows teacode calls itself (not vendor agents or placeholders). */
+function reviewerModels(list: readonly ModelInfo[]): ModelInfo[] {
+  return list.filter(
+    (m) =>
+      !m.placeholder &&
+      !m.role &&
+      m.transport !== "claude-code" &&
+      m.transport !== "codex-app-server" &&
+      m.transport !== "acp" &&
+      m.transport !== "agy-acp" &&
+      m.transport !== "remote",
+  );
+}
+
+function ReviewerSelect({
+  value,
+  inherit,
+  own,
+  label,
+  onChange,
+}: {
+  value: string;
+  /** Offer "Same as default" (agents). */
+  inherit?: boolean;
+  /** Offer "Agent's own": a string for its name, true for the global row. */
+  own?: string | boolean;
+  label: string;
+  onChange: (choice: string) => void;
+}) {
+  const list = reviewerModels(models.value);
+  return (
+    <select class="input approvals-select" aria-label={label} value={value} onChange={(e) => onChange((e.target as HTMLSelectElement).value)}>
+      {inherit && <option value="">Same as default</option>}
+      {own && <option value="own">{typeof own === "string" ? `Agent's own (${own})` : "Agent's own"}</option>}
+      <option value="teacode">teacode reviewer · session model</option>
+      {list.map((m) => (
+        <option key={`${m.provider}/${m.id}`} value={`model:${m.provider}/${m.id}`}>
+          {m.nickname || m.displayName}
+        </option>
+      ))}
+    </select>
+  );
+}
+
+function ModeSelect({ value, inherit, label, onChange }: { value: ApprovalMode | ""; inherit?: boolean; label: string; onChange: (mode: ApprovalMode | null) => void }) {
+  return (
+    <select
+      class="input approvals-select"
+      aria-label={label}
+      value={value}
+      onChange={(e) => {
+        const v = (e.target as HTMLSelectElement).value;
+        onChange(v ? (v as ApprovalMode) : null);
+      }}
+    >
+      {inherit && <option value="">Same as default</option>}
+      {APPROVAL_MODES.map((m) => (
+        <option key={m.mode} value={m.mode}>
+          {m.label}
+        </option>
+      ))}
+    </select>
+  );
+}
+
+function AgentRow({ agent, mode, reviewer, rules }: { agent: ApprovalAgentInfo; mode?: ApprovalMode; reviewer?: ReviewerConfig; rules?: ReviewerConfig["rules"] }) {
+  return (
+    <div class="approvals-row approvals-row-agent">
+      <div class="mesh-row-copy">
+        <div class="mesh-row-title">{agent.label}</div>
+        <div class="approvals-row-sub">{agent.ownReviewer ?? "No own reviewer: uses teacode's reviewer"}</div>
+      </div>
+      <div class="approvals-row-controls">
+        <ModeSelect value={mode ?? ""} inherit label={`${agent.label}: mode`} onChange={(m) => void setApprovalMode(m, { agentId: agent.id })} />
+        <ReviewerSelect
+          value={reviewerChoice(reviewer)}
+          inherit
+          own={agent.ownReviewer}
+          label={`${agent.label}: reviewer`}
+          onChange={(c) => void configureApprovals({ agentId: agent.id, reviewer: reviewerFromChoice(c, Boolean(agent.ownReviewer), rules) })}
+        />
+      </div>
+    </div>
+  );
+}
+
+/**
+ * `/approvals` and the composer's mode chip: this session's mode (a session
+ * override), then the owner's approval settings (the PWA's Settings ->
+ * Approvals): the default mode, who reviews per agent, the rules and the
+ * processes reviewers are told teacode depends on.
+ */
+export function ApprovalsSheet() {
+  const open = approvalsSheetOpen.value;
+  useEscape(open, closeApprovalsSheet);
+  const [newEntry, setNewEntry] = useState("");
+  const settingsRef = useRef<HTMLElement>(null);
+  if (!open) return null;
+
+  const info = approvalsInfo.value;
+  const session = info?.session;
+  const sessionId = activeSession.value?.id;
+  const config = info?.config;
+  const current = session?.effectiveMode;
+
+  const addEntry = () => {
+    const v = newEntry.trim();
+    if (!v || !config) return;
+    if (!config.protectedProcesses.includes(v)) void configureApprovals({ protectedProcesses: [...config.protectedProcesses, v] });
+    setNewEntry("");
+  };
+
+  return (
+    <div class="modal-backdrop" onClick={closeApprovalsSheet}>
+      <div class="modal-sheet mesh-sheet approvals-sheet" role="dialog" aria-label="Approvals" onClick={(e) => e.stopPropagation()}>
+        <div class="modal-header">
+          <h2 class="modal-title">Approvals</h2>
+          <button type="button" class="icon-btn" onClick={closeApprovalsSheet} aria-label="Close">
+            <Icon name="x" />
+          </button>
+        </div>
+
+        <div class="mesh-sheet-body">
+          {!info ? (
+            <p class="mesh-empty">{approvalsLoading.value ? "Loading…" : "Approval settings aren't available."}</p>
+          ) : (
+            <>
+              {session && sessionId && (
+                <section class="mesh-section" aria-label="This session">
+                  <div class="approvals-modes" role="radiogroup" aria-label="Approval mode for this session">
+                    {APPROVAL_MODES.map((m) => {
+                      const on = current === m.mode;
+                      return (
+                        <button
+                          key={m.mode}
+                          type="button"
+                          role="radio"
+                          aria-checked={on}
+                          class={on ? "approvals-mode approvals-mode-on" : "approvals-mode"}
+                          onClick={() => void setApprovalMode(m.mode, { sessionId })}
+                        >
+                          <Icon name={approvalModeIcon(m.mode)} class={`icon-sm approval-chip-${m.mode}`} />
+                          <span class="approvals-mode-copy">
+                            <span class="approvals-mode-label">{m.label}</span>
+                            <span class="approvals-mode-blurb">{m.mode === "auto" && on ? `Reviewer: ${session.reviewerLabel}` : m.blurb}</span>
+                          </span>
+                          {on && <Icon name="check" class="icon-sm approvals-mode-check" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div class="approvals-foot">
+                    <div class="approvals-foot-row">
+                      <span class="approvals-foot-key">
+                        Reviewer: <span class="approvals-foot-value">{session.reviewerLabel}</span>
+                      </span>
+                      <button type="button" class="approvals-link" onClick={() => settingsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })}>
+                        Change
+                      </button>
+                    </div>
+                    {session.reviewerNote && <div class="approvals-note">{session.reviewerNote}</div>}
+                    <div class="approvals-foot-row">
+                      <span class="approvals-foot-key">{session.mode ? "Applies to this session" : `Following the default (${approvalModeLabel(config!.mode)})`}</span>
+                      {session.mode && (
+                        <button type="button" class="approvals-link" onClick={() => void makeSessionModeDefault(session.mode!)}>
+                          Make default
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </section>
+              )}
+
+              {config && (
+                <section ref={settingsRef} class="mesh-section" aria-label="Approval settings">
+                  <h3 class="mesh-section-label">Settings</h3>
+                  <div class="mesh-card approvals-settings">
+                    <div class="approvals-row">
+                      <div class="mesh-row-copy">
+                        <div class="mesh-row-title">Default mode</div>
+                        <div class="approvals-row-sub">New sessions start in this mode.</div>
+                      </div>
+                      <ModeSelect value={config.mode} label="Default mode" onChange={(m) => m && void setApprovalMode(m)} />
+                    </div>
+                    <div class="approvals-row">
+                      <div class="mesh-row-copy">
+                        <div class="mesh-row-title">Reviewer</div>
+                        <div class="approvals-row-sub">Who decides in Auto review.</div>
+                      </div>
+                      <ReviewerSelect
+                        value={reviewerChoice(config.reviewer)}
+                        own
+                        label="Reviewer"
+                        onChange={(c) => {
+                          const r = reviewerFromChoice(c, c === "own" || c.startsWith("model:"), config.reviewer.rules);
+                          if (r) void configureApprovals({ reviewer: r });
+                        }}
+                      />
+                    </div>
+                    {info.agents.map((a) => (
+                      <AgentRow key={a.id} agent={a} mode={config.agentModes[a.id]} reviewer={config.agentReviewers[a.id]} rules={config.reviewer.rules} />
+                    ))}
+                    <div class="approvals-row">
+                      <div class="mesh-row-copy">
+                        <div class="mesh-row-title">Rules</div>
+                        <div class="approvals-row-sub">teacode's compact rules, or Claude Code's auto-mode rules.</div>
+                      </div>
+                      <select
+                        class="input approvals-select"
+                        aria-label="Rules"
+                        value={config.reviewer.rules ?? "teacode"}
+                        onChange={(e) =>
+                          void configureApprovals({ reviewer: { ...config.reviewer, rules: (e.target as HTMLSelectElement).value as "teacode" | "claude-code" } })
+                        }
+                      >
+                        <option value="teacode">teacode</option>
+                        <option value="claude-code">Claude Code</option>
+                      </select>
+                    </div>
+                    <div class="approvals-row approvals-row-stack">
+                      <div class="mesh-row-copy">
+                        <div class="mesh-row-title">Protected processes</div>
+                        <div class="approvals-row-sub">
+                          Reviewers are told teacode depends on these: its daemon and model servers (Strata, Ollama, llama-server), plus any you add.
+                        </div>
+                      </div>
+                      {config.protectedProcesses.length > 0 && (
+                        <div class="approvals-protected">
+                          {config.protectedProcesses.map((p) => (
+                            <span key={p} class="approvals-protected-item">
+                              <span class="mesh-mono">{p}</span>
+                              <button
+                                type="button"
+                                class="folder-chip-clear"
+                                aria-label={`Remove ${p}`}
+                                onClick={() => void configureApprovals({ protectedProcesses: config.protectedProcesses.filter((x) => x !== p) })}
+                              >
+                                <Icon name="x" class="icon-2xs" />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      <div class="approvals-add">
+                        <input
+                          type="text"
+                          class="mesh-input"
+                          placeholder="A PID or process name"
+                          value={newEntry}
+                          onInput={(e) => setNewEntry((e.target as HTMLInputElement).value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") addEntry();
+                          }}
+                        />
+                        <button type="button" class="mesh-btn mesh-btn-quiet" onClick={addEntry} disabled={!newEntry.trim()}>
+                          Add
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </section>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -5,6 +5,7 @@ import type {
   ModelInfo,
   ReasoningLevel,
   ServerTimings,
+  ToolReview,
   UsageLimit,
   WireStreamChunk,
 } from "@teacode/protocol";
@@ -99,6 +100,8 @@ export type StreamChunk =
       removedLines?: number;
       /** Short status text shown on the card, e.g. a line range. */
       detail?: string;
+      /** How the agent's own reviewer judged it (Codex auto-review). */
+      review?: ToolReview;
     }
   | {
       type: "usage";

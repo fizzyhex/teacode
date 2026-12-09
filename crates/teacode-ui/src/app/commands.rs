@@ -103,7 +103,7 @@ pub(super) const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "approvals",
         hint: "",
-        description: "Ask before agents run tools",
+        description: "Choose how agents' actions are approved",
         detail: "",
         icon: Icon::ShieldCheck,
         owner_only: true,
@@ -373,10 +373,7 @@ impl TeaCodeApp {
             SlashCommandAction::TsShare => self.open_remote_sheet(RemoteFocus::Share, cx),
             SlashCommandAction::Devices => self.open_devices_sheet(cx),
             SlashCommandAction::Mcp => self.open_mcp_sheet(cx),
-            SlashCommandAction::Approvals => {
-                let next = !self.approvals_enabled;
-                self.set_approvals_enabled(next, cx);
-            }
+            SlashCommandAction::Approvals => self.open_approvals_sheet(cx),
             SlashCommandAction::Schedule => self.open_schedule_popover_for_draft(anchor, cx),
             // The words after it are the instructions.
             SlashCommandAction::Compact => self.run_compaction(args.to_string(), cx),
@@ -652,16 +649,19 @@ impl TeaCodeApp {
                             ),
                     )
                     .when(cmd.action == SlashCommandAction::Approvals, |d| {
-                        let enabled = self.approvals_enabled;
-                        d.child(toggle_switch(
-                            SharedString::from(format!("{id_pfx}-approvals-toggle")),
-                            enabled,
-                            live,
-                            None,
-                            cx.listener(move |this, _ev, _w, cx| {
-                                this.set_approvals_enabled(!enabled, cx);
-                            }),
-                        ))
+                        // The current default, as the sheet names it.
+                        let mode = self.approvals_ui.default_mode;
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .text_size(px(11.))
+                                .text_color(colors::TEXT_MUTED())
+                                .child(icon(approvals::mode_icon(mode), scale::ICON_SM, approvals::mode_color(mode)))
+                                .child(mode.label()),
+                        )
                     })
                     .into_any_element());
         }
@@ -893,7 +893,7 @@ mod tests {
         assert_eq!(by_prefix[0].action, SlashCommandAction::Approvals);
         assert!(by_prefix[0].owner_only);
 
-        let by_desc = filter_slash_commands("tools", true, true, true);
+        let by_desc = filter_slash_commands("approved", true, true, true);
         assert_eq!(by_desc.len(), 1);
         assert_eq!(by_desc[0].action, SlashCommandAction::Approvals);
 

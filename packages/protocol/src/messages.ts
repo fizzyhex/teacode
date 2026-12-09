@@ -334,6 +334,10 @@ export const PermissionRequestSchema = z.object({
   diff: z.string().optional(),
   options: z.array(PermissionOptionSchema),
   createdAt: z.string(),
+  /** Auto review escalated this to you: the reviewer's reason, one line. */
+  reviewReason: z.string().optional(),
+  /** Who escalated it, e.g. "Strata reviewer", "Claude Code's classifier". */
+  reviewer: z.string().optional(),
 });
 export type PermissionRequest = z.infer<typeof PermissionRequestSchema>;
 
@@ -420,6 +424,113 @@ export const ToolRunStatusSchema = z.enum([
 ]);
 export type ToolRunStatus = z.infer<typeof ToolRunStatusSchema>;
 
+/**
+ * How much an agent does on its own, from most to least:
+ *  - "unrestricted" (default): no gating, no sandbox; nothing is reviewed.
+ *  - "auto": Auto review. The agent's own reviewer at its provider's default
+ *    level (Claude Code's auto-mode classifier, Codex's auto-review), or
+ *    teacode's reviewer for agents without one; either decides allow / deny
+ *    (the reason goes to the agent) / ask the user.
+ *  - "manual": Manual approvals. Every gated action waits for the user
+ *    (teacode's own loop too; read-only commands skip the card).
+ */
+export const ApprovalModeSchema = z.enum(["unrestricted", "auto", "manual"]);
+export type ApprovalMode = z.infer<typeof ApprovalModeSchema>;
+
+/** A model chosen as a reviewer: `provider` and `id` as in ModelInfo. */
+export const ReviewerModelSchema = z.object({ provider: z.string(), id: z.string() });
+export type ReviewerModel = z.infer<typeof ReviewerModelSchema>;
+
+/** Who reviews in Auto review, and with which model and rules. */
+export const ReviewerConfigSchema = z.object({
+  /**
+   * "own": the agent's own reviewer (Claude Code's classifier, Codex
+   * auto-review), teacode's reviewer for agents without one. "teacode":
+   * teacode's reviewer for every action (the agent's own is turned off).
+   */
+  engine: z.enum(["own", "teacode"]),
+  /**
+   * The judge model. Absent: the provider's default (Claude's Sonnet
+   * classifier, Codex's guardian), or the session's own model for teacode's
+   * reviewer. With engine "own" on Claude Code, any model teacode knows is
+   * served to Claude's classifier (CLAUDE_CODE_AUTO_MODE_MODEL).
+   */
+  model: ReviewerModelSchema.optional(),
+  /** teacode's reviewer's rules: its own compact set, or Claude Code's (`claude auto-mode config`). */
+  rules: z.enum(["teacode", "claude-code"]).optional(),
+});
+export type ReviewerConfig = z.infer<typeof ReviewerConfigSchema>;
+
+/** The owner's approval settings (Settings -> Approvals). Agent ids: a provider id ("claude-code", "codex", an ACP agent) or "teacode" (teacode's own loop). */
+export const ApprovalsConfigSchema = z.object({
+  /** The default for every agent. */
+  mode: ApprovalModeSchema,
+  /** Per agent, over the default. */
+  agentModes: z.record(z.string(), ApprovalModeSchema),
+  reviewer: ReviewerConfigSchema,
+  agentReviewers: z.record(z.string(), ReviewerConfigSchema),
+  /** PIDs or image names reviewers are told teacode depends on, besides the daemon and its model servers. */
+  protectedProcesses: z.array(z.string()),
+});
+export type ApprovalsConfig = z.infer<typeof ApprovalsConfigSchema>;
+
+/** One agent's row in Settings -> Approvals. */
+export const ApprovalAgentInfoSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  /** Its own reviewer, e.g. "Claude Code's classifier"; absent: teacode's reviewer stands in. */
+  ownReviewer: z.string().optional(),
+});
+export type ApprovalAgentInfo = z.infer<typeof ApprovalAgentInfoSchema>;
+
+/** A session's approvals: its overrides and what applies. */
+export const SessionApprovalsSchema = z.object({
+  sessionId: z.string(),
+  /** The agent the session runs (see ApprovalsConfig). */
+  agentId: z.string(),
+  /** Set for this session only (global default -> agent -> session). */
+  mode: ApprovalModeSchema.optional(),
+  reviewer: ReviewerConfigSchema.optional(),
+  /** What applies from the next tool call. */
+  effectiveMode: ApprovalModeSchema,
+  /** "Claude Code's classifier", "Strata reviewer"... */
+  reviewerLabel: z.string(),
+  /** Why the agent's own reviewer isn't the one used, e.g. a model Claude's auto mode refuses. */
+  reviewerNote: z.string().optional(),
+});
+export type SessionApprovals = z.infer<typeof SessionApprovalsSchema>;
+
+/** `approvals.get`, `approvals.set` and `approvals.configure` results. */
+export const ApprovalsInfoSchema = z.object({
+  /** The default mode is not "unrestricted" (the old `approvals.set` result). */
+  enabled: z.boolean(),
+  config: ApprovalsConfigSchema,
+  agents: z.array(ApprovalAgentInfoSchema),
+  session: SessionApprovalsSchema.optional(),
+});
+export type ApprovalsInfo = z.infer<typeof ApprovalsInfoSchema>;
+
+/**
+ * How a tool call was reviewed before it ran (Auto review or Manual
+ * approvals). Absent when nothing reviewed it (Unrestricted).
+ */
+export const ToolReviewSchema = z.object({
+  /** "teacode" (teacode's reviewer), "user" (a card), or the agent's own: "claude-code", "codex". */
+  by: z.string(),
+  /** The reviewer model's label, e.g. "Strata" or "Haiku 5.5". */
+  model: z.string().optional(),
+  decision: z.enum(["allow", "deny", "ask"]),
+  /** Why, one short line (denials and escalations). */
+  reason: z.string().optional(),
+  /** How long the review took. */
+  ms: z.number().optional(),
+  /** Answered from the session's cache of earlier verdicts. */
+  cached: z.boolean().optional(),
+  /** Allowed without a model call: a read-only command or an edit inside the working folder. */
+  fastPath: z.string().optional(),
+});
+export type ToolReview = z.infer<typeof ToolReviewSchema>;
+
 export const ToolRunInfoSchema = z.object({
   id: z.string(),
   sessionId: z.string(),
@@ -447,6 +558,8 @@ export const ToolRunInfoSchema = z.object({
   output: z.string().optional(),
   startedAt: z.string(),
   finishedAt: z.string().optional(),
+  /** How it was reviewed before it ran (see ToolReviewSchema); absent in Unrestricted. */
+  review: ToolReviewSchema.optional(),
 });
 export type ToolRunInfo = z.infer<typeof ToolRunInfoSchema>;
 
@@ -495,6 +608,8 @@ export const SessionSummarySchema = z.object({
   agents: z.array(SessionAgentSummarySchema).optional(),
   /** Pending approval prompts waiting on the user in this session. */
   pendingApprovals: z.number().optional(),
+  /** The approval mode that applies to this session's agent (owner's view; absent: unrestricted). */
+  approvalMode: ApprovalModeSchema.optional(),
   /** Agents' questions (`tc ask`) waiting on the user in this session. */
   pendingAsks: z.number().optional(),
   /** Queued scheduled messages waiting to send in this session. */
@@ -1115,6 +1230,8 @@ export const WireStreamChunkSchema = z.discriminatedUnion("type", [
     addedLines: z.number().optional(),
     removedLines: z.number().optional(),
     detail: z.string().optional(),
+    /** How it was reviewed (the agent's own reviewer, e.g. Codex auto-review). */
+    review: ToolReviewSchema.optional(),
   }),
   z.object({
     type: z.literal("usage"),
@@ -1246,7 +1363,9 @@ export type OpenAICompatEndpointInfo = z.infer<typeof OpenAICompatEndpointInfoSc
 
 /** `settings.get` / `settings.updated`. */
 export const DaemonSettingsInfoSchema = z.object({
+  /** The default approval mode is not "unrestricted" (kept for older clients; see approvalMode). */
   approvals: z.boolean(),
+  approvalMode: ApprovalModeSchema.optional(),
   licensing: LicensingPreferenceSchema.nullable(),
   /** "Available to my devices": keep `tailscale serve` on (and start it at boot) so linked devices can reach this one. Default off. */
   availableToDevices: z.boolean(),
@@ -1630,9 +1749,42 @@ export const RpcMethods = {
     sessionId: SessionRefSchema,
     paths: z.array(z.string().max(1024)).max(64),
   }),
-  /** Owner only. Turns approval prompts from vendor agents on or off for every session. */
+  /**
+   * Owner only. Sets the approval mode: the default with neither `agentId` nor
+   * `sessionId`, else that agent's or that session's (null clears it back to
+   * the level above). It applies from the next tool call. `enabled` is the
+   * old boolean (true: manual, false: unrestricted). Result: ApprovalsInfo.
+   */
   "approvals.set": z.object({
-    enabled: z.boolean(),
+    enabled: z.boolean().optional(),
+    mode: ApprovalModeSchema.nullable().optional(),
+    agentId: z.string().max(80).optional(),
+    sessionId: SessionRefSchema.optional(),
+  }),
+  /** Owner only. The approval settings, and with `sessionId` that session's. Result: ApprovalsInfo. */
+  "approvals.get": z.object({
+    sessionId: SessionRefSchema.optional(),
+  }),
+  /**
+   * Owner only. Sets the reviewer (globally, for an agent or for a session;
+   * null clears an agent's or session's back to the level above) and the
+   * protected list. Result: ApprovalsInfo.
+   */
+  "approvals.configure": z.object({
+    reviewer: ReviewerConfigSchema.nullable().optional(),
+    agentId: z.string().max(80).optional(),
+    sessionId: SessionRefSchema.optional(),
+    protectedProcesses: z.array(z.string().max(200)).max(64).optional(),
+  }),
+  /**
+   * Allow an action the reviewer denied: once (the agent is told it may run
+   * it again), or `always` (a session rule for commands that start the same
+   * way). Drive guests and up, in their session. Result: { ok }.
+   */
+  "approvals.allowDenied": z.object({
+    sessionId: SessionRefSchema,
+    toolId: z.string().max(80),
+    always: z.boolean().optional(),
   }),
   /** Owner only. Sets or resets the preferred concrete model & reasoning level for the Licensing subagent. */
   "licensing.set": z.object({
@@ -1906,11 +2058,10 @@ export const AuthHelloResultSchema = z.object({
   identity: DaemonIdentitySchema.optional(),
   /** The daemon host's name, for display. */
   host: z.string(),
-  /**
-   * Whether vendor agents ask before running tools (approval cards). Off by
-   * default: agents act freely, like teacode's own agent. Toggled with /approvals.
-   */
+  /** The default approval mode is not "unrestricted" (for older clients; see approvalMode). */
   approvals: z.boolean().default(false),
+  /** The default approval mode (see ApprovalModeSchema); set with /approvals. */
+  approvalMode: ApprovalModeSchema.optional(),
   /** Saved concrete model & reasoning preference for the Licensing subagent, if customized. */
   licensing: LicensingPreferenceSchema.nullable().optional(),
 });
@@ -2306,7 +2457,12 @@ export const DaemonEventSchema = z.discriminatedUnion("type", [
   /** Approval prompts were turned on or off (see `approvals.set`). */
   z.object({
     type: z.literal("approvals.updated"),
+    /** The default mode is not "unrestricted". */
     enabled: z.boolean(),
+    /** The default mode. */
+    mode: ApprovalModeSchema.optional(),
+    /** Set when one session's mode changed (its override, or the circuit breaker): its mode now. */
+    session: z.object({ id: z.string(), mode: ApprovalModeSchema }).optional(),
   }),
   /** Licensing subagent model/reasoning preference changed (see `licensing.set`). */
   z.object({

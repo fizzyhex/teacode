@@ -21,7 +21,9 @@ import {
   type PairingCode,
   type PresenceInfo,
   type Principal,
+  type ApprovalMode,
   type ReasoningLevel,
+  type ReviewerConfig,
   type RpcMethodName,
   type RpcResponse,
   type ScheduleTrigger,
@@ -264,7 +266,10 @@ export class DaemonRpcServer implements UiCommandRouter {
     this.home = home;
     // Daemon-wide settings kept in `<TEACODE_HOME>/settings.json`.
     const initialSettings = readSettings(home);
-    this.engine.registry.permissions.setApprovalsEnabled(initialSettings.approvals);
+    this.engine.approvals.load(initialSettings.approvals);
+    this.engine.onApprovalsSaved = (approvals) => {
+      writeSettings(this.home, { approvals });
+    };
     this.engine.registry.setLicensingPref(initialSettings.licensing);
     this.tips = new TipService({
       home,
@@ -570,6 +575,16 @@ export class DaemonRpcServer implements UiCommandRouter {
       return Response.json(healthResponse(this.device));
     }
 
+    // Claude Code's Anthropic calls when its classifier is a teacode model (secret path, loopback listener only).
+    if (gateway === "main" && url.pathname.startsWith("/anthropic/")) {
+      server.timeout(req, 0);
+      try {
+        return (await this.engine.anthropicGateway.handle(req, url.pathname, url.search)) ?? notFound();
+      } catch (err) {
+        return Response.json({ type: "error", error: { type: "api_error", message: err instanceof Error ? err.message : String(err) } }, { status: 502 });
+      }
+    }
+
     if (gateway === "main" && url.pathname.startsWith("/api/")) {
       if (!this.access.isCallbackToken(bearerToken(req))) {
         return Response.json({ error: "Missing or invalid daemon token." }, { status: 401 });
@@ -686,10 +701,12 @@ export class DaemonRpcServer implements UiCommandRouter {
     if (!p) return false;
     if (TARGETED_EVENTS.has(event.type)) return false;
     if (OWNER_ONLY_EVENTS.has(event.type)) return p.kind === "owner";
+    // One session's mode change goes to guests of that session only.
+    if (event.type === "approvals.updated" && event.session && p.kind === "guest") return event.session.id === p.sessionId;
     if (EVERYONE_EVENTS.has(event.type)) return true;
 
     const eventSessionId =
-      "sessionId" in event ? event.sessionId : "session" in event ? event.session.id : null;
+      "sessionId" in event ? event.sessionId : "session" in event ? (event.session?.id ?? null) : null;
 
     if (p.kind === "guest") {
       // Only their session; nothing global (providers, models) and no terminals.
@@ -1156,6 +1173,7 @@ export class DaemonRpcServer implements UiCommandRouter {
       identity,
       host: osHostname(),
       approvals: this.engine.registry.permissions.approvalsEnabled,
+      approvalMode: this.engine.approvals.getConfig().mode,
       licensing: this.engine.registry.getLicensingPref(),
     };
   }
@@ -1630,12 +1648,37 @@ export class DaemonRpcServer implements UiCommandRouter {
           ),
         };
       case "approvals.set": {
-        const enabled = params.enabled as boolean;
-        // Save first: a setting that can't be kept shouldn't take effect.
-        writeSettings(this.home, { approvals: enabled });
-        this.engine.registry.permissions.setApprovalsEnabled(enabled);
-        return { enabled };
+        const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
+        const agentId = typeof params.agentId === "string" ? params.agentId : undefined;
+        const mode =
+          params.mode !== undefined
+            ? (params.mode as ApprovalMode | null)
+            : typeof params.enabled === "boolean"
+              ? params.enabled
+                ? "manual"
+                : "unrestricted"
+              : undefined;
+        if (mode === undefined) throw new Error("approvals.set needs mode or enabled");
+        if (mode === null && !sessionId && !agentId) throw new Error("The default mode can't be cleared");
+        await this.engine.approvals.setMode({ mode, agentId, sessionId });
+        return await this.engine.approvals.info(sessionId);
       }
+      case "approvals.get":
+        return await this.engine.approvals.info(typeof params.sessionId === "string" ? params.sessionId : undefined);
+      case "approvals.configure": {
+        const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
+        await this.engine.approvals.configure({
+          reviewer: params.reviewer as ReviewerConfig | null | undefined,
+          agentId: typeof params.agentId === "string" ? params.agentId : undefined,
+          sessionId,
+          protectedProcesses: params.protectedProcesses as string[] | undefined,
+        });
+        return await this.engine.approvals.info(sessionId);
+      }
+      case "approvals.allowDenied":
+        return {
+          ok: await this.engine.approvals.allowDenied(params.sessionId as string, params.toolId as string, params.always === true),
+        };
       case "licensing.set": {
         const model = params.model as string | null;
         const provider = typeof params.provider === "string" && params.provider.trim() ? params.provider.trim() : undefined;

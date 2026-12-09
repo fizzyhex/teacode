@@ -129,6 +129,9 @@ import { labelStepReplies } from "../storage/step-replies.ts";
 import { displayNameForModelId } from "../models/openai-compat.ts";
 import { parseAskQuestions, type AskInfo } from "@teacode/protocol";
 import type { VendorQuestion } from "../models/native/permissions.ts";
+import { Approvals } from "../approvals/approvals.ts";
+import { AnthropicGateway } from "../approvals/anthropic-gateway.ts";
+import type { ApprovalsConfig } from "@teacode/protocol";
 
 const MAX_INLINE_MEDIA_BYTES = 20 * 1024 * 1024; // 20MB safety cap
 
@@ -233,6 +236,12 @@ export class SessionEngine {
   /** MCP servers every agent reaches through the teacode MCP server and `tc mcp`. */
   readonly mcp: McpHub;
   readonly shells: ShellManager;
+  /** Approval modes and reviewers (see approvals/). */
+  readonly approvals: Approvals;
+  /** teacode's models as Anthropic models for Claude Code's classifier (served at `/anthropic/<secret>/`). */
+  readonly anthropicGateway: AnthropicGateway;
+  /** Where the approval settings are saved (the server's settings.json). */
+  onApprovalsSaved: ((config: ApprovalsConfig) => void) | null = null;
   private readonly watcher: SectionWatcher;
   private readonly listeners = new Set<EventListener>();
   private readonly activeTurns = new Map<string, AbortController>();
@@ -384,6 +393,29 @@ export class SessionEngine {
       },
     });
 
+    const turnKeyOf = (sessionId: string, subagentId?: string) => (subagentId ? `${sessionId}:${subagentId}` : sessionId);
+    this.approvals = new Approvals({
+      registry: this.registry,
+      shells: this.shells,
+      store: this.store,
+      turnModel: (sessionId, subagentId) => this.activeModels.get(turnKeyOf(sessionId, subagentId))?.model,
+      sessionModel: async (sessionId) => {
+        const meta = await this.store.loadMeta(sessionId);
+        return meta ? this.registry.resolveMention(meta.activeAgents[0])?.model : undefined;
+      },
+      emit: (event) => this.emit(event),
+      tellAgent: async (sessionId, subagentId, text) => {
+        await this.injectNote(sessionId, text, subagentId);
+        this.wakeAgent(sessionId, subagentId);
+      },
+      save: (config) => this.onApprovalsSaved?.(config),
+      onSessionChanged: (sessionId) => void this.emitSessionUpdated(sessionId),
+    });
+    this.shells.setGate((req) => this.approvals.shellGate(req, this.activeTurns.get(turnKeyOf(req.sessionId, req.subagentId))?.signal));
+    this.registry.permissions.policy = this.approvals;
+    this.anthropicGateway = new AnthropicGateway({ stream: (req) => this.registry.stream(req) });
+    this.registry.permissions.modelGateway = this.anthropicGateway;
+
     const pinnedCache = new Map<string, Set<string>>();
     this.watcher = new SectionWatcher(
       this.store.paths,
@@ -460,6 +492,7 @@ export class SessionEngine {
   setDaemonHttpUrl(url: string, token?: string): void {
     this.shells.setDaemonHttpUrl(url, token);
     this.registry.setDaemonHttpUrl(url, token);
+    this.anthropicGateway.setDaemonUrl(url);
   }
 
   async reportCliToolEvent(opts: {
@@ -1258,6 +1291,10 @@ export class SessionEngine {
     }
 
     const pendingApprovals = this.registry.permissions.pending(sessionId).length;
+    const approvalMode = this.approvals.effectiveMode(
+      mainModel ?? (base.activeAgents[0] ? this.registry.resolveMention(base.activeAgents[0])?.model : undefined),
+      base.approvalMode,
+    );
     const pendingAsks = this.asks.pendingCount(sessionId);
     const scheduledCount = this.schedules
       .states(sessionId)
@@ -1271,6 +1308,7 @@ export class SessionEngine {
       activeTurn,
       ...(agents.length > 0 ? { agents } : {}),
       ...(pendingApprovals > 0 ? { pendingApprovals } : {}),
+      approvalMode: approvalMode === "unrestricted" ? undefined : approvalMode,
       ...(pendingAsks > 0 ? { pendingAsks } : {}),
       ...(scheduledCount > 0 ? { scheduledCount } : {}),
       ...(hasError ? { hasError: true } : {}),
@@ -1541,6 +1579,7 @@ export class SessionEngine {
       background: true,
       title: `Run ${resolvedScript}`,
       cwd,
+      ungated: true,
     });
     return { ok: true, exitCode: 0 };
   }
@@ -3365,6 +3404,7 @@ export class SessionEngine {
                 removedLines: chunk.removedLines,
                 detail: chunk.detail,
                 startedAt: new Date().toISOString(),
+                ...(chunk.review ? { review: chunk.review } : {}),
               };
               ext = { info, logPath, emittedOutputLen: 0, finished: false };
               externalTools.set(chunk.id, ext);
@@ -3382,6 +3422,7 @@ export class SessionEngine {
                 ext.info.removedLines = chunk.removedLines;
               }
               if (chunk.detail) ext.info.detail = chunk.detail;
+              if (chunk.review) ext.info.review = chunk.review;
               if (chunk.name && chunk.name !== ext.info.tool) ext.info.tool = chunk.name;
             }
 

@@ -39,6 +39,12 @@ function ApprovalItem({ req }: { req: PermissionRequest }) {
         </div>
       </div>
 
+      {req.reviewReason && (
+        <div class="approval-reason">
+          <span class="approval-reason-key">Reviewer:</span> {req.reviewReason}
+        </div>
+      )}
+
       {req.command && <pre class="approval-code">{req.command}</pre>}
       {req.path && !req.command && <div class="approval-path">{req.path}</div>}
       {req.diff && <pre class="approval-code approval-diff">{req.diff}</pre>}
@@ -65,6 +71,7 @@ function ApprovalItem({ req }: { req: PermissionRequest }) {
             Deny
           </button>
         )}
+        {req.reviewer && <span class="approval-reviewer">{req.reviewer}</span>}
       </div>
     </div>
   );

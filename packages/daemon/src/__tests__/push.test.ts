@@ -171,7 +171,7 @@ async function guestWith(sessionId: string, level: "view" | "chat" | "drive", pa
 
 /** Asks for approval as a vendor agent would; prompts are on unless `approvals` is false. */
 function askApproval(sessionId: string, approvals = true) {
-  engine.registry.permissions.setApprovalsEnabled(approvals);
+  engine.approvals.load({ ...engine.approvals.getConfig(), mode: approvals ? "manual" : "unrestricted" });
   void engine.registry.permissions.ask({
     sessionId,
     providerId: "p",

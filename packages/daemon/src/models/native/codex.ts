@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isAbsolute, resolve } from "node:path";
-import type { ModelInfo, PermissionOption, ReasoningLevel, UsageLimit } from "@teacode/protocol";
+import type { ModelInfo, PermissionOption, ReasoningLevel, ToolReview, UsageLimit } from "@teacode/protocol";
 import type { ProviderSpec } from "../../providers/catalog.ts";
 import { LICENSING_SYSTEM_PROMPT } from "../../context/system-prompt.ts";
 import { resolveCwd } from "../../storage/paths.ts";
@@ -24,7 +24,7 @@ import {
   isSessionKeyOf,
 } from "./common.ts";
 import { JsonRpcPeer, RpcError, lastLines } from "./jsonl-process.ts";
-import type { PermissionBroker } from "./permissions.ts";
+import type { PermissionBroker, VendorApprovalPlan } from "./permissions.ts";
 
 const REASONING_ORDER: ReasoningLevel[] = ["none", "low", "medium", "high", "xhigh"];
 
@@ -43,24 +43,53 @@ export async function codexTurnInput(text: string, messages: CanonicalMessage[])
 }
 
 /**
- * With approvals on (`/approvals`), Codex's own "Auto" preset: edits inside the
- * workspace freely, asks before anything else. Off (the default), Codex acts
- * freely with full access, like TeaCode's own agent: no sandbox, no prompts.
+ * Codex's policy for an approval plan:
+ *  - Unrestricted (the default): full access, no sandbox, no prompts.
+ *  - Auto review with Codex's own reviewer: its default preset, on-request +
+ *    workspace-write with `auto_review` answering (the same one Orca uses).
+ *  - Manual approvals, or Auto review by teacode's reviewer: on-request +
+ *    workspace-write, the asks coming to teacode (a card, or teacode's reviewer).
  */
-export function codexThreadPolicy(approvals: boolean) {
-  return approvals
-    ? ({ approvalPolicy: "on-request", sandbox: "workspace-write", approvalsReviewer: "user" } as const)
-    : ({ approvalPolicy: "never", sandbox: "danger-full-access", approvalsReviewer: "user" } as const);
+export function codexThreadPolicy(plan: Pick<VendorApprovalPlan, "mode" | "ownReviewer">) {
+  if (plan.mode === "unrestricted") {
+    return { approvalPolicy: "never", sandbox: "danger-full-access", approvalsReviewer: "user" } as const;
+  }
+  return {
+    approvalPolicy: "on-request",
+    sandbox: "workspace-write",
+    approvalsReviewer: plan.mode === "auto" && plan.ownReviewer ? "auto_review" : "user",
+  } as const;
 }
 
 /**
- * The same policy as `turn/start` overrides, so flipping `/approvals` applies
- * from the next turn of a thread that is already open.
+ * The same policy as `turn/start` overrides, so a mode change applies from
+ * the next turn of a thread that is already open.
  */
-export function codexTurnPolicy(approvals: boolean) {
-  return approvals
-    ? ({ approvalPolicy: "on-request", sandboxPolicy: { type: "workspaceWrite" } } as const)
-    : ({ approvalPolicy: "never", sandboxPolicy: { type: "dangerFullAccess" } } as const);
+export function codexTurnPolicy(plan: Pick<VendorApprovalPlan, "mode" | "ownReviewer">) {
+  if (plan.mode === "unrestricted") return { approvalPolicy: "never", sandboxPolicy: { type: "dangerFullAccess" } } as const;
+  return {
+    approvalPolicy: "on-request",
+    sandboxPolicy: { type: "workspaceWrite" },
+    approvalsReviewer: plan.mode === "auto" && plan.ownReviewer ? "auto_review" : "user",
+  } as const;
+}
+
+/** A Codex auto-review verdict as teacode's review mark (`item/autoApprovalReview/completed`). */
+export function codexGuardianReview(params: Record<string, unknown>): { itemId: string | null; review: ToolReview } | null {
+  const review = (params.review ?? {}) as { status?: string; rationale?: string | null; riskLevel?: string | null };
+  const decision = review.status === "approved" ? "allow" : review.status === "denied" ? "deny" : review.status === "timedOut" ? "ask" : null;
+  if (!decision) return null;
+  const started = Number(params.startedAtMs);
+  const done = Number(params.completedAtMs);
+  return {
+    itemId: typeof params.targetItemId === "string" ? params.targetItemId : null,
+    review: {
+      by: "codex",
+      decision,
+      ...(review.rationale ? { reason: review.rationale.replace(/\s+/g, " ").trim().slice(0, 240) } : {}),
+      ...(Number.isFinite(started) && Number.isFinite(done) && done >= started ? { ms: done - started } : {}),
+    },
+  };
 }
 
 interface CodexModelRow {
@@ -165,6 +194,8 @@ interface CodexCard {
   output?: string;
   exitCode?: number | null;
   diff?: { diff: string; addedLines: number; removedLines: number };
+  /** Codex auto-review's verdict on it. */
+  review?: ToolReview;
 }
 
 function cmdText(command: unknown): string | undefined {
@@ -356,6 +387,7 @@ class CodexServer {
       diff: card.diff?.diff,
       addedLines: card.diff?.addedLines,
       removedLines: card.diff?.removedLines,
+      ...(card.review ? { review: card.review } : {}),
     });
   }
 
@@ -417,6 +449,16 @@ class CodexServer {
         }
         turn.cards.set(id, card);
         this.emitCard(turn, id, card);
+        break;
+      }
+      case "item/autoApprovalReview/completed": {
+        // Codex's own reviewer decided: a review mark on the card it was about.
+        const verdict = codexGuardianReview(params);
+        if (!verdict?.itemId) break;
+        const card = turn.cards.get(verdict.itemId);
+        if (!card) break;
+        card.review = verdict.review;
+        this.emitCard(turn, verdict.itemId, card);
         break;
       }
       case "item/commandExecution/outputDelta":
@@ -660,7 +702,7 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
     const bound = this.bindings.get(key, this.spec.id);
     if (bound) {
       try {
-        const res = await server.request("thread/resume", { threadId: bound.vendorSessionId, cwd, ...codexThreadPolicy(this.permissions.approvalsEnabled), config, excludeTurns: true }, 60_000);
+        const res = await server.request("thread/resume", { threadId: bound.vendorSessionId, cwd, ...codexThreadPolicy(await this.permissions.vendorPlan(req.sessionId ?? "", this.spec.id)), config, excludeTurns: true }, 60_000);
         const threadId = (res.thread as { id?: string } | undefined)?.id ?? bound.vendorSessionId;
         this.threads.set(key, { threadId, generation: server.generation });
         if (!sameCwd(bound.cwd ?? cwd, cwd)) this.bindings.set(key, { providerId: this.spec.id, vendorSessionId: threadId, cwd });
@@ -672,7 +714,7 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
     const instructions = req.role === "licensing" ? LICENSING_SYSTEM_PROMPT : NATIVE_AGENT_INSTRUCTIONS;
     const res = await server.request(
       "thread/start",
-      { cwd, ...codexThreadPolicy(this.permissions.approvalsEnabled), config, developerInstructions: instructions, ...(req.model.id !== "default" ? { model: req.model.id } : {}) },
+      { cwd, ...codexThreadPolicy(await this.permissions.vendorPlan(req.sessionId ?? "", this.spec.id)), config, developerInstructions: instructions, ...(req.model.id !== "default" ? { model: req.model.id } : {}) },
       60_000,
     );
     const threadId = (res.thread as { id?: string } | undefined)?.id;
@@ -724,7 +766,7 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
           cwd: resolveCwd(req.cwd),
           ...(req.model.id !== "default" ? { model: req.model.id } : {}),
           ...(effort ? { effort } : {}),
-          ...codexTurnPolicy(this.permissions.approvalsEnabled),
+          ...codexTurnPolicy(await this.permissions.vendorPlan(req.sessionId ?? "", this.spec.id)),
         },
         60_000,
       );

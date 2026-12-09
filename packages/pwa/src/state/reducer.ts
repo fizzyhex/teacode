@@ -99,7 +99,7 @@ export function applyDaemonEvent(state: SessionViewPatch, event: DaemonEvent): S
       const session =
         state.session && state.session.id === event.session.id
           ? // `pendingCwd` and `cwdAuto` leave the summary when they stop applying: a spread alone would keep the old ones.
-            { ...state.session, ...event.session, pendingCwd: event.session.pendingCwd, cwdAuto: event.session.cwdAuto }
+            { ...state.session, ...event.session, pendingCwd: event.session.pendingCwd, cwdAuto: event.session.cwdAuto, approvalMode: event.session.approvalMode }
           : state.session;
       return { ...state, sessions, session };
     }

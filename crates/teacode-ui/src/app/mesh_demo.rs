@@ -55,6 +55,7 @@ pub fn demo_identity() -> DaemonIdentity {
 pub fn demo_settings() -> DaemonSettingsInfo {
     DaemonSettingsInfo {
         approvals: false,
+        approval_mode: None,
         licensing: None,
         available_to_devices: true,
         endpoints: vec![
@@ -391,6 +392,7 @@ pub fn demo_peer_sessions() -> Vec<SessionSummary> {
             cache_stats: None,
             agents: vec![],
             pending_approvals: 0,
+            approval_mode: None,
             pending_asks: 0,
             scheduled_count: 0,
             has_error: false,
@@ -418,6 +420,7 @@ pub fn demo_peer_sessions() -> Vec<SessionSummary> {
             cache_stats: None,
             agents: vec![],
             pending_approvals: 0,
+            approval_mode: None,
             pending_asks: 0,
             scheduled_count: 0,
             has_error: true,
@@ -445,6 +448,7 @@ pub fn demo_peer_sessions() -> Vec<SessionSummary> {
             cache_stats: None,
             agents: vec![],
             pending_approvals: 0,
+            approval_mode: None,
             pending_asks: 0,
             scheduled_count: 0,
             has_error: false,
