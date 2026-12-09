@@ -358,6 +358,26 @@ pub struct DaemonSettingsInfo {
     /// Phone notifications wait until this machine has had no input for this many minutes (default 3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub push_idle_minutes: Option<u32>,
+    /// This device's app icon (Devices -> This device -> App icon). None: the default (or an older daemon).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_icon: Option<AppIcon>,
+}
+
+/// An app icon option: one of the nine variants (`crate::app_icon::GROUPS`) in a form.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppIcon {
+    pub variant: String,
+    pub form: AppIconForm,
+}
+
+/// "detailed" textures from 128px up; "simple" is the flat drawing at every size;
+/// "shape" is the pin alone, enamel only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppIconForm {
+    Detailed,
+    Simple,
+    Shape,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

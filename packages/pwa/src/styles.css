@@ -8808,3 +8808,152 @@ button.tc-chip:active {
   flex-wrap: wrap;
   gap: 6px;
 }
+
+/* App icon (Devices -> This device) */
+.app-icon-summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.app-icon-current {
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  object-fit: contain;
+}
+
+.app-icon-change {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.app-icon-summary:hover .app-icon-change {
+  color: var(--text-primary);
+}
+
+.app-icon-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.app-icon-forms {
+  display: inline-flex;
+  align-self: flex-start;
+  padding: 2px;
+  gap: 2px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+}
+
+.app-icon-form {
+  height: 24px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: none;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.app-icon-form.is-on {
+  background: var(--bg-active);
+  color: var(--text-primary);
+}
+
+.app-icon-form:disabled {
+  color: var(--text-muted);
+  opacity: 0.5;
+  cursor: default;
+}
+
+.app-icon-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.app-icon-group-label {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.app-icon-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.app-icon-tile {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 4px 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font: inherit;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.app-icon-tile:hover {
+  background: var(--bg-hover);
+}
+
+.app-icon-tile.is-on {
+  border-color: rgba(168, 255, 187, 0.45);
+  box-shadow: var(--glow-leaf);
+  color: var(--text-primary);
+}
+
+.app-icon-tile img {
+  width: 52px;
+  height: 52px;
+  object-fit: contain;
+}
+
+.app-icon-tile-name {
+  max-width: 100%;
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.app-icon-default {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-size: 9.5px;
+  background: rgba(168, 255, 187, 0.14);
+  color: var(--accent-leaf);
+}
+
+.app-icon-note {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-muted);
+}

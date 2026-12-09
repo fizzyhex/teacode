@@ -24,6 +24,7 @@
 //!   filedrop <x> <y>          (the files are released)
 //!   fileleave                 (the file drag leaves the window)
 //!   shot <path.png>
+//!   iconshot <path.png>       (the window's own icons, big and small, as WM_GETICON returns them)
 //!   tab <tab_id>              (focus a tab: `<session>:chat`, `<session>:sub:<id>`; opens the session)
 //!   minimize / restore        (teacode's own window, e.g. to test notifications)
 //!   hide                      (teacode's own window, hidden as if closed to the tray)
@@ -196,6 +197,14 @@ async fn run(window: AnyWindowHandle, script: String, cx: &mut AsyncApp) {
                 match res {
                     Ok(Ok(())) => eprintln!("[automation] saved {path}"),
                     Ok(Err(e)) => eprintln!("[automation] capture failed: {e}"),
+                    Err(e) => eprintln!("[automation] window gone: {e}"),
+                }
+            }
+            "iconshot" => {
+                let path = rest.trim().to_string();
+                match window.update(cx, |_, w, _| capture::capture_window_icon(w, &path)) {
+                    Ok(Ok(())) => eprintln!("[automation] saved {path}"),
+                    Ok(Err(e)) => eprintln!("[automation] icon capture failed: {e}"),
                     Err(e) => eprintln!("[automation] window gone: {e}"),
                 }
             }
@@ -427,6 +436,92 @@ mod capture {
         }
     }
 
+    #[repr(C)]
+    struct IconInfo {
+        is_icon: i32,
+        hot_x: u32,
+        hot_y: u32,
+        mask: isize,
+        color: isize,
+    }
+    #[repr(C)]
+    struct Bitmap {
+        kind: i32,
+        width: i32,
+        height: i32,
+        width_bytes: i32,
+        planes: u16,
+        bits_pixel: u16,
+        bits: *mut c_void,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn SendMessageW(h: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn GetIconInfo(icon: isize, info: *mut IconInfo) -> i32;
+    }
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn GetObjectW(obj: isize, size: i32, out: *mut c_void) -> i32;
+    }
+
+    /// An icon handle's pixels, RGBA.
+    unsafe fn icon_pixels(icon: isize) -> Option<(u32, u32, Vec<u8>)> {
+        let mut info = IconInfo { is_icon: 0, hot_x: 0, hot_y: 0, mask: 0, color: 0 };
+        if icon == 0 || GetIconInfo(icon, &mut info) == 0 || info.color == 0 {
+            return None;
+        }
+        let mut bm = Bitmap { kind: 0, width: 0, height: 0, width_bytes: 0, planes: 0, bits_pixel: 0, bits: std::ptr::null_mut() };
+        GetObjectW(info.color, std::mem::size_of::<Bitmap>() as i32, &mut bm as *mut Bitmap as *mut c_void);
+        let (w, h) = (bm.width, bm.height);
+        let mut bi = BitmapInfoHeader {
+            size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+            width: w,
+            height: -h,
+            planes: 1,
+            bit_count: 32,
+            compression: 0,
+            size_image: 0,
+            x_ppm: 0,
+            y_ppm: 0,
+            clr_used: 0,
+            clr_important: 0,
+        };
+        let mut buf = vec![0u8; (w * h * 4).max(0) as usize];
+        let dc = GetDC(0);
+        GetDIBits(dc, info.color, 0, h as u32, buf.as_mut_ptr() as *mut c_void, &mut bi, 0);
+        ReleaseDC(0, dc);
+        DeleteObject(info.color);
+        DeleteObject(info.mask);
+        for px in buf.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        Some((w as u32, h as u32, buf))
+    }
+
+    /// Saves the icons the window shows (WM_GETICON): big, then small, side by side
+    /// at their own sizes on a light-grey strip.
+    pub fn capture_window_icon(window: &gpui::Window, path: &str) -> Result<(), String> {
+        let hwnd = hwnd_of(window).ok_or("not a win32 window")?;
+        const WM_GETICON: u32 = 0x007F;
+        let icons: Vec<(u32, u32, Vec<u8>)> = [1usize, 0]
+            .into_iter()
+            .filter_map(|which| unsafe { icon_pixels(SendMessageW(hwnd, WM_GETICON, which, 0)) })
+            .collect();
+        if icons.is_empty() {
+            return Err("the window has no icon".into());
+        }
+        let width = icons.iter().map(|i| i.0 + 8).sum::<u32>() + 8;
+        let height = icons.iter().map(|i| i.1).max().unwrap_or(0) + 16;
+        let mut strip = image::RgbaImage::from_pixel(width, height, image::Rgba([228, 228, 231, 255]));
+        let mut x = 8;
+        for (w, h, px) in icons {
+            let icon = image::RgbaImage::from_raw(w, h, px).ok_or("bad icon bitmap")?;
+            image::imageops::overlay(&mut strip, &icon, x as i64, 8);
+            x += w + 8;
+        }
+        strip.save(path).map_err(|e| e.to_string())
+    }
+
     const PW_CLIENTONLY: u32 = 0x1;
     const PW_RENDERFULLCONTENT: u32 = 0x2;
 
@@ -483,6 +578,9 @@ mod capture {
     pub fn post_wheel(_: &gpui::Window, _: i32, _: gpui::Point<gpui::Pixels>) {}
     pub fn show_window(_: &gpui::Window, _: i32) {}
     pub fn capture_window(_: &gpui::Window, _: &str) -> Result<(), String> {
+        Err("capture is only implemented on Windows".into())
+    }
+    pub fn capture_window_icon(_: &gpui::Window, _: &str) -> Result<(), String> {
         Err("capture is only implemented on Windows".into())
     }
 }

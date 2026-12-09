@@ -75,13 +75,16 @@ pub fn status_line(state: &DaemonState, linked: Option<usize>) -> String {
 }
 
 #[cfg(target_os = "windows")]
-pub use imp::{call_daemon, is_active, set_badge, sync};
+pub use imp::{call_daemon, is_active, set_app_icon, set_badge, sync};
 
 #[cfg(not(target_os = "windows"))]
 pub fn sync(_cx: &mut App) {}
 
 #[cfg(not(target_os = "windows"))]
 pub fn set_badge(_cx: &mut App, _on: bool) {}
+
+#[cfg(not(target_os = "windows"))]
+pub fn set_app_icon(_cx: &mut App, _png32: &'static [u8]) {}
 
 #[cfg(not(target_os = "windows"))]
 pub fn call_daemon(_cx: &mut App, _tag: &str, _method: &str, _params: serde_json::Value) -> bool {
@@ -150,6 +153,8 @@ mod imp {
     struct TrayGlobal {
         live: Option<Live>,
         link: Option<Link>,
+        /// The chosen app icon at 32px (see app_icon); None: the exe's own.
+        app_png: Option<&'static [u8]>,
     }
 
     impl Global for TrayGlobal {}
@@ -181,6 +186,35 @@ mod imp {
             cx.global_mut::<TrayGlobal>().live = None;
         } else if active {
             refresh(cx);
+        }
+    }
+
+    /// The tray icon without the badge: the chosen app icon, else the exe's own.
+    fn plain_icon(png: Option<&'static [u8]>) -> Option<Icon> {
+        match png {
+            Some(png) => {
+                let img = image::load_from_memory(png).ok()?.to_rgba8();
+                let (w, h) = img.dimensions();
+                Icon::from_rgba(img.into_raw(), w, h).ok()
+            }
+            None => Icon::from_resource(1, None).ok(),
+        }
+    }
+
+    /// Shows the chosen app icon in the tray (and its badged form when an agent is done).
+    pub fn set_app_icon(cx: &mut App, png32: &'static [u8]) {
+        if !cx.has_global::<TrayGlobal>() {
+            cx.set_global(TrayGlobal::default());
+        }
+        let tray = cx.global_mut::<TrayGlobal>();
+        tray.app_png = Some(png32);
+        let Some(live) = tray.live.as_mut() else {
+            return;
+        };
+        live.badge = badge_icon(png32);
+        let icon = if live.badged { live.badge.clone() } else { plain_icon(Some(png32)) };
+        if let Some(icon) = icon {
+            let _ = live.icon.set_icon(Some(icon));
         }
     }
 
@@ -217,8 +251,12 @@ mod imp {
             &PredefinedMenuItem::separator(),
             &items.quit,
         ])?;
-        // Resource 1 is assets/icon/teacode.ico, embedded by build.rs.
-        let icon = Icon::from_resource(1, None)?;
+        // The chosen app icon, else resource 1 (assets/icon/teacode.ico, embedded by build.rs).
+        let png = cx.global::<TrayGlobal>().app_png;
+        let icon = match plain_icon(png) {
+            Some(icon) => icon,
+            None => Icon::from_resource(1, None)?,
+        };
         let icon = TrayIconBuilder::new()
             .with_id("teacode")
             .with_icon(icon)
@@ -226,12 +264,12 @@ mod imp {
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
             .build()?;
-        Ok(Live { icon, items, badge: badge_icon(), badged: false })
+        Ok(Live { icon, items, badge: badge_icon(png.unwrap_or(crate::notify::TRAY_PNG)), badged: false })
     }
 
     /// The tray icon with the amber "done" dot, drawn on the 32px teacode icon.
-    fn badge_icon() -> Option<Icon> {
-        let img = image::load_from_memory(crate::notify::TRAY_PNG).ok()?.to_rgba8();
+    fn badge_icon(png: &[u8]) -> Option<Icon> {
+        let img = image::load_from_memory(png).ok()?.to_rgba8();
         let (w, h) = img.dimensions();
         if w != h {
             return None;
@@ -245,13 +283,15 @@ mod imp {
         if !cx.has_global::<TrayGlobal>() {
             return;
         }
-        let Some(live) = cx.global_mut::<TrayGlobal>().live.as_mut() else {
+        let tray = cx.global_mut::<TrayGlobal>();
+        let png = tray.app_png;
+        let Some(live) = tray.live.as_mut() else {
             return;
         };
         if live.badged == on {
             return;
         }
-        let icon = if on { live.badge.clone() } else { Icon::from_resource(1, None).ok() };
+        let icon = if on { live.badge.clone() } else { plain_icon(png) };
         if let Some(icon) = icon {
             if live.icon.set_icon(Some(icon)).is_ok() {
                 live.badged = on;

@@ -70,6 +70,8 @@ pub(super) struct DevicesUiState {
     pub endpoint_url_input: Entity<TextInput>,
     pub endpoint_key_input: Entity<TextInput>,
     pub endpoint_error: Option<String>,
+    /// The App icon picker is expanded.
+    pub app_icon_open: bool,
 }
 
 impl DevicesUiState {
@@ -102,6 +104,7 @@ impl DevicesUiState {
                 available_to_devices: false,
                 endpoints: Vec::new(),
                 push_idle_minutes: None,
+                app_icon: None,
             },
             settings_not_implemented: false,
             linking_peer_id: None,
@@ -113,6 +116,7 @@ impl DevicesUiState {
             endpoint_url_input,
             endpoint_key_input,
             endpoint_error: None,
+            app_icon_open: false,
         }
     }
 }
@@ -130,6 +134,8 @@ pub(super) struct DevicesSheetSnapshot {
     pub install_progress: HashMap<String, Vec<PeerInstallProgress>>,
     pub adding_endpoint: bool,
     pub endpoint_error: Option<String>,
+    /// The App icon picker is expanded.
+    pub app_icon_open: bool,
 }
 
 fn device_icon(kind: ClientKind) -> Icon {
@@ -1071,7 +1077,7 @@ impl TeaCodeApp {
                 "settings.get" | "settings.set" => {
                     self.devices_ui.settings_not_implemented = false;
                     if let Ok(settings) = serde_json::from_value::<DaemonSettingsInfo>(val) {
-                        self.devices_ui.settings = settings;
+                        self.adopt_settings(settings, cx);
                     }
                 }
                 "devices.rename" | "devices.revoke" => {}
@@ -1115,6 +1121,7 @@ impl TeaCodeApp {
             install_progress: self.devices_ui.install_progress.clone(),
             adding_endpoint: self.devices_ui.adding_endpoint,
             endpoint_error: self.devices_ui.endpoint_error.clone(),
+            app_icon_open: self.devices_ui.app_icon_open,
         };
         Some(self.render_devices_sheet_panel(&snap, true, presence, cx))
     }
@@ -1599,7 +1606,11 @@ impl TeaCodeApp {
             .flex_col()
             .gap(px(6.0))
             .child(section_label("This device").px(px(2.0)))
-            .child(this_device_card.child(pairing_section));
+            .child(
+                this_device_card
+                    .child(self.render_app_icon_picker(&snap.settings, snap.app_icon_open, id_pfx, live, cx))
+                    .child(pairing_section),
+            );
 
         // 3. "Linked devices" (linked Mesh peers + paired clients)
         let linked_peers: Vec<&PeerInfo> = snap

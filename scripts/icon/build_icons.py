@@ -1,0 +1,116 @@
+"""Renders every app icon option and the shipped defaults.
+
+    python scripts/icon/build_icons.py [option-id ...]
+
+Nine variants in three directions (riso, glaze, enamel), each in two forms:
+"detailed" (textured, used from 128px up, with a separate simplified master
+for 64px and under) and "simple" (the simplified drawing at every size). The
+enamel pins also come as "shape": the free-standing pin on transparency.
+
+Writes assets/icon/app/<id>.ico and <id>-{32,128,256,512}.png for every option,
+where <id> is <direction>-<variant>, plus -simple or -shape for those forms.
+The default (enamel black nickel, detailed) is also written as the files the
+apps and README have always used:
+
+    teacode-icon.png         1024px tile
+    teacode-icon-<n>.png     16..512px
+    teacode.ico              Windows icon, 16..256px (embedded in teacode-ui.exe)
+    teacode-mark.png         1024px, the pin alone on transparency
+
+The renders use a little random grain, so they are committed rather than
+rebuilt on every build. Needs Pillow and numpy.
+"""
+import os
+import sys
+import time
+
+from PIL import Image
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import icon_lib  # noqa: E402
+import style_enamel  # noqa: E402
+import style_glaze  # noqa: E402
+import style_riso  # noqa: E402
+
+ROOT = os.path.normpath(os.path.join(HERE, "..", ".."))
+OUT = os.path.join(ROOT, "assets", "icon")
+APP = os.path.join(OUT, "app")
+
+DIRECTIONS = {"riso": style_riso, "glaze": style_glaze, "enamel": style_enamel}
+DEFAULT = "enamel-black-nickel"
+
+# The cup group's scale about the tile centre, for the 1024 master and for the
+# separate master behind 64px and under. Both keep the art inside the squircle's
+# safe area (and the 80% circle an Android adaptive mask keeps).
+SCALE_MASTER, SCALE_SMALL = 1.15, 1.24
+SMALL_MAX = 64
+ICO_SIZES = [16, 24, 32, 48, 64, 256]
+PNG_SIZES = [32, 128, 256, 512]
+DEFAULT_SIZES = [16, 24, 32, 48, 64, 128, 256, 512]
+
+
+def renders(mod, v):
+    """{form: (master 1024, small master 512)}, tiles already cut to the squircle."""
+    icon_lib.set_xf(SCALE_MASTER)
+    tile, mark = mod.render(v)
+    simple, _ = mod.render(v, small=True)
+    icon_lib.set_xf(SCALE_SMALL)
+    small, small_mark = mod.render(v, small=True, px=512)
+
+    def cut(im, px):
+        im = im.resize((px, px), Image.LANCZOS) if im.size[0] != px else im
+        return icon_lib.apply_alpha(im.convert("RGBA"), icon_lib.squircle_mask(px))
+
+    small_tile = cut(small, 512)
+    out = {"detailed": (cut(tile, 1024), small_tile), "simple": (cut(simple, 1024), small_tile)}
+    if mark is not None:
+        out["shape"] = (mark.resize((1024, 1024), Image.LANCZOS), small_mark.resize((512, 512), Image.LANCZOS))
+    return out
+
+
+def sized(master, small, px):
+    return (small if px <= SMALL_MAX else master).resize((px, px), Image.LANCZOS)
+
+
+def save_png(im, path):
+    im.save(path, optimize=True)
+
+
+def save_ico(master, small, path, sizes):
+    ims = [sized(master, small, s) for s in sizes]
+    ims[-1].save(path, sizes=[(s, s) for s in sizes], append_images=ims[:-1])
+
+
+def options():
+    for direction, mod in DIRECTIONS.items():
+        for name, v in mod.VARIANTS.items():
+            yield "%s-%s" % (direction, name), mod, v
+
+
+def main():
+    os.makedirs(APP, exist_ok=True)
+    only = set(sys.argv[1:])
+    for base, mod, v in options():
+        if only and base not in only:
+            continue
+        t = time.time()
+        for form, (master, small) in renders(mod, v).items():
+            oid = base if form == "detailed" else "%s-%s" % (base, form)
+            for px in PNG_SIZES:
+                save_png(sized(master, small, px), os.path.join(APP, "%s-%d.png" % (oid, px)))
+            save_ico(master, small, os.path.join(APP, oid + ".ico"), ICO_SIZES)
+            if base == DEFAULT and form == "detailed":
+                save_png(master, os.path.join(OUT, "teacode-icon.png"))
+                for px in DEFAULT_SIZES:
+                    save_png(sized(master, small, px), os.path.join(OUT, "teacode-icon-%d.png" % px))
+                save_ico(master, small, os.path.join(OUT, "teacode.ico"), [16, 24, 32, 48, 64, 128, 256])
+            if base == DEFAULT and form == "shape":
+                save_png(master, os.path.join(OUT, "teacode-mark.png"))
+        print(base, "%.1fs" % (time.time() - t), flush=True)
+    print("wrote", OUT)
+
+
+if __name__ == "__main__":
+    main()

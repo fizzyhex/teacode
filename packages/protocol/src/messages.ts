@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { PEER_SESSION_ID_RE, SAFE_ID_RE } from "./session-ref.ts";
+import { APP_ICON_FORMS, APP_ICON_VARIANTS } from "./app-icon.ts";
 import { AskAnswersSchema, AskInfoSchema, AskNotesSchema, ASK_LIMITS } from "./asks.ts";
 import { TipInfoSchema } from "./tips.ts";
 
@@ -1409,6 +1410,27 @@ export const OpenAICompatEndpointInfoSchema = OpenAICompatEndpointSchema.omit({ 
 });
 export type OpenAICompatEndpointInfo = z.infer<typeof OpenAICompatEndpointInfoSchema>;
 
+// ---------------------------------------------------------------------------
+// App icon (Devices -> This device -> App icon)
+// ---------------------------------------------------------------------------
+
+export {
+  APP_ICON_FORMS,
+  APP_ICON_GROUPS,
+  APP_ICON_VARIANTS,
+  DEFAULT_APP_ICON,
+  appIconHasForm,
+  appIconId,
+  appIconUrl,
+  type AppIcon,
+  type AppIconForm,
+  type AppIconVariant,
+} from "./app-icon.ts";
+
+export const AppIconVariantSchema = z.enum(APP_ICON_VARIANTS);
+export const AppIconFormSchema = z.enum(APP_ICON_FORMS);
+export const AppIconSchema = z.object({ variant: AppIconVariantSchema, form: AppIconFormSchema });
+
 /** `settings.get` / `settings.updated`. */
 export const DaemonSettingsInfoSchema = z.object({
   /** The default approval mode is not "unrestricted" (kept for older clients; see approvalMode). */
@@ -1420,6 +1442,8 @@ export const DaemonSettingsInfoSchema = z.object({
   endpoints: z.array(OpenAICompatEndpointInfoSchema),
   /** Phone notifications wait until this machine has had no input for this many minutes (default 3). */
   pushIdleMinutes: z.number().int().min(1).max(240).optional(),
+  /** The app icon on this device (desktop window and shortcut, PWA favicon and manifest). Missing: the default. */
+  appIcon: AppIconSchema.optional(),
 });
 export type DaemonSettingsInfo = z.infer<typeof DaemonSettingsInfoSchema>;
 
@@ -1942,6 +1966,7 @@ export const RpcMethods = {
     availableToDevices: z.boolean().optional(),
     pushIdleMinutes: z.number().int().min(1).max(240).optional(),
     endpoints: z.array(OpenAICompatEndpointSchema).max(32).optional(),
+    appIcon: AppIconSchema.optional(),
   }),
 
   // --- Tips (owner only): decisions left for the user (see tips.ts) ---

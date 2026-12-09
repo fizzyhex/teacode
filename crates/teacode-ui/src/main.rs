@@ -2,6 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod app_icon;
 mod automation;
 mod brewing;
 mod browser;
@@ -228,6 +229,10 @@ fn open_main_window(cx: &mut App) -> Option<WindowHandle<TeaCodeApp>> {
     let shell = cx.global_mut::<Shell>();
     shell.window = Some(window);
     shell.hwnd = hwnd;
+    // This device's chosen icon, before the daemon answers (it confirms or changes it).
+    let icon = app_icon::read_saved().unwrap_or_else(app_icon::default_icon);
+    app_icon::apply(cx, &icon);
+    let shell = cx.global_mut::<Shell>();
     if !std::mem::replace(&mut shell.automation_started, true) {
         automation::spawn_if_requested(window.into(), cx);
     }

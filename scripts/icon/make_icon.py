@@ -1,17 +1,13 @@
-"""Draws the teacode app icon: a speckled, fluted stoneware cup of tea on a
-saucer, a teabag tag hanging over the rim, in flat cel tones with
-hand-cut shadows and a little glaze and wood texture.
+"""The teacode cup: a speckled, fluted stoneware cup of tea on a saucer, a
+teabag tag hanging over the rim, in flat cel tones with hand-cut shadows and a
+little glaze and wood texture.
 
-Needs only Pillow. Run from anywhere:
+This module holds the drawing every icon style shares: the geometry (cup,
+saucer, handle, string, tag) and this painted rendering, which the "glaze"
+style re-glazes. Running it builds every app icon option and the shipped
+defaults (see build_icons.py):
 
     python scripts/icon/make_icon.py
-
-Writes assets/icon/:
-    teacode-icon.png         1024px, dark tile (default)
-    teacode-icon-light.png   1024px, light tile
-    teacode-mark.png         1024px, the cup alone on transparency
-    teacode-icon-<n>.png     dark tile at 16..512px (small sizes drop texture)
-    teacode.ico              Windows icon, 16..256px
 """
 
 import math
@@ -458,21 +454,8 @@ def render(px, theme="dark", tiled=True, detail=True, ss=3):
 
 
 def main():
-    os.makedirs(OUT, exist_ok=True)
-    big = render(1024)
-    big.save(os.path.join(OUT, "teacode-icon.png"))
-    render(1024, "light").save(os.path.join(OUT, "teacode-icon-light.png"))
-    render(1024, tiled=False).save(os.path.join(OUT, "teacode-mark.png"))
-    sizes = [16, 24, 32, 48, 64, 128, 256, 512]
-    ico = []
-    for s in sizes:
-        im = big.resize((s, s), Image.LANCZOS) if s >= 128 else render(s, detail=False, ss=max(4, 256 // s))
-        im.save(os.path.join(OUT, "teacode-icon-%d.png" % s))
-        if s <= 256:
-            ico.append(im)
-    ico[-1].save(os.path.join(OUT, "teacode.ico"), sizes=[(s, s) for s in sizes if s <= 256],
-                 append_images=ico[:-1])
-    print("wrote", OUT)
+    from build_icons import main as build
+    build()
 
 
 if __name__ == "__main__":
