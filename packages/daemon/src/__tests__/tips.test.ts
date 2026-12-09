@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pickTip, RpcErrorCodes, TIP_SNOOZE_MS, type DaemonEvent, type ModelInfo, type TipInfo } from "@teacode/protocol";
+import { deviceTip, RpcErrorCodes, sessionTips, TIP_SNOOZE_MS, type DaemonEvent, type ModelInfo, type TipInfo } from "@teacode/protocol";
 import { SessionStore } from "../storage/session-store.ts";
 import { ModelRegistry } from "../models/registry.ts";
 import { SessionEngine } from "../engine/session-engine.ts";
@@ -63,8 +63,12 @@ describe("tips: the service", () => {
     expect(emitted.length).toBe(2);
     // How it runs never leaves the daemon.
     expect(JSON.stringify(tips.list())).not.toContain('"run"');
-    expect(pickTip(tips.list(), "s1")?.title).toBe("Enable it?");
-    expect(pickTip(tips.list(), "s2")).toBeNull();
+    expect(sessionTips(tips.list(), "s1").map((t) => t.title)).toEqual(["Enable it?"]);
+    expect(sessionTips(tips.list(), "s2")).toEqual([]);
+    // A subagent's tip sits in its own tab.
+    tips.addFromAgent({ sessionId: "s1", subagentId: "sub1", title: "From the subagent" });
+    expect(sessionTips(tips.list(), "s1").map((t) => t.title)).toEqual(["Enable it?"]);
+    expect(sessionTips(tips.list(), "s1", "sub1").map((t) => t.title)).toEqual(["From the subagent"]);
   });
 
   test("Not now puts a key off; Don't show again mutes it for good; both survive a restart", () => {
@@ -86,7 +90,7 @@ describe("tips: the service", () => {
     expect(reopened.addFromAgent({ sessionId: "s1", title: "B", key: "b" }).ok).toBe(false);
   });
 
-  test("accepting runs the action: success shows briefly, failure stays until closed", async () => {
+  test("accepting runs the action: an agent's success stays as a note, a failure until closed", async () => {
     let now = Date.parse("2026-12-09T10:00:00Z");
     const ran: unknown[] = [];
     const tips = service({
@@ -105,6 +109,9 @@ describe("tips: the service", () => {
     expect(tips.get(good.tip.id)).toMatchObject({ state: "done", result: { ok: true, exitCode: 0, output: "fine" } });
     expect(tips.list().some((t) => t.id === good.tip.id)).toBe(true);
     now += TIP_DONE_LINGER_MS;
+    // Its transcript keeps a one-line note where the agent left it.
+    expect(tips.list().find((t) => t.id === good.tip.id)?.state).toBe("done");
+    expect(tips.dismiss(good.tip.id)).toBe(true);
     expect(tips.list().some((t) => t.id === good.tip.id)).toBe(false);
 
     tips.accept(bad.tip.id);
@@ -141,12 +148,13 @@ describe("tips: the service", () => {
     holds = false;
     await tips.refresh();
     expect(tips.list()).toEqual([]);
-    // Device-wide tips show in any session, the session's own first.
+    // A device-wide tip shows in any session.
     holds = true;
     await tips.refresh();
     tips.addFromAgent({ sessionId: "s1", title: "Mine" });
-    expect(pickTip(tips.list(), "s9")?.key).toBe("x:one");
-    expect(pickTip(tips.list(), "s1")?.title).toBe("Mine");
+    expect(deviceTip(tips.list(), "s9")?.key).toBe("x:one");
+    expect(deviceTip(tips.list(), "s1")?.key).toBe("x:one");
+    expect(deviceTip(tips.list(), null)).toBeNull();
     // Don't show again: never raised again.
     tips.dismiss(tips.list().find((t) => t.key === "x:one")!.id, true);
     await tips.refresh();
@@ -343,7 +351,7 @@ describe("tips: end to end with a daemon", () => {
       cwd: root,
     });
     expect(again.outputForAgent).toContain("chose not to see this tip again");
-    // Only the accepted one's success is still on its card, for a moment.
+    // The accepted one stays as a note in its transcript.
     expect((await owner2.call<TipInfo[]>("tips.list", {})).map((t) => [t.id, t.state])).toEqual([[id, "done"]]);
   });
 

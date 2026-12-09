@@ -489,8 +489,8 @@ Only when you have other work to do meanwhile and don't need the answers yet, ad
 
 export const TIP_HELP = `Usage: tc tip "<title>" [--why "<one line>"] [--action "<button>"] [--key <id>] [-- <command...>]
        tc tip --status <id> | --remove <id>
-Leave the user a decision they own (start a server at sign-in, a setting, an install) as a small card over their composer, instead of acting on it yourself.
-The command runs only if they click the action; the card shows exactly what will run. It returns at once.
+Leave the user a decision they own (start a server at sign-in, a setting, an install) as a small note in the conversation, instead of acting on it yourself.
+The command runs only if they click the action; the tip shows exactly what will run. It returns at once.
   tc tip "Start llama-server when you sign in?" --why "It runs now, but nothing starts it after a restart." \\
     --action "Start at sign-in" -- systemctl --user enable llama-server
 - One argument after -- is a bash command as written; several are quoted and joined. It runs in this session's folder.

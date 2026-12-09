@@ -19,7 +19,6 @@ import { hasTextSelection, useContextMenu } from "./ContextMenu.tsx";
 import { Icon } from "./Icon.tsx";
 import { NotificationButton } from "./NotificationButton.tsx";
 import { RunningTasks } from "./RunningTasks.tsx";
-import { TipCard } from "./TipCard.tsx";
 import { ScheduledTray } from "./ScheduledTray.tsx";
 import { Transcript } from "./Transcript.tsx";
 import { useConfirmTap } from "./useConfirmTap.ts";
@@ -244,7 +243,6 @@ export function SessionView() {
         <ApprovalStack />
         <ScheduledTray />
         <RunningTasks />
-        <TipCard />
         <Composer key={session.id} />
         <ModelProfileHost />
       </div>

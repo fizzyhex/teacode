@@ -7,8 +7,8 @@ import { writePrivateFileAtomic } from "../auth/tokens.ts";
 import { gitBashPathDirs, resolveBashExecutable } from "../tools/shell.ts";
 
 /**
- * Tips: decisions left for the owner, one card at a time over the composer
- * (see protocol tips.ts). Built-in detectors raise some, agents leave others
+ * Tips: decisions left for the owner, shown in the transcript (see protocol
+ * tips.ts). Built-in detectors raise some, agents leave others
  * with `tc tip`; either way the action runs only when the owner accepts it.
  *
  * Kept in `<TEACODE_HOME>/tips.json`, so they are this device's: a tip with a
@@ -43,9 +43,7 @@ export type TipRunner = (run: TipRun) => Promise<{ exitCode: number | null; outp
 
 interface StoredTip extends TipInfo {
   run?: TipRun;
-  /** Agent tips: the agent's subagent. */
-  subagentId?: string;
-  /** A run's card the user closed (the outcome stays for `tc tip --status`). */
+  /** A run's tip the user closed (the outcome stays for `tc tip --status`). */
   hidden?: boolean;
 }
 
@@ -61,7 +59,7 @@ export type AddTipResult =
   | { ok: true; tip: TipInfo }
   | { ok: false; reason: "muted" | "snoozed" | "limit"; until?: string };
 
-/** A successful run stays on the card this long, then the tip is gone. */
+/** A successful run of teacode's own tip shows this long, then the tip is gone (an agent's stays as a note). */
 export const TIP_DONE_LINGER_MS = 6_000;
 /** Detectors re-check this often. */
 const REFRESH_INTERVAL_MS = 10 * 60_000;
@@ -85,7 +83,7 @@ export function normalizeTipId(raw: string): string {
 
 /** What clients see: how the action runs stays here. */
 function publicTip(t: StoredTip): TipInfo {
-  const { run: _run, subagentId: _sub, hidden: _hidden, ...info } = t;
+  const { run: _run, hidden: _hidden, ...info } = t;
   return info;
 }
 
@@ -212,13 +210,19 @@ export class TipService {
     this.opts.emit(this.list());
   }
 
-  /** What `tips.list` returns: open tips, any being run, a failure until closed and a success for a moment. */
+  /**
+   * What `tips.list` returns: open tips, any being run and a failure until
+   * closed. A success of an agent's tip stays (its transcript keeps a
+   * one-line note where the agent left it); one of teacode's own, a moment.
+   */
   list(): TipInfo[] {
     const nowMs = this.now();
     return this.data.tips
       .filter((t) => {
         if (t.state === "dismissed" || t.hidden) return false;
-        if (t.state === "done") return nowMs - Date.parse(t.result?.finishedAt ?? t.createdAt) < TIP_DONE_LINGER_MS;
+        if (t.state === "done" && t.source !== "agent") {
+          return nowMs - Date.parse(t.result?.finishedAt ?? t.createdAt) < TIP_DONE_LINGER_MS;
+        }
         return true;
       })
       .map(publicTip);

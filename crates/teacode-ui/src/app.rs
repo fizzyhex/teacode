@@ -317,6 +317,8 @@ enum TimelineItem {
     TurnFailed(TurnInfo),
     /// An agent's questions (`tc ask`).
     Ask(crate::protocol::AskInfo),
+    /// An agent's tip (`tc tip`), where it left it (tips.rs).
+    Tip(crate::protocol::TipInfo),
     /// Where the context was compacted (context_ring.rs).
     Compaction(crate::protocol::CompactionInfo),
 }
@@ -331,6 +333,7 @@ impl TimelineItem {
             Self::TurnFinished(t) => &t.started_at,
             Self::TurnFailed(t) => t.finished_at.as_deref().unwrap_or(&t.started_at),
             Self::Ask(a) => &a.created_at,
+            Self::Tip(t) => &t.created_at,
             Self::Compaction(c) => &c.timestamp,
         }
     }
@@ -340,7 +343,7 @@ impl TimelineItem {
             Self::User(_) => 0,
             // The line of a turn, running or ended, comes before what the model does in it.
             Self::TurnActive { .. } | Self::TurnFinished(_) => 1,
-            Self::Tool(_) | Self::Section(_) | Self::Ask(_) => 2,
+            Self::Tool(_) | Self::Section(_) | Self::Ask(_) | Self::Tip(_) => 2,
             Self::TurnFailed(_) => 3,
             Self::Compaction(_) => 4,
         }
@@ -439,6 +442,8 @@ enum ConvRow {
     TurnError(String, String),
     /// An agent's questions, with a fingerprint of the card's UI state.
     Ask { ask: crate::protocol::AskInfo, ui: u64 },
+    /// A tip (tips.rs): an agent's where it left it, teacode's own last.
+    Tip(crate::protocol::TipInfo),
     /// The active turn's thinking, in this session.
     Thinking(String),
     /// A section still streaming in, by id.
@@ -467,6 +472,7 @@ impl ConvRow {
             Self::TurnFinished(t, _) => format!("turn:{}", t.id).into(),
             Self::TurnError(id, _) => format!("turn-error:{id}").into(),
             Self::Ask { ask, .. } => format!("a:{}", ask.id).into(),
+            Self::Tip(t) => format!("tip:{}", t.id).into(),
             Self::Thinking(sid) => format!("thinking:{sid}").into(),
             // Shares its key with the section it becomes, so the card does
             // not replay its entrance when it lands.
@@ -502,6 +508,7 @@ impl ConvRow {
             Self::TurnFinished(t, tools) => of(4, &(t, tools)),
             Self::TurnError(id, err) => of(6, &(id, err)),
             Self::Ask { ask, ui } => of(5, &(ask, ui)),
+            Self::Tip(t) => of(7, t),
             Self::Compaction(c, expanded) => of(5, &(c, expanded)),
             _ => 0,
         }
@@ -10959,7 +10966,6 @@ impl TeaCodeApp {
         let schedule_tray = self.render_schedule_tray(cx);
         let running_tasks = self.render_running_tasks(cx);
         let command_card = self.render_command_card(cx);
-        let tip_card = self.render_tip_card(cx);
 
         div()
             .w_full()
@@ -10976,8 +10982,6 @@ impl TeaCodeApp {
             .children(setup_card)
             .children(schedule_tray)
             .children(running_tasks)
-            // A decision left for the owner (tips.rs), one at a time.
-            .children(tip_card)
             // The slash command's card sits right over the composer; the pills stay above it.
             .children(command_card)
             .child(
@@ -13502,6 +13506,7 @@ impl TeaCodeApp {
             }
         }
         timeline.extend(self.active_asks().into_iter().cloned().map(TimelineItem::Ask));
+        timeline.extend(self.transcript_tips().into_iter().map(TimelineItem::Tip));
         // The main conversation's compactions and clears, or the subagent's clears.
         match (active_sub, detail) {
             (None, Some(d)) => timeline.extend(d.compactions.iter().cloned().map(TimelineItem::Compaction)),
@@ -13581,6 +13586,7 @@ impl TeaCodeApp {
                     let ui = self.ask_ui_signature(&ask);
                     rows.push(ConvRow::Ask { ask, ui });
                 }
+                TimelineItem::Tip(tip) => rows.push(ConvRow::Tip(tip)),
                 TimelineItem::Compaction(c) => {
                     let expanded = self.context_ui.expanded.contains(&c.id);
                     rows.push(ConvRow::Compaction(c, expanded));
@@ -13608,6 +13614,10 @@ impl TeaCodeApp {
         );
         if streaming_active && streaming_sections.is_empty() && !active_thinking_nonempty && !after_turn_line {
             rows.push(ConvRow::Dots);
+        }
+        // teacode's own tip is the latest row, only while the session is idle (tips.rs).
+        if !empty && !streaming_active && active_sub.is_none() {
+            rows.extend(self.shown_device_tip().map(ConvRow::Tip));
         }
         rows.push(ConvRow::BottomPad);
         rows
@@ -13738,6 +13748,10 @@ impl TeaCodeApp {
             ConvRow::Dots => self.reply_step_row(key, seg, typing_dots("waiting-dots".into()).into_any_element(), false, cx),
             ConvRow::Ask { ask, .. } => {
                 let el = self.render_ask_card(&session_id, ask, cx);
+                self.enter_item(key, el)
+            }
+            ConvRow::Tip(tip) => {
+                let el = self.render_tip_note(tip, cx);
                 self.enter_item(key, el)
             }
             ConvRow::Compaction(c, expanded) => self.render_compaction_break(c, *expanded, cx),
