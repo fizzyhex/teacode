@@ -139,6 +139,43 @@ pub(super) fn downsample(series: &[Option<f64>], max: usize) -> Vec<Option<f64>>
         .collect()
 }
 
+/// The chart's y-range: `lo` is the speed at the floor (0 when the scale
+/// starts at zero), `hi` the speed at the ceiling.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct ChartScale {
+    pub lo: f64,
+    pub hi: f64,
+}
+
+impl ChartScale {
+    /// Where `v` sits, 0 (floor) to 1 (ceiling).
+    pub fn fraction(&self, v: f64) -> f64 {
+        ((v - self.lo) / (self.hi - self.lo)).clamp(0.0, 1.0)
+    }
+}
+
+/// Zooms to the bars' min-max (plus the median) so a 250-320 tok/s swing is
+/// readable, with headroom above and a floor below the lowest bar so it never
+/// shrinks to nothing. When the values barely differ (all equal, a single turn,
+/// under 2% spread) zooming would only magnify noise, so the scale starts at
+/// zero. Mirrors `chartScale` in session-perf.ts.
+pub(super) fn chart_scale(bars: &[Option<f64>], median: Option<f64>) -> ChartScale {
+    let vals: Vec<f64> = bars.iter().flatten().copied().chain(median).collect();
+    if vals.is_empty() {
+        return ChartScale { lo: 0.0, hi: 1.0 };
+    }
+    let min = vals.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if max <= 0.0 {
+        return ChartScale { lo: 0.0, hi: 1.0 };
+    }
+    let span = max - min;
+    if span <= max * 0.02 {
+        return ChartScale { lo: 0.0, hi: max * 1.08 };
+    }
+    ChartScale { lo: (min - span * 0.25).max(0.0), hi: max + span * 0.08 }
+}
+
 /// The section's one-line summary beside its title.
 pub(super) fn perf_headline(s: &PerfSummary) -> String {
     let turns = if s.turns == 1 { "1 turn".to_string() } else { format!("{} turns", s.turns) };
@@ -237,14 +274,16 @@ pub(super) fn limit_line(limits: Option<&[UsageLimit]>) -> Option<String> {
 /// Remembered open/closed state: 0 not read yet, 1 closed, 2 open.
 static OPEN: AtomicU8 = AtomicU8::new(0);
 
+/// The saved state's open flag; collapsed unless the user opened it.
+fn perf_open_from(saved: Option<&Value>) -> bool {
+    saved.and_then(|v| v.get("performanceOpen")).and_then(Value::as_bool).unwrap_or(false)
+}
+
 pub(super) fn perf_open() -> bool {
     match OPEN.load(Ordering::Relaxed) {
         0 => {
-            let open = crate::util::ui_state_file(OPEN_FILE)
-                .and_then(|p| std::fs::read_to_string(p).ok())
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                .and_then(|v| v.get("performanceOpen").and_then(Value::as_bool))
-                .unwrap_or(false);
+            let saved = crate::util::ui_state_file(OPEN_FILE).and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str::<Value>(&s).ok());
+            let open = perf_open_from(saved.as_ref());
             OPEN.store(if open { 2 } else { 1 }, Ordering::Relaxed);
             open
         }
@@ -370,13 +409,12 @@ impl TeaCodeApp {
         let inner = (width - 22.0).max(40.0);
         let bars = downsample(&s.series, MAX_BARS);
         let n = bars.len().max(1);
-        let top = bars.iter().flatten().copied().fold(0.0, f64::max) * 1.08;
-        let top = if top > 0.0 { top } else { 1.0 };
+        let scale = chart_scale(&bars, s.median);
         let slot = (inner / n as f32).min(14.0);
         let gap = if slot >= 6.0 { 2.0 } else { 1.0 };
         let w = (slot - gap).max(1.0);
         let last = bars.iter().rposition(Option::is_some);
-        let height = |v: f64| ((v / top) as f32 * CHART_H).max(2.0);
+        let height = |v: f64| (scale.fraction(v) as f32 * CHART_H).max(2.0);
 
         let mut chart = div().relative().w_full().h(px(CHART_H)).flex().items_end();
         if let (Some(m), true) = (s.median, n > 1) {
@@ -415,6 +453,7 @@ impl TeaCodeApp {
             );
         }
         let how = if s.server_reported { "Reported by the server" } else { "Measured from the stream: first token to last" };
+        let how = if scale.lo > 0.0 { format!("{how}. Chart scale starts at {} tok/s", format_tps(scale.lo)) } else { how.to_string() };
         div()
             .id("profile-perf-graph")
             .flex()
@@ -527,6 +566,46 @@ mod tests {
         assert_eq!(out[49], Some(198.5));
         assert_eq!(downsample(&[Some(10.0), None, None, None, Some(20.0), None], 3), vec![Some(10.0), None, Some(20.0)]);
         assert_eq!(downsample(&[Some(1.0); 7], 3), vec![Some(1.0); 3]);
+    }
+
+    #[test]
+    fn chart_zooms_to_the_range() {
+        let sc = chart_scale(&[Some(250.0), Some(320.0), Some(280.0), Some(300.0)], Some(290.0));
+        assert!((sc.lo - 232.5).abs() < 1e-9 && (sc.hi - 325.6).abs() < 1e-9);
+        assert!(sc.fraction(250.0) > 0.15);
+        assert!(sc.fraction(320.0) > 0.9 && sc.fraction(320.0) < 1.0);
+        // the floor never goes below zero
+        let low = chart_scale(&[Some(5.0), Some(100.0)], Some(50.0));
+        assert_eq!(low.lo, 0.0);
+        assert!(low.fraction(5.0) > 0.0);
+    }
+
+    #[test]
+    fn chart_starts_at_zero_when_values_barely_differ() {
+        for bars in [vec![Some(200.0); 3], vec![Some(212.4)], vec![Some(300.0), Some(303.0)]] {
+            let sc = chart_scale(&bars, bars[0]);
+            assert_eq!(sc.lo, 0.0);
+            assert!(sc.fraction(bars[0].unwrap()) > 0.9);
+        }
+    }
+
+    #[test]
+    fn chart_skips_gaps_and_clamps() {
+        assert_eq!(chart_scale(&[None, Some(250.0), None, Some(320.0)], Some(285.0)), chart_scale(&[Some(250.0), Some(320.0)], Some(285.0)));
+        assert_eq!(chart_scale(&[None, None], None), ChartScale { lo: 0.0, hi: 1.0 });
+        assert_eq!(chart_scale(&[], None), ChartScale { lo: 0.0, hi: 1.0 });
+        let sc = chart_scale(&[Some(270.0), Some(280.0)], Some(300.0));
+        assert!(sc.fraction(300.0) < 1.0 && sc.fraction(300.0) > 0.9);
+        assert_eq!((sc.fraction(1000.0), sc.fraction(-5.0)), (1.0, 0.0));
+    }
+
+    #[test]
+    fn performance_starts_collapsed_by_default() {
+        // No saved state: the section opens closed.
+        assert!(!perf_open_from(None));
+        assert!(perf_open_from(Some(&json!({ "performanceOpen": true }))));
+        assert!(!perf_open_from(Some(&json!({ "performanceOpen": false }))));
+        assert!(!perf_open_from(Some(&json!({}))));
     }
 
     #[test]

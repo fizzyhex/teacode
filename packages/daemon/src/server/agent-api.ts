@@ -247,24 +247,42 @@ const SHELL_WAIT_POLL_MAX_MS = 30_000;
 const agentOf = (body: Record<string, unknown>) =>
   typeof body.subagentId === "string" && body.subagentId ? body.subagentId : undefined;
 
+/** The most process ids `tc ps` names for one shell; a long tail is only counted. */
+const PS_MAX_PIDS = 6;
+
+/** "pid 27220 (+2: 27221, 27230)": the shell's root process, then what it started. */
+export function shellPidsText(pids: readonly number[]): string {
+  if (pids.length === 0) return "";
+  const [root, ...rest] = pids;
+  if (rest.length === 0) return `pid ${root}`;
+  const shown = rest.slice(0, PS_MAX_PIDS - 1).join(", ");
+  return `pid ${root} (+${rest.length}: ${shown}${rest.length > PS_MAX_PIDS - 1 ? ", …" : ""})`;
+}
+
+/** The closing line of `tc ps`: PIDs are for telling processes apart, not for killing. */
+export const PS_FOOTER =
+  "These are the OS process ids of your shells. To end one, run `tc stop <sh-id>`; don't kill or taskkill PIDs, since other processes on this machine (a model server, say) aren't yours.";
+
 /** `tc ps`: the calling agent's running shells, the calling shell aside. -> { shells, text } */
-function handleShellList(engine: SessionEngine, body: Record<string, unknown>): Response {
+async function handleShellList(engine: SessionEngine, body: Record<string, unknown>): Promise<Response> {
   const sessionId = String(body.sessionId ?? "");
   const shells = engine.shells.listShells(sessionId, {
     subagentId: agentOf(body),
     exclude: typeof body.parentToolId === "string" ? body.parentToolId : undefined,
   });
+  const pids = await Promise.all(shells.map((s) => engine.shells.shellPids(s.id)));
   const text =
     shells.length === 0
       ? "No running shells."
       : shells
-          .map((s) => {
+          .map((s, i) => {
             const where = s.status === "backgrounded" ? "background" : "foreground";
             const cmd = (s.command ?? "").replace(/\s+/g, " ").trim();
-            return `${s.id}  ${shellAge(s.startedAt)}  ${where}  ${s.title}\n    $ ${cmd.length > 120 ? `${cmd.slice(0, 119)}…` : cmd}\n    log: ${s.logDisplayPath}`;
+            const pidText = shellPidsText(pids[i] ?? []);
+            return `${s.id}  ${shellAge(s.startedAt)}  ${where}  ${s.title}\n    $ ${cmd.length > 120 ? `${cmd.slice(0, 119)}…` : cmd}\n    log: ${s.logDisplayPath}${pidText ? `\n    ${pidText}` : ""}`;
           })
-          .join("\n");
-  return Response.json({ ok: true, shells, text });
+          .join("\n") + `\n${PS_FOOTER}`;
+  return Response.json({ ok: true, shells: shells.map((s, i) => ({ ...s, pids: pids[i] ?? [] })), text });
 }
 
 /**

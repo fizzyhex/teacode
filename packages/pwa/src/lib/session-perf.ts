@@ -126,6 +126,38 @@ export function downsample(series: ReadonlyArray<number | null>, max: number): A
 /** Most bars the chart draws; past it, turns share bars. */
 export const MAX_BARS = 60;
 
+export interface ChartScale {
+  /** Speed at the chart's floor; 0 when the scale starts at zero. */
+  lo: number;
+  /** Speed at the chart's ceiling. */
+  hi: number;
+}
+
+/**
+ * The chart's y-range. It zooms to the bars' min-max (plus the median) so a
+ * 250-320 tok/s swing is readable, with headroom above and a floor below the
+ * lowest bar so it never shrinks to nothing. When the values barely differ
+ * (all equal, a single turn, under 2% spread) zooming would only magnify noise,
+ * so the scale starts at zero instead. Mirrors `chart_scale` in session_perf.rs.
+ */
+export function chartScale(bars: ReadonlyArray<number | null>, median?: number): ChartScale {
+  const vals = bars.filter((v): v is number => v !== null);
+  if (median !== undefined) vals.push(median);
+  if (vals.length === 0) return { lo: 0, hi: 1 };
+  const min = Math.min(...vals);
+  const max = Math.max(...vals);
+  if (max <= 0) return { lo: 0, hi: 1 };
+  const span = max - min;
+  if (span <= max * 0.02) return { lo: 0, hi: max * 1.08 };
+  return { lo: Math.max(0, min - span * 0.25), hi: max + span * 0.08 };
+}
+
+/** Where `v` sits on the scale, 0 (floor) to 1 (ceiling). */
+export function scaleFraction(v: number, scale: ChartScale): number {
+  const f = (v - scale.lo) / (scale.hi - scale.lo);
+  return Math.min(1, Math.max(0, f));
+}
+
 /** The section's one-line summary beside its title. */
 export function perfHeadline(s: PerfSummary): string {
   const turns = s.turns === 1 ? "1 turn" : `${s.turns} turns`;

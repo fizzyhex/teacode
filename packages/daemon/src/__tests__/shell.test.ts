@@ -248,6 +248,9 @@ describe("ShellManager", () => {
       expect(slow.backgrounded).toBe(true);
       expect(Date.now() - started).toBeGreaterThanOrEqual(1_400);
       expect(slow.outputForAgent).toContain(`moved to the background as \`${slow.tool.id}\``);
+      // The note names `tc stop` for a stuck or runaway shell, next to `tc wait`.
+      expect(slow.outputForAgent).toContain(`\`tc wait ${slow.tool.id}\``);
+      expect(slow.outputForAgent).toContain(`If it is stuck or runaway, \`tc stop ${slow.tool.id}\` stops it.`);
       manager.killAll();
     });
 

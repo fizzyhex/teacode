@@ -158,7 +158,7 @@ export function shellYieldRanOutNote(
   return formatNote(
     `Still running after ${waitedSeconds}s, so it moved to the background as \`${shellId}\`; its output so far is in \`${logDisplayPath}\`. ` +
       "Do not start another copy of it while it runs. " +
-      `If you have nothing else to do, end your turn: you'll be notified and resumed when it finishes. If you need its result before you can continue, run \`tc wait ${shellId}\` (don't poll the log with sleep).` +
+      `If you have nothing else to do, end your turn: you'll be notified and resumed when it finishes. If you need its result before you can continue, run \`tc wait ${shellId}\` (don't poll the log with sleep). If it is stuck or runaway, \`tc stop ${shellId}\` stops it.` +
       otherShellsLine(others),
   );
 }
@@ -487,7 +487,8 @@ Only when you have other work to do meanwhile and don't need the answers yet, ad
   it returns at once with the id, and a note arrives when they're answered.`;
 
 export const PS_HELP = `Usage: tc ps
-List your running shells (\`sh-…\`): id, title, how long each has run, and its command.`;
+List your running shells (\`sh-…\`): id, title, how long each has run, its command and its OS process ids.
+To end one, use \`tc stop <sh-id>\`, not kill/taskkill on PIDs: other processes on this machine are not yours.`;
 
 export const STOP_HELP = `Usage: tc stop <sh-id>...
 Stop running shells of yours (and everything they started). \`tc ps\` lists them.`;
