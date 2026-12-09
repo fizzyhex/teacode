@@ -54,7 +54,7 @@ Tools:
       Send a markdown message to the user (accepts positional text or stdin).
   ask ['<json>'] | --wait <id> | --status <id>
       Ask the user 1-4 multiple-choice questions in a card and wait for the answers (tc ask --help).
-  tip "<title>" [--why <text>] [--action <label>] [-- <command...>] | --status <id> | --remove <id>
+  tip "<title>" [--why <text>] [--action <label>] [--unless <check>] [-- <command...>] | --status <id> | --remove <id>
       Leave the user a decision they own; the command runs only if they accept (tc tip --help).
   notify [message]
       Trigger/wake the agent with a message (accepts positional text or stdin).
@@ -651,7 +651,7 @@ async function cmdTip(args: string[]): Promise<void> {
   const positional: string[] = [];
   for (let i = 0; i < opts.length; i++) {
     const a = opts[i]!;
-    const m = /^--(why|action|key|status|remove)(?:=(.*))?$/s.exec(a);
+    const m = /^--(why|action|key|unless|status|remove)(?:=(.*))?$/s.exec(a);
     if (m) {
       const value = m[2] ?? opts[++i];
       if (value === undefined) throw new Error(`${a} needs a value.\n\n${TOOL_HELP.tip}`);
@@ -693,6 +693,7 @@ async function cmdTip(args: string[]): Promise<void> {
     why: values.why,
     action: values.action,
     key: values.key,
+    unless: values.unless,
     command: command.length > 0 ? tipCommandFromArgv(command) : undefined,
   });
   console.log(String(res.text ?? ""));

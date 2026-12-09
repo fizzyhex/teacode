@@ -5,7 +5,7 @@ import { normalizeTipId, type TipService } from "../tips/tip-service.ts";
 
 /**
  * `tc tip` (agents leave the user a decision; see tips/tip-service.ts):
- *  - /api/tip:        { title, why?, action?, command?, key? } -> { id, text }
+ *  - /api/tip:        { title, why?, action?, command?, key?, unless? } -> { id, text }
  *  - /api/tip/status: { tipId } -> { status, text }
  *  - /api/tip/remove: { tipId } -> { text }
  * Nothing here reaches the agent's context except what the CLI prints.
@@ -40,11 +40,18 @@ export async function handleTipApi(
     const key = text("key", TIP_LIMITS.key);
     const command = typeof body.command === "string" && body.command.trim() ? body.command : undefined;
     if (command && command.length > TIP_LIMITS.command) errors.push(`command: at most ${TIP_LIMITS.command} characters`);
+    const unless = typeof body.unless === "string" && body.unless.trim() ? body.unless : undefined;
+    if (unless && unless.length > TIP_LIMITS.command) errors.push(`unless: at most ${TIP_LIMITS.command} characters`);
     let label = text("action", TIP_LIMITS.label);
     if (label && !command) errors.push("--action needs a command after --");
     if (command && !label) label = "Run it";
     if (errors.length > 0) return Response.json({ error: errors.join("\n") }, { status: 400 });
 
+    const cwd = meta.cwd ? resolveCwd(meta.cwd) : undefined;
+    // Already true: nothing to leave the user.
+    if (unless && (await tips.unlessHolds(unless, cwd))) {
+      return Response.json({ ok: false, reason: "applies", text: "Not added: its --unless check already passes." });
+    }
     const res = tips.addFromAgent({
       sessionId,
       subagentId,
@@ -53,7 +60,8 @@ export async function handleTipApi(
       why,
       action: command ? { label: label!, command } : undefined,
       key,
-      cwd: meta.cwd ? resolveCwd(meta.cwd) : undefined,
+      cwd,
+      unless,
     });
     if (!res.ok) {
       const why =

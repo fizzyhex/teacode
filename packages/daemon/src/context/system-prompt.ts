@@ -487,7 +487,7 @@ The shell waits however long the user takes: this is the normal way to ask. They
 Only when you have other work to do meanwhile and don't need the answers yet, add --needed-to-continue=false:
   it returns at once with the id, and a note arrives when they're answered.`;
 
-export const TIP_HELP = `Usage: tc tip "<title>" [--why "<one line>"] [--action "<button>"] [--key <id>] [-- <command...>]
+export const TIP_HELP = `Usage: tc tip "<title>" [--why "<one line>"] [--action "<button>"] [--key <id>] [--unless "<check>"] [-- <command...>]
        tc tip --status <id> | --remove <id>
 Leave the user a decision they own (start a server at sign-in, a setting, an install) as a small note in the conversation, instead of acting on it yourself.
 The command runs only if they click the action; the tip shows exactly what will run. It returns at once.
@@ -496,6 +496,7 @@ The command runs only if they click the action; the tip shows exactly what will 
 - One argument after -- is a bash command as written; several are quoted and joined. It runs in this session's folder.
 - They may say "Not now" or "Don't show again"; you aren't told. --status says what happened.
 - The same title and command (or --key) updates the tip instead of adding one.
+- --unless "<check>": a bash command teacode re-runs now and then in this session's folder; once it exits 0 the tip no longer applies and goes away.
 Need an answer before you can go on? Use tc ask instead.`;
 
 export const PS_HELP = `Usage: tc ps

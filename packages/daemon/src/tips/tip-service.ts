@@ -17,8 +17,12 @@ import { gitBashPathDirs, resolveBashExecutable } from "../tools/shell.ts";
  * again" (a key muted for good). Nothing here ever reaches a model's context.
  */
 
-/** How accepting runs: argv as is (built-in tips), or a command through the agents' shell (`tc tip`). */
-export type TipRun = { argv: string[] } | { shell: string; cwd?: string };
+/**
+ * How accepting runs: argv as is (built-in tips), or a command through the
+ * agents' shell (`tc tip`). `timeoutMs` cuts a shell command short (a tip's
+ * `--unless` check).
+ */
+export type TipRun = { argv: string[] } | { shell: string; cwd?: string; timeoutMs?: number };
 
 /** What a detector proposes. `key` starts with the detector's id and a colon. */
 export interface TipCandidate {
@@ -43,6 +47,8 @@ export type TipRunner = (run: TipRun) => Promise<{ exitCode: number | null; outp
 
 interface StoredTip extends TipInfo {
   run?: TipRun;
+  /** `tc tip --unless`: a check that, once it exits 0, says the tip no longer applies. */
+  unless?: { shell: string; cwd?: string };
   /** A run's tip the user closed (the outcome stays for `tc tip --status`). */
   hidden?: boolean;
 }
@@ -67,6 +73,8 @@ const REFRESH_INTERVAL_MS = 10 * 60_000;
 const MAX_STORED = 100;
 /** Longest a tip's command may run. */
 const RUN_TIMEOUT_MS = 120_000;
+/** Longest a tip's `--unless` check may run (cut short, it counts as "still applies"). */
+export const UNLESS_TIMEOUT_MS = 15_000;
 
 const ID_ALPHABET = "abcdefghijkmnpqrstuvwxyz23456789";
 
@@ -83,7 +91,7 @@ export function normalizeTipId(raw: string): string {
 
 /** What clients see: how the action runs stays here. */
 function publicTip(t: StoredTip): TipInfo {
-  const { run: _run, hidden: _hidden, ...info } = t;
+  const { run: _run, unless: _unless, hidden: _hidden, ...info } = t;
   return info;
 }
 
@@ -121,7 +129,7 @@ export const defaultTipRunner: TipRunner = async (run) => {
     stderr: "pipe",
     windowsHide: true,
   });
-  const timer = setTimeout(() => proc.kill(), RUN_TIMEOUT_MS);
+  const timer = setTimeout(() => proc.kill(), ("timeoutMs" in run && run.timeoutMs) || RUN_TIMEOUT_MS);
   try {
     const [out, err, exitCode] = await Promise.all([
       new Response(proc.stdout).text(),
@@ -256,6 +264,8 @@ export class TipService {
     action?: { label: string; command: string };
     key?: string;
     cwd?: string;
+    /** A check that, once it exits 0, takes the tip away (`--unless`). */
+    unless?: string;
   }): AddTipResult {
     // Without a key of its own, the same title and command are the same tip.
     const own = opts.key?.trim().slice(0, TIP_LIMITS.key);
@@ -281,6 +291,7 @@ export class TipService {
       createdAt: this.iso(),
       ...(opts.action ? { run: { shell: opts.action.command, ...(opts.cwd ? { cwd: opts.cwd } : {}) } } : {}),
       ...(opts.subagentId ? { subagentId: opts.subagentId } : {}),
+      ...(opts.unless ? { unless: { shell: opts.unless, ...(opts.cwd ? { cwd: opts.cwd } : {}) } } : {}),
     };
     if (existing) this.data.tips = this.data.tips.filter((t) => t.id !== existing.id);
     this.data.tips.push(tip);
@@ -412,7 +423,36 @@ export class TipService {
     if (this.now() - this.lastRefreshAt >= maxAgeMs) void this.refresh();
   }
 
-  /** Re-run the detectors: new conditions become tips, gone ones take their tips away. */
+  /**
+   * Whether an agent tip's `--unless` check passes now: run like its action
+   * (bash in the session's folder, without the agent's credentials), cut
+   * short after a few seconds. Exit 0: the tip no longer applies.
+   */
+  async unlessHolds(shell: string, cwd?: string): Promise<boolean> {
+    try {
+      const { exitCode } = await this.runner({ shell, ...(cwd ? { cwd } : {}), timeoutMs: UNLESS_TIMEOUT_MS });
+      return exitCode === 0;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Runs every waiting agent tip's `--unless` check; a tip whose check passes is taken away. */
+  private async checkUnless(): Promise<boolean> {
+    const waiting = (t: StoredTip) => !t.hidden && (t.state === "open" || t.state === "failed");
+    const checked = this.data.tips.filter((t) => t.unless && waiting(t));
+    const holds = await Promise.all(checked.map((t) => this.unlessHolds(t.unless!.shell, t.unless!.cwd)));
+    // Accepted or closed meanwhile: left as it is.
+    const gone = new Set(checked.filter((t, i) => holds[i] && waiting(t)).map((t) => t.id));
+    if (gone.size === 0) return false;
+    this.data.tips = this.data.tips.filter((t) => !gone.has(t.id));
+    return true;
+  }
+
+  /**
+   * Re-run the detectors (new conditions become tips, gone ones take their
+   * tips away) and agent tips' `--unless` checks.
+   */
   refresh(): Promise<void> {
     this.lastRefreshAt = this.now();
     if (this.refreshing) {
@@ -423,6 +463,7 @@ export class TipService {
       do {
         this.refreshAgain = false;
         await this.refreshOnce();
+        if (await this.checkUnless()) this.changed();
       } while (this.refreshAgain);
     })().finally(() => {
       this.refreshing = null;
