@@ -49,10 +49,11 @@ pub struct Outcome {
 }
 
 /// Closes teacode-ui and stops the daemon, both only when they run from `layout.dir`.
-pub fn stop_running(layout: &Layout) -> Result<Stopped, String> {
+pub fn stop_running(layout: &Layout, spare: Option<u32>) -> Result<Stopped, String> {
     let exe = layout.exe();
     let daemon = layout.daemon();
-    let mut stopped = Stopped { ui: win::pids_of(&exe), daemon: win::pids_of(&daemon), task_was_running: false };
+    let ui: Vec<u32> = win::pids_of(&exe).into_iter().filter(|p| Some(*p) != spare).collect();
+    let mut stopped = Stopped { ui, daemon: win::pids_of(&daemon), task_was_running: false };
     if !stopped.ui.is_empty() {
         for &pid in &stopped.ui {
             win::close_windows_of(pid);
@@ -271,7 +272,7 @@ pub fn install(layout: &Layout, setup: &Path, footer: &Footer, opts: &InstallOpt
     std::fs::create_dir_all(dir).map_err(|e| format!("Couldn't create {}: {e}", dir.display()))?;
 
     report(0.02, "Closing teacode");
-    let stopped = stop_running(layout)?;
+    let stopped = stop_running(layout, None)?;
 
     // 2. unpack beside the running files
     report(0.05, "Unpacking");
@@ -359,6 +360,9 @@ pub fn install(layout: &Layout, setup: &Path, footer: &Footer, opts: &InstallOpt
 
 #[derive(Debug, Clone, Default)]
 pub struct UninstallOptions {
+    /// The installed teacode-ui.exe that started this uninstaller and waits for it (`--uninstall
+    /// --silent`): left running, and its exe moved out of the way instead of deleted.
+    pub parent: Option<u32>,
     /// Also delete ~/.teacode and ~/.chat (sessions, settings, device identity).
     pub purge: bool,
 }
@@ -366,7 +370,7 @@ pub struct UninstallOptions {
 /// Removes the install at `layout`. Run from a copy outside the install folder.
 pub fn uninstall(layout: &Layout, opts: &UninstallOptions, report: Report) -> Result<(), String> {
     report(0.05, "Closing teacode");
-    stop_running(layout)?;
+    stop_running(layout, opts.parent)?;
     let exe = layout.exe();
     let exe_norm = win::norm(&exe);
 
@@ -389,6 +393,15 @@ pub fn uninstall(layout: &Layout, opts: &UninstallOptions, report: Report) -> Re
     remove_from_path(layout);
 
     report(0.4, "Removing files");
+    // A running exe can't be deleted, but it can be moved: the waiting parent's goes to the
+    // temp folder and is deleted once it has exited.
+    if opts.parent.is_some() && exe.exists() {
+        let _ = std::fs::create_dir_all(&layout.temp);
+        let parked = layout.temp.join(format!("teacode-removed-{}.exe", std::process::id()));
+        if std::fs::rename(&exe, &parked).is_ok() {
+            delete_later(&parked);
+        }
+    }
     if layout.dir.exists() {
         let mut last = None;
         for _ in 0..20 {
@@ -415,6 +428,21 @@ pub fn uninstall(layout: &Layout, opts: &UninstallOptions, report: Report) -> Re
     }
     report(1.0, "Done");
     Ok(())
+}
+
+/// Deletes `file` a few seconds from now, after whoever holds it has exited.
+pub fn delete_later(file: &Path) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    let script = format!(
+        "for /l %i in (1,1,30) do @(ping 127.0.0.1 -n 2 > nul & del /f /q \"{0}\" 2> nul & if not exist \"{0}\" exit /b 0)",
+        file.display()
+    );
+    let _ = std::process::Command::new("cmd.exe")
+        .raw_arg(format!("/d /c {script}"))
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .spawn();
 }
 
 /// ~/.teacode and ~/.chat (or TEACODE_HOME / TEACODE_CHAT_DIR). Never the sessions' work folders.
@@ -510,7 +538,7 @@ mod tests {
         let path = win::get_string(&layout.env_key, "Path").unwrap().0;
         assert_eq!(path.matches(&*layout.bin().to_string_lossy()).count(), 1, "{path}");
 
-        uninstall(&layout, &UninstallOptions { purge: false }, &|_, _| {}).unwrap();
+        uninstall(&layout, &UninstallOptions { purge: false, parent: None }, &|_, _| {}).unwrap();
         assert!(!layout.dir.exists());
         assert!(!layout.start_menu_lnk().exists());
         assert!(!layout.desktop_lnk().exists());

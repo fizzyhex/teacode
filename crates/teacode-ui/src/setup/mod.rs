@@ -32,7 +32,7 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
     Install { silent: bool, update: bool, no_launch: bool, desktop: bool, login: bool, dir: Option<PathBuf> },
-    Uninstall { silent: bool, purge: bool, from_temp: bool, dir: Option<PathBuf> },
+    Uninstall { silent: bool, purge: bool, from_temp: bool, parent: Option<u32>, dir: Option<PathBuf> },
 }
 
 /// Reads the mode from the arguments, the exe's name and whether it carries a payload.
@@ -40,7 +40,8 @@ pub fn parse(args: &[String], exe_name: &str, has_payload: bool) -> Option<Mode>
     let has = |f: &str| args.iter().any(|a| a == f);
     let dir = args.iter().position(|a| a == "--dir").and_then(|i| args.get(i + 1)).map(PathBuf::from);
     if has("--uninstall") {
-        return Some(Mode::Uninstall { silent: has("--silent"), purge: has("--purge"), from_temp: has("--from-temp"), dir });
+        let parent = args.iter().position(|a| a == "--parent").and_then(|i| args.get(i + 1)).and_then(|p| p.parse().ok());
+        return Some(Mode::Uninstall { silent: has("--silent"), purge: has("--purge"), from_temp: has("--from-temp"), parent, dir });
     }
     if !has_payload {
         return None;
@@ -120,7 +121,7 @@ fn run(mode: Mode, exe: PathBuf, footer: Option<payload::Footer>) -> i32 {
                 0
             }
         }
-        Mode::Uninstall { silent, purge, from_temp, dir } => {
+        Mode::Uninstall { silent, purge, from_temp, parent, dir } => {
             let dir = dir.or_else(|| exe.parent().map(PathBuf::from));
             let Some(layout) = layout::Layout::detect(dir) else { return 1 };
             // A program can't delete itself: run from a copy in the temp folder.
@@ -133,7 +134,8 @@ fn run(mode: Mode, exe: PathBuf, footer: Option<payload::Footer>) -> i32 {
                 }
                 let mut args: Vec<String> = vec!["--uninstall".into(), "--from-temp".into(), "--dir".into(), layout.dir.to_string_lossy().into_owned()];
                 if silent {
-                    args.push("--silent".into());
+                    // We wait for it: it leaves this process running and moves its exe aside.
+                    args.extend(["--silent".into(), "--parent".into(), std::process::id().to_string()]);
                 }
                 if purge {
                     args.push("--purge".into());
@@ -150,7 +152,7 @@ fn run(mode: Mode, exe: PathBuf, footer: Option<payload::Footer>) -> i32 {
                 };
             }
             let code = if silent {
-                match engine::uninstall(&layout, &engine::UninstallOptions { purge }, &|_, _| {}) {
+                match engine::uninstall(&layout, &engine::UninstallOptions { purge, parent }, &|_, _| {}) {
                     Ok(()) => {
                         log_line(&format!("uninstalled {}", layout.dir.display()));
                         0
@@ -165,24 +167,12 @@ fn run(mode: Mode, exe: PathBuf, footer: Option<payload::Footer>) -> i32 {
                 0
             };
             if from_temp {
-                delete_self_later(&exe);
+                // The temp uninstaller removes itself once it has exited.
+                engine::delete_later(&exe);
             }
             code
         }
     }
-}
-
-/// The temp uninstaller removes itself once it has exited.
-#[cfg(target_os = "windows")]
-fn delete_self_later(exe: &std::path::Path) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    let script = format!("ping 127.0.0.1 -n 3 > nul & del /f /q \"{}\"", exe.display());
-    let _ = std::process::Command::new("cmd.exe")
-        .raw_arg(format!("/d /c {script}"))
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
-        .spawn();
 }
 
 #[cfg(test)]
@@ -212,6 +202,6 @@ mod tests {
     #[test]
     fn uninstall_wins_over_a_payload() {
         let m = parse(&args(&["--uninstall", "--purge"]), "teacode-ui.exe", false);
-        assert_eq!(m, Some(Mode::Uninstall { silent: false, purge: true, from_temp: false, dir: None }));
+        assert_eq!(m, Some(Mode::Uninstall { silent: false, purge: true, from_temp: false, parent: None, dir: None }));
     }
 }

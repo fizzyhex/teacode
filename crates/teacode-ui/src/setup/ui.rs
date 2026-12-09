@@ -175,7 +175,7 @@ impl SetupView {
             }
             Start::Uninstall { layout } => {
                 let layout = layout.clone();
-                let opts = UninstallOptions { purge: self.purge };
+                let opts = UninstallOptions { purge: self.purge, parent: None };
                 std::thread::spawn(move || {
                     let report = |f: f32, step: &str| {
                         let mut s = shared.lock().unwrap();
