@@ -5,8 +5,8 @@ import math
 import numpy as np
 
 from icon_lib import (BOT, BRX, BRY, CUP, CX, D, DEEP_CUT, FOOT_EDGE, HANDLE_HOLE, HANDLE_OUT, INNER, LEAF,
-                      LIGHT_CUT, RIM, SAUCER_TOP, SAUCER_UNDER, SAUCER_UNDER2, SAUCER_WELL, SHADE_CUT, STEAM, STRING,
-                      TAG, TEA, TOP, TRX, TRY, Masks, Paint, ell, hexrgb, shift, value_noise)
+                      LIGHT_CUT, RIM, SAUCER_TOP, SAUCER_UNDER, SAUCER_UNDER2, SAUCER_WELL, SHADE_CUT, STRING,
+                      TAG, TEA, TOP, TRX, TRY, Masks, Paint, bez, ell, hexrgb, shift, value_noise)
 
 VARIANTS = {
     "teal-pink": dict(title="Teal + pink", paper="#f3eee2", a="#00838a", b="#ff48b0"),
@@ -15,6 +15,57 @@ VARIANTS = {
 }
 
 HAS_MARK = False
+
+def spline(*pts, n=24):
+    """A Catmull-Rom curve through pts (ends held), n points per span."""
+    P = [pts[0]] + list(pts) + [pts[-1]]
+    out = []
+    for i in range(1, len(P) - 2):
+        p0, p1, p2, p3 = (np.array(q, np.float32) for q in P[i - 1:i + 3])
+        for j in range(n):
+            t = j / n
+            c = 0.5 * (2 * p1 + (p2 - p0) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t * t
+                       + (-p0 + 3 * p1 - 3 * p2 + p3) * t ** 3)
+            out.append((float(c[0]), float(c[1])))
+    out.append(tuple(pts[-1]))
+    return out
+
+
+# The steam: three wavy S-curves of different weights rising off the tea, thin
+# where they leave it, fullest a third of the way up, tapering to a point; the
+# left one breaks. (points, widest width, [(t0, t1) pieces]) in design units.
+STEAM = [
+    (spline((462, 350), (444, 312), (470, 274), (446, 236), (462, 196)), 22, [(0.0, 0.46), (0.58, 1.0)]),
+    (spline((522, 352), (496, 306), (536, 258), (500, 208), (532, 152)), 32, [(0.0, 1.0)]),
+    (spline((584, 344), (606, 304), (578, 264), (604, 222), (588, 190)), 20, [(0.0, 1.0)]),
+]
+# The small master (64px and under, rendered at 512px): two bold wisps, unbroken,
+# with a gentler wave.
+STEAM_SMALL = [
+    (spline((470, 356), (452, 304), (482, 252), (458, 180)), 70, [(0.0, 1.0)]),
+    (spline((572, 350), (592, 298), (562, 246), (586, 174)), 70, [(0.0, 1.0)]),
+]
+
+
+def steam_profile(t):
+    """Width along a wisp: thin off the tea, fullest a third of the way up, then a point."""
+    return np.where(t < 0.32, 0.4 + 0.6 * np.sin(t / 0.32 * math.pi / 2),
+                    1 - 0.95 * (np.clip(t - 0.32, 0, None) / 0.68) ** 1.15)
+
+
+def steam_mask(M, tiny):
+    out = np.zeros((M.px, M.px), np.float32)
+    for pts, w, pieces in (STEAM_SMALL if tiny else STEAM):
+        n = len(pts) - 1
+        for t0, t1 in pieces:
+            i0, i1 = int(round(t0 * n)), int(round(t1 * n))
+            seg = pts[i0:i1 + 1]
+            ws = w * steam_profile(np.linspace(t0, t1, len(seg)))
+            # A broken piece starts with a soft round end, not a blunt cut.
+            if t0 > 0:
+                ws = ws * np.clip(np.linspace(0, 1, len(seg)) * 4 + 0.35, 0, 1)
+            out = np.maximum(out, M.line(seg, list(ws)))
+    return out
 
 
 def halftone(X, Y, tone, angle, cell):
@@ -27,8 +78,10 @@ def halftone(X, Y, tone, angle, cell):
     return out * (tone > 0.02)
 
 
-def render(v, small=False, px=2048):
-    """The tile (no free-standing mark). `small` drops halftone and texture for tiny sizes."""
+def render(v, small=False, px=2048, mark=False):
+    """The tile. `small` drops halftone and texture for tiny sizes. The picker has
+    no free-standing riso form, so this returns (tile, None); `mark=True` instead
+    returns the free-standing mark (see render_mark) as the tile, RGBA."""
     M = Masks(px)
     k = M.k
     X, Y = M.grid()
@@ -49,14 +102,17 @@ def render(v, small=False, px=2048):
         return L * (1 - mask) + tone * mask
 
     # Ink B: the disc behind, knocked out by the objects and the steam.
-    B = put(B, M.raw.poly(ell(566, 420, 410, 410, 200)), 0.95)
-    for s in STEAM:
-        B = B * (1 - (M.line(s, 30, w1=14) if small else M.line(s, 16, w1=3)))
-    B = B * (1 - objects)
-    # Ink A: the table and the objects' tones.
+    disc = M.raw.poly(ell(566, 420, 410, 410, 200))
     table = M.poly([(0, 648), (D, 648), (D, D), (0, D)])
-    A = put(A, table * (1 - objects), 0.35)
-    if not small:
+    if mark:
+        disc = disc * (1 - table)   # the sun sets behind the table's edge
+    B = put(B, disc, 0.95)
+    tiny = small and px <= 512   # the small master, not the Simple form at full size
+    steam = steam_mask(M, tiny)
+    B = B * (1 - steam) * (1 - objects)
+    # Ink A: the table and the objects' tones.
+    A = put(A, table * (1 - objects), 0.0 if mark else 0.35)
+    if not small and not mark:
         for xb in (40, 330, 694, 984):   # plank seams
             A = np.maximum(A, M.line([(512 + (xb - 512) * 0.82, 648), (xb, D)], 5) * table * (1 - objects) * 0.9)
     A = put(A, sunder * (1 - stop), 0.75)
@@ -79,6 +135,10 @@ def render(v, small=False, px=2048):
             pt = (CX + TRX * math.cos(th), TOP + TRY * math.sin(th) + 20)
             pb = (CX + BRX * math.cos(th), BOT + BRY * math.sin(th) - 40)
             A = np.maximum(A, M.line([pt, pb], 3.5 + 4 * math.sin(th)) * face * 0.96)
+    # The steam's shadow: the same wisps printed solid in ink A, set down and
+    # to the left, so each cream wisp has a dark (A over B) edge on one side.
+    sx, sy = (-20, 14) if tiny else (-11, 8) if small else (-9, 7)
+    A = np.maximum(A, shift(steam, sx, sy, k) * (1 - steam) * (1 - objects) * 0.98)
     A = put(A, rim, 0.0)
     A = put(A, inner, 0.5)
     A = put(A, tea * inner, 0.98)
@@ -95,6 +155,7 @@ def render(v, small=False, px=2048):
 
     if small:
         B = shift(B, 3, -2, k)
+        disc = shift(disc, 3, -2, k)
     else:
         A = halftone(X, Y, A, 15, 11)
         B = halftone(X, Y, B, 75, 11)
@@ -103,6 +164,7 @@ def render(v, small=False, px=2048):
         A = A * (0.82 + 0.18 * value_noise(px, 220, 41, 3)) * (tooth > 0.12) * 0.96
         B = B * (0.85 + 0.15 * value_noise(px, 260, 42, 3)) * (tooth > 0.1)
         B = shift(B, 7, -5, k)
+        disc = shift(disc, 7, -5, k)
     paper = np.array(hexrgb(v["paper"]), np.float32) / 255
     ia = np.array(hexrgb(v["a"]), np.float32) / 255
     ib = np.array(hexrgb(v["b"]), np.float32) / 255
@@ -111,4 +173,22 @@ def render(v, small=False, px=2048):
         out *= (0.97 + 0.05 * value_noise(px, 4, 44, 1))[..., None]   # paper fibre
     P = Paint(px, v["paper"])
     P.a = out
+    if mark:
+        return P.image(alpha=np.maximum(disc, objects)), None
     return P.image(), None
+
+
+def render_mark(v, px=1024):
+    """The free-standing mark: the cup on its saucer in front of the sun, which sets
+    behind the table's edge; no tile, no table, on transparency, trimmed and
+    centred with a little margin."""
+    from PIL import Image
+    im, _ = render(v, px=2 * px, mark=True)
+    box = im.getchannel("A").point(lambda a: 255 if a > 8 else 0).getbbox()
+    art = im.crop(box)
+    side = max(art.size)
+    scale = px * 0.94 / side
+    art = art.resize((max(1, round(art.size[0] * scale)), max(1, round(art.size[1] * scale))), Image.LANCZOS)
+    out = Image.new("RGBA", (px, px), (0, 0, 0, 0))
+    out.paste(art, ((px - art.size[0]) // 2, (px - art.size[1]) // 2))
+    return out

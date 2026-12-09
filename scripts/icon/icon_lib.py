@@ -65,15 +65,16 @@ def hexrgb(h):
 
 
 def stroke_pts(pts, w0, w1=None):
-    """Polygon outlining a tapered stroke along pts."""
+    """Polygon outlining a tapered stroke along pts (w0 may also be a width per point)."""
     w1 = w0 if w1 is None else w1
+    per_point = isinstance(w0, (list, tuple))
     left, right = [], []
     for i, (x, y) in enumerate(pts):
         a = pts[max(i - 1, 0)]
         b = pts[min(i + 1, len(pts) - 1)]
         dx, dy = b[0] - a[0], b[1] - a[1]
         ln = math.hypot(dx, dy) or 1
-        w = (w0 + (w1 - w0) * i / max(1, len(pts) - 1)) / 2
+        w = (w0[i] if per_point else w0 + (w1 - w0) * i / max(1, len(pts) - 1)) / 2
         left.append((x - dy / ln * w, y + dx / ln * w))
         right.append((x + dy / ln * w, y - dx / ln * w))
     return left + right[::-1]
@@ -118,12 +119,18 @@ class Masks:
         return np.asarray(m, np.float32) / 255
 
     def line(self, pts, w, closed=False, w1=None):
-        """A stroked polyline w design units wide (tapering to w1), round ends."""
+        """A stroked polyline w design units wide (tapering to w1, or a width per
+        point when w is a list), round ends."""
         if closed:
             pts = list(pts) + [pts[0]]
         m = Image.new("L", (self.px, self.px), 0)
         d = ImageDraw.Draw(m)
-        if w1 is not None:
+        if isinstance(w, (list, tuple)):
+            d.polygon(self._xy(stroke_pts(pts, w)), fill=255)
+            for (x, y), ww in ((pts[0], w[0]), (pts[-1], w[-1])):
+                (x, y), r = self._xy([(x, y)])[0], ww * self.k / 2
+                d.ellipse((x - r, y - r, x + r, y + r), fill=255)
+        elif w1 is not None:
             d.polygon(self._xy(stroke_pts(pts, w, w1)), fill=255)
         else:
             sc = self._xy(pts)
