@@ -27,6 +27,7 @@ import {
 import { JsonlProcess, lastLines } from "./jsonl-process.ts";
 import { writePrivateFileAtomic } from "../../auth/tokens.ts";
 import type { PermissionBroker } from "./permissions.ts";
+import { claudeApprovalLaunch, writeClaudeSettingsFile, type ClaudeApprovalLaunch } from "../../approvals/claude-launch.ts";
 
 const IDLE_PROCESS_MS = 20 * 60_000;
 
@@ -387,6 +388,12 @@ class ClaudeCodeSession {
   readonly suggestFor?: string;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   exitedEarly: string | null = null;
+  /** The permission mode asked for (see claudeApprovalLaunch); null: the user's own default. */
+  permissionMode: "auto" | "default" | null;
+  /** The env key of the teacode `--settings` file it started with. */
+  readonly approvalKey: string;
+  /** The teacode session whose approval mode this follows. */
+  private readonly approvalSessionId: string;
 
   constructor(
     private readonly spec: ProviderSpec,
@@ -407,9 +414,14 @@ class ClaudeCodeSession {
       suggestionsPaused?: boolean;
       onCommands?: (commands: AgentCommand[]) => void;
       onSuggestion?: (suggestion: string) => void;
+      /** How approvals run (`--permission-mode`, the teacode `--settings` file). */
+      approval?: { launch: ClaudeApprovalLaunch; settingsFile?: string; sessionId: string };
     },
   ) {
     this.model = opts.model;
+    this.permissionMode = opts.approval?.launch.permissionMode ?? null;
+    this.approvalKey = opts.approval?.launch.key ?? "";
+    this.approvalSessionId = opts.approval?.sessionId ?? "";
     this.effort = opts.effort;
     this.cwd = opts.cwd;
     this.suggestFor = opts.suggestFor;
@@ -435,6 +447,9 @@ class ClaudeCodeSession {
     // (Claude's own ~/.claude.json and .mcp.json servers included, imported by the daemon).
     if (opts.mcpConfig) argv.push("--mcp-config", opts.mcpConfig, "--strict-mcp-config");
     if (opts.resume) argv.push("--resume", opts.resume);
+    if (this.permissionMode) argv.push("--permission-mode", this.permissionMode);
+    // Layered over the user's own settings for this process only; their files stay untouched.
+    if (opts.approval?.settingsFile) argv.push("--settings", opts.approval.settingsFile);
     this.argv = argv;
     this.proc = new JsonlProcess({
       argv,
@@ -472,6 +487,20 @@ class ClaudeCodeSession {
     if (this.suggestionsPaused === paused) return;
     this.suggestionsPaused = paused;
     void this.control({ subtype: "set_prompt_suggestions_paused", paused }, 5_000);
+  }
+
+  /** Switches a live process's permission mode (the approval mode changed between turns). */
+  setPermissionMode(mode: "auto" | "default"): void {
+    if (this.permissionMode === mode) return;
+    this.permissionMode = mode;
+    void this.control({ subtype: "set_permission_mode", mode }, 10_000).then((ok) => {
+      if (!ok && mode === "auto") this.autoRefused("Claude Code wouldn't switch to auto mode");
+    });
+  }
+
+  /** Claude's auto mode didn't start (plan, account or model): teacode's reviewer stands in. */
+  private autoRefused(reason: string): void {
+    if (this.approvalSessionId) this.permissions.ownReviewerUnavailable(this.approvalSessionId, this.spec.id, reason);
   }
 
   control(request: Record<string, unknown>, timeoutMs = 15_000): Promise<boolean> {
@@ -556,6 +585,11 @@ class ClaudeCodeSession {
     if (type === "system" && msg.subtype === "commands_changed") {
       if (Array.isArray(msg.commands)) opts.onCommands?.(claudeCommands(msg.commands));
       return;
+    }
+    // Claude reports the mode it actually runs in; auto falls back when it can't
+    // start (a plan without it, a classifier model it won't take).
+    if (type === "system" && msg.subtype === "init" && this.permissionMode === "auto" && typeof msg.permissionMode === "string" && msg.permissionMode !== "auto") {
+      this.autoRefused(`Claude Code started in ${msg.permissionMode} mode instead of auto`);
     }
     if (type === "prompt_suggestion") {
       const text = typeof msg.suggestion === "string" ? msg.suggestion.trim() : "";
@@ -836,9 +870,8 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
   async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
     const queue = new ChunkQueue();
     try {
-      // Only await when there are images, so a plain turn starts its process synchronously.
       const images = latestUserImages(req.messages).length > 0 ? await claudeImageBlocks(req.messages) : [];
-      this.startTurn(req, queue, images);
+      this.startTurn(req, queue, await this.approvalLaunch(req), images);
     } catch (err) {
       yield { type: "error", message: err instanceof Error ? err.message : String(err) };
       return;
@@ -864,7 +897,7 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
     const queue = new ChunkQueue();
     const text = instructions?.trim() ? `/compact ${instructions.trim()}` : "/compact";
     try {
-      this.startTurn(req, queue, [], text);
+      this.startTurn(req, queue, await this.approvalLaunch(req), [], text);
     } catch (err) {
       yield { type: "error", message: err instanceof Error ? err.message : String(err) };
       return;
@@ -872,16 +905,27 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
     yield* queue.drain();
   }
 
-  private startTurn(req: StreamRequest, queue: ChunkQueue, images: Array<Record<string, unknown>> = [], text?: string): void {
+  /** How this turn's Claude process handles approvals (the session's approval mode). */
+  private async approvalLaunch(req: StreamRequest): Promise<ClaudeApprovalLaunch> {
+    // A licensing check never runs tools.
+    if (req.role === "licensing") return { permissionMode: null, env: {}, key: "" };
+    const sessionId = req.sessionId ?? "";
+    const launch = claudeApprovalLaunch(await this.permissions.vendorPlan(sessionId, this.spec.id), this.permissions.modelGateway);
+    if (launch.unavailable && sessionId) this.permissions.ownReviewerUnavailable(sessionId, this.spec.id, launch.unavailable);
+    return launch;
+  }
+
+  private startTurn(req: StreamRequest, queue: ChunkQueue, launch: ClaudeApprovalLaunch, images: Array<Record<string, unknown>> = [], text?: string): void {
     const key = `${req.sessionKey ?? "default"}:${req.role ?? "default"}`;
     const cwd = resolveCwd(req.cwd);
     const effort = req.model.supportsReasoning && req.reasoning !== "none" ? req.reasoning : undefined;
     let session = this.sessions.get(key);
     let fresh = false;
 
-    if (session?.proc.isAlive && !session.busy && !sameCwd(session.cwd, cwd)) {
+    if (session?.proc.isAlive && !session.busy && (!sameCwd(session.cwd, cwd) || session.approvalKey !== launch.key || (session.permissionMode !== null) !== (launch.permissionMode !== null))) {
       // The session's folder changed: a Claude process can't move, so end it
-      // and start one in the new folder.
+      // and start one in the new folder. The same for the approval env (or
+      // leaving / entering the user's own default mode): it resumes.
       this.sessions.delete(key);
       session.retire();
       session = undefined;
@@ -896,6 +940,7 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
         void session.control({ subtype: "apply_flag_settings", settings: { effortLevel: effort } });
         session.effort = effort;
       }
+      if (launch.permissionMode) session.setPermissionMode(launch.permissionMode);
     } else {
       if (session?.busy) throw new Error("Claude Code is still finishing the previous turn.");
       let binding = this.bindings.get(key, this.spec.id);
@@ -915,6 +960,7 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
         ? writeMcpConfigFile({ mcpServers: { [mcp.name]: { type: "stdio", command: mcp.command, args: mcp.args, env: mcp.env } } })
         : undefined;
       fresh = !binding;
+      const settingsFile = Object.keys(launch.env).length > 0 ? writeClaudeSettingsFile(launch.env) : undefined;
       const mainChat = !req.subagentId && (!req.role || req.role === "default");
       const suggestFor = mainChat && req.sessionId ? req.sessionId : undefined;
       session = new ClaudeCodeSession(this.spec, this.permissions, {
@@ -932,9 +978,11 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
         effort,
         resume: binding?.vendorSessionId,
         mcpConfig,
+        approval: { launch, settingsFile, sessionId: req.sessionId ?? "" },
         onSessionId: (id) => this.bindings.set(key, { providerId: this.spec.id, vendorSessionId: id, cwd }),
         onExit: () => {
           if (mcpConfig) rmSync(mcpConfig, { force: true });
+          if (settingsFile) rmSync(settingsFile, { force: true });
           if (this.sessions.get(key) === session) this.sessions.delete(key);
         },
       });

@@ -408,7 +408,10 @@ describe("5. the agent token stays off command lines", () => {
       })
       [Symbol.asyncIterator]();
     const first = it.next();
-    const session = [...(claude as unknown as { sessions: Map<string, { argv: string[] }> }).sessions.values()][0]!;
+    // The process starts once the session's approval mode is read.
+    const sessions = (claude as unknown as { sessions: Map<string, { argv: string[] }> }).sessions;
+    for (let i = 0; i < 100 && sessions.size === 0; i++) await sleep(5);
+    const session = [...sessions.values()][0]!;
     const argv = session.argv;
     expect(argv.join(" ")).not.toContain("AGENT-TOKEN-SECRET");
     const configPath = argv[argv.indexOf("--mcp-config") + 1]!;

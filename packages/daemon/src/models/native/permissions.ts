@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { DaemonEvent, PermissionOption, PermissionRequest, ToolReview } from "@teacode/protocol";
+import type { ApprovalMode, DaemonEvent, ModelInfo, PermissionOption, PermissionRequest, ToolReview } from "@teacode/protocol";
 
 export type PermissionAsk = Omit<PermissionRequest, "requestId" | "createdAt">;
 
@@ -10,9 +10,29 @@ export type PolicyOutcome =
   /** `timeoutMs`: deny when nobody answers by then (an unavailable reviewer's escalation). */
   | { kind: "card"; review?: ToolReview; timeoutMs?: number };
 
+/** What a vendor agent runs with (see claude-code.ts, codex.ts). */
+export interface VendorApprovalPlan {
+  mode: ApprovalMode;
+  /** The agent's own reviewer is on (Claude's auto mode, Codex auto-review). */
+  ownReviewer: boolean;
+  /** The model the agent's own reviewer should use (Claude: CLAUDE_CODE_AUTO_MODE_MODEL). */
+  reviewerModel?: ModelInfo;
+}
+
+/** An Anthropic-compatible endpoint in the daemon for teacode's models. */
+export interface VendorModelGateway {
+  /** Null before the daemon listens. */
+  baseUrl(): string | null;
+  /** The model id Claude asks for to reach `model`. */
+  register(model: ModelInfo): string;
+}
+
 /** Decides each vendor ask before any card (see PermissionBroker.policy). */
 export interface ApprovalPolicy {
   decide(ask: PermissionAsk, signal?: AbortSignal): Promise<PolicyOutcome>;
+  vendorPlan(sessionId: string, providerId: string): Promise<VendorApprovalPlan>;
+  /** The agent's own reviewer refused to start (e.g. a model Claude's auto mode won't take): teacode's stands in. */
+  ownReviewerUnavailable(sessionId: string, providerId: string, reason: string): void;
 }
 
 /** The option chosen, and for a refusal the message the agent gets. */
@@ -24,7 +44,6 @@ export interface AskDecision {
 
 /** "Strata reviewer", "Claude Code's classifier"... the muted label on a card or a review mark. */
 export function reviewerLabel(review: ToolReview): string {
-  if (review.by === "guard") return "Protected-process guard";
   if (review.by === "teacode") return review.model ? `${review.model} reviewer` : "teacode reviewer";
   if (review.by === "claude-code") return "Claude Code's classifier";
   if (review.by === "codex") return "Codex auto-review";
@@ -85,6 +104,19 @@ export class PermissionBroker {
    * session's approval mode (see approvals/). Without one, `enabled` decides.
    */
   policy: ApprovalPolicy | null = null;
+
+  /** How a vendor agent should run for a session (its permission flags). */
+  async vendorPlan(sessionId: string, providerId: string): Promise<VendorApprovalPlan> {
+    if (this.policy) return this.policy.vendorPlan(sessionId, providerId);
+    return { mode: this.enabled ? "manual" : "unrestricted", ownReviewer: false };
+  }
+
+  ownReviewerUnavailable(sessionId: string, providerId: string, reason: string): void {
+    this.policy?.ownReviewerUnavailable(sessionId, providerId, reason);
+  }
+
+  /** Serves teacode's models to Claude Code as Anthropic models (its auto-mode classifier); see approvals/anthropic-gateway.ts. */
+  modelGateway: VendorModelGateway | null = null;
 
   /** Whether vendor agents' approval prompts reach the user. */
   get approvalsEnabled(): boolean {

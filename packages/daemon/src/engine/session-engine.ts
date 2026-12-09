@@ -130,6 +130,7 @@ import { displayNameForModelId } from "../models/openai-compat.ts";
 import { parseAskQuestions, type AskInfo } from "@teacode/protocol";
 import type { VendorQuestion } from "../models/native/permissions.ts";
 import { Approvals } from "../approvals/approvals.ts";
+import { AnthropicGateway } from "../approvals/anthropic-gateway.ts";
 import type { ApprovalsConfig } from "@teacode/protocol";
 
 const MAX_INLINE_MEDIA_BYTES = 20 * 1024 * 1024; // 20MB safety cap
@@ -237,6 +238,8 @@ export class SessionEngine {
   readonly shells: ShellManager;
   /** Approval modes and reviewers (see approvals/). */
   readonly approvals: Approvals;
+  /** teacode's models as Anthropic models for Claude Code's classifier (served at `/anthropic/<secret>/`). */
+  readonly anthropicGateway: AnthropicGateway;
   /** Where the approval settings are saved (the server's settings.json). */
   onApprovalsSaved: ((config: ApprovalsConfig) => void) | null = null;
   private readonly watcher: SectionWatcher;
@@ -408,8 +411,10 @@ export class SessionEngine {
       save: (config) => this.onApprovalsSaved?.(config),
       onSessionChanged: (sessionId) => void this.emitSessionUpdated(sessionId),
     });
-    this.shells.setGate((req) => this.approvals.gateShell(req, this.activeTurns.get(turnKeyOf(req.sessionId, req.subagentId))?.signal));
+    this.shells.setGate((req) => this.approvals.shellGate(req, this.activeTurns.get(turnKeyOf(req.sessionId, req.subagentId))?.signal));
     this.registry.permissions.policy = this.approvals;
+    this.anthropicGateway = new AnthropicGateway({ stream: (req) => this.registry.stream(req) });
+    this.registry.permissions.modelGateway = this.anthropicGateway;
 
     const pinnedCache = new Map<string, Set<string>>();
     this.watcher = new SectionWatcher(
@@ -487,6 +492,7 @@ export class SessionEngine {
   setDaemonHttpUrl(url: string, token?: string): void {
     this.shells.setDaemonHttpUrl(url, token);
     this.registry.setDaemonHttpUrl(url, token);
+    this.anthropicGateway.setDaemonUrl(url);
   }
 
   async reportCliToolEvent(opts: {
@@ -3398,6 +3404,7 @@ export class SessionEngine {
                 removedLines: chunk.removedLines,
                 detail: chunk.detail,
                 startedAt: new Date().toISOString(),
+                ...(chunk.review ? { review: chunk.review } : {}),
               };
               ext = { info, logPath, emittedOutputLen: 0, finished: false };
               externalTools.set(chunk.id, ext);
@@ -3415,6 +3422,7 @@ export class SessionEngine {
                 ext.info.removedLines = chunk.removedLines;
               }
               if (chunk.detail) ext.info.detail = chunk.detail;
+              if (chunk.review) ext.info.review = chunk.review;
               if (chunk.name && chunk.name !== ext.info.tool) ext.info.tool = chunk.name;
             }
 

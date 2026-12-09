@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { DaemonEvent } from "@teacode/protocol";
@@ -8,7 +8,7 @@ import { AcpAgent, AcpProviderAdapter, applyToolUpdate, modelsFromControls, pars
 import { ClaudeCodeAdapter, claudeModelsFromRows, claudeSignedIn, claudeToolCard, claudeUsageLimits } from "../models/native/claude-code.ts";
 import { CodexAppServerAdapter, codexItemCard, codexModelsFromRows, codexUsageLimits } from "../models/native/codex.ts";
 import { ChunkQueue, NativeSessionBindings, isInterruptRejection, promptForTurn, reasoningFromVendor, sameCwd } from "../models/native/common.ts";
-import { autoAllowOption, PermissionBroker, standardPermissionOptions } from "../models/native/permissions.ts";
+import { autoAllowOption, PermissionBroker, standardPermissionOptions, type VendorApprovalPlan } from "../models/native/permissions.ts";
 import type { StreamChunk, StreamRequest } from "../models/types.ts";
 import { currentPlatformKey, getProviderSpec, PROVIDER_CATALOG, type ProviderSpec } from "../providers/catalog.ts";
 import { installForOrigin, installOrigin } from "../providers/installers.ts";
@@ -678,6 +678,83 @@ describe("a session's folder change reaches the vendor agent", () => {
       else process.env.CLAUDE_CONFIG_DIR = prevConfig;
     }
   }, 30_000);
+
+  test("Claude Code: approval modes set --permission-mode and a teacode --settings file; the user's settings stay untouched", async () => {
+    const bin = mockClaudeBinary();
+    const configDir = join(tmp, "claude-config-approvals");
+    mkdirSync(configDir, { recursive: true });
+    const userSettings = JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://user.example" }, permissions: { defaultMode: "acceptEdits" } }, null, 2);
+    writeFileSync(join(configDir, "settings.json"), userSettings);
+    const prevConfig = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = configDir;
+    const broker = new PermissionBroker();
+    let plan: VendorApprovalPlan = { mode: "unrestricted", ownReviewer: false };
+    const unavailable: string[] = [];
+    broker.policy = {
+      decide: async () => ({ kind: "card" }),
+      vendorPlan: async () => plan,
+      ownReviewerUnavailable: (_s, _p, reason) => {
+        unavailable.push(reason);
+        plan = { ...plan, ownReviewer: false };
+      },
+    };
+    broker.modelGateway = { baseUrl: () => "http://127.0.0.1:1/anthropic/s3cret", register: (m) => `teacode-${m.provider}-${m.id}` };
+    const bindings = new NativeSessionBindings(join(tmp, `claude-approval-bindings-${Math.random().toString(36).slice(2)}.json`));
+    const adapter = new ClaudeCodeAdapter(spec("claude-code"), { binaryFor: () => bin }, broker, bindings);
+    type Report = { pid: number; permissionMode: string; askedMode: string | null; settingsPath: string | null; settingsEnv: Record<string, string> };
+    const report = async () => JSON.parse(text(await run(adapter, request("claude-code", folderA)))) as Report;
+    const local = { ...request("claude-code", folderA).model, id: "qwen-27b", provider: "strata", displayName: "Strata Qwen", nickname: "Qwen" };
+    try {
+      // Unrestricted: the user's own default, no teacode settings.
+      const free = await report();
+      expect(free.askedMode).toBeNull();
+      expect(free.settingsPath).toBeNull();
+
+      // Manual approvals: a new process in default mode (every ask reaches teacode).
+      plan = { mode: "manual", ownReviewer: false };
+      const manual = await report();
+      expect(manual.pid).not.toBe(free.pid);
+      expect(manual.askedMode).toBe("default");
+
+      // Auto review with Claude's classifier: switched live, same process.
+      plan = { mode: "auto", ownReviewer: true };
+      const auto = await report();
+      expect(auto.pid).toBe(manual.pid);
+      expect(auto.permissionMode).toBe("auto");
+
+      // A teacode model as classifier: a new process with the gateway env in its own settings file.
+      plan = { mode: "auto", ownReviewer: true, reviewerModel: local };
+      const viaGateway = await report();
+      expect(viaGateway.pid).not.toBe(auto.pid);
+      expect(viaGateway.askedMode).toBe("auto");
+      expect(viaGateway.settingsEnv).toEqual({
+        ANTHROPIC_BASE_URL: "http://127.0.0.1:1/anthropic/s3cret",
+        CLAUDE_CODE_AUTO_MODE_MODEL: "teacode-strata-qwen-27b",
+        ANTHROPIC_CUSTOM_MODEL_OPTION: "teacode-strata-qwen-27b",
+        ANTHROPIC_CUSTOM_MODEL_OPTION_NAME: "Qwen",
+        ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION: "Strata Qwen via teacode",
+      });
+      expect(viaGateway.settingsPath && !viaGateway.settingsPath.startsWith(configDir)).toBe(true);
+
+      // A classifier model Claude won't take: it starts in default mode, and teacode's reviewer stands in.
+      plan = { mode: "auto", ownReviewer: true, reviewerModel: { ...local, provider: "anthropic", id: "refuse-me" } };
+      const refused = await report();
+      expect(refused.permissionMode).toBe("default");
+      expect(unavailable.length).toBe(1);
+      expect(plan.ownReviewer).toBe(false);
+
+      // The user's own Claude settings were never written.
+      expect(readFileSync(join(configDir, "settings.json"), "utf8")).toBe(userSettings);
+      adapter.shutdown();
+      // The teacode settings file goes with its process.
+      for (let i = 0; i < 50 && existsSync(viaGateway.settingsPath!); i++) await Bun.sleep(100);
+      expect(existsSync(viaGateway.settingsPath!)).toBe(false);
+    } finally {
+      adapter.shutdown();
+      if (prevConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = prevConfig;
+    }
+  }, 60_000);
 
   test("Codex: after /clear (forget), the next turn opens a new thread", async () => {
     const bin = scriptLauncher("mock-codex-clear", resolve(import.meta.dir, "fixtures/mock-codex-app-server.ts"));

@@ -10,7 +10,7 @@ import type {
   SessionApprovals,
   ToolReview,
 } from "@teacode/protocol";
-import type { ApprovalPolicy, PermissionAsk, PermissionBroker, PolicyOutcome } from "../models/native/permissions.ts";
+import type { ApprovalPolicy, PermissionAsk, PermissionBroker, PolicyOutcome, VendorApprovalPlan } from "../models/native/permissions.ts";
 import { isNativeAgentTransport, type ModelRegistry } from "../models/registry.ts";
 import type { SessionLogEntry, SessionStore } from "../storage/session-store.ts";
 import { localPort, ProtectedProcesses } from "../tools/protected-processes.ts";
@@ -78,15 +78,6 @@ interface DeniedAction {
   cwd: string;
 }
 
-/** What a vendor agent runs with (see claude-code.ts, codex.ts). */
-export interface VendorApprovalPlan {
-  mode: ApprovalMode;
-  /** The agent's own reviewer is on (Claude's auto mode, Codex auto-review). */
-  ownReviewer: boolean;
-  /** The model the agent's own reviewer should use (Claude: CLAUDE_CODE_AUTO_MODE_MODEL). */
-  reviewerModel?: ModelInfo;
-}
-
 /**
  * Approval modes for every agent: Unrestricted (nothing gated), Auto review
  * (a reviewer decides) and Manual approvals (the user decides). Resolved per
@@ -106,6 +97,8 @@ export class Approvals implements ApprovalPolicy {
   /** toolId -> a denied action of teacode's own loop. */
   private readonly denied = new Map<string, DeniedAction>();
   private claudeRulesText: { full: string; compact: string } | null = null;
+  /** `${sessionId}\0${providerId}` -> why the agent's own reviewer couldn't start (teacode's stands in). */
+  private readonly ownUnavailable = new Map<string, string>();
 
   constructor(private readonly deps: ApprovalsDeps) {
     this.protectedProcs =
@@ -261,9 +254,18 @@ export class Approvals implements ApprovalPolicy {
     const mode = await this.modeFor(sessionId, providerId);
     if (mode !== "auto") return { mode, ownReviewer: false };
     const reviewer = await this.reviewerFor(sessionId, providerId);
-    if (reviewerEngine(providerId, reviewer) !== "own") return { mode, ownReviewer: false };
+    if (reviewerEngine(providerId, reviewer) !== "own" || this.ownUnavailable.has(ownKey(sessionId, providerId))) {
+      return { mode, ownReviewer: false };
+    }
     const model = reviewer.model ? this.deps.registry.findModel(reviewer.model.provider, reviewer.model.id) : undefined;
     return { mode, ownReviewer: true, ...(model ? { reviewerModel: model } : {}) };
+  }
+
+  ownReviewerUnavailable(sessionId: string, providerId: string, reason: string): void {
+    const key = ownKey(sessionId, providerId);
+    if (this.ownUnavailable.get(key) === reason) return;
+    this.ownUnavailable.set(key, reason);
+    this.deps.onSessionChanged?.(sessionId);
   }
 
   async info(sessionId?: string): Promise<ApprovalsInfo> {
@@ -284,7 +286,8 @@ export class Approvals implements ApprovalPolicy {
     const agentId = await this.sessionAgentId(sessionId);
     const o = await this.overrides(sessionId);
     const reviewer = resolveReviewer(this.config, agentId, o.reviewer);
-    const engine = reviewerEngine(agentId, reviewer);
+    const ownDown = this.ownUnavailable.get(ownKey(sessionId, agentId));
+    const engine = ownDown ? "teacode" : reviewerEngine(agentId, reviewer);
     const model = reviewer.model ? this.deps.registry.findModel(reviewer.model.provider, reviewer.model.id) : undefined;
     const sessionModel = this.deps.turnModel(sessionId) ?? (await this.deps.sessionModel?.(sessionId).catch(() => undefined));
     const name = (m?: ModelInfo) => (m ? m.nickname || m.displayName : undefined);
@@ -297,6 +300,7 @@ export class Approvals implements ApprovalPolicy {
       const judge = model ?? (sessionModel && !isNativeAgentTransport(sessionModel.transport) ? sessionModel : undefined);
       label = `teacode reviewer${judge ? ` · ${name(judge)}` : ""}${reviewer.rules === "claude-code" ? " · Claude Code rules" : ""}`;
       if (!judge) note = "Pick a reviewer model: this agent's own model can't judge for teacode.";
+      if (ownDown) note = `${OWN_REVIEWERS[agentId] ?? agentId} unavailable: ${ownDown}`;
     }
     return {
       sessionId,
@@ -486,7 +490,19 @@ export class Approvals implements ApprovalPolicy {
 
   // --- gates ------------------------------------------------------------------
 
-  /** ShellManager's gate: commands from teacode's loop and the MCP bash tool (every vendor agent's `bash`). */
+  /**
+   * ShellManager's gate: commands from teacode's loop and the MCP bash tool
+   * (every vendor agent's `bash`). Unrestricted answers at once when the
+   * session's mode is already known (no await: the command starts in the same tick).
+   */
+  shellGate(req: ShellGateRequest, signal?: AbortSignal): ShellGateVerdict | Promise<ShellGateVerdict> {
+    const known = this.sessions.get(req.sessionId);
+    if (known && resolveMode(this.config, approvalAgentId(this.deps.turnModel(req.sessionId, req.subagentId)), known.mode) === "unrestricted") {
+      return { allow: true };
+    }
+    return this.gateShell(req, signal);
+  }
+
   async gateShell(req: ShellGateRequest, signal?: AbortSignal): Promise<ShellGateVerdict> {
     const agentId = approvalAgentId(this.deps.turnModel(req.sessionId, req.subagentId));
     const mode = await this.modeFor(req.sessionId, agentId);
@@ -569,4 +585,8 @@ export class Approvals implements ApprovalPolicy {
 export function deniedMessage(review: ToolReview): string {
   const who = review.model ? `${review.model} reviewer` : "the reviewer";
   return `[teacode] Denied by ${who}: ${review.reason ?? "not within what the user asked for"}. Find a safer way, or ask the user.`;
+}
+
+function ownKey(sessionId: string, providerId: string): string {
+  return `${sessionId}\u0000${providerId}`;
 }

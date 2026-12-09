@@ -557,6 +557,16 @@ export class DaemonRpcServer implements UiCommandRouter {
       return Response.json(healthResponse(this.device));
     }
 
+    // Claude Code's Anthropic calls when its classifier is a teacode model (secret path, loopback listener only).
+    if (gateway === "main" && url.pathname.startsWith("/anthropic/")) {
+      server.timeout(req, 0);
+      try {
+        return (await this.engine.anthropicGateway.handle(req, url.pathname, url.search)) ?? notFound();
+      } catch (err) {
+        return Response.json({ type: "error", error: { type: "api_error", message: err instanceof Error ? err.message : String(err) } }, { status: 502 });
+      }
+    }
+
     if (gateway === "main" && url.pathname.startsWith("/api/")) {
       if (!this.access.isCallbackToken(bearerToken(req))) {
         return Response.json({ error: "Missing or invalid daemon token." }, { status: 401 });

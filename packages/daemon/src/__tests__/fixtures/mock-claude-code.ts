@@ -4,6 +4,7 @@
 // A message containing RUN_TOOL starts a Bash tool and waits: an `interrupt`
 // control request then rejects the tool the way Claude Code does.
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { describeInput } from "./describe-input.ts";
 
@@ -12,6 +13,14 @@ const resumeAt = argv.indexOf("--resume");
 const resume = resumeAt >= 0 ? argv[resumeAt + 1] : undefined;
 const sessionId = resume ?? `claude-${randomUUID()}`;
 let waitingTool: string | null = null;
+// `--settings <file>`: its env, as Claude layers it over the user's settings.
+const settingsAt = argv.indexOf("--settings");
+const settingsPath = settingsAt >= 0 ? argv[settingsAt + 1] : null;
+const settingsEnv: Record<string, string> = settingsPath ? (JSON.parse(readFileSync(settingsPath, "utf8")).env ?? {}) : {};
+// `--permission-mode`; auto refuses a classifier model named "refuse-me" (as Claude does for one it won't take).
+const modeAt = argv.indexOf("--permission-mode");
+const askedMode = modeAt >= 0 ? argv[modeAt + 1] : null;
+let permissionMode = askedMode === "auto" && settingsEnv.CLAUDE_CODE_AUTO_MODE_MODEL === "refuse-me" ? "default" : (askedMode ?? "default");
 
 const REJECTION =
   "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed.";
@@ -25,7 +34,7 @@ function result(): void {
 }
 
 function onUser(text: string): void {
-  send({ type: "system", subtype: "init", cwd: process.cwd() });
+  send({ type: "system", subtype: "init", cwd: process.cwd(), permissionMode });
   if (text.startsWith("/review")) {
     // One of the commands listed in `initialize`: echo what arrived.
     send({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: `SLASH:${text}` } } });
@@ -51,7 +60,16 @@ function onUser(text: string): void {
     });
     return;
   }
-  const report = { cwd: process.cwd(), resume: resume ?? null, pid: process.pid, seeded: text.includes("<prior_conversation>") };
+  const report = {
+    cwd: process.cwd(),
+    resume: resume ?? null,
+    pid: process.pid,
+    seeded: text.includes("<prior_conversation>"),
+    permissionMode,
+    askedMode,
+    settingsPath,
+    settingsEnv,
+  };
   send({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: JSON.stringify(report) } } });
   send({
     type: "assistant",
@@ -88,6 +106,7 @@ function controlResponse(request: Record<string, unknown> | undefined): Record<s
     };
   }
   if (request?.subtype === "set_prompt_suggestions_paused") suggestionsPaused = request.paused === true;
+  if (request?.subtype === "set_permission_mode" && typeof request.mode === "string") permissionMode = request.mode;
   return {};
 }
 

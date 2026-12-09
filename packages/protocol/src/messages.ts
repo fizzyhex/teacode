@@ -1218,6 +1218,8 @@ export const WireStreamChunkSchema = z.discriminatedUnion("type", [
     addedLines: z.number().optional(),
     removedLines: z.number().optional(),
     detail: z.string().optional(),
+    /** How it was reviewed (the agent's own reviewer, e.g. Codex auto-review). */
+    review: ToolReviewSchema.optional(),
   }),
   z.object({
     type: z.literal("usage"),

@@ -401,7 +401,8 @@ export interface ShellGateRequest {
 /** Run it (with how it was reviewed, if it was), or refuse it with the reason the agent gets. */
 export type ShellGateVerdict = { allow: true; review?: ToolReview } | { allow: false; message: string; review: ToolReview };
 
-export type ShellGate = (req: ShellGateRequest) => Promise<ShellGateVerdict>;
+/** A verdict at once (Unrestricted, so a command starts without a tick's delay) or after a review. */
+export type ShellGate = (req: ShellGateRequest) => ShellGateVerdict | Promise<ShellGateVerdict>;
 
 /** How a background shell ended, for its finished note. */
 export interface ShellEnding {
@@ -784,20 +785,25 @@ export class ShellManager {
     }
 
     if (this.gate && !opts.ungated) {
-      const verdict = await this.gate({
-        sessionId: opts.sessionId,
-        subagentId: opts.subagentId,
-        command: opts.command,
-        cwd,
-        toolId: id,
-        title: opts.title,
-      }).catch(
-        (err: unknown): ShellGateVerdict => ({
-          allow: false,
-          message: `[teacode] Not run: the approval check failed (${err instanceof Error ? err.message : String(err)}).`,
-          review: { by: "teacode", decision: "deny", reason: "The approval check failed." },
-        }),
-      );
+      const failed = (err: unknown): ShellGateVerdict => ({
+        allow: false,
+        message: `[teacode] Not run: the approval check failed (${err instanceof Error ? err.message : String(err)}).`,
+        review: { by: "teacode", decision: "deny", reason: "The approval check failed." },
+      });
+      let verdict: ShellGateVerdict;
+      try {
+        const pending = this.gate({
+          sessionId: opts.sessionId,
+          subagentId: opts.subagentId,
+          command: opts.command,
+          cwd,
+          toolId: id,
+          title: opts.title,
+        });
+        verdict = pending instanceof Promise ? await pending.catch(failed) : pending;
+      } catch (err) {
+        verdict = failed(err);
+      }
       if (!verdict.allow) {
         return this.notStarted(opts, { ...info, review: verdict.review }, logPath, logDisplayPath, verdict.message);
       }
