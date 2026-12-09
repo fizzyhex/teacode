@@ -34,6 +34,7 @@ import { DeliveryTicks } from "./DeliveryTicks.tsx";
 import { NO_FOLLOW_UP_LABEL, shouldShowDeliveryTicks } from "../lib/delivery.ts";
 import { hiddenSwitchRowIds } from "../lib/handover.ts";
 import { holdLine } from "../lib/line-hold.ts";
+import { dropReadWrappers, imageRuns, type ReadRowInfo } from "../lib/read-rows.ts";
 import { formatTurnSummary, groupFolded, planTurnTools, turnEntries, type TurnFold } from "../lib/turn-tools.ts";
 import { groupReplies, sectionByline, type ReplyGroup } from "../lib/section-author.ts";
 import { ReplyCard, type ReplyPart } from "./ReplyCard.tsx";
@@ -393,6 +394,35 @@ function toolKindIcon(tool: string): IconName {
   }
 }
 
+type ImageTool = ReadRowInfo & { title?: string };
+
+/** The file's own name, whichever way round the path is written. */
+function imageFileName(tool: ImageTool): string {
+  const path = tool.imagePath || tool.mediaPath || "";
+  return path.split(/[\\/]/).filter(Boolean).pop() || tool.title || tool.tool;
+}
+
+/**
+ * Images a read (or a capture) brought in, drawn as themselves, side by side
+ * (desktop: the image tiles of `ConvRow::Images`), however the agent ran it.
+ */
+function ReadImages({ sessionId, tools }: { sessionId: string; tools: ImageTool[] }) {
+  return (
+    <div class="read-images">
+      {tools.map((tool) => {
+        const path = tool.imagePath || tool.mediaPath || "";
+        const name = imageFileName(tool);
+        return (
+          <figure key={tool.id} id={`tool-${tool.id}`} class="read-image" title={path}>
+            <AuthenticatedImage sessionId={sessionId} rawPath={path} alt={name} />
+            <figcaption class="read-image-name">{name}</figcaption>
+          </figure>
+        );
+      })}
+    </div>
+  );
+}
+
 function ToolRunRow({ sessionId, tool }: { sessionId: string; tool: ToolRunInfo }) {
   const [expanded, setExpanded] = useState(false);
   // Streamed while this client watched; otherwise what the daemon kept (after a reload).
@@ -522,10 +552,13 @@ export function Transcript({
   const compactions = subId
     ? activeSession.value?.subagents.find((s) => s.id === subId)?.compactions
     : activeSession.value?.compactions;
+  // A shell call that is only `cd`s and `tc read`s gives way to its reads, and
+  // their images are drawn as images (lib/read-rows.ts).
   const items = useMemo(
-    () => buildTimeline(messages, sections, tools, asks, compactions, turns),
+    () => dropReadWrappers(buildTimeline(messages, sections, tools, asks, compactions, turns)),
     [messages, sections, tools, asks, compactions, turns],
   );
+  const imageGroups = useMemo(() => imageRuns(items), [items]);
   const compacting = compactionInProgress.value?.sessionId === sessionId && !activeSubagentId.value;
   const hiddenSwitchRows = useMemo(() => hiddenSwitchRowIds(items), [items]);
   const openTurns = openTurnTools.value;
@@ -711,6 +744,9 @@ export function Transcript({
             </div>
           );
         }
+        if (imageGroups.followers.has(item.data.id)) return null;
+        const images = imageGroups.lead.get(item.data.id);
+        if (images) return <ReadImages key={`t-${item.data.id}`} sessionId={sessionId} tools={images} />;
         return <ToolRunRow key={`t-${item.data.id}`} sessionId={sessionId} tool={item.data} />;
   }
 }

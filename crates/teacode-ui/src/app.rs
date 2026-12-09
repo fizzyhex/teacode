@@ -110,6 +110,7 @@ mod model_pills;
 mod model_profile;
 mod providers;
 mod qr;
+mod read_rows;
 mod remote;
 mod reply_groups;
 mod rich_code;
@@ -13462,6 +13463,7 @@ impl TeaCodeApp {
         let streaming_sections = self.active_streaming_sections();
         let active_thinking_nonempty = !self.active_thinking_text().trim().is_empty();
 
+        let session_cwd = detail.and_then(|d| d.folder());
         let tool_ids: std::collections::HashSet<&str> = tools.iter().map(|t| t.id.as_str()).collect();
         let mut children_by_parent: HashMap<String, Vec<ToolRunInfo>> = HashMap::new();
         for t in tools {
@@ -13471,26 +13473,19 @@ impl TeaCodeApp {
                 }
             }
         }
+        // Which rows stand alone and which stay in a shell call's card; a
+        // `tc read` is drawn as a read wherever it ran (read_rows.rs).
+        let read_rows::Arranged { rows: arranged_tools, nested: nested_children } = read_rows::arrange(
+            tools,
+            &children_by_parent,
+            Self::is_single_teacode_command,
+            |t| resolve_tool_image_path(t, session_cwd).is_some(),
+        );
 
         let mut timeline: Vec<TimelineItem> = Vec::with_capacity(user_messages.len() + sections.len() + tools.len() + turns.len() + 1);
         timeline.extend(user_messages.iter().cloned().map(TimelineItem::User));
         timeline.extend(sections.iter().cloned().map(TimelineItem::Section));
-        for t in tools {
-            if let Some(pid) = t.parent_tool_id.as_deref() {
-                if tool_ids.contains(pid) {
-                    continue;
-                }
-            }
-            if let Some(children) = children_by_parent.get(&t.id) {
-                if children.len() == 1 && Self::is_single_teacode_command(t.command.as_deref()) {
-                    let mut promoted = children[0].clone();
-                    promoted.started_at = t.started_at.clone();
-                    timeline.push(TimelineItem::Tool(promoted));
-                    continue;
-                }
-            }
-            timeline.push(TimelineItem::Tool(t.clone()));
-        }
+        timeline.extend(arranged_tools.into_iter().map(TimelineItem::Tool));
         for turn in turns {
             if turn.finished_at.is_some() {
                 timeline.push(TimelineItem::TurnFinished(turn.clone()));
@@ -13525,7 +13520,6 @@ impl TeaCodeApp {
         }
         TimelineItem::sort(&mut timeline);
 
-        let session_cwd = detail.and_then(|d| d.folder());
         let empty = timeline.is_empty() && streaming_sections.is_empty();
         let mut rows = vec![ConvRow::TopPad];
         if has_interrupted {
@@ -13543,7 +13537,7 @@ impl TeaCodeApp {
             // An image read is drawn as the image; a run holding a delegation shows it.
             |t| {
                 resolve_tool_image_path(t, session_cwd).is_some()
-                    || children_by_parent.get(&t.id).is_some_and(|c| c.iter().any(|c| !turn_tools::folds_away(c)))
+                    || nested_children.get(&t.id).is_some_and(|c| c.iter().any(|c| !turn_tools::folds_away(c)))
             },
         );
         let mut items = timeline
@@ -13563,7 +13557,7 @@ impl TeaCodeApp {
                         }
                         rows.push(ConvRow::Images(images));
                     } else {
-                        let children = children_by_parent.get(&tool.id).cloned().unwrap_or_default();
+                        let children = nested_children.get(&tool.id).cloned().unwrap_or_default();
                         let turn = folds.turn_of.get(&tool.id).cloned();
                         rows.push(ConvRow::Tool { tool, children, turn });
                     }
