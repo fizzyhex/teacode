@@ -4,6 +4,7 @@ import { useEffect } from "preact/hooks";
 import { parseDeviceHandle } from "@teacode/protocol/mentions";
 import type { Pill } from "../lib/pills.ts";
 import { promptSuggestion, watchPromptSuggestions } from "../state/composer.ts";
+import { keyboardWentDown } from "../lib/composer-chip.ts";
 
 /**
  * Watches the session's prompt suggestion while this composer shows (and the
@@ -73,6 +74,28 @@ export function devicePillAtPoint(
     }
   }
   return null;
+}
+
+/**
+ * Android's back gesture hides the keyboard but leaves the textarea focused,
+ * so the composer would stay unfolded over nothing. When the visual viewport
+ * grows back by a keyboard's height (same width: not a rotation) while the
+ * textarea has focus on a touch screen, blur it.
+ */
+export function useBlurOnKeyboardHide(textarea: { current: HTMLTextAreaElement | null }): void {
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv || !(window.matchMedia?.("(pointer: coarse)")?.matches ?? false)) return;
+    let last = { w: vv.width, h: vv.height };
+    const onResize = () => {
+      const now = { w: vv.width, h: vv.height };
+      const el = textarea.current;
+      if (keyboardWentDown(last, now) && el && document.activeElement === el) el.blur();
+      last = now;
+    };
+    vv.addEventListener("resize", onResize);
+    return () => vv.removeEventListener("resize", onResize);
+  }, [textarea]);
 }
 
 /** The pointer type of an event, when the browser says (Safari's clicks are plain MouseEvents). */

@@ -93,10 +93,11 @@ import {
 import { CommandCard } from "./CommandCard.tsx";
 import { ComposerMirror } from "./ComposerMirror.tsx";
 import { FolderChip } from "./FolderChip.tsx";
-import { ApprovalModeChip } from "./ApprovalModeChip.tsx";
+import { ComposerChip } from "./ComposerChip.tsx";
+import { composerRowOpen } from "../lib/composer-chip.ts";
 import { openApprovalsSheet } from "../state/approvals.ts";
 import { Icon } from "./Icon.tsx";
-import { ModelSheet } from "./ModelSheet.tsx";
+import { ComposerSheet } from "./ComposerSheet.tsx";
 import { ProviderLogo } from "./ProviderLogo.tsx";
 import { ScheduleModal } from "./ScheduleModal.tsx";
 import { SendButton } from "./SendButton.tsx";
@@ -135,7 +136,7 @@ import {
 } from "../lib/pills.ts";
 import { drafts, type DraftAttachment } from "../lib/drafts.ts";
 import { agentCatalogs, composerPillRequest, openModelProfile } from "../state/composer.ts";
-import { devicePillAtPoint, pillAtPoint, pointerTypeOf, usePromptSuggestion } from "./composer-extras.ts";
+import { devicePillAtPoint, pillAtPoint, pointerTypeOf, useBlurOnKeyboardHide, usePromptSuggestion } from "./composer-extras.ts";
 import { deviceHits, deviceMenuFacts, devicePill, type DeviceHit } from "../lib/devices.ts";
 import { pillDevice } from "../lib/pills.ts";
 import { pillMenu } from "../lib/context-menus.ts";
@@ -220,6 +221,10 @@ export function Composer() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [scheduleOpen, setScheduleOpen] = useState(false);
   const [modelSheetOpen, setModelSheetOpen] = useState(false);
+  // Focus in the composer box. Leaving it folds the row a beat later, so a tap
+  // that blurs the textarea still lands on the control it was aimed at.
+  const [focused, setFocused] = useState(false);
+  const blurTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [attachments, setAttachments] = useState<PendingAttachment[]>(restored.current.attachments);
   const [sending, setSending] = useState(false);
   // Who the message goes to: per-`@alias` (or `@alias #2`) picks, or one pick from the model chip.
@@ -264,6 +269,13 @@ export function Composer() {
   const multiAddAt = useRef<number | null>(null);
   const lastPointerType = useRef<string | undefined>(undefined);
   const suggestion = usePromptSuggestion(activeSession.value?.id);
+  useBlurOnKeyboardHide(textareaRef);
+  useEffect(
+    () => () => {
+      if (blurTimer.current) clearTimeout(blurTimer.current);
+    },
+    [],
+  );
   // A draft or staged attachment keeps an empty session when the user leaves it.
   const hasContent = draft.trim().length > 0 || attachments.length > 0;
   const composerSessionId = activeSession.value?.id;
@@ -490,6 +502,13 @@ export function Composer() {
     ? clampReasoning(targetModel, target?.reasoning)
     : undefined;
   const chipName = targetModel ? modelLabel(targetModel) : target?.agent;
+  // At rest (unfocused, nothing staged) the row folds to +, the mode glyph, the ring and send.
+  const rowOpen = composerRowOpen({
+    focused,
+    hasDraft: hasContent || pills.length > 0,
+    modelPicked: leadingMentions.length > 0 || Boolean(choice),
+    menuOpen: modelSheetOpen || menuOpen || scheduleOpen,
+  });
 
   /** Keeps the caret out of pills (`from`: where it was, so arrows go on past). */
   const syncCaret = (from?: number) => {
@@ -1308,7 +1327,23 @@ export function Composer() {
         </div>
       )}
 
-      <div class="composer-box">
+      <div
+        class="composer-box"
+        onFocusIn={() => {
+          if (blurTimer.current) clearTimeout(blurTimer.current);
+          blurTimer.current = null;
+          setFocused(true);
+        }}
+        onFocusOut={(e) => {
+          const box = e.currentTarget as HTMLElement;
+          if (e.relatedTarget instanceof Node && box.contains(e.relatedTarget)) return;
+          if (blurTimer.current) clearTimeout(blurTimer.current);
+          blurTimer.current = setTimeout(() => {
+            blurTimer.current = null;
+            if (!box.contains(document.activeElement)) setFocused(false);
+          }, 250);
+        }}
+      >
         {pickerOpen && active && (
           <div class="popover composer-picker" role="listbox" aria-label={pickerTitle}>
             <div class="picker-header">
@@ -1470,7 +1505,7 @@ export function Composer() {
           />
         </div>
 
-        <div class="composer-toolbar">
+        <div class={rowOpen ? "composer-toolbar" : "composer-toolbar composer-toolbar-rest"}>
           <div class="composer-plus-wrap" ref={plusRef}>
             <button
               type="button"
@@ -1512,28 +1547,18 @@ export function Composer() {
             )}
           </div>
 
-          {chipName && usableModels(allModels).length > 0 && (
-            <button
-              type="button"
-              class={leadingMentions.length > 0 || choice ? "model-chip model-chip-set" : "model-chip"}
-              onClick={() => setModelSheetOpen(true)}
-              aria-label={`Model: ${chipName}. Change`}
-            >
-              {targetModel && <ProviderLogo provider={targetModel.provider} size="xs" />}
-              <span class="model-chip-name">{chipName}</span>
-              {targetReasoning && targetReasoning !== "none" && (
-                <span class={`model-chip-effort effort-text-${targetReasoning}`}>
-                  {reasoningLabel(targetReasoning)}
-                </span>
-              )}
-              <Icon name="caret-down" class="icon-xs" />
-            </button>
-          )}
-
-          <ApprovalModeChip />
+          <ComposerChip
+            model={targetModel}
+            name={chipName && usableModels(allModels).length > 0 ? chipName : null}
+            reasoning={targetReasoning}
+            picked={leadingMentions.length > 0 || Boolean(choice)}
+            onOpen={() => setModelSheetOpen(true)}
+          />
 
           {isOwner.value && activeSession.value && (
-            <FolderChip session={activeSession.value} onUnset={() => void unsetSessionFolder(activeSession.value!.id)} />
+            <span class="composer-folder">
+              <FolderChip session={activeSession.value} onUnset={() => void unsetSessionFolder(activeSession.value!.id)} />
+            </span>
           )}
 
           <div class="composer-actions">
@@ -1569,11 +1594,13 @@ export function Composer() {
       />
 
       {modelSheetOpen && (
-        <ModelSheet
+        <ComposerSheet
           current={targetModel}
+          name={chipName ?? null}
           currentReasoning={targetReasoning}
           pilled={pills.map((p) => p.handle)}
           onPick={pickModel}
+          onUnsetFolder={() => void unsetSessionFolder(activeSession.value!.id)}
           onClose={() => setModelSheetOpen(false)}
         />
       )}

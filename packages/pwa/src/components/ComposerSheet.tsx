@@ -1,0 +1,173 @@
+import { useEffect, useState } from "preact/hooks";
+import { clampReasoning, formatContextWindow, reasoningLabel, reasoningLevels, type ReasoningLevel } from "../lib/composer.ts";
+import { modelFamily } from "../lib/composer-chip.ts";
+import { folderChip } from "../lib/format.ts";
+import type { ModelInfo } from "../lib/protocol.ts";
+import { approvalsInfo, approvalsLoading, loadApprovals, openApprovalsSheet, showApprovalChip } from "../state/approvals.ts";
+import { activeSession, isOwner } from "../state/store.ts";
+import { modelLabel } from "@teacode/protocol/mentions";
+import { SessionApprovals } from "./ApprovalsSheet.tsx";
+import { Icon } from "./Icon.tsx";
+import { ModelSheet } from "./ModelSheet.tsx";
+import { ProviderLogo } from "./ProviderLogo.tsx";
+import { useEscape } from "./useDismiss.ts";
+
+interface ComposerSheetProps {
+  current: ModelInfo | null;
+  /** Shown when no model row matches (an agent named only by alias). */
+  name: string | null;
+  currentReasoning?: ReasoningLevel;
+  pilled?: readonly string[];
+  /** As ModelSheet's. */
+  onPick: (model: ModelInfo, reasoning: ReasoningLevel | undefined, close: boolean, multi?: boolean) => void;
+  onUnsetFolder: () => void;
+  onClose: () => void;
+}
+
+/**
+ * The composer chip's sheet, titled by the model's family ("Claude"): the
+ * model (its list one level down), reasoning, this session's approval mode
+ * and the working folder, in one place.
+ */
+export function ComposerSheet(props: ComposerSheetProps) {
+  const [page, setPage] = useState<"home" | "models">("home");
+  const [moved, setMoved] = useState(false);
+  const owner = showApprovalChip.value;
+  useEffect(() => {
+    if (owner) void loadApprovals();
+  }, [owner]);
+
+  if (page === "models") {
+    return (
+      <ModelSheet
+        current={props.current}
+        currentReasoning={props.currentReasoning}
+        pilled={props.pilled}
+        onPick={props.onPick}
+        onClose={props.onClose}
+        onBack={() => {
+          setMoved(true);
+          setPage("home");
+        }}
+      />
+    );
+  }
+  return <ComposerSheetHome {...props} still={moved} owner={owner} onModels={() => setPage("models")} />;
+}
+
+function ComposerSheetHome({
+  current,
+  name,
+  currentReasoning,
+  onPick,
+  onUnsetFolder,
+  onClose,
+  still,
+  owner,
+  onModels,
+}: ComposerSheetProps & { still: boolean; owner: boolean; onModels: () => void }) {
+  useEscape(true, onClose);
+  const levels = current ? reasoningLevels(current) : [];
+  const effort = current ? clampReasoning(current, currentReasoning) : undefined;
+  const title = current ? modelFamily(current) : "Model";
+  const session = activeSession.value;
+  const folder = isOwner.value && session ? folderChip(session) : null;
+  const toApprovals = () => {
+    onClose();
+    openApprovalsSheet();
+  };
+
+  return (
+    <div class={still ? "modal-backdrop sheet-page" : "modal-backdrop"} onClick={onClose}>
+      <div class="modal-sheet mesh-sheet composer-sheet" role="dialog" aria-label={`${title} settings`} onClick={(e) => e.stopPropagation()}>
+        <div class="modal-header">
+          <h2 class="modal-title composer-sheet-title">
+            {current && <ProviderLogo provider={current.provider} size="sm" />}
+            {title}
+          </h2>
+          <button type="button" class="icon-btn" onClick={onClose} aria-label="Close">
+            <Icon name="x" />
+          </button>
+        </div>
+
+        <div class="mesh-sheet-body">
+          <section class="mesh-section" aria-label="Model">
+            <button type="button" class="composer-sheet-row" onClick={onModels} aria-label={`Model: ${current ? modelLabel(current) : (name ?? "none")}. Change`}>
+              <span class="composer-sheet-row-copy">
+                <span class="composer-sheet-row-title">{current ? modelLabel(current) : (name ?? "Choose a model")}</span>
+                {current && (
+                  <span class="composer-sheet-row-sub">
+                    {current.contextWindow > 0 ? `${formatContextWindow(current.contextWindow)} ctx · ${current.id}` : `@${current.agentAlias}`}
+                  </span>
+                )}
+              </span>
+              <span class="composer-sheet-row-action">
+                Change
+                <Icon name="caret-right" class="icon-xs" />
+              </span>
+            </button>
+
+            {current && levels.length > 1 && (
+              <div class="effort-row composer-sheet-effort" role="radiogroup" aria-label="Reasoning effort">
+                <span class="effort-label">Reasoning</span>
+                <div class="effort-options">
+                  {levels.map((lvl) => {
+                    const on = lvl === effort;
+                    return (
+                      <button
+                        key={lvl}
+                        type="button"
+                        role="radio"
+                        aria-checked={on}
+                        class={on ? `effort-chip effort-chip-${lvl} effort-chip-active` : `effort-chip effort-chip-${lvl}`}
+                        onClick={() => onPick(current, lvl, false)}
+                      >
+                        {reasoningLabel(lvl)}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </section>
+
+          {owner && (
+            <section class="mesh-section" aria-label="Approvals">
+              <div class="composer-sheet-label">
+                <h3 class="mesh-section-label">Approvals</h3>
+                <button type="button" class="approvals-link" onClick={toApprovals}>
+                  All settings
+                </button>
+              </div>
+              {approvalsInfo.value || !session ? (
+                <SessionApprovals info={approvalsInfo.value} onChangeReviewer={toApprovals} />
+              ) : (
+                <p class="mesh-empty">{approvalsLoading.value ? "Loading…" : "Approval settings aren't available."}</p>
+              )}
+            </section>
+          )}
+
+          {folder && (
+            <section class="mesh-section" aria-label="Working folder">
+              <h3 class="mesh-section-label">Working folder</h3>
+              <div class={`composer-sheet-folder folder-chip-${folder.kind}`}>
+                <Icon name="folder" class="icon-sm" />
+                <span class="composer-sheet-row-copy">
+                  <span class="composer-sheet-row-title">{folder.label}</span>
+                  <span class="composer-sheet-row-sub">
+                    {folder.kind === "pending" ? folder.title : folder.kind === "home" ? "Your home folder" : folder.title}
+                  </span>
+                </span>
+                {folder.clearable && (
+                  <button type="button" class="approvals-link" onClick={onUnsetFolder}>
+                    Use home
+                  </button>
+                )}
+              </div>
+            </section>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

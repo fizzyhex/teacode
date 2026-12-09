@@ -1,12 +1,14 @@
 import { useRef, useState } from "preact/hooks";
-import type { ApprovalAgentInfo, ApprovalMode, ClassifierCutoff, ModelInfo, ReviewerConfig } from "../lib/protocol.ts";
+import type { ApprovalAgentInfo, ApprovalMode, ApprovalsInfo, ClassifierCutoff, ModelInfo, ReviewerConfig } from "../lib/protocol.ts";
 import { APPROVAL_MODES, approvalModeIcon, approvalModeLabel, cutoffModelLabel, isClaudeModel, reviewerChoice, reviewerFromChoice } from "../lib/approvals.ts";
 import {
+  activeApprovalMode,
   approvalsInfo,
   approvalsLoading,
   approvalsSheetOpen,
   closeApprovalsSheet,
   configureApprovals,
+  defaultApprovalMode,
   makeSessionModeDefault,
   setApprovalMode,
 } from "../state/approvals.ts";
@@ -166,6 +168,70 @@ function AgentRow({ agent, mode, reviewer, rules }: { agent: ApprovalAgentInfo; 
 }
 
 /**
+ * This session's three modes, its reviewer and "Make default": the top of the
+ * approvals sheet, and the approvals part of the composer's settings sheet.
+ * Before a session exists the modes set the default instead.
+ */
+export function SessionApprovals({ info, onChangeReviewer }: { info: ApprovalsInfo | null; onChangeReviewer: () => void }) {
+  const session = info?.session;
+  const sessionId = activeSession.value?.id;
+  const current = session?.effectiveMode ?? (sessionId ? activeApprovalMode.value : defaultApprovalMode.value);
+  const pick = (mode: ApprovalMode) => void (sessionId ? setApprovalMode(mode, { sessionId }) : setApprovalMode(mode));
+  return (
+    <section class="mesh-section" aria-label="This session">
+      <div class="approvals-modes" role="radiogroup" aria-label={sessionId ? "Approval mode for this session" : "Default approval mode"}>
+        {APPROVAL_MODES.map((m) => {
+          const on = current === m.mode;
+          return (
+            <button
+              key={m.mode}
+              type="button"
+              role="radio"
+              aria-checked={on}
+              class={on ? "approvals-mode approvals-mode-on" : "approvals-mode"}
+              onClick={() => pick(m.mode)}
+            >
+              <Icon name={approvalModeIcon(m.mode)} class={`icon-sm approval-chip-${m.mode}`} />
+              <span class="approvals-mode-copy">
+                <span class="approvals-mode-label">{m.label}</span>
+                <span class="approvals-mode-blurb">{m.mode === "auto" && on && session ? `Reviewer: ${session.reviewerLabel}` : m.blurb}</span>
+              </span>
+              {on && <Icon name="check" class="icon-sm approvals-mode-check" />}
+            </button>
+          );
+        })}
+      </div>
+      {session && info && (
+        <div class="approvals-foot">
+          <div class="approvals-foot-row">
+            <span class="approvals-foot-key">
+              Reviewer: <span class="approvals-foot-value">{session.reviewerLabel}</span>
+            </span>
+            <button type="button" class="approvals-link" onClick={onChangeReviewer}>
+              Change
+            </button>
+          </div>
+          {session.reviewerNote && (
+            <div class="approvals-note" title={session.classifierCutoff?.ended ? session.classifierCutoff.note : undefined}>
+              {session.reviewerNote}
+            </div>
+          )}
+          <CutoffTag cutoff={session.classifierCutoff} />
+          <div class="approvals-foot-row">
+            <span class="approvals-foot-key">{session.mode ? "Applies to this session" : `Following the default (${approvalModeLabel(info.config.mode)})`}</span>
+            {session.mode && (
+              <button type="button" class="approvals-link" onClick={() => void makeSessionModeDefault(session.mode!)}>
+                Make default
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
+/**
  * `/approvals` and the composer's mode chip: this session's mode (a session
  * override), then the owner's approval settings (the PWA's Settings ->
  * Approvals): the default mode, who reviews per agent, the rules and the
@@ -182,7 +248,6 @@ export function ApprovalsSheet() {
   const session = info?.session;
   const sessionId = activeSession.value?.id;
   const config = info?.config;
-  const current = session?.effectiveMode;
 
   const addEntry = () => {
     const v = newEntry.trim();
@@ -207,54 +272,10 @@ export function ApprovalsSheet() {
           ) : (
             <>
               {session && sessionId && (
-                <section class="mesh-section" aria-label="This session">
-                  <div class="approvals-modes" role="radiogroup" aria-label="Approval mode for this session">
-                    {APPROVAL_MODES.map((m) => {
-                      const on = current === m.mode;
-                      return (
-                        <button
-                          key={m.mode}
-                          type="button"
-                          role="radio"
-                          aria-checked={on}
-                          class={on ? "approvals-mode approvals-mode-on" : "approvals-mode"}
-                          onClick={() => void setApprovalMode(m.mode, { sessionId })}
-                        >
-                          <Icon name={approvalModeIcon(m.mode)} class={`icon-sm approval-chip-${m.mode}`} />
-                          <span class="approvals-mode-copy">
-                            <span class="approvals-mode-label">{m.label}</span>
-                            <span class="approvals-mode-blurb">{m.mode === "auto" && on ? `Reviewer: ${session.reviewerLabel}` : m.blurb}</span>
-                          </span>
-                          {on && <Icon name="check" class="icon-sm approvals-mode-check" />}
-                        </button>
-                      );
-                    })}
-                  </div>
-                  <div class="approvals-foot">
-                    <div class="approvals-foot-row">
-                      <span class="approvals-foot-key">
-                        Reviewer: <span class="approvals-foot-value">{session.reviewerLabel}</span>
-                      </span>
-                      <button type="button" class="approvals-link" onClick={() => settingsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })}>
-                        Change
-                      </button>
-                    </div>
-                    {session.reviewerNote && (
-                      <div class="approvals-note" title={session.classifierCutoff?.ended ? session.classifierCutoff.note : undefined}>
-                        {session.reviewerNote}
-                      </div>
-                    )}
-                    <CutoffTag cutoff={session.classifierCutoff} />
-                    <div class="approvals-foot-row">
-                      <span class="approvals-foot-key">{session.mode ? "Applies to this session" : `Following the default (${approvalModeLabel(config!.mode)})`}</span>
-                      {session.mode && (
-                        <button type="button" class="approvals-link" onClick={() => void makeSessionModeDefault(session.mode!)}>
-                          Make default
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </section>
+                <SessionApprovals
+                  info={info}
+                  onChangeReviewer={() => settingsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })}
+                />
               )}
 
               {config && (
