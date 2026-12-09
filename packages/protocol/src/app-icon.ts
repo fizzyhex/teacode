@@ -1,8 +1,17 @@
 // The app icon options (Devices -> This device -> App icon). No zod here: the PWA imports it.
 // Files: assets/icon/app (scripts/icon/build_icons.py); desktop mirror: crates/teacode-ui/src/app_icon.rs.
 
-/** The options, grouped by direction. */
+/** The options, grouped by direction; the default comes first. */
 export const APP_ICON_GROUPS = [
+  {
+    direction: "riso",
+    title: "Risograph",
+    variants: [
+      { id: "riso-green-orange", title: "Green + orange" },
+      { id: "riso-teal-pink", title: "Teal + pink" },
+      { id: "riso-blue-yellow", title: "Blue + yellow" },
+    ],
+  },
   {
     direction: "enamel",
     title: "Enamel pin",
@@ -19,15 +28,6 @@ export const APP_ICON_GROUPS = [
       { id: "glaze-shino", title: "Shino" },
       { id: "glaze-tenmoku", title: "Tenmoku" },
       { id: "glaze-oribe", title: "Oribe" },
-    ],
-  },
-  {
-    direction: "riso",
-    title: "Risograph",
-    variants: [
-      { id: "riso-teal-pink", title: "Teal + pink" },
-      { id: "riso-blue-yellow", title: "Blue + yellow" },
-      { id: "riso-green-orange", title: "Green + orange" },
     ],
   },
 ] as const;
@@ -54,7 +54,12 @@ export interface AppIcon {
   form: AppIconForm;
 }
 
-export const DEFAULT_APP_ICON: AppIcon = { variant: "enamel-black-nickel", form: "detailed" };
+/**
+ * What a device shows until someone picks an icon. Only a pick is saved (settings.json
+ * has no `appIcon` until then), so changing this moves everyone who never chose and
+ * leaves every explicit choice alone. Was enamel-black-nickel until 2026-12.
+ */
+export const DEFAULT_APP_ICON: AppIcon = { variant: "riso-green-orange", form: "detailed" };
 
 /** Whether a variant comes in `form` (only the enamel pins have a shape). */
 export function appIconHasForm(variant: AppIconVariant, form: AppIconForm): boolean {

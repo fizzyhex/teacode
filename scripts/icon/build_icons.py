@@ -9,13 +9,15 @@ enamel pins also come as "shape": the free-standing pin on transparency.
 
 Writes assets/icon/app/<id>.ico and <id>-{32,128,256,512}.png for every option,
 where <id> is <direction>-<variant>, plus -simple or -shape for those forms.
-The default (enamel black nickel, detailed) is also written as the files the
-apps and README have always used:
+The default (riso green + orange, detailed) is also written as the files the
+apps have always used:
 
     teacode-icon.png         1024px tile
     teacode-icon-<n>.png     16..512px
     teacode.ico              Windows icon, 16..256px (embedded in teacode-ui.exe)
-    teacode-mark.png         1024px, the pin alone on transparency
+    teacode-mark.png         1024px, the free-standing mark on transparency: the
+                             style's render_mark() if it has one (riso: the cup
+                             and saucer before the setting sun), else its shape
 
 The renders use a little random grain, so they are committed rather than
 rebuilt on every build. Needs Pillow and numpy.
@@ -39,7 +41,7 @@ OUT = os.path.join(ROOT, "assets", "icon")
 APP = os.path.join(OUT, "app")
 
 DIRECTIONS = {"riso": style_riso, "glaze": style_glaze, "enamel": style_enamel}
-DEFAULT = "enamel-black-nickel"
+DEFAULT = "riso-green-orange"
 
 # The cup group's scale about the tile centre, for the 1024 master and for the
 # separate master behind 64px and under. Both keep the art inside the squircle's
@@ -106,8 +108,11 @@ def main():
                 for px in DEFAULT_SIZES:
                     save_png(sized(master, small, px), os.path.join(OUT, "teacode-icon-%d.png" % px))
                 save_ico(master, small, os.path.join(OUT, "teacode.ico"), [16, 24, 32, 48, 64, 128, 256])
-            if base == DEFAULT and form == "shape":
+            if base == DEFAULT and form == "shape" and not hasattr(mod, "render_mark"):
                 save_png(master, os.path.join(OUT, "teacode-mark.png"))
+        if base == DEFAULT and hasattr(mod, "render_mark"):
+            icon_lib.set_xf(SCALE_MASTER)
+            save_png(mod.render_mark(v), os.path.join(OUT, "teacode-mark.png"))
         print(base, "%.1fs" % (time.time() - t), flush=True)
     print("wrote", OUT)
 

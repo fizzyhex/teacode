@@ -611,14 +611,14 @@ describe("PWA install handoff and dynamic manifest", () => {
     expect(dynRes.headers.get("content-type")).toContain("application/manifest+json");
     const dynManifest = (await dynRes.json()) as { start_url: string; id: string };
     // The start URL also names the icon the app is installed with; the identity stays "/".
-    expect(dynManifest.start_url).toBe(`/?handoff=${handoffToken}&icon=enamel-black-nickel`);
+    expect(dynManifest.start_url).toBe(`/?handoff=${handoffToken}&icon=riso-green-orange`);
     expect(dynManifest.id).toBe("/");
 
     // Unknown/untrusted handoff param is ignored (never reflected into manifest).
     const bogusRes = await fetch(`${base}/manifest.webmanifest?handoff=not-a-real-token-at-all`);
     expect(bogusRes.status).toBe(200);
     const bogusManifest = (await bogusRes.json()) as { start_url: string; id: string };
-    expect(bogusManifest.start_url).toBe("/?icon=enamel-black-nickel");
+    expect(bogusManifest.start_url).toBe("/?icon=riso-green-orange");
     expect(bogusManifest.id).toBe("/");
 
     // Installed PWA redeems the handoff token before auth.hello and inherits the same deviceId.
@@ -664,7 +664,7 @@ describe("PWA install handoff and dynamic manifest", () => {
     // Manifest no longer reflects revoked device's handoff token.
     const res = await fetch(`${base}/manifest.webmanifest?handoff=${encodeURIComponent(handoffToken)}`);
     const manifest = (await res.json()) as { start_url: string };
-    expect(manifest.start_url).toBe("/?icon=enamel-black-nickel");
+    expect(manifest.start_url).toBe("/?icon=riso-green-orange");
 
     // Redemption is refused.
     const raw = await TestClient.open(url);
@@ -840,10 +840,10 @@ describe("app icon", () => {
     );
   }
 
-  test("is saved per device and defaults to the enamel pin", async () => {
+  test("is saved per device and defaults to the riso green + orange", async () => {
     const owner = await TestClient.connect(url, server.access.getOwnerToken());
     const before = (await owner.call("settings.get")) as { appIcon: unknown };
-    expect(before.appIcon).toEqual({ variant: "enamel-black-nickel", form: "detailed" });
+    expect(before.appIcon).toEqual({ variant: "riso-green-orange", form: "detailed" });
 
     const saved = (await owner.call("settings.set", { appIcon: { variant: "glaze-shino", form: "simple" } })) as {
       appIcon: unknown;
@@ -887,6 +887,19 @@ describe("app icon", () => {
     ]);
     // A free-standing shape can't be cropped to a launcher's mask.
     expect(manifest.icons.every((i) => i.purpose === "any")).toBe(true);
+    owner.close();
+  });
+
+  test("an explicit pick of the old default (enamel black nickel) is kept, not moved to the new default", async () => {
+    await withIcons();
+    const owner = await TestClient.connect(url, server.access.getOwnerToken());
+    await owner.call("settings.set", { appIcon: { variant: "enamel-black-nickel", form: "detailed" } });
+    expect(((await owner.call("settings.get")) as { appIcon: unknown }).appIcon).toEqual({
+      variant: "enamel-black-nickel",
+      form: "detailed",
+    });
+    // No longer the default, so the page points at the option's own files.
+    expect(await (await fetch(`${base}/`)).text()).toContain('rel="icon" href="/icons/app/enamel-black-nickel-32.png"');
     owner.close();
   });
 
