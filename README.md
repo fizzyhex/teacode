@@ -123,3 +123,7 @@ bun test
 # Type-check TypeScript packages
 bun run typecheck
 ```
+
+## Licence
+
+teacode is released under the [MIT licence](LICENSE), Copyright (c) 2026 fizzyhex. It includes third-party code under its own licences (all OSI-approved): see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
