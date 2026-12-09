@@ -33,15 +33,17 @@ afterEach(async () => {
 });
 
 describe("the formula", () => {
-  test("output limit: the server's, else 32k, never above half the window", () => {
-    expect(localOutputLimit(8_192)).toBe(4_096);
-    expect(localOutputLimit(32_768)).toBe(16_384);
-    expect(localOutputLimit(131_072)).toBe(32_000);
-    expect(localOutputLimit(131_072, 8_000)).toBe(8_000);
-    expect(localOutputLimit(8_192, 8_184)).toBe(4_096);
+  test("output limit (OpenCode's): the server's, else 32k, at most 256k, whatever the window", () => {
+    expect(localOutputLimit()).toBe(32_000);
+    expect(localOutputLimit(0)).toBe(32_000);
+    expect(localOutputLimit(8_000)).toBe(8_000);
+    // A server that advertises the whole 8k window keeps it: the prompt's room trims it per request.
+    expect(localOutputLimit(8_184)).toBe(8_184);
+    expect(localOutputLimit(1_000_000)).toBe(256_000);
     // Ollama keeps its own budget.
     expect(outputLimitFor("ollama", 8_192)).toBe(maxTokensFor(8_192));
-    expect(outputLimitFor("llamacpp", 8_192)).toBe(4_096);
+    expect(outputLimitFor("llamacpp", 8_192)).toBe(32_000);
+    expect(outputLimitFor("custom", 8_192, 8_184)).toBe(8_184);
   });
 
   test("floor: 1,024, a quarter of a tiny window", () => {
@@ -194,7 +196,7 @@ describe("requests to /v1 servers", () => {
   test("8k window: a 5k prompt still gets ~2.9k reply tokens where pi-ai's margin refuses it", async () => {
     const { model, pi, bodies, ask } = await connect(llamaServer(8_192));
     expect(model.contextWindow).toBe(8_192);
-    expect(model.maxOutputTokens).toBe(4_096);
+    expect(model.maxOutputTokens).toBe(32_000);
     const messages = measuredChat(model, 5_000, 600);
     const chunks = await ask(messages);
     expect(errorOf(chunks)).toBeUndefined();
@@ -217,10 +219,11 @@ describe("requests to /v1 servers", () => {
     expect(localReplyBudget(piModel, context)).toMatchObject({ maxTokens: 2_912, promptTokens: 5_172 });
   });
 
-  test("8k window, fresh chat: the reply is capped at half the window", async () => {
+  test("8k window, fresh chat: no half-window cap, the 32k fallback is fitted to the room", async () => {
     const { bodies, ask } = await connect(llamaServer(8_192));
     await ask([{ role: "user", content: "hi" }]);
-    expect(bodies[0]!.max_tokens).toBe(4_096);
+    // 8,110 − ceil(1.15 × (system "s" + "hi")): the room, not 4,096.
+    expect(bodies[0]!.max_tokens).toBe(8_110 - Math.ceil(1.15 * (Math.ceil(1 / 3.5) + Math.ceil(2 / 3.5))));
   });
 
   test("32k and 128k windows", async () => {
@@ -330,9 +333,17 @@ describe("requests to /v1 servers", () => {
     await strata.ask([{ role: "user", content: "hi" }]);
     expect(strata.bodies[0]!.max_tokens).toBe(3_000);
 
-    // Strata's default output cap is the whole room (ctx − 8): half the window still caps it.
-    const open = await connect({ row: { id: "qwen4", limit: { context: 8_192, output: 8_184 }, meta: { n_ctx: 8_192 } } });
-    expect(open.model.maxOutputTokens).toBe(4_096);
+    // Strata's default output cap is the whole room (ctx − 8): the advertised limit wins, and each
+    // request is trimmed to what its prompt leaves.
+    const open = await connect({ row: { id: "qwen4", limit: { context: 8_192, output: 8_192 }, meta: { n_ctx: 8_192 } } });
+    expect(open.model.maxOutputTokens).toBe(8_192);
+    await open.ask([{ role: "user", content: "hi" }]);
+    expect(open.bodies[0]!.max_tokens).toBe(8_110 - Math.ceil(1.15 * (Math.ceil(1 / 3.5) + Math.ceil(2 / 3.5))));
+    await open.ask(measuredChat(open.model, 5_000, 600));
+    expect(open.bodies[1]!.max_tokens).toBe(2_912);
+    // The same endpoint through llama-swap's meta.llamaswap.max_output_tokens.
+    const swap = await connect({ row: { id: "qwen4", meta: { n_ctx: 8_192, llamaswap: { max_output_tokens: 8_192 } } } });
+    expect(swap.model.maxOutputTokens).toBe(8_192);
 
     // meta.n_ctx alone (no limit) is the window it runs with, not the trained one.
     const meta = await connect({ row: { id: "qwen4", meta: { n_ctx: 8_192, n_ctx_train: 262_144 } } });

@@ -160,12 +160,15 @@ describe("the reply budget in an image-heavy chat", () => {
     return chunks;
   }
 
-  test("with the server's usage carried, 20 images still leave the model its full budget", async () => {
+  test("with the server's usage carried, 20 images still leave the model most of the window", async () => {
     const { registry, model, bodies } = await strata();
     const chunks = await streamOnce(registry, model, await imageChat(20, `strata/${model.id}`));
     expect(chunks.some((c) => c.type === "error")).toBe(false);
     expect(bodies.length).toBe(1);
-    expect(bodies[0]!.max_tokens).toBe(model.maxOutputTokens);
+    // The 32k fallback limit, trimmed to the room the measured prompt leaves (not the 4,036 or 1 of the bug).
+    expect(model.maxOutputTokens).toBe(32_000);
+    expect(bodies[0]!.max_tokens).toBeGreaterThan(16_000);
+    expect(bodies[0]!.max_tokens).toBeLessThanOrEqual(model.maxOutputTokens!);
   });
 
   test("measured by another model, the estimate falls back to characters and images; a tiny budget is refused as too long", async () => {
