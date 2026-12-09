@@ -16,6 +16,7 @@ import type { SessionLogEntry, SessionStore } from "../storage/session-store.ts"
 import { localPort, ProtectedProcesses } from "../tools/protected-processes.ts";
 import type { ShellGateRequest, ShellGateVerdict, ShellManager } from "../tools/shell.ts";
 import { compareVersions } from "../providers/platform.ts";
+import { classifierCutoffInfo, supersededNote, supersedeReviewer, usesNonClaudeClassifier } from "./classifier-cutoff.ts";
 import { claudeVersionBlock } from "./claude-launch.ts";
 import { loadClaudeRules } from "./claude-rules.ts";
 import {
@@ -69,6 +70,8 @@ export interface ApprovalsDeps {
   judge?: (model: ModelInfo | null, systemPrompt: string, userMessage: string, signal: AbortSignal) => Promise<string>;
   /** Replaces `claude auto-mode config` (tests). */
   claudeRules?: () => Promise<unknown>;
+  /** The clock, in ms (tests): the classifier cutoff is compared with it. */
+  now?: () => number;
   reviewer?: Reviewer;
 }
 
@@ -241,9 +244,19 @@ export class Approvals implements ApprovalPolicy {
     return resolveMode(this.config, approvalAgentId(model), sessionOverride);
   }
 
+  private now(): number {
+    return (this.deps.now ?? Date.now)();
+  }
+
+  /**
+   * The reviewer that applies now: the saved choice (session, agent, default),
+   * except that after Claude Code's classifier cutoff a non-Claude classifier
+   * model is run by teacode's reviewer with Claude Code's rules. Resolved per
+   * call: the saved settings are never changed.
+   */
   private async reviewerFor(sessionId: string, agentId: string): Promise<ReviewerConfig> {
     const o = await this.overrides(sessionId);
-    return resolveReviewer(this.config, agentId, o.reviewer);
+    return supersedeReviewer(agentId, resolveReviewer(this.config, agentId, o.reviewer), this.now()).reviewer;
   }
 
   /** The session's mode for its current agent (for events and the chip). */
@@ -305,13 +318,16 @@ export class Approvals implements ApprovalPolicy {
     const installed = this.installed("claude-code");
     if (!installed?.version || !installed.binaryPath) return null;
     // What the defaults ask (when Claude's default mode is Auto review), and what a session asked.
-    const byDefault = resolveMode(this.config, "claude-code") === "auto" ? this.versionBlock("claude-code", resolveReviewer(this.config, "claude-code")) : null;
+    const byDefault = resolveMode(this.config, "claude-code") === "auto"
+        ? this.versionBlock("claude-code", supersedeReviewer("claude-code", resolveReviewer(this.config, "claude-code"), this.now()).reviewer)
+        : null;
     const bySession = this.claudeBlockSeen ? claudeVersionBlock(installed.version, this.claudeBlockSeen.wantsModel) : null;
     const need = [byDefault, bySession].filter((b) => b !== null).sort((a, b) => compareVersions(b!.min, a!.min))[0] ?? null;
     return need ? { binaryPath: installed.binaryPath, version: installed.version, ...need } : null;
   }
 
   async info(sessionId?: string): Promise<ApprovalsInfo> {
+    const session = sessionId ? await this.sessionInfo(sessionId) : undefined;
     const agents: ApprovalAgentInfo[] = [{ id: TEACODE_AGENT_ID, label: "teacode (built-in loop)" }];
     for (const p of this.deps.registry.providers?.list?.() ?? []) {
       if (p.protocol === "agy-acp") continue;
@@ -324,21 +340,31 @@ export class Approvals implements ApprovalPolicy {
         ...(OWN_REVIEWERS[p.id] ? { ownReviewer: OWN_REVIEWERS[p.id] } : {}),
         ...(OWN_REVIEWER_MODEL_NOTES[p.id] ? { modelNote: OWN_REVIEWER_MODEL_NOTES[p.id] } : {}),
       });
-      const block = this.versionBlock(p.id, resolveReviewer(this.config, p.id));
-      if (block) agents[agents.length - 1]!.note = `${block.reason} Until then teacode's reviewer stands in.`;
+      const saved = resolveReviewer(this.config, p.id);
+      const { reviewer, superseded } = supersedeReviewer(p.id, saved, this.now());
+      const row = agents[agents.length - 1]!;
+      const block = this.versionBlock(p.id, reviewer);
+      if (block) row.note = `${block.reason} Until then teacode's reviewer stands in.`;
+      if (p.id === "claude-code") {
+        row.classifierCutoff = classifierCutoffInfo(usesNonClaudeClassifier(p.id, saved), this.now());
+        // The user is told once: a Claude Code session carries the note itself, so its agent row stays quiet.
+        const sessionSaysSo = session?.agentId === p.id && session.classifierCutoff?.ended && session.classifierCutoff.inUse;
+        if (superseded && !sessionSaysSo) row.note = supersededNote(this.modelName(saved.model));
+      }
     }
     return {
       enabled: this.config.mode !== "unrestricted",
       config: this.getConfig(),
       agents,
-      ...(sessionId ? { session: await this.sessionInfo(sessionId) } : {}),
+      ...(session ? { session } : {}),
     };
   }
 
   async sessionInfo(sessionId: string): Promise<SessionApprovals> {
     const agentId = await this.sessionAgentId(sessionId);
     const o = await this.overrides(sessionId);
-    const reviewer = resolveReviewer(this.config, agentId, o.reviewer);
+    const saved = resolveReviewer(this.config, agentId, o.reviewer);
+    const { reviewer, superseded } = supersedeReviewer(agentId, saved, this.now());
     const ownDown = this.ownUnavailable.get(ownKey(sessionId, agentId)) ?? this.versionBlock(agentId, reviewer)?.reason;
     const engine = ownDown ? "teacode" : reviewerEngine(agentId, reviewer);
     const model = reviewer.model ? this.deps.registry.findModel(reviewer.model.provider, reviewer.model.id) : undefined;
@@ -355,6 +381,7 @@ export class Approvals implements ApprovalPolicy {
       const judge = model ?? (sessionModel && !isNativeAgentTransport(sessionModel.transport) ? sessionModel : undefined);
       label = `teacode reviewer${judge ? ` · ${name(judge)}` : ""}${reviewer.rules === "claude-code" ? " · Claude Code rules" : ""}`;
       if (!judge) note = "Pick a reviewer model: this agent's own model can't judge for teacode.";
+      if (superseded) note = supersededNote(name(model));
       if (ownDown) note = `${OWN_REVIEWERS[agentId] ?? agentId} unavailable: ${ownDown}`;
     }
     return {
@@ -365,7 +392,13 @@ export class Approvals implements ApprovalPolicy {
       effectiveMode: resolveMode(this.config, agentId, o.mode),
       reviewerLabel: label,
       ...(note ? { reviewerNote: note } : {}),
+      ...(agentId === "claude-code" ? { classifierCutoff: classifierCutoffInfo(usesNonClaudeClassifier(agentId, saved), this.now()) } : {}),
     };
+  }
+
+  private modelName(ref: { provider: string; id: string } | undefined): string | undefined {
+    const m = ref ? this.deps.registry.findModel(ref.provider, ref.id) : undefined;
+    return m ? m.nickname || m.displayName : ref?.id;
   }
 
   // --- context ----------------------------------------------------------------

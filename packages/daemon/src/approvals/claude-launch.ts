@@ -5,6 +5,7 @@ import type { ModelInfo } from "@teacode/protocol";
 import { writePrivateFileAtomic } from "../auth/tokens.ts";
 import type { VendorApprovalPlan, VendorModelGateway } from "../models/native/permissions.ts";
 import { compareVersions } from "../providers/platform.ts";
+import { classifierCutoffLongLabel } from "./cutoff-date.ts";
 
 /** How a Claude Code process starts for an approval plan. */
 export interface ClaudeApprovalLaunch {
@@ -26,8 +27,8 @@ export interface ClaudeApprovalLaunch {
  * The Claude Code versions the auto-mode route needs (code.claude.com/docs/en/permission-modes).
  * teacode runs Claude headless (`-p`, stream-json): from 2.1.278 such a session
  * has the server check its actions; older ones make their own classifier
- * requests, which Claude says end by January 15, 2027 (then every checked
- * action asks or is denied). `CLAUDE_CODE_AUTO_MODE_MODEL`, for a chosen
+ * requests, which Claude says end by the cutoff date (cutoff-date.ts; then
+ * every checked action asks or is denied). `CLAUDE_CODE_AUTO_MODE_MODEL`, for a chosen
  * classifier model (teacode's models reach it that way, through the gateway),
  * needs 2.1.302.
  */
@@ -40,7 +41,7 @@ export function claudeVersionBlock(version: string | undefined, wantsModel: bool
   if (compareVersions(version, CLAUDE_AUTO_MODE_MIN) < 0) {
     return {
       min: CLAUDE_AUTO_MODE_MIN,
-      reason: `Claude Code ${version} is older than ${CLAUDE_AUTO_MODE_MIN}, the first whose headless auto mode is checked by the server; older ones make their own classifier requests, which end by January 15, 2027. Update it (claude update).`,
+      reason: `Claude Code ${version} is older than ${CLAUDE_AUTO_MODE_MIN}, the first whose headless auto mode is checked by the server; older ones make their own classifier requests, which end by ${classifierCutoffLongLabel()}. Update it (claude update).`,
     };
   }
   if (wantsModel && compareVersions(version, CLAUDE_AUTO_MODE_MODEL_MIN) < 0) {
