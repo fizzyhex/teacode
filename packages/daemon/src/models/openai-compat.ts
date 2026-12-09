@@ -643,11 +643,11 @@ export async function listServerModels(
 /**
  * Output limit of a served model. Ollama: a quarter of its window, within
  * 1k..16k (its server ends the reply where the window does). Every `/v1`
- * server: what it advertises, else 32k, at most half the window; each request
+ * server: what it advertises, else 32k, at most 256k; each request
  * is then fitted to the room its prompt leaves (pi-provider.ts, reply-sizing.ts).
  */
 export function outputLimitFor(kind: OpenAICompatSource["kind"], contextWindow: number, advertised?: number): number {
-  return kind === "ollama" ? maxTokensFor(contextWindow) : localOutputLimit(contextWindow, advertised);
+  return kind === "ollama" ? maxTokensFor(contextWindow) : localOutputLimit(advertised);
 }
 
 /** Request quirks most OpenAI-compatible servers share. */

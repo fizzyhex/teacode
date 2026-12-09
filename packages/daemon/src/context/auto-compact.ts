@@ -20,6 +20,10 @@ import { maxTokensFor } from "../models/reply-sizing.ts";
  *   threshold = window − min(maxOutput, 20k, window/4) − min(13k, window/10)
  * i.e. leave room for one full reply plus a safety buffer. Never below half
  * the window, so small local models still get a useful run before compacting.
+ *
+ * Models on an OpenAI-compatible `/v1` server (vLLM, LM Studio, llama.cpp, an
+ * owner's endpoint such as Strata) use OpenCode's reserve rule instead
+ * (`openCodeThreshold`); Ollama keeps its 75% rule.
  */
 export interface AutoCompactRule {
   /** Matched against `provider/id` (remote rows included: `remote:<device>:<provider>/<id>`). */
@@ -35,7 +39,25 @@ export interface AutoCompactRule {
    * server truncates silently when it overflows.
    */
   reserveReply?: boolean;
+  /** Use OpenCode's reserve rule (`openCodeThreshold`) instead of a ratio: for models on a `/v1` server. */
+  openCodeReserve?: boolean;
   why: string;
+}
+
+const OPENCODE_WHY = "/v1 servers compact like OpenCode: the larger of 15% of the window and 16k (windows from 32k) stays free";
+
+/** OpenCode's reserve: 15% of the window, or 16k once the window is 32k or more, whichever is larger. */
+const RESERVE_SHARE = 0.15;
+const RESERVE_MIN = 16_000;
+const RESERVE_MIN_WINDOW = 2 * RESERVE_MIN;
+
+/**
+ * OpenCode's ceiling (anomalyco/opencode packages/core/src/session/compaction.ts):
+ *   window - max(floor(window * 0.15), window >= 32,000 ? 16,000 : 0)
+ * An 8k window compacts at 85%, a 32k one at 16.8k (the 16k reserve), 128k at 85%.
+ */
+export function openCodeThreshold(window: number): number {
+  return window - Math.max(Math.floor(window * RESERVE_SHARE), window >= RESERVE_MIN_WINDOW ? RESERVE_MIN : 0);
 }
 
 export const AUTO_COMPACT_RULES: readonly AutoCompactRule[] = [
@@ -53,11 +75,17 @@ export const AUTO_COMPACT_RULES: readonly AutoCompactRule[] = [
     why: "1M-token windows compact by 400k: recall and summary cost fall off past that",
   },
   {
-    // Local models: small windows, slow prefill, and the reply must still fit.
-    match: /(^|:)(ollama|vllm|lmstudio|llamacpp)\//i,
+    // Ollama: its server ends a reply where the window does, so the reply keeps a quarter.
+    match: /(^|:)ollama\//i,
     ratio: 0.75,
     reserveReply: true,
-    why: "local models keep a quarter of their small window for the reply",
+    why: "Ollama models keep a quarter of their small window for the reply",
+  },
+  {
+    // The built-in `/v1` servers; an owner's own endpoint is told apart by the registry (`openCodeReserve` option).
+    match: /(^|:)(vllm|lmstudio|llamacpp)\//i,
+    openCodeReserve: true,
+    why: OPENCODE_WHY,
   },
 ];
 
@@ -77,16 +105,19 @@ export function autoCompactPolicy(
   model: Pick<ModelInfo, "provider" | "id" | "contextWindow" | "maxOutputTokens">,
   /** The window the provider reported on its last call, which wins over the catalogue's. */
   reportedWindow?: number,
+  /** The model is served by a `/v1` endpoint teacode sizes replies for (an owner's endpoint has no telltale name). */
+  opts: { openCodeReserve?: boolean } = {},
 ): AutoCompactPolicy {
   const window = reportedWindow && reportedWindow > 0 ? reportedWindow : model.contextWindow > 0 ? model.contextWindow : 128_000;
   const key = `${model.provider}/${model.id}`;
-  const rule = AUTO_COMPACT_RULES.find((r) => r.match.test(key));
+  const rule = opts.openCodeReserve ? AUTO_COMPACT_RULES.find((r) => r.openCodeReserve) : AUTO_COMPACT_RULES.find((r) => r.match.test(key));
   let threshold: number;
-  if (rule?.ratio) {
+  if (rule?.openCodeReserve) {
+    threshold = openCodeThreshold(window);
+  } else if (rule?.ratio) {
     threshold = Math.floor(window * rule.ratio);
     if (rule.reserveReply && model.maxOutputTokens) {
-      // A quarter of the window at most: a `/v1` server's output limit is half the window,
-      // but each request's reply is fitted to the room left (reply-sizing.ts).
+      // Ollama's reply budget: a quarter of the window, within 1k..16k.
       const reply = Math.min(model.maxOutputTokens, maxTokensFor(window));
       threshold = Math.min(threshold, window - reply - Math.min(SAFETY_BUFFER, Math.floor(window / 10)));
       threshold = Math.max(threshold, Math.floor(window / 2));

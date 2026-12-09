@@ -8,9 +8,10 @@ import { join } from "node:path";
 import type { Server } from "bun";
 import { createModels, type Context } from "@earendil-works/pi-ai";
 import type { ModelInfo } from "@teacode/protocol";
-import { autoCompactPolicy } from "../context/auto-compact.ts";
+import { autoCompactPolicy, openCodeThreshold } from "../context/auto-compact.ts";
 import { fitTranscript, summarizeEntries } from "../context/compaction.ts";
 import { isContextOverflowError } from "../context/context-overflow.ts";
+import { SessionCompactor } from "../engine/compactor.ts";
 import { OpenAICompatDiscovery, outputLimitFor } from "../models/openai-compat.ts";
 import { localReplyBudget, minReplyTokens, PiAiProviderAdapter, replyBudget } from "../models/pi-provider.ts";
 import { ModelRegistry } from "../models/registry.ts";
@@ -32,15 +33,17 @@ afterEach(async () => {
 });
 
 describe("the formula", () => {
-  test("output limit: the server's, else 32k, never above half the window", () => {
-    expect(localOutputLimit(8_192)).toBe(4_096);
-    expect(localOutputLimit(32_768)).toBe(16_384);
-    expect(localOutputLimit(131_072)).toBe(32_000);
-    expect(localOutputLimit(131_072, 8_000)).toBe(8_000);
-    expect(localOutputLimit(8_192, 8_184)).toBe(4_096);
+  test("output limit (OpenCode's): the server's, else 32k, at most 256k, whatever the window", () => {
+    expect(localOutputLimit()).toBe(32_000);
+    expect(localOutputLimit(0)).toBe(32_000);
+    expect(localOutputLimit(8_000)).toBe(8_000);
+    // A server that advertises the whole 8k window keeps it: the prompt's room trims it per request.
+    expect(localOutputLimit(8_184)).toBe(8_184);
+    expect(localOutputLimit(1_000_000)).toBe(256_000);
     // Ollama keeps its own budget.
     expect(outputLimitFor("ollama", 8_192)).toBe(maxTokensFor(8_192));
-    expect(outputLimitFor("llamacpp", 8_192)).toBe(4_096);
+    expect(outputLimitFor("llamacpp", 8_192)).toBe(32_000);
+    expect(outputLimitFor("custom", 8_192, 8_184)).toBe(8_184);
   });
 
   test("floor: 1,024, a quarter of a tiny window", () => {
@@ -61,11 +64,53 @@ describe("the formula", () => {
     expect(fitReply({ window: 8_192, outputLimit: 512, measured: 0, estimated: 10 }).floor).toBe(512);
   });
 
-  test("auto-compact keeps today's thresholds although the output limit grew to half the window", () => {
-    const local = (contextWindow: number) =>
-      autoCompactPolicy({ provider: "llamacpp", id: "q", contextWindow, maxOutputTokens: localOutputLimit(contextWindow) }).threshold;
-    expect(local(8_192)).toBe(8_192 - 2_048 - 819);
-    expect(local(32_768)).toBe(32_768 - 8_192 - 3_276);
+  test("auto-compact on a /v1 server follows OpenCode's reserve: max(15%, 16k from a 32k window), whatever the output limit", () => {
+    const local = (contextWindow: number, provider = "llamacpp", maxOutputTokens?: number) =>
+      autoCompactPolicy({ provider, id: "q", contextWindow, maxOutputTokens: maxOutputTokens ?? localOutputLimit(contextWindow) }).threshold;
+    // 8k: 15% = 1,228 reserved, no 16k floor under 32,000: 85%.
+    expect(local(8_192)).toBe(8_192 - 1_228);
+    // 32k: the 16k reserve wins over 15% (4,915).
+    expect(local(32_768)).toBe(32_768 - 16_000);
+    // 128k: 15% = 19,660 beats 16k.
+    expect(local(131_072)).toBe(131_072 - 19_660);
+    // Just under 32,000 the 16k floor does not apply, at 32,000 it does.
+    expect(openCodeThreshold(31_999)).toBe(31_999 - 4_799);
+    expect(openCodeThreshold(32_000)).toBe(16_000);
+    // The output limit (advertised or capped) does not move it.
+    expect(local(8_192, "vllm", 8_184)).toBe(local(8_192, "vllm", 512));
+    expect(local(8_192, "lmstudio")).toBe(local(8_192));
+    // An owner's endpoint (no telltale name) is told apart by the registry's flag.
+    const custom = { provider: "strata", id: "q", contextWindow: 8_192, maxOutputTokens: 4_096 };
+    expect(autoCompactPolicy(custom, undefined, { openCodeReserve: true }).threshold).toBe(8_192 - 1_228);
+    expect(autoCompactPolicy(custom).threshold).not.toBe(8_192 - 1_228);
+    // The provider's reported window wins, as for any model.
+    expect(autoCompactPolicy(custom, 32_768, { openCodeReserve: true }).threshold).toBe(16_768);
+    // Remote rows of a built-in /v1 server follow the same rule.
+    expect(local(8_192, "remote:dev-box:vllm")).toBe(8_192 - 1_228);
+  });
+
+  test("Ollama and cloud models keep their thresholds", () => {
+    const ollama = (contextWindow: number) =>
+      autoCompactPolicy({ provider: "ollama", id: "q", contextWindow, maxOutputTokens: maxTokensFor(contextWindow) }).threshold;
+    expect(ollama(8_192)).toBe(8_192 - 2_048 - 819);
+    expect(ollama(32_768)).toBe(32_768 - 8_192 - 3_276);
+    expect(ollama(131_072)).toBe(98_304);
+    expect(autoCompactPolicy({ provider: "anthropic", id: "claude-sonnet-4-5", contextWindow: 200_000 }).threshold).toBe(167_000);
+  });
+
+  test("the compaction summary request still fits on every window, whatever the threshold", () => {
+    for (const window of [8_192, 32_768, 131_072]) {
+      const threshold = openCodeThreshold(window);
+      // What the transcript may hold: as many characters as summaryPromptChars lets through.
+      const promptTokens = Math.ceil(summaryPromptChars(window, localOutputLimit(window)) / 3.5);
+      const fit = fitReply({ window, outputLimit: localOutputLimit(window), measured: 0, estimated: promptTokens });
+      expect(fit.room).toBeGreaterThanOrEqual(fit.floor);
+      // The summary gets the reply summaryPromptChars reserved (a quarter, up to 8k), give or take rounding.
+      expect(fit.maxTokens).toBeGreaterThanOrEqual(Math.min(8_192, Math.floor(window / 4)) - 4);
+      // The folded context at the threshold is trimmed to this size, so the request is bounded by the
+      // window, not by where the threshold sits (on 8k the trim bites, from 32k up it hardly does).
+      expect(threshold).toBeLessThan(window - replyFloor(window));
+    }
   });
 });
 
@@ -151,7 +196,7 @@ describe("requests to /v1 servers", () => {
   test("8k window: a 5k prompt still gets ~2.9k reply tokens where pi-ai's margin refuses it", async () => {
     const { model, pi, bodies, ask } = await connect(llamaServer(8_192));
     expect(model.contextWindow).toBe(8_192);
-    expect(model.maxOutputTokens).toBe(4_096);
+    expect(model.maxOutputTokens).toBe(32_000);
     const messages = measuredChat(model, 5_000, 600);
     const chunks = await ask(messages);
     expect(errorOf(chunks)).toBeUndefined();
@@ -174,10 +219,11 @@ describe("requests to /v1 servers", () => {
     expect(localReplyBudget(piModel, context)).toMatchObject({ maxTokens: 2_912, promptTokens: 5_172 });
   });
 
-  test("8k window, fresh chat: the reply is capped at half the window", async () => {
+  test("8k window, fresh chat: no half-window cap, the 32k fallback is fitted to the room", async () => {
     const { bodies, ask } = await connect(llamaServer(8_192));
     await ask([{ role: "user", content: "hi" }]);
-    expect(bodies[0]!.max_tokens).toBe(4_096);
+    // 8,110 − ceil(1.15 × (system "s" + "hi")): the room, not 4,096.
+    expect(bodies[0]!.max_tokens).toBe(8_110 - Math.ceil(1.15 * (Math.ceil(1 / 3.5) + Math.ceil(2 / 3.5))));
   });
 
   test("32k and 128k windows", async () => {
@@ -206,6 +252,29 @@ describe("requests to /v1 servers", () => {
     expect(message).toContain("8,192-token window");
     expect(message).toContain("at least 1,024 needed");
     expect(bodies.length).toBe(1);
+  });
+
+  test("an owner's endpoint compacts by OpenCode's reserve; a prompt at that threshold is still sent", async () => {
+    const { registry, model, bodies, ask } = await connect(llamaServer(8_192));
+    expect(registry.openAICompat!.sizesReplies("local")).toBe(true);
+    const compactor = new SessionCompactor({
+      store: { loadMeta: async () => ({}), readLog: async () => [] } as never,
+      registry,
+      emit: () => {},
+    });
+    const usage = (await compactor.usage("s", model))!;
+    expect(usage.autoCompactAt).toBe(8_192 - 1_228);
+    // Same endpoint at 32k and 128k.
+    const mid = await connect(llamaServer(32_768));
+    expect((await new SessionCompactor({ store: { loadMeta: async () => ({}), readLog: async () => [] } as never, registry: mid.registry, emit: () => {} }).usage("s", mid.model))!.autoCompactAt).toBe(16_768);
+    const big = await connect(llamaServer(131_072));
+    expect((await new SessionCompactor({ store: { loadMeta: async () => ({}), readLog: async () => [] } as never, registry: big.registry, emit: () => {} }).usage("s", big.model))!.autoCompactAt).toBe(111_412);
+    // At the 8k threshold the next reply still gets room above the floor: 8,110 − 6,964 − 12.
+    await ask(measuredChat(model, 6_964, 35));
+    expect(bodies[0]!.max_tokens).toBe(8_110 - 6_964 - Math.ceil(1.15 * 10));
+    // A step that grows past it is refused as too long, which the engine compacts for (overflow-retry.test.ts).
+    expect(isContextOverflowError(errorOf(await ask(measuredChat(model, 6_964, 300))))).toBe(false);
+    expect(isContextOverflowError(errorOf(await ask(measuredChat(model, 6_964, 2_000))))).toBe(true);
   });
 
   test("images: each unmeasured one is estimated and padded", async () => {
@@ -264,9 +333,17 @@ describe("requests to /v1 servers", () => {
     await strata.ask([{ role: "user", content: "hi" }]);
     expect(strata.bodies[0]!.max_tokens).toBe(3_000);
 
-    // Strata's default output cap is the whole room (ctx − 8): half the window still caps it.
-    const open = await connect({ row: { id: "qwen4", limit: { context: 8_192, output: 8_184 }, meta: { n_ctx: 8_192 } } });
-    expect(open.model.maxOutputTokens).toBe(4_096);
+    // Strata's default output cap is the whole room (ctx − 8): the advertised limit wins, and each
+    // request is trimmed to what its prompt leaves.
+    const open = await connect({ row: { id: "qwen4", limit: { context: 8_192, output: 8_192 }, meta: { n_ctx: 8_192 } } });
+    expect(open.model.maxOutputTokens).toBe(8_192);
+    await open.ask([{ role: "user", content: "hi" }]);
+    expect(open.bodies[0]!.max_tokens).toBe(8_110 - Math.ceil(1.15 * (Math.ceil(1 / 3.5) + Math.ceil(2 / 3.5))));
+    await open.ask(measuredChat(open.model, 5_000, 600));
+    expect(open.bodies[1]!.max_tokens).toBe(2_912);
+    // The same endpoint through llama-swap's meta.llamaswap.max_output_tokens.
+    const swap = await connect({ row: { id: "qwen4", meta: { n_ctx: 8_192, llamaswap: { max_output_tokens: 8_192 } } } });
+    expect(swap.model.maxOutputTokens).toBe(8_192);
 
     // meta.n_ctx alone (no limit) is the window it runs with, not the trained one.
     const meta = await connect({ row: { id: "qwen4", meta: { n_ctx: 8_192, n_ctx_train: 262_144 } } });

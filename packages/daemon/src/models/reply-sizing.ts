@@ -11,7 +11,7 @@
  * PRs #51271 and #59934):
  *
  *   room      = floor(0.99 × window) − measured − ceil(1.15 × estimated)
- *   maxTokens = min(output limit, room)
+ *   maxTokens = min(output limit, room)   (output limit: advertised, else 32k, at most 256k)
  *
  * `measured` is the prompt and reply the server reported for the last reply,
  * `estimated` is pi-ai's estimate (3.5 characters a token, ~1,371 an image) of
@@ -28,26 +28,23 @@ export const ESTIMATE_ERROR = 0.15;
 export const REPLY_FLOOR = 1_024;
 /** Output limit when the server advertises none (OpenCode's fallback). */
 export const OUTPUT_TOKEN_FALLBACK = 32_000;
-/**
- * No reply may take more than half the window (Strata's own `replyCap`). Sizing
- * alone would hand a fresh 8k chat ~7k tokens, which a thinking model can spend
- * before it answers; the capped reply leaves the conversation room to go on and
- * to be summarised. 30% (Strata's harness) would starve an 8k window.
- */
-export const REPLY_WINDOW_SHARE = 0.5;
-
 /** The floor for a window: 1,024, or a quarter of a window under 4k. */
 export function replyFloor(window: number): number {
   return Math.max(1, Math.min(REPLY_FLOOR, Math.floor(window / 4)));
 }
 
+/** The most one reply may ask for, whatever a server advertises (OpenCode's `Math.min(limit.output, 256_000)`). */
+export const OUTPUT_TOKEN_MAX = 256_000;
+
 /**
- * The most one reply may run to on a `/v1` server: what the server advertises
- * (`limit.output`), else 32k, and never more than half the window.
+ * The most one reply may run to on a `/v1` server, as OpenCode's `outputLimit()`
+ * starts: what the server advertises (`limit.output`, Strata's `limit.output` or
+ * llama-swap's `max_output_tokens`), else 32k, at most 256k. The window does not
+ * cap it: each request is fitted to the room its prompt leaves (`fitReply`), so
+ * a server that advertises the whole window gets whatever the prompt leaves.
  */
-export function localOutputLimit(window: number, advertised?: number): number {
-  const requested = advertised && advertised > 0 ? advertised : OUTPUT_TOKEN_FALLBACK;
-  return Math.max(1, Math.min(requested, window > 0 ? Math.floor(window * REPLY_WINDOW_SHARE) : requested));
+export function localOutputLimit(advertised?: number): number {
+  return Math.min(advertised && advertised > 0 ? advertised : OUTPUT_TOKEN_FALLBACK, OUTPUT_TOKEN_MAX);
 }
 
 export interface ReplyFit {
@@ -93,7 +90,7 @@ export function summaryPromptChars(window: number, outputLimit?: number): number
 
 /**
  * The legacy reply budget, still used for Ollama (whose server ends the reply
- * where the window does) and for the auto-compact reserve: a quarter of the
+ * where the window does) and for its auto-compact reserve: a quarter of the
  * window, within 1k..16k, never more than half of a tiny window.
  */
 export function maxTokensFor(contextWindow: number): number {
