@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { ContextUsage, TurnInfo, TurnPerf } from "../src/lib/protocol.ts";
 import {
+  chartScale,
   contextLine,
   downsample,
   formatCount,
@@ -10,6 +11,7 @@ import {
   limitLine,
   median,
   perfHeadline,
+  scaleFraction,
   sessionPerf,
 } from "../src/lib/session-perf.ts";
 
@@ -119,6 +121,42 @@ describe("downsample", () => {
     const series = Array.from({ length: 7 }, () => 1);
     const out = downsample(series, 3);
     expect(out).toEqual([1, 1, 1]);
+  });
+});
+
+describe("chartScale", () => {
+  test("zooms to the min-max with headroom and a floor under the lowest bar", () => {
+    const sc = chartScale([250, 320, 280, 300], 290);
+    expect(sc.lo).toBeCloseTo(232.5);
+    expect(sc.hi).toBeCloseTo(325.6);
+    // the lowest bar is clearly visible, the highest is just under the ceiling
+    expect(scaleFraction(250, sc)).toBeGreaterThan(0.15);
+    expect(scaleFraction(320, sc)).toBeGreaterThan(0.9);
+    expect(scaleFraction(320, sc)).toBeLessThan(1);
+  });
+  test("the floor never goes below zero", () => {
+    const sc = chartScale([5, 100], 50);
+    expect(sc.lo).toBe(0);
+    expect(scaleFraction(5, sc)).toBeGreaterThan(0);
+  });
+  test("all equal, a single turn or a spread under 2% start at zero", () => {
+    for (const bars of [[200, 200, 200], [212.4], [300, 303]]) {
+      const sc = chartScale(bars, bars[0]);
+      expect(sc.lo).toBe(0);
+      expect(scaleFraction(bars[0]!, sc)).toBeGreaterThan(0.9);
+    }
+  });
+  test("gaps are skipped; no values at all is a harmless unit scale", () => {
+    expect(chartScale([null, 250, null, 320], 285)).toEqual(chartScale([250, 320], 285));
+    expect(chartScale([null, null])).toEqual({ lo: 0, hi: 1 });
+    expect(chartScale([])).toEqual({ lo: 0, hi: 1 });
+  });
+  test("the median stays on the scale even when downsampled bars narrow the range", () => {
+    const sc = chartScale([270, 280], 300);
+    expect(scaleFraction(300, sc)).toBeLessThan(1);
+    expect(scaleFraction(300, sc)).toBeGreaterThan(0.9);
+    expect(scaleFraction(1000, sc)).toBe(1);
+    expect(scaleFraction(-5, sc)).toBe(0);
   });
 });
 
