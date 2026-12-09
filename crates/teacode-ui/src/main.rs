@@ -24,6 +24,7 @@ mod mermaid;
 mod prompt_bubble;
 mod prompt_link;
 mod protocol;
+mod protocol_approvals;
 mod rpc;
 mod scroll;
 mod selection;

@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::protocol_approvals::*;
+
 /// The daemon protocol this build speaks (see `PROTOCOL_VERSION` in packages/protocol).
 /// Version 2 added teacode Mesh; every new field is optional so version 1 daemons still parse.
 pub const PROTOCOL_VERSION: u32 = 2;
@@ -224,6 +226,8 @@ pub struct OpenAICompatEndpointInfo {
 pub struct DaemonSettingsInfo {
     #[serde(default)]
     pub approvals: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_mode: Option<ApprovalMode>,
     #[serde(default)]
     pub licensing: Option<LicensingPreference>,
     /// "Available to my devices" (keep `tailscale serve` on). Off by default.
@@ -549,6 +553,9 @@ pub struct ToolRunInfo {
     pub output: Option<String>,
     pub started_at: String,
     pub finished_at: Option<String>,
+    /// How it was reviewed before it ran (absent in Unrestricted).
+    #[serde(default)]
+    pub review: Option<ToolReview>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -580,6 +587,9 @@ pub struct SessionSummary {
     /// Approval prompts waiting on the user in this session.
     #[serde(default)]
     pub pending_approvals: u32,
+    /// The approval mode that applies to the session's agent; `None` is Unrestricted.
+    #[serde(default)]
+    pub approval_mode: Option<ApprovalMode>,
     /// Agents' questions (`tc ask`) waiting on the user in this session.
     #[serde(default)]
     pub pending_asks: u32,
@@ -1225,9 +1235,12 @@ pub struct AuthHelloResult {
     pub principal: Principal,
     pub protocol_version: u32,
     pub host: String,
-    /// Vendor agents ask before running tools. Off by default; toggled with /approvals.
+    /// The default approval mode isn't Unrestricted (older daemons only send this).
     #[serde(default)]
     pub approvals: bool,
+    /// The default approval mode; set with /approvals.
+    #[serde(default)]
+    pub approval_mode: Option<ApprovalMode>,
     /// Saved concrete model & reasoning preference for the Licensing subagent.
     #[serde(default)]
     pub licensing: Option<LicensingPreference>,
@@ -1449,6 +1462,12 @@ pub struct PermissionRequest {
     pub diff: Option<String>,
     pub options: Vec<PermissionOption>,
     pub created_at: String,
+    /// Auto review escalated it: the reviewer's reason.
+    #[serde(default)]
+    pub review_reason: Option<String>,
+    /// Who escalated it, e.g. "Strata reviewer".
+    #[serde(default)]
+    pub reviewer: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1784,7 +1803,13 @@ pub enum DaemonEvent {
     RemoteUpdated { status: RemoteStatus },
 
     #[serde(rename = "approvals.updated", rename_all = "camelCase")]
-    ApprovalsUpdated { enabled: bool },
+    ApprovalsUpdated {
+        enabled: bool,
+        #[serde(default)]
+        mode: Option<ApprovalMode>,
+        #[serde(default)]
+        session: Option<ApprovalsSessionChange>,
+    },
 
     #[serde(rename = "licensing.updated", rename_all = "camelCase")]
     LicensingUpdated { licensing: Option<LicensingPreference> },

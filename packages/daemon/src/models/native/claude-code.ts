@@ -735,7 +735,7 @@ class ClaudeCodeSession {
     const options: PermissionOption[] = [{ optionId: "allow", name: "Allow", kind: "allow_once" }];
     options.push({ optionId: "allow_always", name: "Allow for this session", kind: "allow_always" });
     options.push({ optionId: "deny", name: "Deny", kind: "reject_once" });
-    const chosen = await this.permissions.ask(
+    const decision = await this.permissions.decide(
       {
         sessionId: turn.req.sessionId ?? "",
         subagentId: turn.req.subagentId,
@@ -750,6 +750,7 @@ class ClaudeCodeSession {
       },
       turn.req.signal,
     );
+    const chosen = decision.optionId;
     if (chosen === "allow" || chosen === "allow_always") {
       const response: Record<string, unknown> = { behavior: "allow", updatedInput: input };
       if (chosen === "allow_always" && suggestions.length > 0) {
@@ -757,7 +758,7 @@ class ClaudeCodeSession {
       }
       reply(response);
     } else {
-      reply({ behavior: "deny", message: "The user denied this action." });
+      reply({ behavior: "deny", message: decision.message ?? "The user denied this action." });
     }
   }
 }

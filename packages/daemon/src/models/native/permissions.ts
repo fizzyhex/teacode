@@ -1,7 +1,36 @@
 import { randomUUID } from "node:crypto";
-import type { DaemonEvent, PermissionOption, PermissionRequest } from "@teacode/protocol";
+import type { DaemonEvent, PermissionOption, PermissionRequest, ToolReview } from "@teacode/protocol";
 
 export type PermissionAsk = Omit<PermissionRequest, "requestId" | "createdAt">;
+
+/** What an approval policy makes of an ask: settle it now, or show the user a card. */
+export type PolicyOutcome =
+  | { kind: "allow"; review?: ToolReview }
+  | { kind: "deny"; message: string; review: ToolReview }
+  /** `timeoutMs`: deny when nobody answers by then (an unavailable reviewer's escalation). */
+  | { kind: "card"; review?: ToolReview; timeoutMs?: number };
+
+/** Decides each vendor ask before any card (see PermissionBroker.policy). */
+export interface ApprovalPolicy {
+  decide(ask: PermissionAsk, signal?: AbortSignal): Promise<PolicyOutcome>;
+}
+
+/** The option chosen, and for a refusal the message the agent gets. */
+export interface AskDecision {
+  optionId: string | null;
+  message?: string;
+  review?: ToolReview;
+}
+
+/** "Strata reviewer", "Claude Code's classifier"... the muted label on a card or a review mark. */
+export function reviewerLabel(review: ToolReview): string {
+  if (review.by === "guard") return "Protected-process guard";
+  if (review.by === "teacode") return review.model ? `${review.model} reviewer` : "teacode reviewer";
+  if (review.by === "claude-code") return "Claude Code's classifier";
+  if (review.by === "codex") return "Codex auto-review";
+  if (review.by === "user") return "You";
+  return review.model ?? review.by;
+}
 
 /** A vendor agent's question tool call, e.g. Claude's AskUserQuestion input. */
 export interface VendorQuestion {
@@ -51,6 +80,12 @@ export class PermissionBroker {
     this.enabled = opts.enabled ?? false;
   }
 
+  /**
+   * Decides each ask before any card: the protected-process guard, then the
+   * session's approval mode (see approvals/). Without one, `enabled` decides.
+   */
+  policy: ApprovalPolicy | null = null;
+
   /** Whether vendor agents' approval prompts reach the user. */
   get approvalsEnabled(): boolean {
     return this.enabled;
@@ -61,13 +96,14 @@ export class PermissionBroker {
    * allows every open request; turning them on applies to the next request.
    * Emits `approvals.updated` when the setting changes.
    */
-  setApprovalsEnabled(enabled: boolean): void {
+  setApprovalsEnabled(enabled: boolean, opts: { quiet?: boolean } = {}): void {
     if (this.enabled === enabled) return;
     this.enabled = enabled;
-    if (!enabled) {
+    // With a policy, it decides per session which waiting requests to let through.
+    if (!enabled && !this.policy) {
       for (const waiter of [...this.waiters.values()]) waiter.resolve(autoAllowOption(waiter.request.options));
     }
-    this.emit({ type: "approvals.updated", enabled });
+    if (!opts.quiet) this.emit({ type: "approvals.updated", enabled, mode: enabled ? "manual" : "unrestricted" });
   }
 
   onEvent(listener: (event: DaemonEvent) => void): () => void {
@@ -85,15 +121,85 @@ export class PermissionBroker {
    * Asks the user. Resolves with the chosen `optionId`, or `null` if the
    * request was cancelled (turn stopped, client gone).
    */
-  ask(ask: PermissionAsk, signal?: AbortSignal): Promise<string | null> {
-    if (!this.enabled) return Promise.resolve(signal?.aborted ? null : autoAllowOption(ask.options));
+  async ask(ask: PermissionAsk, signal?: AbortSignal): Promise<string | null> {
+    return (await this.decide(ask, signal)).optionId;
+  }
+
+  /**
+   * Like `ask`, with why: a refusal's message goes back to agents that take
+   * one (Claude's `deny` message), and `review` says who decided.
+   */
+  async decide(ask: PermissionAsk, signal?: AbortSignal): Promise<AskDecision> {
+    if (signal?.aborted) return { optionId: null };
+    const outcome: PolicyOutcome = this.policy
+      ? await this.policy.decide(ask, signal)
+      : this.enabled
+        ? { kind: "card" }
+        : { kind: "allow" };
+    if (outcome.kind === "deny") {
+      return { optionId: rejectOption(ask.options), message: outcome.message, review: outcome.review };
+    }
+    if (outcome.kind === "allow") {
+      return { optionId: signal?.aborted ? null : autoAllowOption(ask.options), review: outcome.review };
+    }
     const rememberKey = this.rememberKey(ask);
     if (rememberKey && this.alwaysAllowed.has(rememberKey)) {
       const allow = ask.options.find((o) => o.kind === "allow_always") ?? ask.options.find((o) => o.kind === "allow_once");
-      if (allow) return Promise.resolve(allow.optionId);
+      if (allow) return { optionId: allow.optionId };
     }
-    if (signal?.aborted) return Promise.resolve(null);
+    const review = outcome.review;
+    // An unavailable reviewer's card waits only so long: then the action is denied.
+    let timedOut = false;
+    const limit = outcome.timeoutMs ? new AbortController() : null;
+    const timer = limit
+      ? setTimeout(() => {
+          timedOut = true;
+          limit.abort();
+        }, outcome.timeoutMs)
+      : null;
+    const onAbort = () => limit?.abort();
+    if (limit) signal?.addEventListener("abort", onAbort, { once: true });
+    const optionId = await this.showCard(cardFields(ask, review), limit?.signal ?? signal, rememberKey);
+    if (timer) clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+    const chosen = ask.options.find((o) => o.optionId === optionId);
+    const denied = !chosen || chosen.kind === "reject_once" || chosen.kind === "reject_always";
+    if (!denied) return { optionId, review: { by: "user", decision: "allow" } };
+    if (timedOut) {
+      return { optionId: rejectOption(ask.options), message: "Reviewer unavailable and nobody answered.", review: { by: "teacode", decision: "deny", reason: "Reviewer unavailable and nobody answered." } };
+    }
+    return {
+      optionId,
+      message: optionId === null ? "The request was cancelled." : "The user denied this action.",
+      review: { by: "user", decision: "deny" },
+    };
+  }
 
+  /** Lets a waiting request through (its session no longer gates it). */
+  allowPending(requestId: string): boolean {
+    const waiter = this.waiters.get(requestId);
+    if (!waiter) return false;
+    waiter.resolve(autoAllowOption(waiter.request.options));
+    return true;
+  }
+
+  /**
+   * Shows a card for an action teacode's own loop wants to run (Ask me, or an
+   * escalation in Approve for me): true when the user allows it.
+   */
+  async confirm(
+    ask: Omit<PermissionAsk, "options">,
+    review: ToolReview | undefined,
+    signal?: AbortSignal,
+  ): Promise<{ allowed: boolean; always: boolean }> {
+    const options = standardPermissionOptions({ allowAlways: true });
+    const optionId = await this.showCard(cardFields({ ...ask, options }, review), signal, null);
+    return { allowed: optionId === "allow" || optionId === "allow_always", always: optionId === "allow_always" };
+  }
+
+  /** Shows a permission card and waits for the user's choice (null: cancelled). */
+  private showCard(ask: PermissionAsk, signal: AbortSignal | undefined, rememberKey: string | null): Promise<string | null> {
+    if (signal?.aborted) return Promise.resolve(null);
     const request: PermissionRequest = {
       ...ask,
       requestId: randomUUID(),
@@ -163,6 +269,20 @@ export class PermissionBroker {
  */
 export function autoAllowOption(options: PermissionOption[]): string | null {
   return (options.find((o) => o.kind === "allow_once") ?? options.find((o) => o.kind === "allow_always"))?.optionId ?? null;
+}
+
+/** A card's reason line and muted reviewer label (none for the user's own Manual approvals). */
+function cardFields(ask: PermissionAsk, review: ToolReview | undefined): PermissionAsk {
+  return {
+    ...ask,
+    ...(review?.reason ? { reviewReason: review.reason } : {}),
+    ...(review && review.by !== "user" ? { reviewer: reviewerLabel(review) } : {}),
+  };
+}
+
+/** The option that refuses (null when the agent offers none: the request is cancelled instead). */
+export function rejectOption(options: PermissionOption[]): string | null {
+  return (options.find((o) => o.kind === "reject_once") ?? options.find((o) => o.kind === "reject_always"))?.optionId ?? null;
 }
 
 /** Standard four-way choice for agents that only take allow/deny. */

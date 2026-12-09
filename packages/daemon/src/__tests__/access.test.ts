@@ -426,7 +426,7 @@ describe("guests", () => {
     await o.waitForEvent((e) => e.type === "invites.updated");
     await sleep(50);
     for (const e of g.events) {
-      const sid = "sessionId" in e ? e.sessionId : "session" in e ? e.session.id : null;
+      const sid = "sessionId" in e ? e.sessionId : "session" in e ? (e.session?.id ?? null) : null;
       expect(sid).toBe(mine);
       expect(e.type).not.toBe("terminal.data");
     }
@@ -466,10 +466,11 @@ describe("guests", () => {
   test("approval prompts can be answered only for the guest's session, at drive", async () => {
     const { g, mine, other } = await setup("drive");
     const broker = engine.registry.permissions;
-    broker.setApprovalsEnabled(true);
+    await engine.approvals.setMode({ mode: "manual" });
     const options = [{ optionId: "allow", name: "Allow", kind: "allow_once" as const }];
     const pendingOther = broker.ask({ sessionId: other, providerId: "mock", title: "Run rm", options });
     const pendingMine = broker.ask({ sessionId: mine, providerId: "mock", title: "Run ls", options });
+    await sleep(30);
     const reqOther = broker.pending(other)[0]!;
     const reqMine = broker.pending(mine)[0]!;
     expect(
@@ -582,14 +583,14 @@ describe("approvals switch", () => {
     expect(await rpcErrorCode(g.c.call("approvals.set", { enabled: true }))).toBe(RpcErrorCodes.forbidden);
     expect(engine.registry.permissions.approvalsEnabled).toBe(false);
 
-    expect(await o.c.call("approvals.set", { enabled: true })).toEqual({ enabled: true });
+    expect(await o.c.call("approvals.set", { enabled: true })).toMatchObject({ enabled: true });
     expect(engine.registry.permissions.approvalsEnabled).toBe(true);
     // Every connected client hears about it.
     await o.c.waitForEvent((e) => e.type === "approvals.updated" && e.enabled);
     await g.c.waitForEvent((e) => e.type === "approvals.updated" && e.enabled);
 
     const file = join(root, "home", "settings.json");
-    expect(JSON.parse(await readFile(file, "utf8"))).toEqual({ approvals: true });
+    expect(JSON.parse(await readFile(file, "utf8"))).toEqual({ approvalMode: "manual" });
     if (process.platform !== "win32") expect((await stat(file)).mode & 0o777).toBe(0o600);
 
     await restart();
@@ -597,7 +598,7 @@ describe("approvals switch", () => {
     expect(again.result.approvals).toBe(true);
     expect(engine.registry.permissions.approvalsEnabled).toBe(true);
 
-    expect(await again.c.call("approvals.set", { enabled: false })).toEqual({ enabled: false });
+    expect(await again.c.call("approvals.set", { enabled: false })).toMatchObject({ enabled: false });
     await restart();
     expect((await hello(server.access.getOwnerToken())).result.approvals).toBe(false);
   });
@@ -615,7 +616,7 @@ describe("approvals switch", () => {
     const o2 = await hello(server.access.getOwnerToken());
     expect(o2.result.approvals).toBe(false);
     await o2.c.call("approvals.set", { enabled: true });
-    expect(JSON.parse(await readFile(join(home, "settings.json"), "utf8"))).toEqual({ approvals: true, other: 1 });
+    expect(JSON.parse(await readFile(join(home, "settings.json"), "utf8"))).toEqual({ approvalMode: "manual", other: 1 });
   });
 
   test("turning approvals off allows what is waiting; asks while off raise no prompt", async () => {

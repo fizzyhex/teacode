@@ -97,6 +97,7 @@ impl DevicesUiState {
             mesh_not_implemented: false,
             settings: DaemonSettingsInfo {
                 approvals: false,
+                approval_mode: None,
                 licensing: None,
                 available_to_devices: false,
                 endpoints: Vec::new(),

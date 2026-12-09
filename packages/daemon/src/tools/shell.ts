@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { appendFile, mkdir, readdir, readFile, rm } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import { randomUUID } from "node:crypto";
-import type { AgentRole, ToolRunInfo } from "@teacode/protocol";
+import type { AgentRole, ToolReview, ToolRunInfo } from "@teacode/protocol";
 import { getSessionChatDir, getSessionTmpDir, resolveCwd, toDisplayPath } from "../storage/paths.ts";
 import type { SessionStore } from "../storage/session-store.ts";
 import {
@@ -387,6 +387,22 @@ interface ActiveProcess {
 /** Who stopped a shell from outside its agent: told to the agent in the finished note. */
 export type ShellStopper = "user";
 
+/** A command about to run, for the gate (the protected-process guard, then the approval mode). */
+export interface ShellGateRequest {
+  sessionId: string;
+  subagentId?: string;
+  command: string;
+  cwd: string;
+  /** The shell id it will run as. */
+  toolId: string;
+  title: string;
+}
+
+/** Run it (with how it was reviewed, if it was), or refuse it with the reason the agent gets. */
+export type ShellGateVerdict = { allow: true; review?: ToolReview } | { allow: false; message: string; review: ToolReview };
+
+export type ShellGate = (req: ShellGateRequest) => Promise<ShellGateVerdict>;
+
 /** How a background shell ended, for its finished note. */
 export interface ShellEnding {
   shellId: string;
@@ -520,6 +536,8 @@ export class ShellManager {
   private readonly ended = new Map<string, { sessionId: string; exitCode: number | null; text: string }>();
   /** MCP calls cancelled before their shell started (see cancelCall). */
   private readonly cancelledCalls = new Set<string>();
+  /** Checks each agent command before it runs (see setGate). */
+  private gate: ShellGate | null = null;
 
   constructor(
     private readonly store: SessionStore,
@@ -530,6 +548,15 @@ export class ShellManager {
     const fromEnv = shellLimitsFromEnv();
     const given = Object.fromEntries(Object.entries(opts).filter(([, v]) => v !== undefined)) as Partial<ShellLimits>;
     this.limits = { ...fromEnv, ...given };
+  }
+
+  /**
+   * The check every agent command passes before it runs: the protected-process
+   * guard in every mode, then the session's approval mode. A refused command
+   * never starts; its reason is the tool result.
+   */
+  setGate(gate: ShellGate | null): void {
+    this.gate = gate;
   }
 
   /** Seconds a yield is raised to (see effectiveYieldMs). */
@@ -715,6 +742,8 @@ export class ShellManager {
     agentRole?: AgentRole;
     /** The MCP call running it (see cancelCall). */
     callId?: string;
+    /** Started by the user (a script button), not an agent: the gate doesn't apply. */
+    ungated?: boolean;
   }): Promise<ShellRunResult> {
     const id = `sh-${randomUUID().slice(0, 8)}`;
     const tmpDir = getSessionTmpDir(this.store.paths, opts.sessionId, opts.subagentId);
@@ -752,6 +781,27 @@ export class ShellManager {
           )
         : "[teacode] Not started: the call was cancelled.";
       return this.notStarted(opts, info, logPath, logDisplayPath, message);
+    }
+
+    if (this.gate && !opts.ungated) {
+      const verdict = await this.gate({
+        sessionId: opts.sessionId,
+        subagentId: opts.subagentId,
+        command: opts.command,
+        cwd,
+        toolId: id,
+        title: opts.title,
+      }).catch(
+        (err: unknown): ShellGateVerdict => ({
+          allow: false,
+          message: `[teacode] Not run: the approval check failed (${err instanceof Error ? err.message : String(err)}).`,
+          review: { by: "teacode", decision: "deny", reason: "The approval check failed." },
+        }),
+      );
+      if (!verdict.allow) {
+        return this.notStarted(opts, { ...info, review: verdict.review }, logPath, logDisplayPath, verdict.message);
+      }
+      if (verdict.review) info.review = verdict.review;
     }
 
     await this.store.appendLog(opts.sessionId, { type: "tool_state", tool: info }, opts.subagentId);

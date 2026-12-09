@@ -4,6 +4,8 @@ import { basename, extname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import type {
   AgentRole,
+  ApprovalMode,
+  ReviewerConfig,
   Author,
   BrowserTabInfo,
   CacheStats,
@@ -274,6 +276,10 @@ export interface SessionMeta {
   browsers?: BrowserTabInfo[];
   nextResponseSeq: number;
   lastCacheStats?: CacheStats;
+  /** This session's approval mode, over the agent's and the default (owner only; see approvals/). */
+  approvalMode?: ApprovalMode;
+  /** This session's reviewer for Auto review, over the agent's and the default. */
+  reviewer?: ReviewerConfig;
   /** Non-null if a turn was in flight when the daemon last persisted state */
   inFlightTurnId?: string | null;
 }
@@ -688,6 +694,8 @@ export class SessionStore {
       runningSubagents,
       activeTurn,
       cacheStats: meta.lastCacheStats,
+      // The session's own override; the engine replaces it with the mode that applies.
+      ...(meta.approvalMode ? { approvalMode: meta.approvalMode } : {}),
     };
   }
 

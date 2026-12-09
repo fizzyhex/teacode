@@ -370,13 +370,13 @@ describe("permission broker", () => {
     expect(await b).toBe("allow");
     expect(broker.pending()).toHaveLength(0);
     expect(events.filter((e) => e.type === "permission.resolved")).toHaveLength(2);
-    expect(events.at(-1)).toEqual({ type: "approvals.updated", enabled: false });
+    expect(events.at(-1)).toEqual({ type: "approvals.updated", enabled: false, mode: "unrestricted" });
     // No change, no event.
     broker.setApprovalsEnabled(false);
     expect(events.filter((e) => e.type === "approvals.updated")).toHaveLength(1);
 
     broker.setApprovalsEnabled(true);
-    expect(events.at(-1)).toEqual({ type: "approvals.updated", enabled: true });
+    expect(events.at(-1)).toEqual({ type: "approvals.updated", enabled: true, mode: "manual" });
     const c = ask(broker, "execute");
     expect(broker.pending()).toHaveLength(1);
     expect(events.at(-1)?.type).toBe("permission.requested");

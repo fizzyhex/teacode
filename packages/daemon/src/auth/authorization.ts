@@ -130,6 +130,10 @@ export const METHOD_RULES = {
   // guests keep to /files, which applies their stricter rules per file.
   "files.stat": owner,
   "approvals.set": owner,
+  "approvals.get": owner,
+  "approvals.configure": owner,
+  // "Allow once" on a reviewer's denial is answering an approval, like permission.respond.
+  "approvals.allowDenied": drive("sessionId"),
   "licensing.set": owner,
   "skills.setEnabled": owner,
 

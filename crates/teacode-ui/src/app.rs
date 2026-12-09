@@ -3030,7 +3030,7 @@ impl TeaCodeApp {
             DaemonEvent::RemoteUpdated { status } => {
                 self.apply_remote_status(status);
             }
-            DaemonEvent::ApprovalsUpdated { enabled } => {
+            DaemonEvent::ApprovalsUpdated { enabled, .. } => {
                 self.approvals_enabled = enabled;
             }
             DaemonEvent::LicensingUpdated { licensing } => {
