@@ -5,7 +5,7 @@ describe("the composer's folder chip", () => {
   test("a new session shows its default folder as pending, with a way to unset it", () => {
     const chip = folderChip({ pendingCwd: "~/teacode/ab12cd34" });
     expect(chip.kind).toBe("pending");
-    expect(chip.label).toBe("teacode/ab12cd34");
+    expect(chip.label).toBe("ab12cd34");
     expect(chip.title).toContain("Created when you send your first message");
     expect(chip.title).toContain("~/teacode/ab12cd34");
     expect(chip.clearable).toBe(true);

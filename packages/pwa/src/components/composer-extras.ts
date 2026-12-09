@@ -1,10 +1,10 @@
 // Composer helpers that need the DOM or the store: the prompt suggestion
 // watch, and finding the pill under a click in the mirror.
-import { useEffect } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { parseDeviceHandle } from "@teacode/protocol/mentions";
 import type { Pill } from "../lib/pills.ts";
 import { promptSuggestion, watchPromptSuggestions } from "../state/composer.ts";
-import { keyboardWentDown } from "../lib/composer-chip.ts";
+import { fitComposerRow, keyboardWentDown, type RowFit } from "../lib/composer-chip.ts";
 
 /**
  * Watches the session's prompt suggestion while this composer shows (and the
@@ -96,6 +96,82 @@ export function useBlurOnKeyboardHide(textarea: { current: HTMLTextAreaElement |
     vv.addEventListener("resize", onResize);
     return () => vv.removeEventListener("resize", onResize);
   }, [textarea]);
+}
+
+// The chips' fixed parts, as styles.css draws them (.composer-chip, .folder-chip).
+/** Padding 10 + 12, border 2, the 16px glyph and its 7px gap. */
+const CHIP_CHROME = 47;
+/** The gap before the reasoning. */
+const EFFORT_GAP = 6;
+/** Padding 9 + 10, border 2, the 14px icon and its 5px gap. */
+const FOLDER_CHROME = 40;
+/** The 16px X, its 5px gap, less its -4px margin. */
+const FOLDER_CLEAR = 17;
+/** .folder-chip's max-width (14rem) less its chrome: longer names truncate there. */
+const FOLDER_TEXT_MAX = 224 - FOLDER_CHROME;
+
+let measureCtx: CanvasRenderingContext2D | null | undefined;
+function textWidth(text: string, font: string): number {
+  if (measureCtx === undefined) measureCtx = document.createElement("canvas").getContext("2d");
+  if (!measureCtx) return text.length * 7.5;
+  measureCtx.font = font;
+  return measureCtx.measureText(text).width;
+}
+
+/** The composer row's free width and font, measured by useRowRoom. */
+export interface RowRoom {
+  room: number;
+  family: string;
+  gap: number;
+}
+
+/**
+ * The width the composer's row leaves its settings and folder chips: the
+ * row's own width (not the window's), so a phone in landscape, a tablet or a
+ * wide window has room for the folder chip and a narrow one doesn't. Runs
+ * before Composer's early returns; the row may mount later.
+ */
+export function useRowRoom(toolbar: { current: HTMLElement | null }): RowRoom | null {
+  const [room, setRoom] = useState<RowRoom | null>(null);
+  const observed = useRef<{ el: HTMLElement; ro: ResizeObserver } | null>(null);
+  useLayoutEffect(() => {
+    const el = toolbar.current;
+    if (observed.current?.el === el) return;
+    observed.current?.ro.disconnect();
+    observed.current = null;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const measure = () => {
+      const style = getComputedStyle(el);
+      const gap = Number.parseFloat(style.columnGap) || 6;
+      const plus = el.querySelector<HTMLElement>(".composer-plus-wrap")?.offsetWidth ?? 0;
+      const actions = el.querySelector<HTMLElement>(".composer-actions")?.offsetWidth ?? 0;
+      const next = { room: el.clientWidth - plus - actions - 2 * gap, family: style.fontFamily, gap };
+      setRoom((prev) => (prev && Math.abs(prev.room - next.room) < 0.5 && prev.family === next.family ? prev : next));
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    observed.current = { el, ro };
+  });
+  useEffect(() => () => observed.current?.ro.disconnect(), []);
+  return room;
+}
+
+/** fitComposerRow for the chips' text in `room` (no room measured yet: no folder). */
+export function composerRowFit(
+  room: RowRoom | null,
+  text: { name: string | null; effort: string | null; folder: string | null; clearable: boolean },
+): RowFit {
+  if (!room) return { folder: false, effort: true };
+  const font = (px: number) => `${px}px ${room.family}`;
+  return fitComposerRow({
+    room: room.room,
+    chip: CHIP_CHROME + (text.name ? textWidth(text.name, font(13)) : 0),
+    effort: text.name && text.effort ? EFFORT_GAP + textWidth(text.effort, font(12)) : 0,
+    folder: text.folder
+      ? room.gap + FOLDER_CHROME + Math.min(FOLDER_TEXT_MAX, textWidth(text.folder, font(13))) + (text.clearable ? FOLDER_CLEAR : 0)
+      : 0,
+  });
 }
 
 /** The pointer type of an event, when the browser says (Safari's clicks are plain MouseEvents). */

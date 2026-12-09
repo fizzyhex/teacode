@@ -5,6 +5,7 @@ import {
   appIconHasForm,
   appIconUrl,
   type AppIconForm,
+  type AppIconVariant,
 } from "@teacode/protocol/app-icon";
 import { currentAppIcon, setAppIcon } from "../state/app-icon.ts";
 import { daemonSettings } from "../state/store.ts";
@@ -15,6 +16,13 @@ const FORMS: Array<{ form: AppIconForm; label: string; tip: string }> = [
   { form: "shape", label: "Shape", tip: "The pin alone, no tile (enamel pins)" },
 ];
 
+/** The forms a group's variants come in: "Detailed and Simple". */
+function groupForms(variants: ReadonlyArray<{ id: AppIconVariant }>): string {
+  return FORMS.filter((f) => variants.some((v) => appIconHasForm(v.id, f.form)))
+    .map((f) => f.label)
+    .join(" and ");
+}
+
 /** Devices -> This device -> App icon: nine variants in three directions, and a form. */
 export function AppIconPicker() {
   const icon = currentAppIcon(daemonSettings.value);
@@ -22,10 +30,21 @@ export function AppIconPicker() {
   const group = APP_ICON_GROUPS.find((g) => g.variants.some((v) => v.id === icon.variant));
   const variant = group?.variants.find((v) => v.id === icon.variant);
   const isDefault = icon.variant === DEFAULT_APP_ICON.variant && icon.form === DEFAULT_APP_ICON.form;
+  // The form the grid shows. Picking one applies it at once when the current
+  // variant has it; Shape on a glaze or riso icon only shows the pins to pick from.
+  const [viewPicked, setView] = useState<AppIconForm | null>(null);
+  const view = viewPicked ?? icon.form;
+  const pickForm = (form: AppIconForm) => {
+    setView(form);
+    if (appIconHasForm(icon.variant, form) && form !== icon.form) void setAppIcon({ variant: icon.variant, form });
+  };
 
   return (
     <div class="mesh-card app-icon-card">
-      <button type="button" class="app-icon-summary" aria-expanded={open} onClick={() => setOpen(!open)}>
+      <button type="button" class="app-icon-summary" aria-expanded={open} onClick={() => {
+          setOpen(!open);
+          setView(null);
+        }}>
         <img class="app-icon-current" src={appIconUrl(icon, 128)} alt="" width={30} height={30} />
         <span class="mesh-row-copy">
           <span class="mesh-row-title">App icon</span>
@@ -40,52 +59,55 @@ export function AppIconPicker() {
       {open && (
         <div class="app-icon-body">
           <div class="app-icon-forms" role="radiogroup" aria-label="Form">
-            {FORMS.map(({ form, label, tip }) => {
-              const available = appIconHasForm(icon.variant, form);
-              return (
-                <button
-                  key={form}
-                  type="button"
-                  role="radio"
-                  aria-checked={icon.form === form}
-                  class={icon.form === form ? "app-icon-form is-on" : "app-icon-form"}
-                  disabled={!available}
-                  title={available ? tip : "Enamel pins only"}
-                  onClick={() => void setAppIcon({ variant: icon.variant, form })}
-                >
-                  {label}
-                </button>
-              );
-            })}
+            {FORMS.map(({ form, label, tip }) => (
+              <button
+                key={form}
+                type="button"
+                role="radio"
+                aria-checked={view === form}
+                class={view === form ? "app-icon-form is-on" : "app-icon-form"}
+                title={tip}
+                onClick={() => pickForm(form)}
+              >
+                {label}
+              </button>
+            ))}
           </div>
 
-          {APP_ICON_GROUPS.map((g) => (
-            <div key={g.direction} class="app-icon-group">
-              <div class="app-icon-group-label">{g.title}</div>
-              <div class="app-icon-grid" role="radiogroup" aria-label={g.title}>
-                {g.variants.map((v) => {
-                  // Each tile previews the chosen form where the variant has it.
-                  const form = appIconHasForm(v.id, icon.form) ? icon.form : "detailed";
-                  const on = icon.variant === v.id;
-                  return (
-                    <button
-                      key={v.id}
-                      type="button"
-                      role="radio"
-                      aria-checked={on}
-                      class={on ? "app-icon-tile is-on" : "app-icon-tile"}
-                      title={v.title}
-                      onClick={() => void setAppIcon({ variant: v.id, form })}
-                    >
-                      <img src={appIconUrl({ variant: v.id, form }, 128)} alt={v.title} width={52} height={52} loading="lazy" />
-                      <span class="app-icon-tile-name">{v.title}</span>
-                      {v.id === DEFAULT_APP_ICON.variant && <span class="app-icon-default">Default</span>}
-                    </button>
-                  );
-                })}
+          {APP_ICON_GROUPS.map((g) => {
+            // A form some variants lack (Shape: enamel pins only) greys theirs out and says why, once per group.
+            const lacks = !g.variants.some((v) => appIconHasForm(v.id, view));
+            return (
+              <div key={g.direction} class={lacks ? "app-icon-group is-off" : "app-icon-group"}>
+                <div class="app-icon-group-label">
+                  {g.title}
+                  {lacks && <span class="app-icon-group-why"> · {groupForms(g.variants)} only</span>}
+                </div>
+                <div class="app-icon-grid" role="radiogroup" aria-label={g.title}>
+                  {g.variants.map((v) => {
+                    const has = appIconHasForm(v.id, view);
+                    const on = has && icon.variant === v.id && icon.form === view;
+                    return (
+                      <button
+                        key={v.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={on}
+                        class={on ? "app-icon-tile is-on" : "app-icon-tile"}
+                        title={has ? v.title : `${v.title}: ${groupForms(g.variants)} only`}
+                        disabled={!has}
+                        onClick={() => void setAppIcon({ variant: v.id, form: view })}
+                      >
+                        <img src={appIconUrl({ variant: v.id, form: view }, 128)} alt={v.title} width={52} height={52} loading="lazy" />
+                        <span class="app-icon-tile-name">{v.title}</span>
+                        {v.id === DEFAULT_APP_ICON.variant && <span class="app-icon-default">Default</span>}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
 
           <p class="app-icon-note">
             Changes the tab and desktop icons now. An installed app keeps its home-screen icon until it's reinstalled.

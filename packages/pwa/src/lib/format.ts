@@ -122,6 +122,15 @@ export function pendingFolderLabel(path: string): string {
   return parts.length === 0 ? "~" : parts.slice(-2).join("/");
 }
 
+/** A path's last segment (`C:\a\proj\` -> `proj`, `~/teacode/ab12` -> `ab12`). */
+function lastSegment(path: string): string {
+  const parts = path
+    .replaceAll("\\", "/")
+    .split("/")
+    .filter((p) => p && p !== "~");
+  return parts.pop() ?? path;
+}
+
 export interface FolderChip {
   /** What the chip says. */
   label: string;
@@ -140,12 +149,12 @@ export interface FolderChip {
 export function folderChip(session: { cwd?: string; pendingCwd?: string }): FolderChip {
   const folder = sessionFolder(session.cwd);
   if (folder) {
-    const name = folder.replaceAll("\\", "/").split("/").filter(Boolean).pop() ?? folder;
-    return { label: name, title: folder, kind: "set", clearable: true };
+    return { label: lastSegment(folder), title: folder, kind: "set", clearable: true };
   }
   if (session.pendingCwd && session.cwd?.trim() !== "~") {
     return {
-      label: pendingFolderLabel(session.pendingCwd),
+      // Its own name ("ab12cd34"), as a made folder reads; the tooltip and the sheet give the path.
+      label: lastSegment(session.pendingCwd),
       title: `Created when you send your first message (${session.pendingCwd})`,
       kind: "pending",
       clearable: true,
