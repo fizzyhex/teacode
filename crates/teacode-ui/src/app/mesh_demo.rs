@@ -73,6 +73,7 @@ pub fn demo_settings() -> DaemonSettingsInfo {
             },
         ],
         push_idle_minutes: Some(3),
+        app_icon: None,
     }
 }
 

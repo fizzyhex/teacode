@@ -85,6 +85,7 @@ macro_rules! details_mut {
 }
 
 mod agent_commands;
+mod app_icon_picker;
 mod approvals;
 mod asks;
 mod browser_tabs;
@@ -3110,7 +3111,7 @@ impl TeaCodeApp {
                 self.principal = Some(principal);
             }
             DaemonEvent::SettingsUpdated { settings } => {
-                self.devices_ui.settings = settings;
+                self.adopt_settings(settings, cx);
             }
             DaemonEvent::PeersUpdated { peers } => {
                 self.devices_ui.peers = peers;
@@ -14115,6 +14116,7 @@ impl Render for TeaCodeApp {
                     install_progress: self.devices_ui.install_progress.clone(),
                     adding_endpoint: self.devices_ui.adding_endpoint,
                     endpoint_error: self.devices_ui.endpoint_error.clone(),
+                    app_icon_open: self.devices_ui.app_icon_open,
                 },
             )
         }));
