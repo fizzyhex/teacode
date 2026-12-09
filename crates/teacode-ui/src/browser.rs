@@ -24,7 +24,69 @@ const MAX_LOG_ENTRIES: usize = 200;
 pub struct BrowserLogEntry {
     pub kind: String, // "log" | "warn" | "error" | "network"
     pub text: String,
-    pub ts: String,
+    /// When the app received it, in milliseconds since the Unix epoch (UTC).
+    pub at_ms: i64,
+}
+
+/// Now, in milliseconds since the Unix epoch.
+pub fn now_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Appends to a tab's log ring, dropping the oldest past the cap. Errors and failed requests
+/// count towards the tab's error badge.
+pub fn record_log(
+    logs: &mut VecDeque<BrowserLogEntry>,
+    error_count: &mut usize,
+    kind: impl Into<String>,
+    text: impl Into<String>,
+    at_ms: i64,
+) {
+    let kind = kind.into();
+    if kind == "error" || kind == "network" {
+        *error_count += 1;
+    }
+    if logs.len() >= MAX_LOG_ENTRIES {
+        logs.pop_front();
+    }
+    logs.push_back(BrowserLogEntry { kind, text: text.into(), at_ms });
+}
+
+/// A failed request as a log line: `GET https://x/y -> 404`, or `-> failed` when nothing came
+/// back at all (the page's `fetch` threw: offline, blocked, CORS), which the page reports as 0.
+pub fn network_log_text(method: &str, url: &str, status: u16) -> String {
+    if status == 0 {
+        format!("{method} {url} -> failed")
+    } else {
+        format!("{method} {url} -> {status}")
+    }
+}
+
+/// `tc browser logs` output for the entries (oldest first), on the user's wall clock:
+/// `[14:03:27.412 error] message`. An entry from an earlier local day also names its date
+/// (`[2026-12-08 23:59:58.120 log] ...`), so a long-lived tab's log stays unambiguous.
+pub fn format_log_lines(entries: &VecDeque<BrowserLogEntry>, errors_only: bool, now_unix_secs: i64) -> Vec<String> {
+    let today = civil_day(now_unix_secs);
+    entries
+        .iter()
+        .filter(|e| !errors_only || e.kind == "error" || e.kind == "network")
+        .map(|e| {
+            let secs = e.at_ms.div_euclid(1000);
+            let ms = e.at_ms.rem_euclid(1000);
+            let wall = crate::localtime::to_local_wall(secs);
+            let (y, mo, d, h, mi, _) = crate::localtime::civil_of_wall(wall);
+            let date = if wall.div_euclid(86_400) == today { String::new() } else { format!("{y:04}-{mo:02}-{d:02} ") };
+            format!("[{date}{h:02}:{mi:02}:{:02}.{ms:03} {}] {}", wall.rem_euclid(60), e.kind, e.text)
+        })
+        .collect()
+}
+
+/// The local calendar day (days since the epoch on the local wall clock) of an instant.
+fn civil_day(unix_secs: i64) -> i64 {
+    crate::localtime::to_local_wall(unix_secs).div_euclid(86_400)
 }
 
 #[derive(Debug, Clone)]
@@ -186,19 +248,8 @@ impl BrowserPane {
         format!("{}:browser:{}", self.session_id, self.id)
     }
 
-    pub fn push_log(&mut self, kind: impl Into<String>, text: impl Into<String>, ts: String) {
-        let kind = kind.into();
-        if kind == "error" || kind == "network" {
-            self.error_count += 1;
-        }
-        if self.logs.len() >= MAX_LOG_ENTRIES {
-            self.logs.pop_front();
-        }
-        self.logs.push_back(BrowserLogEntry {
-            kind,
-            text: text.into(),
-            ts,
-        });
+    pub fn push_log(&mut self, kind: impl Into<String>, text: impl Into<String>, at_ms: i64) {
+        record_log(&mut self.logs, &mut self.error_count, kind, text, at_ms);
     }
 
     pub fn navigate(&mut self, raw_url: &str, by_agent: bool, cx: &mut gpui::App) {
@@ -1496,7 +1547,120 @@ pub const BROWSER_INIT_SCRIPT: &str = r##"
 
 #[cfg(test)]
 mod tests {
-    use super::{capture_size, offscreen_bounds, parse_ipc_message, BrowserIpcEvent, BROWSER_INIT_SCRIPT};
+    use super::{
+        capture_size, format_log_lines, network_log_text, now_unix_ms, offscreen_bounds, parse_ipc_message,
+        record_log, BrowserIpcEvent, BrowserLogEntry, BROWSER_INIT_SCRIPT,
+    };
+    use crate::localtime::test_offset;
+    use std::collections::VecDeque;
+
+    /// 2026-12-09T14:03:27.412Z, the instant the page logged in the cases below.
+    const T0_MS: i64 = 1_796_825_007_412;
+
+    /// What the app does with the init script's messages: one log entry per console line or failed request.
+    fn feed(logs: &mut VecDeque<BrowserLogEntry>, errors: &mut usize, body: &str, at_ms: i64) {
+        match parse_ipc_message(body).expect("parses") {
+            BrowserIpcEvent::ConsoleLog { level, text } => record_log(logs, errors, level, text, at_ms),
+            BrowserIpcEvent::NetworkError { method, url, status } => {
+                record_log(logs, errors, "network", network_log_text(&method, &url, status), at_ms)
+            }
+            other => panic!("not a log event: {other:?}"),
+        }
+    }
+
+    fn sample_log() -> (VecDeque<BrowserLogEntry>, usize) {
+        let (mut logs, mut errors) = (VecDeque::new(), 0);
+        // The shapes the page posts: console.log / warn / error, an uncaught error, a fetch that got a
+        // 404, and a fetch that threw (status 0).
+        let bodies = [
+            (r#"{"type":"console_log","level":"log","text":"hello from the test page {\"n\":1}"}"#, 0),
+            (r#"{"type":"console_log","level":"warn","text":"deprecated api"}"#, 250),
+            (r#"{"type":"console_log","level":"error","text":"Uncaught TypeError: x is not a function"}"#, 1_003),
+            (r#"{"type":"network_error","method":"GET","url":"http://127.0.0.1:8080/missing.json","status":404}"#, 1_500),
+            (r#"{"type":"network_error","method":"POST","url":"https://api.example.com/v1/save","status":0}"#, 61_999),
+        ];
+        for (body, dt) in bodies {
+            feed(&mut logs, &mut errors, body, T0_MS + dt);
+        }
+        (logs, errors)
+    }
+
+    #[test]
+    fn log_lines_show_the_real_local_time_with_milliseconds() {
+        let (logs, errors) = sample_log();
+        assert_eq!(errors, 3, "error and network entries drive the badge");
+        let now = T0_MS / 1000 + 90;
+        // A UTC machine.
+        test_offset::with(0, || {
+            assert_eq!(
+                format_log_lines(&logs, false, now),
+                [
+                    r#"[14:03:27.412 log] hello from the test page {"n":1}"#,
+                    "[14:03:27.662 warn] deprecated api",
+                    "[14:03:28.415 error] Uncaught TypeError: x is not a function",
+                    "[14:03:28.912 network] GET http://127.0.0.1:8080/missing.json -> 404",
+                    "[14:04:29.411 network] POST https://api.example.com/v1/save -> failed",
+                ]
+            );
+        });
+        // The same instants on a UTC+5:30 wall clock (the zone shifts hours and minutes together).
+        test_offset::with(5 * 3600 + 1800, || {
+            let lines = format_log_lines(&logs, false, now);
+            assert_eq!(lines[0], r#"[19:33:27.412 log] hello from the test page {"n":1}"#);
+            assert_eq!(lines[4], "[19:34:29.411 network] POST https://api.example.com/v1/save -> failed");
+        });
+    }
+
+    #[test]
+    fn errors_only_keeps_errors_and_failed_requests() {
+        let (logs, _) = sample_log();
+        let lines = test_offset::with(0, || format_log_lines(&logs, true, T0_MS / 1000));
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains(" error]") && lines[1].contains(" network]") && lines[2].contains(" network]"));
+    }
+
+    #[test]
+    fn an_entry_from_an_earlier_local_day_names_its_date() {
+        let (logs, _) = sample_log();
+        // Logged at 14:03 UTC on the 9th; "now" is the next morning.
+        let next_day = T0_MS / 1000 + 20 * 3600;
+        test_offset::with(0, || {
+            let lines = format_log_lines(&logs, false, next_day);
+            assert!(lines[0].starts_with("[2026-12-09 14:03:27.412 log]"), "{}", lines[0]);
+        });
+        // The day boundary is the local one: at UTC+10 the 14:03Z entry is 00:03 on the 10th, so a "now"
+        // an hour later is the same day and no date is shown.
+        test_offset::with(10 * 3600, || {
+            let lines = format_log_lines(&logs, false, T0_MS / 1000 + 3600);
+            assert!(lines[0].starts_with("[00:03:27.412 log]"), "{}", lines[0]);
+        });
+    }
+
+    #[test]
+    fn a_zero_status_reads_as_a_failed_request() {
+        assert_eq!(network_log_text("GET", "http://x/y", 500), "GET http://x/y -> 500");
+        assert_eq!(network_log_text("GET", "http://x/y", 0), "GET http://x/y -> failed");
+    }
+
+    #[test]
+    fn the_ring_keeps_the_newest_entries() {
+        let (mut logs, mut errors) = (VecDeque::new(), 0);
+        for i in 0..250 {
+            record_log(&mut logs, &mut errors, "log", format!("line {i}"), T0_MS + i);
+        }
+        assert_eq!(logs.len(), 200);
+        assert_eq!(logs.front().unwrap().text, "line 50");
+        assert_eq!(logs.back().unwrap().at_ms, T0_MS + 249);
+    }
+
+    #[test]
+    fn now_in_milliseconds_is_a_current_epoch_time() {
+        // Not the fixed 2026-01-01 the log stamps once had (1_767_225_600_000 .. +1 day).
+        let now = now_unix_ms();
+        assert!(now > 1_796_000_000_000, "{now}");
+        let jan1 = 1_767_225_600_000..1_767_225_600_000 + 86_400_000;
+        assert!(!jan1.contains(&now));
+    }
 
     #[test]
     fn capture_size_keeps_a_laid_out_tab_and_replaces_a_default_one() {

@@ -5422,12 +5422,7 @@ impl TeaCodeApp {
                     };
                     let errors_only = cmd.params.get("errorsOnly").and_then(|v| v.as_bool()).unwrap_or(false);
                     let clear = cmd.params.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let lines: Vec<String> = self.browsers[idx]
-                        .logs
-                        .iter()
-                        .filter(|e| !errors_only || e.kind == "error" || e.kind == "network")
-                        .map(|e| format!("[{} {}] {}", e.ts, e.kind, e.text))
-                        .collect();
+                    let lines = crate::browser::format_log_lines(&self.browsers[idx].logs, errors_only, crate::localtime::now_unix());
                     if clear {
                         self.browsers[idx].logs.clear();
                         self.browsers[idx].error_count = 0;
@@ -5690,10 +5685,10 @@ impl TeaCodeApp {
                         }
                     }
                     BrowserIpcEvent::ConsoleLog { level, text } => {
-                        self.browsers[idx].push_log(level, text, now_iso_utc());
+                        self.browsers[idx].push_log(level, text, crate::browser::now_unix_ms());
                     }
                     BrowserIpcEvent::NetworkError { method, url, status } => {
-                        self.browsers[idx].push_log("network", format!("{method} {url} -> {status}"), now_iso_utc());
+                        self.browsers[idx].push_log("network", crate::browser::network_log_text(&method, &url, status), crate::browser::now_unix_ms());
                     }
                     BrowserIpcEvent::TitleChanged { title } => {
                         if !title.trim().is_empty() {
@@ -14730,14 +14725,7 @@ fn flatten_inlines(
 }
 
 fn now_iso_utc() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let h = (secs / 3600) % 24;
-    let m = (secs / 60) % 60;
-    let s = secs % 60;
-    format!("2026-01-01T{:02}:{:02}:{:02}Z", h, m, s)
+    running_tasks::now_rfc3339()
 }
 
 fn rgb_hsla(hex: u32) -> gpui::Hsla {
@@ -15677,6 +15665,17 @@ fn tab_item_el(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `now_iso_utc` once returned a fixed `2026-01-01T..` date, which stamped new browser tabs
+    /// (and a compaction's start) with the wrong day.
+    #[test]
+    fn now_iso_utc_is_the_real_current_time() {
+        let now = now_iso_utc();
+        let parsed = crate::util::parse_rfc3339(&now).expect("parses");
+        let secs = crate::localtime::now_unix();
+        assert!((parsed - secs).abs() <= 2, "{now}");
+        assert!(now.ends_with('Z'), "{now}");
+    }
 
     fn run_row(id: &str, tool: &str, command: Option<&str>, status: &str, exit: Option<i32>) -> TimelineItem {
         TimelineItem::Tool(
