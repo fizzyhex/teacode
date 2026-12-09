@@ -4,7 +4,8 @@ import { access } from "node:fs/promises";
 import { basename } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseAskQuestions } from "@teacode/protocol";
-import { ASK_HELP, BROWSER_HELP, DELEGATE_HELP, formatMcpServerLine, MCP_HELP,PS_HELP, SKILL_HELP, STOP_HELP, SWITCH_HELP, TAB_HELP, WAIT_HELP } from "../context/system-prompt.ts";
+import { ASK_HELP, BROWSER_HELP, DELEGATE_HELP, formatMcpServerLine, MCP_HELP,PS_HELP, SKILL_HELP, STOP_HELP, SWITCH_HELP, TAB_HELP, TIP_HELP, WAIT_HELP } from "../context/system-prompt.ts";
+import { tipCommandFromArgv } from "../tips/command.ts";
 import {
   executeEditFile,
   executeReadFile,
@@ -53,6 +54,8 @@ Tools:
       Send a markdown message to the user (accepts positional text or stdin).
   ask ['<json>'] | --wait <id> | --status <id>
       Ask the user 1-4 multiple-choice questions in a card and wait for the answers (tc ask --help).
+  tip "<title>" [--why <text>] [--action <label>] [-- <command...>] | --status <id> | --remove <id>
+      Leave the user a decision they own; the command runs only if they accept (tc tip --help).
   notify [message]
       Trigger/wake the agent with a message (accepts positional text or stdin).
   wait <sh-id> [--timeout <seconds>]
@@ -103,6 +106,7 @@ Send a markdown message to the user. Reads stdin if no positional message is giv
   notify: `Usage: teacode notify [message]
 Wake/trigger the agent with a <note> message. Reads stdin if no positional message is given.`,
   ask: ASK_HELP,
+  tip: TIP_HELP,
   wait: WAIT_HELP,
   ps: PS_HELP,
   stop: STOP_HELP,
@@ -632,6 +636,66 @@ async function waitForAsk(rawId: string): Promise<string> {
     }
     if (res.status !== "pending") return String(res.text ?? "");
   }
+}
+
+/** `tc tip`: leave the user a decision (see TIP_HELP). */
+async function cmdTip(args: string[]): Promise<void> {
+  const dash = args.indexOf("--");
+  const opts = dash >= 0 ? args.slice(0, dash) : args;
+  const command = dash >= 0 ? args.slice(dash + 1) : [];
+  if (opts.includes("--help") || opts.includes("-h")) {
+    console.log(TOOL_HELP.tip);
+    return;
+  }
+  const values: Record<string, string> = {};
+  const positional: string[] = [];
+  for (let i = 0; i < opts.length; i++) {
+    const a = opts[i]!;
+    const m = /^--(why|action|key|status|remove)(?:=(.*))?$/s.exec(a);
+    if (m) {
+      const value = m[2] ?? opts[++i];
+      if (value === undefined) throw new Error(`${a} needs a value.\n\n${TOOL_HELP.tip}`);
+      values[m[1]!] = value;
+    } else if (/^-{1,2}[a-z]/i.test(a)) {
+      throw new Error(`Unknown option ${a}.\n\n${TOOL_HELP.tip}`);
+    } else positional.push(a);
+  }
+  if (!DAEMON_HTTP || !SESSION_ID) {
+    throw new Error("teacode tip requires an active teacode session (TEACODE_DAEMON_HTTP / TEACODE_SESSION_ID not set).");
+  }
+  const call = async (endpoint: string, body: Record<string, unknown>) => {
+    const res = await fetch(`${DAEMON_HTTP}${endpoint}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(DAEMON_TOKEN ? { authorization: `Bearer ${DAEMON_TOKEN}` } : {}),
+      },
+      body: JSON.stringify({ sessionId: SESSION_ID, subagentId: SUBAGENT_ID || undefined, ...body }),
+    });
+    const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!res.ok) {
+      console.error(`tc tip: ${typeof json.error === "string" ? json.error : `daemon error ${res.status}`}`);
+      process.exit(res.status === 400 ? 2 : 1);
+    }
+    return json;
+  };
+  if (values.status !== undefined || values.remove !== undefined) {
+    const res = values.status !== undefined
+      ? await call("/api/tip/status", { tipId: values.status })
+      : await call("/api/tip/remove", { tipId: values.remove });
+    console.log(String(res.text ?? ""));
+    return;
+  }
+  const title = positional.join(" ").trim();
+  if (!title) throw new Error(`Missing the tip's title.\n\n${TOOL_HELP.tip}`);
+  const res = await call("/api/tip", {
+    title,
+    why: values.why,
+    action: values.action,
+    key: values.key,
+    command: command.length > 0 ? tipCommandFromArgv(command) : undefined,
+  });
+  console.log(String(res.text ?? ""));
 }
 
 /** Poll window per `/api/shell/wait` call; the daemon holds each one at most this long. */
@@ -1530,6 +1594,9 @@ async function main(): Promise<void> {
       break;
     case "ask":
       await cmdAsk(rest);
+      break;
+    case "tip":
+      await cmdTip(rest);
       break;
     case "delegate":
       await cmdDelegate(rest);

@@ -1,9 +1,11 @@
 import { z } from "zod";
 import { PEER_SESSION_ID_RE, SAFE_ID_RE } from "./session-ref.ts";
 import { AskAnswersSchema, AskInfoSchema, AskNotesSchema, ASK_LIMITS } from "./asks.ts";
+import { TipInfoSchema } from "./tips.ts";
 
 export * from "./session-ref.ts";
 export * from "./asks.ts";
+export * from "./tips.ts";
 
 // ---------------------------------------------------------------------------
 // Protocol version and daemon capabilities
@@ -1199,6 +1201,18 @@ export type McpCallResult = z.infer<typeof McpCallResultSchema>;
 // Daemon settings (`<TEACODE_HOME>/settings.json`)
 // ---------------------------------------------------------------------------
 
+/**
+ * What starts a local model server at sign-in, so teacode can offer to turn it
+ * on (a tip) when the server answers but wouldn't come back after a restart.
+ *  - scheduled-task: a Windows Task Scheduler task, `name` as schtasks takes it ("\strata-gsq")
+ *  - systemd-user:   a systemd user unit ("llama-server.service")
+ */
+export const EndpointAutostartSchema = z.object({
+  kind: z.enum(["scheduled-task", "systemd-user"]),
+  name: z.string().regex(/^[\\/A-Za-z0-9 ._@-]{1,128}$/, "Use letters, digits, spaces and \\ / . _ @ -"),
+});
+export type EndpointAutostart = z.infer<typeof EndpointAutostartSchema>;
+
 /** An OpenAI-compatible endpoint the owner added by hand (vLLM, a proxy, a remote Ollama...). */
 export const OpenAICompatEndpointSchema = z.object({
   /** Becomes the provider id of its models; letters, digits, `.`, `_`, `-`. */
@@ -1206,6 +1220,11 @@ export const OpenAICompatEndpointSchema = z.object({
   /** Base URL including `/v1`, e.g. "http://127.0.0.1:8000/v1" (a missing `/v1` is added). */
   baseUrl: z.string().url(),
   apiKey: z.string().optional(),
+  /**
+   * What starts it at sign-in (settings.json). In `settings.set`, an entry without it
+   * keeps the saved one and `null` clears it.
+   */
+  autostart: EndpointAutostartSchema.nullish(),
 });
 export type OpenAICompatEndpoint = z.infer<typeof OpenAICompatEndpointSchema>;
 
@@ -1714,6 +1733,17 @@ export const RpcMethods = {
     pushIdleMinutes: z.number().int().min(1).max(240).optional(),
     endpoints: z.array(OpenAICompatEndpointSchema).max(32).optional(),
   }),
+
+  // --- Tips (owner only): decisions left for the user (see tips.ts) ---
+  /** Open tips, and any being run or just run. Result: TipInfo[]. */
+  "tips.list": z.object({}),
+  /**
+   * Run a tip's action, exactly the command it shows. Result: TipInfo (state "running");
+   * the outcome follows in `tips.updated`.
+   */
+  "tip.accept": z.object({ tipId: z.string() }),
+  /** Close a tip: "Not now" puts it off for a few days, `forever` ("Don't show again") for good. Result: { ok }. */
+  "tip.dismiss": z.object({ tipId: z.string(), forever: z.boolean().optional() }),
 
   // --- teacode Mesh: peers (owner only, except the auth.peerLink handshake) ---
   /** Result: PeerInfo[] from the last discovery (linked peers first). */
@@ -2318,6 +2348,11 @@ export const DaemonEventSchema = z.discriminatedUnion("type", [
     type: z.literal("model.chunk"),
     requestId: z.string(),
     chunk: WireStreamChunkSchema,
+  }),
+  /** Owner only: the tips changed (every tip `tips.list` would return). */
+  z.object({
+    type: z.literal("tips.updated"),
+    tips: z.array(TipInfoSchema),
   }),
   /** Owner only: MCP servers, their status, tools or toggles changed (here or on a linked device). */
   z.object({

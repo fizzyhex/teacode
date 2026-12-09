@@ -77,6 +77,9 @@ import {
   type SessionFileTranscript,
 } from "./web.ts";
 import { statTranscriptFiles } from "./file-stat.ts";
+import { handleTipApi } from "./tip-api.ts";
+import { TipService, type TipDetector, type TipRunner } from "../tips/tip-service.ts";
+import { autostartDetector } from "../tips/detectors.ts";
 
 interface ClientState {
   connId: string;
@@ -165,6 +168,8 @@ export interface RpcServerOptions {
   pushSettleMs?: number;
   /** teacode Mesh overrides (tests: peer connector, discovery probes). */
   mesh?: MeshOptions;
+  /** Tip overrides (tests: detectors instead of the built-in ones, a runner instead of spawning). */
+  tips?: { detectors?: TipDetector[]; runner?: TipRunner };
 }
 
 /** WebSocket close codes the access layer uses. */
@@ -183,6 +188,7 @@ const OWNER_ONLY_EVENTS = new Set<DaemonEvent["type"]>([
   "peers.updated",
   "peer.install.progress",
   "mcp.updated",
+  "tips.updated",
 ]);
 /** Events that are only ever sent to one connection, never broadcast. */
 const TARGETED_EVENTS = new Set<DaemonEvent["type"]>([
@@ -246,6 +252,8 @@ export class DaemonRpcServer implements UiCommandRouter {
   readonly mesh: MeshService;
   /** `peer.install` (created on first use). */
   private peerInstaller: PeerInstaller | null = null;
+  /** Decisions left for the owner (`tc tip`, built-in detectors). */
+  readonly tips: TipService;
 
   constructor(
     private readonly engine: SessionEngine,
@@ -258,6 +266,13 @@ export class DaemonRpcServer implements UiCommandRouter {
     const initialSettings = readSettings(home);
     this.engine.registry.permissions.setApprovalsEnabled(initialSettings.approvals);
     this.engine.registry.setLicensingPref(initialSettings.licensing);
+    this.tips = new TipService({
+      home,
+      now,
+      runner: opts.tips?.runner,
+      emit: (tips) => this.broadcastEvent({ type: "tips.updated", tips }),
+    });
+    this.tips.setDetectors(opts.tips?.detectors ?? [autostartDetector({ endpoints: () => readSettings(this.home).endpoints })]);
     this.engine.registry.setNicknames(initialSettings.nicknames);
     void this.engine.registry.setOpenAICompatEndpoints(initialSettings.endpoints).catch(() => {});
     this.device = loadDeviceIdentity(home);
@@ -357,7 +372,9 @@ export class DaemonRpcServer implements UiCommandRouter {
 
     this.unsubscribeEngine = this.engine.onEvent((event) => {
       this.broadcastEvent(event);
+      if (event.type === "session.deleted") this.tips.dropSession(event.sessionId);
     });
+    this.tips.start();
     this.engine.setUiCommandRouter(this);
     // `tc switch` tickets act with their message author's access as it is now.
     this.engine.setAuthorAccessCheck((author, sessionId) => {
@@ -565,6 +582,9 @@ export class DaemonRpcServer implements UiCommandRouter {
       server.timeout(req, 0);
       try {
         const body = (await req.json()) as Record<string, unknown>;
+        if (url.pathname === "/api/tip" || url.pathname.startsWith("/api/tip/")) {
+          return await handleTipApi(this.tips, this.engine, url.pathname, body);
+        }
         return await handleAgentApiHolding(this.engine, url.pathname, body);
       } catch (err) {
         return Response.json({ error: err instanceof Error ? err.message : String(err) }, { status: 500 });
@@ -1773,7 +1793,11 @@ export class DaemonRpcServer implements UiCommandRouter {
         }
         // Save first: a setting that can't be kept shouldn't take effect.
         const saved = writeSettings(this.home, patch);
-        if (patch.endpoints) void this.engine.registry.setOpenAICompatEndpoints(saved.endpoints).catch(() => {});
+        if (patch.endpoints) {
+          void this.engine.registry.setOpenAICompatEndpoints(saved.endpoints).catch(() => {});
+          // An endpoint's autostart may have come or gone.
+          void this.tips.refresh();
+        }
         // "Available to my devices": serve on the tailnet now (and at every start, see start()).
         // Off stops it; RemoteManager only ever removes the serve handler teacode configured.
         if (patch.availableToDevices === true) void this.remote.serveStart().catch(() => {});
@@ -1782,6 +1806,15 @@ export class DaemonRpcServer implements UiCommandRouter {
         this.broadcastEvent({ type: "settings.updated", settings: info });
         return info;
       }
+
+      // --- Tips (owner only) ------------------------------------------------------
+      case "tips.list":
+        this.tips.refreshIfStale();
+        return this.tips.list();
+      case "tip.accept":
+        return this.tips.accept(params.tipId as string);
+      case "tip.dismiss":
+        return { ok: this.tips.dismiss(params.tipId as string, params.forever === true) };
 
       // --- teacode Mesh: peers, linking, remote model streaming ----------------
       case "peers.list":
@@ -1901,6 +1934,7 @@ export class DaemonRpcServer implements UiCommandRouter {
   async stop(): Promise<void> {
     // Remove what we configured in Tailscale before the listeners go away.
     this.mesh.stop();
+    this.tips.stop();
     await this.remote.shutdown().catch(() => {});
     for (const kind of ["serve", "share"] as const) this.releaseListener(kind);
     this.detachPush?.();
