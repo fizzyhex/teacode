@@ -1,4 +1,4 @@
-import type { ApprovalMode, ReviewerConfig, ToolReview } from "./protocol.ts";
+import type { ApprovalMode, ClassifierCutoff, ReviewerConfig, ToolReview } from "./protocol.ts";
 
 /** The three modes, least to most checking (mirrors `ApprovalMode` in the desktop's protocol_approvals.rs). */
 export const APPROVAL_MODES: ReadonlyArray<{ mode: ApprovalMode; label: string; short: string; blurb: string }> = [
@@ -40,6 +40,21 @@ export function reviewDetail(review: ToolReview): string {
 export function reviewSummary(review: ToolReview): string {
   const verb = review.decision === "allow" ? "Approved by" : review.decision === "deny" ? "Denied by" : "Asked you via";
   return `${verb} ${reviewDetail(review)}`;
+}
+
+/**
+ * A model Claude Code can call by its own id (mirrors isClaudeModel in the
+ * daemon's claude-launch.ts): only these can be Claude Code's classifier
+ * once its own classifier requests end (the daemon owns the date).
+ */
+export function isClaudeModel(model: { provider: string; id: string }): boolean {
+  return model.provider === "anthropic" || model.provider === "claude-code" || /^claude-/i.test(model.id);
+}
+
+/** A reviewer model's menu text: "Qwen · ends 15 Jan 2027" before the date, "Qwen · not available" after it (non-Claude models under Claude Code's classifier). */
+export function cutoffModelLabel(name: string, model: { provider: string; id: string }, cutoff: ClassifierCutoff | undefined): string {
+  if (!cutoff || isClaudeModel(model)) return name;
+  return cutoff.ended ? `${name} · not available` : `${name} · ends ${cutoff.label}`;
 }
 
 /** A reviewer choice as one select value: "" (same as the level above), "own", "teacode" or "model:<provider>/<id>". */

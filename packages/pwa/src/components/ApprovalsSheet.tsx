@@ -1,6 +1,6 @@
 import { useRef, useState } from "preact/hooks";
-import type { ApprovalAgentInfo, ApprovalMode, ModelInfo, ReviewerConfig } from "../lib/protocol.ts";
-import { APPROVAL_MODES, approvalModeIcon, approvalModeLabel, reviewerChoice, reviewerFromChoice } from "../lib/approvals.ts";
+import type { ApprovalAgentInfo, ApprovalMode, ClassifierCutoff, ModelInfo, ReviewerConfig } from "../lib/protocol.ts";
+import { APPROVAL_MODES, approvalModeIcon, approvalModeLabel, cutoffModelLabel, isClaudeModel, reviewerChoice, reviewerFromChoice } from "../lib/approvals.ts";
 import {
   approvalsInfo,
   approvalsLoading,
@@ -28,11 +28,33 @@ function reviewerModels(list: readonly ModelInfo[]): ModelInfo[] {
   );
 }
 
+/**
+ * "Ends 15 Jan 2027", muted, where Claude Code's classifier runs on a
+ * non-Claude model; a tap (or hover) gives the technical note.
+ */
+function CutoffTag({ cutoff }: { cutoff: ClassifierCutoff | undefined }) {
+  const [open, setOpen] = useState(false);
+  if (!cutoff || !cutoff.inUse || cutoff.ended) return null;
+  return (
+    <>
+      <button type="button" class="approvals-cutoff" title={cutoff.note} aria-expanded={open} onClick={() => setOpen(!open)}>
+        Ends {cutoff.label}
+      </button>
+      {open && (
+        <div class="approvals-note approvals-model-note" role="note">
+          {cutoff.note}
+        </div>
+      )}
+    </>
+  );
+}
+
 function ReviewerSelect({
   value,
   inherit,
   own,
   modelOff,
+  cutoff,
   label,
   onChange,
   onModelOff,
@@ -44,6 +66,8 @@ function ReviewerSelect({
   own?: string | boolean;
   /** Models are greyed out (the agent's own reviewer takes none): picking one calls onModelOff instead. */
   modelOff?: boolean;
+  /** Claude Code's classifier: non-Claude models say when they end, and are greyed once they have. */
+  cutoff?: ClassifierCutoff;
   label: string;
   onChange: (choice: string) => void;
   onModelOff?: () => void;
@@ -56,7 +80,9 @@ function ReviewerSelect({
       value={value}
       onChange={(e) => {
         const el = e.target as HTMLSelectElement;
-        if (modelOff && el.value.startsWith("model:")) {
+        const picked = el.value.startsWith("model:") ? el.value.slice("model:".length).split("/") : null;
+        const cutoffOff = Boolean(cutoff?.ended) && picked !== null && !isClaudeModel({ provider: picked[0] ?? "", id: picked.slice(1).join("/") });
+        if ((modelOff || cutoffOff) && picked) {
           // A disabled option can't be tapped at all, so it stays pickable and explains itself instead.
           el.value = value;
           onModelOff?.();
@@ -68,16 +94,20 @@ function ReviewerSelect({
       {inherit && <option value="">Same as default</option>}
       {own && <option value="own">{typeof own === "string" ? `Agent's own (${own})` : "Agent's own"}</option>}
       <option value="teacode">teacode reviewer · session model</option>
-      {list.map((m) => (
-        <option
-          key={`${m.provider}/${m.id}`}
-          value={`model:${m.provider}/${m.id}`}
-          class={modelOff ? "approvals-option-off" : undefined}
-          aria-disabled={modelOff ? "true" : undefined}
-        >
-          {modelOff ? `${m.nickname || m.displayName} · not available` : m.nickname || m.displayName}
-        </option>
-      ))}
+      {list.map((m) => {
+        const off = modelOff || (cutoff?.ended && !isClaudeModel(m));
+        const name = m.nickname || m.displayName;
+        return (
+          <option
+            key={`${m.provider}/${m.id}`}
+            value={`model:${m.provider}/${m.id}`}
+            class={off ? "approvals-option-off" : undefined}
+            aria-disabled={off ? "true" : undefined}
+          >
+            {modelOff ? `${name} · not available` : cutoffModelLabel(name, m, cutoff)}
+          </option>
+        );
+      })}
     </select>
   );
 }
@@ -110,10 +140,11 @@ function AgentRow({ agent, mode, reviewer, rules }: { agent: ApprovalAgentInfo; 
       <div class="mesh-row-copy">
         <div class="mesh-row-title">{agent.label}</div>
         <div class="approvals-row-sub">{agent.ownReviewer ?? "No own reviewer: uses teacode's reviewer"}</div>
+        <CutoffTag cutoff={agent.classifierCutoff} />
         {agent.note && <div class="approvals-note approvals-agent-note">{agent.note}</div>}
-        {showModelNote && agent.modelNote && (
+        {showModelNote && (agent.modelNote ?? agent.classifierCutoff?.note) && (
           <div class="approvals-note approvals-model-note" role="note">
-            {agent.modelNote}
+            {agent.modelNote ?? agent.classifierCutoff?.note}
           </div>
         )}
       </div>
@@ -124,6 +155,7 @@ function AgentRow({ agent, mode, reviewer, rules }: { agent: ApprovalAgentInfo; 
           inherit
           own={agent.ownReviewer}
           modelOff={Boolean(agent.modelNote)}
+          cutoff={agent.classifierCutoff}
           onModelOff={() => setShowModelNote(true)}
           label={`${agent.label}: reviewer`}
           onChange={(c) => void configureApprovals({ agentId: agent.id, reviewer: reviewerFromChoice(c, Boolean(agent.ownReviewer), rules) })}
@@ -207,7 +239,12 @@ export function ApprovalsSheet() {
                         Change
                       </button>
                     </div>
-                    {session.reviewerNote && <div class="approvals-note">{session.reviewerNote}</div>}
+                    {session.reviewerNote && (
+                      <div class="approvals-note" title={session.classifierCutoff?.ended ? session.classifierCutoff.note : undefined}>
+                        {session.reviewerNote}
+                      </div>
+                    )}
+                    <CutoffTag cutoff={session.classifierCutoff} />
                     <div class="approvals-foot-row">
                       <span class="approvals-foot-key">{session.mode ? "Applies to this session" : `Following the default (${approvalModeLabel(config!.mode)})`}</span>
                       {session.mode && (

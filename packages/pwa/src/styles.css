@@ -8630,6 +8630,20 @@ button.tc-chip:active {
   color: var(--text-muted);
 }
 
+/* "Ends 15 Jan 2027" next to Claude Code's classifier on a non-Claude model; a tap shows why. */
+.approvals-cutoff {
+  align-self: flex-start;
+  border: 0;
+  background: none;
+  padding: 2px 0;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 11.5px;
+  text-align: left;
+  text-decoration: underline dotted;
+  text-underline-offset: 2px;
+}
+
 .approvals-agent-note {
   margin-top: 4px;
   font-size: 11.5px;

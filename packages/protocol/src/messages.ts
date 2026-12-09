@@ -474,6 +474,27 @@ export const ApprovalsConfigSchema = z.object({
 });
 export type ApprovalsConfig = z.infer<typeof ApprovalsConfigSchema>;
 
+/**
+ * Claude Code's own classifier requests (the ones a non-Claude model answers
+ * through teacode's gateway) end on a date Claude Code announces
+ * (`auto_mode_check_ends`); after it Anthropic's server-side check decides,
+ * and that needs a Claude model. The daemon owns the date: clients show the
+ * label, grey the non-Claude models once `ended`, and show `note` on tap/hover.
+ */
+export const ClassifierCutoffSchema = z.object({
+  /** ISO date, e.g. "2027-01-15". */
+  date: z.string(),
+  /** For display, e.g. "15 Jan 2027". */
+  label: z.string(),
+  /** The date has passed on the daemon's clock. */
+  ended: z.boolean(),
+  /** Claude Code's classifier runs on a non-Claude model here (the saved choice, resolved to this agent or session). */
+  inUse: z.boolean(),
+  /** The technical note: why it ends, and what happens instead. */
+  note: z.string(),
+});
+export type ClassifierCutoff = z.infer<typeof ClassifierCutoffSchema>;
+
 /** One agent's row in Settings -> Approvals. */
 export const ApprovalAgentInfoSchema = z.object({
   id: z.string(),
@@ -482,8 +503,10 @@ export const ApprovalAgentInfoSchema = z.object({
   ownReviewer: z.string().optional(),
   /** Its own reviewer can't take a model (Codex's guardian): model choices are greyed out, and this says why. */
   modelNote: z.string().optional(),
-  /** Why its own reviewer can't run as set up (e.g. Claude Code too old for auto mode); teacode's stands in. */
+  /** Why its own reviewer can't run as set up (e.g. Claude Code too old for auto mode, or its classifier model's end date passed); teacode's stands in. */
   note: z.string().optional(),
+  /** Claude Code only: when its classifier stops working on non-Claude models. */
+  classifierCutoff: ClassifierCutoffSchema.optional(),
 });
 export type ApprovalAgentInfo = z.infer<typeof ApprovalAgentInfoSchema>;
 
@@ -501,6 +524,8 @@ export const SessionApprovalsSchema = z.object({
   reviewerLabel: z.string(),
   /** Why the agent's own reviewer isn't the one used, e.g. a model Claude's auto mode refuses. */
   reviewerNote: z.string().optional(),
+  /** Claude Code sessions: when its classifier stops working on non-Claude models. */
+  classifierCutoff: ClassifierCutoffSchema.optional(),
 });
 export type SessionApprovals = z.infer<typeof SessionApprovalsSchema>;
 
