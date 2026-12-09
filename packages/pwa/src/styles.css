@@ -8625,6 +8625,18 @@ button.tc-chip:active {
   color: var(--accent-amber);
 }
 
+/* A greyed model choice for an agent whose own reviewer takes none (Codex): picking it explains why. */
+.approvals-option-off {
+  color: var(--text-muted);
+}
+
+.approvals-model-note {
+  margin-top: 4px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+}
+
 .approvals-link {
   flex-shrink: 0;
   border: 0;

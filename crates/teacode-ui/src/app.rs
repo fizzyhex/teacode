@@ -4770,9 +4770,12 @@ impl TeaCodeApp {
     fn activate_menu_entry(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(menu) = self.context_menu.take() else { return };
         let menu_pos = menu.position;
-        let Some(MenuEntry::Item { action, disabled: false, .. }) = menu.entries.into_iter().nth(ix) else {
+        let Some(MenuEntry::Item { action, disabled, .. }) = menu.entries.into_iter().nth(ix) else {
             return;
         };
+        if disabled && !matches!(&action, MenuAction::Approvals(a) if a.explains()) {
+            return;
+        }
         let input = menu.input;
         match action {
             MenuAction::CopySelection => self.copy_selection(cx),
@@ -12723,8 +12726,10 @@ impl TeaCodeApp {
             .enumerate()
             .map(|(i, e)| match e {
                 MenuEntry::Separator => div().my(px(4.)).h(px(1.)).bg(colors::BORDER_SUBTLE()).into_any_element(),
-                MenuEntry::Item { icon: entry_icon, label, hint, disabled, danger, checked, .. } => {
+                MenuEntry::Item { icon: entry_icon, label, hint, action, disabled, danger, checked } => {
                     let (disabled, danger, checked) = (*disabled, *danger, *checked);
+                    // Greyed, yet clickable: it explains why it can't be chosen.
+                    let explains = matches!(action, MenuAction::Approvals(a) if a.explains());
                     let highlighted = menu.highlighted == Some(i);
                     let fg = if disabled {
                         colors::TEXT_MUTED()
@@ -12757,7 +12762,7 @@ impl TeaCodeApp {
                         .text_size(px(12.5))
                         .text_color(fg)
                         .when(highlighted && !disabled, |d| d.bg(colors::BG_ACTIVE()))
-                        .when(live && !disabled, |d| {
+                        .when(live && (!disabled || explains), |d| {
                             d.cursor_pointer()
                                 .hover(|s| s.bg(if danger { pill_bg(colors::ACCENT_RED()) } else { colors::BG_HOVER() }))
                                 .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {

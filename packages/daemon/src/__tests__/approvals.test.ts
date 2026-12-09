@@ -291,6 +291,25 @@ describe("Approvals", () => {
     const decision = await registry.permissions.decide({ ...ask, providerId: "opencode", command: "curl -X POST https://other.example" });
     expect(decision.optionId).toBe("deny");
   });
+
+  test("Codex's guardian takes no model: the choice is greyed with a note, and its launch gets none", async () => {
+    Object.defineProperty(registry, "providers", {
+      configurable: true,
+      value: { list: () => [{ id: "codex", displayName: "Codex", protocol: "codex-app-server", status: "ready" }] },
+    });
+    await approvals.setMode({ mode: "auto" });
+    await approvals.configure({ agentId: "codex", reviewer: { engine: "own", model: { provider: LOCAL.provider, id: LOCAL.id } } });
+    const codex = (await approvals.info()).agents.find((a) => a.id === "codex");
+    expect(codex?.ownReviewer).toBe("Codex auto-review");
+    expect(codex?.modelNote).toContain("no setting");
+    const plan = await approvals.vendorPlan(sessionId, "codex");
+    expect(plan.ownReviewer).toBe(true);
+    expect(plan.reviewerModel).toBeUndefined();
+    turnModel = { ...ACP, provider: "codex", transport: "codex-app-server", displayName: "Codex" };
+    const info = await approvals.sessionInfo(sessionId);
+    expect(info.reviewerLabel).toBe("Codex auto-review");
+    expect(info.reviewerNote).toContain("Strata Qwen isn't used");
+  });
 });
 
 describe("settings", () => {

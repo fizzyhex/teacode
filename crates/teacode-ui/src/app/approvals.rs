@@ -21,7 +21,12 @@ pub(super) struct ApprovalsUiState {
     /// The composer chip's popover, where it opened.
     pub popover: Option<Point<Pixels>>,
     pub popover_at: Instant,
+    /// Whose greyed model choice was clicked: an agent id, or `SESSION_NOTE` for this session's reviewer. Its note shows under it.
+    pub model_note_for: Option<String>,
 }
+
+/// `model_note_for` for this session's reviewer (not an agent row).
+const SESSION_NOTE: &str = "\u{0}session";
 
 /// The mode's glyph (Phosphor, like the rest): an open lock, a shield with a star, a raised hand.
 pub(super) fn mode_icon(mode: ApprovalMode) -> Icon {
@@ -53,6 +58,7 @@ impl ApprovalsUiState {
             protected_input,
             popover: None,
             popover_at: Instant::now(),
+            model_note_for: None,
         }
     }
 }
@@ -72,6 +78,15 @@ pub(super) enum ApprovalsMenuAction {
     Reviewer { agent: Option<String>, session: bool, reviewer: Option<ReviewerConfig> },
     /// teacode's reviewer's rules: "teacode" or "claude-code".
     Rules(&'static str),
+    /// A greyed model choice (the agent's own reviewer takes none): shows why under the row it came from.
+    ExplainModel(String),
+}
+
+impl ApprovalsMenuAction {
+    /// Greyed, yet clickable: it explains instead of choosing.
+    pub(super) fn explains(&self) -> bool {
+        matches!(self, ApprovalsMenuAction::ExplainModel(_))
+    }
 }
 
 /// Models a reviewer can run on: rows teacode calls itself (not vendor agents, placeholders or roles).
@@ -115,6 +130,7 @@ impl TeaCodeApp {
         self.mcp_ui.open = false;
         self.run_on_ui.open = false;
         self.approvals_ui.popover = None;
+        self.approvals_ui.model_note_for = None;
         self.approvals_ui.open = true;
         self.approvals_ui.opened_at = Instant::now();
         self.load_approvals(cx);
@@ -201,6 +217,7 @@ impl TeaCodeApp {
                 reviewer.rules = Some(rules.to_string());
                 self.client.call("approvals.configure", "approvals.configure", json!({ "reviewer": reviewer }));
             }
+            ApprovalsMenuAction::ExplainModel(whose) => self.approvals_ui.model_note_for = Some(whose),
         }
         cx.notify();
     }
@@ -477,6 +494,9 @@ impl TeaCodeApp {
             .when_some(sess.reviewer_note.clone(), |d, note| {
                 d.child(div().px(px(10.0)).pb(px(4.0)).text_size(px(11.0)).text_color(colors::ACCENT_AMBER()).child(note))
             })
+            .when_some(self.model_note(info, SESSION_NOTE, Some(&sess.agent_id)), |d, note| {
+                d.child(div().px(px(10.0)).pb(px(4.0)).text_size(px(11.0)).text_color(colors::TEXT_SECONDARY()).child(note))
+            })
             .child(footer_line(
                 div()
                     .text_color(colors::TEXT_MUTED())
@@ -491,6 +511,15 @@ impl TeaCodeApp {
                 },
             ))
             .into_any_element()
+    }
+
+    /// The note for a greyed model choice the user clicked, under `whose` (an agent row or this session).
+    fn model_note(&self, info: &ApprovalsInfo, whose: &str, agent: Option<&String>) -> Option<String> {
+        if self.approvals_ui.model_note_for.as_deref() != Some(whose) {
+            return None;
+        }
+        let agent = agent?;
+        info.agents.iter().find(|x| &x.id == agent)?.model_note.clone()
     }
 
     pub(super) fn approvals_snapshot(&self) -> ApprovalsSnapshot {
@@ -518,8 +547,8 @@ impl TeaCodeApp {
                 icon: None,
                 label: label.into(),
                 hint: None,
+                disabled: action.explains(),
                 action: MenuAction::Approvals(action),
-                disabled: false,
                 danger: false,
                 checked,
             })
@@ -551,6 +580,10 @@ impl TeaCodeApp {
             Some(a) => info.agents.iter().find(|x| &x.id == a).and_then(|x| x.own_reviewer.clone()),
             None => Some(String::new()),
         };
+        // An own reviewer that takes no model (Codex): its model choices are greyed and explain why.
+        let note_agent = if session { info.session.as_ref().map(|s| s.agent_id.clone()) } else { agent.clone() };
+        let model_off = note_agent.as_ref().and_then(|a| info.agents.iter().find(|x| &x.id == a)).is_some_and(|x| x.model_note.is_some());
+        let note_key = if session { SESSION_NOTE.to_string() } else { agent.clone().unwrap_or_default() };
         let current: Option<ReviewerConfig> = if session {
             info.session.as_ref().and_then(|s| s.reviewer.clone())
         } else {
@@ -579,7 +612,11 @@ impl TeaCodeApp {
             let checked = is("", Some(&rm));
             // A model keeps the agent's own reviewer when it has one (Claude's classifier on that model).
             let engine = if own.is_some() { "own" } else { "teacode" };
-            options.push((model_name(m), checked, reviewer(Some(mk(engine, Some(rm))))));
+            if model_off {
+                options.push((format!("{} · not available", model_name(m)), false, ApprovalsMenuAction::ExplainModel(note_key.clone())));
+            } else {
+                options.push((model_name(m), checked, reviewer(Some(mk(engine, Some(rm))))));
+            }
         }
         self.approvals_menu(pos, options, cx);
     }
@@ -733,6 +770,20 @@ impl TeaCodeApp {
                 )
                 .into_any_element();
             defaults.push(setting_row(&format!("agent-{}", agent.id), agent.label.clone(), sub, controls, true));
+            if let Some(note) = self.model_note(info, &agent.id, Some(&agent.id)) {
+                defaults.push(
+                    div()
+                        .id(SharedString::from(format!("{id_pfx}-model-note-{}", agent.id)))
+                        .pl(px(14.0))
+                        .py(px(6.0))
+                        .border_b_1()
+                        .border_color(colors::BORDER_SUBTLE())
+                        .text_size(px(11.0))
+                        .text_color(colors::TEXT_SECONDARY())
+                        .child(note)
+                        .into_any_element(),
+                );
+            }
         }
         let rules = info.config.reviewer.rules.clone().unwrap_or_else(|| "teacode".into());
         defaults.push(setting_row(

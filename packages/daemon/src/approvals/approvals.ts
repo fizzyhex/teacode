@@ -20,6 +20,7 @@ import {
   approvalAgentId,
   DEFAULT_APPROVALS,
   MODE_LABELS,
+  OWN_REVIEWER_MODEL_NOTES,
   OWN_REVIEWERS,
   resolveMode,
   resolveReviewer,
@@ -257,7 +258,8 @@ export class Approvals implements ApprovalPolicy {
     if (reviewerEngine(providerId, reviewer) !== "own" || this.ownUnavailable.has(ownKey(sessionId, providerId))) {
       return { mode, ownReviewer: false };
     }
-    const model = reviewer.model ? this.deps.registry.findModel(reviewer.model.provider, reviewer.model.id) : undefined;
+    // An own reviewer that takes no model (Codex's guardian) runs on its own.
+    const model = reviewer.model && !OWN_REVIEWER_MODEL_NOTES[providerId] ? this.deps.registry.findModel(reviewer.model.provider, reviewer.model.id) : undefined;
     return { mode, ownReviewer: true, ...(model ? { reviewerModel: model } : {}) };
   }
 
@@ -275,7 +277,12 @@ export class Approvals implements ApprovalPolicy {
       // Only agents on this computer (or ones already given a setting): the catalog lists every CLI teacode knows.
       const configured = this.config.agentModes[p.id] || this.config.agentReviewers[p.id];
       if ((p.status === "not_installed" || p.status === "unsupported" || p.status === "checking") && !configured) continue;
-      agents.push({ id: p.id, label: p.displayName, ...(OWN_REVIEWERS[p.id] ? { ownReviewer: OWN_REVIEWERS[p.id] } : {}) });
+      agents.push({
+        id: p.id,
+        label: p.displayName,
+        ...(OWN_REVIEWERS[p.id] ? { ownReviewer: OWN_REVIEWERS[p.id] } : {}),
+        ...(OWN_REVIEWER_MODEL_NOTES[p.id] ? { modelNote: OWN_REVIEWER_MODEL_NOTES[p.id] } : {}),
+      });
     }
     return {
       enabled: this.config.mode !== "unrestricted",
@@ -298,7 +305,9 @@ export class Approvals implements ApprovalPolicy {
     let note: string | undefined;
     if (engine === "own") {
       label = OWN_REVIEWERS[agentId]!;
-      if (model) label = `${label} · ${name(model)}`;
+      const modelNote = OWN_REVIEWER_MODEL_NOTES[agentId];
+      if (model && modelNote) note = `${name(model)} isn't used: ${modelNote}`;
+      else if (model) label = `${label} · ${name(model)}`;
     } else {
       const judge = model ?? (sessionModel && !isNativeAgentTransport(sessionModel.transport) ? sessionModel : undefined);
       label = `teacode reviewer${judge ? ` · ${name(judge)}` : ""}${reviewer.rules === "claude-code" ? " · Claude Code rules" : ""}`;

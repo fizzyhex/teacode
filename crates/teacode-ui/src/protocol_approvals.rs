@@ -94,6 +94,9 @@ pub struct ApprovalAgentInfo {
     pub label: String,
     #[serde(default)]
     pub own_reviewer: Option<String>,
+    /// Its own reviewer takes no model (Codex's guardian): model choices are greyed out, and this says why.
+    #[serde(default)]
+    pub model_note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
