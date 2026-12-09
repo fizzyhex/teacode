@@ -25,7 +25,9 @@ interface StackState {
 }
 
 function uiBinaryPath(release: boolean): string {
-  return path.join(REPO_ROOT, "target", release ? "release" : "debug", UI_BIN_NAME);
+  // Cargo builds into CARGO_TARGET_DIR when it is set (relative to the repo, as cargo reads it).
+  const targetDir = process.env.CARGO_TARGET_DIR ? path.resolve(REPO_ROOT, process.env.CARGO_TARGET_DIR) : path.join(REPO_ROOT, "target");
+  return path.join(targetDir, release ? "release" : "debug", UI_BIN_NAME);
 }
 
 function hostAndPort(): { host: string; port: number; healthUrl: string; wsUrl: string } {

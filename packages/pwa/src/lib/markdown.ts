@@ -476,10 +476,11 @@ function createMarkdownRenderer(agentLinks = true): MarkdownIt {
       }
       return `<div class="md-visual">${icon("stack")}<span>${escapeHtml(kind ? `${kind[0]!.toUpperCase()}${kind.slice(1)} visual` : "Visual")}</span><span class="md-visual-hint">Shown on the desktop</span></div>\n`;
     }
-    // An SVG is drawn once its fence has closed (while it streams, it is its source), by
-    // MessageBody (lib/svgBlock.ts), which falls back to the source.
-    if ((token.meta as { closed?: boolean } | null)?.closed && isSvgFence(token.info, code)) {
-      return `<div class="md-code md-svg-block" data-tc-svg-block="${attr(code)}" data-lang="${attr(fenceLabel(token.info))}"></div>\n`;
+    // An SVG is drawn by MessageBody (lib/svgBlock.ts), which falls back to the source. One whose
+    // fence is still open is drawn as far as it has come (data-open; see RichCode.tsx SvgBlock).
+    if (isSvgFence(token.info, code)) {
+      const open = (token.meta as { closed?: boolean } | null)?.closed ? "" : " data-open";
+      return `<div class="md-code md-svg-block" data-tc-svg-block="${attr(code)}" data-lang="${attr(fenceLabel(token.info))}"${open}></div>\n`;
     }
     // Drawn by MessageBody (lib/mermaid.ts), which falls back to the source.
     if (isMermaidFence(lang)) return `<div class="md-code md-mermaid" data-tc-mermaid="${attr(code)}"></div>\n`;

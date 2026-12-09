@@ -876,6 +876,7 @@ impl TeaCodeApp {
             name,
             base_url,
             has_api_key: !api_key.is_empty(),
+            autostart: None,
         });
 
         if !mesh_demo::is_demo_mesh() {

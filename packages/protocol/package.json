@@ -7,7 +7,8 @@
     "./file-links": "./src/file-links.ts",
     "./file-viewer": "./src/file-viewer.ts",
     "./mentions": "./src/mentions.ts",
-    "./notification-content": "./src/notification-content.ts"
+    "./notification-content": "./src/notification-content.ts",
+    "./tip-pick": "./src/tip-pick.ts"
   },
   "dependencies": {
     "zod": "^3.24.2"

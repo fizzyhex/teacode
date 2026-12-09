@@ -2,6 +2,7 @@ import { constants } from "node:fs";
 import { access, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, extname, isAbsolute, resolve } from "node:path";
 import { homedir } from "node:os";
+import { fileURLToPath } from "node:url";
 import type { MediaKind } from "@teacode/protocol";
 
 export const DEFAULT_MAX_LINES = 2000;
@@ -51,12 +52,33 @@ export function detectMediaType(filePath: string): { kind: MediaKind; mimeType: 
   return null;
 }
 
+/**
+ * A Git Bash (MSYS) path as Windows spells it: `/c/Users/me/a.png` is
+ * `C:/Users/me/a.png`. Git Bash converts arguments it hands to a native program
+ * itself, but not when the path sits inside quotes of a script, an option value or
+ * an agent's own text, so what reaches us may still be the MSYS form. Only on
+ * Windows, where no real folder is called `/c`. Other paths pass through.
+ */
+export function msysToWindowsPath(p: string, platform: string = process.platform): string {
+  if (platform !== "win32") return p;
+  const m = /^\/([a-zA-Z])(?:\/(.*))?$/.exec(p);
+  return m ? `${m[1]!.toUpperCase()}:/${m[2] ?? ""}` : p;
+}
+
 export function resolveFilePath(inputPath: string, cwd = process.cwd()): string {
-  const trimmed = inputPath.trim();
+  let trimmed = inputPath.trim();
+  if (/^file:\/\//i.test(trimmed)) {
+    try {
+      trimmed = fileURLToPath(trimmed);
+    } catch {
+      // Not a file URL after all: treated as a plain path below.
+    }
+  }
   if (trimmed === "~") return homedir();
   if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
     return resolve(homedir(), trimmed.slice(2));
   }
+  trimmed = msysToWindowsPath(trimmed);
   return isAbsolute(trimmed) ? trimmed : resolve(cwd, trimmed);
 }
 

@@ -6,6 +6,7 @@ import { signal } from "@preact/signals";
 import type { ComponentChildren } from "preact";
 import type { ContextUsage, TurnInfo, UsageLimit } from "../lib/protocol.ts";
 import {
+  chartScale,
   contextLine,
   downsample,
   formatCount,
@@ -16,6 +17,7 @@ import {
   limitLine,
   MAX_BARS,
   perfHeadline,
+  scaleFraction,
   sessionPerf,
   type PerfSummary,
 } from "../lib/session-perf.ts";
@@ -45,18 +47,22 @@ function toggleOpen(): void {
 const CHART_W = 276;
 const CHART_H = 44;
 
-/** A bar per turn (or per few turns, past MAX_BARS), newest in the accent, with a faint median line. */
+/**
+ * A bar per turn (or per few turns, past MAX_BARS), newest in the accent, with a
+ * faint median line. The scale zooms to the min-max (see chartScale).
+ */
 function SpeedChart({ s }: { s: PerfSummary }) {
   const bars = downsample(s.series, MAX_BARS);
   const n = bars.length;
-  const top = Math.max(...bars.map((v) => v ?? 0)) * 1.08 || 1;
+  const scale = chartScale(bars, s.median);
   const slot = Math.min(CHART_W / n, 14);
   const gap = slot >= 6 ? 2 : 1;
   const w = Math.max(1, slot - gap);
   const lastIdx = bars.reduce<number>((at, v, i) => (v !== null ? i : at), -1);
-  const y = (v: number) => CHART_H - Math.max(2, (v / top) * CHART_H);
+  const y = (v: number) => CHART_H - Math.max(2, scaleFraction(v, scale) * CHART_H);
   const per = s.series.length > MAX_BARS ? Math.ceil(s.series.length / MAX_BARS) : 1;
-  const title = per > 1 ? `Decode speed, about ${per} turns per bar` : "Decode speed per turn";
+  const what = per > 1 ? `Decode speed, about ${per} turns per bar` : "Decode speed per turn";
+  const title = scale.lo > 0 ? `${what}. Scale starts at ${formatTps(scale.lo)} tok/s` : what;
   return (
     <svg class="mp-perf-chart" viewBox={`0 0 ${CHART_W} ${CHART_H}`} preserveAspectRatio="none" role="img" aria-label={title}>
       <title>{title}</title>
@@ -127,9 +133,6 @@ export function PerfSection({
   const limit = limitLine(limits);
   const tokens = [`${formatCount(s.inputTokens + s.cacheReadTokens + s.cacheWriteTokens)} in`, `${formatCount(s.outputTokens)} out`];
   if (s.cacheShare !== undefined) tokens.push(`${formatPercent(s.cacheShare)} cached`);
-  const turnText = [s.turns === 1 ? "1" : String(s.turns)];
-  if (s.toolCalls > 0) turnText.push(s.toolCalls === 1 ? "1 tool call" : `${s.toolCalls} tool calls`);
-  if (s.failedTurns > 0) turnText.push(`${s.failedTurns} failed`);
 
   return (
     <section class={open ? "mp-perf mp-perf-open" : "mp-perf"}>
@@ -148,7 +151,8 @@ export function PerfSection({
             </div>
           )}
           <div class="mp-perf-rows">
-            <Row label="Turns">{turnText.join(" · ")}</Row>
+            {s.toolCalls > 0 && <Row label="Tool calls">{String(s.toolCalls)}</Row>}
+            {s.failedTurns > 0 && <Row label="Failed">{s.failedTurns === 1 ? "1 turn" : `${s.failedTurns} turns`}</Row>}
             {s.ttftMedianMs !== undefined && <Row label="First token">{formatMs(s.ttftMedianMs)} median</Row>}
             {s.prefillMedianTps !== undefined && <Row label="Prefill">{formatTps(s.prefillMedianTps)} tok/s</Row>}
             {s.draftRate !== undefined && <Row label="Drafts">{formatPercent(s.draftRate)} accepted</Row>}

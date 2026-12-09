@@ -71,7 +71,8 @@ function parseEndpoints(raw: unknown): OpenAICompatEndpoint[] {
     const parsed = OpenAICompatEndpointSchema.safeParse(item);
     if (!parsed.success || seen.has(parsed.data.name)) continue;
     seen.add(parsed.data.name);
-    out.push(parsed.data);
+    const { autostart, ...rest } = parsed.data;
+    out.push(autostart ? { ...rest, autostart } : rest);
   }
   return out;
 }
@@ -164,16 +165,19 @@ export function writeSettings(home: string, patch: Partial<DaemonSettings>): Dae
 /**
  * The new endpoint list for `settings.set`: an entry without `apiKey` keeps
  * the saved key of the endpoint with the same name; `apiKey: ""` clears it.
+ * `autostart` likewise: left out keeps the saved one, `null` clears it.
  */
 export function mergeEndpointKeys(
   saved: readonly OpenAICompatEndpoint[],
   incoming: readonly OpenAICompatEndpoint[],
 ): OpenAICompatEndpoint[] {
-  const keys = new Map(saved.map((e) => [e.name, e.apiKey]));
+  const byName = new Map(saved.map((e) => [e.name, e]));
   return parseEndpoints(
     incoming.map((e) => {
-      const apiKey = e.apiKey === undefined ? keys.get(e.name) : e.apiKey || undefined;
-      return { name: e.name, baseUrl: e.baseUrl, ...(apiKey ? { apiKey } : {}) };
+      const prev = byName.get(e.name);
+      const apiKey = e.apiKey === undefined ? prev?.apiKey : e.apiKey || undefined;
+      const autostart = e.autostart === undefined ? prev?.autostart : e.autostart;
+      return { name: e.name, baseUrl: e.baseUrl, ...(apiKey ? { apiKey } : {}), ...(autostart ? { autostart } : {}) };
     }),
   );
 }
@@ -185,7 +189,12 @@ export function settingsInfo(s: DaemonSettings): DaemonSettingsInfo {
     approvalMode: s.approvals.mode,
     licensing: s.licensing,
     availableToDevices: s.availableToDevices,
-    endpoints: s.endpoints.map((e) => ({ name: e.name, baseUrl: e.baseUrl, hasApiKey: Boolean(e.apiKey) })),
+    endpoints: s.endpoints.map((e) => ({
+      name: e.name,
+      baseUrl: e.baseUrl,
+      hasApiKey: Boolean(e.apiKey),
+      ...(e.autostart ? { autostart: e.autostart } : {}),
+    })),
     pushIdleMinutes: s.pushIdleMinutes,
   };
 }

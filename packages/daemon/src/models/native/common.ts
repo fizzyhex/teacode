@@ -20,6 +20,7 @@ Keep using your own tools for files, search and shell work. TeaCode adds a \`tea
 - \`tc delegate [--model <id>] [prompt]\`: run a subagent in its own tab
 - \`tc user_send <message>\` / \`tc notify <message>\`: message the user, or wake yourself from a background job
 - \`tc ask '<json>'\`: ask the user multiple-choice questions in a card and wait for the answers (\`tc ask --help\`). Use it instead of any built-in question tool
+- \`tc tip "<title>" --action <label> -- <command>\`: leave the user a decision they own; the command runs only if they accept (\`tc tip --help\`)
 - \`tc skill <name|list>\`: load one of the user's skills
 Images the user attaches are included in their message as images; look at them there. \`tc read\` reads text and images only: for any other file type (PDF, audio, video and so on), use your own file-reading tool.
 When you create something visual (an SVG, chart or screenshot), embed it in your reply with Markdown image syntax and an absolute path so it renders inline.`;

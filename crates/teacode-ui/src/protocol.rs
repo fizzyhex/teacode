@@ -211,6 +211,15 @@ pub struct McpServerInfo {
 
 // ---- Daemon settings ------------------------------------------------------------
 
+/// What starts a local model server at sign-in (settings.json), so the daemon
+/// can offer a tip to turn it on. `kind`: "scheduled-task" or "systemd-user".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EndpointAutostart {
+    pub kind: String,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenAICompatEndpointInfo {
@@ -218,6 +227,107 @@ pub struct OpenAICompatEndpointInfo {
     pub base_url: String,
     #[serde(default)]
     pub has_api_key: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autostart: Option<EndpointAutostart>,
+}
+
+// ---- Tips: decisions left for the owner (`tips.list`, `tips.updated`) -----------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TipAction {
+    /// The button, e.g. "Start at sign-in".
+    pub label: String,
+    /// Exactly what accepting runs; the card shows it.
+    pub command: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TipState {
+    Open,
+    Running,
+    Done,
+    Failed,
+    Dismissed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TipResult {
+    pub ok: bool,
+    #[serde(default)]
+    pub exit_code: Option<i64>,
+    #[serde(default)]
+    pub output: String,
+    #[serde(default)]
+    pub finished_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TipInfo {
+    pub id: String,
+    #[serde(default)]
+    pub key: String,
+    /// "teacode" (a built-in detector) or "agent" (`tc tip`).
+    pub source: String,
+    pub title: String,
+    #[serde(default)]
+    pub why: Option<String>,
+    #[serde(default)]
+    pub action: Option<TipAction>,
+    /// The session it belongs to; none: every session on this device.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// The subagent that left it (its tab shows it); none: the main conversation.
+    #[serde(default)]
+    pub subagent_id: Option<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    pub state: TipState,
+    #[serde(default)]
+    pub result: Option<TipResult>,
+    #[serde(default)]
+    pub muted: Option<bool>,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+/// The agent tips that sit in a transcript, each where its agent left it
+/// (protocol tip-pick.ts): the open session's (in a subagent's tab, that
+/// subagent's) that aren't closed. A successful one stays as a one-line note.
+pub fn session_tips<'a>(tips: &'a [TipInfo], session_id: Option<&str>, subagent_id: Option<&str>) -> Vec<&'a TipInfo> {
+    let Some(session_id) = session_id else { return Vec::new() };
+    tips.iter()
+        .filter(|t| t.session_id.as_deref() == Some(session_id))
+        .filter(|t| t.subagent_id.as_deref() == subagent_id)
+        .filter(|t| t.state != TipState::Dismissed)
+        .collect()
+}
+
+/// The one device-wide tip (teacode's own) a transcript shows at its end
+/// (protocol tip-pick.ts): one being run or just run first, then the newest.
+/// Only in a session on this device, never a linked device's (`@device/id`).
+pub fn device_tip<'a>(tips: &'a [TipInfo], session_id: Option<&str>) -> Option<&'a TipInfo> {
+    if session_id?.starts_with('@') {
+        return None;
+    }
+    let visible: Vec<&TipInfo> = tips
+        .iter()
+        .filter(|t| t.session_id.is_none() && t.state != TipState::Dismissed)
+        .collect();
+    let newest = |pred: &dyn Fn(&TipInfo) -> bool| {
+        visible
+            .iter()
+            .copied()
+            .filter(|t| pred(t))
+            .fold(None::<&TipInfo>, |best, t| match best {
+                Some(b) if b.created_at >= t.created_at => Some(b),
+                _ => Some(t),
+            })
+    };
+    newest(&|t| t.state != TipState::Open).or_else(|| newest(&|_| true))
 }
 
 /// `settings.get` / `settings.updated`.
@@ -474,6 +584,9 @@ pub struct CacheStats {
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
     pub cache_hit_rate: f64,
+    /// Of `output_tokens`, the reasoning tokens, when the provider reported them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
 }
 
 /// The agent that wrote a section, as the daemon stored it. Sections from
@@ -1846,6 +1959,10 @@ pub enum DaemonEvent {
 
     #[serde(rename = "mcp.updated", rename_all = "camelCase")]
     McpUpdated { servers: Vec<McpServerInfo> },
+
+    /// Owner only: every tip `tips.list` would return.
+    #[serde(rename = "tips.updated", rename_all = "camelCase")]
+    TipsUpdated { tips: Vec<TipInfo> },
 }
 
 /// Parses a `DaemonEvent` from a JSON value, returning `None` for unknown event
@@ -1950,6 +2067,46 @@ mod tests {
         let ev: DaemonEvent =
             serde_json::from_value(json!({ "type": "session.deleted", "sessionId": "@dev1/abc" })).unwrap();
         assert!(matches!(ev, DaemonEvent::SessionDeleted { session_id } if session_id == "@dev1/abc"));
+    }
+
+    #[test]
+    fn deserializes_tips_and_picks_one() {
+        let ev = parse_daemon_event(json!({
+            "type": "tips.updated",
+            "tips": [
+                { "id": "dev1", "key": "autostart:strata", "source": "teacode", "title": "Start strata when you sign in?",
+                  "why": "It's answering at 127.0.0.1:8080, but nothing starts it after a restart.",
+                  "action": { "label": "Start at sign-in", "command": "schtasks /Change /TN \\strata-gsq /ENABLE" },
+                  "state": "open", "createdAt": "2026-12-09T10:00:05Z" },
+                { "id": "mine", "key": "agent:x", "source": "agent", "title": "Sync?", "sessionId": "s1", "agent": "Claude",
+                  "state": "open", "createdAt": "2026-12-09T10:00:01Z" },
+                { "id": "ran", "key": "agent:y", "source": "agent", "title": "Ran", "sessionId": "s2",
+                  "state": "failed", "createdAt": "2026-12-09T10:00:00Z",
+                  "result": { "ok": false, "exitCode": 5, "output": "Access is denied.", "finishedAt": "x" } }
+            ]
+        }));
+        let Some(DaemonEvent::TipsUpdated { tips }) = ev else { panic!("wrong variant") };
+        assert_eq!(tips[0].action.as_ref().unwrap().command, "schtasks /Change /TN \\strata-gsq /ENABLE");
+        assert_eq!(tips[2].result.as_ref().unwrap().exit_code, Some(5));
+        let ids = |v: Vec<&TipInfo>| v.into_iter().map(|t| t.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(session_tips(&tips, Some("s1"), None)), vec!["mine"]);
+        assert_eq!(ids(session_tips(&tips, Some("s2"), None)), vec!["ran"]);
+        assert!(session_tips(&tips, Some("s1"), Some("sub")).is_empty());
+        assert!(session_tips(&tips, None, None).is_empty());
+        // teacode's own: one, in any session on this device, never a linked one's.
+        assert!(device_tip(&tips, Some("@laptop/s1")).is_none());
+        assert_eq!(device_tip(&tips, Some("s1")).map(|t| t.id.as_str()), Some("dev1"));
+        assert_eq!(device_tip(&tips, Some("s9")).map(|t| t.id.as_str()), Some("dev1"));
+        assert!(device_tip(&tips, None).is_none());
+        // An endpoint's autostart round-trips; one without it doesn't send null (that would clear it).
+        let ep: OpenAICompatEndpointInfo = serde_json::from_value(json!({
+            "name": "strata", "baseUrl": "http://127.0.0.1:8080/v1", "hasApiKey": false,
+            "autostart": { "kind": "scheduled-task", "name": "\\strata-gsq" }
+        }))
+        .unwrap();
+        assert_eq!(ep.autostart.as_ref().map(|a| a.name.as_str()), Some("\\strata-gsq"));
+        let plain = OpenAICompatEndpointInfo { autostart: None, ..ep };
+        assert!(serde_json::to_value(&plain).unwrap().get("autostart").is_none());
     }
 
     #[test]

@@ -4759,6 +4759,15 @@ export class SessionEngine {
     if (opts.action === "open" && !isAgentPathAbsolute(opts.path ?? "")) {
       return { ok: false, output: `Path must be absolute, not "${opts.path ?? ""}".`, isError: true };
     }
+    // A shell isn't a tab: closing is the UI's, stopping a process is `tc stop`.
+    if ((opts.action === "close" || opts.action === "focus") && opts.tabId && /^sh-[a-zA-Z0-9]{1,32}$/.test(opts.tabId.trim())) {
+      const id = opts.tabId.trim();
+      return {
+        ok: false,
+        output: `${id} is a shell, not a tab; stop it with \`tc stop ${id}\` (\`tc ps\` lists your shells).`,
+        isError: true,
+      };
+    }
 
     const requestId = `tab-${randomUUID().slice(0, 10)}`;
     const uiRes = await this.sendUiCommand(

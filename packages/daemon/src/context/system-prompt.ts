@@ -12,6 +12,7 @@ You have \`bash\`. Inside \`bash\`, the \`teacode\` CLI (short alias \`tc\`) pro
 - \`tc write <path>\`: create or overwrite a file (stdin or \`-c\`)
 - \`tc user_send [message]\`: send a markdown message to the user (also accepts stdin)
 - \`tc ask '<json>'\`: ask the user 1-4 multiple-choice questions in a card and wait for the answers (\`tc ask --help\`)
+- \`tc tip "<title>" --action <label> -- <command>\`: leave the user a decision they own; the command runs only if they accept (\`tc tip --help\`)
 - \`tc notify [message]\`: wake the agent with a message (useful from background jobs/scripts)
 - \`tc delegate [--type <default|researcher>] [--model <id>] [--effort <level>] [--title <title>] [prompt]\`: spawn a subagent in a tab (use \`--type researcher\` for web research; defaults to parent model and medium effort)
 - \`tc browser <subcommand> [args...]\`: open and control interactive browser tabs (\`tc browser --help\` for subcommands)
@@ -158,7 +159,7 @@ export function shellYieldRanOutNote(
   return formatNote(
     `Still running after ${waitedSeconds}s, so it moved to the background as \`${shellId}\`; its output so far is in \`${logDisplayPath}\`. ` +
       "Do not start another copy of it while it runs. " +
-      `If you have nothing else to do, end your turn: you'll be notified and resumed when it finishes. If you need its result before you can continue, run \`tc wait ${shellId}\` (don't poll the log with sleep).` +
+      `If you have nothing else to do, end your turn: you'll be notified and resumed when it finishes. If you need its result before you can continue, run \`tc wait ${shellId}\` (don't poll the log with sleep). If it is stuck or runaway, \`tc stop ${shellId}\` stops it.` +
       otherShellsLine(others),
   );
 }
@@ -486,8 +487,21 @@ The shell waits however long the user takes: this is the normal way to ask. They
 Only when you have other work to do meanwhile and don't need the answers yet, add --needed-to-continue=false:
   it returns at once with the id, and a note arrives when they're answered.`;
 
+export const TIP_HELP = `Usage: tc tip "<title>" [--why "<one line>"] [--action "<button>"] [--key <id>] [--unless "<check>"] [-- <command...>]
+       tc tip --status <id> | --remove <id>
+Leave the user a decision they own (start a server at sign-in, a setting, an install) as a small note in the conversation, instead of acting on it yourself.
+The command runs only if they click the action; the tip shows exactly what will run. It returns at once.
+  tc tip "Start llama-server when you sign in?" --why "It runs now, but nothing starts it after a restart." \\
+    --action "Start at sign-in" -- systemctl --user enable llama-server
+- One argument after -- is a bash command as written; several are quoted and joined. It runs in this session's folder.
+- They may say "Not now" or "Don't show again"; you aren't told. --status says what happened.
+- The same title and command (or --key) updates the tip instead of adding one.
+- --unless "<check>": a bash command teacode re-runs now and then in this session's folder; once it exits 0 the tip no longer applies and goes away.
+Need an answer before you can go on? Use tc ask instead.`;
+
 export const PS_HELP = `Usage: tc ps
-List your running shells (\`sh-…\`): id, title, how long each has run, and its command.`;
+List your running shells (\`sh-…\`): id, title, how long each has run, its command and its OS process ids.
+To end one, use \`tc stop <sh-id>\`, not kill/taskkill on PIDs: other processes on this machine are not yours.`;
 
 export const STOP_HELP = `Usage: tc stop <sh-id>...
 Stop running shells of yours (and everything they started). \`tc ps\` lists them.`;
@@ -555,6 +569,45 @@ export function responseEditedTipNote(fileName: string, displayPath: string): st
   return formatNote(
     `Success - the user can see your edits reflected immediately! Rather than re-typing ${fileName}, you can inline it in future responses like this:\n\n\`\`\`md\n![][${displayPath}]\n\`\`\``,
   );
+}
+
+/**
+ * Notes about how teacode itself works, not about the task: tips and help
+ * that re-arm in every context window (the response-file tips, the CLI help,
+ * the skill and MCP indexes) and one-off nudges for the turn they ran in. A
+ * compaction summary leaves them out (`stripHarnessNotes`): the next window
+ * gets its own copy when it needs one, and a summary that restates "responses
+ * are saved to response-NNNNN.md" reads to the model as something it must do
+ * (it then wrote those files itself with `cat`).
+ */
+const HARNESS_NOTE_BODIES: readonly RegExp[] = [
+  /^Response saved to `[^`\n]+`\. You can edit the response file later\b/,
+  /^You can edit the response file later - the user always sees the latest version\.$/,
+  /^Success - the user can see your edits reflected immediately!/,
+  /^You can edit \S[^\n]* later if you need to keep its checkboxes up-to-date\.$/,
+  /^Continue: call a tool or reply to the user\.$/,
+  /^Your last reply was cut off at the token limit\b/,
+  /^This turn has reached its limit of \d+ steps\b/,
+  /^Tuneables are parameterised Markdown links\b/,
+  /^Available skills \(run `tc skill <name>`/,
+  /^MCP servers the user has turned on\b/,
+];
+const HELP_BODIES = [DELEGATE_HELP, TAB_HELP].map((h) => h.trim());
+const BROWSER_HELP_BODY = BROWSER_HELP.trim();
+
+/** `text` without the harness notes in it (see HARNESS_NOTE_BODIES); the browser help keeps its linked-tab lines. */
+export function stripHarnessNotes(text: string): string {
+  if (!text.includes("<note>")) return text;
+  const out = text.replace(/<note>\n([\s\S]*?)\n<\/note>/g, (whole, raw: string) => {
+    const body = raw.trim();
+    if (HARNESS_NOTE_BODIES.some((re) => re.test(body)) || HELP_BODIES.includes(body)) return "";
+    if (body.endsWith(BROWSER_HELP_BODY)) {
+      const context = body.slice(0, body.length - BROWSER_HELP_BODY.length).trim();
+      return context ? formatNote(context) : "";
+    }
+    return whole;
+  });
+  return out === text ? text : out.replace(/\n{3,}/g, "\n\n").trim();
 }
 
 export function longToolResultNote(displayPath: string): string {

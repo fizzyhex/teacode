@@ -36,6 +36,8 @@ export interface MeasuredUsage {
   output: number;
   cacheRead: number;
   cacheWrite: number;
+  /** Of `output`, the reasoning tokens: left out of the prompt by transports that don't resend thinking. */
+  reasoning?: number;
 }
 
 export type CanonicalMessage =

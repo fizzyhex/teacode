@@ -83,10 +83,11 @@ import {
   saveStoredAuth,
   type StoredAuth,
 } from "../lib/storage.ts";
-import { applyDaemonEvent, turnKey, type StreamingThinking } from "./reducer.ts";
+import { applyDaemonEvent, trackStreamingSections, turnKey, type StreamingThinking } from "./reducer.ts";
 import { applyContextEvent, compactionInProgress, contextUsage, loadContextUsage } from "./context.ts";
 import { applyComposerEvent, loadAgentCommands } from "./composer.ts";
 import { applyApprovalsEvent, approvalsSheetOpen } from "./approvals.ts";
+import { applyTipsEvent, loadTips } from "./tips.ts";
 
 // ---------------------------------------------------------------------------
 // Core signals
@@ -196,6 +197,8 @@ export const macros = signal<MacroInfo[]>([]);
 export const permissions = signal<PermissionRequest[]>([]);
 export const thinkingByKey = signal<Record<string, StreamingThinking>>({});
 export const toolOutputs = signal<Record<string, string>>({});
+/** Replies still being written, as `sessionId/sectionId` (state/reducer.ts trackStreamingSections). */
+export const streamingSections = signal<ReadonlySet<string>>(new Set());
 
 export const pushState = signal<PushSupportState>("unsupported");
 export const pushBusy = signal<boolean>(false);
@@ -462,6 +465,7 @@ async function onAfterAuthenticated(hello: AuthHelloResult): Promise<void> {
   void prepareInstallHandoff(rpc);
   void loadPeers();
   void loadSettings();
+  void loadTips();
   await loadSessions();
   const r = route.value;
   if (r.kind === "session") {
@@ -602,7 +606,10 @@ function handleDaemonEvent(event: DaemonEvent): void {
     return;
   }
 
+  if (applyTipsEvent(event)) return;
   applyContextEvent(event);
+  const writing = trackStreamingSections(streamingSections.value, event);
+  if (writing !== streamingSections.value) streamingSections.value = writing;
   const prevSessions = sessions.value;
   const next = applyDaemonEvent(
     {

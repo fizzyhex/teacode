@@ -158,6 +158,11 @@ export const METHOD_RULES = {
   "settings.get": owner,
   "settings.set": owner,
 
+  // Tips run commands on this machine when accepted: the owner's alone.
+  "tips.list": owner,
+  "tip.accept": owner,
+  "tip.dismiss": owner,
+
   // teacode Mesh. Linked daemons sign in as owner devices (ClientKind "daemon").
   "peers.list": owner,
   "peers.discover": owner,

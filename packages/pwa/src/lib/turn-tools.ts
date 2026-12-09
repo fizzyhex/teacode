@@ -5,6 +5,7 @@
 // asks, errors and tools still running in the background always stay in view.
 
 import { SWITCH_COMMAND } from "./handover.ts";
+import { isImageRead } from "./read-rows.ts";
 
 /** The bits of a tool row this needs (`ToolRunInfo` has them). */
 export interface FoldToolInfo {
@@ -75,14 +76,15 @@ export function planTurnTools(
   const ended: FoldTurnInfo[] = [];
   const toolIds = new Set<string>();
   // A run with a row inside it that stays (`tc delegate`'s delegation) stays
-  // too: the desktop draws that pair as the inner row alone.
+  // too: the desktop draws that pair as the inner row alone. An image it read
+  // is a row of its own below it (read-rows.ts), so it doesn't keep the run.
   const keptParents = new Set<string>();
   for (const it of items) {
     if (it.kind === "turn" && (it.data as FoldTurnInfo).finishedAt) ended.push(it.data as FoldTurnInfo);
     if (it.kind !== "tool") continue;
     const tool = it.data as FoldToolInfo;
     toolIds.add(tool.id);
-    if (tool.parentToolId && !foldsAway(tool)) keptParents.add(tool.parentToolId);
+    if (tool.parentToolId && !foldsAway(tool) && !isImageRead(tool)) keptParents.add(tool.parentToolId);
   }
   const plan: TurnToolsPlan = { hidden: new Set(), turns: new Map(), turnOf: new Map() };
   for (const t of ended) plan.turns.set(t.id, { count: 0, expanded: expanded(t.id) });

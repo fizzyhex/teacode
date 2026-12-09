@@ -4,7 +4,8 @@ import { access } from "node:fs/promises";
 import { basename } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseAskQuestions } from "@teacode/protocol";
-import { ASK_HELP, BROWSER_HELP, DELEGATE_HELP, formatMcpServerLine, MCP_HELP,PS_HELP, SKILL_HELP, STOP_HELP, SWITCH_HELP, TAB_HELP, WAIT_HELP } from "../context/system-prompt.ts";
+import { ASK_HELP, BROWSER_HELP, DELEGATE_HELP, formatMcpServerLine, MCP_HELP,PS_HELP, SKILL_HELP, STOP_HELP, SWITCH_HELP, TAB_HELP, TIP_HELP, WAIT_HELP } from "../context/system-prompt.ts";
+import { tipCommandFromArgv } from "../tips/command.ts";
 import {
   executeEditFile,
   executeReadFile,
@@ -38,7 +39,7 @@ Usage:
   teacode <tool> [args...]
 
 Tools:
-  read <path> [-o|--offset N] [-l|--limit N]
+  read <path>... [-o|--offset N] [-l|--limit N]
       Read file contents (up to 2000 lines / 50KB) or inspect media (image, video, audio).
   edit <path> [--old <text> --new <text>] [--json]
       Precise exact/fuzzy text replacement. Batch multiple edits via stdin:
@@ -53,6 +54,8 @@ Tools:
       Send a markdown message to the user (accepts positional text or stdin).
   ask ['<json>'] | --wait <id> | --status <id>
       Ask the user 1-4 multiple-choice questions in a card and wait for the answers (tc ask --help).
+  tip "<title>" [--why <text>] [--action <label>] [--unless <check>] [-- <command...>] | --status <id> | --remove <id>
+      Leave the user a decision they own; the command runs only if they accept (tc tip --help).
   notify [message]
       Trigger/wake the agent with a message (accepts positional text or stdin).
   wait <sh-id> [--timeout <seconds>]
@@ -60,13 +63,13 @@ Tools:
   ps
       List your running shells.
   stop <sh-id>...
-      Stop running shells of yours.
+      Stop running shells of yours (use this, not kill, for a stuck or runaway one).
   delegate [--type <default|researcher|licensing>] [--model <id>] [--effort <level>] [--title <title>] [prompt]
       Spawn a subagent in its own tab (use --type researcher for web research, --type licensing for IP/licensing clearance).
   browser <new|page|snapshot|exec|move|input|capture|resize|logs> [args...]
       Open and control interactive Browser tabs.
   tab <list|focus|close> [tab_id]
-      List, focus, or close tabs in the workspace.
+      List, focus, or close tabs in the workspace (shells are not tabs: \`tc stop\`).
   skill <name|list>
       Load a skill's full SKILL.md instructions or list enabled skills.
   mcp <list [server]|describe <tool>|call <tool> [json]>
@@ -76,8 +79,8 @@ Run \`teacode <tool> --help\` for detailed options.`;
 }
 
 const TOOL_HELP: Record<string, string> = {
-  read: `Usage: teacode read <path> [-o|--offset <line>] [-l|--limit <lines>]
-Read a text file (1-indexed offset, 2000 lines / 50KB cap) or inspect media (image, video, audio).`,
+  read: `Usage: teacode read <path>... [-o|--offset <line>] [-l|--limit <lines>]
+Read a text file (1-indexed offset, 2000 lines / 50KB cap) or inspect media (image, video, audio). Several paths: each is read in turn.`,
   edit: `Usage: teacode edit <path> [--old <text> --new <text>]... [--json]
 Edit a file with exact (or whitespace/quote-tolerant) unique replacement.
 Modes:
@@ -103,6 +106,7 @@ Send a markdown message to the user. Reads stdin if no positional message is giv
   notify: `Usage: teacode notify [message]
 Wake/trigger the agent with a <note> message. Reads stdin if no positional message is given.`,
   ask: ASK_HELP,
+  tip: TIP_HELP,
   wait: WAIT_HELP,
   ps: PS_HELP,
   stop: STOP_HELP,
@@ -166,7 +170,7 @@ async function cmdRead(args: string[]): Promise<void> {
     return;
   }
 
-  let filePath = "";
+  const filePaths: string[] = [];
   let offset: number | undefined;
   let limit: number | undefined;
 
@@ -180,50 +184,65 @@ async function cmdRead(args: string[]): Promise<void> {
       limit = Number(args[++i]);
     } else if (a.startsWith("--limit=")) {
       limit = Number(a.slice("--limit=".length));
-    } else if (!filePath) {
-      filePath = a;
+    } else {
+      filePaths.push(a);
     }
   }
 
-  if (!filePath) {
-    throw new Error("Missing <path>. Usage: teacode read <path> [-o offset] [-l limit]");
+  if (filePaths.length === 0) {
+    throw new Error("Missing <path>. Usage: teacode read <path>... [-o offset] [-l limit]");
   }
 
-  try {
-    const res = await executeReadFile({ path: filePath, offset, limit });
-    const daemonResp = await postDaemon("/api/tool-event", {
-      tool: "read",
-      title: basename(filePath),
-      path: filePath,
-      status: "completed",
-      lineRange: res.lineRange,
-      imagePath: res.isImage ? res.absolutePath : undefined,
-      mediaPath: res.isMedia ? res.absolutePath : undefined,
-      mediaKind: res.mediaKind,
-      mimeType: res.mimeType,
-      sizeBytes: res.sizeBytes,
-      detail: res.isMedia ? `${res.mimeType} (${formatSize(res.sizeBytes)})` : res.lineRange,
-      output: res.outputText,
-    });
-    const outputText =
-      typeof daemonResp?.mediaHint === "string" && daemonResp.mediaHint.length > 0
-        ? daemonResp.mediaHint
-        : res.outputText;
-    if (outputText.length > 0) {
-      process.stdout.write(outputText.endsWith("\n") ? outputText : `${outputText}\n`);
+  // Each file is its own row (a child of the shell run that called us), and
+  // each is resolved here, in the shell's real working directory: that is
+  // where a `cd dir && tc read a.png` or a script's `cd` took us. The clients
+  // draw the row from the absolute path reported, never from the command text.
+  const cwd = process.cwd();
+  let failed = 0;
+  for (const filePath of filePaths) {
+    try {
+      const res = await executeReadFile({ path: filePath, cwd, offset, limit });
+      const daemonResp = await postDaemon("/api/tool-event", {
+        tool: "read",
+        title: basename(filePath),
+        path: filePath,
+        absolutePath: res.absolutePath,
+        status: "completed",
+        lineRange: res.lineRange,
+        imagePath: res.isImage ? res.absolutePath : undefined,
+        mediaPath: res.isMedia ? res.absolutePath : undefined,
+        mediaKind: res.mediaKind,
+        mimeType: res.mimeType,
+        sizeBytes: res.sizeBytes,
+        detail: res.isMedia ? `${res.mimeType} (${formatSize(res.sizeBytes)})` : res.lineRange,
+        output: res.outputText,
+      });
+      const outputText =
+        typeof daemonResp?.mediaHint === "string" && daemonResp.mediaHint.length > 0
+          ? daemonResp.mediaHint
+          : res.outputText;
+      // Several files: say which is which, as `head` does.
+      if (filePaths.length > 1 && !res.isMedia) process.stdout.write(`==> ${filePath} <==\n`);
+      if (outputText.length > 0) {
+        process.stdout.write(outputText.endsWith("\n") ? outputText : `${outputText}\n`);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await postDaemon("/api/tool-event", {
+        tool: "read",
+        title: basename(filePath),
+        path: filePath,
+        status: "failed",
+        detail: msg,
+        output: msg,
+      });
+      if (filePaths.length === 1) throw err;
+      // The other files are still read; the failure is said where it happened and ends the run.
+      process.stderr.write(`teacode read: ${filePath}: ${msg}\n`);
+      failed++;
     }
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    await postDaemon("/api/tool-event", {
-      tool: "read",
-      title: basename(filePath),
-      path: filePath,
-      status: "failed",
-      detail: msg,
-      output: msg,
-    });
-    throw err;
   }
+  if (failed > 0) throw new Error(`Could not read ${failed} of ${filePaths.length} files.`);
 }
 
 async function cmdEdit(args: string[]): Promise<void> {
@@ -632,6 +651,67 @@ async function waitForAsk(rawId: string): Promise<string> {
     }
     if (res.status !== "pending") return String(res.text ?? "");
   }
+}
+
+/** `tc tip`: leave the user a decision (see TIP_HELP). */
+async function cmdTip(args: string[]): Promise<void> {
+  const dash = args.indexOf("--");
+  const opts = dash >= 0 ? args.slice(0, dash) : args;
+  const command = dash >= 0 ? args.slice(dash + 1) : [];
+  if (opts.includes("--help") || opts.includes("-h")) {
+    console.log(TOOL_HELP.tip);
+    return;
+  }
+  const values: Record<string, string> = {};
+  const positional: string[] = [];
+  for (let i = 0; i < opts.length; i++) {
+    const a = opts[i]!;
+    const m = /^--(why|action|key|unless|status|remove)(?:=(.*))?$/s.exec(a);
+    if (m) {
+      const value = m[2] ?? opts[++i];
+      if (value === undefined) throw new Error(`${a} needs a value.\n\n${TOOL_HELP.tip}`);
+      values[m[1]!] = value;
+    } else if (/^-{1,2}[a-z]/i.test(a)) {
+      throw new Error(`Unknown option ${a}.\n\n${TOOL_HELP.tip}`);
+    } else positional.push(a);
+  }
+  if (!DAEMON_HTTP || !SESSION_ID) {
+    throw new Error("teacode tip requires an active teacode session (TEACODE_DAEMON_HTTP / TEACODE_SESSION_ID not set).");
+  }
+  const call = async (endpoint: string, body: Record<string, unknown>) => {
+    const res = await fetch(`${DAEMON_HTTP}${endpoint}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(DAEMON_TOKEN ? { authorization: `Bearer ${DAEMON_TOKEN}` } : {}),
+      },
+      body: JSON.stringify({ sessionId: SESSION_ID, subagentId: SUBAGENT_ID || undefined, ...body }),
+    });
+    const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!res.ok) {
+      console.error(`tc tip: ${typeof json.error === "string" ? json.error : `daemon error ${res.status}`}`);
+      process.exit(res.status === 400 ? 2 : 1);
+    }
+    return json;
+  };
+  if (values.status !== undefined || values.remove !== undefined) {
+    const res = values.status !== undefined
+      ? await call("/api/tip/status", { tipId: values.status })
+      : await call("/api/tip/remove", { tipId: values.remove });
+    console.log(String(res.text ?? ""));
+    return;
+  }
+  const title = positional.join(" ").trim();
+  if (!title) throw new Error(`Missing the tip's title.\n\n${TOOL_HELP.tip}`);
+  const res = await call("/api/tip", {
+    title,
+    why: values.why,
+    action: values.action,
+    key: values.key,
+    unless: values.unless,
+    command: command.length > 0 ? tipCommandFromArgv(command) : undefined,
+  });
+  console.log(String(res.text ?? ""));
 }
 
 /** Poll window per `/api/shell/wait` call; the daemon holds each one at most this long. */
@@ -1530,6 +1610,9 @@ async function main(): Promise<void> {
       break;
     case "ask":
       await cmdAsk(rest);
+      break;
+    case "tip":
+      await cmdTip(rest);
       break;
     case "delegate":
       await cmdDelegate(rest);

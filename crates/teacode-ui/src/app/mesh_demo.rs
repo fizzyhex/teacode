@@ -63,11 +63,13 @@ pub fn demo_settings() -> DaemonSettingsInfo {
                 name: "ollama-local".into(),
                 base_url: "http://127.0.0.1:11434/v1".into(),
                 has_api_key: false,
+                autostart: None,
             },
             OpenAICompatEndpointInfo {
                 name: "vllm-lab".into(),
                 base_url: "http://127.0.0.1:8000/v1".into(),
                 has_api_key: true,
+                autostart: None,
             },
         ],
         push_idle_minutes: Some(3),

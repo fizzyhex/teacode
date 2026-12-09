@@ -3,13 +3,15 @@ import type { ComponentChildren, RefObject } from "preact";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { hasFileToken } from "../lib/composer.ts";
 import { formatClockTime } from "../lib/format.ts";
-import { fetchAuthenticatedMedia } from "../lib/media.ts";
+import { fetchSessionFile } from "../lib/files.ts";
+import { extractMediaRelativePath, fetchAuthenticatedMedia } from "../lib/media.ts";
 import type {
   AskInfo,
   ChatSection,
   CompactionInfo,
   MediaAttachment,
   ToolReview,
+  TipInfo,
   ToolRunInfo,
   TurnInfo,
   UserMessage,
@@ -35,10 +37,13 @@ import { DeliveryTicks } from "./DeliveryTicks.tsx";
 import { NO_FOLLOW_UP_LABEL, shouldShowDeliveryTicks } from "../lib/delivery.ts";
 import { hiddenSwitchRowIds } from "../lib/handover.ts";
 import { holdLine } from "../lib/line-hold.ts";
+import { dropReadWrappers, imageRuns, type ReadRowInfo } from "../lib/read-rows.ts";
 import { formatTurnSummary, groupFolded, planTurnTools, turnEntries, type TurnFold } from "../lib/turn-tools.ts";
 import { groupReplies, sectionByline, type ReplyGroup } from "../lib/section-author.ts";
 import { ReplyCard, type ReplyPart } from "./ReplyCard.tsx";
 import { AskCard } from "./AskCard.tsx";
+import { TipNote } from "./TipNote.tsx";
+import { shownDeviceTip, transcriptTips } from "../state/tips.ts";
 import { Icon, type IconName } from "./Icon.tsx";
 import { FileChip, UserText, useUserMessageMenu } from "./MessageBody.tsx";
 import { useContextMenu } from "./ContextMenu.tsx";
@@ -104,7 +109,13 @@ function AuthenticatedImage({
   useEffect(() => {
     let active = true;
     setFailed(false);
-    void fetchAuthenticatedMedia(sessionId, rawPath, token)
+    // A picture in the session's own media folder comes from there; any other
+    // (a `tc read` of a file anywhere) through the file route, which serves what
+    // an agent's tool call read.
+    const load = extractMediaRelativePath(sessionId, rawPath)
+      ? fetchAuthenticatedMedia(sessionId, rawPath, token)
+      : fetchSessionFile(sessionId, rawPath, token).then((r) => r.file?.url ?? null);
+    void load
       .then((url) => (url && svg ? svgImageUrl(url) : url))
       .then((url) => {
         if (!active) return;
@@ -397,6 +408,35 @@ function toolKindIcon(tool: string): IconName {
   }
 }
 
+type ImageTool = ReadRowInfo & { title?: string };
+
+/** The file's own name, whichever way round the path is written. */
+function imageFileName(tool: ImageTool): string {
+  const path = tool.imagePath || tool.mediaPath || "";
+  return path.split(/[\\/]/).filter(Boolean).pop() || tool.title || tool.tool;
+}
+
+/**
+ * Images a read (or a capture) brought in, drawn as themselves, side by side
+ * (desktop: the image tiles of `ConvRow::Images`), however the agent ran it.
+ */
+function ReadImages({ sessionId, tools }: { sessionId: string; tools: ImageTool[] }) {
+  return (
+    <div class="read-images">
+      {tools.map((tool) => {
+        const path = tool.imagePath || tool.mediaPath || "";
+        const name = imageFileName(tool);
+        return (
+          <figure key={tool.id} id={`tool-${tool.id}`} class="read-image" title={path}>
+            <AuthenticatedImage sessionId={sessionId} rawPath={path} alt={name} />
+            <figcaption class="read-image-name">{name}</figcaption>
+          </figure>
+        );
+      })}
+    </div>
+  );
+}
+
 function ToolRunRow({ sessionId, tool }: { sessionId: string; tool: ToolRunInfo }) {
   const review = tool.review;
   const denied = review?.decision === "deny";
@@ -525,6 +565,7 @@ type TimelineItem =
   | { kind: "section"; sortKey: string; order: number; data: ChatSection }
   | { kind: "tool"; sortKey: string; order: number; data: ToolRunInfo }
   | { kind: "ask"; sortKey: string; order: number; data: AskInfo }
+  | { kind: "tip"; sortKey: string; order: number; data: TipInfo }
   | { kind: "compaction"; sortKey: string; order: number; data: CompactionInfo }
   | { kind: "turn"; sortKey: string; order: number; data: TurnInfo }
   | { kind: "turn-error"; sortKey: string; order: number; data: TurnInfo };
@@ -536,9 +577,12 @@ export function buildTimeline(
   asks: AskInfo[] = [],
   compactions: CompactionInfo[] = [],
   turns: readonly TurnInfo[] = [],
+  tips: readonly TipInfo[] = [],
 ): TimelineItem[] {
   const items: TimelineItem[] = [];
   asks.forEach((a, idx) => items.push({ kind: "ask", sortKey: a.createdAt, order: 30_000 + idx, data: a }));
+  // An agent's tip sits where the agent left it (display only: tips.json, never the log).
+  tips.forEach((t, idx) => items.push({ kind: "tip", sortKey: t.createdAt, order: 31_000 + idx, data: t }));
   compactions.forEach((c, idx) =>
     items.push({ kind: "compaction", sortKey: c.timestamp, order: 40_000 + idx, data: c }),
   );
@@ -582,10 +626,14 @@ export function Transcript({
   const compactions = subId
     ? activeSession.value?.subagents.find((s) => s.id === subId)?.compactions
     : activeSession.value?.compactions;
+  const tips = transcriptTips.value;
+  // A shell call that is only `cd`s and `tc read`s gives way to its reads, and
+  // their images are drawn as images (lib/read-rows.ts).
   const items = useMemo(
-    () => buildTimeline(messages, sections, tools, asks, compactions, turns),
-    [messages, sections, tools, asks, compactions, turns],
+    () => dropReadWrappers(buildTimeline(messages, sections, tools, asks, compactions, turns, tips)),
+    [messages, sections, tools, asks, compactions, turns, tips],
   );
+  const imageGroups = useMemo(() => imageRuns(items), [items]);
   const compacting = compactionInProgress.value?.sessionId === sessionId && !activeSubagentId.value;
   const hiddenSwitchRows = useMemo(() => hiddenSwitchRowIds(items), [items]);
   const openTurns = openTurnTools.value;
@@ -604,6 +652,9 @@ export function Transcript({
   const sectionKey = (id: string) => replyKeys.get(id) ?? `s-${id}`;
   const thinking = currentThinking.value;
   const active = isCurrentTurnActive.value;
+  // teacode's own tip is the latest item, only while the session is idle: it
+  // never sits in the way of a reply streaming in, nor moves as one grows.
+  const deviceTip = active || subId ? null : shownDeviceTip.value;
   const [focusedKey, setFocusedKey] = useState<string | null>(null);
 
   useEffect(() => {
@@ -629,6 +680,7 @@ export function Transcript({
     !last ||
     last.kind === "tool" ||
     last.kind === "ask" ||
+    last.kind === "tip" ||
     last.kind === "compaction" ||
     last.kind === "turn" ||
     last.kind === "turn-error"
@@ -636,7 +688,7 @@ export function Transcript({
       : last.kind === "message"
         ? `m-${last.data.id}`
         : sectionKey(last.data.id);
-  const dockedKey = active ? null : lastKey;
+  const dockedKey = active || deviceTip ? null : lastKey;
   const barVisible = (key: string) =>
     focusedKey !== null ? focusedKey === key : !active && key === latestMsgKey;
 
@@ -664,6 +716,8 @@ export function Transcript({
       {replies.map((r) => (r.kind === "reply" ? renderReply(r) : renderUnit(r.unit)))}
 
       {compacting && <CompactingBreak />}
+
+      {deviceTip && <TipNote key={`tip-${deviceTip.id}`} tip={deviceTip} />}
 
       {active && (
         <div class="thinking-row" role="status" aria-live="polite">
@@ -742,6 +796,7 @@ export function Transcript({
         // Every reply is drawn in its message (renderReply).
         if (item.kind === "section") return null;
         if (item.kind === "ask") return <AskCard key={`a-${item.data.id}`} ask={item.data} />;
+        if (item.kind === "tip") return <TipNote key={`tip-${item.data.id}`} tip={item.data} />;
         if (item.kind === "turn") {
           const turnKey = `${sessionId}:${item.data.id}`;
           return (
@@ -771,6 +826,9 @@ export function Transcript({
             </div>
           );
         }
+        if (imageGroups.followers.has(item.data.id)) return null;
+        const images = imageGroups.lead.get(item.data.id);
+        if (images) return <ReadImages key={`t-${item.data.id}`} sessionId={sessionId} tools={images} />;
         return <ToolRunRow key={`t-${item.data.id}`} sessionId={sessionId} tool={item.data} />;
   }
 }

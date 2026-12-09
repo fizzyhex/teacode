@@ -500,6 +500,8 @@ export interface RunningShell extends RunningShellLine {
   status: ToolRunInfo["status"];
   logDisplayPath: string;
   subagentId?: string;
+  /** The shell's own OS process id (bash's, on Windows its Windows pid). */
+  pid?: number;
 }
 
 /** A shell the user moved to the background so the agent could read a message. */
@@ -583,9 +585,43 @@ export class ShellManager {
         startedAt: p.info.startedAt,
         logDisplayPath: p.logDisplayPath,
         subagentId: p.subagentId,
+        pid: typeof p.proc.pid === "number" && p.proc.pid > 0 ? p.proc.pid : undefined,
       });
     }
     return out.sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+  }
+
+  /**
+   * The OS process ids of a running shell: its root first, then what it started
+   * (bash's MSYS process group on Windows, its process group elsewhere), so an
+   * agent can tell its own processes from anyone else's. Best effort: the root
+   * alone when the tree can't be read.
+   */
+  async shellPids(shellId: string): Promise<number[]> {
+    const p = this.active.get(shellId);
+    const root = p && typeof p.proc.pid === "number" && p.proc.pid > 0 ? p.proc.pid : 0;
+    if (!p || !root) return [];
+    const pids = [root];
+    try {
+      let cmd: string[] | null = null;
+      if (process.platform === "win32") {
+        const bash = this.msysBash();
+        if (bash && p.msysPgid) cmd = [bash, "-c", MSYS_GROUP_WINPIDS, "_", String(p.msysPgid)];
+      } else if (p.group) cmd = ["pgrep", "-g", String(root)];
+      if (cmd) {
+        const proc = Bun.spawn(cmd, { windowsHide: true, stdin: "ignore", stdout: "pipe", stderr: "ignore" });
+        const timer = setTimeout(() => proc.kill(), 2_000);
+        const text = await new Response(proc.stdout).text();
+        clearTimeout(timer);
+        for (const w of text.split(/\s+/)) {
+          const n = Number(w);
+          if (Number.isInteger(n) && n > 0 && !pids.includes(n)) pids.push(n);
+        }
+      }
+    } catch {
+      // The root alone
+    }
+    return pids;
   }
 
   /** A running agent shell's session and agent, or null. */
