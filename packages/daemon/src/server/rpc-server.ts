@@ -84,6 +84,7 @@ import { statTranscriptFiles } from "./file-stat.ts";
 import { handleTipApi } from "./tip-api.ts";
 import { TipService, type TipDetector, type TipRunner } from "../tips/tip-service.ts";
 import { autostartDetector, claudeUpdateDetector } from "../tips/detectors.ts";
+import { updateDetector } from "../tips/update-check.ts";
 
 interface ClientState {
   connId: string;
@@ -288,6 +289,7 @@ export class DaemonRpcServer implements UiCommandRouter {
           need: () => this.engine.approvals.claudeUpdateNeeded(),
           redetect: () => void this.engine.registry.providers?.detect("claude-code").catch(() => {}),
         }),
+        updateDetector(),
       ],
     );
     this.engine.approvals.onOwnReviewerBlocked = () => void this.tips.refresh();

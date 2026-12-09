@@ -56,6 +56,8 @@ export const UI_TASK = "teacode-ui-launch";
 /** Helper files on the remote, inside the install dir. */
 export const HELPER_DIR = "deploy";
 export const SHORTCUT_SCRIPT = "make-shortcut.ps1";
+/** Written by the release installer (crates/teacode-ui/src/setup/layout.rs MARKER). */
+export const RELEASE_MARKER = "install.json";
 
 // ---------------------------------------------------------------------------
 // Remote scripts (pure; unit-tested)
@@ -141,11 +143,17 @@ export function stopDaemonScript(p: RemotePlatform): string {
   ].join("\n");
 }
 
-/** Swap the uploaded daemon, PWA and (optionally) UI into place. */
+/**
+ * Swap the uploaded daemon, PWA and (optionally) UI into place. A release install
+ * there (its `install.json`) becomes a dev build: the marker goes, so the daemon
+ * stops offering release updates. The Apps entry and shortcuts stay valid (same
+ * paths); running the release setup again puts the release back.
+ */
 export function deploySwapScript(p: RemotePlatform, withUi: boolean): string {
   return [
     finishUploadScript(p, true),
     ...(withUi ? [`Move-Item -Force (Join-Path $dir '${UI_EXE}.new') (Join-Path $dir '${UI_EXE}')`] : []),
+    `Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $dir '${RELEASE_MARKER}')`,
     "Write-Output 'swapped'",
   ].join("\n");
 }
