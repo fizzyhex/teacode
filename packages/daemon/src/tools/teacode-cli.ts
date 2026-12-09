@@ -39,7 +39,7 @@ Usage:
   teacode <tool> [args...]
 
 Tools:
-  read <path> [-o|--offset N] [-l|--limit N]
+  read <path>... [-o|--offset N] [-l|--limit N]
       Read file contents (up to 2000 lines / 50KB) or inspect media (image, video, audio).
   edit <path> [--old <text> --new <text>] [--json]
       Precise exact/fuzzy text replacement. Batch multiple edits via stdin:
@@ -79,8 +79,8 @@ Run \`teacode <tool> --help\` for detailed options.`;
 }
 
 const TOOL_HELP: Record<string, string> = {
-  read: `Usage: teacode read <path> [-o|--offset <line>] [-l|--limit <lines>]
-Read a text file (1-indexed offset, 2000 lines / 50KB cap) or inspect media (image, video, audio).`,
+  read: `Usage: teacode read <path>... [-o|--offset <line>] [-l|--limit <lines>]
+Read a text file (1-indexed offset, 2000 lines / 50KB cap) or inspect media (image, video, audio). Several paths: each is read in turn.`,
   edit: `Usage: teacode edit <path> [--old <text> --new <text>]... [--json]
 Edit a file with exact (or whitespace/quote-tolerant) unique replacement.
 Modes:
@@ -170,7 +170,7 @@ async function cmdRead(args: string[]): Promise<void> {
     return;
   }
 
-  let filePath = "";
+  const filePaths: string[] = [];
   let offset: number | undefined;
   let limit: number | undefined;
 
@@ -184,50 +184,65 @@ async function cmdRead(args: string[]): Promise<void> {
       limit = Number(args[++i]);
     } else if (a.startsWith("--limit=")) {
       limit = Number(a.slice("--limit=".length));
-    } else if (!filePath) {
-      filePath = a;
+    } else {
+      filePaths.push(a);
     }
   }
 
-  if (!filePath) {
-    throw new Error("Missing <path>. Usage: teacode read <path> [-o offset] [-l limit]");
+  if (filePaths.length === 0) {
+    throw new Error("Missing <path>. Usage: teacode read <path>... [-o offset] [-l limit]");
   }
 
-  try {
-    const res = await executeReadFile({ path: filePath, offset, limit });
-    const daemonResp = await postDaemon("/api/tool-event", {
-      tool: "read",
-      title: basename(filePath),
-      path: filePath,
-      status: "completed",
-      lineRange: res.lineRange,
-      imagePath: res.isImage ? res.absolutePath : undefined,
-      mediaPath: res.isMedia ? res.absolutePath : undefined,
-      mediaKind: res.mediaKind,
-      mimeType: res.mimeType,
-      sizeBytes: res.sizeBytes,
-      detail: res.isMedia ? `${res.mimeType} (${formatSize(res.sizeBytes)})` : res.lineRange,
-      output: res.outputText,
-    });
-    const outputText =
-      typeof daemonResp?.mediaHint === "string" && daemonResp.mediaHint.length > 0
-        ? daemonResp.mediaHint
-        : res.outputText;
-    if (outputText.length > 0) {
-      process.stdout.write(outputText.endsWith("\n") ? outputText : `${outputText}\n`);
+  // Each file is its own row (a child of the shell run that called us), and
+  // each is resolved here, in the shell's real working directory: that is
+  // where a `cd dir && tc read a.png` or a script's `cd` took us. The clients
+  // draw the row from the absolute path reported, never from the command text.
+  const cwd = process.cwd();
+  let failed = 0;
+  for (const filePath of filePaths) {
+    try {
+      const res = await executeReadFile({ path: filePath, cwd, offset, limit });
+      const daemonResp = await postDaemon("/api/tool-event", {
+        tool: "read",
+        title: basename(filePath),
+        path: filePath,
+        absolutePath: res.absolutePath,
+        status: "completed",
+        lineRange: res.lineRange,
+        imagePath: res.isImage ? res.absolutePath : undefined,
+        mediaPath: res.isMedia ? res.absolutePath : undefined,
+        mediaKind: res.mediaKind,
+        mimeType: res.mimeType,
+        sizeBytes: res.sizeBytes,
+        detail: res.isMedia ? `${res.mimeType} (${formatSize(res.sizeBytes)})` : res.lineRange,
+        output: res.outputText,
+      });
+      const outputText =
+        typeof daemonResp?.mediaHint === "string" && daemonResp.mediaHint.length > 0
+          ? daemonResp.mediaHint
+          : res.outputText;
+      // Several files: say which is which, as `head` does.
+      if (filePaths.length > 1 && !res.isMedia) process.stdout.write(`==> ${filePath} <==\n`);
+      if (outputText.length > 0) {
+        process.stdout.write(outputText.endsWith("\n") ? outputText : `${outputText}\n`);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await postDaemon("/api/tool-event", {
+        tool: "read",
+        title: basename(filePath),
+        path: filePath,
+        status: "failed",
+        detail: msg,
+        output: msg,
+      });
+      if (filePaths.length === 1) throw err;
+      // The other files are still read; the failure is said where it happened and ends the run.
+      process.stderr.write(`teacode read: ${filePath}: ${msg}\n`);
+      failed++;
     }
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    await postDaemon("/api/tool-event", {
-      tool: "read",
-      title: basename(filePath),
-      path: filePath,
-      status: "failed",
-      detail: msg,
-      output: msg,
-    });
-    throw err;
   }
+  if (failed > 0) throw new Error(`Could not read ${failed} of ${filePaths.length} files.`);
 }
 
 async function cmdEdit(args: string[]): Promise<void> {
