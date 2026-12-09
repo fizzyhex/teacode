@@ -9,7 +9,7 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { existsSync, statSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -120,6 +120,8 @@ async function makeDaemon(
     peers?: FakeNode[];
     /** A live MCP hub (scratch home, user and codex folders), instead of the inert test default. */
     mcp?: boolean;
+    /** Where this daemon's lazy session folders go (default: the shared scratch root). */
+    sessionsRoot?: string;
     /** The name it reports for itself (its OS host name); default `name`, which is also its tailnet name. */
     deviceName?: string;
     mesh?: ConstructorParameters<typeof DaemonRpcServer>[1] extends infer O
@@ -160,7 +162,10 @@ async function makeDaemon(
       : {},
     () =>
       new SessionEngine({
-        store: new SessionStore({ chatRoot: join(root, "chat"), tmpRoot: join(root, "tmp") }),
+        store: new SessionStore(
+          { chatRoot: join(root, "chat"), tmpRoot: join(root, "tmp") },
+          opts.sessionsRoot ? { sessionsRoot: () => opts.sessionsRoot! } : {},
+        ),
         registry,
       }),
   );
@@ -243,8 +248,11 @@ function daemonDevices(d: Daemon) {
   return d.server.access.listDevices().filter((x) => x.kind === "daemon");
 }
 
-async function linkedPair(betaOpts: { mcp?: boolean } = {}): Promise<[Daemon, Daemon]> {
-  const a = await makeDaemon("alpha", { serve: "command" });
+async function linkedPair(
+  betaOpts: { mcp?: boolean; sessionsRoot?: string } = {},
+  alphaOpts: { sessionsRoot?: string } = {},
+): Promise<[Daemon, Daemon]> {
+  const a = await makeDaemon("alpha", { serve: "command", ...alphaOpts });
   // Beta calls itself by its Windows host name; it's "beta" on the tailnet, and here.
   const b = await makeDaemon("beta", { serve: "setting", deviceName: "XRSimPC", ...betaOpts });
   const info = await a.owner.call<PeerInfo>("peer.link", { dnsName: b.dns });
@@ -595,6 +603,74 @@ describe("federated sessions", () => {
     expect(await rpcErrorCode(g.call("peers.list"))).toBe(RpcErrorCodes.forbidden);
   });
 });
+
+describe("lazy session folder through a peer", () => {
+  // Driven as the PWA does: `session.create { device }` with no folder, `session.get` on opening it, then
+  // `chat.send` by the namespaced session id with no `cwd`.
+  test("a session created on a peer shows its pending folder, and the first message makes it there", async () => {
+    const aRoot = await mkdtemp(join(tmpdir(), "teacode-lazy-a-"));
+    const bRoot = await mkdtemp(join(tmpdir(), "teacode-lazy-b-"));
+    try {
+      const [a, b] = await linkedPair({ sessionsRoot: bRoot }, { sessionsRoot: aRoot });
+      const created = await a.owner.call<SessionSummary>("session.create", { device: b.id });
+      expect(created.device?.id).toBe(b.id);
+      expect(created.cwd).toBeUndefined();
+      expect(created.pendingCwd).toBeTruthy();
+      expect(created.pendingCwd).toContain(created.id.split("/")[1]!.slice(0, 4));
+      const listed = (await a.owner.call<SessionSummary[]>("session.list", { includePeers: true })).find((s) => s.id === created.id);
+      expect(listed?.pendingCwd).toBe(created.pendingCwd);
+      const plainId = created.id.split("/")[1]!;
+      // Opened from the list: the detail carries it too, and nothing is made yet.
+      const opened = await a.owner.call<SessionSummary>("session.get", { id: created.id });
+      expect(opened.pendingCwd).toBe(created.pendingCwd);
+      expect(opened.cwd).toBeUndefined();
+      expect(await readdirSafe(bRoot)).toHaveLength(0);
+
+      // The first message, sent to alpha with no folder as the PWA does.
+      await a.owner.call("chat.send", { sessionId: created.id, text: "Find the tennis ball", mentions: [] });
+      await a.owner.waitForEvent((e) => e.type === "session.updated" && e.session.id === created.id && !!e.session.cwd);
+      const dirs = await readdirSafe(bRoot);
+      expect(dirs).toHaveLength(1);
+      expect(dirs[0]).toContain("find-tennis-ball");
+      expect(dirs[0]).toContain(plainId);
+      expect(await readdirSafe(aRoot)).toHaveLength(0);
+
+      const onBeta = await b.owner.call<SessionSummary>("session.get", { id: plainId });
+      expect(onBeta.cwd).toContain(dirs[0]!);
+      expect(onBeta.pendingCwd).toBeUndefined();
+      const viaAlpha = await a.owner.call<SessionSummary>("session.get", { id: created.id });
+      expect(viaAlpha.cwd).toBe(onBeta.cwd);
+      expect(viaAlpha.pendingCwd).toBeUndefined();
+    } finally {
+      await rm(aRoot, { recursive: true, force: true });
+      await rm(bRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("a local session is unchanged: its folder is made on this device", async () => {
+    const aRoot = await mkdtemp(join(tmpdir(), "teacode-lazy-a-"));
+    const bRoot = await mkdtemp(join(tmpdir(), "teacode-lazy-b-"));
+    try {
+      const [a, b] = await linkedPair({ sessionsRoot: bRoot }, { sessionsRoot: aRoot });
+      const created = await a.owner.call<SessionSummary>("session.create", {});
+      expect(created.pendingCwd).toBeTruthy();
+      await a.owner.call("chat.send", { sessionId: created.id, text: "Find the tennis ball", mentions: [] });
+      await a.owner.waitForEvent((e) => e.type === "session.updated" && e.session.id === created.id && !!e.session.cwd);
+      const dirs = await readdirSafe(aRoot);
+      expect(dirs).toHaveLength(1);
+      expect(dirs[0]).toContain("find-tennis-ball");
+      expect(await readdirSafe(bRoot)).toHaveLength(0);
+      expect(b.server.mesh.linkFor(a.id)?.isOpen).toBe(true);
+    } finally {
+      await rm(aRoot, { recursive: true, force: true });
+      await rm(bRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+async function readdirSafe(dir: string): Promise<string[]> {
+  return readdir(dir).catch(() => []);
+}
 
 // ---------------------------------------------------------------------------
 // Remote models
