@@ -20,6 +20,7 @@ import {
 } from "../context/system-prompt.ts";
 import { ensureTeacodeBinShims } from "./bin-shims.ts";
 import { keptOutput } from "./kept-output.ts";
+import { DEFAULT_OUTPUT_LIMITS, trimOutput, type OutputLimits } from "../context/tool-output.ts";
 import {
   DEFAULT_BACKGROUND_SOFT_CAP,
   DEFAULT_YIELD_FLOOR_SECONDS,
@@ -30,15 +31,11 @@ import {
 export { DEFAULT_BACKGROUND_SOFT_CAP, DEFAULT_YIELD_FLOOR_SECONDS, DEFAULT_YIELD_MAX_SECONDS, DEFAULT_YIELD_SECONDS };
 
 /**
- * The most of a command's output a tool result shows inline (chars): the
- * first INLINE_HEAD_CHARS and the last INLINE_TAIL_CHARS, the middle cut with
- * a marker and the log's path. In line with Claude Code (30k chars) and
- * OpenCode/Pi (50 KB); the tail gets more room, since that's where errors and
- * test summaries end up.
+ * The most of a command's output a tool result shows inline when no context
+ * window is known (chars; lines: `DEFAULT_OUTPUT_LIMITS`). The engine passes
+ * limits scaled to the model's window (`toolOutputLimits`, context/tool-output.ts).
  */
-export const MAX_INLINE_TOOL_OUTPUT = 30_000;
-const INLINE_HEAD_CHARS = 10_000;
-const INLINE_TAIL_CHARS = 20_000;
+export const MAX_INLINE_TOOL_OUTPUT = DEFAULT_OUTPUT_LIMITS.maxChars;
 /** The finished note of a background shell nobody waited on is unasked-for context: kept smaller. */
 export const MAX_FINISHED_NOTE_OUTPUT = 4_000;
 
@@ -751,8 +748,11 @@ export class ShellManager {
     agentRole?: AgentRole;
     /** The MCP call running it (see cancelCall). */
     callId?: string;
+    /** How much of its output the agent gets inline (default `DEFAULT_OUTPUT_LIMITS`): scaled to the model's window. */
+    outputLimits?: OutputLimits;
   }): Promise<ShellRunResult> {
     const id = `sh-${randomUUID().slice(0, 8)}`;
+    const limits = opts.outputLimits ?? DEFAULT_OUTPUT_LIMITS;
     const tmpDir = getSessionTmpDir(this.store.paths, opts.sessionId, opts.subagentId);
     await mkdir(tmpDir, { recursive: true });
     const logPath = join(tmpDir, `${id}.log`);
@@ -965,11 +965,11 @@ export class ShellManager {
         ? await this.detectResponseEditTip(opts.sessionId, responseSnapshot, opts.subagentId)
         : null;
 
-      let preview = formatOutputForAgent(outputText, logDisplayPath, undefined, MAX_FINISHED_NOTE_OUTPUT);
+      let preview = formatOutputForAgent(outputText, logDisplayPath, undefined, finishedNoteLimits(limits));
       if (editTip) {
         preview = preview ? `${preview}\n\n${editTip}` : editTip;
       }
-      const forWaiter = formatOutputForAgent(outputText, logDisplayPath, exitCode);
+      const forWaiter = formatOutputForAgent(outputText, logDisplayPath, exitCode, limits);
       this.rememberEnded(id, opts.sessionId, exitCode, editTip ? `${forWaiter}\n\n${editTip}` : forWaiter);
       this.callbacks.onFinished?.(
         opts.sessionId,
@@ -995,7 +995,7 @@ export class ShellManager {
 
     const doneResult = (res: { tool: ToolRunInfo; editTip: string | null }): ShellRunResult => {
       const output = entry.output.toString();
-      let outputForAgent = formatOutputForAgent(output, logDisplayPath, res.tool.exitCode);
+      let outputForAgent = formatOutputForAgent(output, logDisplayPath, res.tool.exitCode, limits);
       if (res.editTip) outputForAgent = outputForAgent ? `${outputForAgent}\n\n${res.editTip}` : res.editTip;
       return { tool: res.tool, backgrounded: false, outputForAgent: this.withStopHint(outputForAgent, output, opts, id), logDisplayPath };
     };
@@ -1039,7 +1039,7 @@ export class ShellManager {
       if (peek.done) return doneResult(peek);
 
       await toBackground();
-      const soFar = formatOutputForAgent(entry.output.toString(), logDisplayPath);
+      const soFar = formatOutputForAgent(entry.output.toString(), logDisplayPath, undefined, limits);
       const count = this.backgroundCount(opts.sessionId);
       const lines = [`Started background shell \`${id}\` (${opts.title}).`];
       if (soFar) lines.push(`Output so far:\n${soFar}`);
@@ -1100,7 +1100,7 @@ export class ShellManager {
       // Bash is done; what it started with `&` runs on as this shell.
       await toBackground();
       const output = entry.output.toString();
-      const result = formatOutputForAgent(output, logDisplayPath, proc.exitCode);
+      const result = formatOutputForAgent(output, logDisplayPath, proc.exitCode, limits);
       return {
         tool: entry.info,
         backgrounded: true,
@@ -1114,7 +1114,7 @@ export class ShellManager {
       // Stopped, not backgrounded (see startsWithSleep).
       this.killProcess(id);
       const res = await exitPromise.catch(() => null);
-      const output = formatOutputForAgent(entry.output.toString(), logDisplayPath, res?.tool.exitCode ?? null);
+      const output = formatOutputForAgent(entry.output.toString(), logDisplayPath, res?.tool.exitCode ?? null, limits);
       return {
         tool: res?.tool ?? entry.info,
         backgrounded: false,
@@ -1125,7 +1125,7 @@ export class ShellManager {
 
     // Still running after its yield: it carries on in the background.
     await toBackground();
-    const partial = formatOutputForAgent(entry.output.toString(), logDisplayPath);
+    const partial = formatOutputForAgent(entry.output.toString(), logDisplayPath, undefined, limits);
     const note = entry.movedByUser
       ? movedToBackgroundNote()
       : shellYieldRanOutNote(id, waitedSeconds, logDisplayPath, others());
@@ -1527,26 +1527,28 @@ export class ShellManager {
 }
 
 /**
- * A shell's output as the agent reads it: all of it up to `cap` chars, else
- * the head (a third) and the tail (two thirds) with the cut marked and the
- * full log's path.
+ * A shell's output as the agent reads it: all of it within `limits` (chars and
+ * lines), else shortened by `trimOutput` (repeated lines folded, then the head
+ * and the tail around a marker) with the full log's path.
  */
 export function formatOutputForAgent(
   output: string,
   logDisplayPath: string,
   exitCode?: number | null,
-  cap = MAX_INLINE_TOOL_OUTPUT,
+  limits: OutputLimits = DEFAULT_OUTPUT_LIMITS,
 ): string {
-  const header = exitCode !== undefined && exitCode !== null ? `[exit ${exitCode}]\n` : "";
-  if (output.length > cap) {
-    const headChars = cap === MAX_INLINE_TOOL_OUTPUT ? INLINE_HEAD_CHARS : Math.floor(cap / 3);
-    const tailChars = cap === MAX_INLINE_TOOL_OUTPUT ? INLINE_TAIL_CHARS : cap - headChars;
-    const head = output.slice(0, headChars);
-    const tail = output.slice(-tailChars);
-    const cut = output.length - headChars - tailChars;
-    return `${header}${head}\n...[${cut} chars cut]...\n${tail}\n\n${longToolResultNote(logDisplayPath)}`;
-  }
+  const header = exitCode !== undefined && exitCode !== null ? `[exit ${exitCode}]
+` : "";
+  const { text, trimmed } = trimOutput(output, limits);
+  if (trimmed) return `${header}${text}
+
+${longToolResultNote(logDisplayPath)}`;
   return `${header}${output}`.trim();
+}
+
+/** The finished note's limits: `MAX_FINISHED_NOTE_OUTPUT` chars, and lines in proportion. */
+function finishedNoteLimits(limits: OutputLimits): OutputLimits {
+  return { maxChars: Math.min(limits.maxChars, MAX_FINISHED_NOTE_OUTPUT), maxLines: Math.min(limits.maxLines, 100) };
 }
 
 /**

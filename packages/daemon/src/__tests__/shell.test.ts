@@ -7,6 +7,7 @@ import { effectiveYieldMs, MAX_INLINE_TOOL_OUTPUT, OutputBuffer, ShellManager, s
 import { BASH_TOOL_DESCRIPTION, BASH_TOOL_INPUT_SCHEMA, parseYieldArg } from "../tools/bash-tool-schema.ts";
 import { buildToolDefinitions } from "../context/prompt-builder.ts";
 import { KEPT_OUTPUT_CHARS, KEPT_OUTPUT_LINES, keptOutput } from "../tools/kept-output.ts";
+import { toolOutputLimits } from "../context/tool-output.ts";
 
 describe("ShellManager", () => {
   let root: string;
@@ -46,7 +47,7 @@ describe("ShellManager", () => {
     });
 
     expect(res.backgrounded).toBe(false);
-    expect(res.outputForAgent).toContain("its middle was cut");
+    expect(res.outputForAgent).toContain("middle cut");
     expect(res.outputForAgent).toContain(`~/.tmp/${meta.id}/`);
     expect(res.outputForAgent).toContain(`[exit 0]\n${"H".repeat(10_000)}\n...[20000 chars cut]...\n${"T".repeat(20_000)}\n`);
     expect(res.outputForAgent).not.toContain("M");
@@ -54,6 +55,40 @@ describe("ShellManager", () => {
 
     const rawLog = await readFile(join(root, "tmp", meta.id, `${res.tool.id}.log`), "utf8");
     expect(rawLog.length).toBe(50_000);
+    manager.killAll();
+  });
+
+  test("a model's window sets the inline limits: lines as well as chars, repeats folded (c17193b2)", async () => {
+    const meta = await store.createSession({ cwd: root });
+    const manager = new ShellManager(store);
+    const limits = toolOutputLimits(32_768);
+    // A runaway loop printing `0` (CRLF, as Windows python did) 20k times.
+    const zeros = await manager.runShell({
+      sessionId: meta.id,
+      command: "for i in $(seq 1 20000); do printf '0\\r\\n'; done",
+      yieldSeconds: 20,
+      title: "Runaway",
+      cwd: root,
+      outputLimits: limits,
+    });
+    expect(zeros.outputForAgent.split("\n").length).toBeLessThan(10);
+    expect(zeros.outputForAgent).toContain("...[the line above repeats 19999 more times]...");
+    expect(zeros.outputForAgent).toContain(`~/.tmp/${meta.id}/`);
+
+    // Distinct short lines: head and tail within 256 lines.
+    const lines = await manager.runShell({
+      sessionId: meta.id,
+      command: "seq 1 5000",
+      yieldSeconds: 20,
+      title: "Many lines",
+      cwd: root,
+      outputLimits: limits,
+    });
+    const out = lines.outputForAgent.split("\n");
+    expect(out.length).toBeLessThan(limits.maxLines + 8);
+    expect(out[1]).toBe("1");
+    expect(lines.outputForAgent).toContain("\n85\n...[4745 lines cut]...\n4831\n");
+    expect(lines.outputForAgent).toContain("\n5000\n");
     manager.killAll();
   });
 
