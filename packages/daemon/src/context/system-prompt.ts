@@ -557,6 +557,45 @@ export function responseEditedTipNote(fileName: string, displayPath: string): st
   );
 }
 
+/**
+ * Notes about how teacode itself works, not about the task: tips and help
+ * that re-arm in every context window (the response-file tips, the CLI help,
+ * the skill and MCP indexes) and one-off nudges for the turn they ran in. A
+ * compaction summary leaves them out (`stripHarnessNotes`): the next window
+ * gets its own copy when it needs one, and a summary that restates "responses
+ * are saved to response-NNNNN.md" reads to the model as something it must do
+ * (it then wrote those files itself with `cat`).
+ */
+const HARNESS_NOTE_BODIES: readonly RegExp[] = [
+  /^Response saved to `[^`\n]+`\. You can edit the response file later\b/,
+  /^You can edit the response file later - the user always sees the latest version\.$/,
+  /^Success - the user can see your edits reflected immediately!/,
+  /^You can edit \S[^\n]* later if you need to keep its checkboxes up-to-date\.$/,
+  /^Continue: call a tool or reply to the user\.$/,
+  /^Your last reply was cut off at the token limit\b/,
+  /^This turn has reached its limit of \d+ steps\b/,
+  /^Tuneables are parameterised Markdown links\b/,
+  /^Available skills \(run `tc skill <name>`/,
+  /^MCP servers the user has turned on\b/,
+];
+const HELP_BODIES = [DELEGATE_HELP, TAB_HELP].map((h) => h.trim());
+const BROWSER_HELP_BODY = BROWSER_HELP.trim();
+
+/** `text` without the harness notes in it (see HARNESS_NOTE_BODIES); the browser help keeps its linked-tab lines. */
+export function stripHarnessNotes(text: string): string {
+  if (!text.includes("<note>")) return text;
+  const out = text.replace(/<note>\n([\s\S]*?)\n<\/note>/g, (whole, raw: string) => {
+    const body = raw.trim();
+    if (HARNESS_NOTE_BODIES.some((re) => re.test(body)) || HELP_BODIES.includes(body)) return "";
+    if (body.endsWith(BROWSER_HELP_BODY)) {
+      const context = body.slice(0, body.length - BROWSER_HELP_BODY.length).trim();
+      return context ? formatNote(context) : "";
+    }
+    return whole;
+  });
+  return out === text ? text : out.replace(/\n{3,}/g, "\n\n").trim();
+}
+
 export function longToolResultNote(displayPath: string): string {
   return formatNote(`Output too long, so its middle was cut. Filter the full output for what you need @ \`${displayPath}\``);
 }

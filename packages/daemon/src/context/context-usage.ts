@@ -3,7 +3,7 @@ import type { SessionLogEntry } from "../storage/session-store.ts";
 import type { ToolDefinition } from "../models/types.ts";
 import { activeContext, latestBoundaryIndex } from "./active-context.ts";
 import { autoCompactPolicy } from "./auto-compact.ts";
-import { estimateEntryTokens } from "./compaction.ts";
+import { estimateEntryTokens, resentOutputTokens } from "./compaction.ts";
 
 /** What one image costs a vision model, roughly (Anthropic: ~1.6k for a 1092px square). */
 const IMAGE_TOKENS = 1_600;
@@ -23,15 +23,20 @@ export const CONTEXT_LABELS: Record<ContextCategoryKey, string> = {
   other: "Agent's own prompt & tools",
 };
 
-/** Where an assistant reply says how big the context was after it. */
-function measuredTokens(e: SessionLogEntry, vendor: boolean): { tokens: number; window?: number } | null {
+/**
+ * Where an assistant reply says how big the context was after it: the prompt
+ * the provider measured plus the part of the reply that goes back to the
+ * model (its thinking only when the transport resends it).
+ */
+function measuredTokens(e: SessionLogEntry, vendor: boolean, resendsThinking: boolean): { tokens: number; window?: number } | null {
   if (e.type === "compaction") return e.tokensAfter ? { tokens: e.tokensAfter } : null;
   if (e.type !== "assistant") return null;
   if (e.context && e.context.tokens > 0) return e.context;
   // Vendor agents report a whole turn's spend here, not the context's size.
   if (vendor || !e.usage) return null;
   const u = e.usage;
-  const tokens = (u.inputTokens ?? 0) + (u.cacheReadTokens ?? 0) + (u.cacheWriteTokens ?? 0) + (u.outputTokens ?? 0);
+  const prompt = (u.inputTokens ?? 0) + (u.cacheReadTokens ?? 0) + (u.cacheWriteTokens ?? 0);
+  const tokens = prompt + resentOutputTokens(e, resendsThinking);
   return tokens > 0 ? { tokens } : null;
 }
 
@@ -65,19 +70,19 @@ export interface ContextSize {
  * The context's size now: the provider's last measurement plus an estimate
  * of what was added since, or the estimate alone when nothing was measured.
  */
-export function currentContextSize(entries: readonly SessionLogEntry[], vendor = false): ContextSize {
+export function currentContextSize(entries: readonly SessionLogEntry[], vendor = false, resendsThinking = true): ContextSize {
   const active = contextEntries(entries, vendor);
   // Replies kept verbatim through a compaction were measured before it, at the old size.
   const boundary = vendor ? -1 : latestBoundaryIndex(entries);
   const stale = new Set(boundary >= 0 ? entries.slice(0, boundary).map((e) => e.id) : []);
   for (let i = active.length - 1; i >= 0; i--) {
     if (stale.has(active[i]!.id)) break;
-    const m = measuredTokens(active[i]!, vendor);
+    const m = measuredTokens(active[i]!, vendor, resendsThinking);
     if (!m) continue;
-    const after = active.slice(i + 1).reduce((n, e) => n + estimateEntryTokens(e), 0);
+    const after = active.slice(i + 1).reduce((n, e) => n + estimateEntryTokens(e, resendsThinking), 0);
     return { tokens: m.tokens + after, window: m.window, source: "provider" };
   }
-  return { tokens: active.reduce((n, e) => n + estimateEntryTokens(e), 0), source: "estimate" };
+  return { tokens: active.reduce((n, e) => n + estimateEntryTokens(e, resendsThinking), 0), source: "estimate" };
 }
 
 /** `tc read src/a.ts` → "tc read"; `rg foo` → "rg"; other tools by name. */
@@ -100,6 +105,8 @@ export interface ContextUsageInput {
   tools?: ToolDefinition[];
   /** The model is served by a `/v1` endpoint teacode sizes replies for: it compacts by OpenCode's reserve rule. */
   openCodeReserve?: boolean;
+  /** Earlier replies' thinking goes back to the model (default true); when not, it fills no context. */
+  resendsThinking?: boolean;
 }
 
 /** What teacode sends as-is each turn: measured, never stretched to fit the provider's total. */
@@ -114,6 +121,7 @@ const FIXED_KEYS: readonly ContextCategoryKey[] = ["system", "tools", "skills"];
  */
 export function computeContextUsage(input: ContextUsageInput): ContextUsage {
   const { entries, vendor } = input;
+  const resendsThinking = input.resendsThinking ?? true;
   const active = contextEntries(entries, vendor);
   const cats = new Map<ContextCategoryKey, number>();
   const add = (k: ContextCategoryKey, n: number) => {
@@ -153,7 +161,7 @@ export function computeContextUsage(input: ContextUsageInput): ContextUsage {
         break;
       case "assistant":
         add("assistant", tok(e.text.length + (e.toolCalls ? JSON.stringify(e.toolCalls).length : 0)));
-        add("thinking", tok(e.thinking?.length ?? 0));
+        if (resendsThinking) add("thinking", tok(e.thinking?.length ?? 0));
         break;
       case "tool_result":
         addTool(toolKey(e.toolName, callArgs.get(e.toolCallId)?.command), tok(e.content.length));
@@ -172,7 +180,7 @@ export function computeContextUsage(input: ContextUsageInput): ContextUsage {
   }
 
   const estimated = [...cats.values()].reduce((a, b) => a + b, 0);
-  const measured = currentContextSize(entries, vendor);
+  const measured = currentContextSize(entries, vendor, resendsThinking);
   const window = measured.window ?? input.model?.contextWindow ?? 128_000;
   let used = estimated;
   // How much each kind is stretched to match the measurement. Fixed parts are

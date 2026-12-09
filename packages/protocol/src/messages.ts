@@ -371,6 +371,8 @@ export const CacheStatsSchema = z.object({
   cacheReadTokens: z.number(),
   cacheWriteTokens: z.number(),
   cacheHitRate: z.number(), // 0..1
+  /** Of `outputTokens`, how many were reasoning, when the provider says (OpenAI `reasoning_tokens`, Anthropic `thinking_tokens`). */
+  reasoningTokens: z.number().optional(),
 });
 export type CacheStats = z.infer<typeof CacheStatsSchema>;
 
@@ -1036,7 +1038,15 @@ export const WireMessageSchema = z.discriminatedUnion("role", [
       .optional(),
     /** What the server reported for this reply, as the peer names the model (`provider/id`). */
     usage: z
-      .object({ model: z.string(), input: z.number(), output: z.number(), cacheRead: z.number(), cacheWrite: z.number() })
+      .object({
+        model: z.string(),
+        input: z.number(),
+        output: z.number(),
+        cacheRead: z.number(),
+        cacheWrite: z.number(),
+        /** Of `output`, the reasoning tokens (measured, or split from it by characters). */
+        reasoning: z.number().optional(),
+      })
       .optional(),
   }),
   z.object({

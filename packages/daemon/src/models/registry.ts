@@ -603,6 +603,18 @@ export class ModelRegistry {
     return this.openAICompat?.truncatesSilently(model.provider) ?? false;
   }
 
+  /**
+   * Whether a request to `model` carries earlier replies' thinking. Only
+   * teacode's own pi-ai loop can tell (it depends on the API, see
+   * `replaysThinking`); for every other transport assume it does, so the
+   * context is never counted short.
+   */
+  resendsThinking(model: ModelInfo): boolean {
+    const custom = this.customAdapters.get(model.provider) ?? this.customAdapters.get("*");
+    if (custom || model.transport !== "pi-ai") return true;
+    return this.piAdapter.resendsThinking(model);
+  }
+
   stream(req: StreamRequest): AsyncIterable<StreamChunk> {
     const custom = this.customAdapters.get(req.model.provider) ?? this.customAdapters.get("*");
     if (custom) return custom.stream(req);

@@ -3,6 +3,7 @@ import type { SessionLogEntry } from "../storage/session-store.ts";
 import type { ModelRegistry } from "../models/registry.ts";
 import { summaryPromptChars } from "../models/reply-sizing.ts";
 import { activeContext } from "./active-context.ts";
+import { stripHarnessNotes } from "./system-prompt.ts";
 
 export interface CompactionOptions {
   /** Tokens reserved for the upcoming completion + safety buffer (default 16,384); ignored when `threshold` is set. */
@@ -15,6 +16,8 @@ export interface CompactionOptions {
   keepRecentTokens?: number;
   /** Optional custom instructions for the summary */
   instructions?: string;
+  /** The model's transport sends earlier replies' thinking back (see `ModelRegistry.resendsThinking`); default true. */
+  resendsThinking?: boolean;
 }
 
 export interface CompactionPlan {
@@ -27,16 +30,50 @@ export interface CompactionPlan {
   entriesToKeep: SessionLogEntry[];
 }
 
-export function estimateEntryTokens(entry: SessionLogEntry): number {
+type AssistantEntry = Extract<SessionLogEntry, { type: "assistant" }>;
+
+/** Characters of a reply that go back to the model as written: its text and tool calls. */
+function visibleChars(entry: AssistantEntry): number {
+  return entry.text.length + (entry.toolCalls ? JSON.stringify(entry.toolCalls).length : 0);
+}
+
+/**
+ * Of a reply's measured output, the reasoning tokens: what the provider
+ * reported, else the output split by characters between the thinking and
+ * what the reply wrote (text and tool calls). 0 when nothing was measured.
+ */
+export function reasoningTokensOf(entry: AssistantEntry): number {
+  const output = entry.usage?.outputTokens ?? 0;
+  if (output <= 0) return 0;
+  const reported = entry.usage?.reasoningTokens;
+  if (reported && reported > 0) return Math.min(reported, output);
+  const thinking = entry.thinking?.length ?? 0;
+  if (thinking === 0) return 0;
+  return Math.round((output * thinking) / (thinking + visibleChars(entry)));
+}
+
+/**
+ * How many of a reply's output tokens are in the next prompt: all of them when
+ * the transport resends thinking, else all but the reasoning. Anthropic's
+ * thinking goes back (teacode keeps no signature, so pi-ai sends it as text);
+ * OpenAI Responses and `/v1` chat completions drop it (see `replaysThinking`).
+ */
+export function resentOutputTokens(entry: AssistantEntry, resendsThinking = true): number {
+  const output = entry.usage?.outputTokens ?? 0;
+  return resendsThinking ? output : output - reasoningTokensOf(entry);
+}
+
+/**
+ * The tokens `entry` adds to the prompt, by characters / 4. A reply's
+ * thinking counts only when the transport sends it back (`resendsThinking`).
+ */
+export function estimateEntryTokens(entry: SessionLogEntry, resendsThinking = true): number {
   let chars = 0;
   if (entry.type === "user") chars = entry.delivery === "unread" ? 0 : (entry.agentText ?? entry.text).length;
   else if (entry.type === "message_state" && entry.change === "read") chars = entry.agentText.length;
   else if (entry.type === "note") chars = entry.note.length;
   else if (entry.type === "assistant") {
-    chars =
-      entry.text.length +
-      (entry.thinking?.length ?? 0) +
-      (entry.toolCalls ? JSON.stringify(entry.toolCalls).length : 0);
+    chars = visibleChars(entry) + (resendsThinking ? (entry.thinking?.length ?? 0) : 0);
   } else if (entry.type === "tool_result") chars = entry.content.length;
   else if (entry.type === "compaction") {
     // A clear (or a vendor compaction teacode has no summary for) adds nothing.
@@ -67,8 +104,9 @@ export function planCompaction(
   const reserveTokens = opts.reserveTokens ?? 16_384;
   const keepRecentTokens = opts.keepRecentTokens ?? 20_000;
 
+  const thinking = opts.resendsThinking ?? true;
   const active = activeEntries(entries);
-  const estimate = active.reduce((sum, e) => sum + estimateEntryTokens(e), 0);
+  const estimate = active.reduce((sum, e) => sum + estimateEntryTokens(e, thinking), 0);
   const estimatedTokens = opts.currentTokens ?? estimate;
   const threshold = opts.threshold ?? Math.max(4_000, contextWindow - reserveTokens);
   const noPlan = (): CompactionPlan => ({
@@ -88,7 +126,7 @@ export function planCompaction(
   let keptTokens = 0;
   let cutIndex = active.length;
   for (let i = active.length - 1; i >= 0; i--) {
-    const t = estimateEntryTokens(active[i]!) * scale;
+    const t = estimateEntryTokens(active[i]!, thinking) * scale;
     if (keptTokens + t > keepRecentTokens && cutIndex < active.length) {
       break;
     }
@@ -113,19 +151,28 @@ export function planCompaction(
   };
 }
 
-function serializeForSummary(entries: SessionLogEntry[]): string {
+/**
+ * The conversation as the summarizer reads it. teacode's own notes about how
+ * it works (response-file tips, CLI help, nudges: `stripHarnessNotes`) are
+ * left out wherever they ride: a summary would carry them into the next
+ * window as if they were part of the task.
+ */
+export function serializeForSummary(entries: SessionLogEntry[]): string {
   return entries
     .map((e) => {
       if (e.type === "compaction") return `[PREVIOUS SUMMARY]\n${e.summary}`;
       if (e.type === "user") return `[USER]\n${e.text}`;
-      if (e.type === "message_state" && e.change === "read") return `[USER]\n${e.agentText}`;
-      if (e.type === "note") return `[NOTE]\n${e.note}`;
+      if (e.type === "message_state" && e.change === "read") return `[USER]\n${stripHarnessNotes(e.agentText)}`;
+      if (e.type === "note") {
+        const note = stripHarnessNotes(e.note);
+        return note ? `[NOTE]\n${note}` : "";
+      }
       if (e.type === "assistant") {
         const calls = e.toolCalls?.map((c) => `${c.name}(${JSON.stringify(c.arguments)})`).join("; ") ?? "";
         return `[ASSISTANT]\n${e.text}${calls ? `\nTools: ${calls}` : ""}`;
       }
       if (e.type === "tool_result") {
-        return `[TOOL:${e.toolName}]\n${e.content.slice(0, 600)}`;
+        return `[TOOL:${e.toolName}]\n${stripHarnessNotes(e.content).slice(0, 600)}`;
       }
       return "";
     })
