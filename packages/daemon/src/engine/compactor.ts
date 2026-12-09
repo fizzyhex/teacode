@@ -17,11 +17,11 @@
 import type { CompactionInfo, ContextUsage, DaemonEvent, ModelInfo, ReasoningLevel } from "@teacode/protocol";
 import type { SessionLogEntry, SessionStore } from "../storage/session-store.ts";
 import { isNativeAgentTransport, type ModelRegistry } from "../models/registry.ts";
-import type { StreamChunk } from "../models/types.ts";
+import type { StreamChunk, ThinkingReplay } from "../models/types.ts";
 import { activeContext, compactionInfoOf, isClearEntry, latestBoundaryIndex } from "../context/active-context.ts";
 import { autoCompactPolicy } from "../context/auto-compact.ts";
-import { activeEntries, planCompaction, summarizeEntries } from "../context/compaction.ts";
-import { computeContextUsage } from "../context/context-usage.ts";
+import { activeEntries, estimateEntryTokens, planCompaction, summarizeEntries } from "../context/compaction.ts";
+import { computeContextUsage, measuredOverEstimate } from "../context/context-usage.ts";
 import { buildMessagesFromLog, buildToolDefinitions } from "../context/prompt-builder.ts";
 
 export interface CompactionResult {
@@ -49,6 +49,29 @@ export interface CompactorDeps {
 }
 
 type NewCompaction = Omit<Extract<SessionLogEntry, { type: "compaction" }>, "id" | "parentId" | "timestamp">;
+type CompactionEntry = Extract<SessionLogEntry, { type: "compaction" }>;
+
+/** An auto-compaction this soon after the previous one ... */
+export const THRASH_WINDOW_MS = 60_000;
+/** ... with the context still at this share of the size the previous one started from, freed almost nothing. */
+export const THRASH_SHARE = 0.75;
+
+/**
+ * The previous compaction freed almost nothing: it was teacode's, it ran
+ * within `THRASH_WINDOW_MS` of `now`, and the context is back at three
+ * quarters or more of what it measured before it. Session c17193b2 compacted
+ * from 29.7k to a reported 14.1k on a 32k window, but the next prompt measured
+ * 25.2k (one dense tool result counted at a third of its cost), and it
+ * compacted again 19 s later, folding just 2 entries.
+ */
+export function freedAlmostNothing(entries: readonly SessionLogEntry[], usedTokens: number, now = Date.now()): boolean {
+  const at = latestBoundaryIndex(entries);
+  if (at < 0) return false;
+  const prev = entries[at] as CompactionEntry;
+  if (prev.kind === "clear" || prev.source === "vendor" || !prev.tokensBefore) return false;
+  const age = now - Date.parse(prev.timestamp);
+  return age >= 0 && age < THRASH_WINDOW_MS && usedTokens >= prev.tokensBefore * THRASH_SHARE;
+}
 
 /** Entries a vendor compaction folded: the conversation since the previous compaction. */
 function messagesSinceLastCompaction(entries: readonly SessionLogEntry[]): { count: number; lastId: string } {
@@ -93,8 +116,8 @@ export class SessionCompactor {
     });
   }
 
-  /** Earlier replies' thinking goes back to `model` (else it takes no room in the context). */
-  private resendsThinking(model: ModelInfo | null): boolean {
+  /** Which earlier replies' thinking goes back to `model` (the rest takes no room in the context). */
+  private resendsThinking(model: ModelInfo | null): ThinkingReplay {
     return model ? (this.deps.registry.resendsThinking?.(model) ?? true) : true;
   }
 
@@ -135,23 +158,31 @@ export class SessionCompactor {
     instructions?: string,
     /** Plan as for a manual compaction (fold all but the recent turns) although the context is under its threshold. */
     force = false,
+    /** The previous compaction freed almost nothing: keep less verbatim, and shorten kept tool results harder. */
+    escalate = false,
   ): Promise<CompactionResult> {
     const entries = await this.deps.store.readLog(sessionId);
     const before = this.usageOf(sessionId, entries, model);
+    const replay = this.resendsThinking(model);
     const policy = model ? autoCompactPolicy(model, undefined, { openCodeReserve: this.servedOverV1(model) }) : null;
+    const threshold = before.autoCompactAt ?? policy?.threshold ?? 80_000;
     const plan =
       trigger === "manual" || force
         ? planCompaction(entries, before?.contextWindow ?? 128_000, {
             threshold: 0,
             keepRecentTokens: 4_000,
-            resendsThinking: this.resendsThinking(model),
+            resendsThinking: replay,
+            // A kept result never takes more than an eighth of the threshold.
+            maxKeptResultTokens: Math.floor(threshold / 8),
           })
         : planCompaction(entries, policy?.contextWindow ?? 128_000, {
             threshold: before.autoCompactAt ?? policy?.threshold,
             currentTokens: before.usedTokens,
-            resendsThinking: this.resendsThinking(model),
-            // Keep a quarter of the threshold verbatim at most, so small windows still shrink.
-            keepRecentTokens: Math.min(20_000, Math.floor((before.autoCompactAt ?? policy?.threshold ?? 80_000) / 4)),
+            resendsThinking: replay,
+            // Keep a quarter of the threshold verbatim at most, so small windows still shrink;
+            // an eighth when the last compaction freed almost nothing.
+            keepRecentTokens: Math.min(20_000, Math.floor(threshold / (escalate ? 8 : 4))),
+            maxKeptResultTokens: Math.floor(threshold / (escalate ? 16 : 8)),
           });
     let toCompact = plan.entriesToCompact;
     if (toCompact.length === 0 && (trigger === "manual" || force)) {
@@ -161,16 +192,28 @@ export class SessionCompactor {
       while (cut > 0 && active[cut]?.type === "tool_result") cut--;
       toCompact = active.slice(0, cut);
     }
-    if (toCompact.length === 0 || (toCompact.length === 1 && toCompact[0]!.type === "compaction")) {
+    const keptIds = new Set(plan.entriesToKeep.map((e) => e.id));
+    const prevSummary = activeContext(entries).summary;
+    // Results an earlier compaction shortened stay short while they're kept.
+    const trimmed = { ...Object.fromEntries(Object.entries(prevSummary?.trimmed ?? {}).filter(([id]) => keptIds.has(id))), ...plan.trimmed };
+    const hasTrims = Object.keys(plan.trimmed).length > 0;
+    const foldsNothing = toCompact.length === 0 || (toCompact.length === 1 && toCompact[0]!.type === "compaction");
+    if (foldsNothing && !hasTrims) {
       const note = "Nothing to compact yet.";
       if (trigger === "manual") this.finished(sessionId, undefined, note);
       return { compactedEntries: 0, summary: "", note };
     }
 
-    const summary = await summarizeEntries(toCompact, model, this.deps.registry, instructions);
-    const last = toCompact[toCompact.length - 1]!;
+    // Only kept results to shorten: the summary stays as it is.
+    const summary =
+      foldsNothing && prevSummary ? prevSummary.summary : await summarizeEntries(toCompact, model, this.deps.registry, instructions);
+    const last = toCompact[toCompact.length - 1];
     // A summary folded into the next one still points past everything it covered.
-    const upTo = last.type === "compaction" ? last.compactedUpToId : last.id;
+    const upTo = !last
+      ? (prevSummary?.compactedUpToId ?? "")
+      : last.type === "compaction"
+        ? last.compactedUpToId
+        : last.id;
     const entry: NewCompaction = {
       type: "compaction",
       summary,
@@ -180,14 +223,27 @@ export class SessionCompactor {
       source: "teacode",
       tokensBefore: before.usedTokens,
       instructions: instructions?.trim() || undefined,
+      ...(Object.keys(trimmed).length > 0 ? { trimmed } : {}),
     };
-    // The size it leaves, measured as the ring will measure it next.
+    // The size it leaves, measured as the ring will measure it next: the
+    // estimate, with what it keeps scaled by how far the last measurement ran
+    // over the estimate (tool output that tokenizes denser than characters / 4).
     const pending = { ...entry, id: "pending", parentId: null, timestamp: new Date().toISOString() } as SessionLogEntry;
-    entry.tokensAfter = this.usageOf(sessionId, [...entries, pending], model).usedTokens;
+    const after = [...entries, pending];
+    const ratio = measuredOverEstimate(entries, this.fixedTokens(model, entries), replay);
+    const keptEstimate = activeContext(after).entries.reduce((n, e) => n + estimateEntryTokens(e, replay), 0);
+    entry.tokensAfter = Math.round(this.usageOf(sessionId, after, model).usedTokens + (ratio - 1) * keptEstimate);
     const info = await this.record(sessionId, entry);
     this.finished(sessionId, info);
     await this.emitUsage(sessionId, model);
     return { compactedEntries: info.compactedCount, summary, compaction: info };
+  }
+
+  /** The system prompt and tool definitions teacode sends ahead of the messages (characters / 4), as `usageOf` counts them. */
+  private fixedTokens(model: ModelInfo | null, entries: readonly SessionLogEntry[]): number {
+    if (model && isNativeAgentTransport(model.transport)) return 0;
+    const systemPrompt = buildMessagesFromLog([...entries]).systemPrompt;
+    return Math.ceil(systemPrompt.length / 4) + Math.ceil(JSON.stringify(buildToolDefinitions()).length / 4);
   }
 
   /** `compaction.run`: compact now, with the agent's own compaction for vendor agents. */
@@ -408,10 +464,12 @@ export class SessionCompactor {
     const entries = await this.deps.store.readLog(sessionId);
     // Only what's after the last boundary can be folded; a fresh summary alone can't shrink further.
     if (activeEntries(entries).length < 4 || latestBoundaryIndex(entries) === entries.length - 1) return false;
+    // Compacting again right after one that freed almost nothing would loop: trim harder instead.
+    const escalate = freedAlmostNothing(entries, usage.usedTokens);
     this.running.add(sessionId);
     this.deps.emit({ type: "compaction.started", sessionId, startedAt: new Date().toISOString(), trigger: "auto" });
     try {
-      const res = await this.compactOwn(sessionId, model, "auto");
+      const res = await this.compactOwn(sessionId, model, "auto", undefined, false, escalate);
       if (!res.compaction) this.finished(sessionId, undefined, res.note);
       return Boolean(res.compaction);
     } catch (err) {

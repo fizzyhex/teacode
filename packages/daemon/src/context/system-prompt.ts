@@ -611,7 +611,7 @@ export function stripHarnessNotes(text: string): string {
 }
 
 export function longToolResultNote(displayPath: string): string {
-  return formatNote(`Output too long, so its middle was cut. Filter the full output for what you need @ \`${displayPath}\``);
+  return formatNote(`Output too long, so it was shortened (repeats folded, middle cut). Filter the full output for what you need @ \`${displayPath}\``);
 }
 
 export function userCheckboxToggledNote(

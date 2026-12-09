@@ -1139,6 +1139,19 @@ export const WireMediaSchema = z.object({
 });
 export type WireMedia = z.infer<typeof WireMediaSchema>;
 
+/**
+ * A reply's thinking block as the provider signed it, kept so it can go back
+ * unchanged (Anthropic and Claude on Bedrock verify the signature). `thinking`
+ * absent: the reply's whole `thinking` text (a single block). `redacted`: a
+ * `redacted_thinking` block, `signature` holding its encrypted `data`.
+ */
+export const SignedThinkingSchema = z.object({
+  thinking: z.string().optional(),
+  signature: z.string(),
+  redacted: z.boolean().optional(),
+});
+export type SignedThinking = z.infer<typeof SignedThinkingSchema>;
+
 /** Mirrors the daemon's `CanonicalMessage` (models/types.ts) with media inlined. */
 export const WireMessageSchema = z.discriminatedUnion("role", [
   z.object({
@@ -1150,6 +1163,10 @@ export const WireMessageSchema = z.discriminatedUnion("role", [
     role: z.literal("assistant"),
     content: z.string(),
     thinking: z.string().optional(),
+    /** The thinking's signed blocks, for the model that wrote them (`model`). */
+    thinkingBlocks: z.array(SignedThinkingSchema).optional(),
+    /** The model that wrote the reply, as the peer names it (`provider/id`). */
+    model: z.string().optional(),
     toolCalls: z
       .array(z.object({ id: z.string(), name: z.string(), arguments: z.record(z.string(), z.unknown()) }))
       .optional(),
@@ -1205,6 +1222,8 @@ export type WireStreamRequest = z.infer<typeof WireStreamRequestSchema>;
 /** Mirrors the daemon's `StreamChunk` (models/types.ts); a type check there keeps them equal. */
 export const WireStreamChunkSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("thinking_delta"), delta: z.string() }),
+  /** At the end of a reply: its thinking blocks with their signatures (Anthropic, Claude on Bedrock). */
+  z.object({ type: z.literal("thinking_blocks"), blocks: z.array(SignedThinkingSchema) }),
   z.object({ type: z.literal("text_delta"), delta: z.string() }),
   z.object({ type: z.literal("tool_call_start"), id: z.string(), name: z.string() }),
   z.object({ type: z.literal("tool_call_delta"), id: z.string(), name: z.string(), partialArgs: z.string() }),

@@ -1,6 +1,8 @@
 import { mentionedDevices, type CompactionInfo } from "@teacode/protocol";
 import type { SessionLogEntry } from "../storage/session-store.ts";
 import { resolveUserMessages } from "../storage/user-messages.ts";
+import { longToolResultNote } from "./system-prompt.ts";
+import { trimOutput, type OutputLimits } from "./tool-output.ts";
 
 type CompactionEntry = Extract<SessionLogEntry, { type: "compaction" }>;
 
@@ -28,10 +30,22 @@ export function latestBoundaryIndex(entries: readonly SessionLogEntry[]): number
 }
 
 /**
+ * A kept tool result as a compaction shortened it (`trimmed`): its head and
+ * tail, and where the full output is when it came from a shell.
+ */
+export function shortenedToolResult(entry: Extract<SessionLogEntry, { type: "tool_result" }>, limits: OutputLimits): SessionLogEntry {
+  const { text, trimmed } = trimOutput(entry.content, limits);
+  if (!trimmed) return entry;
+  const note = entry.logPath && !text.includes(entry.logPath) ? `\n\n${longToolResultNote(entry.logPath)}` : "";
+  return { ...entry, content: `${text}${note}` };
+}
+
+/**
  * What the model sees now: the latest compaction's summary, then every entry
  * after the last one it folded in (`compactedUpToId`). Entries the planner
  * kept verbatim sit before the compaction entry in the log, so they're
- * taken from there, not dropped.
+ * taken from there, not dropped; tool results it shortened (`trimmed`) come
+ * shortened.
  */
 export function activeContext(entries: readonly SessionLogEntry[]): {
   summary: CompactionEntry | null;
@@ -48,7 +62,12 @@ export function activeContext(entries: readonly SessionLogEntry[]): {
   const upTo = entries.findIndex((e) => e.id === summary.compactedUpToId);
   if (upTo >= 0 && upTo < at) from = upTo + 1;
   const rest = entries.slice(from).filter((e) => e.type !== "compaction");
-  return { summary, entries: rest };
+  const trims = summary.trimmed;
+  if (!trims) return { summary, entries: rest };
+  return {
+    summary,
+    entries: rest.map((e) => (e.type === "tool_result" && trims[e.id] ? shortenedToolResult(e, trims[e.id]!) : e)),
+  };
 }
 
 /** Every compaction in the log, for the transcript's dividers. */

@@ -1,9 +1,11 @@
 import type { ModelInfo } from "@teacode/protocol";
 import type { SessionLogEntry } from "../storage/session-store.ts";
 import type { ModelRegistry } from "../models/registry.ts";
+import type { ThinkingReplay } from "../models/types.ts";
 import { summaryPromptChars } from "../models/reply-sizing.ts";
 import { activeContext } from "./active-context.ts";
 import { stripHarnessNotes } from "./system-prompt.ts";
+import { estimateTextTokens, limitsForTokens, type OutputLimits } from "./tool-output.ts";
 
 export interface CompactionOptions {
   /** Tokens reserved for the upcoming completion + safety buffer (default 16,384); ignored when `threshold` is set. */
@@ -16,8 +18,14 @@ export interface CompactionOptions {
   keepRecentTokens?: number;
   /** Optional custom instructions for the summary */
   instructions?: string;
-  /** The model's transport sends earlier replies' thinking back (see `ModelRegistry.resendsThinking`); default true. */
-  resendsThinking?: boolean;
+  /** Which earlier thinking the model's transport sends back (see `ModelRegistry.resendsThinking`); default all. */
+  resendsThinking?: ThinkingReplay;
+  /**
+   * A tool result kept verbatim that would cost more than this many tokens is
+   * shortened to about this many (its head and tail, see `CompactionPlan.trimmed`).
+   * Default: half of `keepRecentTokens`.
+   */
+  maxKeptResultTokens?: number;
 }
 
 export interface CompactionPlan {
@@ -28,6 +36,13 @@ export interface CompactionPlan {
   cutIndex: number;
   entriesToCompact: SessionLogEntry[];
   entriesToKeep: SessionLogEntry[];
+  /**
+   * Kept tool results to shorten, by entry id: one huge result (c17193b2: 10k
+   * lines of `0\r\n`, ~20k tokens on a 32k window) can't be folded when it
+   * is the newest exchange, and kept whole it leaves the context as full as
+   * before. The call and its result both stay, so pairing holds.
+   */
+  trimmed: Record<string, OutputLimits>;
 }
 
 type AssistantEntry = Extract<SessionLogEntry, { type: "assistant" }>;
@@ -52,29 +67,50 @@ export function reasoningTokensOf(entry: AssistantEntry): number {
   return Math.round((output * thinking) / (thinking + visibleChars(entry)));
 }
 
-/**
- * How many of a reply's output tokens are in the next prompt: all of them when
- * the transport resends thinking, else all but the reasoning. Anthropic's
- * thinking goes back (teacode keeps no signature, so pi-ai sends it as text);
- * OpenAI Responses and `/v1` chat completions drop it (see `replaysThinking`).
- */
-export function resentOutputTokens(entry: AssistantEntry, resendsThinking = true): number {
-  const output = entry.usage?.outputTokens ?? 0;
-  return resendsThinking ? output : output - reasoningTokensOf(entry);
+/** The reply's thinking came with a provider signature (or as redacted_thinking). */
+export function hasSignedThinking(entry: AssistantEntry): boolean {
+  return Boolean(entry.thinkingBlocks?.some((b) => b.signature.length > 0));
 }
 
 /**
- * The tokens `entry` adds to the prompt, by characters / 4. A reply's
- * thinking counts only when the transport sends it back (`resendsThinking`).
+ * Whether a reply's thinking is in the next prompt: all thinking where the
+ * transport resends it, only signed thinking where it must be signed
+ * (Anthropic, Claude on Bedrock: unsigned thinking is dropped), else none.
  */
-export function estimateEntryTokens(entry: SessionLogEntry, resendsThinking = true): number {
+export function thinkingResent(entry: AssistantEntry, replay: ThinkingReplay = true): boolean {
+  return replay === true || (replay === "signed" && hasSignedThinking(entry));
+}
+
+/** Characters of a reply's thinking as it goes back: the text, and redacted blocks' encrypted data. */
+function thinkingChars(entry: AssistantEntry): number {
+  const redacted = entry.thinkingBlocks?.reduce((n, b) => n + (b.redacted ? b.signature.length : 0), 0) ?? 0;
+  return (entry.thinking?.length ?? 0) + redacted;
+}
+
+/**
+ * How many of a reply's output tokens are in the next prompt: all of them when
+ * its thinking is resent (`thinkingResent`), else all but the reasoning.
+ * Anthropic's signed thinking goes back; OpenAI Responses and `/v1` chat
+ * completions drop thinking (see `replaysThinking`).
+ */
+export function resentOutputTokens(entry: AssistantEntry, replay: ThinkingReplay = true): number {
+  const output = entry.usage?.outputTokens ?? 0;
+  return thinkingResent(entry, replay) ? output : output - reasoningTokensOf(entry);
+}
+
+/**
+ * The tokens `entry` adds to the prompt, by characters / 4; tool output by
+ * `estimateTextTokens`, which counts short dense lines (digits, CRLF) higher.
+ * A reply's thinking counts only when it goes back (`thinkingResent`).
+ */
+export function estimateEntryTokens(entry: SessionLogEntry, replay: ThinkingReplay = true): number {
   let chars = 0;
   if (entry.type === "user") chars = entry.delivery === "unread" ? 0 : (entry.agentText ?? entry.text).length;
   else if (entry.type === "message_state" && entry.change === "read") chars = entry.agentText.length;
   else if (entry.type === "note") chars = entry.note.length;
   else if (entry.type === "assistant") {
-    chars = visibleChars(entry) + (resendsThinking ? (entry.thinking?.length ?? 0) : 0);
-  } else if (entry.type === "tool_result") chars = entry.content.length;
+    chars = visibleChars(entry) + (thinkingResent(entry, replay) ? thinkingChars(entry) : 0);
+  } else if (entry.type === "tool_result") return estimateTextTokens(entry.content) + 12;
   else if (entry.type === "compaction") {
     // A clear (or a vendor compaction teacode has no summary for) adds nothing.
     if (!entry.summary.trim()) return 0;
@@ -105,6 +141,7 @@ export function planCompaction(
   const keepRecentTokens = opts.keepRecentTokens ?? 20_000;
 
   const thinking = opts.resendsThinking ?? true;
+  const maxKept = Math.max(500, opts.maxKeptResultTokens ?? Math.floor(keepRecentTokens / 2));
   const active = activeEntries(entries);
   const estimate = active.reduce((sum, e) => sum + estimateEntryTokens(e, thinking), 0);
   const estimatedTokens = opts.currentTokens ?? estimate;
@@ -116,17 +153,25 @@ export function planCompaction(
     cutIndex: 0,
     entriesToCompact: [],
     entriesToKeep: active,
+    trimmed: {},
   });
 
   if (estimatedTokens < threshold || active.length < 4) return noPlan();
 
   // Walk backward accumulating tokens until keepRecentTokens is reached
-  // (in the provider's units when it gave a figure).
-  const scale = estimate > 0 ? estimatedTokens / estimate : 1;
+  // (in the provider's units when it gave a figure). A tool result over
+  // `maxKept` counts as shortened to it.
+  const scale = estimate > 0 && estimatedTokens > 0 ? estimatedTokens / estimate : 1;
+  const oversized = new Set<string>();
   let keptTokens = 0;
   let cutIndex = active.length;
   for (let i = active.length - 1; i >= 0; i--) {
-    const t = estimateEntryTokens(active[i]!, thinking) * scale;
+    const e = active[i]!;
+    let t = estimateEntryTokens(e, thinking) * scale;
+    if (e.type === "tool_result" && t > maxKept) {
+      oversized.add(e.id);
+      t = maxKept;
+    }
     if (keptTokens + t > keepRecentTokens && cutIndex < active.length) {
       break;
     }
@@ -138,8 +183,25 @@ export function planCompaction(
   while (cutIndex > 0 && active[cutIndex]?.type === "tool_result") {
     cutIndex--;
   }
-  // Nothing worth folding in front of the cut.
-  if (cutIndex <= 1) return noPlan();
+  const kept = active.slice(cutIndex);
+  // About `maxKept` tokens of each (`limitsForTokens`).
+  const trimmed: Record<string, OutputLimits> = {};
+  for (const e of kept) if (oversized.has(e.id)) trimmed[e.id] = limitsForTokens(maxKept / scale);
+  const hasTrims = Object.keys(trimmed).length > 0;
+  // Nothing worth folding in front of the cut: only shorten what is kept, if anything (the summary stays).
+  if (cutIndex <= 1) {
+    if (!hasTrims) return noPlan();
+    const lead = active[0]!.type === "compaction" ? 1 : 0;
+    return {
+      shouldCompact: true,
+      estimatedTokens,
+      threshold,
+      cutIndex: lead,
+      entriesToCompact: active.slice(0, lead),
+      entriesToKeep: active.slice(lead),
+      trimmed,
+    };
+  }
 
   return {
     shouldCompact: true,
@@ -147,7 +209,8 @@ export function planCompaction(
     threshold,
     cutIndex,
     entriesToCompact: active.slice(0, cutIndex),
-    entriesToKeep: active.slice(cutIndex),
+    entriesToKeep: kept,
+    trimmed,
   };
 }
 

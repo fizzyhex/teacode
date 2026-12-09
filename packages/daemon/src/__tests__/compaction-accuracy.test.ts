@@ -85,8 +85,11 @@ function bigThinkingTurn(reasoningTokens?: number): SessionLogEntry[] {
 }
 
 describe("thinking in the context fill", () => {
-  test("which APIs get earlier thinking back (pi-ai 1.8, unsigned thinking)", () => {
-    expect(replaysThinking({ api: "anthropic-messages", compat: undefined } as never)).toBe(true);
+  test("which APIs get earlier thinking back (pi-ai 1.8, as teacode hands it over)", () => {
+    // Anthropic and Claude on Bedrock check signatures: only signed thinking goes back.
+    expect(replaysThinking({ api: "anthropic-messages", compat: undefined } as never)).toBe("signed");
+    expect(replaysThinking({ api: "anthropic-messages", compat: { allowEmptySignature: true } } as never)).toBe(true);
+    expect(replaysThinking({ api: "bedrock-converse-stream", id: "us.anthropic.claude-opus-4-5", compat: undefined } as never)).toBe("signed");
     expect(replaysThinking({ api: "google-generative-ai", compat: undefined } as never)).toBe(true);
     expect(replaysThinking({ api: "bedrock-converse-stream", compat: undefined } as never)).toBe(true);
     expect(replaysThinking({ api: "bedrock-converse-stream", compat: { supportsReasoningReplay: false } } as never)).toBe(false);

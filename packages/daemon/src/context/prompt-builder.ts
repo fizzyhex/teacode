@@ -143,6 +143,8 @@ export function buildMessagesFromLog(
         role: "assistant",
         content: e.text,
         thinking: e.thinking,
+        ...(e.thinkingBlocks?.length ? { thinkingBlocks: e.thinkingBlocks } : {}),
+        model: e.model,
         toolCalls: e.toolCalls,
         ...(measured && measured.input + measured.cacheRead + measured.cacheWrite > 0 ? { usage: measured } : {}),
       });

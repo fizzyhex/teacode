@@ -99,7 +99,16 @@ export async function toWireRequest(req: StreamRequest, peerProvider: string): P
     } else if (m.role === "assistant") {
       // A measurement of this very model travels under the name the peer knows it by.
       const usage = m.usage?.model === `${req.model.provider}/${req.model.id}` ? { ...m.usage, model: `${peerProvider}/${req.model.id}` } : undefined;
-      messages.push({ role: "assistant", content: m.content, thinking: m.thinking, toolCalls: m.toolCalls, ...(usage ? { usage } : {}) });
+      // So does signed thinking: the peer sends it back only to the model's own provider.
+      const own = m.model === `${req.model.provider}/${req.model.id}`;
+      messages.push({
+        role: "assistant",
+        content: m.content,
+        thinking: m.thinking,
+        ...(own && m.thinkingBlocks?.length ? { thinkingBlocks: m.thinkingBlocks, model: `${peerProvider}/${req.model.id}` } : {}),
+        toolCalls: m.toolCalls,
+        ...(usage ? { usage } : {}),
+      });
     } else {
       messages.push({
         role: "toolResult",
