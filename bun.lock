@@ -11,14 +11,14 @@
     },
     "packages/cli": {
       "name": "@teacode/cli",
-      "version": "0.1.0",
+      "version": "0.0.1",
       "dependencies": {
         "@teacode/protocol": "workspace:*",
       },
     },
     "packages/daemon": {
       "name": "@teacode/daemon",
-      "version": "0.1.0",
+      "version": "0.0.1",
       "dependencies": {
         "@earendil-works/pi-ai": "latest",
         "@modelcontextprotocol/sdk": "^1.32.2",
@@ -29,14 +29,14 @@
     },
     "packages/protocol": {
       "name": "@teacode/protocol",
-      "version": "0.1.0",
+      "version": "0.0.1",
       "dependencies": {
         "zod": "^3.24.2",
       },
     },
     "packages/pwa": {
       "name": "@teacode/pwa",
-      "version": "0.1.0",
+      "version": "0.0.1",
       "dependencies": {
         "@preact/signals": "^2.0.1",
         "@teacode/protocol": "workspace:*",

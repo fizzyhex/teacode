@@ -19,10 +19,10 @@ import { gitBashPathDirs, resolveBashExecutable } from "../tools/shell.ts";
 
 /**
  * How accepting runs: argv as is (built-in tips), or a command through the
- * agents' shell (`tc tip`). `timeoutMs` cuts a shell command short (a tip's
+ * agents' shell (`tc tip`). `timeoutMs` cuts a command short (a tip's
  * `--unless` check).
  */
-export type TipRun = { argv: string[] } | { shell: string; cwd?: string; timeoutMs?: number };
+export type TipRun = { argv: string[]; timeoutMs?: number } | { shell: string; cwd?: string; timeoutMs?: number };
 
 /** What a detector proposes. `key` starts with the detector's id and a colon. */
 export interface TipCandidate {

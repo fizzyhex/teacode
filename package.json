@@ -1,5 +1,6 @@
 {
   "name": "teacode",
+  "version": "0.0.1",
   "private": true,
   "workspaces": [
     "packages/*"
@@ -11,6 +12,7 @@
     "build:pwa": "bun run packages/pwa/build.ts",
     "build:daemon": "bun run scripts/build-daemon.ts",
     "smoke:daemon": "bun run scripts/smoke-daemon.ts",
+    "release": "bun run scripts/release.ts",
     "stack": "bun run scripts/stack.ts",
     "test": "bun test",
     "typecheck": "tsc --noEmit && tsc -p packages/pwa --noEmit"

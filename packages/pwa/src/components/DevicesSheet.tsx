@@ -238,6 +238,7 @@ export function DevicesSheet() {
                   <div class="mesh-row-title">{localName}</div>
                   <div class="mesh-row-sub">
                     {settings.availableToDevices ? "On your tailnet" : "This device only"}
+                    {daemonIdentity.value?.version ? ` · teacode ${daemonIdentity.value.version}` : ""}
                   </div>
                 </div>
                 <label class="mesh-toggle-wrap">

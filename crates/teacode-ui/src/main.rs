@@ -30,6 +30,7 @@ mod protocol_approvals;
 mod rpc;
 mod scroll;
 mod selection;
+mod setup;
 mod svg_anim;
 mod svg_block;
 mod teabag;
@@ -101,6 +102,10 @@ pub fn build_label() -> String {
 fn main() {
     if std::env::args().skip(1).any(|a| a == "--version") {
         println!("teacode-ui {}", build_label());
+        return;
+    }
+    // teacode-setup.exe (this program with the app appended) and `--uninstall`.
+    if setup::run_if_requested() {
         return;
     }
     eprintln!("[teacode-ui] {}", build_label());
@@ -324,7 +329,7 @@ pub(crate) mod win32_window {
 /// and attaches it to the Win32 HWND so the taskbar, Alt-Tab switcher, and title
 /// chrome show the custom teacode icon.
 #[cfg(target_os = "windows")]
-fn apply_window_icon(window: &gpui::Window) {
+pub(crate) fn apply_window_icon(window: &gpui::Window) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     const IMAGE_ICON: u32 = 1;

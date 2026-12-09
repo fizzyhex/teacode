@@ -1,0 +1,127 @@
+name: Release
+
+# Push a tag like v0.0.1 to build, check and publish a release. Run it by hand to
+# build the same artifacts without publishing (or with a tag, to publish that tag).
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to publish (e.g. v0.0.1). Leave empty to build only."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+
+jobs:
+  windows:
+    name: Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-x64
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-
+
+      - run: bun install --frozen-lockfile
+
+      - name: The tag matches the version
+        if: env.TAG != ''
+        shell: bash
+        run: |
+          v="$(bun -e 'console.log(require("./package.json").version)')"
+          test "v$v" = "$TAG" || { echo "::error::package.json says $v, the tag is $TAG"; exit 1; }
+          grep -q "^version = \"$v\"" crates/teacode-ui/Cargo.toml || { echo "::error::crates/teacode-ui/Cargo.toml isn't $v"; exit 1; }
+          for p in packages/*/package.json; do
+            grep -q "\"version\": \"$v\"" "$p" || { echo "::error::$p isn't $v"; exit 1; }
+          done
+
+      - name: Typecheck
+        run: bun run typecheck
+
+      - name: Rust tests
+        run: cargo test -p teacode-ui --locked
+
+      - name: Build the release
+        run: bun run release --out dist/release
+
+      - name: Smoke the compiled daemon
+        run: bun run smoke:daemon --binary dist/release/stage/daemon/teacode-daemon.exe
+
+      - name: Smoke the installer (sandboxed install and uninstall)
+        shell: bash
+        run: bun run scripts/smoke-setup.ts dist/release/teacode-setup-*-x64.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: teacode-windows-x64
+          path: |
+            dist/release/teacode-setup-*-x64.exe
+            dist/release/teacode-*-windows-x64.zip
+            dist/release/install.ps1
+            dist/release/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Release notes header
+        if: env.TAG != ''
+        shell: bash
+        run: |
+          v="${TAG#v}"
+          cat > dist/release/NOTES.md <<EOF
+          ## Install
+
+          **[Download teacode-setup-$v-x64.exe](https://github.com/${GITHUB_REPOSITORY}/releases/download/$TAG/teacode-setup-$v-x64.exe)**, open it and choose **Install**. It installs for you only (no admin) and adds teacode to Start.
+
+          Or in PowerShell:
+
+          \`\`\`powershell
+          irm https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/install.ps1 | iex
+          \`\`\`
+
+          teacode isn't code-signed yet, so Windows may say *"Windows protected your PC"* for the downloaded setup: choose **More info**, then **Run anyway**. Check the download against \`SHA256SUMS.txt\` if you like. Upgrading keeps your sessions, settings and linked devices. Portable: unzip \`teacode-$v-windows-x64.zip\` anywhere and run \`teacode-ui.exe\`.
+
+          EOF
+          sed -i 's/^          //' dist/release/NOTES.md
+
+      - name: Publish
+        if: env.TAG != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: teacode ${{ env.TAG }}
+          body_path: dist/release/NOTES.md
+          generate_release_notes: true
+          make_latest: "true"
+          files: |
+            dist/release/teacode-setup-*-x64.exe
+            dist/release/teacode-*-windows-x64.zip
+            dist/release/install.ps1
+            dist/release/SHA256SUMS.txt
+          fail_on_unmatched_files: true

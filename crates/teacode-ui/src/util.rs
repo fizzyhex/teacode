@@ -519,6 +519,26 @@ pub fn strip_ansi(s: &str) -> String {
 // Working directory helpers, autocomplete, and persisted CWD history
 // ---------------------------------------------------------------------------
 
+/// Whether `folder` is inside the system temp folder (`%TEMP%`, `$TMPDIR`): somewhere a
+/// script or test put a session, not a place to start new ones in.
+pub fn is_temp_folder(folder: &str) -> bool {
+    is_inside(folder, &std::env::temp_dir())
+}
+
+/// `folder` is `root` or below it (separators and, on Windows, case ignored).
+pub fn is_inside(folder: &str, root: &std::path::Path) -> bool {
+    let norm = |s: &str| {
+        let s = s.replace('\\', "/").trim_end_matches('/').to_string();
+        if cfg!(windows) {
+            s.to_lowercase()
+        } else {
+            s
+        }
+    };
+    let (f, r) = (norm(folder), norm(&root.to_string_lossy()));
+    !r.is_empty() && (f == r || f.starts_with(&format!("{r}/")))
+}
+
 pub fn home_dir() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
@@ -878,6 +898,22 @@ pub fn sanitize_branch_name(raw: &str) -> String {
         parts.clear();
     }
     parts.join("/")
+}
+
+#[cfg(test)]
+mod temp_folder_tests {
+    use super::is_inside;
+
+    #[test]
+    fn a_folder_under_temp_is_inside_and_a_lookalike_is_not() {
+        let root = std::path::Path::new("/tmp/scratch");
+        assert!(is_inside("/tmp/scratch/smoke-driver/ws-li-e", root));
+        assert!(is_inside("/tmp/scratch/", root));
+        assert!(!is_inside("/tmp/scratchpad/x", root));
+        assert!(!is_inside("/home/me/teacode/2026-12-09-fish", root));
+        #[cfg(windows)]
+        assert!(is_inside(r"c:\users\simul\appdata\local\temp\smoke-driver", std::path::Path::new(r"C:\Users\simul\AppData\Local\Temp")));
+    }
 }
 
 #[cfg(test)]

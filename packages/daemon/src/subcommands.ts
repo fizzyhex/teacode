@@ -22,6 +22,7 @@ import { writeSettings } from "./storage/settings.ts";
  *                                  { token, deviceId, identity }
  *   available-to-devices on|off    keep the daemon served on the tailnet from startup
  *   serve-url                      print the tailnet URL this daemon is served at (exit 1 if none)
+ *   update <version>               download that release's setup and open it (the update tip)
  */
 export const SUBCOMMANDS = [
   "--version",
@@ -31,6 +32,7 @@ export const SUBCOMMANDS = [
   "mint-device",
   "available-to-devices",
   "serve-url",
+  "update",
 ] as const;
 
 export const SUBCOMMAND_HELP = `teacode-daemon [subcommand]
@@ -43,7 +45,8 @@ With no subcommand, runs the daemon (TEACODE_PORT, TEACODE_HOME, TEACODE_PWA_DIR
   run-script <file> [args...]    run a .ts/.js script
   mint-device --name <name>      add an owner device for linking; prints {token, deviceId, identity}
   available-to-devices on|off    serve on the tailnet from startup
-  serve-url                      print the tailnet URL this daemon is served at`;
+  serve-url                      print the tailnet URL this daemon is served at
+  update <version>               download that teacode release and open its installer`;
 
 function flag(args: string[], name: string): string | undefined {
   const i = args.indexOf(name);
@@ -71,6 +74,11 @@ export async function runSubcommand(argv: string[]): Promise<boolean> {
       argv.splice(2, 1);
       await import("./tools/mcp-bash-server.ts");
       return true;
+    case "update": {
+      const { runUpdate } = await import("./tips/update-check.ts");
+      process.exitCode = await runUpdate(rest[0]);
+      return true;
+    }
     case "tc":
       // teacode-cli reads `process.argv.slice(2)` as its own arguments.
       argv.splice(2, 1);

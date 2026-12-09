@@ -7490,10 +7490,11 @@ dependencies = [
 
 [[package]]
 name = "teacode-ui"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "embed-resource",
+ "flate2",
  "futures-util",
  "gpui-kit",
  "gpui-webview",

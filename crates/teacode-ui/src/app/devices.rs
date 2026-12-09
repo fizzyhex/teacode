@@ -1215,7 +1215,7 @@ impl TeaCodeApp {
                             .justify_center()
                             .child(icon(os_icon(local_os.as_deref()), scale::ICON, colors::ACCENT_LEAF())),
                     )
-                    .child(heading(local_name.clone().into(), "This device".into()))
+                    .child(heading(local_name.clone().into(), format!("This device · teacode {}", env!("CARGO_PKG_VERSION")).into()))
             )
             .child({
                 // This machine's switches, one per line: reach from other devices,
