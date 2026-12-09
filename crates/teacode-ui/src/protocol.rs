@@ -687,9 +687,50 @@ pub struct TurnInfo {
     pub usage_label: Option<String>,
     #[serde(default)]
     pub subagent_id: Option<String>,
+    /// `provider/id` of the model that ran it; absent on older turns.
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub perf: Option<TurnPerf>,
     /// Why the turn failed (a provider or linked-device error).
     #[serde(default)]
     pub error: Option<String>,
+}
+
+/// How one turn ran (the model profile's Performance section). Mirrors
+/// `TurnPerfSchema`: sums over the turn's model calls; absent = not measured.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnPerf {
+    #[serde(default)]
+    pub steps: f64,
+    #[serde(default)]
+    pub tool_calls: f64,
+    #[serde(default)]
+    pub input_tokens: f64,
+    #[serde(default)]
+    pub output_tokens: f64,
+    #[serde(default)]
+    pub cache_read_tokens: f64,
+    #[serde(default)]
+    pub cache_write_tokens: f64,
+    #[serde(default)]
+    pub prompt_tokens: Option<f64>,
+    #[serde(default)]
+    pub decode_tps: Option<f64>,
+    /// "server" or "client".
+    #[serde(default)]
+    pub decode_source: Option<String>,
+    #[serde(default)]
+    pub ttft_ms: Option<f64>,
+    #[serde(default)]
+    pub prefill_tps: Option<f64>,
+    #[serde(default)]
+    pub draft_tokens: Option<f64>,
+    #[serde(default)]
+    pub draft_accepted: Option<f64>,
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1456,6 +1497,10 @@ pub enum DaemonEvent {
     TurnFinished {
         session_id: String,
         turn_id: String,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        perf: Option<TurnPerf>,
         #[serde(default)]
         started_at: Option<String>,
         #[serde(default)]

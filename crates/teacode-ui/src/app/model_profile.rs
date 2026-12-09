@@ -1,8 +1,8 @@
 //! A model's profile card: opened by clicking a model pill (in the composer
 //! or a sent message) or the name over an answer. A banner of the provider's
 //! mark tiled on the diagonal in its tint, fading into the card; the model's
-//! nickname (editable by the owner) and name; a few facts; and how often it
-//! has answered in this session.
+//! nickname (editable by the owner) and name; a few facts; and how it has run
+//! in this session (Performance, see session_perf.rs).
 
 use super::*;
 use crate::mentions::{self, ModelHandle};
@@ -98,14 +98,6 @@ pub(super) fn banner_svg(logo: Option<&str>, tint: Rgba, card: Rgba, w: f32, h: 
          <rect width=\"{w}\" height=\"{h}\" fill=\"url(#glow)\"/>{tiles}\
          <rect width=\"{w}\" height=\"{h}\" fill=\"url(#fade)\"/></svg>"
     )
-}
-
-/// Turns in a session's sections answered by `provider`/`model`.
-pub(super) fn turns_by(sections: &[ChatSection], provider: &str, model: &str) -> usize {
-    sections
-        .iter()
-        .filter(|s| s.author.as_ref().is_some_and(|a| a.provider == provider && a.model == model))
-        .count()
 }
 
 impl TeaCodeApp {
@@ -367,15 +359,7 @@ impl TeaCodeApp {
             }
             facts.push(row("Transport", text(m.transport.clone())));
         }
-        let turns = self.active_detail().map(|d| turns_by(&d.sections, &card.provider, &card.model)).unwrap_or(0);
-        facts.push(row(
-            "This session",
-            text(match turns {
-                0 => "No turns yet".to_string(),
-                1 => "1 turn".to_string(),
-                n => format!("{n} turns"),
-            }),
-        ));
+        let perf = self.render_perf_section(&card.provider, &card.model, model.and_then(|m| m.usage_limits.as_deref()), CARD_W - 30.0, cx);
 
         let name_block: AnyElement = match card.editing.as_ref() {
             Some((input, _)) => input.clone().into_any_element(),
@@ -504,7 +488,8 @@ impl TeaCodeApp {
                             .flex_col()
                             .gap(px(7.))
                             .children(facts),
-                    ),
+                    )
+                    .children(perf),
             );
 
         let (position, corner) = if card.above {
