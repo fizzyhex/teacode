@@ -130,6 +130,8 @@ export class DaemonRpcClient {
     token: string,
     name: string,
     kind: ClientKind,
+    /** The token this page already holds (a browser handoff keeps it if it's the same device's). */
+    current?: string,
   ): Promise<{ token: string; deviceId: string; name: string }> {
     const { wsUrl } = resolveDaemonEndpoints();
     return new Promise((resolve, reject) => {
@@ -163,7 +165,7 @@ export class DaemonRpcClient {
             jsonrpc: "2.0",
             id: reqId,
             method: "auth.handoff.redeem",
-            params: { token, device: { name, kind } },
+            params: { token, device: { name, kind }, ...(current ? { current } : {}) },
           }),
         );
       };

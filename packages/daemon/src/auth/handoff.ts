@@ -1,27 +1,37 @@
 import { newToken, tokensEqual } from "./tokens.ts";
 
 export const HANDOFF_TTL_MS = 10 * 60_000;
+/** A browser handoff (installed app -> its own browser) is opened straight away. */
+export const BROWSER_HANDOFF_TTL_MS = 5 * 60_000;
 export const HANDOFF_MAX_FAILURES = 5;
 export const HANDOFF_GLOBAL_MAX_FAILURES = 20;
 export const HANDOFF_FAILURE_WINDOW_MS = 10 * 60_000;
 const MAX_ACTIVE_HANDOFFS = 16;
 
+/**
+ * "install": a browser tab's session moves into an installed app (the device's
+ * token is rotated into it). "browser": an installed app opens itself in the
+ * browser, which gets a second token for the same device so the app keeps working.
+ */
+export type HandoffPurpose = "install" | "browser";
+
 export interface ActiveHandoff {
   token: string;
+  purpose: HandoffPurpose;
   deviceId?: string;
   deviceName?: string;
   expiresAt: number;
 }
 
 export type HandoffRedeemResult =
-  | { status: "ok"; deviceId?: string; deviceName?: string }
+  | { status: "ok"; purpose: HandoffPurpose; deviceId?: string; deviceName?: string }
   | { status: "invalid" }
   | { status: "rateLimited" };
 
 /**
- * Short-lived, single-use tokens that transfer an already-paired browser session
- * into an installed PWA (notably iOS Home Screen web apps, which do not share
- * localStorage with Safari).
+ * Short-lived, single-use tokens that carry an already-paired session between
+ * the browser and an installed PWA (iOS Home Screen web apps don't share
+ * localStorage with Safari), either way round: see HandoffPurpose.
  */
 export class HandoffManager {
   private readonly active: ActiveHandoff[] = [];
@@ -51,19 +61,26 @@ export class HandoffManager {
     return mine.length >= HANDOFF_MAX_FAILURES;
   }
 
-  /** Mint a one-time handoff token. Replaces any prior pending token for the same device. */
-  create(opts: { deviceId?: string; deviceName?: string } = {}): { token: string; expiresAt: number } {
+  /** Mint a one-time handoff token. Replaces any prior pending token for the same device and purpose. */
+  create(
+    opts: { deviceId?: string; deviceName?: string; purpose?: HandoffPurpose } = {},
+  ): { token: string; expiresAt: number } {
     this.pruneExpired();
+    const purpose = opts.purpose ?? "install";
     if (opts.deviceId) {
-      this.revokeForDevice(opts.deviceId);
+      for (let i = this.active.length - 1; i >= 0; i--) {
+        const entry = this.active[i]!;
+        if (entry.deviceId === opts.deviceId && entry.purpose === purpose) this.active.splice(i, 1);
+      }
     }
     while (this.active.length >= MAX_ACTIVE_HANDOFFS) {
       this.active.shift();
     }
     const token = newToken();
-    const expiresAt = this.now() + HANDOFF_TTL_MS;
+    const expiresAt = this.now() + (purpose === "browser" ? BROWSER_HANDOFF_TTL_MS : HANDOFF_TTL_MS);
     this.active.push({
       token,
+      purpose,
       deviceId: opts.deviceId,
       deviceName: opts.deviceName,
       expiresAt,
@@ -71,12 +88,15 @@ export class HandoffManager {
     return { token, expiresAt };
   }
 
-  /** Check whether a token is currently active (without consuming it). */
+  /**
+   * Whether an install token is currently active (without consuming it), for
+   * the manifest and page links. A browser token is never reflected into a page.
+   */
   isActive(candidate: string): boolean {
     this.pruneExpired();
     if (!candidate || this.active.length === 0) return false;
     for (const entry of this.active) {
-      if (tokensEqual(candidate, entry.token)) return true;
+      if (entry.purpose === "install" && tokensEqual(candidate, entry.token)) return true;
     }
     return false;
   }
@@ -103,7 +123,7 @@ export class HandoffManager {
         if (tokensEqual(candidate, entry.token)) {
           this.active.splice(i, 1);
           this.failuresByRemote.delete(remote);
-          return { status: "ok", deviceId: entry.deviceId, deviceName: entry.deviceName };
+          return { status: "ok", purpose: entry.purpose, deviceId: entry.deviceId, deviceName: entry.deviceName };
         }
       }
     }

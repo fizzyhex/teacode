@@ -7,6 +7,7 @@ import {
   type AppIconForm,
 } from "@teacode/protocol/app-icon";
 import { currentAppIcon, setAppIcon } from "../state/app-icon.ts";
+import { noteIconPickerDone } from "../state/reinstall.ts";
 import { daemonSettings } from "../state/store.ts";
 
 const FORMS: Array<{ form: AppIconForm; label: string; tip: string }> = [
@@ -25,7 +26,15 @@ export function AppIconPicker() {
 
   return (
     <div class="mesh-card app-icon-card">
-      <button type="button" class="app-icon-summary" aria-expanded={open} onClick={() => setOpen(!open)}>
+      <button
+        type="button"
+        class="app-icon-summary"
+        aria-expanded={open}
+        onClick={() => {
+          if (open) noteIconPickerDone();
+          setOpen(!open);
+        }}
+      >
         <img class="app-icon-current" src={appIconUrl(icon, 128)} alt="" width={30} height={30} />
         <span class="mesh-row-copy">
           <span class="mesh-row-title">App icon</span>

@@ -3,6 +3,7 @@ import { GuestEndedView, InviteView, PairView, UnreachableView } from "./compone
 import { ContextMenuHost } from "./components/ContextMenu.tsx";
 import { DevicesSheet } from "./components/DevicesSheet.tsx";
 import { RenameSessionDialog } from "./components/RenameSessionDialog.tsx";
+import { ReinstallPrompt } from "./components/ReinstallPrompt.tsx";
 import { FileViewer } from "./components/FileViewer.tsx";
 import { Icon } from "./components/Icon.tsx";
 import { McpSheet } from "./components/McpSheet.tsx";
@@ -115,6 +116,7 @@ export function App() {
       <FileViewer />
       <RenameSessionDialog />
       <ContextMenuHost />
+      {p?.kind === "owner" && <ReinstallPrompt />}
       {toastMessage.value && (
         // A toast with an action is read out through the announcer below (its caller says so).
         <div

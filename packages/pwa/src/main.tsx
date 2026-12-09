@@ -4,6 +4,7 @@ import { App } from "./App.tsx";
 import { listenForNotificationOpens, startPresenceReporting } from "./lib/presence.ts";
 import { activeSession, principal, rpc } from "./state/store.ts";
 import { startAppIconSync } from "./state/app-icon.ts";
+import { startReinstallTracking } from "./state/reinstall.ts";
 import "./styles.css";
 
 const root = document.getElementById("app");
@@ -20,6 +21,8 @@ if (typeof navigator !== "undefined" && "serviceWorker" in navigator) {
 
 // The favicon follows this device's app icon setting.
 startAppIconSync();
+// An installed app offers a reinstall when that icon changes (state/reinstall.ts).
+startReinstallTracking();
 
 // Phone pushes about a session wait while it's on screen here.
 startPresenceReporting(

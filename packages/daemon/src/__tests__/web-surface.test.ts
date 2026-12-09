@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, parse } from "node:path";
 import { pathToFileURL } from "node:url";
-import { APP_ICON_VARIANTS, appIconHasForm, appIconId, type ModelInfo } from "@teacode/protocol";
+import { APP_ICON_VARIANTS, RpcErrorCodes, appIconHasForm, appIconId, type ModelInfo } from "@teacode/protocol";
 import { fileLinkPath, fileRefId } from "@teacode/protocol/file-links";
 import { SessionStore } from "../storage/session-store.ts";
 import { getSessionChatDir, getSessionTmpDir } from "../storage/paths.ts";
@@ -13,7 +13,7 @@ import type { ModelProviderAdapter, StreamChunk } from "../models/types.ts";
 import { SessionEngine } from "../engine/session-engine.ts";
 import { DaemonRpcServer } from "../server/rpc-server.ts";
 import { CONTENT_SECURITY_POLICY, safeSegments, transcriptFilePaths } from "../server/web.ts";
-import { TestClient } from "./support/rpc-client.ts";
+import { TestClient, rpcErrorCode } from "./support/rpc-client.ts";
 
 const MODEL: ModelInfo = {
   id: "claude-test",
@@ -609,14 +609,17 @@ describe("PWA install handoff and dynamic manifest", () => {
     expect(dynRes.status).toBe(200);
     expect(dynRes.headers.get("cache-control")).toBe("no-store");
     expect(dynRes.headers.get("content-type")).toContain("application/manifest+json");
-    const dynManifest = (await dynRes.json()) as { start_url: string };
-    expect(dynManifest.start_url).toBe(`/?handoff=${handoffToken}`);
+    const dynManifest = (await dynRes.json()) as { start_url: string; id: string };
+    // The start URL also names the icon the app is installed with; the identity stays "/".
+    expect(dynManifest.start_url).toBe(`/?handoff=${handoffToken}&icon=enamel-black-nickel`);
+    expect(dynManifest.id).toBe("/");
 
     // Unknown/untrusted handoff param is ignored (never reflected into manifest).
     const bogusRes = await fetch(`${base}/manifest.webmanifest?handoff=not-a-real-token-at-all`);
     expect(bogusRes.status).toBe(200);
-    const bogusManifest = (await bogusRes.json()) as { start_url: string };
-    expect(bogusManifest.start_url).toBe("/");
+    const bogusManifest = (await bogusRes.json()) as { start_url: string; id: string };
+    expect(bogusManifest.start_url).toBe("/?icon=enamel-black-nickel");
+    expect(bogusManifest.id).toBe("/");
 
     // Installed PWA redeems the handoff token before auth.hello and inherits the same deviceId.
     const raw = await TestClient.open(url);
@@ -661,7 +664,7 @@ describe("PWA install handoff and dynamic manifest", () => {
     // Manifest no longer reflects revoked device's handoff token.
     const res = await fetch(`${base}/manifest.webmanifest?handoff=${encodeURIComponent(handoffToken)}`);
     const manifest = (await res.json()) as { start_url: string };
-    expect(manifest.start_url).toBe("/");
+    expect(manifest.start_url).toBe("/?icon=enamel-black-nickel");
 
     // Redemption is refused.
     const raw = await TestClient.open(url);
@@ -674,6 +677,146 @@ describe("PWA install handoff and dynamic manifest", () => {
 
     raw.close();
     devClient.close();
+    owner.close();
+  });
+});
+
+describe("browser handoff (an installed app opens itself in the browser to be reinstalled)", () => {
+  const phone = { name: "Safari", kind: "phone" as const };
+
+  test("signs the browser in as the same device with its own token, and the app keeps working", async () => {
+    const { device, token: appToken } = server.access.addDevice("iPhone", "phone");
+    const app = await TestClient.connect(url, appToken);
+
+    const { token, expiresAt } = (await app.call("auth.handoff.browser")) as { token: string; expiresAt: number };
+    expect(token.length).toBeGreaterThanOrEqual(16);
+    // Five minutes, not the install handoff's ten.
+    expect(expiresAt - Date.now()).toBeLessThanOrEqual(5 * 60_000);
+    expect(expiresAt - Date.now()).toBeGreaterThan(4 * 60_000);
+
+    // Never reflected into the page or the manifest (it travels in a fragment only).
+    const html = await (await fetch(`${base}/?handoff=${encodeURIComponent(token)}`)).text();
+    expect(html).not.toContain(token);
+    const manifest = (await (await fetch(`${base}/manifest.webmanifest?handoff=${encodeURIComponent(token)}`)).json()) as {
+      start_url: string;
+    };
+    expect(manifest.start_url).not.toContain(token);
+
+    const raw = await TestClient.open(url);
+    const redeemed = (await raw.call("auth.handoff.redeem", { token, device: phone })) as {
+      token: string;
+      deviceId: string;
+      name: string;
+    };
+    raw.close();
+    expect(redeemed.deviceId).toBe(device.id);
+    // The device keeps its name (not the browser's guess).
+    expect(redeemed.name).toBe("iPhone");
+    expect(redeemed.token).not.toBe(appToken);
+    expect(server.access.listDevices().length).toBe(1);
+
+    // Both tokens work, as the same device.
+    const browser = await TestClient.connect(url, redeemed.token);
+    expect(Array.isArray(await browser.call("session.list"))).toBe(true);
+    const appAgain = await TestClient.connect(url, appToken);
+    expect(Array.isArray(await appAgain.call("devices.list"))).toBe(true);
+
+    // Single use.
+    const replay = await TestClient.open(url);
+    await expect(replay.call("auth.handoff.redeem", { token, device: phone })).rejects.toThrow(/expired|already used/i);
+    replay.close();
+
+    browser.close();
+    appAgain.close();
+    app.close();
+  });
+
+  test("a browser already signed in as that device keeps its token", async () => {
+    const { token: appToken } = server.access.addDevice("Pixel", "phone");
+    const app = await TestClient.connect(url, appToken);
+    const { token } = (await app.call("auth.handoff.browser")) as { token: string };
+    const raw = await TestClient.open(url);
+    // Android: the installed app and Chrome share storage, so the tab already holds the app's token.
+    const redeemed = (await raw.call("auth.handoff.redeem", { token, device: phone, current: appToken })) as { token: string };
+    raw.close();
+    expect(redeemed.token).toBe(appToken);
+    expect(server.access.listDevices()[0]!.extraTokenHashes).toBeUndefined();
+    app.close();
+  });
+
+  test("a browser holding another device's or a stale token gets a new one", async () => {
+    const { device, token: appToken } = server.access.addDevice("iPhone", "phone");
+    const { token: otherToken } = server.access.addDevice("iPad", "phone");
+    const app = await TestClient.connect(url, appToken);
+    for (const current of [otherToken, "stale-token-that-matches-nothing"]) {
+      const { token } = (await app.call("auth.handoff.browser")) as { token: string };
+      const raw = await TestClient.open(url);
+      const redeemed = (await raw.call("auth.handoff.redeem", { token, device: phone, current })) as {
+        token: string;
+        deviceId: string;
+      };
+      raw.close();
+      expect(redeemed.deviceId).toBe(device.id);
+      expect(redeemed.token).not.toBe(current);
+      expect(server.access.match(redeemed.token)).toEqual({ kind: "owner", deviceId: device.id });
+    }
+    app.close();
+  });
+
+  test("the new install's handoff signs out the old app and the browser tab", async () => {
+    const { device, token: appToken } = server.access.addDevice("iPhone", "phone");
+    const app = await TestClient.connect(url, appToken);
+    const { token } = (await app.call("auth.handoff.browser")) as { token: string };
+    const raw = await TestClient.open(url);
+    const browserAuth = (await raw.call("auth.handoff.redeem", { token, device: phone })) as { token: string };
+    raw.close();
+
+    // The browser tab hands its session to the newly installed app (lib/install.ts).
+    const browser = await TestClient.connect(url, browserAuth.token);
+    const { token: install } = (await browser.call("auth.handoff.create")) as { token: string };
+    const raw2 = await TestClient.open(url);
+    const newApp = (await raw2.call("auth.handoff.redeem", { token: install, device: { name: "iPhone", kind: "phone" } })) as {
+      token: string;
+      deviceId: string;
+    };
+    raw2.close();
+    expect(newApp.deviceId).toBe(device.id);
+    expect(server.access.match(newApp.token)).toEqual({ kind: "owner", deviceId: device.id });
+    expect(server.access.match(appToken)).toBeNull();
+    expect(server.access.match(browserAuth.token)).toBeNull();
+    expect(server.access.listDevices().length).toBe(1);
+    browser.close();
+    app.close();
+  });
+
+  test("only a paired device may mint one; guests never", async () => {
+    // The daemon's own owner token has no device to sign a browser in as.
+    const owner = await TestClient.connect(url, server.access.getOwnerToken());
+    expect(await rpcErrorCode(owner.call("auth.handoff.browser"))).toBe(RpcErrorCodes.forbidden);
+    owner.close();
+
+    const s = await engine.createSession({ title: "Shared" });
+    const { token: guestToken } = server.access.addInvite({ sessionId: s.id, level: "drive" });
+    const guest = await TestClient.connect(url, guestToken, { name: "Guest" });
+    expect(await rpcErrorCode(guest.call("auth.handoff.browser"))).toBe(RpcErrorCodes.forbidden);
+    guest.close();
+  });
+
+  test("revoking the device drops its pending browser handoff and every token", async () => {
+    const owner = await TestClient.connect(url, server.access.getOwnerToken());
+    const { device, token: appToken } = server.access.addDevice("iPhone", "phone");
+    const app = await TestClient.connect(url, appToken);
+    const { token: first } = (await app.call("auth.handoff.browser")) as { token: string };
+    const raw = await TestClient.open(url);
+    const browserAuth = (await raw.call("auth.handoff.redeem", { token: first, device: phone })) as { token: string };
+    raw.close();
+    const { token: pending } = (await app.call("auth.handoff.browser")) as { token: string };
+
+    await owner.call("devices.revoke", { id: device.id });
+    expect(server.access.match(browserAuth.token)).toBeNull();
+    const raw2 = await TestClient.open(url);
+    await expect(raw2.call("auth.handoff.redeem", { token: pending, device: phone })).rejects.toThrow();
+    raw2.close();
     owner.close();
   });
 });

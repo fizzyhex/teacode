@@ -42,6 +42,8 @@ export const METHOD_RULES = {
   "auth.hello": { kind: "preauth" },
   "auth.pair": preauthNotShared,
   "auth.handoff.create": owner,
+  // Owner only, and only from a paired device (the server checks): it signs a browser in as that device.
+  "auth.handoff.browser": owner,
   "auth.handoff.redeem": preauthNotShared,
   // Daemon-to-daemon link handshake: only from the tailnet, through `tailscale serve`
   // (which sets the Tailscale-User-Login header the server checks).

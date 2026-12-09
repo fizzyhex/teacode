@@ -19,7 +19,16 @@ export interface StoredDevice {
   lastSeenAt?: string;
   /** For a linked teacode daemon (kind "daemon"): its device id, so a re-link replaces this record. */
   peerDeviceId?: string;
+  /**
+   * More tokens for this same device: an installed app that opened itself in
+   * the browser (auth.handoff.browser) left the browser one, and keeps its own.
+   * Newest last, at most MAX_EXTRA_DEVICE_TOKENS; a rotation drops them all.
+   */
+  extraTokenHashes?: string[];
 }
+
+/** The browser tabs one device's installed app may have signed in alongside it. */
+export const MAX_EXTRA_DEVICE_TOKENS = 2;
 
 export interface StoredInvite {
   id: string;
@@ -130,6 +139,9 @@ export class AccessStore {
     if (tokensEqual(token, this.agentToken)) return { kind: "agent" };
     for (const device of this.data.devices) {
       if (tokenMatchesHash(token, device.tokenHash)) return { kind: "owner", deviceId: device.id };
+      for (const extra of device.extraTokenHashes ?? []) {
+        if (tokenMatchesHash(token, extra)) return { kind: "owner", deviceId: device.id };
+      }
     }
     for (const invite of this.data.invites) {
       if (tokenMatchesHash(token, invite.tokenHash)) return { kind: "guest", invite };
@@ -204,7 +216,25 @@ export class AccessStore {
       .map((d) => d.id);
   }
 
-  /** Replace a paired device's token in-place (used when transferring a browser session to a PWA). */
+  /**
+   * Give a paired device one more token, leaving the ones it has working (an
+   * installed app opening itself in the browser). The oldest extra goes past
+   * MAX_EXTRA_DEVICE_TOKENS.
+   */
+  addDeviceToken(id: string): { device: StoredDevice; token: string } | null {
+    const device = this.getDevice(id);
+    if (!device) return null;
+    const token = newToken();
+    device.extraTokenHashes = [...(device.extraTokenHashes ?? []), hashToken(token)].slice(-MAX_EXTRA_DEVICE_TOKENS);
+    this.save();
+    return { device, token };
+  }
+
+  /**
+   * Replace a paired device's token in-place (used when transferring a browser
+   * session to a PWA). Every other token the device had stops working, so the
+   * installed app it replaces and the browser tab that handed over sign out.
+   */
   rotateDeviceToken(
     id: string,
     opts?: { name?: string; kind?: ClientKind },
@@ -213,6 +243,7 @@ export class AccessStore {
     if (!device) return null;
     const token = newToken();
     device.tokenHash = hashToken(token);
+    delete device.extraTokenHashes;
     if (opts?.name) device.name = opts.name;
     if (opts?.kind) device.kind = opts.kind;
     device.lastSeenAt = this.nowIso();

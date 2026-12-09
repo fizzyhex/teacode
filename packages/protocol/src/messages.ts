@@ -1480,10 +1480,22 @@ export const RpcMethods = {
   }),
   /** Owner: create a one-time token to transfer this paired browser session into an installed PWA. */
   "auth.handoff.create": z.object({}),
-  /** Redeem a one-time PWA install handoff token. Result: { token, deviceId, name }. */
+  /**
+   * Owner, from a paired device: a one-time token (5 min) that signs this
+   * device's browser in as the same device, leaving this connection's token
+   * working (an installed app opening itself in the browser to be reinstalled).
+   * Result: { token, expiresAt }. Carry it in a URL fragment, never a query.
+   */
+  "auth.handoff.browser": z.object({}),
+  /**
+   * Redeem a one-time handoff token (install or browser). Result: { token, deviceId, name }.
+   * `current`: the token this browser already holds; when it is the same
+   * device's, a browser handoff returns it unchanged instead of minting another.
+   */
   "auth.handoff.redeem": z.object({
     token: z.string().min(16).max(256),
     device: z.object({ name: z.string().min(1).max(64), kind: ClientKindSchema }),
+    current: z.string().max(256).optional(),
   }),
   /** Owner: start pairing. Result: PairingCode. Replaces any code already showing. */
   "pair.begin": z.object({}),
