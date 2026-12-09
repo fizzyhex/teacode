@@ -8,15 +8,24 @@
 
 ## Install
 
-**Windows 10/11 (x64):** download **[teacode-setup-x64.exe](https://github.com/fizzyhex/teacode/releases/latest)** from the latest release, open it and choose **Install**. It installs for you only, needs no admin, and puts teacode in Start. Or, in PowerShell:
+**Windows 10/11 (x64)**, in PowerShell:
 
 ```powershell
 irm https://github.com/fizzyhex/teacode/releases/latest/download/install.ps1 | iex
 ```
 
-Releases aren't code-signed yet, so Windows may show *"Windows protected your PC"* for the downloaded setup: choose **More info**, then **Run anyway** (the one-liner checks the download against the release's `SHA256SUMS.txt` first). teacode lives in `%LOCALAPPDATA%\teacode`; your sessions and settings stay in `~/.teacode` and `~/.chat`, so updating or reinstalling keeps them. teacode tells you in chat when a new version is out. Remove it from **Settings > Apps**. A portable zip is on every release too.
+It downloads the latest setup from GitHub Releases, checks it against the release's `SHA256SUMS.txt` and opens teacode's installer. It installs for you only (no admin) and puts teacode in Start. Run the same line again to update; `$env:TEACODE_VERSION = '0.0.1'` first installs a particular version, and `$env:TEACODE_SILENT = '1'` installs without the window. Because it downloads outside a browser, Windows doesn't show the SmartScreen prompt for it (Smart App Control, if you've turned it on, may still block unsigned apps).
+
+Or download from the [latest release](https://github.com/fizzyhex/teacode/releases/latest):
+
+- **`teacode-setup-<version>-x64.exe`**: open it and choose **Install**. Releases aren't code-signed, so Windows may show *"Windows protected your PC"* for a setup downloaded in a browser: choose **More info**, then **Run anyway**.
+- **`teacode-<version>-windows-x64.zip`**: portable; unzip anywhere and run `teacode-ui.exe`.
+
+teacode lives in `%LOCALAPPDATA%\teacode`; your sessions and settings stay in `~/.teacode` and `~/.chat`, so updating or reinstalling keeps them. teacode tells you in chat when a new version is out. Remove it from **Settings > Apps**.
 
 macOS and Linux builds aren't released yet: build from source below.
+
+**Privacy:** teacode collects no data and sends nothing to its authors; it only checks GitHub for updates and talks to the services you set up. Details: [PRIVACY.md](PRIVACY.md).
 
 ## Prerequisites
 
@@ -108,6 +117,12 @@ By default, the UI connects to `ws://127.0.0.1:4789`. Set `TEACODE_URL` to point
 ## Releasing
 
 `bun run release` builds the Windows installer, the portable zip, `install.ps1` and `SHA256SUMS.txt` into `dist/release/`. Pushing a `v*` tag runs `.github/workflows/release.yml`, which checks the tag against the version in `package.json` and `crates/teacode-ui/Cargo.toml`, runs the typecheck and Rust tests, builds, smoke-tests the daemon and the installer (in a sandbox), and publishes the GitHub release.
+
+`--stage binaries|package|checksums` runs one part (the default runs all three): `binaries` builds and gathers `teacode-ui.exe` and `teacode-daemon.exe` into `dist/release/stage/bin/`, `package` packs the setup, zip and `install.ps1` from there, and `checksums` writes `SHA256SUMS.txt` over what's in `dist/release/` at that moment.
+
+**Signing later.** Releases are unsigned for now. `release.yml` runs the stages separately with two empty signing steps between them (after `binaries`: our two exes; after `package`: the setup), so a signer drops in without touching the build: SignPath, Azure Artifact Signing, or a cloud-HSM certificate (Certum, SSL.com eSigner) through `signtool`. Each step is skipped while the repository variable `SIGNING` isn't `true`; the workflow has a commented example. Checksums are computed after the last signature, so installed apps keep verifying updates. Signing has been tried with a throwaway certificate: the signed teacode-ui.exe, the Bun-compiled teacode-daemon.exe and the signed setup all run, and the signed setup still finds its payload (a signer pads the file before the signature; `payload.rs` looks past it, and clears the setup's signature entry from the teacode-ui.exe it installs). A signed teacode-ui.exe goes into the setup without its own signature, so the copy the setup installs is unsigned (the zip's is signed). Both exes carry the same product name ("teacode") and version in their version resource, as signing services ask.
+
+To try `install.ps1` against a local build, serve `dist/release/` over HTTP and set `TEACODE_INSTALL_URL` to it (with `TEACODE_INSTALL_SANDBOX`, below, to keep the install off your real one).
 
 The installer is teacode-ui itself (`crates/teacode-ui/src/setup/`): `teacode-setup.exe --silent [--no-launch] [--desktop-shortcut] [--launch-at-login]` installs without a window, and `teacode-ui.exe --uninstall [--silent] [--purge]` removes it. `TEACODE_INSTALL_SANDBOX=<folder>` installs into that folder (and a scratch registry key) instead, for tests. A `stack deploy` over a release install turns it into a dev build in place; running the setup again brings the release back.
 

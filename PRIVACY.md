@@ -1,0 +1,50 @@
+# Privacy
+
+**teacode collects no data.** It has no telemetry, analytics, crash reporting or
+accounts, and it sends nothing to its authors. Your sessions, settings and keys
+stay on your devices (`~/.teacode`, `~/.chat` and the folders you work in).
+
+teacode talks to the model providers, agent CLIs, MCP servers and other services
+you set up, and to your own linked devices. Everything else it connects to by
+itself is listed below, so you can see exactly what leaves your machine.
+
+## What teacode contacts without being asked
+
+| What | Where | What is sent | How often |
+|---|---|---|---|
+| **Update check** (installed releases on Windows only; not builds from source) | `api.github.com/repos/fizzyhex/teacode/releases/latest` | A plain GET with the `User-Agent: teacode-update-check` header. No identifier, token or installed version. | Once when the daemon starts, then at most every 12 hours. |
+| **uBlock Origin Lite** for the built-in browser (desktop app, Windows) | `api.github.com/repos/uBlockOrigin/uBOL-home/releases/latest`, then the release zip from `github.com` | A plain GET through Windows' `curl.exe` (its default User-Agent). No identifier or token. | At most once a day, from when the desktop app starts. |
+| **Agent CLI version check** (for agent CLIs you installed through npm) | `registry.npmjs.org/<package>/latest` | The package name, with `User-Agent: teacode`. | When teacode lists models, at most every 6 hours per CLI. |
+
+To find out what is installed and signed in, teacode also runs the agent CLIs you
+have installed (Claude Code, Codex and so on). Those programs may contact their own
+vendors while they do; that is the vendor's software, under its own privacy terms.
+
+None of these requests carries anything about you or your work. GitHub and npm see
+your IP address, as with any download.
+
+## Only when you use it
+
+- **Models and agents**: your prompts, files and tool output go to the provider you
+  picked, under that provider's terms.
+- **Installing or updating an agent CLI** downloads it from its vendor (and npm).
+- **Updating teacode** (when you choose **Update**) downloads the setup and
+  `SHA256SUMS.txt` from GitHub Releases. The one-line installer (`install.ps1`) does
+  the same.
+- **The built-in browser** loads the pages you or an agent open. Text typed in the
+  address bar that isn't an address is searched on DuckDuckGo. Consent pop-ups are
+  answered "reject" by DuckDuckGo's autoconsent, which runs inside the page and
+  sends nothing anywhere. Microsoft's WebView2 runtime draws the pages; teacode
+  turns its SmartScreen URL checks off, but the runtime is Microsoft's.
+- **Web fetch** (an agent tool) requests the URL the agent chose.
+- **Phone notifications**, once you turn them on in the phone app, are sent
+  end-to-end encrypted through your phone browser's push service (Google, Mozilla,
+  Apple or Microsoft).
+- **Linked devices** (Tailscale): teacode uses the `tailscale` program already on
+  your machine and never calls Tailscale's servers itself. When you open the
+  Devices view, it looks for teacode on the machines in your tailnet by asking each
+  for `/health` and checking whether SSH is open.
+
+## Questions
+
+Open an issue at https://github.com/fizzyhex/teacode/issues.
