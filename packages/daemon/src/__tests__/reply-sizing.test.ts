@@ -64,18 +64,18 @@ describe("the formula", () => {
     expect(fitReply({ window: 8_192, outputLimit: 512, measured: 0, estimated: 10 }).floor).toBe(512);
   });
 
-  test("auto-compact on a /v1 server follows OpenCode's reserve: max(15%, 16k from a 32k window), whatever the output limit", () => {
+  test("auto-compact on a /v1 server follows OpenCode's reserve: max(15%, 8k from a 32k window), whatever the output limit", () => {
     const local = (contextWindow: number, provider = "llamacpp", maxOutputTokens?: number) =>
       autoCompactPolicy({ provider, id: "q", contextWindow, maxOutputTokens: maxOutputTokens ?? localOutputLimit(contextWindow) }).threshold;
-    // 8k: 15% = 1,228 reserved, no 16k floor under 32,000: 85%.
+    // 8k: 15% = 1,228 reserved, no 8k floor under 32,000: 85%.
     expect(local(8_192)).toBe(8_192 - 1_228);
-    // 32k: the 16k reserve wins over 15% (4,915).
-    expect(local(32_768)).toBe(32_768 - 16_000);
-    // 128k: 15% = 19,660 beats 16k.
+    // 32k: the 8k reserve wins over 15% (4,915).
+    expect(local(32_768)).toBe(32_768 - 8_000);
+    // 128k: 15% = 19,660 beats 8k.
     expect(local(131_072)).toBe(131_072 - 19_660);
-    // Just under 32,000 the 16k floor does not apply, at 32,000 it does.
+    // Just under 32,000 the 8k floor does not apply, at 32,000 it does.
     expect(openCodeThreshold(31_999)).toBe(31_999 - 4_799);
-    expect(openCodeThreshold(32_000)).toBe(16_000);
+    expect(openCodeThreshold(32_000)).toBe(24_000);
     // The output limit (advertised or capped) does not move it.
     expect(local(8_192, "vllm", 8_184)).toBe(local(8_192, "vllm", 512));
     expect(local(8_192, "lmstudio")).toBe(local(8_192));
@@ -84,7 +84,7 @@ describe("the formula", () => {
     expect(autoCompactPolicy(custom, undefined, { openCodeReserve: true }).threshold).toBe(8_192 - 1_228);
     expect(autoCompactPolicy(custom).threshold).not.toBe(8_192 - 1_228);
     // The provider's reported window wins, as for any model.
-    expect(autoCompactPolicy(custom, 32_768, { openCodeReserve: true }).threshold).toBe(16_768);
+    expect(autoCompactPolicy(custom, 32_768, { openCodeReserve: true }).threshold).toBe(24_768);
     // Remote rows of a built-in /v1 server follow the same rule.
     expect(local(8_192, "remote:dev-box:vllm")).toBe(8_192 - 1_228);
   });
@@ -266,7 +266,7 @@ describe("requests to /v1 servers", () => {
     expect(usage.autoCompactAt).toBe(8_192 - 1_228);
     // Same endpoint at 32k and 128k.
     const mid = await connect(llamaServer(32_768));
-    expect((await new SessionCompactor({ store: { loadMeta: async () => ({}), readLog: async () => [] } as never, registry: mid.registry, emit: () => {} }).usage("s", mid.model))!.autoCompactAt).toBe(16_768);
+    expect((await new SessionCompactor({ store: { loadMeta: async () => ({}), readLog: async () => [] } as never, registry: mid.registry, emit: () => {} }).usage("s", mid.model))!.autoCompactAt).toBe(24_768);
     const big = await connect(llamaServer(131_072));
     expect((await new SessionCompactor({ store: { loadMeta: async () => ({}), readLog: async () => [] } as never, registry: big.registry, emit: () => {} }).usage("s", big.model))!.autoCompactAt).toBe(111_412);
     // At the 8k threshold the next reply still gets room above the floor: 8,110 − 6,964 − 12.

@@ -44,17 +44,18 @@ export interface AutoCompactRule {
   why: string;
 }
 
-const OPENCODE_WHY = "/v1 servers compact like OpenCode: the larger of 15% of the window and 16k (windows from 32k) stays free";
+const OPENCODE_WHY = "/v1 servers compact like OpenCode: the larger of 15% of the window and 8k (windows from 32k) stays free";
 
-/** OpenCode's reserve: 15% of the window, or 16k once the window is 32k or more, whichever is larger. */
+/** The reserve: 15% of the window, or 8k once the window is 32k or more, whichever is larger. */
 const RESERVE_SHARE = 0.15;
-const RESERVE_MIN = 16_000;
-const RESERVE_MIN_WINDOW = 2 * RESERVE_MIN;
+const RESERVE_MIN = 8_000;
+const RESERVE_MIN_WINDOW = 32_000;
 
 /**
- * OpenCode's ceiling (anomalyco/opencode packages/core/src/session/compaction.ts):
- *   window - max(floor(window * 0.15), window >= 32,000 ? 16,000 : 0)
- * An 8k window compacts at 85%, a 32k one at 16.8k (the 16k reserve), 128k at 85%.
+ * OpenCode's ceiling (anomalyco/opencode packages/core/src/session/compaction.ts) with an 8k minimum
+ * reserve instead of its 16k (the owner's choice: 16k made a 32k window compact at half):
+ *   window - max(floor(window * 0.15), window >= 32,000 ? 8,000 : 0)
+ * An 8k window compacts at 85%, a 32k one at 24.8k (the 8k reserve), 128k at 85%.
  */
 export function openCodeThreshold(window: number): number {
   return window - Math.max(Math.floor(window * RESERVE_SHARE), window >= RESERVE_MIN_WINDOW ? RESERVE_MIN : 0);
