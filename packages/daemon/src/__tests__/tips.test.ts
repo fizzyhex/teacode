@@ -148,7 +148,8 @@ describe("tips: the service", () => {
     holds = false;
     await tips.refresh();
     expect(tips.list()).toEqual([]);
-    // A device-wide tip shows in any session.
+    // A device-wide tip shows in any session on this device, not in a linked one's.
+    expect(deviceTip(tips.list(), "@laptop/s1")).toBeNull();
     holds = true;
     await tips.refresh();
     tips.addFromAgent({ sessionId: "s1", title: "Mine" });

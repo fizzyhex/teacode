@@ -27,12 +27,13 @@ describe("tips", () => {
     expect(sessionTips(all, null)).toEqual([]);
   });
 
-  test("one device-wide tip at a time, a run first", () => {
+  test("one device-wide tip at a time, a run first, and only in this device's sessions", () => {
     const older = tip("a", { createdAt: "2026-12-09T10:00:01Z" });
     const newer = tip("b", { createdAt: "2026-12-09T10:00:05Z" });
     const mine = tip("m", { source: "agent", sessionId: "s1", createdAt: "2026-12-09T10:00:09Z" });
     expect(deviceTip([older, newer, mine], "s1")?.id).toBe("b");
     expect(deviceTip([{ ...older, state: "running" }, newer], "s1")?.id).toBe("a");
+    expect(deviceTip([older, newer], "@laptop/s1")).toBeNull();
     expect(deviceTip([older, newer], null)).toBeNull();
     expect(deviceTip([mine], "s1")).toBeNull();
   });

@@ -306,8 +306,11 @@ pub fn session_tips<'a>(tips: &'a [TipInfo], session_id: Option<&str>, subagent_
 
 /// The one device-wide tip (teacode's own) a transcript shows at its end
 /// (protocol tip-pick.ts): one being run or just run first, then the newest.
+/// Only in a session on this device, never a linked device's (`@device/id`).
 pub fn device_tip<'a>(tips: &'a [TipInfo], session_id: Option<&str>) -> Option<&'a TipInfo> {
-    session_id?;
+    if session_id?.starts_with('@') {
+        return None;
+    }
     let visible: Vec<&TipInfo> = tips
         .iter()
         .filter(|t| t.session_id.is_none() && t.state != TipState::Dismissed)
@@ -2065,7 +2068,8 @@ mod tests {
         assert_eq!(ids(session_tips(&tips, Some("s2"), None)), vec!["ran"]);
         assert!(session_tips(&tips, Some("s1"), Some("sub")).is_empty());
         assert!(session_tips(&tips, None, None).is_empty());
-        // teacode's own: one, in any session.
+        // teacode's own: one, in any session on this device, never a linked one's.
+        assert!(device_tip(&tips, Some("@laptop/s1")).is_none());
         assert_eq!(device_tip(&tips, Some("s1")).map(|t| t.id.as_str()), Some("dev1"));
         assert_eq!(device_tip(&tips, Some("s9")).map(|t| t.id.as_str()), Some("dev1"));
         assert!(device_tip(&tips, None).is_none());

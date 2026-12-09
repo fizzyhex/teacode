@@ -1,5 +1,6 @@
 // Which tips a transcript shows. No zod here: the PWA imports it (see tips.ts).
 import type { TipInfo } from "./tips.ts";
+import { isPeerSessionRef } from "./session-ref.ts";
 
 /**
  * The agent tips that sit in a transcript, each where its agent left it:
@@ -23,10 +24,11 @@ export function sessionTips(
 /**
  * The one device-wide tip (teacode's own) a transcript shows at its end, if
  * any: one being run or just run first (so its outcome shows), then the
- * newest.
+ * newest. Only in a session on this device: a tip is about the machine it
+ * was raised on, not the linked one whose session is open.
  */
 export function deviceTip(tips: readonly TipInfo[], sessionId: string | null): TipInfo | null {
-  if (!sessionId) return null;
+  if (!sessionId || isPeerSessionRef(sessionId)) return null;
   const visible = tips.filter((t) => !t.sessionId && t.state !== "dismissed");
   const newest = (list: TipInfo[]) =>
     list.reduce<TipInfo | null>((best, t) => (!best || t.createdAt > best.createdAt ? t : best), null);
