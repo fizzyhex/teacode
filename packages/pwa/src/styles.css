@@ -5010,10 +5010,56 @@ button.tc-chip:active {
 /* An SVG block: the picture on a faint checkerboard, so a transparent one shows on the dark page.
    The squares are the picture's own background, so they sit exactly under it and zoom with it. */
 
-.md-svg-view img {
+.md-svg-view img,
+.md-svg-view .md-picture {
   background:
     conic-gradient(rgba(255, 255, 255, 0.045) 25%, transparent 0 50%, rgba(255, 255, 255, 0.045) 0 75%, transparent 0)
     0 0 / 16px 16px;
+}
+
+/* An SVG still being written: its drawings stacked in a box that is sized and zoomed like the
+   image above (lib/svgStream.ts). Each new one lands over the last; the elements new in it fade in. */
+
+.md-mermaid-view .md-picture {
+  position: relative;
+  max-width: 100%;
+  margin: 0 auto;
+  pointer-events: none;
+}
+
+.md-mermaid-view.is-measured .md-picture {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  max-width: none;
+  margin: 0;
+}
+
+.md-mermaid-view.is-easing .md-picture {
+  transition:
+    width var(--dur-fast) var(--ease-out),
+    height var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+
+.md-svg-layers,
+.md-mermaid-view .md-svg-layers img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  margin: 0;
+  transform: none;
+  background: none;
+}
+
+/* Waiting for the first whole tag of an SVG being written: a quiet line, no code. */
+.md-svg-pending {
+  padding: 18px 12px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  text-align: center;
 }
 
 /* The zoom controls sit beside the Source/Diagram toggle, as quiet as the copy button. */

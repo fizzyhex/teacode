@@ -29,6 +29,34 @@ export function turnKey(sessionId: string, subagentId?: string): string {
   return subagentId ? `${sessionId}:${subagentId}` : sessionId;
 }
 
+/**
+ * The replies still being written (`sessionId/sectionId`) after `event`: one is from its first
+ * delta until it lands (section.updated), is dropped, or its turn ends. The same set comes back
+ * when nothing changed.
+ */
+export function trackStreamingSections(writing: ReadonlySet<string>, event: DaemonEvent): ReadonlySet<string> {
+  const without = (drop: (key: string) => boolean) => {
+    const next = new Set([...writing].filter((k) => !drop(k)));
+    return next.size === writing.size ? writing : next;
+  };
+  switch (event.type) {
+    case "section.delta": {
+      const key = `${event.sessionId}/${event.sectionId}`;
+      return writing.has(key) ? writing : new Set([...writing, key]);
+    }
+    case "section.updated":
+      return without((k) => k === `${event.sessionId}/${event.section.id}`);
+    case "section.dropped":
+      return without((k) => k === `${event.sessionId}/${event.sectionId}`);
+    case "turn.finished":
+      return event.subagentId ? writing : without((k) => k.startsWith(`${event.sessionId}/`));
+    case "session.deleted":
+      return without((k) => k.startsWith(`${event.sessionId}/`));
+    default:
+      return writing;
+  }
+}
+
 function upsertById<T extends { id: string }>(list: T[], item: T): T[] {
   const idx = list.findIndex((x) => x.id === item.id);
   if (idx === -1) return [...list, item];

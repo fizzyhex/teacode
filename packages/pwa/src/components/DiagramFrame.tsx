@@ -249,9 +249,11 @@ export function DiagramFrame({
   alt = "Diagram",
   class: extra,
   onBroken,
+  picture,
   children,
 }: {
   state: DiagramView;
+  /** The image; unused when `picture` is given. */
   url: string;
   width: number;
   height: number;
@@ -260,6 +262,8 @@ export function DiagramFrame({
   class?: string;
   /** The browser could not decode the picture. */
   onBroken?(): void;
+  /** Drawn in place of an `<img>` of `url`, sized and zoomed like one: an SVG block's drawings while it streams. */
+  picture?: HTMLElement;
   children?: ComponentChildren;
 }) {
   const { view, layout } = state;
@@ -268,24 +272,31 @@ export function DiagramFrame({
   if (layout) cls.push("is-measured");
   if (state.pannable) cls.push("is-pannable");
   if (state.easing) cls.push("is-easing");
+  const style: Record<string, string> = layout
+    ? {
+        width: `${layout.width * view.zoom}px`,
+        height: `${layout.height * view.zoom}px`,
+        transform: `translate(calc(-50% + ${view.x}px), calc(-50% + ${view.y}px))`,
+      }
+    : { width: `${width}px`, aspectRatio: `${width} / ${height}` };
   return (
     <div class={cls.join(" ")} ref={state.frameRef} style={layout ? { height: `${layout.frameHeight}px` } : undefined}>
-      <img
-        src={url}
-        alt={alt}
-        draggable={false}
-        onError={onBroken}
-        style={
-          layout
-            ? {
-                width: `${layout.width * view.zoom}px`,
-                height: `${layout.height * view.zoom}px`,
-                transform: `translate(calc(-50% + ${view.x}px), calc(-50% + ${view.y}px))`,
-              }
-            : { width: `${width}px`, aspectRatio: `${width} / ${height}` }
-        }
-      />
+      {picture ? (
+        <PictureSlot picture={picture} alt={alt} style={style} />
+      ) : (
+        <img src={url} alt={alt} draggable={false} onError={onBroken} style={style} />
+      )}
       {children}
     </div>
   );
+}
+
+/** Holds `picture`, an element kept outside the component (it outlives re-mounts), moved in here. */
+function PictureSlot({ picture, alt, style }: { picture: HTMLElement; alt: string; style: Record<string, string> }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const slot = ref.current;
+    if (slot && picture.parentElement !== slot) slot.append(picture);
+  }, [picture]);
+  return <div ref={ref} class="md-picture" role="img" aria-label={alt} style={style} />;
 }

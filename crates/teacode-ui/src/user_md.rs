@@ -242,7 +242,7 @@ fn block(b: MdBlock, slots: &[Slot]) -> MdBlock {
         },
         MdBlock::CodeBlock { lang, code } => MdBlock::CodeBlock { lang, code: lit(code) },
         MdBlock::Mermaid { code } => MdBlock::Mermaid { code: lit(code) },
-        MdBlock::SvgFence { lang, code } => MdBlock::SvgFence { lang, code: lit(code) },
+        MdBlock::SvgFence { lang, code, phase } => MdBlock::SvgFence { lang, code: lit(code), phase },
         MdBlock::Visual { spec } => MdBlock::Visual { spec: lit(spec) },
         MdBlock::Image { alt, src } => MdBlock::Image { alt: lit(alt), src: lit(src) },
         MdBlock::Svg { code } => MdBlock::Svg { code: lit(code) },

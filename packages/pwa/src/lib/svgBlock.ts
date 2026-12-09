@@ -209,3 +209,181 @@ export function prepareSvg(code: string): SvgImage | null {
   const svg = withNamespaces(code.replace(/^﻿/, ""));
   return { svg, ...svgSize(svg) };
 }
+
+// ---------------------------------------------------------------------------
+// An SVG still being written: drawn as far as it has come
+// ---------------------------------------------------------------------------
+
+/** What `completePartialSvg` made of the markup so far. */
+export interface PartialSvg {
+  /** Well-formed SVG: the complete part of the markup, its open elements closed. */
+  svg: string;
+  /** How many elements it has (start tags, the root's included), in document order. */
+  elements: number;
+  /** The root had closed: nothing was cut off or added. */
+  complete: boolean;
+}
+
+export interface CompleteOptions {
+  /** Put straight after the root's start tag (a `<style>` of our own). */
+  head?: string;
+  /**
+   * Extra attribute text for the drawn element at `index` (as counted in `elements`), such as
+   * ` data-tc-fade="2"`, or "" for none. Asked only of elements that draw: not the root, and nothing
+   * in `<defs>`, gradients, filters, `<style>` and the like.
+   */
+  mark?(index: number): string;
+}
+
+/** Elements that draw nothing where they stand (and whose children don't either). */
+const UNDRAWN = new Set([
+  "defs",
+  "clippath",
+  "mask",
+  "pattern",
+  "marker",
+  "symbol",
+  "lineargradient",
+  "radialgradient",
+  "filter",
+  "style",
+  "script",
+  "title",
+  "desc",
+  "metadata",
+  "animate",
+  "animatemotion",
+  "animatetransform",
+  "set",
+  "mpath",
+]);
+
+/** The longest prefix of the CSS `css` that ends between rules (after a `}` or a top-level `;`). */
+export function completeCss(css: string): string {
+  let depth = 0;
+  let quote = "";
+  let safe = 0;
+  for (let i = 0; i < css.length; i++) {
+    const c = css[i]!;
+    if (quote) {
+      if (c === "\\") i++;
+      else if (c === quote) quote = "";
+    } else if (c === "/" && css[i + 1] === "*") {
+      const end = css.indexOf("*/", i + 2);
+      if (end < 0) break;
+      i = end + 1;
+    } else if (c === '"' || c === "'") quote = c;
+    else if (c === "{") depth++;
+    else if (c === "}") {
+      depth = Math.max(0, depth - 1);
+      if (depth === 0) safe = i + 1;
+    } else if (c === ";" && depth === 0) safe = i + 1;
+  }
+  return css.slice(0, safe);
+}
+
+/** Text cut off at the end of the markup, up to its last whole character reference. */
+function completeText(text: string): string {
+  return text.replace(/&[^;\s<&]*$/, "");
+}
+
+/**
+ * The SVG an unfinished one would be so far: the trailing tag, attribute, comment or reference
+ * that is still being written left off, the text of an unfinished `<style>` cut back to its last
+ * whole rule, an unfinished CDATA section ended, and the elements still open closed. `null` until
+ * the root's start tag is whole, or when what has come is not well-formed (a stray end tag).
+ * Markup that is already complete comes back as it is. The desktop's twin is
+ * svg_block::complete_partial_svg.
+ */
+export function completePartialSvg(code: string, opts: CompleteOptions = {}): PartialSvg | null {
+  const root = svgRootAt(code);
+  if (root < 0) return null;
+  let out = code.slice(0, root);
+  // Each open element, and whether it (or one it is in) draws nothing.
+  const stack: Array<{ name: string; undrawn: boolean }> = [];
+  const inStyle = () => stack[stack.length - 1]?.name.toLowerCase() === "style";
+  let elements = 0;
+  let i = root;
+  while (i < code.length && !(elements > 0 && stack.length === 0)) {
+    const lt = code.indexOf("<", i);
+    if (lt !== i) {
+      // Text: whole up to the next tag; the last of it, as far as it has come.
+      const text = code.slice(i, lt < 0 ? code.length : lt);
+      if (lt >= 0) out += text;
+      else if (stack.length > 0) out += completeText(inStyle() ? completeCss(text) : text);
+      if (lt < 0) break;
+      i = lt;
+      continue;
+    }
+    const ahead = code.slice(lt, lt + 9);
+    // Too little of it to tell a comment or CDATA from a tag: wait for more.
+    if (ahead.length < 9 && ("<!--".startsWith(ahead) || "<![CDATA[".startsWith(ahead))) break;
+    if (ahead.startsWith("<!--")) {
+      const end = code.indexOf("-->", lt + 4);
+      if (end < 0) break;
+      out += code.slice(lt, end + 3);
+      i = end + 3;
+    } else if (ahead === "<![CDATA[") {
+      const end = code.indexOf("]]>", lt + 9);
+      if (end >= 0) {
+        out += code.slice(lt, end + 3);
+        i = end + 3;
+        continue;
+      }
+      const body = code.slice(lt + 9);
+      out += `<![CDATA[${inStyle() ? completeCss(body) : body.replace(/\]\]?$/, "")}]]>`;
+      break;
+    } else if (ahead.startsWith("<?") || ahead.startsWith("<!")) {
+      const close = ahead.startsWith("<?") ? "?>" : ">";
+      const end = code.indexOf(close, lt + 2);
+      if (end < 0) break;
+      out += code.slice(lt, end + close.length);
+      i = end + close.length;
+    } else if (ahead.startsWith("</")) {
+      const end = code.indexOf(">", lt);
+      if (end < 0) break;
+      const name = code.slice(lt + 2, end).trim();
+      if (stack.pop()?.name !== name) return null;
+      out += code.slice(lt, end + 1);
+      i = end + 1;
+    } else {
+      // A start tag: whole once its `>` (outside quotes) has come.
+      let j = lt + 1;
+      let quote = "";
+      for (; j < code.length; j++) {
+        const c = code[j]!;
+        if (quote) {
+          if (c === quote) quote = "";
+        } else if (c === '"' || c === "'") quote = c;
+        else if (c === ">") break;
+      }
+      if (j >= code.length) break;
+      const name = /^<([^\s/>]+)/.exec(code.slice(lt, j + 1))?.[1];
+      if (!name || !NAME.test(name)) return null;
+      const index = elements++;
+      const undrawn = (stack[stack.length - 1]?.undrawn ?? false) || UNDRAWN.has(name.toLowerCase());
+      const extra = index > 0 && !undrawn && opts.mark ? opts.mark(index) : "";
+      const selfClosing = code[j - 1] === "/";
+      out += `<${name}${extra}${code.slice(lt + 1 + name.length, j + 1)}`;
+      if (index === 0 && opts.head && !selfClosing) out += opts.head;
+      if (!selfClosing) stack.push({ name, undrawn });
+      i = j + 1;
+    }
+  }
+  if (elements === 0) return null;
+  const complete = stack.length === 0;
+  for (let k = stack.length - 1; k >= 0; k--) out += `</${stack[k]!.name}>`;
+  return { svg: out, elements, complete };
+}
+
+/**
+ * What to show for an SVG still being written (or one whose reply ended before its fence closed):
+ * the part that has come, completed (see completePartialSvg), at the size its root's start tag
+ * gives, which holds as it grows. `null` until the root's start tag is whole.
+ */
+export function preparePartialSvg(code: string): SvgImage | null {
+  const partial = completePartialSvg(code.replace(/^﻿/, ""));
+  if (!partial) return null;
+  const svg = withNamespaces(partial.svg);
+  return { svg, ...svgSize(svg) };
+}
