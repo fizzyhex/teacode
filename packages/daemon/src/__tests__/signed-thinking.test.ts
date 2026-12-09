@@ -52,6 +52,25 @@ describe("the signature from the stream", () => {
   });
 });
 
+test("a /v1 server's reasoning field name (pi-ai's thinkingSignature there) is not kept as a signature", async () => {
+  const model = { id: "q", name: "q", api: "openai-completions", provider: "smokelocal", input: ["text"], contextWindow: 32_768, maxTokens: 4_096 };
+  const done = {
+    type: "done",
+    reason: "stop",
+    message: { content: [{ type: "thinking", thinking: "hm", thinkingSignature: "reasoning_content" }, { type: "text", text: "hi" }], usage: { input: 1, output: 1 } },
+  };
+  const adapter = new PiAiProviderAdapter({
+    getModel: () => model,
+    streamSimple: () => (async function* () {
+      yield done;
+    })(),
+  } as never);
+  const chunks: StreamChunk[] = [];
+  for await (const c of adapter.stream({ model: { id: "q", provider: "smokelocal" } as ModelInfo, systemPrompt: "", messages: [{ role: "user", content: "x" }], tools: [], reasoning: "low" })) chunks.push(c);
+  expect(chunks.some((c) => c.type === "thinking_blocks")).toBe(false);
+  expect(chunks.some((c) => c.type === "done")).toBe(true);
+});
+
 describe("what goes back", () => {
   const anthropic = { provider: "anthropic" } as Pick<Model<Api>, "provider">;
   const msg = (over: Partial<AssistantMsg>): AssistantMsg => ({ role: "assistant", content: "", thinking: "I should list files.", model: "anthropic/claude-opus-4-5", ...over });

@@ -473,7 +473,9 @@ export class PiAiProviderAdapter implements ModelProviderAdapter {
           arguments: (ev.toolCall.arguments ?? {}) as Record<string, unknown>,
         };
       } else if (ev.type === "done") {
-        const blocks = signedThinkingOf(ev.message.content);
+        // Only where thinking can go back: chat completions put the reasoning field's name
+        // (`reasoning_content`) in `thinkingSignature`, which is no signature.
+        const blocks = replaysThinking(piModel) === false ? [] : signedThinkingOf(ev.message.content);
         if (blocks.length > 0) yield { type: "thinking_blocks", blocks };
         const usage = ev.message.usage;
         const inputTokens = usage.input ?? 0;
