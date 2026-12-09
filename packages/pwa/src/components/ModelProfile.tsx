@@ -8,8 +8,10 @@ import { formatContextWindow, reasoningLabel, reasoningLevels } from "../lib/com
 import type { ChatSection, ModelInfo } from "../lib/protocol.ts";
 import { providerBrandKey, providerLabel, providerLogoUrl } from "../lib/providers.ts";
 import { closeModelProfile, modelProfile, openModelProfile, setModelNickname, type ProfileAnchor } from "../state/composer.ts";
+import { contextUsage } from "../state/context.ts";
 import { activeSession, daemonIdentity, hostName, isOwner, models } from "../state/store.ts";
 import { Icon } from "./Icon.tsx";
+import { PerfSection } from "./ModelPerf.tsx";
 import { useCopyFeedback } from "./MessageActionBar.tsx";
 import { ProviderLogo } from "./ProviderLogo.tsx";
 import { useEscape } from "./useDismiss.ts";
@@ -172,8 +174,6 @@ function Fact({ label, children }: { label: string; children: ComponentChildren 
 function ProfileBody({ handle, model }: { handle: ModelHandle; model: ModelInfo | undefined }) {
   const provider = model?.provider ?? handle.provider;
   const localName = daemonIdentity.value?.deviceName || hostName.value || "This device";
-  const sections = activeSession.value?.sections ?? [];
-  const turns = sections.filter((s) => s.author?.provider === provider && s.author.model === handle.model).length;
   const levels = model ? reasoningLevels(model) : [];
 
   return (
@@ -241,8 +241,13 @@ function ProfileBody({ handle, model }: { handle: ModelHandle; model: ModelInfo 
             </Fact>
           )}
           {model && <Fact label="Transport">{model.transport}</Fact>}
-          {turns > 0 && <Fact label="This session">{turns === 1 ? "1 reply" : `${turns} replies`}</Fact>}
         </div>
+        <PerfSection
+          turns={activeSession.value?.turns ?? []}
+          modelKey={`${provider}/${handle.model}`}
+          context={contextUsage.value}
+          limits={model?.usageLimits}
+        />
       </div>
     </>
   );
@@ -275,8 +280,14 @@ export function ModelProfileHost() {
       setPos(null);
       return;
     }
-    const h = cardRef.current?.offsetHeight ?? 320;
-    setPos(place(target.anchor, h));
+    const card = cardRef.current;
+    const update = () => setPos(place(target.anchor, card?.offsetHeight ?? 320));
+    update();
+    // Opening Performance (or a turn finishing under it) changes the card's height: place it again.
+    if (!card || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(update);
+    ro.observe(card);
+    return () => ro.disconnect();
   }, [target]);
 
   if (!target) return null;

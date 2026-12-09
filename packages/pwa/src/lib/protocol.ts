@@ -62,6 +62,8 @@ export type {
   ToolRunInfo,
   ToolRunStatus,
   TurnInfo,
+  TurnPerf,
+  UsageLimit,
   UserMessage,
 } from "@teacode/protocol";
 

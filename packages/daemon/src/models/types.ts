@@ -4,6 +4,7 @@ import type {
   MediaKind,
   ModelInfo,
   ReasoningLevel,
+  ServerTimings,
   UsageLimit,
   WireStreamChunk,
 } from "@teacode/protocol";
@@ -105,6 +106,10 @@ export type StreamChunk =
       contextTokens?: number;
       /** The context window the provider reported for the call. */
       contextWindow?: number;
+      /** The call's price in US dollars, for models with a price list. */
+      costUsd?: number;
+      /** What a local server reported about the call's speed. */
+      timings?: ServerTimings;
     }
   /** A vendor agent compacted its own context. */
   | { type: "compaction"; trigger: "manual" | "auto"; preTokens?: number; postTokens?: number; summary?: string }

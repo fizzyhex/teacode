@@ -115,6 +115,7 @@ mod rich_code;
 mod run_on;
 mod running_tasks;
 mod schedules;
+mod session_perf;
 mod session_removal;
 mod session_rename;
 mod session_status;
@@ -2855,6 +2856,8 @@ impl TeaCodeApp {
                 usage_limits,
                 error,
                 subagent_id,
+                model,
+                perf,
                 ..
             } => {
                 // The agent may have committed or switched branches.
@@ -2906,6 +2909,8 @@ impl TeaCodeApp {
                     usage_percent: usage_percent.or(live_usage_pct),
                     usage_label: usage_label.or(live_usage_lbl),
                     subagent_id: subagent_id.clone(),
+                    model,
+                    perf,
                     error: error.clone(),
                 };
                 if let Some(detail) = details_mut!(self).get_mut(&session_id) {

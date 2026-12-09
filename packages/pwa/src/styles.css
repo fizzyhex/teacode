@@ -7941,6 +7941,149 @@ button.tc-chip:active {
   border-color: var(--border-subtle);
 }
 
+.mp-card {
+  max-height: calc(100vh - 16px);
+  max-height: calc(100dvh - 16px);
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+
+/* Performance (components/ModelPerf.tsx; desktop app/session_perf.rs). */
+.mp-perf {
+  margin-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.mp-perf-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: var(--h-xs);
+  margin-top: 6px;
+  padding: 0 6px;
+  margin-inline: -6px;
+  width: calc(100% + 12px);
+  border-radius: var(--radius-xs);
+  color: var(--text-secondary);
+  background: transparent;
+  border: 0;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.mp-perf-head:hover {
+  background: var(--bg-hover);
+}
+
+.mp-perf-head:focus-visible {
+  outline: 1px solid var(--border-strong);
+}
+
+.mp-perf-icon {
+  color: var(--accent-leaf);
+}
+
+.mp-perf-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.mp-perf-headline {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.mp-perf-caret {
+  color: var(--text-muted);
+  transition: transform var(--dur) var(--ease-out);
+}
+
+.mp-perf-open .mp-perf-caret {
+  transform: rotate(180deg);
+}
+
+.mp-perf-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 8px;
+}
+
+.mp-perf-graph {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.mp-perf-speed {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  font-family: var(--font-mono);
+}
+
+.mp-perf-now {
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--accent-leaf);
+}
+
+.mp-perf-unit {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.mp-perf-range {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.mp-perf-chart {
+  display: block;
+  width: 100%;
+  height: 44px;
+}
+
+.mp-perf-bar {
+  fill: var(--text-muted);
+  opacity: 0.55;
+}
+
+.mp-perf-bar-now {
+  fill: var(--accent-leaf);
+  opacity: 1;
+}
+
+.mp-perf-gap {
+  fill: var(--border-strong);
+}
+
+.mp-perf-median {
+  stroke: var(--text-secondary);
+  stroke-width: 1;
+  opacity: 0.22;
+}
+
+.mp-perf-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
 /* The read-only file viewer (components/FileViewer.tsx). */
 .modal-sheet.file-viewer {
   display: flex;

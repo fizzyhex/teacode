@@ -163,6 +163,8 @@ export function applyDaemonEvent(state: SessionViewPatch, event: DaemonEvent): S
           usageLabel: event.usageLabel,
           error: event.error,
           subagentId: event.subagentId,
+          model: event.model,
+          perf: event.perf,
         };
         if (event.subagentId) {
           session = updateSubagent(session, event.subagentId, (sub) => ({

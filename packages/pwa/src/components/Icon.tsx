@@ -43,6 +43,7 @@ export type IconName =
   | "teacup-fill"
   | "terminal"
   | "timer"
+  | "gauge"
   | "trash"
   | "dots-three"
   | "warning"
@@ -384,6 +385,17 @@ export function Icon({ name, class: className }: IconProps): JSX.Element {
       return (
         <svg class={cls} viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">
           <path d="M117.31,134l-72,64a8,8,0,1,1-10.63-12L100,128,34.69,70A8,8,0,1,1,45.32,58l72,64a8,8,0,0,1,0,12ZM216,184H120a8,8,0,0,0,0,16h96a8,8,0,0,0,0-16Z" />
+        </svg>
+      );
+    case "gauge":
+      // Same drawing as crates/teacode-ui/assets/icons/gauge.svg.
+      return (
+        <svg class={cls} viewBox="0 0 256 256" aria-hidden="true">
+          <path d="M40,184A96,96,0,1,1,216,184" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+          <line x1="128" y1="146" x2="178" y2="96" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+          <line x1="128" y1="66" x2="128" y2="82" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="18" />
+          <line x1="71" y1="89" x2="82" y2="100" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="18" />
+          <circle cx="128" cy="146" r="12" fill="currentColor" />
         </svg>
       );
     case "timer":

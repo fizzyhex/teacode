@@ -123,6 +123,7 @@ import { devicesInContext } from "../context/active-context.ts";
 import { getProviderSpec } from "../providers/catalog.ts";
 import { AskService, askReadyNote, claudeAnswers } from "./asks.ts";
 import { maxTurnSteps, stepLimitMarker } from "./turn-steps.ts";
+import { TurnPerfMeter } from "./turn-perf.ts";
 import { OpenSections } from "./open-sections.ts";
 import { labelStepReplies } from "../storage/step-replies.ts";
 import { displayNameForModelId } from "../models/openai-compat.ts";
@@ -3146,6 +3147,8 @@ export class SessionEngine {
     /** Replies streamed but not yet written; the turn's end writes what is left. */
     const openSections = new OpenSections();
     const replyAuthor = sectionAuthorOf(resolved);
+    /** Speeds, tokens and tool calls for the model profile's Performance section. */
+    const perfMeter = new TurnPerfMeter({ measureSpeed: !nativeAgent });
 
     try {
       for (let iter = 0; ; iter++) {
@@ -3236,6 +3239,7 @@ export class SessionEngine {
         /** Why the step's stream ended (`length`: cut at the token limit). */
         let stepStopReason: string | undefined;
         const statsBefore = lastCacheStats;
+        perfMeter.beginStep();
         const stream = this.registry.stream({
           sessionKey: turnKey,
           sessionId,
@@ -3256,6 +3260,7 @@ export class SessionEngine {
           this.interrupting.has(turnKey) ? INTERRUPT_GRACE_MS : 0,
         )) {
           if (abortController.signal.aborted && !this.interrupting.has(turnKey)) break;
+          perfMeter.chunk(chunk);
 
           if (chunk.type === "thinking_delta") {
             assistantThinking += chunk.delta;
@@ -3461,6 +3466,7 @@ export class SessionEngine {
             turnError = chunk.message;
           }
         }
+        perfMeter.endStep();
 
         // The prompt didn't fit the model's real window. Either the provider
         // says so, or (an Ollama older than 0.13) it cut the oldest messages
@@ -3781,6 +3787,8 @@ export class SessionEngine {
       const finishedAt = new Date(finishedAtMs).toISOString();
       const durationMs = Math.max(0, finishedAtMs - startedAtMs);
       const tokensUsed = totalTokensUsed > 0 ? totalTokensUsed : undefined;
+      const turnModel = `${resolved.model.provider}/${resolved.model.id}`;
+      const perf = perfMeter.result();
 
       await this.store
         .appendLog(
@@ -3794,6 +3802,8 @@ export class SessionEngine {
             tokensUsed,
             usagePercent: turnUsagePercent,
             usageLabel: turnUsageLabel,
+            model: turnModel,
+            ...(perf ? { perf } : {}),
             ...(turnError ? { error: turnError } : {}),
           },
           opts.subagentId,
@@ -3823,6 +3833,8 @@ export class SessionEngine {
         type: "turn.finished",
         sessionId,
         turnId,
+        model: turnModel,
+        perf,
         startedAt,
         finishedAt,
         durationMs,
