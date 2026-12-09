@@ -209,6 +209,15 @@ pub struct McpServerInfo {
 
 // ---- Daemon settings ------------------------------------------------------------
 
+/// What starts a local model server at sign-in (settings.json), so the daemon
+/// can offer a tip to turn it on. `kind`: "scheduled-task" or "systemd-user".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EndpointAutostart {
+    pub kind: String,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenAICompatEndpointInfo {
@@ -216,6 +225,92 @@ pub struct OpenAICompatEndpointInfo {
     pub base_url: String,
     #[serde(default)]
     pub has_api_key: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autostart: Option<EndpointAutostart>,
+}
+
+// ---- Tips: decisions left for the owner (`tips.list`, `tips.updated`) -----------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TipAction {
+    /// The button, e.g. "Start at sign-in".
+    pub label: String,
+    /// Exactly what accepting runs; the card shows it.
+    pub command: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TipState {
+    Open,
+    Running,
+    Done,
+    Failed,
+    Dismissed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TipResult {
+    pub ok: bool,
+    #[serde(default)]
+    pub exit_code: Option<i64>,
+    #[serde(default)]
+    pub output: String,
+    #[serde(default)]
+    pub finished_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TipInfo {
+    pub id: String,
+    #[serde(default)]
+    pub key: String,
+    /// "teacode" (a built-in detector) or "agent" (`tc tip`).
+    pub source: String,
+    pub title: String,
+    #[serde(default)]
+    pub why: Option<String>,
+    #[serde(default)]
+    pub action: Option<TipAction>,
+    /// The session it belongs to; none: every session on this device.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    pub state: TipState,
+    #[serde(default)]
+    pub result: Option<TipResult>,
+    #[serde(default)]
+    pub muted: Option<bool>,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+/// The one tip a client shows (protocol tip-pick.ts): one being run or just
+/// run first, so its outcome shows; then the open session's newest; then this
+/// device's newest.
+pub fn pick_tip<'a>(tips: &'a [TipInfo], session_id: Option<&str>) -> Option<&'a TipInfo> {
+    let visible: Vec<&TipInfo> = tips
+        .iter()
+        .filter(|t| t.state != TipState::Dismissed)
+        .filter(|t| t.session_id.is_none() || t.session_id.as_deref() == session_id)
+        .collect();
+    let newest = |pred: &dyn Fn(&TipInfo) -> bool| {
+        visible
+            .iter()
+            .copied()
+            .filter(|t| pred(t))
+            .fold(None::<&TipInfo>, |best, t| match best {
+                Some(b) if b.created_at >= t.created_at => Some(b),
+                _ => Some(t),
+            })
+    };
+    newest(&|t| t.state != TipState::Open)
+        .or_else(|| newest(&|t| t.session_id.is_some()))
+        .or_else(|| newest(&|_| true))
 }
 
 /// `settings.get` / `settings.updated`.
@@ -1821,6 +1916,10 @@ pub enum DaemonEvent {
 
     #[serde(rename = "mcp.updated", rename_all = "camelCase")]
     McpUpdated { servers: Vec<McpServerInfo> },
+
+    /// Owner only: every tip `tips.list` would return.
+    #[serde(rename = "tips.updated", rename_all = "camelCase")]
+    TipsUpdated { tips: Vec<TipInfo> },
 }
 
 /// Parses a `DaemonEvent` from a JSON value, returning `None` for unknown event
@@ -1925,6 +2024,40 @@ mod tests {
         let ev: DaemonEvent =
             serde_json::from_value(json!({ "type": "session.deleted", "sessionId": "@dev1/abc" })).unwrap();
         assert!(matches!(ev, DaemonEvent::SessionDeleted { session_id } if session_id == "@dev1/abc"));
+    }
+
+    #[test]
+    fn deserializes_tips_and_picks_one() {
+        let ev = parse_daemon_event(json!({
+            "type": "tips.updated",
+            "tips": [
+                { "id": "dev1", "key": "autostart:strata", "source": "teacode", "title": "Start strata when you sign in?",
+                  "why": "It's answering at 127.0.0.1:8080, but nothing starts it after a restart.",
+                  "action": { "label": "Start at sign-in", "command": "schtasks /Change /TN \\strata-gsq /ENABLE" },
+                  "state": "open", "createdAt": "2026-12-09T10:00:05Z" },
+                { "id": "mine", "key": "agent:x", "source": "agent", "title": "Sync?", "sessionId": "s1", "agent": "Claude",
+                  "state": "open", "createdAt": "2026-12-09T10:00:01Z" },
+                { "id": "ran", "key": "agent:y", "source": "agent", "title": "Ran", "sessionId": "s2",
+                  "state": "failed", "createdAt": "2026-12-09T10:00:00Z",
+                  "result": { "ok": false, "exitCode": 5, "output": "Access is denied.", "finishedAt": "x" } }
+            ]
+        }));
+        let Some(DaemonEvent::TipsUpdated { tips }) = ev else { panic!("wrong variant") };
+        assert_eq!(tips[0].action.as_ref().unwrap().command, "schtasks /Change /TN \\strata-gsq /ENABLE");
+        assert_eq!(tips[2].result.as_ref().unwrap().exit_code, Some(5));
+        assert_eq!(pick_tip(&tips, Some("s1")).map(|t| t.id.as_str()), Some("mine"));
+        assert_eq!(pick_tip(&tips, Some("s9")).map(|t| t.id.as_str()), Some("dev1"));
+        assert_eq!(pick_tip(&tips, Some("s2")).map(|t| t.id.as_str()), Some("ran"));
+        assert_eq!(pick_tip(&tips, None).map(|t| t.id.as_str()), Some("dev1"));
+        // An endpoint's autostart round-trips; one without it doesn't send null (that would clear it).
+        let ep: OpenAICompatEndpointInfo = serde_json::from_value(json!({
+            "name": "strata", "baseUrl": "http://127.0.0.1:8080/v1", "hasApiKey": false,
+            "autostart": { "kind": "scheduled-task", "name": "\\strata-gsq" }
+        }))
+        .unwrap();
+        assert_eq!(ep.autostart.as_ref().map(|a| a.name.as_str()), Some("\\strata-gsq"));
+        let plain = OpenAICompatEndpointInfo { autostart: None, ..ep };
+        assert!(serde_json::to_value(&plain).unwrap().get("autostart").is_none());
     }
 
     #[test]

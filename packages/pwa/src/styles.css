@@ -2060,9 +2060,9 @@ button:disabled {
   font-family: var(--font-mono);
   font-size: 12px;
   color: var(--text-secondary);
-  /* The whole command is what the button runs: wrap it, never hide part of it. */
+  /* The whole command is what the button runs: wrap it (at spaces when it can), never hide part of it. */
   white-space: pre-wrap;
-  word-break: break-all;
+  overflow-wrap: anywhere;
   max-height: 120px;
   overflow: auto;
 }
