@@ -7,7 +7,13 @@
  */
 import { effect } from "@preact/signals";
 import type { DaemonSettingsInfo } from "@teacode/protocol";
-import { DEFAULT_APP_ICON, appIconHasForm, appIconUrl, type AppIcon } from "@teacode/protocol/app-icon";
+import {
+  DEFAULT_APP_ICON,
+  appIconHasForm,
+  appIconHomeScreenUrl,
+  appIconUrl,
+  type AppIcon,
+} from "@teacode/protocol/app-icon";
 import { daemonSettings, rpc, showToast } from "./store.ts";
 
 /** The chosen icon, or the default when the daemon has none (or predates the setting). */
@@ -28,16 +34,18 @@ export async function setAppIcon(icon: AppIcon): Promise<void> {
   }
 }
 
-/** Points the page's icon links at the chosen icon's PNGs. */
+/**
+ * Points the page's icon links at the chosen icon's PNGs: the tab keeps a shape's
+ * transparency, the touch icon (iOS home screen) gets its backed PNG.
+ */
 function applyToDocument(icon: AppIcon): void {
   if (typeof document === "undefined") return;
-  const set = (selector: string, size: 32 | 256) => {
+  const set = (selector: string, href: string) => {
     const link = document.head.querySelector<HTMLLinkElement>(selector);
-    const href = appIconUrl(icon, size);
     if (link && link.getAttribute("href") !== href) link.setAttribute("href", href);
   };
-  set('link[rel="icon"]', 32);
-  set('link[rel="apple-touch-icon"]', 256);
+  set('link[rel="icon"]', appIconUrl(icon, 32));
+  set('link[rel="apple-touch-icon"]', appIconHomeScreenUrl(icon, 256));
 }
 
 let started = false;

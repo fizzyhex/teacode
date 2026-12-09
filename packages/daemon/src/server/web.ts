@@ -2,7 +2,7 @@ import { closeSync, existsSync, fstatSync, lstatSync, openSync, readSync, realpa
 import { homedir } from "node:os";
 import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_APP_ICON, appIconId, type Principal } from "@teacode/protocol";
+import { DEFAULT_APP_ICON, appIconId, appIconIsTransparent, type Principal } from "@teacode/protocol";
 import {
   fileLinkPath,
   fileRefId,
@@ -142,7 +142,16 @@ const DEFAULT_APP_ICON_ID = appIconId(DEFAULT_APP_ICON);
 export function rewriteIndexHtml(html: string, handoff: string | null, iconId: string | null): string {
   let out = html;
   if (handoff) out = out.replace('href="/manifest.webmanifest"', `href="/manifest.webmanifest?handoff=${handoff}"`);
-  if (iconId) out = out.replace(/href="\/icons\/icon-(\d+)\.png"/g, (_m, size: string) => `href="/icons/app/${iconId}-${size}.png"`);
+  if (iconId) {
+    // A shape's touch icon stands on its backing: iOS fills a transparent home-screen icon with black.
+    const touch = appIconIsTransparent(iconId) ? `${iconId}-backed` : iconId;
+    out = out
+      .replace(
+        /(rel="apple-touch-icon"[^>]*?)href="\/icons\/icon-(\d+)\.png"/g,
+        (_m, pre: string, size: string) => `${pre}href="/icons/app/${touch}-${size}.png"`,
+      )
+      .replace(/href="\/icons\/icon-(\d+)\.png"/g, (_m, size: string) => `href="/icons/app/${iconId}-${size}.png"`);
+  }
   return out;
 }
 
@@ -159,17 +168,29 @@ export function installStartUrl(handoff: string | null, iconId: string | null): 
   return query ? `/?${query}` : "/";
 }
 
-/** The manifest's icons pointed at the chosen app icon's PNGs (same sizes). */
+/**
+ * The manifest's icons pointed at the chosen app icon's PNGs (same sizes). A shape is
+ * transparent: its own PNGs are "any" (desktop installs keep the free-standing art),
+ * and its backed PNGs are "maskable", so Android crops those to the launcher's shape
+ * instead of setting the transparent art on a white disc.
+ */
 export function manifestIcons(icons: unknown, iconId: string): unknown {
   if (!Array.isArray(icons)) return icons;
-  return icons.map((icon) => {
+  const shape = appIconIsTransparent(iconId);
+  const backed: unknown[] = [];
+  const out = icons.map((icon) => {
     if (!icon || typeof icon !== "object") return icon;
     const src = (icon as { src?: unknown }).src;
     const size = typeof src === "string" ? /^\/icons\/icon-(\d+)\.png$/.exec(src)?.[1] : undefined;
     if (!size) return icon;
-    // A shape has a transparent background, so a launcher can't crop it to its mask.
-    return { ...icon, src: `/icons/app/${iconId}-${size}.png`, ...(iconId.endsWith("-shape") ? { purpose: "any" } : {}) };
+    if (!shape) return { ...icon, src: `/icons/app/${iconId}-${size}.png` };
+    // Backed PNGs come in 256 and 512 (scripts/icon/build_icons.py BACKED_SIZES).
+    if (size === "256" || size === "512") {
+      backed.push({ ...icon, src: `/icons/app/${iconId}-backed-${size}.png`, purpose: "maskable" });
+    }
+    return { ...icon, src: `/icons/app/${iconId}-${size}.png`, purpose: "any" };
   });
+  return [...out, ...backed];
 }
 
 /** File names with a content hash never change; everything else revalidates. */

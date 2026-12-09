@@ -370,8 +370,8 @@ pub struct AppIcon {
     pub form: AppIconForm,
 }
 
-/// "detailed" textures from 128px up; "simple" is the flat drawing at every size;
-/// "shape" is the pin alone, enamel only.
+/// "detailed" textures from 128px up (oil: on a canvas tile); "simple" is the flat
+/// drawing at every size (not oil); "shape" is the art alone (enamel, oil).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AppIconForm {

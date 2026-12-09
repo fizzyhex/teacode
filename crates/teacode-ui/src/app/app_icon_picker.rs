@@ -1,10 +1,13 @@
-//! Devices -> This device -> App icon: the nine variants by direction, a
+//! Devices -> This device -> App icon: the eleven variants by direction, a
 //! Detailed / Simple / Shape switch, and the daemon setting behind them
 //! (applied to the window, tray and shortcuts by `crate::app_icon`).
 
 use super::*;
 use crate::app_icon;
 use crate::protocol::{AppIcon, AppIconForm, DaemonSettingsInfo};
+
+/// Tiles in a group's row (the PWA's grid has the same three columns).
+const TILES_PER_ROW: usize = 3;
 
 const FORMS: [(AppIconForm, &str); 3] =
     [(AppIconForm::Detailed, "Detailed"), (AppIconForm::Simple, "Simple"), (AppIconForm::Shape, "Shape")];
@@ -104,8 +107,9 @@ impl TeaCodeApp {
         }
 
         // The form the grid shows: picking one applies it at once where the
-        // current variant has it; Shape over a glaze or riso icon only shows
-        // the pins to pick from, and greys the rest with what they come in.
+        // current variant has it; a form the variant lacks (Shape on riso or
+        // glaze, Simple on oil) only shows the variants that have it to pick
+        // from, and greys the rest with what they come in.
         let view = self.devices_ui.app_icon_view.unwrap_or(form);
         let variant = current.variant.clone();
         let forms = segmented_track().children(FORMS.into_iter().map(|(f, label)| {
@@ -209,7 +213,14 @@ impl TeaCodeApp {
                             .child(div().text_color(colors::TEXT_SECONDARY()).child(group.title))
                             .when(lacks, |d| d.child(div().text_color(colors::TEXT_MUTED()).child(format!("· {comes_in} only")))),
                     )
-                    .child(div().flex().gap(px(6.0)).children(tiles)),
+                    // A shorter group (oil: two) keeps the tile width of the others.
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.0))
+                            .children(tiles)
+                            .children((group.variants.len()..TILES_PER_ROW).map(|_| div().flex_1().min_w_0())),
+                    ),
             );
         }
 
