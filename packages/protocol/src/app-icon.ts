@@ -30,6 +30,14 @@ export const APP_ICON_GROUPS = [
       { id: "glaze-oribe", title: "Oribe" },
     ],
   },
+  {
+    direction: "oil",
+    title: "Oil painting",
+    variants: [
+      { id: "oil-green-orange", title: "Green + orange" },
+      { id: "oil-prussian-ochre", title: "Prussian blue + ochre" },
+    ],
+  },
 ] as const;
 
 export const APP_ICON_VARIANTS = [
@@ -42,10 +50,15 @@ export const APP_ICON_VARIANTS = [
   "riso-teal-pink",
   "riso-blue-yellow",
   "riso-green-orange",
+  "oil-green-orange",
+  "oil-prussian-ochre",
 ] as const;
 export type AppIconVariant = (typeof APP_ICON_VARIANTS)[number];
 
-/** "detailed" textures from 128px up; "simple" is the flat drawing at every size; "shape" is the pin alone (enamel only). */
+/**
+ * "detailed" textures from 128px up (the oil painting: on a canvas tile); "simple" is the
+ * flat drawing at every size (not oil); "shape" is the art alone on transparency (enamel, oil).
+ */
 export const APP_ICON_FORMS = ["detailed", "simple", "shape"] as const;
 export type AppIconForm = (typeof APP_ICON_FORMS)[number];
 
@@ -61,9 +74,11 @@ export interface AppIcon {
  */
 export const DEFAULT_APP_ICON: AppIcon = { variant: "riso-green-orange", form: "detailed" };
 
-/** Whether a variant comes in `form` (only the enamel pins have a shape). */
+/** Whether a variant comes in `form`: only the enamel pins and the oil paintings have a shape, and oil has no simple form. */
 export function appIconHasForm(variant: AppIconVariant, form: AppIconForm): boolean {
-  return form !== "shape" || variant.startsWith("enamel-");
+  if (form === "shape") return variant.startsWith("enamel-") || variant.startsWith("oil-");
+  if (form === "simple") return !variant.startsWith("oil-");
+  return true;
 }
 
 /** The asset name: `<variant>`, `<variant>-simple` or `<variant>-shape` (a form the variant lacks reads as detailed). */
@@ -74,4 +89,19 @@ export function appIconId(icon: AppIcon): string {
 /** Where the daemon serves an option's PNG; sizes 32, 128, 256 and 512. */
 export function appIconUrl(icon: AppIcon, size: 32 | 128 | 256 | 512): string {
   return `/icons/app/${appIconId(icon)}-${size}.png`;
+}
+
+/** Whether the option is free-standing art on transparency (a "shape"), not a tile. */
+export function appIconIsTransparent(id: string): boolean {
+  return id.endsWith("-shape");
+}
+
+/**
+ * The home-screen (apple-touch / maskable) PNG: a tile as it is, but a shape on an
+ * opaque backing inside the maskable safe zone, since iOS fills transparency with
+ * black and Android crops to its mask. Sizes 256 and 512.
+ */
+export function appIconHomeScreenUrl(icon: AppIcon, size: 256 | 512): string {
+  const id = appIconId(icon);
+  return appIconIsTransparent(id) ? `/icons/app/${id}-backed-${size}.png` : `/icons/app/${id}-${size}.png`;
 }
