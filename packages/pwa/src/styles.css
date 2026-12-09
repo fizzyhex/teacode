@@ -1341,6 +1341,60 @@ button:disabled {
   object-fit: cover;
 }
 
+/* Images a read brought in, side by side (the desktop's image tiles). */
+.read-images {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.read-image {
+  width: 210px;
+  max-width: 100%;
+  margin: 0;
+  border-radius: 9px;
+  overflow: hidden;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.read-image .media-link {
+  border: 0;
+  border-radius: 0;
+  background: var(--bg-void, var(--bg-surface));
+}
+
+.read-image .media-img {
+  width: 100%;
+  max-width: none;
+  height: 144px;
+  max-height: none;
+  object-fit: cover;
+}
+
+.read-image .media-placeholder,
+.read-image .media-fallback {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 144px;
+  box-sizing: border-box;
+  border: 0;
+  border-radius: 0;
+}
+
+.read-image-name {
+  padding: 6px 9px;
+  border-top: 1px solid var(--border-subtle);
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .media-placeholder,
 .media-fallback {
   font-size: 12px;

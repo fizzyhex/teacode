@@ -516,6 +516,7 @@ export class DaemonRpcServer implements UiCommandRouter {
       cwd: d.cwd,
       sections: [...d.sections, ...d.subagents.flatMap((s) => s.sections)],
       messages: [...d.messages, ...d.subagents.flatMap((s) => s.messages)],
+      tools: [...d.tools, ...d.subagents.flatMap((s) => s.tools)],
     };
   }
 
