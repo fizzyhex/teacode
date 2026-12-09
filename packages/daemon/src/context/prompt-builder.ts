@@ -2,6 +2,7 @@ import type { AgentRole } from "@teacode/protocol";
 import type { SessionLogEntry } from "../storage/session-store.ts";
 import type { CanonicalMessage, ToolDefinition, ToolResultMedia } from "../models/types.ts";
 import { activeContext, latestBoundaryIndex } from "./active-context.ts";
+import { reasoningTokensOf } from "./compaction.ts";
 import { BASH_TOOL_DESCRIPTION, BASH_TOOL_INPUT_SCHEMA } from "../tools/bash-tool-schema.ts";
 import { LICENSING_SYSTEM_PROMPT, RESEARCHER_SYSTEM_PROMPT, STATIC_SYSTEM_PROMPT } from "./system-prompt.ts";
 
@@ -126,6 +127,7 @@ export function buildMessagesFromLog(
       }
     } else if (e.type === "assistant") {
       const u = e.usage;
+      const reasoning = u ? reasoningTokensOf(e) : 0;
       const measured =
         u && !e.context && !measuredBefore.has(e.id)
           ? {
@@ -134,6 +136,7 @@ export function buildMessagesFromLog(
               output: u.outputTokens ?? 0,
               cacheRead: u.cacheReadTokens ?? 0,
               cacheWrite: u.cacheWriteTokens ?? 0,
+              ...(reasoning > 0 ? { reasoning } : {}),
             }
           : undefined;
       messages.push({

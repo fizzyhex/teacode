@@ -89,7 +89,13 @@ export class SessionCompactor {
       systemPrompt: vendor ? undefined : buildMessagesFromLog([...entries]).systemPrompt,
       tools: vendor ? undefined : buildToolDefinitions(),
       openCodeReserve: this.servedOverV1(model),
+      resendsThinking: this.resendsThinking(model),
     });
+  }
+
+  /** Earlier replies' thinking goes back to `model` (else it takes no room in the context). */
+  private resendsThinking(model: ModelInfo | null): boolean {
+    return model ? (this.deps.registry.resendsThinking?.(model) ?? true) : true;
   }
 
   /** The model sits on a `/v1` endpoint teacode sizes replies for (not Ollama, not a cloud model). */
@@ -135,10 +141,15 @@ export class SessionCompactor {
     const policy = model ? autoCompactPolicy(model, undefined, { openCodeReserve: this.servedOverV1(model) }) : null;
     const plan =
       trigger === "manual" || force
-        ? planCompaction(entries, before?.contextWindow ?? 128_000, { threshold: 0, keepRecentTokens: 4_000 })
+        ? planCompaction(entries, before?.contextWindow ?? 128_000, {
+            threshold: 0,
+            keepRecentTokens: 4_000,
+            resendsThinking: this.resendsThinking(model),
+          })
         : planCompaction(entries, policy?.contextWindow ?? 128_000, {
             threshold: before.autoCompactAt ?? policy?.threshold,
             currentTokens: before.usedTokens,
+            resendsThinking: this.resendsThinking(model),
             // Keep a quarter of the threshold verbatim at most, so small windows still shrink.
             keepRecentTokens: Math.min(20_000, Math.floor((before.autoCompactAt ?? policy?.threshold ?? 80_000) / 4)),
           });

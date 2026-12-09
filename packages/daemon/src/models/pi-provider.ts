@@ -46,9 +46,39 @@ function toPiThinkingLevel(level: ReasoningLevel): ThinkingLevel | undefined {
   return level as ThinkingLevel;
 }
 
-function piUsage(m: MeasuredUsage | undefined): AssistantMessage["usage"] {
+/**
+ * Whether pi-ai sends an earlier reply's thinking back to `model`. teacode
+ * keeps thinking as plain text, with no signature or encrypted reasoning, and
+ * each API treats that differently (pi-ai 1.8, api/*.js `convertMessages`):
+ *  - Anthropic Messages and Bedrock: sent back as a text block (Bedrock:
+ *    unless `supportsReasoningReplay` is off);
+ *  - OpenAI Responses (and Azure, Codex): dropped, a reasoning item needs its
+ *    encrypted payload;
+ *  - chat completions (`/v1` servers, OpenRouter, DeepSeek…): dropped, as
+ *    there is no reasoning field to replay it in, unless the model is marked
+ *    `requiresThinkingAsText`;
+ *  - Google, Mistral, Ollama's /api/chat and the rest: sent as thinking.
+ */
+export function replaysThinking(model: Pick<Model<Api>, "api" | "compat">): boolean {
+  const compat = model.compat as { requiresThinkingAsText?: boolean; supportsReasoningReplay?: boolean } | undefined;
+  switch (model.api) {
+    case "openai-responses":
+    case "azure-openai-responses":
+    case "openai-codex-responses":
+      return false;
+    case "openai-completions":
+      return compat?.requiresThinkingAsText === true;
+    case "bedrock-converse-stream":
+      return compat?.supportsReasoningReplay !== false;
+    default:
+      return true;
+  }
+}
+
+function piUsage(m: MeasuredUsage | undefined, resendsThinking = true): AssistantMessage["usage"] {
   const input = m?.input ?? 0;
-  const output = m?.output ?? 0;
+  // The thinking a transport drops is not in the next prompt: pi-ai sizes the prompt from this.
+  const output = Math.max(0, (m?.output ?? 0) - (resendsThinking ? 0 : (m?.reasoning ?? 0)));
   const cacheRead = m?.cacheRead ?? 0;
   const cacheWrite = m?.cacheWrite ?? 0;
   return {
@@ -117,6 +147,7 @@ async function toPiMessages(messages: CanonicalMessage[], model: Model<Api>): Pr
   const out: Message[] = [];
   const now = Date.now();
   const supportsImage = !model.input || model.input.includes("image");
+  const resendsThinking = replaysThinking(model);
 
   for (const msg of messages) {
     if (msg.role === "user") {
@@ -127,7 +158,8 @@ async function toPiMessages(messages: CanonicalMessage[], model: Model<Api>): Pr
       });
     } else if (msg.role === "assistant") {
       const content: AssistantMessage["content"] = [];
-      if (msg.thinking) {
+      // Thinking the API would drop anyway is left out, so pi-ai's prompt estimate leaves it out too.
+      if (msg.thinking && resendsThinking) {
         content.push({ type: "thinking", thinking: msg.thinking });
       }
       if (msg.content) {
@@ -152,7 +184,7 @@ async function toPiMessages(messages: CanonicalMessage[], model: Model<Api>): Pr
         // What the server reported for this reply, when this model measured it: pi-ai sizes the
         // prompt from the last one (plus an estimate of what followed) instead of characters
         // and a fixed cost per image, which overcounted image-heavy chats past the window.
-        usage: piUsage(msg.usage?.model === `${model.provider}/${model.id}` ? msg.usage : undefined),
+        usage: piUsage(msg.usage?.model === `${model.provider}/${model.id}` ? msg.usage : undefined, resendsThinking),
         stopReason: msg.toolCalls && msg.toolCalls.length > 0 ? "toolUse" : "stop",
         timestamp: now,
       });
@@ -199,6 +231,12 @@ export class PiAiProviderAdapter implements ModelProviderAdapter {
 
   setReplySizing(predicate: (model: Model<Api>) => boolean): void {
     this.sizesReplies = predicate;
+  }
+
+  /** Whether `model`'s API gets earlier replies' thinking back (`replaysThinking`); true when the model is unknown. */
+  resendsThinking(model: Pick<ModelInfo, "provider" | "id">): boolean {
+    const piModel = this.models.getModel(model.provider, model.id);
+    return piModel ? replaysThinking(piModel) : true;
   }
 
   async detectAvailableModels(): Promise<ModelInfo[]> {
@@ -376,6 +414,7 @@ export class PiAiProviderAdapter implements ModelProviderAdapter {
         const outputTokens = usage.output ?? 0;
         const cacheReadTokens = usage.cacheRead ?? 0;
         const cacheWriteTokens = usage.cacheWrite ?? 0;
+        const reasoningTokens = (usage as { reasoning?: number }).reasoning ?? 0;
         const totalIn = inputTokens + cacheReadTokens;
         const costUsd = usage.cost?.total;
         yield {
@@ -386,6 +425,7 @@ export class PiAiProviderAdapter implements ModelProviderAdapter {
             cacheReadTokens,
             cacheWriteTokens,
             cacheHitRate: totalIn > 0 ? cacheReadTokens / totalIn : 0,
+            ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
           },
           ...(typeof costUsd === "number" && costUsd > 0 ? { costUsd } : {}),
           ...(timings ? { timings } : {}),

@@ -240,6 +240,27 @@ describe("requests to /v1 servers", () => {
     expect(big.bodies[1]!.max_tokens).toBe(129_761 - 110_000 - 1_150);
   });
 
+  test("a reply's reasoning isn't counted in the next prompt: the server never gets it back", async () => {
+    const { model, bodies, ask } = await connect(llamaServer(32_768));
+    // Session 0d69ea6e: a 10,460-token prompt, 19,168 output tokens of which ~16k reasoning.
+    const messages: CanonicalMessage[] = [
+      { role: "user", content: "add sqlite" },
+      {
+        role: "assistant",
+        content: "",
+        thinking: "r".repeat(60_000),
+        toolCalls: [{ id: "c1", name: "bash", arguments: { command: "x".repeat(3_465) } }],
+        usage: { model: `${model.provider}/${model.id}`, input: 10_460, output: 19_168, cacheRead: 0, cacheWrite: 0, reasoning: 16_000 },
+      },
+      { role: "toolResult", toolCallId: "c1", toolName: "bash", content: "x".repeat(35) },
+    ];
+    const chunks = await ask(messages);
+    expect(errorOf(chunks)).toBeUndefined();
+    expect(JSON.stringify(bodies[0]!.messages)).not.toContain("rrrr");
+    // 32,440 − (10,460 + 3,168) − ceil(1.15 × 10): the reasoning leaves the room it never took.
+    expect(bodies[0]!.max_tokens).toBe(32_440 - 13_628 - Math.ceil(1.15 * 10));
+  });
+
   test("a prompt near the limit: just above the floor it is sent, just below it is refused as too long", async () => {
     const { model, bodies, ask } = await connect(llamaServer(8_192));
     await ask(measuredChat(model, 6_900, 35));

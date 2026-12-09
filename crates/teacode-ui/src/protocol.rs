@@ -470,6 +470,9 @@ pub struct CacheStats {
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
     pub cache_hit_rate: f64,
+    /// Of `output_tokens`, the reasoning tokens, when the provider reported them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
 }
 
 /// The agent that wrote a section, as the daemon stored it. Sections from
