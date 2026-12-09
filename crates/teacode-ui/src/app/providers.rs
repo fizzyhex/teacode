@@ -948,6 +948,15 @@ impl TeaCodeApp {
                     )
                     .child(icon(Icon::ShieldCheck, 15.0, colors::ACCENT_AMBER())),
             )
+            // The reviewer's reason for asking (Auto review escalations).
+            .when_some(r.review_reason.clone().filter(|t| !t.trim().is_empty()), |d, why| {
+                d.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(colors::TEXT_SECONDARY())
+                        .child(format!("Reviewer: {why}")),
+                )
+            })
             .when_some(detail_text, |d, t| {
                 d.child(
                     div()
@@ -982,7 +991,18 @@ impl TeaCodeApp {
                         })),
                 )
             })
-            .child(div().flex().flex_wrap().items_center().gap(px(6.)).children(buttons))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .children(buttons)
+                    // Who escalated it, muted at the right (an Auto review escalation).
+                    .when_some(r.reviewer.clone(), |d, who| {
+                        d.child(div().flex_1()).child(div().text_size(px(10.5)).text_color(colors::TEXT_MUTED()).child(who))
+                    }),
+            )
             .into_any_element()
     }
 

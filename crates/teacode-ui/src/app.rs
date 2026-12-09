@@ -85,6 +85,7 @@ macro_rules! details_mut {
 }
 
 mod agent_commands;
+mod approvals;
 mod asks;
 mod browser_tabs;
 mod command_replies;
@@ -129,6 +130,7 @@ use commands::CommandPicker;
 use devices::{DevicesSheetSnapshot, DevicesUiState, PairingUiState};
 use git_switcher::GitPicker;
 use mcp::{McpSheetSnapshot, McpUiState};
+use approvals::{ApprovalsMenuAction, ApprovalsSnapshot, ApprovalsUiState};
 use providers::ProviderUiState;
 use remote::{RemoteFocus, RemoteSheetSnapshot, RemoteUiState};
 use run_on::{RunOnSnapshot, RunOnUiState};
@@ -742,6 +744,8 @@ enum MenuAction {
     SendWithoutFollowUp,
     /// Rename a session in place, in the sidebar row or on its tab.
     RenameSession(String, RenameSite),
+    /// A choice in the approvals sheet's menus.
+    Approvals(ApprovalsMenuAction),
 }
 
 #[derive(Clone)]
@@ -880,6 +884,7 @@ struct SessionLiveState {
 pub enum Sheet {
     Devices,
     Mcp,
+    Approvals,
 }
 
 /// Commands the desktop shell (`tray.rs`, `main.rs`) sends into the app.
@@ -896,6 +901,7 @@ impl TeaCodeApp {
         match command {
             AppCommand::OpenSheet(Sheet::Devices) => self.open_devices_sheet(cx),
             AppCommand::OpenSheet(Sheet::Mcp) => self.open_mcp_sheet(cx),
+            AppCommand::OpenSheet(Sheet::Approvals) => self.open_approvals_sheet(cx),
             AppCommand::OpenSession(id) => {
                 self.select_session(id, cx);
                 cx.notify();
@@ -921,6 +927,7 @@ pub struct TeaCodeApp {
     devices_ui: DevicesUiState,
     remote_ui: RemoteUiState,
     mcp_ui: McpUiState,
+    approvals_ui: ApprovalsUiState,
     context_ui: context_ring::ContextUiState,
     /// Which ended turns' tool calls are open (turn_tools.rs).
     turn_tools: turn_tools::TurnToolsUi,
@@ -1112,6 +1119,7 @@ pub struct TeaCodeApp {
     devices_track: PopoverTrack<DevicesSheetSnapshot>,
     remote_track: PopoverTrack<RemoteSheetSnapshot>,
     mcp_track: PopoverTrack<McpSheetSnapshot>,
+    approvals_track: PopoverTrack<ApprovalsSnapshot>,
     run_on_track: PopoverTrack<RunOnSnapshot>,
     lightbox_track: PopoverTrack<ImageLightbox>,
     /// The composer's leaf glow: lit while there's a draft or a reply is pending.
@@ -1313,6 +1321,13 @@ impl TeaCodeApp {
             endpoint_key_input,
         );
         let mut mcp_ui = McpUiState::new(mcp_name_input, mcp_cmd_input, mcp_args_input, mcp_url_input);
+        let protected_input = cx.new(|cx| TextInput::new("A PID or process name (e.g. vllm.exe)", false, cx).with_field_height());
+        cx.subscribe(&protected_input, |this, _input, ev, cx| match ev {
+            TextInputEvent::Submit(_) => this.add_protected_process(cx),
+            _ => {}
+        })
+        .detach();
+        let approvals_ui = ApprovalsUiState::new(protected_input);
         let mut daemon_identity = None;
         let mut initial_models = Vec::new();
         let mut initial_sessions = Vec::new();
@@ -1341,6 +1356,7 @@ impl TeaCodeApp {
             devices_ui,
             remote_ui: RemoteUiState::new(invite_label_input),
             mcp_ui,
+            approvals_ui,
             context_ui: Default::default(),
             turn_tools: Default::default(),
             run_on_ui: RunOnUiState::new(run_on_cwd_input),
@@ -1478,6 +1494,7 @@ impl TeaCodeApp {
             devices_track: PopoverTrack::default(),
             remote_track: PopoverTrack::default(),
             mcp_track: PopoverTrack::default(),
+            approvals_track: PopoverTrack::default(),
             run_on_track: PopoverTrack::default(),
             lightbox_track: PopoverTrack::default(),
             composer_glow: std::cell::Cell::new(Fade::new(Duration::from_millis(320), Duration::from_millis(900))),
@@ -1597,6 +1614,19 @@ impl TeaCodeApp {
             } else {
                 self.close_remote_sheet(cx);
             }
+            cx.stop_propagation();
+            return;
+        }
+
+        if self.approvals_ui.popover.is_some() && key == "escape" {
+            self.approvals_ui.popover = None;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+
+        if self.approvals_ui.open && key == "escape" {
+            self.close_approvals_sheet(cx);
             cx.stop_propagation();
             return;
         }
@@ -2121,6 +2151,11 @@ impl TeaCodeApp {
                     self.daemon_identity = res.identity;
                 }
                 self.approvals_enabled = res.approvals;
+                self.approvals_ui.default_mode = res.approval_mode.unwrap_or(if res.approvals {
+                    crate::protocol::ApprovalMode::Manual
+                } else {
+                    crate::protocol::ApprovalMode::Unrestricted
+                });
                 self.licensing_pref = res.licensing;
                 self.auth_error = None;
             }
@@ -2199,6 +2234,9 @@ impl TeaCodeApp {
             RpcInbox::Response { tag, result } if tag.starts_with("composer.") => {
                 self.handle_composer_response(&tag, result, cx);
             }
+            RpcInbox::Response { tag, result } if tag.starts_with("approvals.") => {
+                self.handle_approvals_response(&tag, result, cx);
+            }
             RpcInbox::Response { tag, result } if tag.starts_with("mcp.") => {
                 self.handle_mcp_response(&tag, result, cx);
             }
@@ -2229,11 +2267,6 @@ impl TeaCodeApp {
                     "macros.list" | "skills.setEnabled" => {
                         if let Ok(macros) = serde_json::from_value::<Vec<MacroInfo>>(val) {
                             self.apply_macros_update(macros, cx);
-                        }
-                    }
-                    "approvals.set" => {
-                        if let Some(enabled) = val.get("enabled").and_then(|v| v.as_bool()) {
-                            self.approvals_enabled = enabled;
                         }
                     }
                     "licensing.set" => {
@@ -3030,8 +3063,8 @@ impl TeaCodeApp {
             DaemonEvent::RemoteUpdated { status } => {
                 self.apply_remote_status(status);
             }
-            DaemonEvent::ApprovalsUpdated { enabled, .. } => {
-                self.approvals_enabled = enabled;
+            DaemonEvent::ApprovalsUpdated { enabled, mode, session } => {
+                self.apply_approvals_updated(enabled, mode, session, cx);
             }
             DaemonEvent::LicensingUpdated { licensing } => {
                 self.licensing_pref = licensing;
@@ -3888,12 +3921,6 @@ impl TeaCodeApp {
             "skills.setEnabled",
             serde_json::Value::Object(params),
         );
-        cx.notify();
-    }
-
-    pub(super) fn set_approvals_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.approvals_enabled = enabled;
-        self.client.call("approvals.set", "approvals.set", json!({ "enabled": enabled }));
         cx.notify();
     }
 
@@ -4846,6 +4873,7 @@ impl TeaCodeApp {
                 self.message_retract(session_id, subagent_id, message_id);
             }
             MenuAction::SendWithoutFollowUp => self.send_draft(true, cx),
+            MenuAction::Approvals(a) => self.run_approvals_menu_action(a, cx),
         }
         cx.notify();
     }
@@ -9193,6 +9221,10 @@ impl TeaCodeApp {
         let is_skill = Self::is_skill_tool(t);
         let kind_icon = if is_skill { Icon::BookOpen } else { Self::tool_icon(&t.tool) };
         let status_badge = tool_status_badge(t);
+        // Auto review / Manual approvals: a denial is marked; an approval says so on hover.
+        let denied = t.review.as_ref().filter(|r| r.denied()).cloned();
+        let denied_open = denied.is_some() && self.denied_row_open(session_id, &t.id);
+        let review_line = t.review.as_ref().map(|r| r.summary());
         // Streamed output while this client watched; otherwise what the daemon kept (reloads).
         let live_full = self
             .live_sessions
@@ -9262,17 +9294,31 @@ impl TeaCodeApp {
             .flex_col()
             .gap(px(6.0))
             .tooltip(tooltip(
-                if t.tool == "delegate" {
-                    "Open subagent tab"
-                } else {
-                    "Open tool output in terminal tab"
+                {
+                    let action = if denied.is_some() {
+                        if denied_open { "Hide why" } else { "Show why" }
+                    } else if t.tool == "delegate" {
+                        "Open subagent tab"
+                    } else {
+                        "Open tool output in terminal tab"
+                    };
+                    match &review_line {
+                        Some(line) => format!("{line}\n{action}"),
+                        None => action.to_string(),
+                    }
                 },
                 None,
             ))
             .on_click({
                 let is_delegate = t.tool == "delegate";
+                let is_denied = denied.is_some();
+                let denied_id = t.id.clone();
                 let sub_id_opt = t.path.clone();
                 cx.listener(move |this, _ev, _w, cx| {
+                    if is_denied {
+                        this.toggle_denied_row(&denied_id, cx);
+                        return;
+                    }
                     if is_delegate {
                         if let Some(sub_id) = &sub_id_opt {
                             this.closed_subagent_tabs.remove(&(s_id.clone(), sub_id.clone()));
@@ -9316,6 +9362,7 @@ impl TeaCodeApp {
                     .gap(px(8.0))
                     // One fixed glyph slot, so titles line up whatever the status.
                     .child(div().flex_shrink_0().size(px(scale::ICON)).flex().items_center().justify_center().child(match t.status {
+                        _ if denied.is_some() => icon(Icon::ShieldFill, scale::ICON, colors::ACCENT_RED()).into_any_element(),
                         ToolRunStatus::Running if is_skill => flipbook_book_icon(
                             SharedString::from(format!("tc-book-{}", t.id)),
                             scale::ICON,
@@ -9341,7 +9388,8 @@ impl TeaCodeApp {
                             .truncate()
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(colors::TEXT_PRIMARY())
+                            .text_color(if denied.is_some() { colors::TEXT_SECONDARY() } else { colors::TEXT_PRIMARY() })
+                            .when(denied.is_some(), |d| d.line_through())
                             .child(display_title),
                     )
                     .when_some(diff_counts, |d, (added, removed)| {
@@ -9354,8 +9402,14 @@ impl TeaCodeApp {
                                 .child(pill(format!("-{removed}"), colors::ACCENT_RED())),
                         )
                     })
-                    .when_some(status_badge.filter(|_| diff_counts.is_none()), |d, label| d.child(pill(label, accent))),
+                    .when(denied.is_some(), |d| {
+                        d.child(div().flex_shrink_0().text_size(px(11.0)).text_color(colors::ACCENT_RED()).child("denied"))
+                    })
+                    .when_some(status_badge.filter(|_| diff_counts.is_none() && denied.is_none()), |d, label| d.child(pill(label, accent))),
             )
+            .when_some(denied.clone().filter(|_| denied_open), |d, review| {
+                d.child(self.render_denied_detail(session_id, &t.id, &review, cx))
+            })
             .when_some(show_cmd, |d, cmd| {
                 let shell = t.path.is_none() && matches!(t.tool.as_str(), "bash" | "shell");
                 d.child(if shell {
@@ -11462,6 +11516,7 @@ impl TeaCodeApp {
                                     })
                             })
                             .children(self.render_git_chip(cx))
+                            .children(self.render_approval_chip(cx))
                             .when(!answering_mention, |d| {
                                 d.children(default_model.map(|name| {
                                     div()
@@ -14032,6 +14087,7 @@ impl Render for TeaCodeApp {
                 },
             )
         }));
+        self.approvals_track.sync(self.approvals_ui.open.then(|| (self.approvals_ui.opened_at, self.approvals_snapshot())));
         self.run_on_track.sync(self.run_on_ui.open.then(|| {
             (
                 self.run_on_ui.opened_at,
@@ -14105,6 +14161,9 @@ impl Render for TeaCodeApp {
         let remote_sheet = self.render_remote_sheet(cx);
         let closing_mcp = self.render_closing_mcp_sheet(cx);
         let mcp_sheet = self.render_mcp_sheet(cx);
+        let closing_approvals = self.render_closing_approvals_sheet(cx);
+        let approvals_sheet = self.render_approvals_sheet(cx);
+        let approvals_popover = self.render_approvals_popover(cx);
         let closing_run_on = self.render_closing_run_on_picker(cx);
         let run_on_picker = self.render_run_on_picker(cx);
         let sidebar_w = if self.sidebar_collapsed { 0.0 } else { SIDEBAR_W };
@@ -14257,6 +14316,9 @@ impl Render for TeaCodeApp {
             .children(remote_sheet)
             .children(closing_mcp)
             .children(mcp_sheet)
+            .children(closing_approvals)
+            .children(approvals_sheet)
+            .children(approvals_popover)
             .children(closing_run_on)
             .children(run_on_picker)
             .children(self.file_drop.map(teabag_overlay))
@@ -15769,6 +15831,7 @@ mod tests {
             output: None,
             started_at: "2026-01-01T00:00:00Z".into(),
             finished_at: None,
+            review: None,
         };
         let resolved = resolve_tool_image_path(&tool_explicit, Some("/repo")).unwrap();
         assert_eq!(resolved, PathBuf::from("/repo").join("assets/diagram.png"));

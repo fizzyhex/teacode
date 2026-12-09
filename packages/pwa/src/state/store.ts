@@ -86,6 +86,7 @@ import {
 import { applyDaemonEvent, turnKey, type StreamingThinking } from "./reducer.ts";
 import { applyContextEvent, compactionInProgress, contextUsage, loadContextUsage } from "./context.ts";
 import { applyComposerEvent, loadAgentCommands } from "./composer.ts";
+import { applyApprovalsEvent, approvalsSheetOpen } from "./approvals.ts";
 
 // ---------------------------------------------------------------------------
 // Core signals
@@ -396,6 +397,9 @@ export const rpc = new DaemonRpcClient({
       principal.value = hello.principal;
       hostName.value = hello.host;
       if (hello.identity) daemonIdentity.value = hello.identity;
+      if (hello.approvalMode) {
+        daemonSettings.value = { ...daemonSettings.value, approvals: hello.approvalMode !== "unrestricted", approvalMode: hello.approvalMode };
+      }
       authError.value = null;
       revokedReason.value = null;
       hostUnreachable.value = false;
@@ -518,6 +522,7 @@ function handleDaemonEvent(event: DaemonEvent): void {
   }
   // Slash catalogs and prompt suggestions (state/composer.ts).
   if (applyComposerEvent(event)) return;
+  if (applyApprovalsEvent(event)) return;
   if (event.type === "access.revoked") {
     const msg =
       event.reason === "device_revoked"
@@ -1088,6 +1093,7 @@ export function openDevicesSheet(focusDevice: string | null = null): void {
   if (!isOwner.value) return;
   devicesFocus.value = focusDevice;
   mcpSheetOpen.value = false;
+  approvalsSheetOpen.value = false;
   runOnSheetOpen.value = false;
   devicesSheetOpen.value = true;
   if (!isDemoMesh()) {
@@ -1101,6 +1107,7 @@ export function openMcpSheet(): void {
   if (!isOwner.value) return;
   devicesSheetOpen.value = false;
   runOnSheetOpen.value = false;
+  approvalsSheetOpen.value = false;
   mcpSheetOpen.value = true;
   if (!isDemoMesh()) {
     void loadMcpServers(false);

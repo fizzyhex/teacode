@@ -89,6 +89,10 @@ pub(super) fn folds_away(t: &ToolRunInfo) -> bool {
     if matches!(t.tool.as_str(), "handover" | "delegate") {
         return false;
     }
+    // A denied action stays in view as one row (Allow once is on it).
+    if t.review.as_ref().is_some_and(|r| r.denied()) {
+        return false;
+    }
     if matches!(t.tool.as_str(), "bash" | "shell") && is_switch_command(t.command.as_deref()) {
         return false;
     }
@@ -381,6 +385,17 @@ mod tests {
         let plan = plan_turn_tools(&tl, |_| false, |_| false, |t| t.id == "b");
         assert_eq!(hidden(&plan), ["a", "c"]);
         assert_eq!(plan.turns["t1"].count, 2);
+    }
+
+    #[test]
+    fn a_denied_action_stays_as_one_row() {
+        let denied = serde_json::json!({ "review": { "by": "teacode", "decision": "deny", "reason": "kills the daemon" } });
+        let allowed = serde_json::json!({ "review": { "by": "teacode", "decision": "allow", "fastPath": "read-only" } });
+        let TimelineItem::Tool(d) = tool("d", "bash", "01", denied) else { unreachable!() };
+        let TimelineItem::Tool(a) = tool("a", "bash", "02", allowed) else { unreachable!() };
+        assert!(!folds_away(&d));
+        assert!(folds_away(&a));
+        assert_eq!(a.review.unwrap().summary(), "Approved by teacode reviewer · read-only");
     }
 
     #[test]

@@ -173,7 +173,7 @@ describe("slash commands", () => {
 
   test("the PWA's own list matches the desktop's (commands.rs), /clear last", () => {
     const names = filterSlashCommands("", true, true).map((c) => c.name);
-    expect(names).toEqual(["devices", "mcp", "schedule", "compact", "clear"]);
+    expect(names).toEqual(["devices", "mcp", "approvals", "schedule", "compact", "clear"]);
     const clear = SLASH_COMMANDS.find((c) => c.name === "clear")!;
     expect(clear).toMatchObject({
       hint: "[keep]",
@@ -213,7 +213,7 @@ describe("slash command card, click inserts, Enter runs", () => {
 
   test("only commands that act on the session wait for Enter", () => {
     expect(SLASH_COMMANDS.filter((c) => c.runsOnSend).map((c) => c.name)).toEqual(["compact", "clear"]);
-    expect(SLASH_COMMANDS.filter((c) => !c.runsOnSend).map((c) => c.name)).toEqual(["devices", "mcp", "schedule"]);
+    expect(SLASH_COMMANDS.filter((c) => !c.runsOnSend).map((c) => c.name)).toEqual(["devices", "mcp", "approvals", "schedule"]);
   });
 
   test("every command has its card text, and a hint goes with the argument it takes", () => {

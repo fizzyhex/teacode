@@ -115,8 +115,8 @@ export function insertToken(
 // Slash commands (mirrors crates/teacode-ui/src/app/commands.rs)
 // ---------------------------------------------------------------------------
 
-export type SlashCommandAction = "devices" | "mcp" | "schedule" | "compact" | "clear";
-export type SlashCommandIcon = "laptop" | "stack" | "clock" | "arrows-in-simple" | "eraser";
+export type SlashCommandAction = "devices" | "mcp" | "approvals" | "schedule" | "compact" | "clear";
+export type SlashCommandIcon = "laptop" | "stack" | "shield-check" | "clock" | "arrows-in-simple" | "eraser";
 
 export interface SlashCommand {
   name: string;
@@ -144,7 +144,7 @@ export interface SlashCommand {
 /**
  * Client-side slash commands available in the PWA composer.
  * Mirrors `SLASH_COMMANDS` in `crates/teacode-ui/src/app/commands.rs`
- * (minus `/ts-serve`, `/ts-share` and `/approvals`, which the desktop owns).
+ * (minus `/ts-serve` and `/ts-share`, which the desktop owns).
  */
 export const SLASH_COMMANDS: readonly SlashCommand[] = [
   {
@@ -162,6 +162,15 @@ export const SLASH_COMMANDS: readonly SlashCommand[] = [
     ownerOnly: true,
     runsOnSend: false,
     action: "mcp",
+  },
+  {
+    name: "approvals",
+    description: "Choose how agents' actions are approved",
+    detail: "Unrestricted, Auto review or Manual approvals, for this session or as the default, and who reviews.",
+    icon: "shield-check",
+    ownerOnly: true,
+    runsOnSend: false,
+    action: "approvals",
   },
   {
     name: "schedule",

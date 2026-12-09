@@ -33,9 +33,9 @@ impl ApprovalMode {
     /// One line under the label in the picker.
     pub fn blurb(self) -> &'static str {
         match self {
-            ApprovalMode::Unrestricted => "Agents act without asking.",
-            ApprovalMode::Auto => "A reviewer approves safe actions and asks you about the rest.",
-            ApprovalMode::Manual => "You approve each action.",
+            ApprovalMode::Unrestricted => "No checks. teacode's default.",
+            ApprovalMode::Auto => "A reviewer allows safe actions, asks you about the rest.",
+            ApprovalMode::Manual => "Every action waits for you.",
         }
     }
 
@@ -149,21 +149,34 @@ impl ToolReview {
         self.decision == "deny"
     }
 
-    /// "Approved by Strata reviewer · 210 ms" (or "· cached", "· read-only").
-    pub fn summary(&self) -> String {
-        let who = match self.by.as_str() {
+    /// "Strata reviewer", "Claude Code's classifier"... (reviewerLabel in the daemon's permissions.ts).
+    pub fn reviewer_label(&self) -> String {
+        match self.by.as_str() {
             "teacode" => self.model.as_ref().map(|m| format!("{m} reviewer")).unwrap_or_else(|| "teacode reviewer".into()),
-            "user" => "you".into(),
+            "user" => "You".into(),
             "claude-code" => "Claude Code's classifier".into(),
             "codex" => "Codex auto-review".into(),
-            other => other.to_string(),
-        };
+            other => self.model.clone().unwrap_or_else(|| other.to_string()),
+        }
+    }
+
+    /// "Strata reviewer · 210 ms" (or "· cached", "· read-only").
+    pub fn detail(&self) -> String {
+        format!("{}{}", self.reviewer_label(), self.tail())
+    }
+
+    /// "Approved by Strata reviewer · 210 ms" (or "· cached", "· read-only").
+    pub fn summary(&self) -> String {
         let verb = match self.decision.as_str() {
             "deny" => "Denied by",
-            "ask" => "Escalated by",
+            "ask" => "Asked you via",
             _ => "Approved by",
         };
-        let tail = if let Some(fp) = &self.fast_path {
+        format!("{verb} {}", self.detail())
+    }
+
+    fn tail(&self) -> String {
+        if let Some(fp) = &self.fast_path {
             format!(" · {fp}")
         } else if self.cached {
             " · cached".to_string()
@@ -171,8 +184,7 @@ impl ToolReview {
             format!(" · {} ms", ms.round() as i64)
         } else {
             String::new()
-        };
-        format!("{verb} {who}{tail}")
+        }
     }
 }
 

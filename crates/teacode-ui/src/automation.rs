@@ -28,7 +28,7 @@
 //!   minimize / restore        (teacode's own window, e.g. to test notifications)
 //!   hide                      (teacode's own window, hidden as if closed to the tray)
 //!   toast <arguments> [text]  (a notification click, as Windows sends it; text fills the reply box)
-//!   sheet devices|mcp         (opens that sheet)
+//!   sheet devices|mcp|approvals (opens that sheet)
 //!   browser <url> [ephemeral] (opens and focuses a browser tab, as the tab menu does)
 //!   quit
 
@@ -239,6 +239,7 @@ async fn run(window: AnyWindowHandle, script: String, cx: &mut AsyncApp) {
                 let sheet = match rest.trim() {
                     "devices" => Some(crate::app::Sheet::Devices),
                     "mcp" => Some(crate::app::Sheet::Mcp),
+                    "approvals" => Some(crate::app::Sheet::Approvals),
                     _ => None,
                 };
                 match sheet {

@@ -8194,3 +8194,256 @@ button.tc-chip:active {
   -webkit-user-select: none;
   user-select: none;
 }
+
+/* ---------------------------------------------------------------------------
+   Approvals: the composer's mode chip, the /approvals sheet, review marks.
+   --------------------------------------------------------------------------- */
+
+/* The composer's mode button: icon only, an icon-btn like +, tinted by mode. */
+.approval-chip-unrestricted {
+  color: var(--text-secondary);
+}
+
+.approval-chip-auto {
+  color: var(--accent-leaf);
+}
+
+.approval-chip-manual {
+  color: var(--accent-amber);
+}
+
+/* The sheet: this session's three modes, then the settings. */
+.approvals-modes {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+}
+
+.approvals-mode {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: var(--hit);
+  padding: 9px 12px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  font: inherit;
+}
+
+@media (hover: hover) {
+  .approvals-mode:hover {
+    background: var(--bg-hover);
+  }
+}
+
+.approvals-mode-on {
+  background: var(--bg-active);
+}
+
+.approvals-mode-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.approvals-mode-label {
+  font-size: 14px;
+}
+
+.approvals-mode-blurb {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.approvals-mode-check {
+  color: var(--accent-leaf);
+  flex-shrink: 0;
+}
+
+.approvals-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 4px 12px 0;
+}
+
+.approvals-foot-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
+}
+
+.approvals-foot-key {
+  color: var(--text-muted);
+  min-width: 0;
+}
+
+.approvals-foot-value {
+  color: var(--text-secondary);
+}
+
+.approvals-note {
+  font-size: 12px;
+  color: var(--accent-amber);
+}
+
+.approvals-link {
+  flex-shrink: 0;
+  border: 0;
+  background: none;
+  padding: 4px 0;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12.5px;
+}
+
+@media (hover: hover) {
+  .approvals-link:hover {
+    color: var(--accent-leaf);
+  }
+}
+
+.approvals-settings {
+  gap: 0;
+  padding: 0 12px;
+}
+
+.approvals-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.approvals-row:last-child {
+  border-bottom: 0;
+}
+
+.approvals-row-agent {
+  padding-left: 12px;
+}
+
+.approvals-row-stack {
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.approvals-row-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.approvals-row-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.approvals-select {
+  flex-shrink: 0;
+  width: auto;
+  max-width: 11.5rem;
+  height: var(--h-xs);
+  padding: 0 8px;
+  font-size: 12.5px;
+}
+
+.approvals-protected {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.approvals-protected-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: var(--h-xs);
+  padding: 0 4px 0 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.approvals-add {
+  display: flex;
+  gap: 8px;
+}
+
+/* An escalation: the reviewer's reason and, muted, who escalated it. */
+.approval-reason {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.approval-reason-key {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.approval-reviewer {
+  margin-left: auto;
+  align-self: center;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* A reviewer's denial in the transcript: red shield, struck command, "denied". */
+.tool-status-denied {
+  color: var(--accent-red);
+}
+
+.tool-title-denied {
+  color: var(--text-muted);
+  text-decoration: line-through;
+  text-decoration-color: rgba(248, 113, 113, 0.6);
+}
+
+.tool-state-denied {
+  color: var(--accent-red);
+}
+
+.tool-review-denied {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-left: 2px solid var(--accent-red);
+  border-radius: 0 var(--radius-xs) var(--radius-xs) 0;
+  background: var(--bg-elevated);
+}
+
+.tool-review-reason {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.tool-review-key {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.tool-review-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.tool-review-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}

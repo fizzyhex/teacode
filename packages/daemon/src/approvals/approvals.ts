@@ -272,6 +272,9 @@ export class Approvals implements ApprovalPolicy {
     const agents: ApprovalAgentInfo[] = [{ id: TEACODE_AGENT_ID, label: "teacode (built-in loop)" }];
     for (const p of this.deps.registry.providers?.list?.() ?? []) {
       if (p.protocol === "agy-acp") continue;
+      // Only agents on this computer (or ones already given a setting): the catalog lists every CLI teacode knows.
+      const configured = this.config.agentModes[p.id] || this.config.agentReviewers[p.id];
+      if ((p.status === "not_installed" || p.status === "unsupported" || p.status === "checking") && !configured) continue;
       agents.push({ id: p.id, label: p.displayName, ...(OWN_REVIEWERS[p.id] ? { ownReviewer: OWN_REVIEWERS[p.id] } : {}) });
     }
     return {

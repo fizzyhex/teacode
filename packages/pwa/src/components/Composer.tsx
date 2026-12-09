@@ -93,6 +93,8 @@ import {
 import { CommandCard } from "./CommandCard.tsx";
 import { ComposerMirror } from "./ComposerMirror.tsx";
 import { FolderChip } from "./FolderChip.tsx";
+import { ApprovalModeChip } from "./ApprovalModeChip.tsx";
+import { openApprovalsSheet } from "../state/approvals.ts";
 import { Icon } from "./Icon.tsx";
 import { ModelSheet } from "./ModelSheet.tsx";
 import { ProviderLogo } from "./ProviderLogo.tsx";
@@ -623,6 +625,7 @@ export function Composer() {
     else if (action === "schedule") setScheduleOpen(true);
     else if (action === "devices") openDevicesSheet();
     else if (action === "mcp") openMcpSheet();
+    else if (action === "approvals") openApprovalsSheet();
   };
 
   const choose = (row: PickerRow, keepOpen = false) => {
@@ -1526,6 +1529,8 @@ export function Composer() {
               <Icon name="caret-down" class="icon-xs" />
             </button>
           )}
+
+          <ApprovalModeChip />
 
           {isOwner.value && activeSession.value && (
             <FolderChip session={activeSession.value} onUnset={() => void unsetSessionFolder(activeSession.value!.id)} />
