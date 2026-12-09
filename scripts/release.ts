@@ -12,6 +12,15 @@
  *
  * Output: <out> (default dist/release). Set CARGO_TARGET_DIR to keep the Rust build off a full disk.
  * `--no-build` packs what was built last; `--ui` packs that teacode-ui.exe instead of building it.
+ *
+ * `--stage <s>[,<s>…]` runs part of it, so a code signer can step in between (release.yml):
+ *
+ *   binaries    build, and put teacode-ui.exe + teacode-daemon.exe in <out>/stage/bin/
+ *               (sign those in place)
+ *   package     the setup, zip and install.ps1 from <out>/stage/bin/ (then sign the setup)
+ *   checksums   SHA256SUMS.txt over what's in <out> now, so it matches the signed files
+ *
+ * The default, `all`, runs the three in order.
  */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -125,74 +134,146 @@ function flag(args: string[], name: string): string | undefined {
   return i >= 0 ? args[i + 1] : undefined;
 }
 
+/**
+ * Where a PE image records its Authenticode signature: the security directory entry's
+ * offset and the (offset, size) it holds. null when `buf` isn't a PE image.
+ */
+export function securityDir(buf: Buffer): { entry: number; at: number; size: number } | null {
+  if (buf.length < 0x40 || buf.toString("latin1", 0, 2) !== "MZ") return null;
+  const pe = buf.readUInt32LE(0x3c);
+  if (pe + 24 + 2 > buf.length || buf.toString("latin1", pe, pe + 4) !== "PE\0\0") return null;
+  const optional = pe + 24;
+  const magic = buf.readUInt16LE(optional);
+  const dirs = magic === 0x10b ? optional + 96 : magic === 0x20b ? optional + 112 : -1;
+  if (dirs < 0 || dirs + 40 > buf.length) return null;
+  const entry = dirs + 4 * 8;
+  return { entry, at: buf.readUInt32LE(entry), size: buf.readUInt32LE(entry + 4) };
+}
+
+/**
+ * `exe` without its Authenticode signature (the same bytes up to the signature, with the
+ * header's entry cleared), or `exe` itself when it isn't signed. The setup starts with
+ * teacode-ui.exe and gets signed whole, and a signer needs the file's only signature at
+ * its end, so a signed teacode-ui.exe goes in stripped.
+ */
+export function unsignedCopy(exe: string, to: string): string {
+  const buf = readFileSync(exe);
+  const sec = securityDir(buf);
+  if (!sec || sec.at === 0 || sec.size === 0) return exe;
+  if (sec.at + sec.size !== buf.length) throw new Error(`${exe}: its signature isn't at the end of the file`);
+  const out = Buffer.from(buf.subarray(0, sec.at));
+  out.fill(0, sec.entry, sec.entry + 8);
+  writeFileSync(to, out);
+  return to;
+}
+
+export const STAGES = ["binaries", "package", "checksums"] as const;
+export type Stage = (typeof STAGES)[number];
+
+/** The files a signer signs between `binaries` and `package` (ours only, no third-party code). */
+export const SIGNED_BINARIES = ["teacode-ui.exe", "teacode-daemon.exe"] as const;
+
 export async function release(args: string[]): Promise<void> {
   if (process.platform !== "win32") throw new Error("bun run release builds the Windows release; run it on Windows.");
+  const stageArg = flag(args, "--stage") ?? "all";
+  const stages: readonly Stage[] = stageArg === "all" ? STAGES : stageArg.split(",").map((s) => {
+    if (!(STAGES as readonly string[]).includes(s)) throw new Error(`--stage ${s}? Use all, ${STAGES.join(", ")}.`);
+    return s as Stage;
+  });
   const version = releaseVersion();
-  const commit = gitCommit();
   const out = path.resolve(flag(args, "--out") ?? path.join(REPO_ROOT, "dist", "release"));
   const stage = path.join(out, "stage");
+  const binDir = path.join(stage, "bin");
+  const daemonDir = path.join(stage, "daemon");
+  const pwa = path.join(daemonDir, "pwa");
   const names = assetNames(version);
-  const build = !args.includes("--no-build");
   const log = (l: string) => console.log(`[release] ${l}`);
   mkdirSync(out, { recursive: true });
 
-  // 1. build
-  const daemonDir = path.join(stage, "daemon");
-  if (build) {
-    log(`building the daemon and PWA ${version} (${commit})`);
-    await buildDaemonBinary({ target: "bun-windows-x64", outDir: daemonDir, pwa: true, commit, log });
-  }
-  let ui = flag(args, "--ui");
-  if (!ui) {
+  // 1. binaries: build, and gather what a signer signs into stage/bin/
+  if (stages.includes("binaries")) {
+    const build = !args.includes("--no-build");
+    const commit = gitCommit();
     if (build) {
-      log("building teacode-ui (release)");
-      const [cmd, ...rest] = uiBuildArgv();
-      const res = spawnSync(cmd!, rest, { cwd: REPO_ROOT, stdio: "inherit", env: { ...process.env, TEACODE_BUILD_COMMIT: commit } });
-      if (res.status !== 0) throw new Error(`cargo build failed (exit ${res.status ?? 1})`);
+      log(`building the daemon and PWA ${version} (${commit})`);
+      await buildDaemonBinary({ target: "bun-windows-x64", outDir: daemonDir, pwa: true, commit, log });
     }
-    ui = uiBuildOutput();
+    let ui = flag(args, "--ui");
+    if (!ui) {
+      if (build) {
+        log("building teacode-ui (release)");
+        const [cmd, ...rest] = uiBuildArgv();
+        const res = spawnSync(cmd!, rest, { cwd: REPO_ROOT, stdio: "inherit", env: { ...process.env, TEACODE_BUILD_COMMIT: commit } });
+        if (res.status !== 0) throw new Error(`cargo build failed (exit ${res.status ?? 1})`);
+      }
+      ui = uiBuildOutput();
+    }
+    const daemon = path.join(daemonDir, "teacode-daemon.exe");
+    for (const need of [ui, daemon, path.join(pwa, "index.html")]) {
+      if (!existsSync(need)) throw new Error(`Missing ${need}; run without --no-build.`);
+    }
+    rmSync(binDir, { recursive: true, force: true });
+    mkdirSync(binDir, { recursive: true });
+    cpSync(ui, path.join(binDir, "teacode-ui.exe"));
+    cpSync(daemon, path.join(binDir, "teacode-daemon.exe"));
+    log(`binaries: ${binDir}`);
   }
-  const daemon = path.join(daemonDir, "teacode-daemon.exe");
-  const pwa = path.join(daemonDir, "pwa");
-  for (const need of [ui, daemon, path.join(pwa, "index.html")]) {
-    if (!existsSync(need)) throw new Error(`Missing ${need}; run without --no-build.`);
+
+  // 2. package: the setup, the portable zip and install.ps1, from stage/bin/ (signed or not)
+  if (stages.includes("package")) {
+    const ui = path.join(binDir, "teacode-ui.exe");
+    const daemon = path.join(binDir, "teacode-daemon.exe");
+    for (const need of [ui, daemon, path.join(pwa, "index.html")]) {
+      if (!existsSync(need)) throw new Error(`Missing ${need}; run --stage binaries first.`);
+    }
+    const docs: Array<[string, string]> = [
+      ["LICENSE.txt", path.join(REPO_ROOT, "LICENSE")],
+      ["THIRD_PARTY_NOTICES.md", path.join(REPO_ROOT, "THIRD_PARTY_NOTICES.md")],
+    ];
+    const entries: Array<[string, string]> = [
+      ["teacode-daemon.exe", daemon],
+      ...listFiles(pwa).map((rel): [string, string] => [`pwa/${rel}`, path.join(pwa, ...rel.split("/"))]),
+      ...docs,
+    ];
+    const stub = unsignedCopy(ui, path.join(stage, "setup-stub.exe"));
+    if (stub !== ui) log("teacode-ui.exe is signed: the setup starts with a copy without its signature");
+    log(`packing ${names.setup} (${entries.length} files)`);
+    const setupPath = path.join(out, names.setup);
+    const setupSize = await packSetup(stub, entries, setupPath);
+    log(`${names.setup}: ${(setupSize / 1e6).toFixed(1)} MB`);
+
+    const portable = path.join(stage, "portable", "teacode");
+    rmSync(path.dirname(portable), { recursive: true, force: true });
+    mkdirSync(path.join(portable, "bin"), { recursive: true });
+    cpSync(ui, path.join(portable, "teacode-ui.exe"));
+    cpSync(daemon, path.join(portable, "teacode-daemon.exe"));
+    cpSync(pwa, path.join(portable, "pwa"), { recursive: true });
+    for (const [name, file] of docs) cpSync(file, path.join(portable, name));
+    writeFileSync(path.join(portable, "bin", "tc.cmd"), TC_CMD);
+    writeFileSync(path.join(portable, "bin", "teacode.cmd"), TEACODE_CMD);
+    const zipPath = path.join(out, names.zip);
+    rmSync(zipPath, { force: true });
+    // Windows' own bsdtar writes a zip when the name ends in .zip (-a); Git's GNU tar earlier
+    // on PATH can't (it reads "C:" as a host).
+    const bsdtar = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe");
+    const tar = spawnSync(bsdtar, ["-a", "-c", "-f", zipPath, "-C", path.dirname(portable), "teacode"], { stdio: "inherit" });
+    if (tar.status !== 0) throw new Error(`tar couldn't write ${names.zip} (exit ${tar.status ?? 1})`);
+    log(`${names.zip}: ${(statSync(zipPath).size / 1e6).toFixed(1)} MB`);
+    cpSync(path.join(REPO_ROOT, "scripts", "install.ps1"), path.join(out, names.script));
   }
 
-  // 2. the installer
-  const entries: Array<[string, string]> = [
-    ["teacode-daemon.exe", daemon],
-    ...listFiles(pwa).map((rel): [string, string] => [`pwa/${rel}`, path.join(pwa, ...rel.split("/"))]),
-  ];
-  log(`packing ${names.setup} (${entries.length} files)`);
-  const setupPath = path.join(out, names.setup);
-  const setupSize = await packSetup(ui, entries, setupPath);
-  log(`${names.setup}: ${(setupSize / 1e6).toFixed(1)} MB`);
-
-  // 3. the portable zip
-  const portable = path.join(stage, "portable", "teacode");
-  rmSync(path.dirname(portable), { recursive: true, force: true });
-  mkdirSync(path.join(portable, "bin"), { recursive: true });
-  cpSync(ui, path.join(portable, "teacode-ui.exe"));
-  cpSync(daemon, path.join(portable, "teacode-daemon.exe"));
-  cpSync(pwa, path.join(portable, "pwa"), { recursive: true });
-  writeFileSync(path.join(portable, "bin", "tc.cmd"), TC_CMD);
-  writeFileSync(path.join(portable, "bin", "teacode.cmd"), TEACODE_CMD);
-  const zipPath = path.join(out, names.zip);
-  rmSync(zipPath, { force: true });
-  // Windows' own bsdtar writes a zip when the name ends in .zip (-a); Git's GNU tar earlier
-  // on PATH can't (it reads "C:" as a host).
-  const bsdtar = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe");
-  const tar = spawnSync(bsdtar, ["-a", "-c", "-f", zipPath, "-C", path.dirname(portable), "teacode"], { stdio: "inherit" });
-  if (tar.status !== 0) throw new Error(`tar couldn't write ${names.zip} (exit ${tar.status ?? 1})`);
-  log(`${names.zip}: ${(statSync(zipPath).size / 1e6).toFixed(1)} MB`);
-
-  // 4. the one-liner and the checksums
-  cpSync(path.join(REPO_ROOT, "scripts", "install.ps1"), path.join(out, names.script));
-  const sums: string[] = [];
-  for (const name of [names.setup, names.zip, names.script]) sums.push(`${await sha256(path.join(out, name))}  ${name}`);
-  writeFileSync(path.join(out, names.sums), `${sums.join("\n")}\n`);
-  log(`done: ${out}`);
-  for (const line of sums) log(`  ${line}`);
+  // 3. checksums: last, so they cover the files as published (after any signing)
+  if (stages.includes("checksums")) {
+    const sums: string[] = [];
+    for (const name of [names.setup, names.zip, names.script]) {
+      const file = path.join(out, name);
+      if (!existsSync(file)) throw new Error(`Missing ${file}; run --stage package first.`);
+      sums.push(`${await sha256(file)}  ${name}`);
+    }
+    writeFileSync(path.join(out, names.sums), `${sums.join("\n")}\n`);
+    for (const line of sums) log(`  ${line}`);
+  }
+  log(`done (${stages.join(", ")}): ${out}`);
 }
 
 if (import.meta.main) {
