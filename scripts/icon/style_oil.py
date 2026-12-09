@@ -1,7 +1,15 @@
-"""Oil paint (concept, not in the picker): the cup of tea as a thick impasto
-painting whose paint spews out past the subject onto transparency.
+"""Oil painting: the cup of tea as a thick impasto painting whose paint spews
+out past the subject onto transparency.
 
-    python scripts/icon/style_oil.py OUT_DIR [variant ...]
+    python scripts/icon/style_oil.py OUT_DIR [variant ...]   (review renders)
+
+In the picker (via build_icons.py, see renders()):
+- "shape" is the painting itself, free-standing on transparency;
+- "detailed" is the same painting on a primed-canvas tile, cropped closer so the
+  spew runs off the canvas's edge;
+- 64px and under, both use a separate small painting: the sun, the cup and the
+  saucer in a few broad loaded strokes, no spew, trimmed to fill the icon
+  (spatter is noise at those sizes). There is no "simple" form.
 
 How it paints:
 - A flat, shaded reference of the usual composition (cup, saucer, handle, tea
@@ -33,9 +41,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import icon_lib  # noqa: E402
-from icon_lib import (BOT, BRX, CUP, CX, HANDLE_HOLE, HANDLE_OUT, INNER, LEAF, RIM, SAUCER_TOP,  # noqa: E402
+from icon_lib import (BOT, BRX, CUP, CX, D, HANDLE_HOLE, HANDLE_OUT, INNER, LEAF, RIM, SAUCER_TOP,  # noqa: E402
                       SAUCER_UNDER, SAUCER_UNDER2, STRING, TAG, TEA, TOP, TRX, TRY, Masks, ell, hexrgb, value_noise)
-from style_riso import STEAM  # noqa: E402
+from style_riso import STEAM, STEAM_SMALL  # noqa: E402
 
 VARIANTS = {
     # The riso palette: hunter green, orange, cream.
@@ -45,6 +53,7 @@ VARIANTS = {
         sun=("#ffb27a", "#ff7a3a", "#e8551f", "#b8380f"),
         cream=("#fbf6ea", "#efe6d2", "#d6c8a8"),
         tea=("#4a2c18", "#2a170b", "#b8642c"),
+        ground="#efe8d8",                                      # the primed canvas (the riso paper)
     ),
     # Alternate: Prussian blue cup before a yellow-ochre sun.
     "prussian-ochre": dict(
@@ -53,11 +62,14 @@ VARIANTS = {
         sun=("#f7d27a", "#e3a93a", "#c58620", "#8f5a12"),
         cream=("#fbf7ee", "#efe8d8", "#cfc4ab"),
         tea=("#3e2614", "#22140a", "#a8692e"),
+        ground="#f4f0e6",
     ),
 }
 
 RES = 1536                       # painted larger, delivered at 1024
 SCALE = 0.78                     # the subject's size, leaving room for the spew
+TILE_SCALE = 1.0                 # the subject's size on the canvas tile (the spew runs off it)
+SMALL_RES, SMALL_SCALE = 1024, 0.95   # the small painting, trimmed and delivered at 512
 SUN_C, SUN_R = (556, 430), 350   # design units, object space
 SAUCER_C, SAUCER_R = (512, 752), (360, 90)
 HANDLE_C = (262, 532)
@@ -190,8 +202,8 @@ def dab(cv, x, y, r, color, rng, elong=1.0, ang=0.0, thick=1.0):
 class Scene:
     """The reference: region labels, colours and stroke directions at RES."""
 
-    def __init__(self, v, px=RES):
-        icon_lib.set_xf(SCALE)
+    def __init__(self, v, px=RES, scale=SCALE):
+        icon_lib.set_xf(scale)
         M = self.M = Masks(px)
         self.px, self.k = px, M.k
         X, Y = M.grid()
@@ -210,8 +222,14 @@ class Scene:
         for i, m in enumerate([sun, saucer, handle, cupm, rim, inner, tea, tag], 1):
             lab[m > 0.5] = i
         self.lab = lab
+        # Where the steam shows: it rises out of the tea, in front of the far rim but
+        # behind the front lip (as in style_riso): over the background, the opening
+        # and the rim above the cup's centre line.
+        objects = np.clip(saucer + handle + cupm + tag, 0, 1)
+        above = M.poly([(-D, -D), (2 * D, -D), (2 * D, TOP), (-D, TOP)])
+        show = np.clip((1 - objects) + inner + rim * above, 0, 1)
         self.masks = dict(sun=sun, saucer=saucer, stop=stop, handle=handle, cup=cupm, rim=rim, inner=inner,
-                          tea=tea, tag=tag, leaf=leaf, steam=steam)
+                          tea=tea, tag=tag, leaf=leaf, steam=steam, show=show)
 
         n1 = value_noise(px, 90, 7, 3)
         ref = np.zeros((px, px, 3), np.float32)
@@ -335,9 +353,11 @@ def paint_region(cv, sc, rng, region, mask, layers, extra_mask=None):
             stroke(cv, pts, w * rng.uniform(0.8, 1.15), sc.color(x, y, rng), rng, dry=dry, mix=0.4, opacity=opacity)
 
 
-def paint(v, seed=11):
+def paint(v, seed=11, small=False):
+    """The painting. `small` is the master for 64px and under: broad strokes, two
+    bold wisps, no spew."""
     rng = np.random.default_rng(seed)
-    sc = Scene(v)
+    sc = Scene(v, SMALL_RES, SMALL_SCALE) if small else Scene(v)
     cv = Canvas(sc.px)
     m = sc.masks
     k = sc.k
@@ -365,8 +385,12 @@ def paint(v, seed=11):
             stroke(cv, pts, w, col * (1 + rng.normal(0, 0.04)), rng, dry=rng.uniform(*dry), mix=0.3,
                    opacity=rng.uniform(0.8, 1.0), thick=1.0)
 
-    fling(40, (0.7, 0.92), (30, 64), (200, 360), (0.45, 0.8), 0.7)    # broad smears, splitting at the tail
-    fling(55, (0.85, 1.0), (5, 14), (60, 200), (0.6, 0.95), 0.5)      # fine flicks
+    if not small:
+        fling(40, (0.7, 0.92), (30, 64), (200, 360), (0.45, 0.8), 0.7)    # broad smears, splitting at the tail
+        fling(55, (0.85, 1.0), (5, 14), (60, 200), (0.6, 0.95), 0.5)      # fine flicks
+
+    if small:
+        return paint_small(cv, sc, rng)
 
     # ---- the sun, the saucer, the handle, the cup, back to front ----
     paint_region(cv, sc, rng, 1, m["sun"], [(70, 0.7, 300, 0.25, 1.0), (34, 0.8, 170, 0.4, 0.95), (16, 1.6, 90, 0.55, 0.9)])
@@ -395,14 +419,17 @@ def paint(v, seed=11):
     stroke(cv, [sc.to_px(*p) for p in STRING], 6 * k, C[1], rng, dry=0.25, mix=0.1, thick=1.0, blob=0.2)
 
     # ---- the steam: long loaded strokes up each curve, flicking off the top ----
-    for pts, w, _ in STEAM:
-        P = [sc.to_px(*p) for p in pts]
-        for j in range(3):
-            off = rng.normal(0, w * 0.25 * k, 2)
-            Q = [(x + off[0], y + off[1]) for x, y in P]
-            t0 = int(rng.uniform(0, 0.15) * len(Q))
-            stroke(cv, Q[t0:], w * k * rng.uniform(0.9, 1.5), C[rng.integers(0, 2)] * (1 + rng.normal(0, 0.02)), rng,
-                   dry=rng.uniform(0.5, 0.8), mix=0.45, thick=0.7, opacity=rng.uniform(0.82, 0.95), blob=0.3)
+    def wisps():
+        for pts, w, _ in STEAM:
+            P = [sc.to_px(*p) for p in pts]
+            for j in range(3):
+                off = rng.normal(0, w * 0.25 * k, 2)
+                Q = [(x + off[0], y + off[1]) for x, y in P]
+                t0 = int(rng.uniform(0, 0.15) * len(Q))
+                stroke(cv, Q[t0:], w * k * rng.uniform(0.9, 1.5), C[rng.integers(0, 2)] * (1 + rng.normal(0, 0.02)), rng,
+                       dry=rng.uniform(0.5, 0.8), mix=0.45, thick=0.7, opacity=rng.uniform(0.82, 0.95), blob=0.3)
+
+    in_front_of_far_rim(cv, m["show"], wisps)
 
     # ---- the spew in front: the saucer swept outward, drips, splatter ----
     for side in (-1, 1):
@@ -445,6 +472,57 @@ def paint(v, seed=11):
     return cv, sc
 
 
+
+def in_front_of_far_rim(cv, show, paint_steam):
+    """Runs paint_steam, keeping only what lands where the steam shows (the tea, the
+    far rim, the background), so the front lip stays in front of it."""
+    before = cv.rgb.copy(), cv.a.copy(), cv.h.copy()
+    paint_steam()
+    keep = show[..., None]
+    cv.rgb[:] = before[0] + (cv.rgb - before[0]) * keep
+    cv.a[:] = before[1] + (cv.a - before[1]) * show
+    cv.h[:] = before[2] + (cv.h - before[2]) * show
+
+
+def paint_small(cv, sc, rng):
+    """The small painting: the same scene in a few broad, loaded strokes, so the sun,
+    the green cup and the cream saucer and rim still read at 16px."""
+    m, k = sc.masks, sc.k
+    G, C = sc.G, sc.C
+    paint_region(cv, sc, rng, 1, m["sun"], [(120, 0.7, 340, 0.15, 1.0), (60, 0.9, 220, 0.3, 0.95)])
+    paint_region(cv, sc, rng, 2, m["saucer"], [(70, 0.7, 280, 0.15, 1.0), (36, 0.9, 160, 0.25, 0.95)])
+    paint_region(cv, sc, rng, 3, m["handle"], [(46, 0.6, 180, 0.15, 1.0)])
+    paint_region(cv, sc, rng, 4, m["cup"], [(76, 0.6, 300, 0.15, 1.0), (40, 0.8, 200, 0.25, 0.95)])
+    for _ in range(4):   # the highlight: a few fat strokes of near-white
+        xd = rng.uniform(CX - TRX * 0.7, CX - TRX * 0.55)
+        x, y = sc.to_px(xd, TOP + rng.uniform(50, 110))
+        pts = sc.trace(x, y, rng.uniform(200, 280) * k, 5, region=4, sign=1.0, wobble=0.03, rng=rng)
+        stroke(cv, pts, rng.uniform(24, 32) * k, C[0] * (1 + rng.normal(0, 0.03)), rng, dry=0.3, mix=0.2, thick=1.3, blob=1.0)
+    paint_region(cv, sc, rng, 5, m["rim"], [(34, 0.6, 180, 0.1, 1.0)], extra_mask=1 - m["inner"])
+    paint_region(cv, sc, rng, 6, m["inner"], [(36, 0.6, 180, 0.15, 1.0)], extra_mask=1 - m["tea"])
+    paint_region(cv, sc, rng, 7, m["tea"], [(34, 0.6, 200, 0.1, 1.0)])
+    for t0, t1, w in ((math.pi * 0.98, math.pi * 2.02, 20), (-0.05, math.pi + 0.05, 22)):   # a bold cream rim
+        rim_px = [sc.to_px(CX + TRX * math.cos(t), TOP + TRY * math.sin(t)) for t in np.linspace(t0, t1, 40)]
+        stroke(cv, rim_px, w * k, C[0], rng, dry=0.15, mix=0.1, thick=1.2)
+    paint_region(cv, sc, rng, 8, m["tag"], [(26, 0.6, 80, 0.1, 1.0)])
+    lc = np.mean(icon_lib.LEAF, 0)
+    a, b = icon_lib.LEAF[4], icon_lib.LEAF[30]
+    stroke(cv, [sc.to_px(*a), sc.to_px(*lc), sc.to_px(*b)], 18 * k, G[1], rng, dry=0.1, mix=0.1, thick=1.0)
+    stroke(cv, [sc.to_px(*p) for p in STRING], 12 * k, C[1], rng, dry=0.1, mix=0.1, thick=0.8, blob=0.2)
+
+    def wisps():
+        for pts, w, _ in STEAM_SMALL:
+            P = [sc.to_px(*p) for p in pts]
+            for _j in range(2):
+                off = rng.normal(0, 3 * k, 2)
+                Q = [(x + off[0], y + off[1]) for x, y in P]
+                stroke(cv, Q, w * 0.5 * k * rng.uniform(0.9, 1.1), C[0] * (1 + rng.normal(0, 0.02)), rng,
+                       dry=0.35, mix=0.3, thick=0.7, opacity=0.95, blob=0.3)
+
+    in_front_of_far_rim(cv, m["show"], wisps)
+    return cv, sc
+
+
 def gblur(a, sigma):
     """Gaussian blur of a float array (separable, by kernel)."""
     r = max(1, int(sigma * 3))
@@ -477,13 +555,59 @@ def light(cv, gloss=0.42):
     return np.clip(out, 0, 1)
 
 
-def render(v, seed=11):
-    cv, _ = paint(v, seed)
-    out = light(cv)
+def render(v, seed=11, small=False):
+    """The painting on transparency, RES px (SMALL_RES for `small`)."""
+    cv, _ = paint(v, seed, small)
+    out = light(cv, gloss=0.3 if small else 0.42)
     a = np.clip(cv.a, 0, 1)
     im = Image.fromarray((out * 255).astype(np.uint8), "RGB").convert("RGBA")
     im.putalpha(Image.fromarray((a * 255).astype(np.uint8)))
     return im
+
+
+def trim_fit(im, px, fill=0.96):
+    """The art trimmed to its paint and centred in a px square, its longer side fill * px."""
+    box = im.getchannel("A").point(lambda a: 255 if a > 24 else 0).getbbox()
+    art = im.crop(box)
+    f = px * fill / max(art.size)
+    art = art.resize((max(1, round(art.size[0] * f)), max(1, round(art.size[1] * f))), Image.LANCZOS)
+    out = Image.new("RGBA", (px, px), (0, 0, 0, 0))
+    out.alpha_composite(art, ((px - art.size[0]) // 2, (px - art.size[1]) // 2))
+    return out
+
+
+def canvas_ground(px, color, weave=True):
+    """Primed canvas: the ground colour with a faint linen weave and unevenness."""
+    y, x = np.mgrid[0:px, 0:px].astype(np.float32)
+    base = rgb(color)
+    tone = 1 + 0.025 * (value_noise(px, px / 6, 51, 3) - 0.5)
+    if weave:
+        period = px / 170
+        w = np.sin(x / period * math.pi) ** 2 * 0.5 + np.sin(y / period * math.pi) ** 2 * 0.5
+        tone = tone * (1 - 0.035 * w * (0.6 + 0.4 * value_noise(px, 6, 52, 1)))
+    out = np.clip(base[None, None] * tone[..., None], 0, 1)
+    return Image.fromarray((out * 255).astype(np.uint8), "RGB").convert("RGBA")
+
+
+def renders(v):
+    """{form: (master 1024, small master 512)} for build_icons.py: "shape" on
+    transparency, "detailed" on a canvas tile (cut to the squircle)."""
+    full = render(v)
+    shape = full.resize((1024, 1024), Image.LANCZOS)
+    small = trim_fit(render(v, small=True), 512)
+    # The tile: closer in on the subject, its centre where the other styles have it.
+    side = round(RES * SCALE / TILE_SCALE)
+    c = RES / 2
+    crop = full.crop((round(c - side / 2), round(c - side / 2), round(c + side / 2), round(c + side / 2)))
+    tile = canvas_ground(1024, v["ground"])
+    tile.alpha_composite(crop.resize((1024, 1024), Image.LANCZOS))
+    small_tile = canvas_ground(512, v["ground"], weave=False)
+    small_tile.alpha_composite(trim_fit(small, 512, 0.84))
+
+    def cut(im):
+        return icon_lib.apply_alpha(im, icon_lib.squircle_mask(im.size[0]))
+
+    return {"detailed": (cut(tile), cut(small_tile)), "shape": (shape, small)}
 
 
 def previews(im, path_base):
