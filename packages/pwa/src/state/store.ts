@@ -86,6 +86,7 @@ import {
 import { applyDaemonEvent, turnKey, type StreamingThinking } from "./reducer.ts";
 import { applyContextEvent, compactionInProgress, contextUsage, loadContextUsage } from "./context.ts";
 import { applyComposerEvent, loadAgentCommands } from "./composer.ts";
+import { applyTipsEvent, loadTips } from "./tips.ts";
 
 // ---------------------------------------------------------------------------
 // Core signals
@@ -458,6 +459,7 @@ async function onAfterAuthenticated(hello: AuthHelloResult): Promise<void> {
   void prepareInstallHandoff(rpc);
   void loadPeers();
   void loadSettings();
+  void loadTips();
   await loadSessions();
   const r = route.value;
   if (r.kind === "session") {
@@ -597,6 +599,7 @@ function handleDaemonEvent(event: DaemonEvent): void {
     return;
   }
 
+  if (applyTipsEvent(event)) return;
   applyContextEvent(event);
   const prevSessions = sessions.value;
   const next = applyDaemonEvent(
