@@ -26,8 +26,16 @@ pub struct Group {
     pub variants: &'static [Variant],
 }
 
-/// The options, grouped by direction (mirrors APP_ICON_GROUPS in the protocol).
+/// The options, grouped by direction, the default first (mirrors APP_ICON_GROUPS in the protocol).
 pub const GROUPS: &[Group] = &[
+    Group {
+        title: "Risograph",
+        variants: &[
+            Variant { id: "riso-green-orange", title: "Green + orange" },
+            Variant { id: "riso-teal-pink", title: "Teal + pink" },
+            Variant { id: "riso-blue-yellow", title: "Blue + yellow" },
+        ],
+    },
     Group {
         title: "Enamel pin",
         variants: &[
@@ -44,17 +52,11 @@ pub const GROUPS: &[Group] = &[
             Variant { id: "glaze-oribe", title: "Oribe" },
         ],
     },
-    Group {
-        title: "Risograph",
-        variants: &[
-            Variant { id: "riso-teal-pink", title: "Teal + pink" },
-            Variant { id: "riso-blue-yellow", title: "Blue + yellow" },
-            Variant { id: "riso-green-orange", title: "Green + orange" },
-        ],
-    },
 ];
 
-pub const DEFAULT_VARIANT: &str = "enamel-black-nickel";
+/// Mirrors DEFAULT_APP_ICON in the protocol; `assets/icon/teacode.ico` (the exe's own
+/// icon) is this one. Only a pick is saved, so a new default moves only those who never chose.
+pub const DEFAULT_VARIANT: &str = "riso-green-orange";
 
 pub fn default_icon() -> AppIcon {
     AppIcon { variant: DEFAULT_VARIANT.into(), form: AppIconForm::Detailed }
@@ -90,7 +92,7 @@ pub fn describe(icon: &AppIcon) -> (&'static str, &'static str) {
             }
         }
     }
-    ("Enamel pin", "Black nickel + cream")
+    ("Risograph", "Green + orange")
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -129,7 +131,11 @@ assets!(
 
 pub fn asset(icon: &AppIcon) -> &'static Asset {
     let id = asset_id(icon);
-    ASSETS.iter().find(|a| a.id == id).unwrap_or(&ASSETS[0])
+    ASSETS
+        .iter()
+        .find(|a| a.id == id)
+        .or_else(|| ASSETS.iter().find(|a| a.id == DEFAULT_VARIANT))
+        .unwrap_or(&ASSETS[0])
 }
 
 /// The option's 128px thumbnail as a GPUI image (decoded once, kept).
@@ -434,12 +440,16 @@ mod tests {
 
     #[test]
     fn ids_follow_the_protocol() {
-        assert_eq!(asset_id(&default_icon()), "enamel-black-nickel");
+        assert_eq!(asset_id(&default_icon()), "riso-green-orange");
+        assert_eq!(describe(&default_icon()), ("Risograph", "Green + orange"));
         assert_eq!(asset_id(&icon("glaze-shino", AppIconForm::Simple)), "glaze-shino-simple");
         assert_eq!(asset_id(&icon("enamel-gold", AppIconForm::Shape)), "enamel-gold-shape");
         // Only the pins have a shape; unknown variants fall back to the default.
         assert_eq!(asset_id(&icon("riso-teal-pink", AppIconForm::Shape)), "riso-teal-pink");
-        assert_eq!(asset_id(&icon("nope", AppIconForm::Detailed)), "enamel-black-nickel");
+        assert_eq!(asset_id(&icon("nope", AppIconForm::Detailed)), "riso-green-orange");
+        // The old default is an ordinary choice now: a saved pick of it stays.
+        assert!(!is_default(&icon("enamel-black-nickel", AppIconForm::Detailed)));
+        assert_eq!(asset(&icon("enamel-black-nickel", AppIconForm::Detailed)).id, "enamel-black-nickel");
     }
 
     #[test]

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/icon/app/glaze-shino-simple-512.png" width="160" alt="teacode icon: a Shino-glazed cup of tea on a saucer">
+  <img src="assets/icon/app/riso-green-orange-512.png" width="160" alt="teacode icon: a two-colour risograph print of a fluted teacup on a saucer, steam rising, a tea bag tag on its side, in front of an orange sun, in hunter green and orange on cream">
 </p>
 
 <h1 align="center">teacode</h1>
