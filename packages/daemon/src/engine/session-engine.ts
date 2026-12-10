@@ -4271,11 +4271,15 @@ export class SessionEngine {
     });
     void this.emitSessionUpdated(opts.sessionId);
 
+    // A subagent is a fresh context window: it gets the memory index note too, when memory is on for its model.
+    const sessionCwd = (await this.store.loadMeta(opts.sessionId))?.cwd;
+    const memoryNote = this.memoryIndexNoteFor(new Set(), role, resolved.model, sessionCwd ? resolveCwd(sessionCwd) : undefined);
     const promptEntry = await this.store.appendLog(
       opts.sessionId,
       {
         type: "user",
         text: opts.prompt,
+        ...(memoryNote ? { agentText: `${opts.prompt}\n\n${memoryNote}`, injectedMacros: [MEMORY_INDEX_MACRO_ID] } : {}),
         mentions: [],
         sender: "parent",
       },
@@ -4922,6 +4926,18 @@ export class SessionEngine {
         ok: false,
         isError: true,
         output: "Memory is off. The user can turn it on in Devices -> This device -> Memory.",
+      };
+    }
+    // The same gate as the prompt section and the index note, for the agent running this turn.
+    const active = this.activeModels.get(opts.subagentId ? `${opts.sessionId}:${opts.subagentId}` : opts.sessionId);
+    if (!isHelp && active && !this.memory.enabledFor({ role: active.role, model: active.model })) {
+      return {
+        ok: false,
+        isError: true,
+        output:
+          active.role && active.role !== "default"
+            ? `teacode memory is not available to ${active.role} agents.`
+            : "teacode memory is off for this model: in stock mode it keeps its own memory. Use that instead.",
       };
     }
     const result = this.memory.run(
