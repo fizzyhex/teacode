@@ -664,6 +664,18 @@ pub struct ToolRunInfo {
     /// How it was reviewed before it ran (absent in Unrestricted).
     #[serde(default)]
     pub review: Option<ToolReview>,
+    /// A `tc memory` save or delete the owner can undo from its row (`memory.undo`).
+    #[serde(default)]
+    pub memory_undo: Option<MemoryUndo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryUndo {
+    pub id: String,
+    /// It was undone: the row says so.
+    #[serde(default)]
+    pub undone: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
