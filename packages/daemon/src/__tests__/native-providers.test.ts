@@ -7,9 +7,10 @@ import { AgyAcpClient, AgyAcpProviderAdapter } from "../models/agy-acp.ts";
 import { AcpAgent, AcpProviderAdapter, applyToolUpdate, modelsFromControls, parseSessionControls, planMarkdown } from "../models/native/acp.ts";
 import { ClaudeCodeAdapter, claudeModelsFromRows, claudeSignedIn, claudeToolCard, claudeUsageLimits } from "../models/native/claude-code.ts";
 import { CodexAppServerAdapter, codexItemCard, codexModelsFromRows, codexUsageLimits } from "../models/native/codex.ts";
-import { ChunkQueue, NATIVE_AGENT_INSTRUCTIONS, NativeSessionBindings, isInterruptRejection, promptForTurn, reasoningFromVendor, sameCwd } from "../models/native/common.ts";
+import { ChunkQueue, NATIVE_AGENT_INSTRUCTIONS, NATIVE_AGENT_INSTRUCTIONS_WITH_MEMORY, NativeSessionBindings, isInterruptRejection, promptForTurn, reasoningFromVendor, sameCwd } from "../models/native/common.ts";
 import { vendorInstructions } from "../context/model-behavior.ts";
 import { OPTIONAL_PROSE } from "../context/prose.ts";
+import { NATIVE_MEMORY_LINE } from "../memory/memory-prompt.ts";
 import { autoAllowOption, PermissionBroker, standardPermissionOptions, type VendorApprovalPlan } from "../models/native/permissions.ts";
 import type { StreamChunk, StreamRequest } from "../models/types.ts";
 import { currentPlatformKey, getProviderSpec, PROVIDER_CATALOG, type ProviderSpec } from "../providers/catalog.ts";
@@ -451,12 +452,13 @@ describe("ACP adapter end to end (mock agent)", () => {
   }, 30_000);
 
   test("stock mode appends teacode's instructions to the agent's own system prompt where ACP lets it", async () => {
-    const report = async (env: Record<string, string> | undefined, over: Partial<StreamRequest["model"]>) => {
+    const report = async (env: Record<string, string> | undefined, over: Partial<StreamRequest["model"]>, memory?: boolean) => {
       const { agent, adapter } = harness(env);
       try {
         const req = request("mock-large", "medium");
         const chunks: StreamChunk[] = [];
-        for await (const c of adapter.stream({ ...req, model: { ...req.model, ...over }, messages: [{ role: "user", content: "REPORT_SYSTEM" }] })) chunks.push(c);
+        const sent = { ...req, model: { ...req.model, ...over }, messages: [{ role: "user" as const, content: "REPORT_SYSTEM" }], ...(memory ? { memory } : {}) };
+        for await (const c of adapter.stream(sent)) chunks.push(c);
         const text = chunks.flatMap((c) => (c.type === "text_delta" ? [c.delta] : [])).join("");
         return JSON.parse(text) as { systemPrompt: { mode: string; content: Array<{ type: string; text: string }> } | null; prompt: string };
       } finally {
@@ -476,6 +478,13 @@ describe("ACP adapter end to end (mock agent)", () => {
     const fallback = await report(undefined, { stock: true, prose: true });
     expect(fallback.systemPrompt).toBeNull();
     expect(fallback.prompt).toContain(`<teacode_context>\n${stockText}\n</teacode_context>`);
+    // Memory on: the line rides with the instructions however they are delivered.
+    const memText = vendorInstructions({ ...request("mock-large", "medium").model, stock: true, prose: true }, "default", { memory: true });
+    expect(memText).toContain(NATIVE_MEMORY_LINE);
+    const memAppended = await report({ MOCK_ACP_SYSTEM_PROMPT: "1" }, { stock: true, prose: true }, true);
+    expect(memAppended.systemPrompt).toEqual({ mode: "append", content: [{ type: "text", text: memText }] });
+    const memOff = await report({ MOCK_ACP_SYSTEM_PROMPT: "1" }, {}, true);
+    expect(memOff.prompt).toContain(`<teacode_context>\n${NATIVE_AGENT_INSTRUCTIONS_WITH_MEMORY}\n</teacode_context>`);
   }, 30_000);
 
   test("rejected approval fails the tool", async () => {
@@ -691,8 +700,8 @@ describe("a session's folder change reaches the vendor agent", () => {
     const adapter = new ClaudeCodeAdapter(spec("claude-code"), { binaryFor: () => bin }, new PermissionBroker(), bindings);
     type Report = { pid: number; appended: string | null };
     const base = request("claude-code", folderA);
-    const report = async (over: Partial<StreamRequest["model"]>) =>
-      JSON.parse(text(await run(adapter, { ...base, model: { ...base.model, ...over } }))) as Report;
+    const report = async (over: Partial<StreamRequest["model"]>, memory?: boolean) =>
+      JSON.parse(text(await run(adapter, { ...base, model: { ...base.model, ...over }, ...(memory ? { memory } : {}) }))) as Report;
     try {
       const off = await report({});
       expect(off.appended).toBe(NATIVE_AGENT_INSTRUCTIONS);
@@ -705,6 +714,14 @@ describe("a session's folder change reaches the vendor agent", () => {
       expect(stock.appended?.endsWith(OPTIONAL_PROSE)).toBe(true);
       // The same settings next turn: the same process, the same prompt.
       expect((await report({ stock: true, prose: true })).pid).toBe(stock.pid);
+
+      // Memory on (the engine's gate said so): its line among teacode's tools, the prose still last.
+      const memory = await report({ prose: true }, true);
+      expect(memory.pid).not.toBe(stock.pid);
+      expect(memory.appended).toBe(vendorInstructions({ ...base.model, prose: true }, base.role, { memory: true }));
+      expect(memory.appended).toContain(NATIVE_MEMORY_LINE);
+      expect(memory.appended?.endsWith(OPTIONAL_PROSE)).toBe(true);
+      expect((await report({ prose: true }, true)).pid).toBe(memory.pid);
     } finally {
       adapter.shutdown();
       if (prevConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR;
