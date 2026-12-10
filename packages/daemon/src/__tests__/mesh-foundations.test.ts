@@ -329,7 +329,20 @@ describe("RPC: hello v2, stubs, session refs, settings", () => {
   test("settings: defaults, saving, key redaction and settings.updated", async () => {
     const o = await owner();
     const initial = await o.call<DaemonSettingsInfo>("settings.get");
-    expect(initial).toEqual({ approvals: false, approvalMode: "unrestricted", licensing: null, availableToDevices: false, endpoints: [], pushIdleMinutes: 3, appIcon: { variant: "riso-green-orange", form: "detailed" } });
+    expect(initial).toEqual({
+      approvals: false,
+      approvalMode: "unrestricted",
+      licensing: null,
+      availableToDevices: false,
+      endpoints: [],
+      pushIdleMinutes: 3,
+      appIcon: { variant: "riso-green-orange", form: "detailed" },
+      memory: false,
+      memoryDir: join(home, "memory"),
+    });
+    // Memory is a plain switch, saved like the rest.
+    expect((await o.call<DaemonSettingsInfo>("settings.set", { memory: true })).memory).toBe(true);
+    expect(JSON.parse(await readFile(join(home, "settings.json"), "utf8")).memory).toBe(true);
 
     const set = await o.call<DaemonSettingsInfo>("settings.set", {
       availableToDevices: true,

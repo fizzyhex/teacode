@@ -35,7 +35,7 @@ import type {
 } from "@teacode/protocol";
 import { instanceLabel, mentionedDevices, parseModelHandle, pillLabel, scanAgentHandles } from "@teacode/protocol";
 import { SessionStore, markTipSent, tipSentInWindow, type SessionLogEntry, type SessionMeta, type UnreadPayload } from "../storage/session-store.ts";
-import { createLazyFolder, removeEmptyFolder } from "../storage/session-folder.ts";
+import { absoluteSessionsRoot, createLazyFolder, defaultSessionsRoot, removeEmptyFolder } from "../storage/session-folder.ts";
 import {
   activitySince,
   resolveUserMessages,
@@ -71,6 +71,7 @@ import { toolOutputLimits } from "../context/tool-output.ts";
 import { storedThinkingBlocks } from "../context/signed-thinking.ts";
 import { SKILL_INDEX_MACRO_ID, SkillRegistry } from "../context/skills.ts";
 import { defaultHubInert, McpHub } from "../mcp/mcp-hub.ts";
+import { MEMORY_INDEX_MACRO_ID, MemoryService } from "../memory/memory-service.ts";
 import { teacodeHome } from "../models/native/common.ts";
 import { SessionCompactor, type ClearResult, type CompactionResult } from "./compactor.ts";
 import { subagentDescendants } from "./subagent-tree.ts";
@@ -237,6 +238,8 @@ export class SessionEngine {
   readonly skills: SkillRegistry;
   /** MCP servers every agent reaches through the teacode MCP server and `tc mcp`. */
   readonly mcp: McpHub;
+  /** Agent memory across sessions (`tc memory`, the index note; see memory/). */
+  readonly memory: MemoryService;
   readonly shells: ShellManager;
   /** Approval modes and reviewers (see approvals/). */
   readonly approvals: Approvals;
@@ -326,9 +329,18 @@ export class SessionEngine {
   private readonly pendingSecondAnswers = new Map<string, { target: Mention; from: string; text: string }[]>();
 
   constructor(
-    opts: { store?: SessionStore; registry?: ModelRegistry; macros?: MacroRegistry; skills?: SkillRegistry; mcp?: McpHub } = {},
+    opts: {
+      store?: SessionStore;
+      registry?: ModelRegistry;
+      macros?: MacroRegistry;
+      skills?: SkillRegistry;
+      mcp?: McpHub;
+      memory?: MemoryService;
+    } = {},
   ) {
     this.store = opts.store ?? new SessionStore();
+    this.memory =
+      opts.memory ?? new MemoryService({ home: teacodeHome(), sessionsRoot: () => absoluteSessionsRoot(defaultSessionsRoot()) });
     this.registry = opts.registry ?? new ModelRegistry();
     // Provider install progress, model-catalog changes and approval prompts.
     this.registry.onEvent((event) => {
@@ -2654,6 +2666,12 @@ export class SessionEngine {
           });
       if (subNote) agentText = agentText ? `${agentText}\n\n${subNote}` : subNote;
       if (deviceNote) agentText = agentText ? `${agentText}\n\n${deviceNote}` : deviceNote;
+      const subRole: AgentRole =
+        subMeta?.role === "researcher" || resolvedSub?.model.role === "researcher"
+          ? "researcher"
+          : subMeta?.role === "licensing" || resolvedSub?.model.role === "licensing"
+            ? "licensing"
+            : "default";
       const macroApplied = await this.applyMacros(
         sessionId,
         msg.text,
@@ -2661,13 +2679,8 @@ export class SessionEngine {
         resolvedSub?.model.transport,
         subagentId,
         meta.cwd,
+        { role: subRole, model: resolvedSub?.model },
       );
-      const subRole: AgentRole =
-        subMeta?.role === "researcher" || resolvedSub?.model.role === "researcher"
-          ? "researcher"
-          : subMeta?.role === "licensing" || resolvedSub?.model.role === "licensing"
-            ? "licensing"
-            : "default";
       return {
         agentText: macroApplied.agentText,
         injectedMacros: macroApplied.injectedMacros,
@@ -2788,6 +2801,7 @@ export class SessionEngine {
       resolvedPrimary?.model.transport,
       undefined,
       meta.cwd,
+      { role: resolvedPrimary?.model.role ?? "default", model: resolvedPrimary?.model },
     );
     await this.store.saveMeta(meta);
     return {
@@ -2828,6 +2842,7 @@ export class SessionEngine {
     transport?: ModelTransport,
     subagentId?: string,
     cwd?: string,
+    agent: { role?: AgentRole; model?: ModelInfo } = {},
   ): Promise<{ agentText: string; injectedMacros?: string[]; licensingPrompt?: string }> {
     const resolvedCwd = cwd ? resolveCwd(cwd) : undefined;
     const discoveredSkills = await this.skills.discover(resolvedCwd);
@@ -2888,6 +2903,19 @@ export class SessionEngine {
       if (mcpNote) {
         notes.push(mcpNote);
         newlyInjectedIds.push(MCP_INDEX_MACRO_ID);
+      }
+    }
+
+    // Memory: a snapshot of its index once per context window (see memory/).
+    if (
+      !alreadyInjected.has(MEMORY_INDEX_MACRO_ID) &&
+      this.memory.enabledFor({ role: agent.role, provider: agent.model?.provider, model: agent.model?.id })
+    ) {
+      try {
+        notes.push(this.memory.indexNote(resolvedCwd));
+        newlyInjectedIds.push(MEMORY_INDEX_MACRO_ID);
+      } catch {
+        // An unreadable memory folder leaves the note out; `tc memory` says why.
       }
     }
 
@@ -3241,7 +3269,8 @@ export class SessionEngine {
         // After a /clear, a vendor agent starts a fresh native conversation.
         if (nativeAgent) await this.compactor.resetNativeAfterClear(sessionId, opts.subagentId, turnKey);
         const logEntries = await this.store.readLog(sessionId, opts.subagentId);
-        const { systemPrompt, messages } = buildMessagesFromLog(logEntries, effectiveRole);
+        const memoryOn = this.memory.enabledFor({ role: effectiveRole, provider: resolved.model.provider, model: resolved.model.id });
+        const { systemPrompt, messages } = buildMessagesFromLog(logEntries, effectiveRole, { memory: memoryOn });
         const freshMeta = (await this.store.loadMeta(sessionId)) ?? meta;
 
         const tools =
@@ -3296,6 +3325,7 @@ export class SessionEngine {
           reasoning: resolved.reasoning,
           cwd: freshMeta.cwd,
           signal: abortController.signal,
+          ...(memoryOn ? { memory: true } : {}),
         });
         // An interrupt (send now) lets a vendor agent wind down, so it is idle
         // before the next turn starts; a stop ends the stream at once.
@@ -4851,6 +4881,38 @@ export class SessionEngine {
     });
 
     return { ok: true, output, result: resObj };
+  }
+
+  /** `tc memory ...` (POST /api/memory): runs it in the session's folder and shows it as a row. */
+  async runMemoryCommand(opts: {
+    sessionId: string;
+    subagentId?: string;
+    parentToolId?: string;
+    args: string[];
+    stdin: string | null;
+  }): Promise<{ ok: boolean; output: string; isError?: boolean }> {
+    const meta = await this.store.loadMeta(opts.sessionId);
+    if (!meta) return { ok: false, output: `Session ${opts.sessionId} not found`, isError: true };
+    const isHelp = opts.args.length === 0 || ["--help", "-h", "help"].includes(opts.args[0] ?? "");
+    if (!isHelp && !this.memory.settingOn()) {
+      return {
+        ok: false,
+        isError: true,
+        output: "Memory is off. The user can turn it on in Devices -> This device -> Memory.",
+      };
+    }
+    const result = this.memory.run(opts.args, opts.stdin, meta.cwd ? resolveCwd(meta.cwd) : undefined);
+    await this.reportCliToolEvent({
+      sessionId: opts.sessionId,
+      subagentId: opts.subagentId,
+      parentToolId: opts.parentToolId,
+      tool: "memory",
+      title: result.title,
+      status: result.isError ? "failed" : "completed",
+      detail: result.detail,
+      output: result.output,
+    }).catch(() => {});
+    return { ok: !result.isError, output: result.output, ...(result.isError ? { isError: true } : {}) };
   }
 
   async runSkillCommand(opts: {

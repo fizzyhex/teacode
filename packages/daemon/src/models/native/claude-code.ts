@@ -5,7 +5,6 @@ import { isAbsolute, join, resolve } from "node:path";
 import type { AgentCommand, ModelInfo, PermissionOption, ReasoningLevel, UsageLimit } from "@teacode/protocol";
 import { AgentCommandCatalog, claudeCommands, leadingSlashCommand } from "./command-catalog.ts";
 import type { ProviderSpec } from "../../providers/catalog.ts";
-import { LICENSING_SYSTEM_PROMPT } from "../../context/system-prompt.ts";
 import { resolveCwd } from "../../storage/paths.ts";
 import { inlineImagesNote, latestUserImages, prepareImageForModel } from "../image-prep.ts";
 import { inferModelModalities } from "../modalities.ts";
@@ -15,6 +14,7 @@ import {
   ChunkQueue,
   isTeacodeBashTool,
   NATIVE_AGENT_INSTRUCTIONS,
+  vendorInstructions,
   NativeSessionBindings,
   oneLine,
   promptForTurn,
@@ -973,7 +973,7 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
         },
         binaryPath: this.binaries.binaryFor(this.spec.id),
         cwd,
-        systemPrompt: req.role === "licensing" ? LICENSING_SYSTEM_PROMPT : NATIVE_AGENT_INSTRUCTIONS,
+        systemPrompt: vendorInstructions(req),
         model: req.model.id,
         effort,
         resume: binding?.vendorSessionId,

@@ -158,6 +158,8 @@ export interface StreamRequest {
   reasoning: ReasoningLevel;
   cwd?: string;
   signal?: AbortSignal;
+  /** teacode's memory is on for this agent (see memory/memory-prompt.ts): vendor agents get its line in their instructions. */
+  memory?: boolean;
 }
 
 /** A user message to deliver into a turn that is already running. */

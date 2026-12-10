@@ -5,6 +5,13 @@ import { activeContext, latestBoundaryIndex } from "./active-context.ts";
 import { reasoningTokensOf } from "./compaction.ts";
 import { BASH_TOOL_DESCRIPTION, BASH_TOOL_INPUT_SCHEMA } from "../tools/bash-tool-schema.ts";
 import { LICENSING_SYSTEM_PROMPT, RESEARCHER_SYSTEM_PROMPT, STATIC_SYSTEM_PROMPT } from "./system-prompt.ts";
+import { MEMORY_PROMPT_SECTION } from "../memory/memory-prompt.ts";
+
+/** The default system prompt with memory on: the static prompt plus the static memory section (both cacheable). */
+export const STATIC_SYSTEM_PROMPT_WITH_MEMORY = `${STATIC_SYSTEM_PROMPT.trimEnd()}
+
+${MEMORY_PROMPT_SECTION}
+`;
 
 /**
  * Read-only tool set for `licensing` agents (pure text + read_file, no shell).
@@ -55,6 +62,7 @@ export function buildToolDefinitions(): ToolDefinition[] {
 export function buildMessagesFromLog(
   entries: SessionLogEntry[],
   role: AgentRole = "default",
+  opts: { memory?: boolean } = {},
 ): {
   systemPrompt: string;
   messages: CanonicalMessage[];
@@ -166,7 +174,9 @@ export function buildMessagesFromLog(
         ? RESEARCHER_SYSTEM_PROMPT
         : role === "licensing"
           ? LICENSING_SYSTEM_PROMPT
-          : STATIC_SYSTEM_PROMPT,
+          : opts.memory
+            ? STATIC_SYSTEM_PROMPT_WITH_MEMORY
+            : STATIC_SYSTEM_PROMPT,
     messages,
   };
 }

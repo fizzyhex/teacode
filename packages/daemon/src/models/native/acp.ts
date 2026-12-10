@@ -3,7 +3,6 @@ import { pathToFileURL } from "node:url";
 import type { AgentCommand, ModelInfo, PermissionOption, ProviderAuthMethod, ReasoningLevel } from "@teacode/protocol";
 import { acpCommands } from "./command-catalog.ts";
 import type { ProviderSpec } from "../../providers/catalog.ts";
-import { LICENSING_SYSTEM_PROMPT } from "../../context/system-prompt.ts";
 import { resolveCwd } from "../../storage/paths.ts";
 import { inlineImagesNote, latestUserImages, prepareImageForModel } from "../image-prep.ts";
 import { inferModelModalities } from "../modalities.ts";
@@ -12,7 +11,7 @@ import {
   buildDiff,
   ChunkQueue,
   isTeacodeBashTool,
-  NATIVE_AGENT_INSTRUCTIONS,
+  vendorInstructions,
   NativeSessionBindings,
   oneLine,
   promptForTurn,
@@ -586,7 +585,7 @@ export class AcpProviderAdapter implements ModelProviderAdapter {
     const mcpServers = mcp
       ? [{ name: mcp.name, command: mcp.command, args: mcp.args, env: Object.entries(mcp.env).map(([name, value]) => ({ name, value })) }]
       : [];
-    const instructions = req.role === "licensing" ? LICENSING_SYSTEM_PROMPT : NATIVE_AGENT_INSTRUCTIONS;
+    const instructions = vendorInstructions(req);
     const meta = agent.spec.instructions === "meta-rules" ? { _meta: { rules: instructions } } : {};
 
     const bound = this.bindings.get(key, agent.spec.id);
@@ -800,9 +799,7 @@ export class AcpProviderAdapter implements ModelProviderAdapter {
         instructions:
           agent.spec.instructions === "meta-rules"
             ? undefined
-            : req.role === "licensing"
-              ? LICENSING_SYSTEM_PROMPT
-              : NATIVE_AGENT_INSTRUCTIONS,
+            : vendorInstructions(req),
       });
       const result = await agent.request(
         "session/prompt",

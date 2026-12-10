@@ -5,6 +5,7 @@ import { basename } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseAskQuestions } from "@teacode/protocol";
 import { ASK_HELP, BROWSER_HELP, DELEGATE_HELP, formatMcpServerLine, MCP_HELP,PS_HELP, SKILL_HELP, STOP_HELP, SWITCH_HELP, TAB_HELP, WAIT_HELP } from "../context/system-prompt.ts";
+import { MEMORY_HELP } from "../memory/memory-prompt.ts";
 import {
   executeEditFile,
   executeReadFile,
@@ -70,7 +71,9 @@ Tools:
   skill <name|list>
       Load a skill's full SKILL.md instructions or list enabled skills.
   mcp <list [server]|describe <tool>|call <tool> [json]>
-      Use the tools of the user's MCP servers.${researcherSection}
+      Use the tools of the user's MCP servers.
+  memory <save|list|show|search|delete> [args...]
+      Memory that persists across sessions, when the user turned it on (tc memory --help).${researcherSection}
 
 Run \`teacode <tool> --help\` for detailed options.`;
 }
@@ -113,6 +116,7 @@ Wake/trigger the agent with a <note> message. Reads stdin if no positional messa
   tab: TAB_HELP,
   skill: SKILL_HELP,
   mcp: MCP_HELP,
+  memory: MEMORY_HELP,
   web_search: `Usage: teacode web_search <query> [--limit <N>]
 Search the web (researcher-only, backed by donsetch).`,
   web_fetch: `Usage: teacode web_fetch <url> [--focus <topic>]
@@ -1517,6 +1521,27 @@ async function cmdMcp(args: string[]): Promise<void> {
   process.exit(1);
 }
 
+async function cmdMemory(args: string[]): Promise<void> {
+  const sub = args[0];
+  const wantsHelp = !sub || ["--help", "-h", "help"].includes(sub) || args.includes("--help") || args.includes("-h");
+  if (!DAEMON_HTTP || !SESSION_ID) {
+    if (wantsHelp) {
+      console.log(TOOL_HELP.memory);
+      return;
+    }
+    throw new Error("teacode memory requires an active teacode session.");
+  }
+  // Only `save` takes a body on stdin, and only when none came as arguments.
+  const stdin = sub === "save" || sub === "add" || sub === "update" ? await readStdinIfPiped() : null;
+  const res = await postDaemon("/api/memory", { args, stdin: stdin ?? undefined });
+  const output = res && typeof res.output === "string" ? res.output : "";
+  if (res && res.isError) {
+    console.error(output || `memory ${sub} failed`);
+    process.exit(1);
+  }
+  console.log(output);
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const cmd = args[0];
@@ -1578,6 +1603,9 @@ async function main(): Promise<void> {
       break;
     case "skill":
       await cmdSkill(rest);
+      break;
+    case "memory":
+      await cmdMemory(rest);
       break;
     default:
       console.error(`Unknown teacode tool: ${cmd}\n`);

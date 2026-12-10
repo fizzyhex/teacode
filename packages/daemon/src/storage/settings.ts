@@ -49,6 +49,8 @@ export interface DaemonSettings {
   sessionsRoot: string;
   /** The app icon on this device (Devices -> This device -> App icon). */
   appIcon: AppIcon;
+  /** Agent memory across sessions (Devices -> This device -> Memory; see memory/). Off by default. */
+  memory: boolean;
 }
 
 /** The sessions root when settings.json has none (kept here so settings has no dependency on session folders). */
@@ -117,6 +119,7 @@ export function readSettings(home: string): DaemonSettings {
     nicknames: parseNicknames(raw.nicknames),
     pushIdleMinutes: cleanIdleMinutes(raw.pushIdleMinutes),
     appIcon: parseAppIcon(raw.appIcon),
+    memory: raw.memory === true,
     sessionsRoot: typeof raw.sessionsRoot === "string" && raw.sessionsRoot.trim() ? raw.sessionsRoot.trim() : DEFAULT_SESSIONS_ROOT,
   };
 }
@@ -198,7 +201,7 @@ export function mergeEndpointKeys(
 }
 
 /** What clients see: keys are never sent. */
-export function settingsInfo(s: DaemonSettings): DaemonSettingsInfo {
+export function settingsInfo(s: DaemonSettings, extra: { memoryDir?: string } = {}): DaemonSettingsInfo {
   return {
     approvals: s.approvals.mode !== "unrestricted",
     approvalMode: s.approvals.mode,
@@ -212,5 +215,7 @@ export function settingsInfo(s: DaemonSettings): DaemonSettingsInfo {
     })),
     pushIdleMinutes: s.pushIdleMinutes,
     appIcon: s.appIcon,
+    memory: s.memory,
+    ...(extra.memoryDir ? { memoryDir: extra.memoryDir } : {}),
   };
 }

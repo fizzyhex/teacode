@@ -39,6 +39,7 @@ import {
   gitSwitch,
 } from "../git/git.ts";
 import { FileSearchIndex } from "../storage/file-search.ts";
+import { memoryRoot } from "../memory/memory-store.ts";
 import { resolveCwd } from "../storage/paths.ts";
 import {
   cleanNickname,
@@ -1859,14 +1860,16 @@ export class DaemonRpcServer implements UiCommandRouter {
 
       // --- Daemon settings -----------------------------------------------------
       case "settings.get":
-        return settingsInfo(readSettings(this.home));
+        return settingsInfo(readSettings(this.home), { memoryDir: memoryRoot(this.home) });
       case "settings.set": {
         const patch: {
           availableToDevices?: boolean;
           endpoints?: ReturnType<typeof mergeEndpointKeys>;
           pushIdleMinutes?: number;
           appIcon?: ReturnType<typeof parseAppIcon>;
+          memory?: boolean;
         } = {};
+        if (typeof params.memory === "boolean") patch.memory = params.memory;
         if (typeof params.availableToDevices === "boolean") patch.availableToDevices = params.availableToDevices;
         if (typeof params.pushIdleMinutes === "number") patch.pushIdleMinutes = params.pushIdleMinutes;
         if (params.appIcon) patch.appIcon = parseAppIcon(params.appIcon);
@@ -1887,7 +1890,7 @@ export class DaemonRpcServer implements UiCommandRouter {
         // Off stops it; RemoteManager only ever removes the serve handler teacode configured.
         if (patch.availableToDevices === true) void this.remote.serveStart().catch(() => {});
         else if (patch.availableToDevices === false) void this.remote.serveStop().catch(() => {});
-        const info: DaemonSettingsInfo = settingsInfo(saved);
+        const info: DaemonSettingsInfo = settingsInfo(saved, { memoryDir: memoryRoot(this.home) });
         this.broadcastEvent({ type: "settings.updated", settings: info });
         return info;
       }

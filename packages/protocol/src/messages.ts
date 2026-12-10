@@ -1446,6 +1446,10 @@ export const DaemonSettingsInfoSchema = z.object({
   pushIdleMinutes: z.number().int().min(1).max(240).optional(),
   /** The app icon on this device (desktop window and shortcut, PWA favicon and manifest). Missing: the default. */
   appIcon: AppIconSchema.optional(),
+  /** Agents keep memory across sessions (`tc memory`). Default off; missing (an older daemon): off. */
+  memory: z.boolean().optional(),
+  /** Where memory is kept on the daemon's machine (`<TEACODE_HOME>/memory`), for "open folder". */
+  memoryDir: z.string().optional(),
 });
 export type DaemonSettingsInfo = z.infer<typeof DaemonSettingsInfoSchema>;
 
@@ -1981,6 +1985,7 @@ export const RpcMethods = {
     pushIdleMinutes: z.number().int().min(1).max(240).optional(),
     endpoints: z.array(OpenAICompatEndpointSchema).max(32).optional(),
     appIcon: AppIconSchema.optional(),
+    memory: z.boolean().optional(),
   }),
 
   // --- Tips (owner only): decisions left for the user (see tips.ts) ---

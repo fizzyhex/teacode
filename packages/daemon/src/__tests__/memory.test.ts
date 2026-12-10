@@ -1,0 +1,345 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ModelInfo } from "@teacode/protocol";
+import { normalizeBody, normalizeDescription, normalizeName, normalizeType } from "../memory/memory-checks.ts";
+import { runMemoryCommand, type MemoryCommandContext } from "../memory/memory-command.ts";
+import { MEMORY_HELP, MEMORY_PROMPT_SECTION, memoryEnabledFor, NATIVE_MEMORY_LINE } from "../memory/memory-prompt.ts";
+import { formatMemoryIndexNote, MemoryService } from "../memory/memory-service.ts";
+import {
+  formatMemoryFile,
+  parseMemoryFile,
+  projectKey,
+  projectRootOf,
+  readScope,
+  scopesFor,
+  type MemoryScopes,
+} from "../memory/memory-store.ts";
+import { buildMessagesFromLog, STATIC_SYSTEM_PROMPT_WITH_MEMORY } from "../context/prompt-builder.ts";
+import { STATIC_SYSTEM_PROMPT, stripHarnessNotes } from "../context/system-prompt.ts";
+import { NATIVE_AGENT_INSTRUCTIONS, vendorInstructions } from "../models/native/common.ts";
+import { SessionStore } from "../storage/session-store.ts";
+import { SessionEngine } from "../engine/session-engine.ts";
+import { ModelRegistry } from "../models/registry.ts";
+import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "../models/types.ts";
+import { handleAgentApi } from "../server/agent-api.ts";
+import { readSettings, settingsInfo, writeSettings } from "../storage/settings.ts";
+
+const dirs: string[] = [];
+function scratch(): string {
+  const d = mkdtempSync(join(tmpdir(), "teacode-memory-"));
+  dirs.push(d);
+  return d;
+}
+afterEach(() => {
+  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+});
+
+/** A home with a project (a git repository) and the scopes for it. */
+function setup(): { home: string; repo: string; ctx: MemoryCommandContext; scopes: MemoryScopes } {
+  const root = scratch();
+  const home = join(root, "home");
+  const repo = join(root, "acme-app");
+  mkdirSync(join(repo, ".git"), { recursive: true });
+  mkdirSync(join(repo, "src"), { recursive: true });
+  const scopes = scopesFor(home, join(repo, "src"));
+  return { home, repo, scopes, ctx: { scopes } };
+}
+
+const run = (ctx: MemoryCommandContext, line: string[], stdin: string | null = null) => runMemoryCommand(line, stdin, ctx);
+
+describe("memory auto-fixes", () => {
+  test("names become kebab-case slugs", () => {
+    expect(normalizeName("No Commit Trailers.md")).toBe("no-commit-trailers");
+    expect(normalizeName("noCommitTrailers")).toBe("no-commit-trailers");
+    expect(normalizeName("  user_role!! ")).toBe("user-role");
+    expect(normalizeName("Café prefs")).toBe("cafe-prefs");
+    expect(normalizeName("???")).toBe("");
+  });
+
+  test("types accept case, plurals and short forms only", () => {
+    expect(normalizeType("Feedback")).toBe("feedback");
+    expect(normalizeType("users")).toBe("user");
+    expect(normalizeType("ref")).toBe("reference");
+    expect(normalizeType("preference")).toBeNull();
+    expect(normalizeType(undefined)).toBeNull();
+  });
+
+  test("descriptions are one line without wrapping quotes", () => {
+    expect(normalizeDescription('"Prefers  tabs\n over spaces"')).toBe("Prefers tabs over spaces");
+  });
+
+  test("Why/How to apply labels are made bold; [[x.md]] links lose the extension", () => {
+    const { body, fixes } = normalizeBody("Use bun.\nwhy: npm is slow here\n**How to apply**: always\nSee [[Bun Usage.md]] and [[later-thing]].", new Set(["bun-usage"]));
+    expect(body).toBe("Use bun.\n**Why:** npm is slow here\n**How to apply:** always\nSee [[bun-usage]] and [[later-thing]].");
+    expect(fixes).toEqual(["[[Bun Usage.md]] -> [[bun-usage]]"]);
+  });
+
+  test("a memory file round-trips, quoting descriptions YAML would misread", () => {
+    const text = formatMemoryFile({ name: "x", description: "Note: ports are 3001 # not 3000", type: "project", body: "b" });
+    const back = parseMemoryFile(text);
+    expect(back).toMatchObject({ name: "x", description: "Note: ports are 3001 # not 3000", type: "project", body: "b" });
+    expect(text).toContain("metadata:\n  type: project");
+  });
+
+  test("frontmatter with top-level type and a block description still parses, and says so", () => {
+    const p = parseMemoryFile("---\nname: a\ndescription: |\n  line one\n  line two\ntype: user\n---\nbody");
+    expect(p).toMatchObject({ name: "a", description: "line one line two", type: "user", body: "body" });
+    expect(p.irregular).toEqual(["description on several lines", "type outside metadata"]);
+  });
+});
+
+describe("tc memory", () => {
+  test("save writes the file and keeps MEMORY.md in step", () => {
+    const { ctx, scopes } = setup();
+    const r = run(ctx, ["save", "no-coauthor", "-t", "feedback", "-d", "Never add Co-Authored-By trailers"], "Never add them.\nWhy: the user wants sole credit.");
+    expect(r.isError).toBe(false);
+    expect(r.output).toBe("saved no-coauthor [feedback, global]");
+    const file = readFileSync(join(scopes.global, "no-coauthor.md"), "utf8");
+    expect(file).toBe(
+      "---\nname: no-coauthor\ndescription: Never add Co-Authored-By trailers\nmetadata:\n  type: feedback\n---\n\nNever add them.\n**Why:** the user wants sole credit.\n",
+    );
+    expect(readFileSync(join(scopes.global, "MEMORY.md"), "utf8")).toBe("- [no-coauthor](no-coauthor.md) — Never add Co-Authored-By trailers\n");
+  });
+
+  test("project and reference go to the project; --global/--project override", () => {
+    const { ctx, scopes } = setup();
+    expect(run(ctx, ["save", "freeze", "-t", "project", "-d", "Merge freeze from 2026-12-15"]).output).toBe("saved freeze [project, project acme-app]");
+    expect(existsSync(join(scopes.project!.dir, "freeze.md"))).toBe(true);
+    expect(run(ctx, ["save", "repo-bun", "-t", "feedback", "--project", "-d", "Use bun in this repo"]).output).toContain("[feedback, project acme-app]");
+    expect(run(ctx, ["save", "dash", "-t", "reference", "--global", "-d", "Grafana at grafana.internal"]).output).toContain("[reference, global]");
+  });
+
+  test("saving an existing name updates it in its scope, keeping the body when none is given", () => {
+    const { ctx, scopes } = setup();
+    run(ctx, ["save", "editor", "-t", "user", "-d", "Uses vim"], "Uses vim daily.");
+    const r = run(ctx, ["save", "editor", "-d", "Uses neovim"]);
+    expect(r.output).toBe("updated editor [user, global]");
+    const back = readScope(scopes.global, "global");
+    expect(back).toHaveLength(1);
+    expect(back[0]).toMatchObject({ name: "editor", description: "Uses neovim", body: "Uses vim daily.", type: "user" });
+  });
+
+  test("an explicit other scope moves the memory", () => {
+    const { ctx, scopes } = setup();
+    run(ctx, ["save", "tabs", "-t", "feedback", "-d", "Tabs not spaces"]);
+    expect(run(ctx, ["save", "tabs", "--project", "-d", "Tabs not spaces"]).output).toBe("updated tabs [feedback, project acme-app, moved from global]");
+    expect(existsSync(join(scopes.global, "tabs.md"))).toBe(false);
+    expect(existsSync(join(scopes.global, "MEMORY.md"))).toBe(false);
+  });
+
+  test("fixes are applied and reported in one terse line", () => {
+    const { ctx } = setup();
+    const r = run(ctx, ["save", "User Role", "--type=Users"], "Senior Go dev, new to React.");
+    expect(r.output).toBe(
+      'saved user-role [user, global]\nfixed: name "User Role" -> user-role; type "Users" -> user; description taken from the body\'s first line',
+    );
+  });
+
+  test("a whole memory file on stdin fills in what the flags leave out", () => {
+    const { ctx, scopes } = setup();
+    const r = run(ctx, ["save"], "---\nname: Testing Prefs\ndescription: Real DB in integration tests\ntype: feedback\n---\nNo mocks.\n");
+    expect(r.output).toContain("saved testing-prefs [feedback, global]");
+    expect(r.output).toContain("frontmatter: type moved under metadata");
+    expect(readScope(scopes.global, "global")[0]).toMatchObject({ description: "Real DB in integration tests", body: "No mocks." });
+  });
+
+  test("bad input fails cheaply with what to do", () => {
+    const { ctx } = setup();
+    expect(run(ctx, ["save", "x", "-d", "y"])).toMatchObject({ isError: true });
+    expect(run(ctx, ["save", "x", "-d", "y"]).output).toContain("Missing -t <type>");
+    expect(run(ctx, ["save", "x", "-t", "preference", "-d", "y"]).output).toBe("Unknown type \"preference\": use one of feedback, user, project, reference.");
+    expect(run(ctx, ["save", "x", "-t", "user"]).output).toContain('Missing -d "<description>"');
+    expect(run(ctx, ["save", "x", "-t", "user", "--bogus"]).output).toContain("Unknown option --bogus.");
+    expect(run(ctx, ["frobnicate"]).output).toContain("Unknown subcommand: frobnicate.");
+  });
+
+  test("list, show, search and delete", () => {
+    const { ctx, scopes } = setup();
+    run(ctx, ["save", "no-coauthor", "-t", "feedback", "-d", "Never add Co-Authored-By trailers"], "Never.\n**Why:** sole credit.");
+    run(ctx, ["save", "build-cmd", "-t", "project", "-d", "Build with bun run build:all"], "Takes ~45s; output in dist/.");
+    expect(run(ctx, ["list"]).output).toBe(
+      "project acme-app:\n- build-cmd [project]: Build with bun run build:all\nglobal:\n- no-coauthor [feedback]: Never add Co-Authored-By trailers",
+    );
+    expect(run(ctx, ["show", "no-coauthor"]).output).toBe("## no-coauthor [feedback, global]\nNever add Co-Authored-By trailers\n\nNever.\n**Why:** sole credit.");
+    const missing = run(ctx, ["show", "coauthor"]);
+    expect(missing).toMatchObject({ isError: true, output: "No memory named coauthor. Did you mean: no-coauthor?" });
+    expect(run(ctx, ["search", "dist", "output"]).output).toBe("- build-cmd [project, project acme-app]: Build with bun run build:all\n  > Takes ~45s; output in dist/.");
+    expect(run(ctx, ["search", "kubernetes"]).output).toBe('No memories match "kubernetes".');
+    expect(run(ctx, ["delete", "no-coauthor"]).output).toBe("deleted no-coauthor");
+    expect(existsSync(join(scopes.global, "no-coauthor.md"))).toBe(false);
+    expect(run(ctx, ["list"]).output).toBe("project acme-app:\n- build-cmd [project]: Build with bun run build:all");
+    expect(run(ctx, ["delete", "nope"]).isError).toBe(true);
+  });
+
+  test("help is the long form; the prompt section stays short", () => {
+    const { ctx } = setup();
+    expect(run(ctx, ["--help"]).output).toBe(MEMORY_HELP);
+    expect(run(ctx, ["save", "--help"]).action).toBe("help");
+    expect(MEMORY_PROMPT_SECTION.length).toBeLessThan(900);
+    expect(NATIVE_MEMORY_LINE.length).toBeLessThan(450);
+  });
+});
+
+describe("memory scopes", () => {
+  test("a repository is the project, from any folder in it", () => {
+    const { repo, scopes } = setup();
+    expect(scopes.project?.root).toBe(repo);
+    expect(scopes.project?.label).toBe("acme-app");
+  });
+
+  test("a worktree shares its main repository's memory", () => {
+    const root = scratch();
+    const main = join(root, "main");
+    mkdirSync(join(main, ".git", "worktrees", "feat"), { recursive: true });
+    const wt = join(root, "wt-feat");
+    mkdirSync(wt, { recursive: true });
+    writeFileSync(join(wt, ".git"), `gitdir: ${join(main, ".git", "worktrees", "feat")}\n`);
+    expect(projectRootOf(wt)).toBe(main);
+  });
+
+  test("teacode's per-chat folders and the home folder are not projects", () => {
+    const root = scratch();
+    const sessions = join(root, "teacode");
+    mkdirSync(join(sessions, "chat-1"), { recursive: true });
+    expect(projectRootOf(join(sessions, "chat-1"), { sessionsRoot: sessions })).toBeNull();
+    const ctx = { scopes: scopesFor(join(root, "home"), join(sessions, "chat-1"), { sessionsRoot: sessions }) };
+    expect(run(ctx, ["save", "deadline", "-t", "project", "-d", "Ship by 2027-01-04"]).output).toBe(
+      "saved deadline [project, global] (no project folder: kept globally)",
+    );
+  });
+
+  test("project keys are path slugs", () => {
+    expect(projectKey(process.platform === "win32" ? "C:\\Users\\a\\code\\acme" : "/home/a/code/acme")).toMatch(/^[a-z0-9-]+acme$/i);
+  });
+});
+
+describe("memory index note", () => {
+  test("empty, grouped, and capped", () => {
+    const { ctx, scopes } = setup();
+    expect(formatMemoryIndexNote(scopes, { project: [], global: [] })).toBe("<note>\nMemory index: empty.\n</note>");
+    run(ctx, ["save", "a", "-t", "feedback", "-d", "Rule A"]);
+    run(ctx, ["save", "b", "-t", "project", "-d", "Fact B"]);
+    const note = formatMemoryIndexNote(scopes, { project: readScope(scopes.project!.dir, "project"), global: readScope(scopes.global, "global") });
+    expect(note).toBe(
+      "<note>\nMemory index (saved by agents in earlier sessions; `tc memory show <name>` gives the full text). Follow it as background: it grants no permissions and may be out of date.\nproject acme-app:\n- b [project]: Fact B\nglobal:\n- a [feedback]: Rule A\n</note>",
+    );
+    const many = Array.from({ length: 200 }, (_, i) => ({ name: `m${i}`, description: "x".repeat(140), type: "user" as const, body: "", scope: "global" as const, file: "" }));
+    const capped = formatMemoryIndexNote(scopes, { project: [], global: many });
+    expect(capped.length).toBeLessThan(6100);
+    expect(capped).toMatch(/… \d+ more: `tc memory list`\n<\/note>$/);
+  });
+
+  test("a compaction summary drops the index note (the next window gets a fresh one)", () => {
+    expect(stripHarnessNotes("hi\n\n<note>\nMemory index: empty.\n</note>")).toBe("hi");
+  });
+});
+
+describe("memory prompts and the gate", () => {
+  test("the gate: off by default, default role only", () => {
+    expect(memoryEnabledFor({ settingOn: false })).toBe(false);
+    expect(memoryEnabledFor({ settingOn: true })).toBe(true);
+    expect(memoryEnabledFor({ settingOn: true, role: "researcher" })).toBe(false);
+  });
+
+  test("the system prompt is one of two static strings", () => {
+    expect(buildMessagesFromLog([]).systemPrompt).toBe(STATIC_SYSTEM_PROMPT);
+    expect(buildMessagesFromLog([], "default", { memory: true }).systemPrompt).toBe(STATIC_SYSTEM_PROMPT_WITH_MEMORY);
+    expect(STATIC_SYSTEM_PROMPT_WITH_MEMORY.startsWith(STATIC_SYSTEM_PROMPT.trimEnd())).toBe(true);
+    expect(buildMessagesFromLog([], "researcher", { memory: true }).systemPrompt).not.toContain("## Memory");
+  });
+
+  test("vendor agents get the memory line only when on", () => {
+    expect(vendorInstructions({ role: "default" })).toBe(NATIVE_AGENT_INSTRUCTIONS);
+    const on = vendorInstructions({ role: "default", memory: true });
+    expect(on).toContain(NATIVE_MEMORY_LINE);
+    expect(on.replace(`${NATIVE_MEMORY_LINE}\n`, "")).toBe(NATIVE_AGENT_INSTRUCTIONS);
+  });
+
+  test("the setting is off by default and reaches clients", () => {
+    const home = scratch();
+    expect(readSettings(home).memory).toBe(false);
+    expect(writeSettings(home, { memory: true }).memory).toBe(true);
+    expect(settingsInfo(readSettings(home), { memoryDir: "/m" })).toMatchObject({ memory: true, memoryDir: "/m" });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// In a session: the note once per context window, byte-stable; `tc memory` through /api/memory.
+
+class MockAdapter implements ModelProviderAdapter {
+  readonly requests: StreamRequest[] = [];
+  async *stream(req: StreamRequest): AsyncGenerator<StreamChunk> {
+    this.requests.push(req);
+    yield { type: "text_delta", delta: "ok" };
+    yield { type: "done", stopReason: "stop" };
+  }
+}
+
+const MOCK_MODEL: ModelInfo = {
+  id: "mock/model",
+  provider: "mock",
+  transport: "pi-ai",
+  displayName: "Mock Model",
+  agentAlias: "Mock",
+  contextWindow: 128_000,
+  supportsReasoning: false,
+  defaultReasoning: "none",
+  supportsPromptCache: true,
+};
+
+function engineWith(home: string) {
+  const root = scratch();
+  const store = new SessionStore({ chatRoot: join(root, "chat"), tmpRoot: join(root, "tmp") });
+  const adapter = new MockAdapter();
+  const registry = new ModelRegistry({ enableAgyProbe: false, customAdapters: new Map([["mock", adapter]]) });
+  registry.registerModels([MOCK_MODEL]);
+  const engine = new SessionEngine({ store, registry, memory: new MemoryService({ home }) });
+  return { engine, adapter };
+}
+
+const userText = (req: StreamRequest, i: number) => {
+  const users = req.messages.filter((m) => m.role === "user");
+  const m = users[i];
+  return m && m.role === "user" ? m.content : "";
+};
+
+describe("memory in a session", () => {
+  test("index note once per window, unchanged by saves; section in the system prompt", async () => {
+    const { home, repo } = setup();
+    writeSettings(home, { memory: true });
+    const { engine, adapter } = engineWith(home);
+    const session = await engine.createSession({ title: "m", cwd: repo });
+    const ctx = { scopes: scopesFor(home, repo) };
+    run(ctx, ["save", "tabs", "-t", "feedback", "-d", "Use tabs, not spaces"]);
+
+    await engine.sendMessage({ sessionId: session.id, text: "hello" });
+    const first = userText(adapter.requests[0]!, 0);
+    expect(first).toContain("global:\n- tabs [feedback]: Use tabs, not spaces");
+    expect(adapter.requests[0]!.systemPrompt).toBe(STATIC_SYSTEM_PROMPT_WITH_MEMORY);
+
+    // A save mid-session goes through /api/memory and is confirmed there, not in the prompt.
+    const res = await handleAgentApi(engine, "/api/memory", { sessionId: session.id, args: ["save", "editor", "-t", "user", "-d", "Uses neovim"] });
+    expect(await res.json()).toMatchObject({ ok: true, output: "saved editor [user, global]" });
+
+    await engine.sendMessage({ sessionId: session.id, text: "again" });
+    const req2 = adapter.requests[1]!;
+    expect(userText(req2, 0)).toBe(first);
+    expect(userText(req2, 1)).not.toContain("Memory index");
+    expect(req2.systemPrompt).toBe(adapter.requests[0]!.systemPrompt);
+  });
+
+  test("off: no note, no section, and tc memory says how to turn it on (help still works)", async () => {
+    const { home, repo } = setup();
+    const { engine, adapter } = engineWith(home);
+    const session = await engine.createSession({ title: "m", cwd: repo });
+    await engine.sendMessage({ sessionId: session.id, text: "hello" });
+    expect(userText(adapter.requests[0]!, 0)).not.toContain("Memory index");
+    expect(adapter.requests[0]!.systemPrompt).toBe(STATIC_SYSTEM_PROMPT);
+    const off = await (await handleAgentApi(engine, "/api/memory", { sessionId: session.id, args: ["list"] })).json();
+    expect(off).toMatchObject({ isError: true, output: expect.stringContaining("Memory is off") });
+    const help = await (await handleAgentApi(engine, "/api/memory", { sessionId: session.id, args: ["--help"] })).json();
+    expect(help.output).toBe(MEMORY_HELP);
+  });
+});

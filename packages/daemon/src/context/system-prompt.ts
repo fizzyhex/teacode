@@ -580,6 +580,7 @@ const HARNESS_NOTE_BODIES: readonly RegExp[] = [
   /^Tuneables are parameterised Markdown links\b/,
   /^Available skills \(run `tc skill <name>`/,
   /^MCP servers the user has turned on\b/,
+  /^Memory index\b/,
 ];
 const HELP_BODIES = [DELEGATE_HELP, TAB_HELP].map((h) => h.trim());
 const BROWSER_HELP_BODY = BROWSER_HELP.trim();

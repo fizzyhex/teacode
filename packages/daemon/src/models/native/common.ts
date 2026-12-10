@@ -4,6 +4,8 @@ import { fileURLToPath } from "node:url";
 import { selfCommand } from "../../runtime.ts";
 import { computeCompactDiff } from "../../tools/file-tools.ts";
 import type { CanonicalMessage, StreamChunk, StreamRequest } from "../types.ts";
+import { LICENSING_SYSTEM_PROMPT } from "../../context/system-prompt.ts";
+import { NATIVE_MEMORY_LINE } from "../../memory/memory-prompt.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 export const MCP_BASH_SERVER_PATH = resolve(__dirname, "../../tools/mcp-bash-server.ts");
@@ -23,6 +25,18 @@ Keep using your own tools for files, search and shell work. TeaCode adds a \`tea
 - \`tc skill <name|list>\`: load one of the user's skills
 Images the user attaches are included in their message as images; look at them there. \`tc read\` reads text and images only: for any other file type (PDF, audio, video and so on), use your own file-reading tool.
 When you create something visual (an SVG, chart or screenshot), embed it in your reply with Markdown image syntax and an absolute path so it renders inline.`;
+
+/** NATIVE_AGENT_INSTRUCTIONS with the memory line (its own static variant, so each stays cacheable). */
+export const NATIVE_AGENT_INSTRUCTIONS_WITH_MEMORY = NATIVE_AGENT_INSTRUCTIONS.replace(
+  "- `tc skill <name|list>`: load one of the user's skills\n",
+  `- \`tc skill <name|list>\`: load one of the user's skills\n${NATIVE_MEMORY_LINE}\n`,
+);
+
+/** The standing instructions a vendor agent gets for this request. */
+export function vendorInstructions(req: Pick<StreamRequest, "role" | "memory">): string {
+  if (req.role === "licensing") return LICENSING_SYSTEM_PROMPT;
+  return req.memory ? NATIVE_AGENT_INSTRUCTIONS_WITH_MEMORY : NATIVE_AGENT_INSTRUCTIONS;
+}
 
 export interface McpServerSpec {
   name: string;
