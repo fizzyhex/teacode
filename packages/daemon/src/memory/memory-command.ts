@@ -1,6 +1,17 @@
-import { existsSync, rmSync } from "node:fs";
-import { join } from "node:path";
-import { normalizeBody, normalizeDescription, normalizeName, normalizeType } from "./memory-checks.ts";
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
+import {
+  mentionedPaths,
+  NEAR_DUPLICATE,
+  normalizeBody,
+  normalizeDescription,
+  normalizeName,
+  normalizeType,
+  overlap,
+  relativeDates,
+  type MemoryHint,
+} from "./memory-checks.ts";
 import { MEMORY_HELP } from "./memory-prompt.ts";
 import {
   clip,
@@ -29,15 +40,60 @@ export interface MemoryCommandResult {
   detail?: string;
   /** The subcommand that ran (`help` for the help). */
   action: string;
+  /** The files a save or delete changed, with what they held before and after (null: no file), for undo. */
+  changes?: MemoryFileChange[];
+}
+
+export interface MemoryFileChange {
+  path: string;
+  before: string | null;
+  after: string | null;
+}
+
+/** A file's text, or null when there is none. */
+export function readOrNull(path: string): string | null {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return null;
+  }
 }
 
 export interface MemoryCommandContext {
   scopes: MemoryScopes;
   /** Today, for messages that name dates. */
   now?: Date;
+  /** Which hints to give (see memory-checks.ts); none when left out. */
+  hints?: ReadonlySet<MemoryHint>;
+  /** The session's folder: relative paths in memories resolve against the project, else this. */
+  cwd?: string;
+  /** This agent's memory use so far in the session (for the help-first hint). */
+  session?: { helpSeen: boolean; saved: number };
 }
 
+/** Where a path a memory names is, or null when it can't be told (relative, with no folder). */
+function resolveMentioned(path: string, ctx: MemoryCommandContext): string | null {
+  if (/^~[\\/]/.test(path)) return join(homedir(), path.slice(2));
+  if (isAbsolute(path) || /^[A-Za-z]:[\\/]/.test(path)) return path;
+  const base = ctx.scopes.project?.root ?? ctx.cwd;
+  return base ? resolve(base, path) : null;
+}
+
+/** The paths `text` names that don't exist (any more). */
+export function missingPaths(text: string, ctx: MemoryCommandContext): string[] {
+  return mentionedPaths(text).filter((p) => {
+    const abs = resolveMentioned(p, ctx);
+    return abs !== null && !existsSync(abs);
+  });
+}
+
+const where = (ctx: MemoryCommandContext) => ctx.scopes.project?.label ?? "this folder";
+
 const USAGE = "Usage: tc memory <save|list|show|search|delete> ... (`tc memory --help` for the format)";
+
+const SAVE_USAGE =
+  'Usage: tc memory save <short-name> -t <feedback|user|project|reference> -d "<the fact in one line>" ["<body>"] [--project|--global]\n' +
+  'e.g. tc memory save tabs-not-spaces -t feedback -d "Indent with tabs, never spaces" "Why: their screen reader reads every space."';
 
 const err = (action: string, output: string, title = `memory ${action}`): MemoryCommandResult => ({
   output,
@@ -51,7 +107,10 @@ export function runMemoryCommand(args: string[], stdin: string | null, ctx: Memo
   const sub = (args[0] ?? "").toLowerCase();
   const rest = args.slice(1);
   if (!sub || sub === "--help" || sub === "-h" || sub === "help" || rest.includes("--help") || rest.includes("-h")) {
-    return { output: MEMORY_HELP, isError: false, title: "memory --help", action: "help" };
+    if (ctx.session) ctx.session.helpSeen = true;
+    // Today's date with it: memories need absolute dates, and not every agent is told the date.
+    const output = `${MEMORY_HELP}\n\nToday is ${isoToday(ctx.now ?? new Date())}.`;
+    return { output, isError: false, title: "memory --help", action: "help" };
   }
   try {
     switch (sub) {
@@ -118,6 +177,11 @@ function parseSaveArgs(args: string[]): SaveArgs | string {
         break;
       case "-b":
       case "--body":
+      case "-m":
+      case "--text":
+      case "--content":
+      case "--note":
+      case "--message":
         out.body.push(value() ?? "");
         break;
       case "--project":
@@ -135,7 +199,10 @@ function parseSaveArgs(args: string[]): SaveArgs | string {
       }
       default:
         if (/^--?[A-Za-z]/.test(a) && a.length > 1) return `Unknown option ${a}.`;
-        if (out.name === undefined) out.name = a;
+        // `save global <name> ...`: a scope where the name goes.
+        if (out.name === undefined && out.scope === undefined && /^(global|project)$/i.test(a) && i < args.length - 1) {
+          out.scope = a.toLowerCase() as MemoryScope;
+        } else if (out.name === undefined) out.name = a;
         else out.body.push(a);
     }
   }
@@ -147,19 +214,41 @@ function defaultScope(type: MemoryType): MemoryScope {
   return type === "user" || type === "feedback" ? "global" : "project";
 }
 
+/** A short name from a sentence: its first few words that say something. */
+function shortName(text: string): string {
+  return normalizeName(firstLine(text))
+    .split("-")
+    .filter((w) => !NAME_FILLER.has(w))
+    .slice(0, 5)
+    .join("-");
+}
+
+const NAME_FILLER = new Set(["a", "an", "the", "to", "of", "is", "are", "be", "s", "user", "users", "i", "my", "that", "should"]);
+
+/** How many words a name can have before it is taken for the memory's text. */
+const SENTENCE_WORDS = 7;
+
 function save(args: string[], stdin: string | null, ctx: MemoryCommandContext): MemoryCommandResult {
   const parsed = parseSaveArgs(args);
-  if (typeof parsed === "string") return err("save", `${parsed}\nUsage: tc memory save <name> -t <type> -d "<description>" [--project|--global] [body]`);
+  if (typeof parsed === "string") return err("save", `${parsed}\n${SAVE_USAGE}`);
 
   // The body: positional text, else stdin. A whole memory file (frontmatter) fills in what the flags left out.
   let bodyText = parsed.body.join(" ").trim();
   if (!bodyText && stdin) bodyText = stdin;
-  const file = parseMemoryFile(bodyText);
   const fixes: string[] = [];
 
-  const rawName = parsed.name ?? file.name ?? "";
+  // A sentence where the name goes is the memory's text, given without a name.
+  let rawName = parsed.name ?? "";
+  if (rawName.trim().split(/\s+/).length >= SENTENCE_WORDS && !bodyText.trim()) {
+    bodyText = rawName.trim();
+    rawName = shortName(parsed.description || bodyText);
+    fixes.push(`the text in the name's place became the body, named ${rawName}`);
+  }
+  const file = parseMemoryFile(bodyText);
+  if (!rawName) rawName = file.name ?? "";
+
   const name = normalizeName(rawName);
-  if (!name) return err("save", `Missing <name>. Usage: tc memory save <name> -t <${MEMORY_TYPES.join("|")}> -d "<description>" [body]`);
+  if (!name) return err("save", `Missing <name>.\n${SAVE_USAGE}`);
   if (name !== rawName.trim()) fixes.push(`name "${rawName.trim()}" -> ${name}`);
 
   const all = readAll(ctx.scopes);
@@ -169,11 +258,14 @@ function save(args: string[], stdin: string | null, ctx: MemoryCommandContext): 
   let type = normalizeType(rawType);
   if (!type && rawType === undefined && existing) type = existing.type;
   if (!type) {
+    const scopeWord = /^(global|project|local)$/i.test(rawType?.trim() ?? "");
     return err(
       "save",
       rawType === undefined
-        ? `Missing -t <type>: one of ${MEMORY_TYPES.join(", ")} (\`tc memory --help\` says which is which).`
-        : `Unknown type "${rawType}": use one of ${MEMORY_TYPES.join(", ")}.`,
+        ? `Missing -t <type>: one of ${MEMORY_TYPES.join(", ")} (\`tc memory --help\` says which is which).\n${SAVE_USAGE}`
+        : scopeWord
+          ? `"${rawType}" is where it is kept, not a type: use --${rawType!.trim().toLowerCase() === "global" ? "global" : "project"}, and -t one of ${MEMORY_TYPES.join(", ")}.\n${SAVE_USAGE}`
+          : `Unknown type "${rawType}": use one of ${MEMORY_TYPES.join(", ")}.\n${SAVE_USAGE}`,
       `memory save ${name}`,
     );
   }
@@ -191,7 +283,7 @@ function save(args: string[], stdin: string | null, ctx: MemoryCommandContext): 
   }
   if (!description) {
     description = existing && !body ? existing.description : firstLine(body);
-    if (!description) return err("save", `Missing -d "<description>": the fact or rule in one line.`, `memory save ${name}`);
+    if (!description) return err("save", `Missing -d "<description>": the fact or rule in one line.\n${SAVE_USAGE}`, `memory save ${name}`);
     if (!existing || body) fixes.push("description taken from the body's first line");
   }
   // An update without a body keeps the old one (e.g. only a better description).
@@ -204,9 +296,13 @@ function save(args: string[], stdin: string | null, ctx: MemoryCommandContext): 
     scopeNote = " (no project folder: kept globally)";
   }
   const dir = dirOf(ctx.scopes, scope)!;
-  writeAtomicSync(join(dir, `${name}.md`), formatMemoryFile({ name, description, type, body: finalBody }));
+  const path = join(dir, `${name}.md`);
+  const text = formatMemoryFile({ name, description, type, body: finalBody });
+  const changes: MemoryFileChange[] = [{ path, before: readOrNull(path), after: text }];
+  writeAtomicSync(path, text);
   let moved = "";
   if (existing && existing.scope !== scope) {
+    changes.push({ path: existing.file, before: readOrNull(existing.file), after: null });
     rmSync(existing.file, { force: true });
     rebuildIndex(dirOf(ctx.scopes, existing.scope)!, existing.scope);
     moved = `, moved from ${existing.scope}`;
@@ -214,10 +310,56 @@ function save(args: string[], stdin: string | null, ctx: MemoryCommandContext): 
   rebuildIndex(dir, scope);
 
   const verb = existing ? "updated" : "saved";
-  const where = scope === "project" ? `project ${ctx.scopes.project!.label}` : "global";
-  const lines = [`${verb} ${name} [${type}, ${where}${moved}]${scopeNote}`];
+  const kept = scope === "project" ? `project ${ctx.scopes.project!.label}` : "global";
+  const lines = [`${verb} ${name} [${type}, ${kept}${moved}]${scopeNote}`];
   if (fixes.length) lines.push(`fixed: ${fixes.join("; ")}`);
-  return { output: lines.join("\n"), isError: false, title: `memory save ${name}`, detail: verb, action: "save" };
+  lines.push(...saveHints({ name, description, body: finalBody, isNew: !existing, others: all.filter((r) => r.name !== name) }, ctx));
+  // The row reads "memory · Saved no-coauthor-trailer".
+  const title = `${verb === "saved" ? "Saved" : "Updated"} ${name}`;
+  return { output: lines.join("\n"), isError: false, title, detail: verb, action: "save", changes };
+}
+
+/** The `hint:` lines for a save (only the hints switched on). */
+function saveHints(
+  m: { name: string; description: string; body: string; isNew: boolean; others: MemoryRecord[] },
+  ctx: MemoryCommandContext,
+): string[] {
+  const on = ctx.hints ?? new Set<MemoryHint>();
+  const out: string[] = [];
+  const text = `${m.description}\n${m.body}`;
+  if (on.has("relative-date")) {
+    const now = ctx.now ?? new Date();
+    for (const d of relativeDates(text, now)) {
+      out.push(
+        d.date
+          ? `hint: "${d.phrase}" will be wrong later: write ${d.date} instead (today is ${isoToday(now)}).`
+          : `hint: "${d.phrase}" will be wrong later: write the absolute date (today is ${isoToday(now)}).`,
+      );
+    }
+  }
+  if (on.has("near-duplicate") && m.isNew) {
+    const best = m.others
+      .map((r) => ({ r, o: overlap(`${m.name} ${m.description}`, `${r.name} ${r.description}`) }))
+      .filter((x) => x.o >= NEAR_DUPLICATE)
+      .sort((a, b) => b.o - a.o)[0];
+    if (best) {
+      out.push(
+        `hint: this may repeat ${best.r.name} ("${clip(best.r.description, 80)}"). If it is the same fact, keep one: save under ${best.r.name} and \`tc memory delete ${m.name}\`.`,
+      );
+    }
+  }
+  if (on.has("missing-path")) {
+    for (const p of missingPaths(text, ctx)) out.push(`hint: ${p} doesn't exist in ${where(ctx)}: check the path.`);
+  }
+  if (on.has("help-first") && ctx.session && !ctx.session.helpSeen && ctx.session.saved === 0) {
+    out.push("hint: `tc memory --help` has the format, the types and what not to save.");
+  }
+  if (ctx.session) ctx.session.saved++;
+  return out;
+}
+
+function isoToday(now: Date): string {
+  return relativeDates("today", now)[0]!.date!;
 }
 
 // ---------------------------------------------------------------------------
@@ -276,7 +418,13 @@ function show(args: string[], ctx: MemoryCommandContext): MemoryCommandResult {
       parts.push(notFound(all, name));
       continue;
     }
-    parts.push(`## ${r.name} [${r.type}, ${scopeHeading(ctx, r.scope)}]\n${r.description}${r.body ? `\n\n${r.body}` : ""}`);
+    let text = `## ${r.name} [${r.type}, ${scopeHeading(ctx, r.scope)}]\n${r.description}${r.body ? `\n\n${r.body}` : ""}`;
+    if (ctx.hints?.has("missing-path")) {
+      for (const p of missingPaths(`${r.description}\n${r.body}`, ctx)) {
+        text += `\ncheck: ${p} no longer exists in ${where(ctx)}. Find where it went before relying on this, then update or delete this memory.`;
+      }
+    }
+    parts.push(text);
   }
   return {
     output: parts.join("\n\n"),
@@ -322,24 +470,27 @@ function remove(args: string[], ctx: MemoryCommandContext): MemoryCommandResult 
   const all = readAll(ctx.scopes);
   const lines: string[] = [];
   const touched = new Set<MemoryScope>();
-  let deleted = 0;
+  const changes: MemoryFileChange[] = [];
+  const gone: string[] = [];
   for (const name of wanted) {
     const r = all.find((x) => x.name === name);
     if (!r || !existsSync(r.file)) {
       lines.push(notFound(all, name));
       continue;
     }
+    changes.push({ path: r.file, before: readOrNull(r.file), after: null });
     rmSync(r.file, { force: true });
     touched.add(r.scope);
-    deleted++;
+    gone.push(name);
     lines.push(`deleted ${name}`);
   }
   for (const scope of touched) rebuildIndex(dirOf(ctx.scopes, scope)!, scope);
   return {
     output: lines.join("\n"),
-    isError: deleted === 0,
-    title: `memory delete ${wanted.join(" ")}`,
-    detail: deleted ? "deleted" : undefined,
+    isError: gone.length === 0,
+    title: gone.length ? `Deleted ${gone.join(", ")}` : `memory delete ${wanted.join(" ")}`,
+    detail: gone.length ? "deleted" : undefined,
     action: "delete",
+    ...(changes.length ? { changes } : {}),
   };
 }

@@ -159,6 +159,7 @@ export const METHOD_RULES = {
 
   "settings.get": owner,
   "settings.set": owner,
+  "memory.undo": owner,
 
   // Tips run commands on this machine when accepted: the owner's alone.
   "tips.list": owner,

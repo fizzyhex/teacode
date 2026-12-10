@@ -1719,6 +1719,12 @@ export class DaemonRpcServer implements UiCommandRouter {
         return {
           ok: await this.engine.approvals.allowDenied(params.sessionId as string, params.toolId as string, params.always === true),
         };
+      case "memory.undo":
+        return this.engine.undoMemoryChange(
+          params.sessionId as string,
+          params.toolId as string,
+          typeof params.subagentId === "string" ? params.subagentId : undefined,
+        );
       case "licensing.set": {
         const model = params.model as string | null;
         const provider = typeof params.provider === "string" && params.provider.trim() ? params.provider.trim() : undefined;

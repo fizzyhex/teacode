@@ -590,6 +590,11 @@ export const ToolRunInfoSchema = z.object({
   finishedAt: z.string().optional(),
   /** How it was reviewed before it ran (see ToolReviewSchema); absent in Unrestricted. */
   review: ToolReviewSchema.optional(),
+  /**
+   * A `tc memory` save or delete the owner can undo from its row (`memory.undo`).
+   * `undone`: it was, and the row says so.
+   */
+  memoryUndo: z.object({ id: z.string(), undone: z.boolean().optional() }).optional(),
 });
 export type ToolRunInfo = z.infer<typeof ToolRunInfoSchema>;
 
@@ -1875,6 +1880,16 @@ export const RpcMethods = {
     sessionId: SessionRefSchema,
     toolId: z.string().max(80),
     always: z.boolean().optional(),
+  }),
+  /**
+   * Owner only. Undoes the `tc memory` save or delete of a session's row (`ToolRunInfo.memoryUndo`):
+   * the memory files go back to what they were, the row says "undone" and the agent is told.
+   * Result: the updated ToolRunInfo.
+   */
+  "memory.undo": z.object({
+    sessionId: SessionRefSchema,
+    toolId: z.string().max(80),
+    subagentId: z.string().max(80).optional(),
   }),
   /** Owner only. Sets or resets the preferred concrete model & reasoning level for the Licensing subagent. */
   "licensing.set": z.object({

@@ -72,3 +72,123 @@ export function normalizeBody(raw: string, names: ReadonlySet<string>): { body: 
   });
   return { body, fixes };
 }
+
+// ---------------------------------------------------------------------------
+// Hints: things that may need rewriting, said in the tool result. Each is a
+// deterministic check; whether it is worth saying was measured live (see
+// scripts/memory-eval.ts), and only the ones that helped are switched on.
+
+/** Hint ids, for turning them on and off in evals. */
+export type MemoryHint = "relative-date" | "near-duplicate" | "missing-path" | "help-first";
+
+/** Text without fenced or inline code (examples are not claims). */
+function prose(text: string): string {
+  return text.replace(/```[\s\S]*?```/g, " ").replace(/`[^`\n]*`/g, " ");
+}
+
+const WEEKDAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+
+function isoDate(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function addDays(d: Date, n: number): Date {
+  const out = new Date(d);
+  out.setDate(out.getDate() + n);
+  return out;
+}
+
+/**
+ * Relative dates ("next Monday", "tomorrow", "in 3 days") with the absolute
+ * date each most likely means, counted from `now`. A memory outlives the day
+ * it was written, so "next Monday" goes wrong a week later.
+ */
+export function relativeDates(text: string, now: Date): Array<{ phrase: string; date?: string }> {
+  const found: Array<{ phrase: string; date?: string }> = [];
+  const seen = new Set<string>();
+  const re =
+    /\b(today|tonight|tomorrow|yesterday|(?:this|next|last|coming)\s+(?:week|month|year|weekend|sunday|monday|tuesday|wednesday|thursday|friday|saturday)|in\s+(\d+)\s+days?|(\d+)\s+days?\s+ago)\b/gi;
+  for (const m of prose(text).matchAll(re)) {
+    const phrase = m[1]!;
+    const key = phrase.toLowerCase().replace(/\s+/g, " ");
+    if (seen.has(key)) continue;
+    seen.add(key);
+    let date: Date | undefined;
+    if (key === "today" || key === "tonight") date = now;
+    else if (key === "tomorrow") date = addDays(now, 1);
+    else if (key === "yesterday") date = addDays(now, -1);
+    else if (m[2]) date = addDays(now, Number(m[2]));
+    else if (m[3]) date = addDays(now, -Number(m[3]));
+    else {
+      const [which, unit] = key.split(" ") as [string, string];
+      const wd = WEEKDAYS.indexOf(unit);
+      if (wd >= 0) {
+        const ahead = (wd - now.getDay() + 7) % 7;
+        if (which === "last") date = addDays(now, -(((now.getDay() - wd + 7) % 7) || 7));
+        else if (which === "next") date = addDays(now, ahead === 0 ? 7 : ahead);
+        else date = addDays(now, ahead);
+      } else if (unit === "week" && which !== "this") {
+        // The Monday of that week.
+        const monday = addDays(now, -((now.getDay() + 6) % 7));
+        date = addDays(monday, which === "last" ? -7 : 7);
+      }
+    }
+    found.push({ phrase, ...(date ? { date: isoDate(date) } : {}) });
+  }
+  return found;
+}
+
+const STOPWORDS = new Set(
+  "a an the and or of to in on for with that this is are be use uses using user users when always never not no do don't dont it its by as at from into our my your their them they you i we".split(" "),
+);
+
+function words(text: string): Set<string> {
+  return new Set(
+    text
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((w) => w.length >= 3 && !STOPWORDS.has(w))
+      .map((w) => w.replace(/(?:ing|ed|es|s)$/, "")),
+  );
+}
+
+/**
+ * How much two memories say the same thing, from their names and
+ * descriptions: the share of the shorter one's words the other has too.
+ */
+export function overlap(a: string, b: string): number {
+  const wa = words(a);
+  const wb = words(b);
+  if (wa.size === 0 || wb.size === 0) return 0;
+  let shared = 0;
+  for (const w of wa) if (wb.has(w)) shared++;
+  return shared < 2 ? 0 : shared / Math.min(wa.size, wb.size);
+}
+
+/** At or above this overlap, a new memory probably repeats an existing one. */
+export const NEAR_DUPLICATE = 0.6;
+
+/**
+ * Local paths a memory names: code spans and bare words with a slash and a
+ * file extension, or ending in a slash (`src/auth/session.ts`, `./scripts/`,
+ * `C:\\work\\x.md`). URLs, globs and placeholders are left out.
+ */
+export function mentionedPaths(text: string): string[] {
+  const out = new Set<string>();
+  const candidates: string[] = [];
+  for (const m of text.matchAll(/`([^`\n]+)`/g)) candidates.push(m[1]!.trim());
+  for (const m of text.replace(/`[^`\n]*`/g, " ").matchAll(/(?:^|[\s(])((?:[A-Za-z]:)?[\w.~-]*[\\/][\w.\\/-]*\w)(?=[\s),.;:]|$)/g)) candidates.push(m[1]!);
+  for (let c of candidates) {
+    c = c.replace(/[),.;:]+$/, "");
+    if (/\s/.test(c) || /^[a-z][a-z0-9+.-]*:\/\//i.test(c) || /[*?{}<>$%]/.test(c)) continue;
+    if (!/[\\/]/.test(c)) continue;
+    const last = c.split(/[\\/]/).filter(Boolean).pop() ?? "";
+    if (!/\.[A-Za-z0-9]{1,8}$/.test(last) && !/[\\/]$/.test(c)) continue;
+    // `a/b` package names and ratios: a file path has an extension or a trailing slash (checked above).
+    out.add(c);
+  }
+  return [...out];
+}

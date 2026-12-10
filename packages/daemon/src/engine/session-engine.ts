@@ -71,6 +71,7 @@ import { toolOutputLimits } from "../context/tool-output.ts";
 import { storedThinkingBlocks } from "../context/signed-thinking.ts";
 import { SKILL_INDEX_MACRO_ID, SkillRegistry } from "../context/skills.ts";
 import { defaultHubInert, McpHub } from "../mcp/mcp-hub.ts";
+import { memoryUndoneNote } from "../memory/memory-prompt.ts";
 import { MEMORY_INDEX_MACRO_ID, MemoryService } from "../memory/memory-service.ts";
 import { teacodeHome } from "../models/native/common.ts";
 import { SessionCompactor, type ClearResult, type CompactionResult } from "./compactor.ts";
@@ -530,6 +531,7 @@ export class SessionEngine {
     mimeType?: string;
     sizeBytes?: number;
     output?: string;
+    memoryUndo?: ToolRunInfo["memoryUndo"];
   }): Promise<{ info: ToolRunInfo; mediaSupported?: boolean; mediaHint?: string; note?: string }> {
     const id = `tc-${randomUUID().slice(0, 8)}`;
     const tmpDir = getSessionTmpDir(this.store.paths, opts.sessionId, opts.subagentId);
@@ -598,6 +600,7 @@ export class SessionEngine {
       exitCode: opts.status === "failed" ? 1 : 0,
       startedAt: now,
       finishedAt: now,
+      ...(opts.memoryUndo ? { memoryUndo: opts.memoryUndo } : {}),
     };
 
     await this.store.appendLog(opts.sessionId, { type: "tool_state", tool: info }, opts.subagentId);
@@ -4901,7 +4904,12 @@ export class SessionEngine {
         output: "Memory is off. The user can turn it on in Devices -> This device -> Memory.",
       };
     }
-    const result = this.memory.run(opts.args, opts.stdin, meta.cwd ? resolveCwd(meta.cwd) : undefined);
+    const result = this.memory.run(
+      opts.args,
+      opts.stdin,
+      meta.cwd ? resolveCwd(meta.cwd) : undefined,
+      opts.subagentId ? `${opts.sessionId}:${opts.subagentId}` : opts.sessionId,
+    );
     await this.reportCliToolEvent({
       sessionId: opts.sessionId,
       subagentId: opts.subagentId,
@@ -4911,8 +4919,28 @@ export class SessionEngine {
       status: result.isError ? "failed" : "completed",
       detail: result.detail,
       output: result.output,
+      ...(result.undoId ? { memoryUndo: { id: result.undoId } } : {}),
     }).catch(() => {});
     return { ok: !result.isError, output: result.output, ...(result.isError ? { isError: true } : {}) };
+  }
+
+  /**
+   * The owner's Undo on a memory row: puts the memory files back as they were
+   * before that save or delete (the daemon kept them, see MemoryJournal), marks
+   * the row undone, and tells the agent with a note so it doesn't save it again.
+   */
+  async undoMemoryChange(sessionId: string, toolId: string, subagentId?: string): Promise<ToolRunInfo> {
+    const entries = await this.store.readLog(sessionId, subagentId);
+    const tool = this.store.reconstructTools(entries).find((t) => t.id === toolId);
+    if (!tool?.memoryUndo) throw new Error("That row has no memory change to undo.");
+    if (tool.memoryUndo.undone) return tool;
+    const res = this.memory.undo(tool.memoryUndo.id);
+    if (!res.ok) throw new Error(res.error);
+    const updated: ToolRunInfo = { ...tool, memoryUndo: { ...tool.memoryUndo, undone: true }, detail: "undone" };
+    await this.store.appendLog(sessionId, { type: "tool_state", tool: updated }, subagentId);
+    this.emit({ type: "tool.finished", sessionId, tool: updated, subagentId });
+    if (!res.already) await this.injectNote(sessionId, formatNote(memoryUndoneNote(res.title)), subagentId);
+    return updated;
   }
 
   async runSkillCommand(opts: {

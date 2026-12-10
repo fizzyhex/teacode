@@ -1,9 +1,20 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { METHOD_RULES } from "../auth/authorization.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ModelInfo } from "@teacode/protocol";
-import { normalizeBody, normalizeDescription, normalizeName, normalizeType } from "../memory/memory-checks.ts";
+import {
+  mentionedPaths,
+  NEAR_DUPLICATE,
+  normalizeBody,
+  normalizeDescription,
+  normalizeName,
+  normalizeType,
+  overlap,
+  relativeDates,
+  type MemoryHint,
+} from "../memory/memory-checks.ts";
 import { runMemoryCommand, type MemoryCommandContext } from "../memory/memory-command.ts";
 import { MEMORY_HELP, MEMORY_PROMPT_SECTION, memoryEnabledFor, NATIVE_MEMORY_LINE } from "../memory/memory-prompt.ts";
 import { formatMemoryIndexNote, MemoryService } from "../memory/memory-service.ts";
@@ -149,10 +160,22 @@ describe("tc memory", () => {
     const { ctx } = setup();
     expect(run(ctx, ["save", "x", "-d", "y"])).toMatchObject({ isError: true });
     expect(run(ctx, ["save", "x", "-d", "y"]).output).toContain("Missing -t <type>");
-    expect(run(ctx, ["save", "x", "-t", "preference", "-d", "y"]).output).toBe("Unknown type \"preference\": use one of feedback, user, project, reference.");
+    expect(run(ctx, ["save", "x", "-t", "preference", "-d", "y"]).output).toStartWith("Unknown type \"preference\": use one of feedback, user, project, reference.\nUsage: tc memory save <short-name>");
+    expect(run(ctx, ["save", "x", "-t", "global", "-d", "y"]).output).toStartWith('"global" is where it is kept, not a type: use --global');
     expect(run(ctx, ["save", "x", "-t", "user"]).output).toContain('Missing -d "<description>"');
-    expect(run(ctx, ["save", "x", "-t", "user", "--bogus"]).output).toContain("Unknown option --bogus.");
+    expect(run(ctx, ["save", "x", "-t", "user", "--bogus"]).output).toContain("Unknown option --bogus.\nUsage:");
     expect(run(ctx, ["frobnicate"]).output).toContain("Unknown subcommand: frobnicate.");
+  });
+
+  test("weak-model shapes: a sentence for the name, --text for the body, a scope word for the name", () => {
+    const { ctx, scopes } = setup();
+    const r = run(ctx, ["write", "--type=user", "User indents with tabs, never spaces (screen reader announces every space)."]);
+    expect(r.isError).toBe(false);
+    expect(r.output).toStartWith("saved indents-with-tabs-never-spaces [user, global]");
+    expect(readScope(scopes.global, "global")[0]!.body).toContain("screen reader");
+    expect(run(ctx, ["save", "x", "-t", "user", "-d", "y", "--text", "the body"]).isError).toBe(false);
+    expect(readScope(scopes.global, "global").find((m) => m.name === "x")!.body).toBe("the body");
+    expect(run(ctx, ["save", "project", "freeze", "-t", "project", "-d", "Merge freeze"]).output).toStartWith("saved freeze [project, project");
   });
 
   test("list, show, search and delete", () => {
@@ -175,10 +198,85 @@ describe("tc memory", () => {
 
   test("help is the long form; the prompt section stays short", () => {
     const { ctx } = setup();
-    expect(run(ctx, ["--help"]).output).toBe(MEMORY_HELP);
+    expect(run(ctx, ["--help"]).output).toBe(`${MEMORY_HELP}
+
+Today is ${relativeDates("today", new Date())[0]!.date}.`);
     expect(run(ctx, ["save", "--help"]).action).toBe("help");
     expect(MEMORY_PROMPT_SECTION.length).toBeLessThan(900);
     expect(NATIVE_MEMORY_LINE.length).toBeLessThan(450);
+  });
+});
+
+describe("memory hints", () => {
+  // Thursday 2026-12-10.
+  const now = new Date(2026, 11, 10, 12);
+
+  test("relative dates resolve against today", () => {
+    expect(relativeDates("Freeze starts next Monday; review tomorrow, not `today` (code).", now)).toEqual([
+      { phrase: "next Monday", date: "2026-12-14" },
+      { phrase: "tomorrow", date: "2026-12-11" },
+    ]);
+    expect(relativeDates("this Thursday, next week, 3 days ago, in 2 days, last friday", now).map((d) => d.date)).toEqual([
+      "2026-12-10",
+      "2026-12-14",
+      "2026-12-07",
+      "2026-12-12",
+      "2026-12-04",
+    ]);
+  });
+
+  test("overlap finds a repeat, not a neighbour", () => {
+    expect(overlap("indent-tabs Indent code with tabs, never spaces", "tabs-indentation Use tabs for indentation, not spaces")).toBeGreaterThanOrEqual(NEAR_DUPLICATE);
+    expect(overlap("indent-tabs Indent code with tabs, never spaces", "no-coauthor Never add Co-Authored-By trailers")).toBe(0);
+  });
+
+  test("paths are code spans or slashed names with an extension", () => {
+    expect(mentionedPaths("Auth is in `src/auth/legacy-session.ts`, see docs/AUTH.md and https://x.dev/a.md, `@scope/pkg`, `*.ts`, `./scripts/`")).toEqual([
+      "src/auth/legacy-session.ts",
+      "./scripts/",
+      "docs/AUTH.md",
+    ]);
+  });
+
+  const hinted = (hints: string[]) => {
+    const s = setup();
+    return { ...s, ctx: { ...s.ctx, cwd: s.repo, now, hints: new Set(hints as MemoryHint[]), session: { helpSeen: false, saved: 0 } } };
+  };
+
+  test("save hints: relative date, missing path, near-duplicate, help first", () => {
+    const { ctx, repo } = hinted(["relative-date", "missing-path", "near-duplicate", "help-first"]);
+    writeFileSync(join(repo, "src", "real.ts"), "");
+    const first = run(ctx, ["save", "freeze", "-t", "project", "-d", "Merge freeze starts next Monday"], "Owner in `src/real.ts`, config in `src/gone.ts`.");
+    expect(first.output).toBe(
+      [
+        "saved freeze [project, project acme-app]",
+        'hint: "next Monday" will be wrong later: write 2026-12-14 instead (today is 2026-12-10).',
+        "hint: src/gone.ts doesn't exist in acme-app: check the path.",
+        "hint: `tc memory --help` has the format, the types and what not to save.",
+      ].join("\n"),
+    );
+    run(ctx, ["save", "indent-tabs", "-t", "feedback", "-d", "Indent code with tabs, never spaces"]);
+    const dup = run(ctx, ["save", "tabs-indentation", "-t", "feedback", "-d", "Use tabs for indentation, not spaces"]);
+    expect(dup.output).toContain('hint: this may repeat indent-tabs ("Indent code with tabs, never spaces"). If it is the same fact, keep one: save under indent-tabs and `tc memory delete tabs-indentation`.');
+    // Updating the existing one is not a repeat; help was asked for only once.
+    expect(run(ctx, ["save", "indent-tabs", "-d", "Indent with tabs, never spaces"]).output).toBe("updated indent-tabs [feedback, global]");
+  });
+
+  test("show says when a remembered path is gone; the index note marks it", () => {
+    const { ctx, home, repo } = hinted(["missing-path"]);
+    run(ctx, ["save", "auth-location", "-t", "project", "-d", "Token validation lives in src/auth/legacy-session.ts"]);
+    expect(run(ctx, ["show", "auth-location"]).output).toContain(
+      "check: src/auth/legacy-session.ts no longer exists in acme-app. Find where it went before relying on this, then update or delete this memory.",
+    );
+    writeSettings(home, { memory: true });
+    const note = new MemoryService({ home, hints: new Set(["missing-path"]) }).indexNote(repo);
+    expect(note).toContain("- auth-location [project]: Token validation lives in src/auth/legacy-session.ts (not found now: src/auth/legacy-session.ts)");
+    expect(new MemoryService({ home, hints: new Set() }).indexNote(repo)).not.toContain("not found now");
+  });
+
+  test("hints are off unless asked for", () => {
+    const { ctx } = setup();
+    expect(run(ctx, ["save", "freeze", "-t", "project", "-d", "Freeze starts tomorrow"]).output).toBe("saved freeze [project, project acme-app]");
   });
 });
 
@@ -295,8 +393,8 @@ function engineWith(home: string) {
   const adapter = new MockAdapter();
   const registry = new ModelRegistry({ enableAgyProbe: false, customAdapters: new Map([["mock", adapter]]) });
   registry.registerModels([MOCK_MODEL]);
-  const engine = new SessionEngine({ store, registry, memory: new MemoryService({ home }) });
-  return { engine, adapter };
+  const engine = new SessionEngine({ store, registry, memory: new MemoryService({ home, hints: new Set() }) });
+  return { engine, adapter, store };
 }
 
 const userText = (req: StreamRequest, i: number) => {
@@ -340,6 +438,101 @@ describe("memory in a session", () => {
     const off = await (await handleAgentApi(engine, "/api/memory", { sessionId: session.id, args: ["list"] })).json();
     expect(off).toMatchObject({ isError: true, output: expect.stringContaining("Memory is off") });
     const help = await (await handleAgentApi(engine, "/api/memory", { sessionId: session.id, args: ["--help"] })).json();
-    expect(help.output).toBe(MEMORY_HELP);
+    expect(help.output.startsWith(MEMORY_HELP)).toBe(true);
+  });
+});
+
+describe("memory undo", () => {
+  /** A service on a fresh home with a project, and a way to run `tc memory` in that project. */
+  function service() {
+    const { home, repo } = setup();
+    const memory = new MemoryService({ home, hints: new Set() });
+    const tc = (...args: string[]) => memory.run(args, null, repo, "s1");
+    const files = () => {
+      const s = memory.scopes(repo);
+      const read = (dir: string) => (existsSync(dir) ? readdirSync(dir).sort().map((f) => `${f}:${readFileSync(join(dir, f), "utf8")}`) : []);
+      return [...read(s.global), ...read(s.project!.dir)];
+    };
+    return { memory, tc, files, repo, home };
+  }
+
+  test("each save or delete is journaled; read-only commands and failures are not", () => {
+    const { tc } = service();
+    expect(tc("save", "tabs", "-t", "feedback", "-d", "Use tabs").undoId).toMatch(/^mem-/);
+    expect(tc("list").undoId).toBeUndefined();
+    expect(tc("save", "x", "-d", "no type").undoId).toBeUndefined();
+    expect(tc("delete", "nope").undoId).toBeUndefined();
+  });
+
+  test("undo puts back exactly what was there: an addition goes, an edit reverts, a deletion returns", () => {
+    const { memory, tc, files } = service();
+    const empty = files();
+    const add = tc("save", "tabs", "-t", "feedback", "-d", "Use tabs", "Why: screen reader.");
+    expect(add.title).toBe("Saved tabs");
+    const afterAdd = files();
+    const edit = tc("save", "tabs", "-d", "Use tabs, never spaces");
+    expect(edit.title).toBe("Updated tabs");
+    const afterEdit = files();
+    const del = tc("delete", "tabs");
+    expect(del.title).toBe("Deleted tabs");
+
+    expect(memory.undo(del.undoId!)).toEqual({ ok: true, title: "Deleted tabs" });
+    expect(files()).toEqual(afterEdit);
+    expect(memory.undo(edit.undoId!)).toMatchObject({ ok: true });
+    expect(files()).toEqual(afterAdd);
+    expect(memory.undo(add.undoId!)).toMatchObject({ ok: true });
+    // The index went with the last memory, and the empty folder with it.
+    expect(files()).toEqual(empty);
+    // Twice is harmless.
+    expect(memory.undo(add.undoId!)).toEqual({ ok: true, title: "Saved tabs", already: true });
+  });
+
+  test("a move between scopes undoes as one change, and the index follows", () => {
+    const { memory, tc, files } = service();
+    tc("save", "deadline", "-t", "project", "-d", "Ship 2026-12-20");
+    const before = files();
+    const moved = tc("save", "deadline", "--global", "-d", "Ship 2026-12-20");
+    expect(moved.output).toContain("moved from project");
+    memory.undo(moved.undoId!);
+    expect(files()).toEqual(before);
+    expect(files().some((f) => f.startsWith("MEMORY.md:") && f.includes("[deadline](deadline.md)"))).toBe(true);
+  });
+
+  test("refused when the memory changed again since (undo the later change first)", () => {
+    const { memory, tc } = service();
+    const add = tc("save", "tabs", "-t", "feedback", "-d", "Use tabs");
+    tc("save", "tabs", "-d", "Use tabs, never spaces");
+    expect(memory.undo(add.undoId!)).toEqual({ ok: false, error: "tabs changed again since. Undo the later change first." });
+    expect(memory.undo("mem-nothere")).toMatchObject({ ok: false });
+    expect(memory.undo("../../settings")).toMatchObject({ ok: false });
+  });
+
+  test("from the session: the row carries the undo, Undo marks it undone and tells the agent once", async () => {
+    const { home, repo } = setup();
+    writeSettings(home, { memory: true });
+    const { engine, adapter, store } = engineWith(home);
+    const session = await engine.createSession({ title: "m", cwd: repo });
+    await handleAgentApi(engine, "/api/memory", { sessionId: session.id, args: ["save", "editor", "-t", "user", "-d", "Uses neovim"] });
+    const row = store.reconstructTools(await store.readLog(session.id)).find((t) => t.tool === "memory")!;
+    expect(row).toMatchObject({ title: "Saved editor", memoryUndo: { id: expect.stringMatching(/^mem-/) } });
+    expect(existsSync(join(home, "memory", "global", "editor.md"))).toBe(true);
+
+    const undone = await engine.undoMemoryChange(session.id, row.id);
+    expect(undone).toMatchObject({ id: row.id, detail: "undone", memoryUndo: { undone: true } });
+    expect(existsSync(join(home, "memory", "global", "editor.md"))).toBe(false);
+    // A reload shows the undone row; a second click changes nothing and says nothing more.
+    const again = await engine.undoMemoryChange(session.id, row.id);
+    expect(again.memoryUndo?.undone).toBe(true);
+    const reloaded = store.reconstructTools(await store.readLog(session.id)).find((t) => t.id === row.id)!;
+    expect(reloaded.memoryUndo?.undone).toBe(true);
+
+    // The agent hears it with its next message, appended (the prefix is untouched).
+    await engine.sendMessage({ sessionId: session.id, text: "hello" });
+    const sent = adapter.requests[0]!.messages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n");
+    expect(sent.match(/undid one of your memory changes \(Saved editor\)/g)?.length).toBe(1);
+  });
+
+  test("memory.undo is owner-only", () => {
+    expect(METHOD_RULES["memory.undo"]).toEqual({ kind: "owner" });
   });
 });
