@@ -8522,6 +8522,30 @@ button.tc-chip:active {
   color: var(--text-muted);
 }
 
+/* Stock mode / prose: a switch and a one-line hint, centred on the row. */
+.mp-fact:has(.mp-behavior) {
+  align-items: center;
+}
+
+.mp-behavior {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mp-behavior-hint {
+  min-width: 0;
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mp-behavior .switch:disabled {
+  opacity: 0.75;
+}
+
 .mp-levels {
   display: inline-flex;
   flex-wrap: wrap;
