@@ -5,6 +5,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import type { AgentCommand, ModelInfo, PermissionOption, ReasoningLevel, UsageLimit } from "@teacode/protocol";
 import { AgentCommandCatalog, claudeCommands, leadingSlashCommand } from "./command-catalog.ts";
 import type { ProviderSpec } from "../../providers/catalog.ts";
+import { vendorInstructions } from "../../context/model-behavior.ts";
 import { resolveCwd } from "../../storage/paths.ts";
 import { inlineImagesNote, latestUserImages, prepareImageForModel } from "../image-prep.ts";
 import { inferModelModalities } from "../modalities.ts";
@@ -14,7 +15,6 @@ import {
   ChunkQueue,
   isTeacodeBashTool,
   NATIVE_AGENT_INSTRUCTIONS,
-  vendorInstructions,
   NativeSessionBindings,
   oneLine,
   promptForTurn,
@@ -392,6 +392,8 @@ class ClaudeCodeSession {
   permissionMode: "auto" | "default" | null;
   /** The env key of the teacode `--settings` file it started with. */
   readonly approvalKey: string;
+  /** What it appends to Claude Code's own system prompt (`--append-system-prompt`). */
+  readonly appendedPrompt: string;
   /** The teacode session whose approval mode this follows. */
   private readonly approvalSessionId: string;
 
@@ -421,6 +423,7 @@ class ClaudeCodeSession {
     this.model = opts.model;
     this.permissionMode = opts.approval?.launch.permissionMode ?? null;
     this.approvalKey = opts.approval?.launch.key ?? "";
+    this.appendedPrompt = opts.systemPrompt ?? NATIVE_AGENT_INSTRUCTIONS;
     this.approvalSessionId = opts.approval?.sessionId ?? "";
     this.effort = opts.effort;
     this.cwd = opts.cwd;
@@ -438,8 +441,9 @@ class ClaudeCodeSession {
       "stdio",
       "--setting-sources",
       "user,project,local",
+      // Appended, never `--system-prompt`: Claude Code keeps its own prompt and tools.
       "--append-system-prompt",
-      opts.systemPrompt ?? NATIVE_AGENT_INSTRUCTIONS,
+      this.appendedPrompt,
     ];
     if (opts.model !== "default") argv.push("--model", opts.model);
     if (opts.effort) argv.push("--effort", opts.effort);
@@ -921,11 +925,21 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
     const effort = req.model.supportsReasoning && req.reasoning !== "none" ? req.reasoning : undefined;
     let session = this.sessions.get(key);
     let fresh = false;
+    const appendedPrompt = vendorInstructions(req.model, req.role, { memory: req.memory });
 
-    if (session?.proc.isAlive && !session.busy && (!sameCwd(session.cwd, cwd) || session.approvalKey !== launch.key || (session.permissionMode !== null) !== (launch.permissionMode !== null))) {
+    if (
+      session?.proc.isAlive &&
+      !session.busy &&
+      (!sameCwd(session.cwd, cwd) ||
+        session.approvalKey !== launch.key ||
+        (session.permissionMode !== null) !== (launch.permissionMode !== null) ||
+        session.appendedPrompt !== appendedPrompt)
+    ) {
       // The session's folder changed: a Claude process can't move, so end it
       // and start one in the new folder. The same for the approval env (or
-      // leaving / entering the user's own default mode): it resumes.
+      // leaving / entering the user's own default mode), and for what it
+      // appends to its system prompt (the model's stock mode or prose
+      // changed): it resumes, so the change applies from this turn.
       this.sessions.delete(key);
       session.retire();
       session = undefined;
@@ -973,7 +987,7 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
         },
         binaryPath: this.binaries.binaryFor(this.spec.id),
         cwd,
-        systemPrompt: vendorInstructions(req),
+        systemPrompt: appendedPrompt,
         model: req.model.id,
         effort,
         resume: binding?.vendorSessionId,

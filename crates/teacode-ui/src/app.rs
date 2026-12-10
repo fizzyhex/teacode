@@ -12378,6 +12378,9 @@ impl TeaCodeApp {
                                 .text_color(colors::TEXT_MUTED())
                                 .when(m.display_name != m.id, |d| d.child(m.id.clone())),
                         )
+                        .when_some(m.behavior_tags(), |d, tags| {
+                            d.child(div().flex_shrink_0().text_size(px(10.5)).text_color(colors::TEXT_MUTED()).child(tags))
+                        })
                         .when_some(badge_level, |d, lvl| d.child(pill(lvl.label().to_string(), colors::ACCENT_AMBER())))
                         .when(in_draft(m, entry.reasoning), |d| d.child(draft_check()))
                         .into_any_element(),
@@ -12426,7 +12429,9 @@ impl TeaCodeApp {
                                     .child(if m.placeholder || m.role.as_deref() == Some("licensing") {
                                         format!("@{} · {}", m.agent_alias, m.description.clone().unwrap_or_default())
                                     } else {
-                                        format!("@{} · {} ctx · {}", m.agent_alias, format_tokens(m.context_window), m.id)
+                                        // Stock mode / prose, when on, ride along quietly at the end.
+                                        let tags = m.behavior_tags().map(|t| format!(" · {t}")).unwrap_or_default();
+                                        format!("@{} · {} ctx · {}{tags}", m.agent_alias, format_tokens(m.context_window), m.id)
                                     }),
                             ),
                     )

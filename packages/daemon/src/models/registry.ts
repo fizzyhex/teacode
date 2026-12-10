@@ -9,7 +9,9 @@ import type {
   ReasoningLevel,
   UsageLimit,
 } from "@teacode/protocol";
+import { behaviorsFor } from "../context/model-behavior.ts";
 import { ProviderManager } from "../providers/manager.ts";
+import type { ModelBehaviors } from "../storage/settings.ts";
 import {
   AgyAcpClient,
   AgyAcpProviderAdapter,
@@ -200,12 +202,38 @@ export class ModelRegistry {
   /** Nicknames by `<provider>/<model id>` (settings.json `nicknames`). */
   private nicknames = new Map<string, string>();
 
+  /** Behaviour settings that are on, by `<provider>/<model id>` (settings.json `modelBehaviors`). */
+  private behaviors = new Map<string, ModelBehaviors>();
+
+  /** `m` with the owner's nickname and behaviour settings (see context/model-behavior.ts) on it. */
   private withNickname(m: ModelInfo): ModelInfo {
-    const nick = this.nicknames.get(`${m.provider}/${m.id}`);
-    if (nick) return m.nickname === nick ? m : { ...m, nickname: nick };
-    if (m.nickname === undefined) return m;
-    const { nickname: _drop, ...rest } = m;
-    return rest;
+    const { nickname: _nick, stock: _stock, prose: _prose, behaviors: _behaviors, ...rest } = m;
+    const key = `${m.provider}/${m.id}`;
+    const nick = this.nicknames.get(key);
+    const offered = behaviorsFor(m);
+    const on = this.behaviors.get(key);
+    const next: ModelInfo = {
+      ...rest,
+      ...(nick ? { nickname: nick } : {}),
+      ...(offered.length > 0 ? { behaviors: offered } : {}),
+      ...(on?.stock && offered.includes("stock") ? { stock: true } : {}),
+      ...(on?.prose && offered.includes("prose") ? { prose: true } : {}),
+    };
+    // The same object when nothing changed, so an unchanged list compares equal.
+    const same =
+      m.nickname === next.nickname &&
+      m.stock === next.stock &&
+      m.prose === next.prose &&
+      (m.behaviors ?? []).join() === (next.behaviors ?? []).join();
+    return same ? m : next;
+  }
+
+  /** Replaces every model's behaviour settings (from settings.json); emits models.updated when the list was built. */
+  setModelBehaviors(behaviors: Record<string, ModelBehaviors>): void {
+    this.behaviors = new Map(Object.entries(behaviors));
+    if (this.all.length === 0 && this.detected.length === 0) return;
+    this.rebuild();
+    this.emit({ type: "models.updated", models: this.all });
   }
 
   /** Replaces every nickname (from settings.json); emits models.updated when the list was built. */
@@ -694,6 +722,7 @@ export class ModelRegistry {
     this.compatRetryTimer = null;
     this.agyClient.stop();
     this.agyResearcherClient.stop();
+    this.agyAdapter.stopOwnClients();
     this.providers?.shutdown();
   }
 }

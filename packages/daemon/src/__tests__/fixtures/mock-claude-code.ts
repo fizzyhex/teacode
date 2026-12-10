@@ -69,6 +69,8 @@ function onUser(text: string): void {
     askedMode,
     settingsPath,
     settingsEnv,
+    // What teacode appended to Claude's own system prompt.
+    appended: argv.includes("--append-system-prompt") ? argv[argv.indexOf("--append-system-prompt") + 1] : null,
   };
   send({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: JSON.stringify(report) } } });
   send({

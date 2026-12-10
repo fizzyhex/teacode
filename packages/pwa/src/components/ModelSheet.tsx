@@ -38,7 +38,9 @@ function modelSubtitle(m: ModelInfo, inAgent = false): string {
     return m.description ? `@${m.agentAlias} · ${m.description}` : `@${m.agentAlias}`;
   }
   // Under its agent row the alias is said already.
-  const rest = `${formatContextWindow(m.contextWindow)} ctx · ${m.id}`;
+  // Stock mode / prose, when on, ride along quietly at the end.
+  const tags = [m.stock && "stock", m.prose && "prose"].filter(Boolean).join(" · ");
+  const rest = `${formatContextWindow(m.contextWindow)} ctx · ${m.id}${tags ? ` · ${tags}` : ""}`;
   return inAgent ? rest : `@${m.agentAlias} · ${rest}`;
 }
 

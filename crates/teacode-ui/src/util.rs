@@ -980,6 +980,9 @@ mod tests {
             device: None,
             runs_on: None,
             nickname: None,
+            stock: false,
+            prose: false,
+            behaviors: Vec::new(),
         }
     }
 

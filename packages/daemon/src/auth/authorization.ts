@@ -113,6 +113,7 @@ export const METHOD_RULES = {
 
   "models.list": view("none"),
   "models.setNickname": owner,
+  "models.setBehavior": owner,
   // Command names and descriptions, as `/` offers them in a vendor agent's sessions.
   "agentCommands.list": view("none"),
   "promptSuggestions.watch": chat("sessionId"),

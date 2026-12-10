@@ -1,33 +1,30 @@
-import type { AgentRole } from "@teacode/protocol";
+import type { AgentRole, ModelInfo } from "@teacode/protocol";
+import { teacodeKeeps } from "../context/model-behavior.ts";
 
 /**
  * The capability key of teacode's memory: the prompt section, the index note
  * and `tc memory`. Stock mode (per-model "the vendor already has this") keys
  * its switches by these names.
  */
-export const MEMORY_CAPABILITY = "memory";
+export const MEMORY_CAPABILITY = "memory" as const;
 
 /**
- * The one gate for memory: whether this agent gets the memory prompt section,
- * the index note and a working `tc memory`. Off unless the owner turned it on
- * (Settings -> Devices -> This device -> Memory); only the default role (not
- * the researcher or licensing agents). Stock mode plugs in here.
+ * The one gate for memory: whether this agent gets the memory prompt section
+ * (or the vendor line), the index note and a working `tc memory`. Off unless
+ * the owner turned it on (Settings -> Devices -> This device -> Memory); only
+ * the default role (not the researcher or licensing agents); and not for a
+ * vendor agent in stock mode that keeps memory of its own (Claude Code, Gemini
+ * CLI: `teacodeKeeps(model, "memory")`).
  */
-export function memoryEnabledFor(opts: { settingOn: boolean; role?: AgentRole; provider?: string; model?: string }): boolean {
-  return opts.settingOn && (opts.role ?? "default") === "default";
+export function memoryEnabledFor(opts: { settingOn: boolean; role?: AgentRole; model?: MemoryGateModel }): boolean {
+  if (!opts.settingOn || (opts.role ?? "default") !== "default") return false;
+  return !opts.model || teacodeKeeps(opts.model, MEMORY_CAPABILITY);
 }
 
-/** teacode's own loop: appended to the static system prompt while memory is on (static text, so the prefix stays cacheable). */
-export const MEMORY_PROMPT_SECTION = `## Memory
+/** What the gate reads of a model: its provider and transport, and whether stock mode is on. */
+export type MemoryGateModel = Pick<ModelInfo, "provider" | "transport" | "stock">;
 
-You have memory that persists across sessions, kept with \`tc memory\` (run \`tc memory --help\` before your first save). Its index comes in a note at the start of each context window. Only \`tc memory save\` keeps anything: telling the user you noted something keeps nothing.
-- Users rarely say "remember this". When they mention something that will matter in future sessions, save it yourself: their role and preferences, their corrections and the approaches they confirm (with why), and project facts the code and git history don't record.
-- When something they say changes or contradicts a memory, update or delete that memory then and there.
-- Don't save what the repo already records, one-off instructions for the current task, or anything else that only matters to this conversation.
-- If a memory names a file, function or flag, check it still exists before relying on it.`;
-
-/** Vendor agents: one bullet added to NATIVE_AGENT_INSTRUCTIONS while memory is on. */
-export const NATIVE_MEMORY_LINE = `- \`tc memory\`: memory that persists across sessions (\`--help\` before your first save); its index comes in a note; only a save keeps anything. Users rarely say "remember this": save their preferences, corrections (with why) and project facts the repo doesn't record when they come up, and update or delete a memory their words change. Not what the repo records or only matters now. Check a remembered file or flag still exists before relying on it.`;
+export { MEMORY_PROMPT_SECTION, NATIVE_MEMORY_LINE } from "./memory-text.ts";
 
 /** Told to the agent (an injected note, appended like any other) when the user undoes one of its memory changes. */
 export function memoryUndoneNote(title: string): string {

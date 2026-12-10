@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { isAbsolute, resolve } from "node:path";
 import type { ModelInfo, PermissionOption, ReasoningLevel, ToolReview, UsageLimit } from "@teacode/protocol";
 import type { ProviderSpec } from "../../providers/catalog.ts";
+import { vendorInstructions } from "../../context/model-behavior.ts";
 import { resolveCwd } from "../../storage/paths.ts";
 import { codexImportedServerNames } from "../../mcp/mcp-config.ts";
 import { inlineImagesNote, latestUserImages, prepareImageFile } from "../image-prep.ts";
@@ -12,7 +13,6 @@ import {
   ChunkQueue,
   countDiffLines,
   isTeacodeBashTool,
-  vendorInstructions,
   NativeSessionBindings,
   oneLine,
   promptForTurn,
@@ -710,7 +710,8 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
         // No rollout for that thread any more: start fresh with the transcript.
       }
     }
-    const instructions = vendorInstructions(req);
+    // `developerInstructions` add to Codex's own instructions (`baseInstructions` would replace them).
+    const instructions = vendorInstructions(req.model, req.role, { memory: req.memory });
     const res = await server.request(
       "thread/start",
       { cwd, ...codexThreadPolicy(await this.permissions.vendorPlan(req.sessionId ?? "", this.spec.id)), config, developerInstructions: instructions, ...(req.model.id !== "default" ? { model: req.model.id } : {}) },

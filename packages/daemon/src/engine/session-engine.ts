@@ -20,7 +20,6 @@ import type {
   MediaKind,
   Mention,
   ModelInfo,
-  ModelTransport,
   ReasoningLevel,
   ScheduledMessage,
   ScheduleTrigger,
@@ -103,6 +102,7 @@ import {
   userScriptRanNote,
   withFilePaths,
 } from "../context/system-prompt.ts";
+import { teacodeKeeps, withProse } from "../context/model-behavior.ts";
 import { formatSize } from "../tools/file-tools.ts";
 import { bunScriptCommand } from "../runtime.ts";
 import { ShellManager } from "../tools/shell.ts";
@@ -2679,10 +2679,10 @@ export class SessionEngine {
         sessionId,
         msg.text,
         agentText,
-        resolvedSub?.model.transport,
+        resolvedSub?.model,
         subagentId,
         meta.cwd,
-        { role: subRole, model: resolvedSub?.model },
+        subRole,
       );
       return {
         agentText: macroApplied.agentText,
@@ -2801,10 +2801,10 @@ export class SessionEngine {
       sessionId,
       msg.text,
       agentText,
-      resolvedPrimary?.model.transport,
+      resolvedPrimary?.model,
       undefined,
       meta.cwd,
-      { role: resolvedPrimary?.model.role ?? "default", model: resolvedPrimary?.model },
+      resolvedPrimary?.model.role ?? "default",
     );
     await this.store.saveMeta(meta);
     return {
@@ -2838,15 +2838,36 @@ export class SessionEngine {
     return this.listMacros({ sessionId: opts.sessionId, cwd: opts.cwd });
   }
 
+  /**
+   * The memory index note for an agent's next message: once per context
+   * window, while memory is on for it (memoryEnabledFor: the setting, its role,
+   * its model's stock mode). Null otherwise, or when the folder can't be read
+   * (`tc memory` says why).
+   */
+  private memoryIndexNoteFor(
+    alreadyInjected: ReadonlySet<string>,
+    role: AgentRole,
+    model: ModelInfo | undefined,
+    cwd: string | undefined,
+  ): string | null {
+    if (alreadyInjected.has(MEMORY_INDEX_MACRO_ID) || !this.memory.enabledFor({ role, model })) return null;
+    try {
+      return this.memory.indexNote(cwd);
+    } catch {
+      return null;
+    }
+  }
+
   private async applyMacros(
     sessionId: string,
     rawText: string,
     agentText: string,
-    transport?: ModelTransport,
+    model?: ModelInfo,
     subagentId?: string,
     cwd?: string,
-    agent: { role?: AgentRole; model?: ModelInfo } = {},
+    role: AgentRole = "default",
   ): Promise<{ agentText: string; injectedMacros?: string[]; licensingPrompt?: string }> {
+    const transport = model?.transport;
     const resolvedCwd = cwd ? resolveCwd(cwd) : undefined;
     const discoveredSkills = await this.skills.discover(resolvedCwd);
     const skillMacroDefs: MacroDefinition[] = discoveredSkills.map((skill) => ({
@@ -2885,7 +2906,8 @@ export class SessionEngine {
 
     // Context-efficient autonomous discovery: for main sessions, inject a compact
     // name + 1-line description index of enabled skills once per compaction.
-    if (!subagentId && !alreadyInjected.has(SKILL_INDEX_MACRO_ID)) {
+    // Not for a vendor agent in stock mode that finds and loads skills itself.
+    if (!subagentId && !alreadyInjected.has(SKILL_INDEX_MACRO_ID) && (!model || teacodeKeeps(model, "skill"))) {
       const injectedNow = new Set(newlyInjectedIds);
       const enabledSkills = discoveredSkills.filter(
         (s) => s.enabled && !injectedNow.has(s.id) && !alreadyInjected.has(s.id),
@@ -2910,16 +2932,10 @@ export class SessionEngine {
     }
 
     // Memory: a snapshot of its index once per context window (see memory/).
-    if (
-      !alreadyInjected.has(MEMORY_INDEX_MACRO_ID) &&
-      this.memory.enabledFor({ role: agent.role, provider: agent.model?.provider, model: agent.model?.id })
-    ) {
-      try {
-        notes.push(this.memory.indexNote(resolvedCwd));
-        newlyInjectedIds.push(MEMORY_INDEX_MACRO_ID);
-      } catch {
-        // An unreadable memory folder leaves the note out; `tc memory` says why.
-      }
+    const memoryNote = this.memoryIndexNoteFor(alreadyInjected, role, model, resolvedCwd);
+    if (memoryNote) {
+      notes.push(memoryNote);
+      newlyInjectedIds.push(MEMORY_INDEX_MACRO_ID);
     }
 
     for (const note of notes) {
@@ -3272,8 +3288,12 @@ export class SessionEngine {
         // After a /clear, a vendor agent starts a fresh native conversation.
         if (nativeAgent) await this.compactor.resetNativeAfterClear(sessionId, opts.subagentId, turnKey);
         const logEntries = await this.store.readLog(sessionId, opts.subagentId);
-        const memoryOn = this.memory.enabledFor({ role: effectiveRole, provider: resolved.model.provider, model: resolved.model.id });
-        const { systemPrompt, messages } = buildMessagesFromLog(logEntries, effectiveRole, { memory: memoryOn });
+        // The one memory gate (setting, role, stock mode): the prompt section here, the vendor line in the adapters.
+        const memoryOn = this.memory.enabledFor({ role: effectiveRole, model: resolved.model });
+        const built = buildMessagesFromLog(logEntries, effectiveRole, { memory: memoryOn });
+        const messages = built.messages;
+        // The model's optional prose goes after the static prompt (and the memory section), so the prefix stays byte-stable.
+        const systemPrompt = withProse(built.systemPrompt, resolved.model, effectiveRole);
         const freshMeta = (await this.store.loadMeta(sessionId)) ?? meta;
 
         const tools =

@@ -30,7 +30,8 @@ import {
 } from "../memory/memory-store.ts";
 import { buildMessagesFromLog, STATIC_SYSTEM_PROMPT_WITH_MEMORY } from "../context/prompt-builder.ts";
 import { STATIC_SYSTEM_PROMPT, stripHarnessNotes } from "../context/system-prompt.ts";
-import { NATIVE_AGENT_INSTRUCTIONS, vendorInstructions } from "../models/native/common.ts";
+import { NATIVE_AGENT_INSTRUCTIONS } from "../models/native/common.ts";
+import { vendorInstructions } from "../context/model-behavior.ts";
 import { SessionStore } from "../storage/session-store.ts";
 import { SessionEngine } from "../engine/session-engine.ts";
 import { ModelRegistry } from "../models/registry.ts";
@@ -367,8 +368,9 @@ describe("memory prompts and the gate", () => {
   });
 
   test("vendor agents get the memory line only when on", () => {
-    expect(vendorInstructions({ role: "default" })).toBe(NATIVE_AGENT_INSTRUCTIONS);
-    const on = vendorInstructions({ role: "default", memory: true });
+    const codex = { provider: "codex", transport: "codex-app-server" } as const;
+    expect(vendorInstructions(codex, "default")).toBe(NATIVE_AGENT_INSTRUCTIONS);
+    const on = vendorInstructions(codex, "default", { memory: true });
     expect(on).toContain(NATIVE_MEMORY_LINE);
     expect(on.replace(`${NATIVE_MEMORY_LINE}\n`, "")).toBe(NATIVE_AGENT_INSTRUCTIONS);
   });

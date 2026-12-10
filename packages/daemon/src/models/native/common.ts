@@ -1,11 +1,10 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { nativeAgentInstructions } from "../../context/model-behavior.ts";
 import { selfCommand } from "../../runtime.ts";
 import { computeCompactDiff } from "../../tools/file-tools.ts";
 import type { CanonicalMessage, StreamChunk, StreamRequest } from "../types.ts";
-import { LICENSING_SYSTEM_PROMPT } from "../../context/system-prompt.ts";
-import { NATIVE_MEMORY_LINE } from "../../memory/memory-prompt.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 export const MCP_BASH_SERVER_PATH = resolve(__dirname, "../../tools/mcp-bash-server.ts");
@@ -14,29 +13,13 @@ export const MCP_BASH_SERVER_PATH = resolve(__dirname, "../../tools/mcp-bash-ser
  * Standing instructions for vendor agents. They keep their own tools and
  * system prompt; this only tells them what TeaCode adds on top, so it stays
  * short and static (it is part of the cached prefix where the agent allows).
+ * Stock mode and prose vary it per model: see vendorInstructions in
+ * context/model-behavior.ts, which the adapters use.
  */
-export const NATIVE_AGENT_INSTRUCTIONS = `You are running inside TeaCode, a desktop chat client that renders your replies as Markdown.
-Keep using your own tools for files, search and shell work. TeaCode adds a \`teacode\` MCP server whose \`bash\` tool has the \`tc\` CLI on PATH for things only TeaCode can do:
-- \`tc browser <subcommand>\`: open and drive a visible browser tab (\`tc browser --help\`)
-- \`tc tab <list|focus|close>\`: manage the user's workspace tabs
-- \`tc delegate [--model <id>] [prompt]\`: run a subagent in its own tab
-- \`tc user_send <message>\` / \`tc notify <message>\`: message the user, or wake yourself from a background job
-- \`tc ask '<json>'\`: ask the user multiple-choice questions in a card and wait for the answers (\`tc ask --help\`). Use it instead of any built-in question tool
-- \`tc skill <name|list>\`: load one of the user's skills
-Images the user attaches are included in their message as images; look at them there. \`tc read\` reads text and images only: for any other file type (PDF, audio, video and so on), use your own file-reading tool.
-When you create something visual (an SVG, chart or screenshot), embed it in your reply with Markdown image syntax and an absolute path so it renders inline.`;
+export const NATIVE_AGENT_INSTRUCTIONS = nativeAgentInstructions();
 
 /** NATIVE_AGENT_INSTRUCTIONS with the memory line (its own static variant, so each stays cacheable). */
-export const NATIVE_AGENT_INSTRUCTIONS_WITH_MEMORY = NATIVE_AGENT_INSTRUCTIONS.replace(
-  "- `tc skill <name|list>`: load one of the user's skills\n",
-  `- \`tc skill <name|list>\`: load one of the user's skills\n${NATIVE_MEMORY_LINE}\n`,
-);
-
-/** The standing instructions a vendor agent gets for this request. */
-export function vendorInstructions(req: Pick<StreamRequest, "role" | "memory">): string {
-  if (req.role === "licensing") return LICENSING_SYSTEM_PROMPT;
-  return req.memory ? NATIVE_AGENT_INSTRUCTIONS_WITH_MEMORY : NATIVE_AGENT_INSTRUCTIONS;
-}
+export const NATIVE_AGENT_INSTRUCTIONS_WITH_MEMORY = nativeAgentInstructions(new Set(), { memory: true });
 
 export interface McpServerSpec {
   name: string;

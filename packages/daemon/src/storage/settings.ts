@@ -40,6 +40,8 @@ export interface DaemonSettings {
   endpoints: OpenAICompatEndpoint[];
   /** Model nicknames by `<provider>/<model id>` (see models.setNickname). */
   nicknames: Record<string, string>;
+  /** Per-model behaviour settings that are on, by `<provider>/<model id>` (see models.setBehavior). */
+  modelBehaviors: Record<string, ModelBehaviors>;
   /** Phone notifications wait until this machine has had no input for this many minutes. */
   pushIdleMinutes: number;
   /**
@@ -97,6 +99,24 @@ export function cleanNickname(raw: string | null | undefined): string | null {
   return [...one].slice(0, MODEL_NICKNAME_MAX).join("").trim();
 }
 
+/** A model's behaviour settings as stored: only the ones that are on. */
+export interface ModelBehaviors {
+  stock?: true;
+  prose?: true;
+}
+
+function parseModelBehaviors(raw: unknown): Record<string, ModelBehaviors> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, ModelBehaviors> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!key.includes("/") || !value || typeof value !== "object") continue;
+    const v = value as Record<string, unknown>;
+    const entry: ModelBehaviors = { ...(v.stock === true ? { stock: true } : {}), ...(v.prose === true ? { prose: true } : {}) };
+    if (entry.stock || entry.prose) out[key] = entry;
+  }
+  return out;
+}
+
 function parseNicknames(raw: unknown): Record<string, string> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
   const out: Record<string, string> = {};
@@ -117,6 +137,7 @@ export function readSettings(home: string): DaemonSettings {
     availableToDevices: raw.availableToDevices === true,
     endpoints: parseEndpoints(raw.endpoints),
     nicknames: parseNicknames(raw.nicknames),
+    modelBehaviors: parseModelBehaviors(raw.modelBehaviors),
     pushIdleMinutes: cleanIdleMinutes(raw.pushIdleMinutes),
     appIcon: parseAppIcon(raw.appIcon),
     memory: raw.memory === true,

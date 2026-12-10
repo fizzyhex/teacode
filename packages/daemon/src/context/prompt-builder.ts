@@ -5,13 +5,10 @@ import { activeContext, latestBoundaryIndex } from "./active-context.ts";
 import { reasoningTokensOf } from "./compaction.ts";
 import { BASH_TOOL_DESCRIPTION, BASH_TOOL_INPUT_SCHEMA } from "../tools/bash-tool-schema.ts";
 import { LICENSING_SYSTEM_PROMPT, RESEARCHER_SYSTEM_PROMPT, STATIC_SYSTEM_PROMPT } from "./system-prompt.ts";
-import { MEMORY_PROMPT_SECTION } from "../memory/memory-prompt.ts";
+import { withMemorySection } from "./model-behavior.ts";
 
 /** The default system prompt with memory on: the static prompt plus the static memory section (both cacheable). */
-export const STATIC_SYSTEM_PROMPT_WITH_MEMORY = `${STATIC_SYSTEM_PROMPT.trimEnd()}
-
-${MEMORY_PROMPT_SECTION}
-`;
+export const STATIC_SYSTEM_PROMPT_WITH_MEMORY = withMemorySection(STATIC_SYSTEM_PROMPT, true);
 
 /**
  * Read-only tool set for `licensing` agents (pure text + read_file, no shell).

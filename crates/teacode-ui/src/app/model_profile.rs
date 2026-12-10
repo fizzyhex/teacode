@@ -19,6 +19,59 @@ pub(super) struct NicknameUndo {
     shown: Option<String>,
 }
 
+/// A behaviour setting shown before the daemon confirmed it, and the value it replaced.
+pub(super) struct BehaviorUndo {
+    provider: String,
+    model: String,
+    key: Behavior,
+    previous: bool,
+    shown: bool,
+}
+
+/// A per-model behaviour setting (`models.setBehavior`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Behavior {
+    /// The vendor agent's own prompt and tools; teacode appends only what it lacks.
+    Stock,
+    /// The owner's prose guidance appended to the prompt.
+    Prose,
+}
+
+impl Behavior {
+    fn key(self) -> &'static str {
+        match self {
+            Behavior::Stock => "stock",
+            Behavior::Prose => "prose",
+        }
+    }
+
+    fn value(self, m: &ModelInfo) -> bool {
+        match self {
+            Behavior::Stock => m.stock,
+            Behavior::Prose => m.prose,
+        }
+    }
+
+    fn slot(self, m: &mut ModelInfo) -> &mut bool {
+        match self {
+            Behavior::Stock => &mut m.stock,
+            Behavior::Prose => &mut m.prose,
+        }
+    }
+
+    /// Row label, one-line hint, and the toggle's tooltip.
+    fn text(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Behavior::Stock => (
+                "Stock mode",
+                "Its own prompt and tools",
+                "Keeps the agent's own system prompt and tools; teacode adds only what it lacks",
+            ),
+            Behavior::Prose => ("Prose", "Tone and formatting guidance", "Appends the prose guidance to its system prompt"),
+        }
+    }
+}
+
 pub(super) struct ProfileCard {
     pub provider: String,
     pub model: String,
@@ -104,6 +157,11 @@ impl TeaCodeApp {
     pub(super) fn open_model_profile(&mut self, provider: String, model: String, anchor: Point<Pixels>, above: bool, cx: &mut Context<Self>) {
         self.composer_x.profile = Some(ProfileCard { provider, model, anchor, above, opened_at: Instant::now(), editing: None, copied: None });
         cx.notify();
+    }
+
+    /// `profile` in a TEACODE_AUTOMATION script.
+    pub(crate) fn automation_open_profile(&mut self, provider: String, model: String, anchor: Point<Pixels>, cx: &mut Context<Self>) {
+        self.open_model_profile(provider, model, anchor, false, cx);
     }
 
     pub(super) fn open_profile_for_handle(&mut self, handle: &str, anchor: Point<Pixels>, above: bool, cx: &mut Context<Self>) {
@@ -214,6 +272,32 @@ impl TeaCodeApp {
         if m.nickname == u.shown {
             m.nickname = u.previous;
             self.after_nickname_change(cx);
+        }
+    }
+
+    /// Turns one of the card's model's behaviour settings on or off on every client.
+    fn set_model_behavior(&mut self, key: Behavior, on: bool, cx: &mut Context<Self>) {
+        let Some(card) = self.composer_x.profile.as_ref() else { return };
+        let (provider, model) = (card.provider.clone(), card.model.clone());
+        self.composer_x.nickname_seq += 1;
+        let tag = format!("composer.behavior:{}", self.composer_x.nickname_seq);
+        let mut params = json!({ "provider": provider, "model": model });
+        params[key.key()] = json!(on);
+        self.client.call(tag.clone(), "models.setBehavior", params);
+        // Shown at once; models.updated confirms it, a failed save undoes it.
+        if let Some(m) = self.models.iter_mut().find(|m| m.provider == provider && m.id == model) {
+            let previous = std::mem::replace(key.slot(m), on);
+            self.composer_x.behavior_undo.insert(tag, BehaviorUndo { provider, model, key, previous, shown: on });
+        }
+        cx.notify();
+    }
+
+    /// Puts back the setting a failed save replaced, unless something newer changed it since.
+    pub(super) fn undo_behavior(&mut self, tag: &str) {
+        let Some(u) = self.composer_x.behavior_undo.remove(tag) else { return };
+        let Some(m) = self.models.iter_mut().find(|m| m.provider == u.provider && m.id == u.model) else { return };
+        if u.key.value(m) == u.shown {
+            *u.key.slot(m) = u.previous;
         }
     }
 
@@ -358,6 +442,31 @@ impl TeaCodeApp {
                 facts.push(row("Reasoning", chips.into_any_element()));
             }
             facts.push(row("Transport", text(m.transport.clone())));
+            // Behaviour settings: the owner toggles them; others see the ones that are on.
+            for key in [Behavior::Stock, Behavior::Prose] {
+                let on = key.value(m);
+                if !m.offers(key.key()) || !(owner || on) {
+                    continue;
+                }
+                let (name, hint, tip) = key.text();
+                facts.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .min_w_0()
+                        .child(label(name))
+                        .child(toggle_switch(
+                            SharedString::from(format!("profile-behavior-{}", key.key())),
+                            on,
+                            owner,
+                            Some(tip),
+                            cx.listener(move |this, _ev, _w, cx| this.set_model_behavior(key, !on, cx)),
+                        ))
+                        .child(div().flex_1().min_w_0().truncate().text_size(px(11.)).text_color(colors::TEXT_MUTED()).child(hint))
+                        .into_any_element(),
+                );
+            }
         }
         let perf = self.render_perf_section(&card.provider, &card.model, model.and_then(|m| m.usage_limits.as_deref()), CARD_W - 30.0, cx);
 
@@ -508,6 +617,28 @@ impl TeaCodeApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn behaviour_settings_read_from_the_daemon_row() {
+        let row = |extra: serde_json::Value| -> ModelInfo {
+            let mut v = serde_json::json!({
+                "id": "opus", "provider": "claude-code", "transport": "claude-code", "displayName": "Opus", "agentAlias": "ClaudeCode",
+                "contextWindow": 1000, "supportsReasoning": false, "defaultReasoning": "medium", "supportsPromptCache": true,
+            });
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            serde_json::from_value(v).unwrap()
+        };
+        // An older daemon sends none of it: nothing offered, nothing on.
+        let old = row(serde_json::json!({}));
+        assert!(!old.offers("stock") && old.behavior_tags().is_none());
+        let on = row(serde_json::json!({ "stock": true, "prose": true, "behaviors": ["stock", "prose"] }));
+        assert!(on.offers("stock") && on.offers("prose"));
+        assert_eq!(on.behavior_tags().as_deref(), Some("stock · prose"));
+        assert!(Behavior::Stock.value(&on) && Behavior::Prose.value(&on));
+        let api = row(serde_json::json!({ "prose": true, "behaviors": ["prose"] }));
+        assert!(!api.offers("stock"));
+        assert_eq!(api.behavior_tags().as_deref(), Some("prose"));
+    }
 
     #[test]
     fn banner_svg_tiles_the_logo_and_parses() {

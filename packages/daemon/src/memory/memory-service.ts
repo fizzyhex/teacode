@@ -5,7 +5,7 @@ import type { AgentRole } from "@teacode/protocol";
 import { readSettings } from "../storage/settings.ts";
 import type { MemoryHint } from "./memory-checks.ts";
 import { missingPaths, readOrNull, runMemoryCommand, type MemoryCommandResult, type MemoryFileChange } from "./memory-command.ts";
-import { memoryEnabledFor } from "./memory-prompt.ts";
+import { memoryEnabledFor, type MemoryGateModel } from "./memory-prompt.ts";
 import {
   clip,
   INDEX_DESCRIPTION_MAX,
@@ -97,7 +97,7 @@ export class MemoryService {
   }
 
   /** See memoryEnabledFor: the one gate. */
-  enabledFor(opts: { role?: AgentRole; provider?: string; model?: string } = {}): boolean {
+  enabledFor(opts: { role?: AgentRole; model?: MemoryGateModel } = {}): boolean {
     return memoryEnabledFor({ settingOn: this.settingOn(), ...opts });
   }
 
