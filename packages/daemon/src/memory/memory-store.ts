@@ -15,9 +15,21 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
  * after every change, so the index can't drift from what's stored.
  */
 
-export const MEMORY_TYPES = ["feedback", "user", "project", "reference"] as const;
-export type MemoryType = (typeof MEMORY_TYPES)[number];
 export type MemoryScope = "global" | "project";
+
+/**
+ * The memory types and where each is kept unless --project/--global says
+ * otherwise. A new type is one entry here (and its line in the help); the
+ * order is the order in listings and the index.
+ */
+export const MEMORY_TYPE_SCOPES = {
+  feedback: "global",
+  user: "global",
+  project: "project",
+  reference: "project",
+} as const satisfies Record<string, MemoryScope>;
+export type MemoryType = keyof typeof MEMORY_TYPE_SCOPES;
+export const MEMORY_TYPES = Object.keys(MEMORY_TYPE_SCOPES) as readonly MemoryType[];
 
 export interface MemoryRecord {
   name: string;

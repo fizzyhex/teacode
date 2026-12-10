@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ModelInfo } from "@teacode/protocol";
 import {
+  dateRelatives,
   mentionedPaths,
   NEAR_DUPLICATE,
   normalizeBody,
@@ -17,7 +18,7 @@ import {
 } from "../memory/memory-checks.ts";
 import { runMemoryCommand, type MemoryCommandContext } from "../memory/memory-command.ts";
 import { MEMORY_HELP, MEMORY_PROMPT_SECTION, memoryEnabledFor, NATIVE_MEMORY_LINE } from "../memory/memory-prompt.ts";
-import { formatMemoryIndexNote, MemoryService } from "../memory/memory-service.ts";
+import { formatMemoryIndexNote, hintsFromEnv, MemoryService } from "../memory/memory-service.ts";
 import {
   formatMemoryFile,
   parseMemoryFile,
@@ -176,6 +177,8 @@ describe("tc memory", () => {
     expect(run(ctx, ["save", "x", "-t", "user", "-d", "y", "--text", "the body"]).isError).toBe(false);
     expect(readScope(scopes.global, "global").find((m) => m.name === "x")!.body).toBe("the body");
     expect(run(ctx, ["save", "project", "freeze", "-t", "project", "-d", "Merge freeze"]).output).toStartWith("saved freeze [project, project");
+    expect(run(ctx, ["save", "--key", "api-port", "-t", "project", "-d", "API on 4100", "--value", "Moved from 4000."]).output).toStartWith("saved api-port [project, project");
+    expect(run(ctx, ["save", "--title", "Token check", "-t", "reference", "-d", "In tokens.ts"]).output).toStartWith("saved token-check [reference");
   });
 
   test("list, show, search and delete", () => {
@@ -225,6 +228,14 @@ describe("memory hints", () => {
     ]);
   });
 
+  test("a relative date gets its date added, outside code and only once", () => {
+    expect(dateRelatives("Freeze starts next Monday; `tomorrow` stays; review tomorrow, then tomorrow (2026-12-11) again.", now)).toEqual({
+      text: "Freeze starts next Monday (2026-12-14); `tomorrow` stays; review tomorrow (2026-12-11), then tomorrow (2026-12-11) again.",
+      fixes: ['"next Monday" -> "next Monday (2026-12-14)"', '"tomorrow" -> "tomorrow (2026-12-11)"'],
+    });
+    expect(dateRelatives("Shipped this week.", now)).toEqual({ text: "Shipped this week.", fixes: [] });
+  });
+
   test("overlap finds a repeat, not a neighbour", () => {
     expect(overlap("indent-tabs Indent code with tabs, never spaces", "tabs-indentation Use tabs for indentation, not spaces")).toBeGreaterThanOrEqual(NEAR_DUPLICATE);
     expect(overlap("indent-tabs Indent code with tabs, never spaces", "no-coauthor Never add Co-Authored-By trailers")).toBe(0);
@@ -243,14 +254,13 @@ describe("memory hints", () => {
     return { ...s, ctx: { ...s.ctx, cwd: s.repo, now, hints: new Set(hints as MemoryHint[]), session: { helpSeen: false, saved: 0 } } };
   };
 
-  test("save hints: relative date, missing path, near-duplicate, help first", () => {
-    const { ctx, repo } = hinted(["relative-date", "missing-path", "near-duplicate", "help-first"]);
+  test("save hints: missing path, near-duplicate, help first", () => {
+    const { ctx, repo } = hinted(["missing-path", "near-duplicate", "help-first"]);
     writeFileSync(join(repo, "src", "real.ts"), "");
-    const first = run(ctx, ["save", "freeze", "-t", "project", "-d", "Merge freeze starts next Monday"], "Owner in `src/real.ts`, config in `src/gone.ts`.");
+    const first = run(ctx, ["save", "freeze", "-t", "project", "-d", "Merge freeze starts 2026-12-14"], "Owner in `src/real.ts`, config in `src/gone.ts`.");
     expect(first.output).toBe(
       [
         "saved freeze [project, project acme-app]",
-        'hint: "next Monday" will be wrong later: write 2026-12-14 instead (today is 2026-12-10).',
         "hint: src/gone.ts doesn't exist in acme-app: check the path.",
         "hint: `tc memory --help` has the format, the types and what not to save.",
       ].join("\n"),
@@ -263,20 +273,28 @@ describe("memory hints", () => {
   });
 
   test("show says when a remembered path is gone; the index note marks it", () => {
-    const { ctx, home, repo } = hinted(["missing-path"]);
+    const { ctx, home, repo } = hinted(["stale-path"]);
     run(ctx, ["save", "auth-location", "-t", "project", "-d", "Token validation lives in src/auth/legacy-session.ts"]);
     expect(run(ctx, ["show", "auth-location"]).output).toContain(
       "check: src/auth/legacy-session.ts no longer exists in acme-app. Find where it went before relying on this, then update or delete this memory.",
     );
     writeSettings(home, { memory: true });
-    const note = new MemoryService({ home, hints: new Set(["missing-path"]) }).indexNote(repo);
+    const note = new MemoryService({ home, hints: new Set(["stale-path"]) }).indexNote(repo);
     expect(note).toContain("- auth-location [project]: Token validation lives in src/auth/legacy-session.ts (not found now: src/auth/legacy-session.ts)");
     expect(new MemoryService({ home, hints: new Set() }).indexNote(repo)).not.toContain("not found now");
   });
 
-  test("hints are off unless asked for", () => {
-    const { ctx } = setup();
-    expect(run(ctx, ["save", "freeze", "-t", "project", "-d", "Freeze starts tomorrow"]).output).toBe("saved freeze [project, project acme-app]");
+  test("a save dates relative dates; only the stale-path hint is on by default", () => {
+    const { ctx, scopes } = setup();
+    const r = run({ ...ctx, now }, ["save", "freeze", "-t", "project", "-d", "Freeze starts tomorrow", "Ends next Friday. Don't merge `today`."]);
+    expect(r.output).toBe(
+      'saved freeze [project, project acme-app]\nfixed: dated: "tomorrow" -> "tomorrow (2026-12-11)"',
+    );
+    const saved = readScope(scopes.project!.dir, "project")[0]!;
+    expect(saved.description).toBe("Freeze starts tomorrow (2026-12-11)");
+    expect(saved.body).toBe("Ends next Friday. Don't merge `today`.");
+    expect([...hintsFromEnv("")]).toEqual(["stale-path"]);
+    expect([...hintsFromEnv("all")].length).toBe(4);
   });
 });
 

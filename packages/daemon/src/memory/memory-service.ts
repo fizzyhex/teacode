@@ -63,10 +63,14 @@ export function formatMemoryIndexNote(
   return `<note>\n${lines.join("\n")}\n</note>`;
 }
 
-/** The hints on by default: the ones the live evals showed to help (see memory-checks.ts). */
-export const DEFAULT_MEMORY_HINTS: readonly MemoryHint[] = [];
+/**
+ * The hints on by default: the ones the live evals showed to help (see
+ * memory-checks.ts). The save hints changed nothing measurable (strong models
+ * didn't need them, weak ones ignored them), so they are off.
+ */
+export const DEFAULT_MEMORY_HINTS: readonly MemoryHint[] = ["stale-path"];
 
-const ALL_HINTS: readonly MemoryHint[] = ["relative-date", "near-duplicate", "missing-path", "help-first"];
+const ALL_HINTS: readonly MemoryHint[] = ["stale-path", "near-duplicate", "missing-path", "help-first"];
 
 /** TEACODE_MEMORY_HINTS=all|none|<id>,<id> overrides the defaults (for evals). */
 export function hintsFromEnv(raw = process.env.TEACODE_MEMORY_HINTS): ReadonlySet<MemoryHint> {
@@ -119,7 +123,7 @@ export class MemoryService {
         project: scopes.project ? readScope(scopes.project.dir, "project") : [],
         global: readScope(scopes.global, "global"),
       },
-      this.hints.has("missing-path") ? { missing: (r) => missingPaths(`${r.description}\n${r.body}`, ctx) } : {},
+      this.hints.has("stale-path") ? { missing: (r) => missingPaths(`${r.description}\n${r.body}`, ctx) } : {},
     );
   }
 

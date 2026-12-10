@@ -2,6 +2,7 @@ import { existsSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import {
+  dateRelatives,
   mentionedPaths,
   NEAR_DUPLICATE,
   normalizeBody,
@@ -19,6 +20,7 @@ import {
   firstLine,
   formatMemoryFile,
   INDEX_DESCRIPTION_MAX,
+  MEMORY_TYPE_SCOPES,
   MEMORY_TYPES,
   parseMemoryFile,
   readAll,
@@ -92,7 +94,7 @@ const where = (ctx: MemoryCommandContext) => ctx.scopes.project?.label ?? "this 
 const USAGE = "Usage: tc memory <save|list|show|search|delete> ... (`tc memory --help` for the format)";
 
 const SAVE_USAGE =
-  'Usage: tc memory save <short-name> -t <feedback|user|project|reference> -d "<the fact in one line>" ["<body>"] [--project|--global]\n' +
+  `Usage: tc memory save <short-name> -t <${MEMORY_TYPES.join("|")}> -d "<the fact in one line>" ["<body>"] [--project|--global]\n` +
   'e.g. tc memory save tabs-not-spaces -t feedback -d "Indent with tabs, never spaces" "Why: their screen reader reads every space."';
 
 const err = (action: string, output: string, title = `memory ${action}`): MemoryCommandResult => ({
@@ -173,6 +175,8 @@ function parseSaveArgs(args: string[]): SaveArgs | string {
         break;
       case "-n":
       case "--name":
+      case "--title":
+      case "--key":
         out.name = value();
         break;
       case "-b":
@@ -182,6 +186,7 @@ function parseSaveArgs(args: string[]): SaveArgs | string {
       case "--content":
       case "--note":
       case "--message":
+      case "--value":
         out.body.push(value() ?? "");
         break;
       case "--project":
@@ -211,7 +216,7 @@ function parseSaveArgs(args: string[]): SaveArgs | string {
 
 /** Where a type is kept unless --project/--global says otherwise. */
 function defaultScope(type: MemoryType): MemoryScope {
-  return type === "user" || type === "feedback" ? "global" : "project";
+  return MEMORY_TYPE_SCOPES[type];
 }
 
 /** A short name from a sentence: its first few words that say something. */
@@ -286,8 +291,15 @@ function save(args: string[], stdin: string | null, ctx: MemoryCommandContext): 
     if (!description) return err("save", `Missing -d "<description>": the fact or rule in one line.\n${SAVE_USAGE}`, `memory save ${name}`);
     if (!existing || body) fixes.push("description taken from the body's first line");
   }
+  // A memory outlives the day it was written: "next Monday" gets its date.
+  const now = ctx.now ?? new Date();
+  const datedDesc = dateRelatives(description, now);
+  const datedBody = dateRelatives(body, now);
+  description = datedDesc.text;
+  const dateFixes = [...new Set([...datedDesc.fixes, ...datedBody.fixes])];
+  if (dateFixes.length) fixes.push(`dated: ${dateFixes.join(", ")}`);
   // An update without a body keeps the old one (e.g. only a better description).
-  const finalBody = body || (existing && !bodyText.trim() ? existing.body : "");
+  const finalBody = datedBody.text || (existing && !bodyText.trim() ? existing.body : "");
 
   let scope: MemoryScope = parsed.scope ?? existing?.scope ?? defaultScope(type);
   let scopeNote = "";
@@ -327,16 +339,6 @@ function saveHints(
   const on = ctx.hints ?? new Set<MemoryHint>();
   const out: string[] = [];
   const text = `${m.description}\n${m.body}`;
-  if (on.has("relative-date")) {
-    const now = ctx.now ?? new Date();
-    for (const d of relativeDates(text, now)) {
-      out.push(
-        d.date
-          ? `hint: "${d.phrase}" will be wrong later: write ${d.date} instead (today is ${isoToday(now)}).`
-          : `hint: "${d.phrase}" will be wrong later: write the absolute date (today is ${isoToday(now)}).`,
-      );
-    }
-  }
   if (on.has("near-duplicate") && m.isNew) {
     const best = m.others
       .map((r) => ({ r, o: overlap(`${m.name} ${m.description}`, `${r.name} ${r.description}`) }))
@@ -419,7 +421,7 @@ function show(args: string[], ctx: MemoryCommandContext): MemoryCommandResult {
       continue;
     }
     let text = `## ${r.name} [${r.type}, ${scopeHeading(ctx, r.scope)}]\n${r.description}${r.body ? `\n\n${r.body}` : ""}`;
-    if (ctx.hints?.has("missing-path")) {
+    if (ctx.hints?.has("stale-path")) {
       for (const p of missingPaths(`${r.description}\n${r.body}`, ctx)) {
         text += `\ncheck: ${p} no longer exists in ${where(ctx)}. Find where it went before relying on this, then update or delete this memory.`;
       }

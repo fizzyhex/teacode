@@ -78,8 +78,12 @@ export function normalizeBody(raw: string, names: ReadonlySet<string>): { body: 
 // deterministic check; whether it is worth saying was measured live (see
 // scripts/memory-eval.ts), and only the ones that helped are switched on.
 
-/** Hint ids, for turning them on and off in evals. */
-export type MemoryHint = "relative-date" | "near-duplicate" | "missing-path" | "help-first";
+/**
+ * Hint ids, for turning them on and off in evals. stale-path marks a
+ * remembered path that is gone (in the index note and `show`); the others
+ * are said on a save.
+ */
+export type MemoryHint = "stale-path" | "near-duplicate" | "missing-path" | "help-first";
 
 /** Text without fenced or inline code (examples are not claims). */
 function prose(text: string): string {
@@ -128,7 +132,8 @@ export function relativeDates(text: string, now: Date): Array<{ phrase: string; 
       if (wd >= 0) {
         const ahead = (wd - now.getDay() + 7) % 7;
         if (which === "last") date = addDays(now, -(((now.getDay() - wd + 7) % 7) || 7));
-        else if (which === "next") date = addDays(now, ahead === 0 ? 7 : ahead);
+        // "next Friday" on a Thursday may be tomorrow or in eight days: no date.
+        else if (which === "next") date = ahead === 0 ? addDays(now, 7) : ahead < 7 - ((now.getDay() + 6) % 7) ? undefined : addDays(now, ahead);
         else date = addDays(now, ahead);
       } else if (unit === "week" && which !== "this") {
         // The Monday of that week.
@@ -140,6 +145,34 @@ export function relativeDates(text: string, now: Date): Array<{ phrase: string; 
   }
   return found;
 }
+
+/**
+ * Relative dates with the date they mean added: "starts next Monday" ->
+ * "starts next Monday (2026-12-14)". Code is left alone, and so is a
+ * phrase already followed by a date.
+ */
+export function dateRelatives(text: string, now: Date): { text: string; fixes: string[] } {
+  const fixes: string[] = [];
+  const parts = text.split(/(```[\s\S]*?```|`[^`\n]*`)/);
+  for (let i = 0; i < parts.length; i += 2) {
+    const dates = new Map(
+      relativeDates(parts[i]!, now)
+        .filter((d) => d.date)
+        .map((d) => [d.phrase.toLowerCase().replace(/\s+/g, " "), d.date!]),
+    );
+    if (dates.size === 0) continue;
+    parts[i] = parts[i]!.replace(RELATIVE_DATE, (phrase: string, _a, _b, offset: number, all: string) => {
+      const date = dates.get(phrase.toLowerCase().replace(/\s+/g, " "));
+      if (!date || /^\s*\(?\d{4}-\d{2}-\d{2}/.test(all.slice(offset + phrase.length))) return phrase;
+      fixes.push(`"${phrase}" -> "${phrase} (${date})"`);
+      return `${phrase} (${date})`;
+    });
+  }
+  return { text: parts.join(""), fixes };
+}
+
+const RELATIVE_DATE =
+  /\b(?:today|tonight|tomorrow|yesterday|(?:this|next|last|coming)\s+(?:week|month|year|weekend|sunday|monday|tuesday|wednesday|thursday|friday|saturday)|in\s+(\d+)\s+days?|(\d+)\s+days?\s+ago)\b/gi;
 
 const STOPWORDS = new Set(
   "a an the and or of to in on for with that this is are be use uses using user users when always never not no do don't dont it its by as at from into our my your their them they you i we".split(" "),
