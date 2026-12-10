@@ -1,0 +1,10 @@
+{
+  "number": "CV-240",
+  "vendor": "Cedar Valley HVAC",
+  "invoice_date": "2026-09-22",
+  "received": "2026-09-25",
+  "lines": [
+    {"desc": "Thermostat controller", "system": "HVAC", "amount": 340.00},
+    {"desc": "Condensate trap", "system": "HVAC", "amount": 75.00}
+  ]
+}

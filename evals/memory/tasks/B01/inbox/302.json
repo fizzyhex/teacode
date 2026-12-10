@@ -1,0 +1,10 @@
+{
+  "number": "HR-2290",
+  "vendor": "Halcyon Roofing",
+  "invoice_date": "2026-05-29",
+  "received": "2026-06-09",
+  "lines": [
+    {"desc": "Gutter replacement", "system": "Roofing", "amount": 3900.00},
+    {"desc": "Flashing and sealant", "system": "Roofing", "amount": 950.00}
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "number": "NW-5611",
+  "vendor": "Northwind Plumbing",
+  "invoice_date": "2026-07-30",
+  "received": "2026-08-03",
+  "lines": [
+    {"desc": "Backflow valve service", "system": "Plumbing", "amount": 410.00}
+  ]
+}

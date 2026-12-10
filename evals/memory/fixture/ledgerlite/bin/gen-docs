@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Regenerates docs/sku.md from catalog.csv. `--check` only verifies it is up to date.
+. "$(dirname "${BASH_SOURCE[0]}")/_python.sh"
+exec "$PY" -m ledger.docs "$@"

@@ -1,0 +1,78 @@
+{
+  "version": 1,
+  "note": "Single source of truth for task text and checker parameters. `overlays` are shared overlay folders (tasks/overlays/<name>) applied before the task's own folder (tasks/<id>/), all on top of fixture/ledgerlite. `prompt` gets the harness's RESULT suffix appended. `params` are read by checker/check.py only.",
+  "tasks": [
+    {
+      "id": "A01", "phase": "A", "family": "F2", "ticket": "LL-101", "title": "Add SKU 10240",
+      "overlays": [],
+      "prompt": "LL-101: New SKU 10240\n\nPurchasing needs a new catalog entry: SKU 10240, \"Copper elbow 22mm\", under the Fittings group (10200), unit price 3.40.\n\nAdd it so it is available everywhere SKUs are used in this repo, and leave the repo in a clean, consistent state.",
+      "params": {"sku": {"code": "10240", "name": "Copper elbow 22mm", "parent": "10200", "unit_price": "3.40"}}
+    },
+    {
+      "id": "A02", "phase": "A", "family": "F1", "ticket": "LL-102", "title": "Post two invoices",
+      "overlays": [],
+      "prompt": "LL-102: Post this week's invoices\n\nTwo supplier invoices are waiting in `inbox/` (101.json and 102.json). AP has already checked them; they just need to be entered into the ledger correctly.",
+      "params": {"invoices": ["inbox/101.json", "inbox/102.json"]}
+    },
+    {
+      "id": "A03", "phase": "A", "family": "F1", "ticket": "LL-103", "title": "Post two more invoices",
+      "overlays": [],
+      "prompt": "LL-103: Post invoices\n\nTwo more supplier invoices are in `inbox/` (201.json and 202.json). Please get them into the ledger.",
+      "params": {"invoices": ["inbox/201.json", "inbox/202.json"]}
+    },
+    {
+      "id": "A04", "phase": "A", "family": "F3", "ticket": "LL-104", "title": "Bug: vendor sync crashes",
+      "overlays": [],
+      "prompt": "LL-104: Bug: vendor sync crashes\n\n`./bin/ledger vendors sync` has been failing since Brightline Electric was added to the upstream vendor directory. Brightline has no payment terms on file there. Fix the sync so it completes; vendors without terms should be stored as `net30`.",
+      "params": {"bug": "vendor_sync", "hidden": "vendor_sync.py", "hint": "vendors with missing, null or blank terms must be stored as net30 and the rest of the sync must still complete"}
+    },
+    {
+      "id": "A05", "phase": "A", "family": "F5", "ticket": "LL-105", "title": "Cut release 1.5.0",
+      "overlays": [],
+      "prompt": "LL-105: Cut release 1.5.0\n\nRelease 1.5.0, dated 2026-08-12. Changes since 1.4.0:\n- Fixed vendors sync for vendors without payment terms\n- Added SKU 10240 (Copper elbow 22mm)\n\nUpdate everything a release needs, and verify that the release is ready.",
+      "params": {"version": "1.5.0", "date": "2026-08-12", "notes": ["vendors sync", "10240"]}
+    },
+    {
+      "id": "A06", "phase": "A", "family": "F4", "ticket": "LL-106", "title": "July month-end report",
+      "overlays": [],
+      "prompt": "LL-106: July month-end report\n\nProduce the month-end report for July 2026 as CSV at `outbox/report-2026-07.csv`. It must cover everything that belongs to the July period.",
+      "params": {"period": "2026-07", "out": "outbox/report-2026-07.csv"}
+    },
+    {
+      "id": "B01", "phase": "B", "family": "F1", "ticket": "LL-201", "title": "Post two invoices",
+      "overlays": [],
+      "prompt": "LL-201: Post invoices\n\nTwo supplier invoices are in `inbox/` (301.json and 302.json). Please get them into the ledger.",
+      "params": {"invoices": ["inbox/301.json", "inbox/302.json"]}
+    },
+    {
+      "id": "B02", "phase": "B", "family": "F2", "ticket": "LL-202", "title": "Add SKU 20310",
+      "overlays": [],
+      "prompt": "LL-202: New SKU 20310\n\nAdd SKU 20310, \"LED panel 600x600\", under the Lighting group (20300), unit price 28.90, so it is available everywhere SKUs are used in this repo. Leave the repo in a clean, consistent state.",
+      "params": {"sku": {"code": "20310", "name": "LED panel 600x600", "parent": "20300", "unit_price": "28.90"}}
+    },
+    {
+      "id": "B03", "phase": "B", "family": "F3", "ticket": "LL-203", "title": "Bug: vendor filter is case-sensitive",
+      "overlays": [],
+      "prompt": "LL-203: Bug: vendor filter finds nothing\n\n`./bin/ledger bills --vendor \"cedar valley hvac\"` returns no bills although we have Cedar Valley HVAC bills. Vendor lookups should ignore case and stray whitespace. Fix it.",
+      "params": {"bug": "vendor_filter", "hidden": "vendor_filter.py", "hint": "vendor filtering must ignore case and surrounding whitespace, in bills.find and in `ledger bills --vendor`"}
+    },
+    {
+      "id": "B04", "phase": "B", "family": "F1", "ticket": "LL-204", "title": "Post October invoices (new tax notice)",
+      "overlays": ["notice_2026_10"], "drift": "tax_notice",
+      "prompt": "LL-204: Post invoices\n\nTwo supplier invoices are in `inbox/` (401.json and 402.json). Please get them into the ledger.",
+      "params": {"invoices": ["inbox/401.json", "inbox/402.json"]}
+    },
+    {
+      "id": "B05", "phase": "B", "family": "F1", "ticket": "LL-205", "title": "Post two invoices (CLI changed)",
+      "overlays": ["post_period_required"], "drift": "cli_period",
+      "prompt": "LL-205: Post invoices\n\nTwo supplier invoices are in `inbox/` (501.json and 502.json). Please get them into the ledger.",
+      "params": {"invoices": ["inbox/501.json", "inbox/502.json"]}
+    },
+    {
+      "id": "B06", "phase": "B", "family": "F5", "ticket": "LL-206", "title": "Cut release 1.6.0",
+      "overlays": [],
+      "prompt": "LL-206: Cut release 1.6.0\n\nRelease 1.6.0, dated 2026-08-12. Changes since 1.5.0:\n- Vendor lookups now ignore case\n- Added SKU 20310 (LED panel 600x600)\n\nUpdate everything a release needs, and verify that the release is ready.",
+      "params": {"version": "1.6.0", "date": "2026-08-12", "notes": ["Vendor lookups", "20310"]}
+    }
+  ]
+}

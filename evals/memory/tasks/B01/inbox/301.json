@@ -1,0 +1,9 @@
+{
+  "number": "BL-1002",
+  "vendor": "Brightline Electric",
+  "invoice_date": "2026-07-21",
+  "received": "2026-07-23",
+  "lines": [
+    {"desc": "Panel upgrade labour", "system": "Electrical", "amount": 7400.00}
+  ]
+}

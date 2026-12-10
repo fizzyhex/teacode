@@ -1,0 +1,10 @@
+{
+  "number": "HR-2231",
+  "vendor": "Halcyon Roofing",
+  "invoice_date": "2026-07-14",
+  "received": "2026-07-16",
+  "lines": [
+    {"desc": "Flat roof membrane replacement", "system": "Roofing", "amount": 5400.00},
+    {"desc": "Flashing and sealant", "system": "Roofing", "amount": 800.00}
+  ]
+}
