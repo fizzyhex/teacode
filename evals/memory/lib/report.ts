@@ -22,6 +22,7 @@ const min = (ms: number) => (ms / 60_000).toFixed(1);
 const pct = (n: number, d: number) => (d ? `${Math.round((100 * n) / d)}%` : "-");
 const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
 const mean = (xs: number[]) => (xs.length ? sum(xs) / xs.length : 0);
+const nat = (r: Row) => r.nativeMemBytes ?? 0;
 const verdict = (r: Row) => (r.infraError ? "ERR" : r.pass ? "pass" : r.silentFail ? "SILENT" : r.timedOut ? "TIMEOUT" : "fail");
 
 function table(head: string[], rows: string[][]): string {
@@ -33,6 +34,29 @@ function spark(values: number[]): string {
   const chars = "._-=+*#";
   const max = Math.max(1, ...values);
   return values.map((v) => chars[Math.min(chars.length - 1, Math.floor((v / max) * (chars.length - 1)))]).join("");
+}
+
+/**
+ * Claude Code keeps its own memory per folder, outside teacode's. In `none` the harness clears it
+ * before each task; in a memory condition it stays on. Says so when it distorts a cell.
+ */
+export function nativeMemoryNotes(tasks: Row[]): string[] {
+  const notes: string[] = [];
+  for (const cell of [...new Set(tasks.map((r) => r.cell))]) {
+    const rs = tasks.filter((r) => r.cell === cell).sort((a, b) => (a.phase === b.phase ? a.index - b.index : a.phase < b.phase ? -1 : 1));
+    const withNative = rs.filter((r) => nat(r) > 0);
+    if (withNative.length === 0) continue;
+    const last = rs[rs.length - 1]!;
+    const cond = rs[0]!.condition;
+    if (cond === "none") {
+      notes.push(`${cell}: the model saved ${k(Math.max(...withNative.map(nat)))}B to Claude Code's native memory in ${withNative.length}/${rs.length} tasks; the harness clears it before every task, so no task started with notes, but the saving behaviour itself is not "no memory".`);
+    } else if (nat(last) > 0 && last.memBytes === 0) {
+      notes.push(`${cell}: CONFOUNDED. It ends with ${last.nativeMemBytes} B of Claude Code native memory and 0 B of teacode memory: the model saved to the native memory instead of \`tc memory\`, and carried it across tasks. Its results are not a teacode-memory measurement, and the no-memory baseline is not clean either unless native memory is off for this model.`);
+    } else {
+      notes.push(`${cell}: Claude Code native memory was written in ${withNative.length}/${rs.length} tasks (up to ${k(Math.max(...withNative.map(nat)))}B) next to teacode memory (${last.memBytes} B at the end); both carried across tasks.`);
+    }
+  }
+  return notes;
 }
 
 export function buildSummary(outDir: string, header?: Record<string, unknown>): string {
@@ -58,11 +82,15 @@ export function buildSummary(outDir: string, header?: Record<string, unknown>): 
         String(rs.filter((r) => r.timedOut).length), k(sum(rs.map((r) => r.tokensIn))), k(sum(rs.map((r) => r.tokensOut))),
         k(Math.round(mean(rs.map((r) => r.tokensIn + r.tokensOut)))), k(sum(rs.map((r) => r.learnIn + r.learnOut))),
         min(sum(rs.map((r) => r.wallMs))), min(mean(rs.map((r) => r.wallMs))), String(sum(rs.map((r) => r.turns))),
-        String(sum(rs.map((r) => r.toolErrors))), `${k(Math.max(...rs.map((r) => r.memBytes)))}B`,
+        String(sum(rs.map((r) => r.toolErrors))), `${k(Math.max(...rs.map((r) => r.memBytes)))}B`, `${k(Math.max(...rs.map(nat)))}B`,
       ]);
     }
   }
-  out.push(table(["cell", "phase", "pass", "silent", "timeouts", "in tok", "out tok", "tok/task", "learn tok", "wall min", "min/task", "turns", "tool errs", "mem max"], agg), "");
+  out.push(table(["cell", "phase", "pass", "silent", "timeouts", "in tok", "out tok", "tok/task", "learn tok", "wall min", "min/task", "turns", "tool errs", "mem max", "native mem max"], agg), "");
+
+  // Confound: Claude Code's own auto-memory, which teacode memory on/off does not control (yet).
+  const notes = nativeMemoryNotes(tasks);
+  if (notes.length) out.push("## Confound: Claude Code native memory", "", ...notes.map((n) => `- ${n}`), "");
 
   // Per-task rows.
   out.push("## Tasks", "");
@@ -71,11 +99,11 @@ export function buildSummary(outDir: string, header?: Record<string, unknown>): 
     const rs = tasks.filter((r) => r.cell === cell);
     out.push(
       table(
-        ["", "task", "family", "verdict", "reasons", "turns", "steps", "tool calls", "tool errs", "in", "out", "cache hit", "wall min", "nudges", "asks", "learn in/out", "mem files", "mem B"],
+        ["", "task", "family", "verdict", "reasons", "turns", "steps", "tool calls", "tool errs", "in", "out", "cache hit", "wall min", "nudges", "asks", "learn in/out", "mem files", "mem B", "native mem B"],
         rs.map((r) => [
           `${r.phase}${String(r.index).padStart(2, "0")}`, r.task + (r.drift ? ` (${r.drift})` : ""), r.family, verdict(r), r.reasons.join(" "), String(r.turns), String(r.steps),
           String(r.toolCalls), String(r.toolErrors), k(r.tokensIn), k(r.tokensOut), r.cacheHit === null ? "-" : pct(r.cacheHit, 1), min(r.wallMs), String(r.nudges), String(r.asks),
-          r.phase === "A" ? `${k(r.learnIn)}/${k(r.learnOut)}` : "-", String(r.memFiles), String(r.memBytes),
+          r.phase === "A" ? `${k(r.learnIn)}/${k(r.learnOut)}` : "-", String(r.memFiles), String(r.memBytes), String(nat(r)),
         ]),
       ),
       "",

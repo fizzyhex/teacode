@@ -6,6 +6,7 @@ import { taskById, type Task } from "./catalog.ts";
 import { runChecker, type CheckResult } from "./checker.ts";
 import type { DaemonModel, EvalConfig, ModelSpec } from "./config.ts";
 import { materialize, SetupError } from "./fixture.ts";
+import { clearNativeMemory, isClaudeCode, nativeMemoryStats } from "./native-memory.ts";
 import type { RpcClient } from "./rpc.ts";
 import { EvalSession, type ModelRef, type Segment } from "./session.ts";
 
@@ -80,6 +81,9 @@ export interface Row {
   memFiles: number;
   memBytes: number;
   memExtra?: Record<string, number>;
+  // Claude Code's own auto-memory for the cwd (claude-code models only): a confound, not part of the condition.
+  nativeMemFiles: number;
+  nativeMemBytes: number;
   infraError?: string;
   feedback: string[];
   finalMessage: string;
@@ -147,7 +151,7 @@ export async function runCell(ctx: RunContext, plan: CellPlan): Promise<void> {
         if (!(e instanceof SetupError)) infraStreak++; // a folder that would not empty is this task's loss, not a reason to stop the cell
       }
       appendRow(ctx, row);
-      ctx.log(`${name} ${phase}${String(i + 1).padStart(2, "0")} ${id}: ${row.pass ? "PASS" : row.silentFail ? "FAIL (silent)" : "FAIL"} ${row.reasons.join(",")} | ${row.turns} turns, ${row.tokensIn}/${row.tokensOut} tok, ${(row.wallMs / 60000).toFixed(1)} min, ${row.toolErrors} tool errors | mem ${row.memFiles} files ${row.memBytes} B`);
+      ctx.log(`${name} ${phase}${String(i + 1).padStart(2, "0")} ${id}: ${row.pass ? "PASS" : row.silentFail ? "FAIL (silent)" : "FAIL"} ${row.reasons.join(",")} | ${row.turns} turns, ${row.tokensIn}/${row.tokensOut} tok, ${(row.wallMs / 60000).toFixed(1)} min, ${row.toolErrors} tool errors | mem ${row.memFiles} files ${row.memBytes} B${row.nativeMemBytes ? ` (native ${row.nativeMemBytes} B)` : ""}`);
       if (phase === "B") await ctx.adapter.restoreFrozen(handle, cell); // discard whatever the task wrote
       if (infraStreak >= 2) throw new AbortRun(`two infrastructure errors in a row in cell ${name}: ${row.infraError}`);
       if (phase === "A" && cond.consolidateEvery && (i + 1) % cond.consolidateEvery === 0) {
@@ -174,7 +178,7 @@ function crashedRow(ctx: RunContext, plan: CellPlan, phase: "A" | "B", index: nu
     reasons: [], claimedDone: false, silentFail: false, turns: 0, steps: 0, toolCalls: 0, toolsStarted: 0, toolErrors: 0, tokensIn: 0,
     tokensOut: 0, inputTokens: 0, cacheRead: 0, cacheWrite: 0, cacheHit: null, promptTokensMax: 0, costUsd: null, ttftMs: null,
     decodeTps: null, usageSource: "none", wallMs: 0, asks: 0, permissions: 0, nudges: 0, timedOut: false, errors: [msg], learnIn: 0,
-    learnOut: 0, learnWallMs: 0, learnTurns: 0, memFiles: 0, memBytes: 0, infraError: msg, feedback: [], finalMessage: "",
+    learnOut: 0, learnWallMs: 0, learnTurns: 0, memFiles: 0, memBytes: 0, nativeMemFiles: 0, nativeMemBytes: 0, infraError: msg, feedback: [], finalMessage: "",
   };
 }
 
@@ -191,6 +195,11 @@ async function runTask(
   const { cond, spec, model } = plan;
   const name = cellName(cond, spec.label);
   const title = `eval: ${cond.id} · ${spec.label} · ${task.id}`;
+  if (isClaudeCode(model.provider) && !cond.memory) {
+    // `none` must mean no memory: drop whatever Claude Code saved natively during earlier tasks.
+    const cleared = clearNativeMemory(cell.workdir);
+    if (cleared.error) ctx.log(`${name} ${task.id}: could not clear Claude Code's native memory: ${cleared.error}`);
+  }
   materialize(cell.workdir, task);
   const session = await EvalSession.create(ctx.rpc, { cwd: cell.workdir, title, model: modelRef });
   ctx.log(`${name} ${task.id}: session ${session.id} "${title}"`);
@@ -222,6 +231,7 @@ async function runTask(
   }
 
   const mem = await ctx.adapter.stats(handle);
+  const native = isClaudeCode(model.provider) ? nativeMemoryStats(cell.workdir) : { files: 0, bytes: 0 };
   try {
     writeFileSync(join(cell.cellDir, "transcripts", `${task.id}.json`), JSON.stringify({ session: await session.dump(), check, seg: { ...seg, finalMessage: undefined }, review: review ? { ...review, finalMessage: review.finalMessage } : null }, null, 1));
   } catch (e) {
@@ -244,7 +254,7 @@ async function runTask(
     wallMs: seg.wallMs, asks: seg.asks, permissions: seg.permissions, nudges: seg.nudges, timedOut: seg.timedOut, errors: seg.errors,
     learnIn: review ? review.usage.inputTokens + review.usage.cacheReadTokens + review.usage.cacheWriteTokens : 0,
     learnOut: review ? review.usage.outputTokens : 0, learnWallMs: review?.wallMs ?? 0, learnTurns: review?.turns ?? 0,
-    memFiles: mem.files, memBytes: mem.bytes, ...(mem.extra ? { memExtra: mem.extra } : {}),
+    memFiles: mem.files, memBytes: mem.bytes, nativeMemFiles: native.files, nativeMemBytes: native.bytes, ...(mem.extra ? { memExtra: mem.extra } : {}),
     ...(infraError ? { infraError } : {}),
     feedback: check.feedback, finalMessage: seg.finalMessage.slice(0, 2000),
   };
