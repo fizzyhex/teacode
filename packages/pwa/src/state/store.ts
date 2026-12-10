@@ -1314,6 +1314,22 @@ export async function loadSettings(): Promise<void> {
   }
 }
 
+/** Agent memory across sessions (Devices -> This device -> Memory). */
+export async function setMemory(enabled: boolean): Promise<void> {
+  const before = daemonSettings.value;
+  daemonSettings.value = { ...before, memory: enabled };
+  if (isDemoMesh()) return;
+  try {
+    const res = await rpc.call<DaemonSettingsInfo>("settings.set", { memory: enabled });
+    if (res) daemonSettings.value = res;
+  } catch (err) {
+    daemonSettings.value = before;
+    if (!isNotImplementedError(err)) {
+      showToast(err instanceof Error ? err.message : "Could not update setting.");
+    }
+  }
+}
+
 export async function setAvailableToDevices(enabled: boolean): Promise<void> {
   const before = daemonSettings.value;
   daemonSettings.value = { ...before, availableToDevices: enabled };

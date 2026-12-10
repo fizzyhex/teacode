@@ -19,6 +19,7 @@ import {
   removeOpenAICompatEndpoint,
   revokePairedDevice,
   setAvailableToDevices,
+  setMemory,
   unlinkPeer,
   devicesFocus,
 } from "../state/store.ts";
@@ -254,6 +255,19 @@ export function DevicesSheet() {
                   </button>
                 </label>
               </div>
+              <label class="mesh-setting-row" title="Agents remember your preferences and project facts across sessions">
+                <span class="mesh-setting-label">Memory</span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={settings.memory === true}
+                  aria-label="Memory"
+                  class={settings.memory ? "switch switch-on" : "switch"}
+                  onClick={() => void setMemory(!settings.memory)}
+                >
+                  <span class="switch-knob" />
+                </button>
+              </label>
             </div>
             <AppIconPicker />
           </section>

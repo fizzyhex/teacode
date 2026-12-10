@@ -402,6 +402,8 @@ function toolKindIcon(tool: string): IconName {
       return "pencil-simple";
     case "skill":
       return "book-open";
+    case "memory":
+      return "stack";
     default:
       return "check";
   }
