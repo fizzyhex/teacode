@@ -5,7 +5,7 @@ import type { Condition, DaemonInfo, MemoryAdapter, MemoryHandle } from "./adapt
 import { taskById, type Task } from "./catalog.ts";
 import { runChecker, type CheckResult } from "./checker.ts";
 import type { DaemonModel, EvalConfig, ModelSpec } from "./config.ts";
-import { materialize } from "./fixture.ts";
+import { materialize, SetupError } from "./fixture.ts";
 import type { RpcClient } from "./rpc.ts";
 import { EvalSession, type ModelRef, type Segment } from "./session.ts";
 
@@ -144,7 +144,7 @@ export async function runCell(ctx: RunContext, plan: CellPlan): Promise<void> {
         if (e instanceof AbortRun) throw e;
         ctx.log(`task ${id} crashed: ${e instanceof Error ? e.message : String(e)}`);
         row = crashedRow(ctx, plan, phase, i + 1, task, e);
-        infraStreak++;
+        if (!(e instanceof SetupError)) infraStreak++; // a folder that would not empty is this task's loss, not a reason to stop the cell
       }
       appendRow(ctx, row);
       ctx.log(`${name} ${phase}${String(i + 1).padStart(2, "0")} ${id}: ${row.pass ? "PASS" : row.silentFail ? "FAIL (silent)" : "FAIL"} ${row.reasons.join(",")} | ${row.turns} turns, ${row.tokensIn}/${row.tokensOut} tok, ${(row.wallMs / 60000).toFixed(1)} min, ${row.toolErrors} tool errors | mem ${row.memFiles} files ${row.memBytes} B`);

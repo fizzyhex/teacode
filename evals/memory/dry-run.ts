@@ -96,7 +96,7 @@ const daemon = Bun.spawn(["bun", "run", "packages/daemon/src/index.ts"], { cwd: 
 const log: string[] = [];
 for (const s of [daemon.stdout, daemon.stderr]) {
   void (async () => {
-    for await (const c of s as ReadableStream<Uint8Array>) log.push(new TextDecoder().decode(c));
+    for await (const c of s as unknown as AsyncIterable<Uint8Array>) log.push(new TextDecoder().decode(c));
   })();
 }
 
