@@ -637,7 +637,7 @@ describe("tc switch from the shell", () => {
 
   test("help works but switch isn't advertised", async () => {
     const help = (await run("tc switch --help")).outputForAgent;
-    expect(help).toContain("Usage: teacode switch [--background] <ticket>");
+    expect(help).toContain("Usage: tc switch [--background] <ticket>");
     expect(help).toContain("--background: you keep the chat");
     expect(help).toContain("works once");
     expect(help).toContain("hand back");

@@ -403,7 +403,7 @@ tc user_send "Updated **demo.txt** successfully."`,
       });
       expect(calls[0]?.text).toContain("<AGENT model=gemini-4-neon, effort=low>");
       expect(calls[0]?.text).toContain("<note>");
-      expect(calls[0]?.text).toContain("Usage: teacode delegate");
+      expect(calls[0]?.text).toContain("Usage: tc delegate");
 
       // Second turn with an inline agent mention should NOT repeat the delegate --help note
       await eng2.sendMessage({
@@ -415,7 +415,7 @@ tc user_send "Updated **demo.txt** successfully."`,
       expect(calls[1]?.text).toContain("Now ask @Gemini #2 about flights");
       expect(calls[1]?.text).toMatch(/- Gemini 4 Neon: ticket [a-z0-9]+\n/);
       expect(calls[1]?.text).toContain('`tc delegate --model <ticket> "<prompt>"`');
-      expect(calls[1]?.text).not.toContain("Usage: teacode delegate");
+      expect(calls[1]?.text).not.toContain("Usage: tc delegate");
 
       // 1. Run `tc delegate` directly via bash without any unlock step
       const res = await eng2.shells.runShell({

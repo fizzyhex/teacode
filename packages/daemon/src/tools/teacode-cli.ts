@@ -32,7 +32,7 @@ function buildMainHelp(): string {
       Fetch a webpage as clean Markdown (researcher-only; uses donsetch or native fetch).`
     : "";
 
-  return `teacode (alias: tc) — token-efficient agent tools
+  return `teacode (alias: tc) — agent tools
 
 Usage:
   teacode <tool> [args...]
@@ -54,7 +54,7 @@ Tools:
   ask ['<json>'] | --wait <id> | --status <id>
       Ask the user 1-4 multiple-choice questions in a card and wait for the answers (tc ask --help).
   notify [message]
-      Trigger/wake the agent with a message (accepts positional text or stdin).
+      Wakes you up with a message (accepts positional text or stdin).
   wait <sh-id> [--timeout <seconds>]
       Wait for a background shell to finish and print its output.
   ps
