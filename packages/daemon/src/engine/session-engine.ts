@@ -20,7 +20,6 @@ import type {
   MediaKind,
   Mention,
   ModelInfo,
-  ModelTransport,
   ReasoningLevel,
   ScheduledMessage,
   ScheduleTrigger,
@@ -101,6 +100,7 @@ import {
   userScriptRanNote,
   withFilePaths,
 } from "../context/system-prompt.ts";
+import { teacodeKeeps, withProse } from "../context/model-behavior.ts";
 import { formatSize } from "../tools/file-tools.ts";
 import { bunScriptCommand } from "../runtime.ts";
 import { ShellManager } from "../tools/shell.ts";
@@ -2658,7 +2658,7 @@ export class SessionEngine {
         sessionId,
         msg.text,
         agentText,
-        resolvedSub?.model.transport,
+        resolvedSub?.model,
         subagentId,
         meta.cwd,
       );
@@ -2785,7 +2785,7 @@ export class SessionEngine {
       sessionId,
       msg.text,
       agentText,
-      resolvedPrimary?.model.transport,
+      resolvedPrimary?.model,
       undefined,
       meta.cwd,
     );
@@ -2825,10 +2825,11 @@ export class SessionEngine {
     sessionId: string,
     rawText: string,
     agentText: string,
-    transport?: ModelTransport,
+    model?: ModelInfo,
     subagentId?: string,
     cwd?: string,
   ): Promise<{ agentText: string; injectedMacros?: string[]; licensingPrompt?: string }> {
+    const transport = model?.transport;
     const resolvedCwd = cwd ? resolveCwd(cwd) : undefined;
     const discoveredSkills = await this.skills.discover(resolvedCwd);
     const skillMacroDefs: MacroDefinition[] = discoveredSkills.map((skill) => ({
@@ -2867,7 +2868,8 @@ export class SessionEngine {
 
     // Context-efficient autonomous discovery: for main sessions, inject a compact
     // name + 1-line description index of enabled skills once per compaction.
-    if (!subagentId && !alreadyInjected.has(SKILL_INDEX_MACRO_ID)) {
+    // Not for a vendor agent in stock mode that finds and loads skills itself.
+    if (!subagentId && !alreadyInjected.has(SKILL_INDEX_MACRO_ID) && (!model || teacodeKeeps(model, "skill"))) {
       const injectedNow = new Set(newlyInjectedIds);
       const enabledSkills = discoveredSkills.filter(
         (s) => s.enabled && !injectedNow.has(s.id) && !alreadyInjected.has(s.id),
@@ -3241,7 +3243,10 @@ export class SessionEngine {
         // After a /clear, a vendor agent starts a fresh native conversation.
         if (nativeAgent) await this.compactor.resetNativeAfterClear(sessionId, opts.subagentId, turnKey);
         const logEntries = await this.store.readLog(sessionId, opts.subagentId);
-        const { systemPrompt, messages } = buildMessagesFromLog(logEntries, effectiveRole);
+        const built = buildMessagesFromLog(logEntries, effectiveRole);
+        const messages = built.messages;
+        // The model's optional prose goes after the static prompt, so the prefix stays byte-stable.
+        const systemPrompt = withProse(built.systemPrompt, resolved.model, effectiveRole);
         const freshMeta = (await this.store.loadMeta(sessionId)) ?? meta;
 
         const tools =

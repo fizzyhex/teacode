@@ -156,6 +156,10 @@ export type ModelTransport = z.infer<typeof ModelTransportSchema>;
 export const ModelRunsOnSchema = z.enum(["local", "remote-stream", "remote-session"]);
 export type ModelRunsOn = z.infer<typeof ModelRunsOnSchema>;
 
+/** A per-model behaviour setting (`models.setBehavior`). */
+export const ModelBehaviorKeySchema = z.enum(["stock", "prose"]);
+export type ModelBehaviorKey = z.infer<typeof ModelBehaviorKeySchema>;
+
 export const ModelInfoSchema = z.object({
   id: z.string(),
   provider: z.string(),
@@ -187,6 +191,16 @@ export const ModelInfoSchema = z.object({
    * to it. Kept by the daemon serving this list (for a linked device's model too).
    */
   nickname: z.string().optional(),
+  /**
+   * Stock mode is on (`models.setBehavior`): a vendor agent keeps its own
+   * system prompt and tools, and teacode appends only what it has no
+   * equivalent for. Absent: off.
+   */
+  stock: z.boolean().optional(),
+  /** Optional prose is on (`models.setBehavior`): teacode's prose guidance is appended to its prompt. Absent: off. */
+  prose: z.boolean().optional(),
+  /** The behaviour settings this model offers (stock mode only for vendor agents). Absent: none. */
+  behaviors: z.array(ModelBehaviorKeySchema).optional(),
 });
 export type ModelInfo = z.infer<typeof ModelInfoSchema>;
 
@@ -1758,6 +1772,17 @@ export const RpcMethods = {
     provider: z.string().min(1),
     model: z.string().min(1),
     nickname: z.string().max(400).nullable(),
+  }),
+  /**
+   * Owner only. Turns a model's behaviour settings (ModelInfo `stock`, `prose`)
+   * on or off; a setting left out keeps its value. Kept like nicknames.
+   * Result: { stock: boolean, prose: boolean }; models.updated follows.
+   */
+  "models.setBehavior": z.object({
+    provider: z.string().min(1),
+    model: z.string().min(1),
+    stock: z.boolean().optional(),
+    prose: z.boolean().optional(),
   }),
   /** Vendor agents' slash commands and skills, by provider id. Result: Record<string, AgentCommand[]>. */
   "agentCommands.list": z.object({}),

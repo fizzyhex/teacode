@@ -3,7 +3,7 @@ import { pathToFileURL } from "node:url";
 import type { AgentCommand, ModelInfo, PermissionOption, ProviderAuthMethod, ReasoningLevel } from "@teacode/protocol";
 import { acpCommands } from "./command-catalog.ts";
 import type { ProviderSpec } from "../../providers/catalog.ts";
-import { LICENSING_SYSTEM_PROMPT } from "../../context/system-prompt.ts";
+import { inStockMode, vendorInstructions } from "../../context/model-behavior.ts";
 import { resolveCwd } from "../../storage/paths.ts";
 import { inlineImagesNote, latestUserImages, prepareImageForModel } from "../image-prep.ts";
 import { inferModelModalities } from "../modalities.ts";
@@ -12,7 +12,6 @@ import {
   buildDiff,
   ChunkQueue,
   isTeacodeBashTool,
-  NATIVE_AGENT_INSTRUCTIONS,
   NativeSessionBindings,
   oneLine,
   promptForTurn,
@@ -378,6 +377,40 @@ interface LiveSession {
   controls: AcpSessionControls;
   modelValue?: string;
   effortValue?: string;
+  /** teacode's instructions, for the first prompt of a fresh session; absent when the session got them another way. */
+  promptInstructions?: string;
+}
+
+/**
+ * Whether an ACP agent appends a client's system prompt to its own:
+ * `session/new` `systemPrompt` with mode `append` (stable since ACP 1.16),
+ * advertised as `sessionCapabilities.systemPrompt`.
+ */
+export function acpAppendsSystemPrompt(caps: Record<string, unknown>): boolean {
+  const session = caps.sessionCapabilities as Record<string, unknown> | undefined;
+  const sp = session?.systemPrompt;
+  return sp !== undefined && sp !== null && sp !== false;
+}
+
+/**
+ * How teacode's instructions reach an ACP agent: the agent's own rules field
+ * (`meta-rules`, Grok); in stock mode, appended to its system prompt when it
+ * offers that; otherwise at the head of a fresh session's first prompt.
+ */
+export function acpInstructionDelivery(
+  spec: Pick<ProviderSpec, "instructions">,
+  caps: Record<string, unknown>,
+  stock: boolean,
+): "meta-rules" | "system-prompt" | "prompt" {
+  if (spec.instructions === "meta-rules") return "meta-rules";
+  return stock && acpAppendsSystemPrompt(caps) ? "system-prompt" : "prompt";
+}
+
+/** The `session/new` / `session/load` fields that carry `instructions` for `delivery` (none for `prompt`). */
+export function acpInstructionParams(delivery: "meta-rules" | "system-prompt" | "prompt", instructions: string): Record<string, unknown> {
+  if (delivery === "meta-rules") return { _meta: { rules: instructions } };
+  if (delivery === "system-prompt") return { systemPrompt: { mode: "append", content: [{ type: "text", text: instructions }] } };
+  return {};
 }
 
 interface ToolState {
@@ -586,11 +619,14 @@ export class AcpProviderAdapter implements ModelProviderAdapter {
     const mcpServers = mcp
       ? [{ name: mcp.name, command: mcp.command, args: mcp.args, env: Object.entries(mcp.env).map(([name, value]) => ({ name, value })) }]
       : [];
-    const instructions = req.role === "licensing" ? LICENSING_SYSTEM_PROMPT : NATIVE_AGENT_INSTRUCTIONS;
-    const meta = agent.spec.instructions === "meta-rules" ? { _meta: { rules: instructions } } : {};
+    const caps = agent.capabilities;
+    const instructions = vendorInstructions(req.model, req.role);
+    const delivery = acpInstructionDelivery(agent.spec, caps, inStockMode(req.model));
+    // Sent again on load/resume too, as ACP asks of a client system prompt.
+    const meta = acpInstructionParams(delivery, instructions);
+    const promptInstructions = delivery === "prompt" ? instructions : undefined;
 
     const bound = this.bindings.get(key, agent.spec.id);
-    const caps = agent.capabilities;
     const sessionCaps = (caps.sessionCapabilities as Record<string, unknown>) ?? {};
     // A session is loaded in the folder it was made in; agents keep their
     // history per folder, so after a folder change start fresh with the transcript.
@@ -606,6 +642,7 @@ export class AcpProviderAdapter implements ModelProviderAdapter {
           acpSessionId: bound.vendorSessionId,
           cwd,
           controls: parseSessionControls(result),
+          promptInstructions,
         };
         this.live.set(key, session);
         return { session, fresh: false };
@@ -624,6 +661,7 @@ export class AcpProviderAdapter implements ModelProviderAdapter {
       acpSessionId,
       cwd,
       controls: parseSessionControls(result),
+      promptInstructions,
     };
     this.live.set(key, session);
     this.bindings.set(key, { providerId: agent.spec.id, vendorSessionId: acpSessionId, cwd });
@@ -795,15 +833,7 @@ export class AcpProviderAdapter implements ModelProviderAdapter {
     req.signal?.addEventListener("abort", onAbort, { once: true });
 
     try {
-      const text = promptForTurn(req.messages, {
-        fresh,
-        instructions:
-          agent.spec.instructions === "meta-rules"
-            ? undefined
-            : req.role === "licensing"
-              ? LICENSING_SYSTEM_PROMPT
-              : NATIVE_AGENT_INSTRUCTIONS,
-      });
+      const text = promptForTurn(req.messages, { fresh, instructions: session.promptInstructions });
       const result = await agent.request(
         "session/prompt",
         { sessionId: session.acpSessionId, prompt: await acpPromptBlocks(text, req.messages, agent.acceptsImages) },
