@@ -116,7 +116,7 @@ export const REPLACED_BY: Readonly<Record<TeacodeFeature, NativeCapability | nul
  * So in stock mode teacode drops, on top of its file tools (which no vendor
  * agent gets anyway): for Claude Code `tc ask`, `tc notify`, `tc skill` and
  * the skill index, memory, and the images note; for Codex and Gemini CLI
- * `tc skill` and the skill index (and memory for Gemini); for Antigravity its
+ * `tc skill`, the skill index and the images note (and memory for Gemini); for Antigravity its
  * own `teacode` agent (read_file only plus teacode's full prompt) in favour of
  * Antigravity's default agent. Every agent keeps `tc user_send`, `tc ask`
  * (unless bridged), `tc delegate` / `tc switch`, `tc browser`, `tc tab`, the
