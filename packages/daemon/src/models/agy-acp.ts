@@ -17,10 +17,19 @@ import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "./types.t
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const MCP_BASH_SERVER_PATH = resolve(__dirname, "../tools/mcp-bash-server.ts");
 const TEACODE_AGY_AGENT_NAME = "teacode";
-/** The same agent with the optional prose after its prompt (a model with prose on, outside stock mode). */
-const TEACODE_AGY_PROSE_AGENT_NAME = "teacode-prose";
 const TEACODE_AGY_RESEARCHER_AGENT_NAME = "teacode-researcher";
 const TEACODE_AGY_LICENSING_AGENT_NAME = "teacode-licensing";
+
+/**
+ * The name of teacode's Antigravity agent for a variant of its prompt: the
+ * memory section (memory on for the agent) and the optional prose (the model
+ * has it on), outside stock mode. Each variant is its own agent with its own
+ * static agent.md, so switching one never rewrites a prompt a running session
+ * started with: `teacode`, `teacode-memory`, `teacode-prose`, `teacode-memory-prose`.
+ */
+export function teacodeAgyAgentName(variant: { prose?: boolean; memory?: boolean } = {}): string {
+  return `${TEACODE_AGY_AGENT_NAME}${variant.memory ? "-memory" : ""}${variant.prose ? "-prose" : ""}`;
+}
 
 /**
  * Ensures the custom `teacode` AGY agent definition exists globally with only
@@ -29,8 +38,8 @@ const TEACODE_AGY_LICENSING_AGENT_NAME = "teacode-licensing";
  * images: it saves every image in a tool result to disk and only shows it to
  * the model when that file is read.
  */
-export function ensureTeacodeAgyAgent(prose = false): string {
-  const name = prose ? TEACODE_AGY_PROSE_AGENT_NAME : TEACODE_AGY_AGENT_NAME;
+export function ensureTeacodeAgyAgent(prose = false, memory = false): string {
+  const name = teacodeAgyAgentName({ prose, memory });
   const agentDir = join(homedir(), ".gemini", "config", "agents", name);
   mkdirSync(agentDir, { recursive: true });
   const agentFile = join(agentDir, "agent.md");
@@ -43,7 +52,7 @@ mainAgent: true
 subagent: false
 ---
 
-${agyAgentPrompt(prose)}
+${agyAgentPrompt(prose, memory)}
 `;
   writeFileSync(agentFile, content, "utf8");
   return agentFile;
@@ -644,8 +653,8 @@ export class AgyAcpProviderAdapter implements ModelProviderAdapter {
   >();
   private daemonHttpUrl?: string;
   private daemonToken?: string;
-  /** teacode's agent with the optional prose; made on first use. */
-  private proseClient: AgyAcpClient | null = null;
+  /** teacode's agent with the memory section and/or the optional prose, by agent name; each made on first use. */
+  private readonly variantClients = new Map<string, AgyAcpClient>();
   /** Antigravity's own default agent (stock mode); made on first use. */
   private stockClient: AgyAcpClient | null = null;
 
@@ -660,20 +669,30 @@ export class AgyAcpProviderAdapter implements ModelProviderAdapter {
     this.daemonToken = token;
   }
 
-  /** The client a new session for `req` opens on: by role, then by the model's stock mode and prose. */
+  /**
+   * The client a new session for `req` opens on: by role, then by the model's
+   * stock mode, then by the variant of teacode's agent (memory, prose).
+   */
   private clientFor(req: StreamRequest): AgyAcpClient {
     if (req.role === "licensing" && this.licensingClient) return this.licensingClient;
     if (req.role === "researcher" && this.researcherClient) return this.researcherClient;
     if (inStockMode(req.model)) return (this.stockClient ??= new AgyAcpClient("agy", null, null));
-    if (req.model.prose && (!req.role || req.role === "default")) {
-      return (this.proseClient ??= new AgyAcpClient("agy", TEACODE_AGY_PROSE_AGENT_NAME, () => ensureTeacodeAgyAgent(true)));
+    const defaultRole = !req.role || req.role === "default";
+    const prose = req.model.prose === true && defaultRole;
+    const memory = req.memory === true && defaultRole;
+    if (!prose && !memory) return this.client;
+    const name = teacodeAgyAgentName({ prose, memory });
+    let client = this.variantClients.get(name);
+    if (!client) {
+      client = new AgyAcpClient("agy", name, () => ensureTeacodeAgyAgent(prose, memory));
+      this.variantClients.set(name, client);
     }
-    return this.client;
+    return client;
   }
 
   /** Stops the clients this adapter made itself (the registry stops the others). */
   stopOwnClients(): void {
-    this.proseClient?.stop();
+    for (const client of this.variantClients.values()) client.stop();
     this.stockClient?.stop();
   }
 
