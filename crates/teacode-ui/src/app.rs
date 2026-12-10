@@ -9075,6 +9075,7 @@ impl TeaCodeApp {
             "user_send" => Icon::ChatCircle,
             "delegate" => Icon::Sparkle,
             "skill" => Icon::BookOpen,
+            "memory" => Icon::Stack,
             "search" => Icon::MagnifyingGlass,
             "fetch" => Icon::Globe,
             "plan" => Icon::ListChecks,
@@ -15130,7 +15131,7 @@ fn tool_status_label(t: &ToolRunInfo) -> String {
             Some(0)
                 if matches!(
                     t.tool.as_str(),
-                    "read" | "edit" | "write" | "notify" | "user_send" | "skill"
+                    "read" | "edit" | "write" | "notify" | "user_send" | "skill" | "memory"
                 ) =>
             {
                 t.line_range

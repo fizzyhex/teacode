@@ -320,6 +320,12 @@ pub struct DaemonSettingsInfo {
     /// This device's app icon (Devices -> This device -> App icon). None: the default (or an older daemon).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_icon: Option<AppIcon>,
+    /// Agents keep memory across sessions (`tc memory`). Off by default (and from an older daemon).
+    #[serde(default)]
+    pub memory: bool,
+    /// Where the daemon keeps memory (`<TEACODE_HOME>/memory`), for "Open memory folder".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_dir: Option<String>,
 }
 
 /// An app icon option: one of the nine variants (`crate::app_icon::GROUPS`) in a form.
