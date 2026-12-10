@@ -1315,6 +1315,15 @@ export async function loadSettings(): Promise<void> {
 }
 
 /** Agent memory across sessions (Devices -> This device -> Memory). */
+/** Undoes the memory save or delete of a session's row (owner only). The row updates from the daemon's event. */
+export async function undoMemoryChange(sessionId: string, toolId: string, subagentId?: string): Promise<void> {
+  try {
+    await rpc.call("memory.undo", { sessionId, toolId, ...(subagentId ? { subagentId } : {}) });
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : "Could not undo that memory change.");
+  }
+}
+
 export async function setMemory(enabled: boolean): Promise<void> {
   const before = daemonSettings.value;
   daemonSettings.value = { ...before, memory: enabled };

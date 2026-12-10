@@ -74,6 +74,20 @@ describe("folding an ended turn's tool calls", () => {
     expect(plan.turns.get("t1")!.count).toBe(1);
   });
 
+  test("a memory save or delete stays in view (to undo it), undone or not; its tc memory call folds", () => {
+    const items = [
+      tool("sh", "01", { command: "tc memory save tabs -t feedback -d Tabs" }),
+      tool("m", "01", { tool: "memory", parentToolId: "sh", memoryUndo: { id: "mem-1" } }),
+      tool("sh2", "02", { command: "tc memory delete x" }),
+      tool("m2", "02", { tool: "memory", parentToolId: "sh2", memoryUndo: { id: "mem-2", undone: true } }),
+      tool("ls", "03", { command: "tc memory list" }),
+      tool("l", "03", { tool: "memory", parentToolId: "ls" }),
+      turn("t1", "00", "04"),
+    ];
+    const plan = planTurnTools(items, closed);
+    expect(sorted(plan.hidden)).toEqual(["l", "ls", "sh", "sh2"]);
+  });
+
   test("a running turn, and tools outside any ended turn, are untouched", () => {
     const items = [
       tool("old", "01"),

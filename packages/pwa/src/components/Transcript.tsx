@@ -25,9 +25,11 @@ import {
   isCurrentTurnActive,
   models,
   retractUnreadMessage,
+  isOwner,
   sendUnreadNow,
   storedAuth,
   toolOutputs,
+  undoMemoryChange,
 } from "../state/store.ts";
 import { useConfirmTap } from "./useConfirmTap.ts";
 import { CompactionBreak, CompactingBreak } from "./CompactionBreak.tsx";
@@ -473,8 +475,42 @@ function ToolRunRow({ sessionId, tool }: { sessionId: string; tool: ToolRunInfo 
     { longPress: ".tool-summary" },
   );
 
+  // A memory save or delete: Undo on the row (owner), "undone" once it was.
+  const memoryUndo = tool.memoryUndo;
+  const undone = memoryUndo?.undone === true;
+  const [undoing, setUndoing] = useState(false);
+  const undo = async () => {
+    setUndoing(true);
+    try {
+      await undoMemoryChange(sessionId, tool.id, activeSubagentId.value ?? undefined);
+    } finally {
+      setUndoing(false);
+    }
+  };
+
   return (
-    <div ref={rowRef} id={`tool-${tool.id}`} class={`tool-row tool-row-${tool.status}${denied ? " tool-row-denied" : ""}`}>
+    <div
+      ref={rowRef}
+      id={`tool-${tool.id}`}
+      class={`tool-row tool-row-${tool.status}${denied ? " tool-row-denied" : ""}${memoryUndo ? " tool-row-undoable" : ""}${undone ? " tool-row-undone" : ""}`}
+    >
+      {memoryUndo && (
+        <span class="tool-row-action">
+          {undone ? (
+            <span class="tool-undone">Undone</span>
+          ) : isOwner.value ? (
+            <button
+              type="button"
+              class="tool-undo"
+              disabled={undoing}
+              onClick={() => void undo()}
+              title="Put this memory back as it was"
+            >
+              Undo
+            </button>
+          ) : null}
+        </span>
+      )}
       <button
         type="button"
         class="tool-summary"
