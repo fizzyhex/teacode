@@ -293,6 +293,7 @@ export class DaemonRpcServer implements UiCommandRouter {
     );
     this.engine.approvals.onOwnReviewerBlocked = () => void this.tips.refresh();
     this.engine.registry.setNicknames(initialSettings.nicknames);
+    this.engine.registry.setModelBehaviors(initialSettings.modelBehaviors);
     void this.engine.registry.setOpenAICompatEndpoints(initialSettings.endpoints).catch(() => {});
     this.device = loadDeviceIdentity(home);
     this.engine.mcp.setDevice(this.device);
@@ -1647,6 +1648,20 @@ export class DaemonRpcServer implements UiCommandRouter {
         writeSettings(this.home, { nicknames });
         this.engine.registry.setNicknames(nicknames);
         return { nickname };
+      }
+      case "models.setBehavior": {
+        const key = nicknameKey(params.provider as string, params.model as string);
+        const all = { ...readSettings(this.home).modelBehaviors };
+        const prev = all[key] ?? {};
+        const pick = (v: unknown, was: true | undefined) => (typeof v === "boolean" ? v : was === true);
+        const stock = pick(params.stock, prev.stock);
+        const prose = pick(params.prose, prev.prose);
+        if (stock || prose) all[key] = { ...(stock ? { stock: true as const } : {}), ...(prose ? { prose: true as const } : {}) };
+        else delete all[key];
+        // Save first: a setting that can't be kept shouldn't show.
+        writeSettings(this.home, { modelBehaviors: all });
+        this.engine.registry.setModelBehaviors(all);
+        return { stock, prose };
       }
       case "agentCommands.list":
         return this.engine.registry.agentCommands();
