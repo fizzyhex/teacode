@@ -486,6 +486,16 @@ pub struct ModelInfo {
     /// `display_name` in pills and headers.
     #[serde(default)]
     pub nickname: Option<String>,
+    /// Stock mode is on (`models.setBehavior`): a vendor agent keeps its own
+    /// prompt and tools; teacode appends only what it lacks.
+    #[serde(default)]
+    pub stock: bool,
+    /// Optional prose is on (`models.setBehavior`).
+    #[serde(default)]
+    pub prose: bool,
+    /// The behaviour settings this model offers: "stock" (vendor agents only), "prose".
+    #[serde(default)]
+    pub behaviors: Vec<String>,
 }
 
 /// A vendor agent's slash command or skill (`agentCommands.list`).
@@ -500,6 +510,20 @@ pub struct AgentCommand {
 }
 
 impl ModelInfo {
+    /// Whether the model offers the behaviour setting `key` ("stock" or "prose").
+    pub fn offers(&self, key: &str) -> bool {
+        self.behaviors.iter().any(|b| b == key)
+    }
+
+    /// The behaviour settings that are on, as a quiet tag ("stock · prose"); None when none is.
+    pub fn behavior_tags(&self) -> Option<String> {
+        let tags: Vec<&str> = [(self.stock, "stock"), (self.prose, "prose")]
+            .into_iter()
+            .filter_map(|(on, tag)| on.then_some(tag))
+            .collect();
+        (!tags.is_empty()).then(|| tags.join(" · "))
+    }
+
     pub fn reasoning_levels(&self) -> Vec<ReasoningLevel> {
         if !self.supports_reasoning {
             return Vec::new();

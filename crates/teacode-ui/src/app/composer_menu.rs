@@ -287,7 +287,8 @@ impl TeaCodeApp {
         let levels = t.model.as_ref().map(|m| m.reasoning_levels()).unwrap_or_default();
         let sub = t.model.as_ref().map(|m| {
             if m.context_window > 0 {
-                format!("{} context · {}", format_tokens(m.context_window), m.id)
+                let tags = m.behavior_tags().map(|t| format!(" · {t}")).unwrap_or_default();
+                format!("{} context · {}{tags}", format_tokens(m.context_window), m.id)
             } else {
                 format!("@{}", m.agent_alias)
             }

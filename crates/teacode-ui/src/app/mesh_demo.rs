@@ -266,6 +266,9 @@ pub fn demo_remote_models() -> Vec<ModelInfo> {
             device: Some(coi_sim.clone()),
             runs_on: Some("remote-stream".into()),
             nickname: None,
+            stock: false,
+            prose: false,
+            behaviors: Vec::new(),
         },
         ModelInfo {
             id: "hf.co/mradermacher/Qwen3.8-27B-heretic-ara-GGUF:Q4_K_M".into(),
@@ -291,6 +294,9 @@ pub fn demo_remote_models() -> Vec<ModelInfo> {
             device: Some(coi_sim.clone()),
             runs_on: Some("remote-stream".into()),
             nickname: None,
+            stock: false,
+            prose: false,
+            behaviors: Vec::new(),
         },
         ModelInfo {
             id: "codex-1".into(),
@@ -316,6 +322,9 @@ pub fn demo_remote_models() -> Vec<ModelInfo> {
             device: Some(macbook),
             runs_on: Some("remote-session".into()),
             nickname: None,
+            stock: false,
+            prose: false,
+            behaviors: Vec::new(),
         },
     ]
     .into_iter()
@@ -347,6 +356,9 @@ fn demo_agent_models(device: &DeviceRef, provider: &str, alias: &str, ids: &[&st
             device: Some(device.clone()),
             runs_on: Some("remote-session".into()),
             nickname: None,
+            stock: false,
+            prose: false,
+            behaviors: Vec::new(),
         })
         .collect()
 }

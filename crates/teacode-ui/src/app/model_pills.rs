@@ -21,6 +21,8 @@ pub(super) struct ComposerExtras {
     /// Nickname saves in flight, by call tag: what to put back if one fails.
     pub nickname_undo: HashMap<String, model_profile::NicknameUndo>,
     pub nickname_seq: u64,
+    /// Behaviour setting saves (stock mode, prose) in flight, by call tag.
+    pub behavior_undo: HashMap<String, model_profile::BehaviorUndo>,
 }
 
 /// Whether a click keeps its menu open: Shift does (touch has no Shift).
@@ -179,6 +181,13 @@ impl TeaCodeApp {
             (t, Err(e)) if t.starts_with("composer.nickname:") => {
                 self.undo_nickname(t, cx);
                 self.toast(format!("Couldn't save the nickname: {e}"), true, cx);
+            }
+            (t, Ok(_)) if t.starts_with("composer.behavior:") => {
+                self.composer_x.behavior_undo.remove(t);
+            }
+            (t, Err(e)) if t.starts_with("composer.behavior:") => {
+                self.undo_behavior(t);
+                self.toast(format!("Couldn't save the setting: {e}"), true, cx);
             }
             _ => {}
         }
