@@ -242,16 +242,16 @@ describe("fences", () => {
   });
 
   test("visual fences become a desktop note", () => {
-    expect(texts('```visual\n{"kind":"chart"}\n```')).toEqual(["-# Chart visual · Shown on the desktop"]);
-    expect(texts("```teacode-visual\nnope\n```")).toEqual(["-# Visual · Shown on the desktop"]);
+    expect(texts('```visual\n{"kind":"chart"}\n```')).toEqual(["-# Chart visual: open it on the desktop."]);
+    expect(texts("```teacode-visual\nnope\n```")).toEqual(["-# Visual: open it on the desktop."]);
   });
 });
 
 describe("footer and note", () => {
   test("the turn's summary line (shown in Details)", () => {
-    expect(turnSummaryLine(12_400, 3)).toBe("12s · 3 tool calls");
+    expect(turnSummaryLine(12_400, 3)).toBe("3 tool calls in 12s");
     expect(turnSummaryLine(800, 0)).toBe("800ms");
-    expect(turnSummaryLine(65_000, 1)).toBe("1m 05s · 1 tool call");
+    expect(turnSummaryLine(65_000, 1)).toBe("1 tool call in 1m 05s");
   });
 
   test("the Details button, with its icon when synced", () => {

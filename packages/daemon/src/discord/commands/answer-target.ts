@@ -19,7 +19,7 @@ export function planAnswer(store: DiscordStore, sessionId: string, trigger: Trig
   // Only a personal session's first answer says so (user, 2026-12-11): later ones are replies to their trigger.
   const personal = store.personalOf(sessionId);
   const announces = Boolean(personal && !personal.announced && personal.scopeId === channelId);
-  if (announces) leads.push(`personal · <@${personal!.userId}>`);
+  if (announces) leads.push(`<@${personal!.userId}>'s personal session`);
   // "Reply" on someone else's message: the reply doesn't ping its author; the line names (and pings) who asked.
   if (trigger.askedBy) {
     if (!(announces && personal!.userId === trigger.askedBy)) leads.push(`asked by <@${trigger.askedBy}>`);
@@ -30,7 +30,7 @@ export function planAnswer(store: DiscordStore, sessionId: string, trigger: Trig
       channelId,
       ...(trigger.answerChannelId ? {} : { replyTo: trigger.messageId }),
       ...(trigger.askedBy ? { noReplyPing: true } : {}),
-      ...(leads.length ? { lead: `-# ${leads.join(" · ")}` } : {}),
+      ...(leads.length ? { lead: `-# ${leads.join(", ")}` } : {}),
       ...(ping.length ? { pingUsers: ping } : {}),
     },
     announces,

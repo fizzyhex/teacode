@@ -76,7 +76,7 @@ export class ShareCommands {
       sectionIds,
       createdAt: this.now,
     });
-    await r.note("-# Copied · use /paste");
+    await r.note("-# copied! transfer it anywhere with `/paste`.");
   }
 
   /** The stored response's markdown, from the session's sections; null when it's gone. */
@@ -109,7 +109,7 @@ export class ShareCommands {
     const clip = store.clipboard(where.user.id);
     if (!clip || this.now - clip.createdAt > CLIPBOARD_TTL_MS) {
       if (clip) store.clearClipboard(where.user.id);
-      return void (await r.note("-# Nothing to paste · Share one of teacode's answers first"));
+      return void (await r.note("-# your clipboard is empty."));
     }
     const md = await this.markdown(clip.sessionId, clip.sectionIds);
     if (!md) return void (await r.note("-# That response is gone"));
@@ -153,7 +153,7 @@ export class ShareCommands {
       store.recordMessage({ messageId: id, channelId: where.channelId, sessionId: clip.sessionId, role: "paste", turnId: null, userId: where.user.id });
     }
     // External apps may not post here: Discord showed it to the user alone.
-    if (ephemeral) await r.note("-# Only you can see this paste · this server doesn't let apps post here").catch(() => {});
+    if (ephemeral) await r.note("-# only you can see this paste. this server doesn't let apps post here.").catch(() => {});
   }
 
   handles(i: APIInteraction): boolean {

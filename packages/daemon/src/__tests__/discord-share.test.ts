@@ -46,7 +46,7 @@ describe("Share", () => {
     const answerId = await answered("Short and sweet.");
     // Anyone who sees it may Share it, access or not.
     const ack = await h.callback(share(answerId, STRANGER));
-    expect(ack.data).toMatchObject({ content: "-# Copied · use /paste", flags: EPHEMERAL });
+    expect(ack.data).toMatchObject({ content: "-# copied! transfer it anywhere with `/paste`.", flags: EPHEMERAL });
     expect(h.server.discord.store!.clipboard(STRANGER.id)).toMatchObject({ messageId: answerId });
 
     const trigger = h.posted.find((p) => p.id === answerId)!.body.message_reference.message_id as string;
@@ -125,11 +125,11 @@ describe("/paste", () => {
 
   test("the clipboard expires after a day; nothing copied, nothing pasted", async () => {
     await h.configured({ now: () => clock });
-    expect((await h.callback(paste())).data.content).toBe("-# Nothing to paste · Share one of teacode's answers first");
+    expect((await h.callback(paste())).data.content).toBe("-# your clipboard is empty.");
     const answerId = await answered("Short.");
     await h.callback(share(answerId));
     clock += 25 * 60 * 60_000;
-    expect((await h.callback(paste())).data.content).toBe("-# Nothing to paste · Share one of teacode's answers first");
+    expect((await h.callback(paste())).data.content).toBe("-# your clipboard is empty.");
     expect(h.server.discord.store!.clipboard(OWNER.id)).toBeNull();
   });
 
@@ -147,7 +147,7 @@ describe("/paste", () => {
     const id = paste(undefined, { ...elsewhere, forceEphemeral: true });
     await h.callback(id);
     const note = await until(() => h.followups.get(`tok-${id}`)?.[0], "note");
-    expect(note.content).toBe("-# Only you can see this paste · this server doesn't let apps post here");
+    expect(note.content).toBe("-# only you can see this paste. this server doesn't let apps post here.");
   });
 });
 

@@ -191,7 +191,7 @@ describe("open", () => {
     const shared = await h.callback(press(idFor(notes.data.components, "share")));
     expect(shared.type).toBe(4);
     expect(shared.data.flags).toBe(IS_COMPONENTS_V2);
-    expect(shared.data.components[0].content).toBe(`-# shared by <@${OWNER.id}> · notes.txt`);
+    expect(shared.data.components[0].content).toBe(`-# <@${OWNER.id}> shared notes.txt`);
     expect(shown(shared)).toContain("short notes");
     expect(shared.data.allowed_mentions).toEqual({ parse: [] });
   });

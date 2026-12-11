@@ -81,7 +81,7 @@ const IMAGE_TYPES: Record<string, string> = {
   ".webp": "image/webp",
 };
 
-export const EXPIRED = "-# This panel expired · run /workspace browse again";
+export const EXPIRED = "-# this panel has expired. run `/workspace browse`.";
 export const TOO_LARGE = "-# Too large to send here";
 
 interface Cursor {
@@ -485,9 +485,9 @@ export class WorkspaceCommands {
         const p = Math.min(page, opened.pages.length - 1);
         const where =
           opened.pages.length > 1 ? `page ${p + 1} of ${opened.pages.length}` : `${opened.lines} ${opened.lines === 1 ? "line" : "lines"}`;
-        const more = opened.truncated ? " · shows the start" : "";
+        const more = opened.truncated ? " (shows the start)" : "";
         return {
-          meta: `-# ${formatBytes(opened.size)} · ${where}${more}`,
+          meta: `-# ${formatBytes(opened.size)}, ${where}${more}`,
           components: [textDisplay(fence(opened.lang, opened.pages[p] ?? ""))],
           files: [],
           page: p,
@@ -520,7 +520,7 @@ export class WorkspaceCommands {
       return void (await this.respond(i, InteractionResponseType.ChannelMessageWithSource, { components: [textDisplay(opened.text)], files: [] }, IS_COMPONENTS_V2 | MessageFlags.Ephemeral));
     }
     const body = this.body(opened, cursor.file!.page);
-    const by = textDisplay(`-# shared by <@${userId}> · ${escapeText(shownPath(ws, abs))}`);
+    const by = textDisplay(`-# <@${userId}> shared ${escapeText(shownPath(ws, abs))}`);
     await this.respond(i, InteractionResponseType.ChannelMessageWithSource, { components: [by, ...body.components], files: body.files });
   }
 }

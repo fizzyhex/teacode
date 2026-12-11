@@ -258,7 +258,7 @@ function fenceBlocks(info: string, code: string, env: Env): Block[] {
       // Unfinished or not JSON: still just a visual.
     }
     const label = kind ? `${kind[0]!.toUpperCase()}${kind.slice(1)} visual` : "Visual";
-    return text(`-# ${label} · Shown on the desktop`);
+    return text(`-# ${label}: open it on the desktop.`);
   }
   const shown = info.trim().split(/\s+/)[0] ?? "";
   const plain = fence(shown, code);
@@ -349,11 +349,10 @@ export function renderMarkdown(md_: string, ctx: RenderContext = {}, opts: Rende
   return { messages: kept.map(finish), overflow: { markdown: md_ } };
 }
 
-/** `12s · 3 tool calls`: how the turn went, the first line of its Details. */
+/** `3 tool calls in 12s` (just `12s` with no tools): how the turn went, the first line of its Details. */
 export function turnSummaryLine(durationMs: number, toolCalls: number): string {
-  const parts = [formatDuration(durationMs)];
-  if (toolCalls > 0) parts.push(`${toolCalls} tool call${toolCalls === 1 ? "" : "s"}`);
-  return parts.join(" · ");
+  const time = formatDuration(durationMs);
+  return toolCalls > 0 ? `${toolCalls} tool call${toolCalls === 1 ? "" : "s"} in ${time}` : time;
 }
 
 /** The Details button under an answer that used tools: the turn's summary and tool runs, shown to whoever taps it. */

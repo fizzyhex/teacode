@@ -928,7 +928,7 @@ export class DiscordAutomations {
 
   private grantText(categories: Grantable[], where: string, dms: boolean): string {
     const may = categories.map((c) => CATEGORY_LABELS[c]).join(", ");
-    return `It may ${may}${dms ? ", and send DMs" : ""} · ${where}`;
+    return `It may ${may}${dms ? ", and send DMs" : ""} ${where}`;
   }
 
   private async agentAdd(cap: Cap, ctx: DiscordProxyContext, body: Json, waitMs: number): Promise<Response> {
@@ -959,7 +959,7 @@ export class DiscordAutomations {
     const where = `${channelNames.length ? `in ${channelNames.join(", ")} and server-wide calls` : "anywhere"} in ${serverName}`;
     const command = [
       `Run ${script.name} (${script.lines} line${script.lines === 1 ? "" : "s"}) ${triggerText(trigger)}${trigger.kind === "event" ? ` in ${serverName}` : ""}, acting for ${cap.prompter.name}, until it's removed`,
-      `(${this.grantText(categories, where, dms)} · no more cards while it runs)`,
+      `(${this.grantText(categories, where, dms)}. No more cards while it runs.)`,
     ].join("\n");
     const key = sha256(JSON.stringify({ add: hash, trigger, guildId, channels, dms, categories, name }));
     return this.approve(cap, key, { title: "Discord: set up this automation?", command }, waitMs, async () => {

@@ -338,7 +338,7 @@ describe("/teacode models", () => {
   });
 
   test("list, add, default and remove edit the list as it is in effect", async () => {
-    expect(textOf((await h.callback(models("list"))).data.content)).toContain("Claude Test · default");
+    expect(textOf((await h.callback(models("list"))).data.content)).toContain("Claude Test (default)");
 
     // The daemon's default stays when the owner adds to the unset list.
     expect(await note(models("add", { model: "mock/deep-test" }))).toBe("-# Added Deep Test");
@@ -349,13 +349,13 @@ describe("/teacode models", () => {
     expect(await note(models("default", { model: "mock/deep-test" }))).toBe("-# Deep Test is the default now");
     expect(keys()).toEqual(["mock/deep-test", "mock/claude-test"]);
     const listed = await note(models("list"));
-    expect(listed.split("\n")).toEqual(["-# Deep Test · default", "-# Claude Test"]);
+    expect(listed.split("\n")).toEqual(["-# Deep Test (default)", "-# Claude Test"]);
 
     // `default` takes in a model that isn't there yet.
     await note(models("default", { model: "mock/third-test" }));
     expect(keys()).toEqual(["mock/third-test", "mock/deep-test", "mock/claude-test"]);
 
-    expect(await note(models("remove", { model: "mock/third-test" }))).toBe("-# Removed Third Test");
+    expect(await note(models("remove", { model: "mock/third-test" }))).toBe("-# removed Third Test.");
     expect(await note(models("remove", { model: "mock/third-test" }))).toBe("-# Third Test isn't in the list.");
     expect(keys()).toEqual(["mock/deep-test", "mock/claude-test"]);
 

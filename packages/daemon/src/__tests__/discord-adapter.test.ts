@@ -524,7 +524,7 @@ describe("the Details button", () => {
     expect(body(cb).type).toBe(4);
     expect(body(cb).data.flags).toBe(EPHEMERAL | IS_COMPONENTS_V2);
     const shown = JSON.stringify(body(cb).data.components);
-    expect(shown).toMatch(/"-# [^"·]+ · 1 tool call\\n/);
+    expect(shown).toMatch(/"-# 1 tool call in [^"\n]+\\n/);
     expect(shown).toContain("Say hi");
     expect(shown).toContain("```sh\\necho hi\\n```");
   });

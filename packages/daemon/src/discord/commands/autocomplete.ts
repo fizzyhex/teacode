@@ -87,7 +87,7 @@ async function modelChoices(ctx: AutocompleteContext, query: string, models: rea
     )
     .filter((m) => modelKey(m).length <= MAX_CHARS)
     .slice(0, MAX_CHOICES)
-    .map((m) => ({ name: clip(`${modelName(m)} · ${m.device ? m.device.name : m.provider}`), value: modelKey(m) }));
+    .map((m) => ({ name: clip(m.device ? `${modelName(m)} on ${m.device.name}` : `${modelName(m)} (${m.provider})`), value: modelKey(m) }));
 }
 
 function effortChoices(ctx: AutocompleteContext, query: string): APIApplicationCommandOptionChoice[] {

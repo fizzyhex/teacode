@@ -300,14 +300,15 @@ export class DiscordCommands {
     }
 
     // The echo: the user's words, quoted, and what they picked. It is the message the answer replies to.
-    const line = [
-      shownModel ? modelName(shownModel) : undefined,
-      mention?.reasoning && effort ? mention.reasoning : undefined,
-      folder ? showPath(folder) : undefined,
-    ].filter(Boolean);
+    const picked = shownModel
+      ? `${modelName(shownModel)}${mention?.reasoning && effort ? ` (${mention.reasoning})` : ""}`
+      : mention?.reasoning && effort
+        ? mention.reasoning
+        : undefined;
+    const line = [picked, folder ? `in ${showPath(folder)}` : undefined].filter(Boolean);
     const echoId = await r.reply({
       flags: IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS,
-      components: [textDisplay(clipQuote(input.text)), ...(line.length ? [textDisplay(`-# ${line.join(" · ")}`)] : [])],
+      components: [textDisplay(clipQuote(input.text)), ...(line.length ? [textDisplay(`-# ${line.join(", ")}`)] : [])],
       allowed_mentions: { parse: [] },
     });
     if (!echoId) throw new Error("Discord didn't say which message it posted.");
@@ -496,7 +497,7 @@ export class DiscordCommands {
     }
     const channel = await this.host.channelName(where.channelId);
     const session = await this.host.engine.createSession({
-      title: `${channel ? `#${channel}` : "Discord"} · ${speaker.author.name}`,
+      title: `${speaker.author.name} in ${channel ? `#${channel}` : "Discord"}`,
     });
     store.setPersonal({ scopeId: where.channelId, userId: where.user.id, guildId: where.guildId, sessionId: session.id, sticky: true });
     await r.note("-# Your messages here now go to your own session.");
@@ -509,7 +510,7 @@ export class DiscordCommands {
     if (!scope) return void (await r.note("-# Nothing to fork yet."));
     const forked = await this.host.engine.forkSession(scope.sessionId);
     this.host.store.setPersonal({ scopeId: where.channelId, userId: where.user.id, guildId: where.guildId, sessionId: forked.id, sticky: true });
-    await r.note("-# Forked · your messages here now go to your copy");
+    await r.note("-# forked! when we chat next, your messages will route to a session separate from the rest of the channel.");
   }
 
   // --- /session ---------------------------------------------------------------------------
@@ -524,7 +525,7 @@ export class DiscordCommands {
       case "new": {
         store.unbindScope(where.channelId);
         await this.host.sessionFor({ scopeId: where.channelId, kind: scopeKindOf(place), guildId: where.guildId }, speaker);
-        return void (await r.note("-# A fresh session here · the old one stays in teacode"));
+        return void (await r.note("-# a fresh session, just for you. the old one stays in teacode."));
       }
       case "resume": {
         const id = str(p, "session") ?? "";
@@ -545,7 +546,7 @@ export class DiscordCommands {
         const { sessionId } = (await target(true))!;
         const mention = mentionFor(model, effort as ReasoningLevel | undefined);
         store.setDefaultMention(sessionId, mention);
-        const shown = [modelName(model), ...(effort && mention.reasoning ? [mention.reasoning] : [])].join(" · ");
+        const shown = `${modelName(model)}${effort && mention.reasoning ? ` (${mention.reasoning})` : ""}`;
         // Everyone here should know who answers now: a silent note in the channel.
         const icon = providerGlyph(this.host.emoji(), model.provider);
         await r.reply({ content: `-# Switched to ${icon}${escapeText(shown)}`, flags: SUPPRESS_NOTIFICATIONS, allowed_mentions: { parse: [] } });
@@ -587,7 +588,7 @@ export class DiscordCommands {
       const rows = store.listAccess(where.guildId);
       if (rows.length === 0) return void (await r.note("-# No one but you yet."));
       const lines = rows.map(
-        (a) => `-# ${a.kind === "role" ? `<@&${a.subjectId}>` : `<@${a.subjectId}>`} · ${a.level}${a.guildId === ANY_GUILD && where.guildId ? " · everywhere" : ""}`,
+        (a) => `-# ${a.kind === "role" ? `<@&${a.subjectId}>` : `<@${a.subjectId}>`} can ${a.level}${a.guildId === ANY_GUILD && where.guildId ? " (everywhere)" : ""}`,
       );
       return void (await r.note(lines.join("\n")));
     }
@@ -601,7 +602,7 @@ export class DiscordCommands {
       const level = str(p, "level");
       if (level !== "view" && level !== "chat" && level !== "drive") return void (await r.note("-# Pick a level."));
       store.setAccess(where.guildId ?? ANY_GUILD, kind, who, level);
-      return void (await r.note(`-# ${mention} · ${level}`));
+      return void (await r.note(`-# ${mention} can ${level}`));
     }
     if (p.sub === "revoke") {
       if (where.guildId) store.setAccess(where.guildId, kind, who, null);
@@ -616,7 +617,7 @@ export class DiscordCommands {
     const current = this.host.guestModels();
     if (p.sub === "list") {
       const icon = (m: ModelInfo) => providerGlyph(this.host.emoji(), m.provider);
-      const lines = current.map((m, i) => `-# ${icon(m)}${escapeText(modelName(m))}${i === 0 ? " · default" : ""}`);
+      const lines = current.map((m, i) => `-# ${icon(m)}${escapeText(modelName(m))}${i === 0 ? " (default)" : ""}`);
       return void (await r.note(lines.join("\n") || "-# No models to offer yet."));
     }
     const input = str(p, "model") ?? "";
@@ -635,7 +636,7 @@ export class DiscordCommands {
         const rest = current.filter((m) => modelKey(m) !== modelKey(model));
         save(rest);
         const now = this.host.guestModels();
-        return void (await r.note(`-# Removed ${name}${rest.length === 0 && now[0] ? ` · ${escapeText(modelName(now[0]))} is all that's left` : ""}`));
+        return void (await r.note(rest.length === 0 && now[0] ? `-# removed ${name}. ${escapeText(modelName(now[0]))} is all that's left.` : `-# removed ${name}.`));
       }
       case "default":
         save([model, ...current.filter((m) => modelKey(m) !== modelKey(model))]);

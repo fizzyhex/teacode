@@ -28,7 +28,7 @@ export interface PersonalRow {
   guildId: string | null;
   sessionId: string;
   sticky: boolean;
-  /** Its first answer carried the `-# personal · @user` line. */
+  /** Its first answer carried the `-# @user's personal session` line. */
   announced: boolean;
 }
 

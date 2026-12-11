@@ -41,7 +41,7 @@ export async function turnTools(store: SessionStore, sessionId: string, turnId: 
 
 function toolLine(t: ToolRunInfo): string {
   const ms = t.finishedAt ? Date.parse(t.finishedAt) - Date.parse(t.startedAt) : NaN;
-  const head = `${GLYPH[t.status] ?? "•"} ${escapeText(t.title || t.tool)}${Number.isFinite(ms) ? ` · ${formatDuration(ms)}` : ""}`;
+  const head = `${GLYPH[t.status] ?? "•"} ${escapeText(t.title || t.tool)}${Number.isFinite(ms) ? ` (${formatDuration(ms)})` : ""}`;
   if (!t.command) return head;
   let cmd = t.command.trim().split("\n").slice(0, MAX_COMMAND_LINES).join("\n");
   if (cmd.length > MAX_COMMAND_CHARS) cmd = `${cmd.slice(0, MAX_COMMAND_CHARS - 1)}…`;
@@ -49,7 +49,7 @@ function toolLine(t: ToolRunInfo): string {
   return `${head}\n${fence("sh", cmd)}`;
 }
 
-/** The turn's summary (`-# 17s · 13 tool calls`), then its tool runs in one text display within the budget; what doesn't fit is counted. */
+/** The turn's summary (`-# 13 tool calls in 17s`), then its tool runs in one text display within the budget; what doesn't fit is counted. */
 export function renderToolDetails({ durationMs, tools }: TurnDetails): APIMessageTopLevelComponent[] {
   const summary = `-# ${turnSummaryLine(durationMs, tools.length)}`;
   if (tools.length === 0) return [textDisplay(summary)];

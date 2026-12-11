@@ -320,7 +320,7 @@ describe("/prompt", () => {
     expect(cb.data.flags).toBe(IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS);
     expect(cb.data.components).toEqual([
       { type: 10, content: "> fix the bug" },
-      { type: 10, content: "-# Deep Test · high" },
+      { type: 10, content: "-# Deep Test (high)" },
     ]);
     expect(fake.callsTo("POST", `/interactions/${id}/:token/callback`)[0]!.query.get("with_response")).toBe("true");
     const echo = posted.find((p) => p.body === cb.data)!;
@@ -365,7 +365,7 @@ describe("/prompt", () => {
     });
     const echoCb = await firstCallback(submit);
     expect(echoCb.data.components[0].content).toBe("> from the form");
-    expect(echoCb.data.components[1].content).toBe("-# Deep Test · low");
+    expect(echoCb.data.components[1].content).toBe("-# Deep Test (low)");
     const session = await until(async () => (await engine.listSessions())[0], "session");
     await until(() => sends("C1").find((p) => p.body.message_reference), "answer");
     const msg = (await engine.getSession(session.id))!.messages[0]!;
@@ -435,9 +435,9 @@ describe("personal sessions", () => {
   test("/personal: your mentions go to your own session; its first answer says so, once", async () => {
     await configured();
     expect(await note(command("personal"))).toBe("-# Your messages here now go to your own session.");
-    const own = await only("#general · Owner Person");
+    const own = await only("Owner Person in #general");
     const first = await mention();
-    expect(textOf(first.answer)).toContain("-# personal · <@1>");
+    expect(textOf(first.answer)).toContain("-# <@1>'s personal session");
     expect((await engine.getSession(own.id))!.messages).toHaveLength(1);
     const second = await mention({ content: `<@${BOT.id}> again` });
     expect(textOf(second.answer)).not.toContain("personal");
@@ -455,10 +455,10 @@ describe("personal sessions", () => {
     expect(await note(command("fork"))).toBe("-# Nothing to fork yet.");
     await mention();
     const shared = await only("#general");
-    expect(await note(command("fork"))).toBe("-# Forked · your messages here now go to your copy");
+    expect(await note(command("fork"))).toBe("-# forked! when we chat next, your messages will route to a session separate from the rest of the channel.");
     const fork = await only("#general (fork)");
     const { answer } = await mention({ content: `<@${BOT.id}> in my copy` });
-    expect(textOf(answer)).toContain("-# personal · <@1>");
+    expect(textOf(answer)).toContain("-# <@1>'s personal session");
     expect((await engine.getSession(fork.id))!.messages.map((m) => m.text)).toEqual(["hello there", "in my copy"]);
     expect((await engine.getSession(shared.id))!.messages).toHaveLength(1);
   });
@@ -471,7 +471,7 @@ describe("/session", () => {
     const shared = await only("#general");
 
     const sw = await firstCallback(command("session", { model: "mock/deep-test", effort: "high" }, { sub: "model" }));
-    expect(sw.data).toMatchObject({ content: "-# Switched to Deep Test · high", flags: SUPPRESS_NOTIFICATIONS });
+    expect(sw.data).toMatchObject({ content: "-# Switched to Deep Test (high)", flags: SUPPRESS_NOTIFICATIONS });
     await mention({ content: `<@${BOT.id}> next` });
     const msgs = (await engine.getSession(shared.id))!.messages;
     expect(msgs[1]!.mentions[0]).toMatchObject({ model: "deep-test", reasoning: "high" });
@@ -484,7 +484,7 @@ describe("/session", () => {
     expect(await note(command("session", {}, { sub: "stop" }))).toBe("-# Nothing's running.");
     expect(await note(command("session", { keep: true }, { sub: "clear" }))).toBe("-# Cleared");
 
-    expect(await note(command("session", {}, { sub: "new" }))).toBe("-# A fresh session here · the old one stays in teacode");
+    expect(await note(command("session", {}, { sub: "new" }))).toBe("-# a fresh session, just for you. the old one stays in teacode.");
     expect(store().scope("C1")!.sessionId).not.toBe(shared.id);
     expect(await note(command("session", { session: shared.id }, { sub: "resume" }))).toBe("-# Now talking to Bug hunt");
     expect(store().scope("C1")!.sessionId).toBe(shared.id);
@@ -536,15 +536,15 @@ describe("access", () => {
     await configured();
     const resolvedUser = { users: { [GUEST.id]: GUEST } };
     expect(await note(command("teacode", { who: GUEST.id, level: "chat" }, { group: "access", sub: "grant", resolved: resolvedUser }))).toBe(
-      "-# <@2> · chat",
+      "-# <@2> can chat",
     );
     await mention({ author: GUEST });
     const session = await only("#general");
     expect((await engine.getSession(session.id))!.messages[0]!.author).toMatchObject({ id: "discord:2", kind: "guest" });
 
     const roles = { roles: { R1: { id: "R1", name: "devs" } } };
-    expect(await note(command("teacode", { who: "R1", level: "view" }, { group: "access", sub: "grant", resolved: roles }))).toBe("-# <@&R1> · view");
-    expect(await note(command("teacode", {}, { group: "access", sub: "list" }))).toBe("-# <@2> · chat\n-# <@&R1> · view");
+    expect(await note(command("teacode", { who: "R1", level: "view" }, { group: "access", sub: "grant", resolved: roles }))).toBe("-# <@&R1> can view");
+    expect(await note(command("teacode", {}, { group: "access", sub: "list" }))).toBe("-# <@2> can chat\n-# <@&R1> can view");
 
     expect(await note(command("teacode", { who: GUEST.id }, { group: "access", sub: "revoke", resolved: resolvedUser }))).toBe("-# Revoked <@2>");
     fake.dispatch("MESSAGE_CREATE", message({ author: GUEST, content: `<@${BOT.id}> still there?` }));
@@ -620,7 +620,7 @@ describe("autocomplete", () => {
     await mkdir(work, { recursive: true });
     await engine.createSession({ cwd: work, title: "Work" });
 
-    expect(await choices(ask("prompt", "model", { model: "deep" }))).toEqual([{ name: "Deep Test · mock", value: "mock/deep-test" }]);
+    expect(await choices(ask("prompt", "model", { model: "deep" }))).toEqual([{ name: "Deep Test (mock)", value: "mock/deep-test" }]);
     expect((await choices(ask("prompt", "model", { model: "" }))).map((c) => c.value)).toEqual(["mock/claude-test", "mock/deep-test"]);
     expect((await choices(ask("prompt", "effort", { model: "mock/deep-test", effort: "h" }))).map((c) => c.value)).toEqual(["high"]);
     expect(await choices(ask("prompt", "effort", { model: "mock/claude-test", effort: "" }))).toEqual([]);
@@ -634,7 +634,7 @@ describe("autocomplete", () => {
     expect(await choices(ask("prompt", "folder", { folder: "" }, { user: GUEST }))).toEqual([]);
     expect(await choices(ask("prompt", "folder", { folder: root }, { user: GUEST }))).toEqual([]);
     // A guest is offered the owner's list: until it is set, the daemon's default model alone.
-    expect(await choices(ask("prompt", "model", { model: "" }, { user: GUEST }))).toEqual([{ name: "Claude Test · mock", value: "mock/claude-test" }]);
+    expect(await choices(ask("prompt", "model", { model: "" }, { user: GUEST }))).toEqual([{ name: "Claude Test (mock)", value: "mock/claude-test" }]);
     expect(await choices(ask("prompt", "model", { model: "" }, { user: STRANGER }))).toEqual([]);
   });
 });

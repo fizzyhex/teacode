@@ -332,7 +332,7 @@ export class StatusCards {
     const out: APIMessageTopLevelComponent[] = [];
     card.ask.questions.forEach((q, qi) => {
       const lead = qi === 0 && ping ? `<@${ping}> ` : "";
-      const head = `${lead}**${escapeText(q.header)}** · ${escapeText(q.question)}`;
+      const head = `${lead}**${escapeText(q.header)}**: ${escapeText(q.question)}`;
       const chosen = card.answers.get(qi);
       if (chosen) {
         out.push(textDisplay(`${head}\n-# ${escapeText(chosen.join(", "))}`));

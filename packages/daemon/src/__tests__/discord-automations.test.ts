@@ -246,7 +246,7 @@ describe("making an automation", () => {
     expect(card.title).toBe("Discord: set up this automation?");
     expect(card.respondent).toEqual({ id: "owner", name: "Owner Person" });
     expect(card.command).toContain(`Run greeter.ts (${source.split("\n").length} lines) when someone joins in Catppuccin, acting for Owner Person`);
-    expect(card.command).toContain("It may create or change · anywhere in Catppuccin");
+    expect(card.command).toContain("It may create or change anywhere in Catppuccin");
     // Nothing is written before it's allowed.
     expect(automations().list()).toHaveLength(0);
     const identified = h.fake.waitForIdentify();

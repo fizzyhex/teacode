@@ -60,7 +60,7 @@ export class AutomationPanel {
           ? this.visible(speaker!)
               .filter((a) => !q || a.name.toLowerCase().includes(q) || a.id.startsWith(q))
               .slice(0, 25)
-              .map((a) => ({ name: `${a.name} · ${a.trigger}`.slice(0, 100), value: a.id }))
+              .map((a) => ({ name: `${a.name} (${a.trigger})`.slice(0, 100), value: a.id }))
           : [];
         return void (await r.autocomplete(choices));
       }
@@ -151,9 +151,9 @@ export class AutomationPanel {
     const owner = speaker.level === "owner";
     const on = this.automations.enabled;
     const lines = list.slice(0, MAX_LISTED).map((a) => {
-      const by = owner ? ` · <@${a.creator.discordId}>` : "";
+      const by = owner ? `, by <@${a.creator.discordId}>` : "";
       const why = a.state === "paused" && a.pausedReason ? `\n-# ${escapeText(a.pausedReason)}` : "";
-      return `${this.stateGlyph(host, a)} **${escapeText(a.name)}** \`${a.id}\` · ${escapeText(a.trigger)}${by}${why}`;
+      return `${this.stateGlyph(host, a)} **${escapeText(a.name)}** \`${a.id}\`\n-# ${escapeText(a.trigger)}${by}${why}`;
     });
     if (list.length > MAX_LISTED) lines.push(`-# and ${list.length - MAX_LISTED} more`);
     const head = on ? "" : `${glyph(host.emoji(), "warning")} Automations are switched off\n`;
@@ -193,13 +193,15 @@ export class AutomationPanel {
     const scope = a.channels.length ? a.channels.map((c) => `<#${c}>`).join(", ") : "the whole server";
     const lines = [
       `${this.stateGlyph(host, a)} **${escapeText(a.name)}** \`${a.id}\``,
-      `-# ${escapeText(a.trigger)} · ${escapeText(a.script)}, ${a.lines} lines · by <@${a.creator.discordId}>`,
-      `-# may ${may}${a.dms ? ", DM" : ""} · in ${scope}`,
+      `-# ${escapeText(a.trigger)}, by <@${a.creator.discordId}>`,
+      `-# ${escapeText(a.script)} (${a.lines} lines)`,
+      `-# may ${may}${a.dms ? ", DM" : ""} (in ${scope})`,
     ];
     if (a.state === "paused" && a.pausedReason) lines.push(`-# ${glyph(host.emoji(), "warning")} ${escapeText(a.pausedReason)}`);
     const last = this.automations.logs(a.id)[0];
     if (last) {
-      lines.push(`-# ${glyph(host.emoji(), "clock")} last run <t:${Math.floor(last.startedAt / 1000)}:R> · ${last.outcome} · ${a.runs} in all`);
+      lines.push(`-# ${glyph(host.emoji(), "clock")} last run <t:${Math.floor(last.startedAt / 1000)}:R> (${last.outcome})`);
+      lines.push(`-# ${a.runs} ${a.runs === 1 ? "run" : "runs"} in all`);
       const output = last.output.trim();
       if (output) {
         const clipped = output.length > MAX_OUTPUT_CHARS ? `…${output.slice(-MAX_OUTPUT_CHARS)}` : output;

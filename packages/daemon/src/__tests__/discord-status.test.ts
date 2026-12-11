@@ -114,7 +114,7 @@ describe("ask cards", () => {
     const sessionId = await boundSession();
     const ask = await h.engine.asks.create({ sessionId, questions: color });
     const card = await cardIn("Which color?");
-    expect(json(card.body.components)).toContain("**Color** · Which color?");
+    expect(json(card.body.components)).toContain("**Color**: Which color?");
     const ids = customIds(card.body);
     expect(ids).toHaveLength(3); // Red, Blue, Other…
     expect(json(card.body.components)).toContain('"label":"Other…"');
