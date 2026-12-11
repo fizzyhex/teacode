@@ -1,0 +1,392 @@
+// teacode markdown -> Discord Components V2 JSON. Pure and synchronous; the adapter
+// owns flags, uploads, rasterizing and sending. Semantics follow packages/pwa/src/lib/markdown.ts.
+
+import { ButtonStyle, ComponentType } from "discord-api-types/v10";
+import MarkdownIt from "markdown-it";
+import type { StateBlock, StateInline, Token } from "markdown-it";
+import { fileBaseName } from "@teacode/protocol/file-links";
+import { fenceLabel, isSvgFence } from "@teacode/protocol/svg-block";
+import { actionButton, linkButton, parseEmoji, textDisplay, LIMITS, IS_COMPONENTS_V2, SUPPRESS_NOTIFICATIONS } from "./components.ts";
+import type { RenderContext } from "./context.ts";
+import { escapeLineStarts, escapeText, inlineToDiscord, inlineToPlain, type ChipMeta } from "./inline.ts";
+import { Packer, appendNote, finish, type Assets, type Block } from "./layout.ts";
+import { classifyLinkTarget, fileLinkPath, findTargetClose, httpUrl, isWebImage, resolveLink } from "./links.ts";
+import { fence } from "./split.ts";
+import type { RenderedMessage } from "./types.ts";
+
+export { IS_COMPONENTS_V2, SUPPRESS_NOTIFICATIONS };
+export type { RenderContext, RenderedMessage };
+
+export interface RenderOptions {
+  /** Messages a reply may span before the rest moves to an attached .md (default 3). */
+  maxMessages?: number;
+}
+
+export interface RenderResult {
+  messages: RenderedMessage[];
+  /** Set when the reply needed more than `maxMessages`: the full markdown, for the adapter to attach. */
+  overflow?: { markdown: string };
+}
+
+const CONTINUED_NOTE = "-# Continued in response.md";
+
+// ---------------------------------------------------------------------------
+// Parser: markdown-it with the PWA's two extra syntaxes (raw <svg> blocks, special link targets)
+// ---------------------------------------------------------------------------
+
+function svgBlock(state: StateBlock, startLine: number, endLine: number, silent: boolean): boolean {
+  const lineText = (n: number) => state.src.slice(state.bMarks[n]! + state.tShift[n]!, state.eMarks[n]);
+  if (state.sCount[startLine]! - state.blkIndent >= 4) return false;
+  if (!/^<svg[\s>]/i.test(lineText(startLine))) return false;
+  let last = startLine;
+  while (last < endLine && !/<\/svg>/i.test(lineText(last))) last++;
+  if (last >= endLine) return false;
+  if (silent) return true;
+  const token = state.push("tc_svg", "", 0);
+  token.block = true;
+  token.map = [startLine, last + 1];
+  token.content = state.src.slice(state.bMarks[startLine]!, state.eMarks[last]);
+  state.line = last + 1;
+  return true;
+}
+
+function specialLink(state: StateInline, silent: boolean): boolean {
+  const start = state.pos;
+  if (state.src.charCodeAt(start) !== 0x5b) return false;
+  const labelEnd = state.md.helpers.parseLinkLabel(state, start, true);
+  if (labelEnd < 0 || state.src.charCodeAt(labelEnd + 1) !== 0x28) return false;
+  const close = findTargetClose(state.src, labelEnd + 2);
+  if (close < 0) return false;
+  const special = classifyLinkTarget(state.src.slice(labelEnd + 2, close));
+  if (!special) return false;
+  if (!silent) {
+    let label = state.src.slice(start + 1, labelEnd).trim();
+    const bold = label.length > 4 && label.startsWith("**") && label.endsWith("**");
+    if (bold) label = label.slice(2, -2);
+    state.push("tc_chip", "", 0).meta = { special, label, bold } satisfies ChipMeta;
+  }
+  state.pos = close + 1;
+  return true;
+}
+
+const md = new MarkdownIt({ html: false, linkify: true, breaks: true, typographer: false });
+md.validateLink = (url) => resolveLink(url).kind !== "dead" || !/^[A-Za-z][A-Za-z0-9+.-]*:/.test(url.trim());
+md.block.ruler.before("paragraph", "tc_svg", svgBlock, { alt: ["paragraph"] });
+md.inline.ruler.before("link", "tc_special_link", specialLink);
+
+// ---------------------------------------------------------------------------
+// Tokens -> blocks
+// ---------------------------------------------------------------------------
+
+/** What a conversion needs; `top` is false inside lists and quotes, where only text is possible. */
+interface Env {
+  ctx: RenderContext;
+  top: boolean;
+}
+
+function closeOf(tokens: Token[], open: number): number {
+  const t = tokens[open]!;
+  for (let i = open + 1; i < tokens.length; i++) {
+    if (tokens[i]!.nesting === -1 && tokens[i]!.level === t.level) return i;
+  }
+  return tokens.length - 1;
+}
+
+const TASK_MARK = /^\[([ xX])\][ \t]+/;
+const text = (t: string): Block[] => (t.trim() ? [{ t: "text", text: t.trimEnd() }] : []);
+
+/** FNV-1a, for stable raster file names. */
+function hash(s: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193);
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
+
+function blocksOf(tokens: Token[], env: Env): Block[] {
+  const out: Block[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i]!;
+    switch (t.type) {
+      case "paragraph_open": {
+        out.push(...paragraph(tokens[i + 1]!, env));
+        i = closeOf(tokens, i);
+        break;
+      }
+      case "heading_open": {
+        const level = Number(t.tag.slice(1));
+        const body = inlineToDiscord(tokens[i + 1]!.children ?? [], env.ctx);
+        out.push(...text(level <= 3 ? `${"#".repeat(level)} ${body}` : `**${body}**`));
+        i = closeOf(tokens, i);
+        break;
+      }
+      case "bullet_list_open":
+      case "ordered_list_open": {
+        const close = closeOf(tokens, i);
+        out.push(...text(list(tokens.slice(i, close + 1), env)));
+        i = close;
+        break;
+      }
+      case "blockquote_open": {
+        const close = closeOf(tokens, i);
+        const inner = blocksToText(blocksOf(tokens.slice(i + 1, close), { ...env, top: false }));
+        out.push(...text(inner.replace(/^/gm, "> ")));
+        i = close;
+        break;
+      }
+      case "table_open": {
+        const close = closeOf(tokens, i);
+        out.push(...text(table(tokens.slice(i, close + 1))));
+        i = close;
+        break;
+      }
+      case "hr":
+        out.push(env.top ? { t: "sep" } : { t: "text", text: "──────────" });
+        break;
+      case "fence":
+        out.push(...fenceBlocks(t.info, t.content.replace(/\n$/, ""), env));
+        break;
+      case "code_block":
+        out.push(...fenceBlocks("", t.content.replace(/\n$/, ""), env));
+        break;
+      case "tc_svg":
+        out.push(...rasterBlocks("svg", t.content, fence("svg", t.content), env));
+        break;
+    }
+  }
+  return out;
+}
+
+/** Nested blocks flattened to text (list items and quotes can only hold text). */
+function blocksToText(blocks: Block[]): string {
+  return blocks.map((b) => (b.t === "text" ? b.text : b.t === "sep" ? "──────────" : "")).filter(Boolean).join("\n");
+}
+
+// --- paragraphs: link rows, picture rows, prose ---
+
+function paragraph(inline: Token, env: Env): Block[] {
+  const kids = inline.children ?? [];
+  if (env.top) {
+    const special = linkRow(kids, env.ctx) ?? imageRow(kids, env.ctx);
+    if (special) return special;
+  }
+  return text(escapeLineStarts(inlineToDiscord(kids, env.ctx)));
+}
+
+const isGap = (t: Token) => t.type === "softbreak" || t.type === "hardbreak" || (t.type === "text" && !t.content.trim());
+
+/** A paragraph of nothing but links and reply chips: rows of buttons (null when any piece can't be one). */
+function linkRow(kids: Token[], ctx: RenderContext): Block[] | null {
+  const buttons: ReturnType<typeof linkButton>[] = [];
+  for (let i = 0; i < kids.length; i++) {
+    const t = kids[i]!;
+    if (isGap(t)) continue;
+    if (t.type === "tc_chip") {
+      const { special, label } = t.meta as ChipMeta;
+      const id = special.kind === "reply" ? ctx.replyButton?.(label, special.text) : undefined;
+      if (!id) return null;
+      buttons.push(actionButton(label, id));
+      continue;
+    }
+    if (t.type !== "link_open") return null;
+    let close = i + 1;
+    while (close < kids.length && kids[close]!.type !== "link_close") close++;
+    const label = inlineToPlain(kids.slice(i + 1, close));
+    const r = resolveLink(t.attrGet("href") ?? "");
+    if (r.kind === "web" && httpUrl(r)) buttons.push(linkButton(label || r.url!, r.url!));
+    else if (r.kind === "file") {
+      const id = ctx.fileButton?.(r.path!, r.range);
+      if (!id) return null;
+      buttons.push(actionButton(label || fileBaseName(r.path!), id));
+    } else return null;
+    i = close;
+  }
+  if (!buttons.length) return null;
+  const rows: Block[] = [];
+  for (let k = 0; k < buttons.length; k += LIMITS.rowButtons) rows.push({ t: "row", buttons: buttons.slice(k, k + LIMITS.rowButtons) });
+  return rows;
+}
+
+/** A paragraph of nothing but pictures: one becomes a Section with a thumbnail, several a gallery. */
+function imageRow(kids: Token[], ctx: RenderContext): Block[] | null {
+  const imgs = kids.filter((t) => !isGap(t));
+  if (!imgs.length || imgs.some((t) => t.type !== "image")) return null;
+
+  const media: { url: string; description?: string; label: string; assets?: Assets }[] = [];
+  const fallback: string[] = [];
+  for (const t of imgs) {
+    const src = t.attrGet("src") ?? "";
+    const alt = inlineToPlain(t.children ?? []);
+    const path = fileLinkPath(src);
+    const local = path ? ctx.localImage?.(path) : undefined;
+    if (local && path) {
+      media.push({ url: `attachment://${local.name}`, description: alt || undefined, label: alt || fileBaseName(path), assets: { attachments: [{ name: local.name, path }] } });
+    } else if (isWebImage(src)) {
+      media.push({ url: src.trim(), description: alt || undefined, label: alt || src.trim() });
+    } else {
+      fallback.push(path ? `\`${alt || fileBaseName(path)}\`` : escapeText(alt));
+    }
+  }
+
+  const out: Block[] = [];
+  if (media.length === 1) {
+    const m = media[0]!;
+    out.push({ t: "section", text: escapeText(m.label), url: m.url, description: m.description, ...m.assets });
+  } else {
+    for (let k = 0; k < media.length; k += LIMITS.galleryItems) {
+      const chunk = media.slice(k, k + LIMITS.galleryItems);
+      out.push({
+        t: "gallery",
+        items: chunk.map((m) => ({ url: m.url, description: m.description })),
+        attachments: chunk.flatMap((m) => m.assets?.attachments ?? []),
+      });
+    }
+  }
+  out.push(...text(fallback.filter(Boolean).join("\n")));
+  return out;
+}
+
+// --- fences ---
+
+function fenceBlocks(info: string, code: string, env: Env): Block[] {
+  const lang = fenceLabel(info);
+  if (/^(?:teacode-)?visual$/.test(lang)) {
+    let kind = "";
+    try {
+      const spec = JSON.parse(code) as { kind?: unknown };
+      if (typeof spec.kind === "string") kind = spec.kind;
+    } catch {
+      // Unfinished or not JSON: still just a visual.
+    }
+    const label = kind ? `${kind[0]!.toUpperCase()}${kind.slice(1)} visual` : "Visual";
+    return text(`-# ${label} · Shown on the desktop`);
+  }
+  const shown = info.trim().split(/\s+/)[0] ?? "";
+  const plain = fence(shown, code);
+  if (isSvgFence(info, code)) return rasterBlocks("svg", code, plain, env);
+  if (lang === "mermaid") return rasterBlocks("mermaid", code, plain, env);
+  return text(plain);
+}
+
+function rasterBlocks(kind: "svg" | "mermaid", source: string, fallback: string, env: Env): Block[] {
+  if (!env.top) return text(fallback);
+  const name = `${kind}-${hash(source)}.webp`;
+  return [
+    {
+      t: "gallery",
+      items: [{ url: `attachment://${name}`, description: kind === "svg" ? "SVG image" : "Diagram" }],
+      rasterJobs: [{ name, kind, source, fallback }],
+    },
+  ];
+}
+
+// --- lists and tables (text only) ---
+
+function list(tokens: Token[], env: Env): string {
+  const ordered = tokens[0]!.type === "ordered_list_open";
+  let n = Number(tokens[0]!.attrGet("start") ?? 1);
+  const lines: string[] = [];
+  for (let i = 1; i < tokens.length - 1; i++) {
+    if (tokens[i]!.type !== "list_item_open") continue;
+    const close = closeOf(tokens, i);
+    const inner = tokens.slice(i + 1, close);
+    let marker = ordered ? `${n++}. ` : "- ";
+    const first = inner[1];
+    const m = inner[0]?.type === "paragraph_open" && first?.type === "inline" ? TASK_MARK.exec(first.content) : null;
+    if (m && first?.children?.[0]?.type === "text" && TASK_MARK.test(first.children[0].content)) {
+      first.children[0].content = first.children[0].content.replace(TASK_MARK, "");
+      marker = `${taskBox(m[1] !== " ", env.ctx)} `;
+    }
+    const body = blocksToText(blocksOf(inner, { ...env, top: false }));
+    const pad = " ".repeat(marker.length > 4 ? 2 : marker.length);
+    lines.push(marker + body.replace(/\n/g, `\n${pad}`));
+    i = close;
+  }
+  return lines.join("\n");
+}
+
+function taskBox(checked: boolean, ctx: RenderContext): string {
+  return ctx.emoji?.(checked ? "check" : "box") ?? (checked ? "☑" : "☐");
+}
+
+function table(tokens: Token[]): string {
+  const rows: string[][] = [];
+  const align: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i]!;
+    if (t.type === "tr_open") rows.push([]);
+    else if (t.type === "th_open" || t.type === "td_open") {
+      if (rows.length === 1) align.push(/text-align:\s*(left|center|right)/.exec(t.attrGet("style") ?? "")?.[1] ?? "left");
+      rows[rows.length - 1]!.push(inlineToPlain(tokens[i + 1]?.children ?? []).replace(/\|/g, "¦"));
+    }
+  }
+  const cols = Math.max(0, ...rows.map((r) => r.length));
+  const widths = Array.from({ length: cols }, (_, c) => Math.max(3, ...rows.map((r) => (r[c] ?? "").length)));
+  const pad = (s: string, c: number) => {
+    const gap = widths[c]! - s.length;
+    if (align[c] === "right") return " ".repeat(gap) + s;
+    if (align[c] === "center") return " ".repeat(gap >> 1) + s + " ".repeat(gap - (gap >> 1));
+    return s + " ".repeat(gap);
+  };
+  const line = (r: string[]) => widths.map((_, c) => pad(r[c] ?? "", c)).join(" │ ").trimEnd();
+  const rule = widths.map((w) => "─".repeat(w)).join("─┼─");
+  const [head, ...body] = rows;
+  return fence("", [line(head ?? []), rule, ...body.map(line)].join("\n"));
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+export function renderMarkdown(md_: string, ctx: RenderContext = {}, opts: RenderOptions = {}): RenderResult {
+  const maxMessages = Math.max(1, opts.maxMessages ?? 3);
+  const blocks = blocksOf(md.parse(md_, {}), { ctx, top: true });
+  const packer = new Packer();
+  for (const b of blocks) packer.add(b);
+
+  if (packer.msgs.length <= maxMessages) return { messages: packer.msgs.map(finish) };
+  const kept = packer.msgs.slice(0, maxMessages);
+  appendNote(kept[kept.length - 1]!, CONTINUED_NOTE);
+  return { messages: kept.map(finish), overflow: { markdown: md_ } };
+}
+
+/** `-# 12s · 3 tool calls`, with a Details button beside it when the adapter has somewhere to send the tap. */
+export function renderTurnFooter(info: {
+  durationMs: number;
+  toolCalls: number;
+  detailsCustomId?: string;
+  emoji?: (k: string) => string | undefined;
+}) {
+  const parts = [formatDuration(info.durationMs)];
+  if (info.toolCalls > 0) parts.push(`${info.toolCalls} tool call${info.toolCalls === 1 ? "" : "s"}`);
+  const label = parts.join(" · ");
+  if (!info.detailsCustomId) return textDisplay(`-# ${label}`);
+  const emoji = parseEmoji(info.emoji?.("details"));
+  return {
+    type: ComponentType.Section as const,
+    components: [textDisplay(`-# ${label}`)],
+    accessory: { ...actionButton("Details", info.detailsCustomId), ...(emoji ? { emoji } : {}) },
+  };
+}
+
+export function formatDuration(ms: number): string {
+  const s = Math.max(0, ms) / 1000;
+  if (s < 1) return `${Math.round(ms)}ms`;
+  if (s < 10) return `${s.toFixed(1)}s`;
+  if (s < 60) return `${Math.round(s)}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ${String(Math.round(s % 60)).padStart(2, "0")}s`;
+  return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m`;
+}
+
+/** A subtext line (`-# …`), for status notes. */
+export function renderNote(note: string) {
+  const body = note
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((l) => `-# ${l}`)
+    .join("\n");
+  return textDisplay(clipText(body || "-#"));
+}
+
+const clipText = (s: string) => (s.length <= LIMITS.text ? s : `${s.slice(0, LIMITS.text - 1)}…`);

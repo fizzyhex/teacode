@@ -6,10 +6,12 @@
   "exports": {
     ".": "./src/index.ts",
     "./app-icon": "./src/app-icon.ts",
+    "./chips": "./src/chips.ts",
     "./file-links": "./src/file-links.ts",
     "./file-viewer": "./src/file-viewer.ts",
     "./mentions": "./src/mentions.ts",
     "./notification-content": "./src/notification-content.ts",
+    "./svg-block": "./src/svg-block.ts",
     "./tip-pick": "./src/tip-pick.ts"
   },
   "dependencies": {

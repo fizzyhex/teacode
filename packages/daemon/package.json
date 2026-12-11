@@ -7,10 +7,19 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
+    "@discordjs/rest": "^2.6.3",
+    "@discordjs/ws": "^2.0.4",
     "@earendil-works/pi-ai": "latest",
+    "@jsquash/webp": "^1.5.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "@resvg/resvg-wasm": "^2.6.2",
     "@teacode/protocol": "workspace:*",
     "chokidar": "^4.0.3",
+    "discord-api-types": "^0.38.62",
+    "markdown-it": "^14.1.0",
     "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/markdown-it": "^14.1.2"
   }
 }
