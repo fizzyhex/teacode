@@ -66,6 +66,8 @@ export interface DiscordSettings {
   /** The one device of a mesh that runs the bot (one gateway connection per token). */
   hostDeviceId: string;
   enabled: boolean;
+  /** Discord automations may run (the kill switch; absent: true). */
+  automationsEnabled?: boolean;
 }
 
 function parseDiscord(raw: unknown): DiscordSettings | undefined {
@@ -86,6 +88,7 @@ function parseDiscord(raw: unknown): DiscordSettings | undefined {
     ownerIds: Array.isArray(r.ownerIds) ? r.ownerIds.filter((id): id is string => typeof id === "string" && /^\d+$/.test(id)) : [],
     hostDeviceId,
     enabled: r.enabled === true,
+    ...(r.automationsEnabled === false ? { automationsEnabled: false } : {}),
   };
 }
 

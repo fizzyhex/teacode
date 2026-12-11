@@ -20,6 +20,11 @@ export const FALLBACK: Record<string, string> = {
   back: "◀️",
   next: "▶️",
   clock: "🕒",
+  up: "🔼",
+  down: "🔽",
+  folder: "📁",
+  file: "📄",
+  download: "⬇️",
 };
 
 /** `ui:<key>` for a bare renderer key (`check`, `details`); keys with a prefix pass through. */

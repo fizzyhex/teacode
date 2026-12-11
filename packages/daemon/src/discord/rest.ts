@@ -32,6 +32,19 @@ export interface UploadFile {
   contentType?: string;
 }
 
+/** Files as multipart parts, and the `attachments` a message names them by (`attachment://<name>`). */
+export function multipart(files: readonly UploadFile[]): { attachments: { id: number; filename: string }[]; raw: RawFile[] } {
+  return {
+    attachments: files.map((f, i) => ({ id: i, filename: f.name })),
+    raw: files.map((f, i) => ({
+      key: `files[${i}]`,
+      name: f.name,
+      data: Buffer.from(f.data),
+      ...(f.contentType ? { contentType: f.contentType } : {}),
+    })),
+  };
+}
+
 /** The calls the adapter makes, over the shared client. Callers decide which failures matter. */
 export class DiscordRest {
   constructor(readonly rest: REST) {}
@@ -50,14 +63,8 @@ export class DiscordRest {
 
   /** A message, with `files` as multipart (`attachments` names them for `attachment://`). */
   send(channelId: string, body: RESTPostAPIChannelMessageJSONBody, files: UploadFile[] = []): Promise<APIMessage> {
-    const withAttachments =
-      files.length > 0 ? { ...body, attachments: files.map((f, i) => ({ id: i, filename: f.name })) } : body;
-    const raw: RawFile[] = files.map((f, i) => ({
-      key: `files[${i}]`,
-      name: f.name,
-      data: Buffer.from(f.data),
-      ...(f.contentType ? { contentType: f.contentType } : {}),
-    }));
+    const { attachments, raw } = multipart(files);
+    const withAttachments = files.length > 0 ? { ...body, attachments } : body;
     return this.rest.post(Routes.channelMessages(channelId), {
       body: withAttachments,
       ...(raw.length > 0 ? { files: raw } : {}),

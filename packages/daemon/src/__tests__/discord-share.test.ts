@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { IS_COMPONENTS_V2 } from "../discord/render/markdown-v2.ts";
 import { discordHarness, EPHEMERAL, GUEST, OWNER, STRANGER, text, until, type Harness } from "./support/discord-harness.ts";
 import { sleep } from "./support/rpc-client.ts";
@@ -146,5 +148,49 @@ describe("/paste", () => {
     await h.callback(id);
     const note = await until(() => h.followups.get(`tok-${id}`)?.[0], "note");
     expect(note.content).toBe("-# Only you can see this paste · this server doesn't let apps post here");
+  });
+});
+
+describe("pictures", () => {
+  const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
+  const MERMAID = ["```mermaid", "flowchart LR", "  A --> B", "```"].join("\n");
+  /** Picture urls: gallery items and thumbnails. */
+  const gallery = (components: any[]): string[] =>
+    components.flatMap((c) => (c.type === 12 ? c.items.map((i: any) => i.media.url) : c.type === 9 && c.accessory.type === 11 ? [c.accessory.media.url] : []));
+
+  test("/paste uploads the answer's local pictures and its mermaid, rasterized, as answers do", async () => {
+    await h.configured({ now: () => clock });
+    const pic = join(h.root, "chart.png");
+    writeFileSync(pic, PNG);
+    const answerId = await answered(["Here it is.", `![chart](${pic.replaceAll("\\", "/")})`, MERMAID].join("\n\n"));
+    // The answer itself: both went up (mermaid as WebP, no longer as code).
+    const answer = h.posted.find((p) => p.id === answerId)!;
+    expect(gallery(answer.body.components)).toEqual(expect.arrayContaining(["attachment://chart.png", expect.stringMatching(/^attachment:\/\/.+\.webp$/)]));
+    expect(answer.body.attachments).toHaveLength(2);
+
+    await h.callback(share(answerId));
+    const cb = await h.callback(paste());
+    const urls = gallery(cb.data.components);
+    expect(urls).toContain("attachment://chart.png");
+    expect(urls.some((u) => u.endsWith(".webp"))).toBe(true);
+    expect(json(cb.data.components)).not.toContain("flowchart LR");
+    expect(cb.data.attachments.map((a: any) => a.filename).sort()).toEqual(urls.map((u) => u.slice("attachment://".length)).sort());
+    expect(cb.files).toHaveLength(2);
+  });
+
+  test("View Response pages carry their own pictures", async () => {
+    await h.configured({ now: () => clock });
+    const answerId = await answered([longAnswer(4), MERMAID].join("\n\n"));
+    await h.callback(share(answerId));
+    const cb = await h.callback(paste());
+    const [view] = customIds(cb.data.components);
+    const page1 = await h.callback(h.press(view!, OWNER));
+    const [, next] = customIds(page1.data.components);
+    const page2 = await h.callback(h.press(next!, OWNER, { message: { id: "eph", flags: EPHEMERAL } }));
+    const urls = [...gallery(page1.data.components), ...gallery(page2.data.components)];
+    expect(urls.some((u) => u.endsWith(".webp"))).toBe(true);
+    const withPicture = gallery(page1.data.components).length ? page1 : page2;
+    expect(withPicture.files).toHaveLength(1);
+    expect(withPicture.data.attachments).toHaveLength(1);
   });
 });

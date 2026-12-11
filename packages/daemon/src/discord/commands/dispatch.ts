@@ -49,6 +49,7 @@ import { bool, parseOptions, Responder, str, whereOf, type ParsedOptions, type W
 import { chatModels, currentModel, effortLevels, findModel, isEffort, mentionFor, modelKey, modelName } from "./models.ts";
 import { registerCommands } from "./register.ts";
 import { ShareCommands } from "./share.ts";
+import { WorkspaceCommands } from "./workspace.ts";
 import { providerGlyph } from "../glyphs.ts";
 
 /** A /prompt form waits this long for its submit (Discord's own interaction lifetime). */
@@ -135,12 +136,14 @@ const errorText = (err: unknown): string => {
 export class DiscordCommands {
   private readonly forms = new Map<string, Form>();
   private readonly share: ShareCommands;
+  private readonly workspace: WorkspaceCommands;
 
   constructor(
     private readonly host: CommandHost,
     private readonly opts: CommandsOptions = {},
   ) {
     this.share = new ShareCommands({ host, emoji: () => host.emoji(), now: opts.now });
+    this.workspace = new WorkspaceCommands(host);
   }
 
   /** Register the commands with Discord when they changed since last time. */
@@ -151,7 +154,7 @@ export class DiscordCommands {
   /** Whether `handle` takes this interaction (other component presses are the service's). */
   handles(i: APIInteraction): boolean {
     if (i.type === InteractionType.ApplicationCommand || i.type === InteractionType.ApplicationCommandAutocomplete) return true;
-    if (this.share.handles(i)) return true;
+    if (this.share.handles(i) || this.workspace.handles(i)) return true;
     return i.type === InteractionType.ModalSubmit && i.data.custom_id.startsWith(FORM_PREFIX);
   }
 
@@ -164,6 +167,8 @@ export class DiscordCommands {
     });
     try {
       if (i.type === InteractionType.ApplicationCommandAutocomplete) return await this.onAutocomplete(i, where, r);
+      // A /workspace panel checks its user's access itself, on every press.
+      if (i.type === InteractionType.MessageComponent && this.workspace.handles(i)) return await this.workspace.press(i);
       // View Response works wherever the paste is (anyone who sees it may read it).
       if (i.type === InteractionType.MessageComponent) return await this.share.view(i);
       // Share and /paste need no access, and /paste answers through its own response, bot or not.
@@ -218,6 +223,8 @@ export class DiscordCommands {
         return this.session(where, speaker, r, p);
       case "teacode":
         return this.teacode(i, where, r, p);
+      case "workspace":
+        return this.workspace.command(i, where, speaker, r, p);
     }
   }
 
@@ -631,6 +638,7 @@ export class DiscordCommands {
       isOwner: speaker.level === "owner",
       sessionId: routed?.sessionId ?? null,
       values: p.values,
+      workspace: (src, q) => this.workspace.choices(src, q, { sessionId: routed?.sessionId ?? null, isOwner: speaker.level === "owner" }),
     }).catch(() => []);
     await r.autocomplete(choices);
   }

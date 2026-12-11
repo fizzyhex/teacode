@@ -3,7 +3,7 @@
 // reply then edits that placeholder. Calls run one at a time, so a late defer
 // can't race the reply.
 
-import type { REST } from "@discordjs/rest";
+import type { RawFile, REST } from "@discordjs/rest";
 import {
   ApplicationCommandOptionType,
   ChannelType,
@@ -17,6 +17,8 @@ import {
   type APIUser,
 } from "discord-api-types/v10";
 
+import { multipart, type UploadFile } from "../rest.ts";
+
 /** Discord's limit is 3 s; a handler still busy after this much is deferred. */
 export const DEFAULT_DEFER_MS = 2_000;
 
@@ -25,6 +27,7 @@ export interface ReplyData {
   components?: unknown[];
   flags?: number;
   allowed_mentions?: { parse: string[]; users?: string[] };
+  attachments?: { id: number; filename: string }[];
 }
 
 type State = "new" | "deferred" | "replied";
@@ -62,11 +65,12 @@ export class Responder {
     return next;
   }
 
-  private callback(body: unknown, withResponse = false): Promise<unknown> {
+  private callback(body: unknown, withResponse = false, files: RawFile[] = []): Promise<unknown> {
     const { id, token } = this.interaction;
     return this.rest.post(Routes.interactionCallback(id, token), {
       body,
       auth: false,
+      ...(files.length ? { files } : {}),
       ...(withResponse ? { query: new URLSearchParams({ with_response: "true" }) } : {}),
     });
   }
@@ -86,13 +90,17 @@ export class Responder {
   /**
    * The answer: the response itself, or (deferred) an edit of the placeholder,
    * or (already answered) a follow-up. Returns the message id when Discord gives one.
+   * `uploads` go up with it, named in `data.attachments`.
    */
-  reply(data: ReplyData): Promise<string | null> {
+  reply(replyData: ReplyData, uploads: readonly UploadFile[] = []): Promise<string | null> {
     return this.run(async () => {
       clearTimeout(this.timer);
       const { token } = this.interaction;
+      const { attachments, raw } = multipart(uploads);
+      const data = uploads.length ? { ...replyData, attachments } : replyData;
+      const files = raw.length ? { files: raw } : {};
       if (this.state === "new") {
-        const res = (await this.callback({ type: InteractionResponseType.ChannelMessageWithSource, data }, true)) as {
+        const res = (await this.callback({ type: InteractionResponseType.ChannelMessageWithSource, data }, true, raw)) as {
           resource?: { message?: { id?: string; flags?: number } };
         } | null;
         this.state = "replied";
@@ -113,11 +121,12 @@ export class Responder {
         const msg = (await this.rest.patch(Routes.webhookMessage(this.applicationId, token, "@original"), {
           body: edit,
           auth: false,
+          ...files,
         })) as { id?: string; flags?: number } | null;
         this.postedFlags = msg?.flags;
         return msg?.id ?? null;
       }
-      const msg = (await this.rest.post(Routes.webhook(this.applicationId, token), { body: data, auth: false })) as {
+      const msg = (await this.rest.post(Routes.webhook(this.applicationId, token), { body: data, auth: false, ...files })) as {
         id?: string;
       } | null;
       return msg?.id ?? null;

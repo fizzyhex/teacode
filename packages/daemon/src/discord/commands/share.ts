@@ -11,6 +11,8 @@
 //    blocks and a View Response button, which opens the full response just for
 //    whoever pressed it, in pages, or as response.md past 3 pages.
 //  - A paste is a copy, recorded as role `paste`: replying to it starts nothing.
+//  - Pictures go along as they do in answers (prepareRendered): local images the
+//    answer linked, and its SVGs and mermaid diagrams as WebP gallery items.
 
 import { randomUUID } from "node:crypto";
 import {
@@ -24,10 +26,11 @@ import {
   type APIMessageTopLevelComponent,
 } from "discord-api-types/v10";
 import type { EmojiSet } from "../emoji/sync.ts";
-import { withoutAttachment } from "../answer.ts";
+import { prepareRendered, renderAnswer, type PreparedMessage } from "../answer.ts";
+import { catalogKey } from "../glyphs.ts";
 import { actionRow, componentChars, componentCost, LIMITS, textDisplay } from "../render/components.ts";
-import { IS_COMPONENTS_V2, renderMarkdown, type RenderResult } from "../render/markdown-v2.ts";
-import { fence } from "../render/split.ts";
+import { IS_COMPONENTS_V2 } from "../render/markdown-v2.ts";
+import { multipart, type UploadFile } from "../rest.ts";
 import type { CommandHost } from "./host.ts";
 import type { Responder, Where } from "./interaction.ts";
 
@@ -87,17 +90,17 @@ export class ShareCommands {
     return md || null;
   }
 
-  private render(md: string, maxMessages: number): RenderResult {
+  /** The response rendered as an answer is, with its pictures to upload. */
+  private async render(sessionId: string, md: string, maxMessages: number): Promise<{ pages: PreparedMessage[]; overflow: boolean }> {
+    const host = this.deps.host;
     const emoji = this.deps.emoji();
-    const rendered = renderMarkdown(md, { emoji: (k) => emoji.get(k.includes(":") ? k : `ui:${k}`) }, { maxMessages });
-    // No uploads from an interaction: rasterized pictures show their source.
-    for (const m of rendered.messages) {
-      for (const job of m.rasterJobs) {
-        m.components = withoutAttachment(m.components, job.name, job.kind === "svg" ? job.fallback : fence("mermaid", job.source));
-      }
-      m.rasterJobs = [];
-    }
-    return rendered;
+    const meta = await host.engine.store.loadMeta(sessionId).catch(() => null);
+    const rendered = renderAnswer(
+      md,
+      { cwd: meta?.cwd, denyRoots: [...host.denyRoots], emoji: (k) => emoji.get(catalogKey(k)) },
+      { maxMessages },
+    );
+    return { pages: await prepareRendered(rendered, (m) => host.log(m)), overflow: Boolean(rendered.overflow) };
   }
 
   /** `/paste [comment]`: the clipboard's response, here. */
@@ -115,18 +118,21 @@ export class ShareCommands {
       textDisplay(`-# shared by <@${where.user.id}>`),
       ...(comment ? [textDisplay(comment.length > 1000 ? `${comment.slice(0, 999)}…` : comment)] : []),
     ];
-    const rendered = this.render(md, 1);
-    const whole = rendered.messages.length === 1 && !rendered.overflow ? [...head, ...rendered.messages[0]!.components] : null;
+    const rendered = await this.render(clip.sessionId, md, 1);
+    const whole = rendered.pages.length === 1 && !rendered.overflow ? [...head, ...rendered.pages[0]!.components] : null;
     let components: APIMessageTopLevelComponent[];
+    let files: UploadFile[] = [];
     let pasteId: string | null = null;
-    if (whole && fits(whole)) components = whole;
-    else {
+    if (whole && fits(whole)) {
+      components = whole;
+      files = rendered.pages[0]!.files;
+    } else {
       pasteId = randomUUID().replace(/-/g, "").slice(0, 16);
       const button = actionRow([
         { type: ComponentType.Button, style: ButtonStyle.Secondary, label: "View Response", custom_id: `${VIEW_PREFIX}${pasteId}:0` },
       ]);
       const preview: APIMessageTopLevelComponent[] = [];
-      for (const c of rendered.messages[0]?.components ?? []) {
+      for (const c of rendered.pages[0]?.components ?? []) {
         // Leading prose only, and only so much of it.
         if (c.type !== ComponentType.TextDisplay && preview.length > 0) break;
         const next = [...head, ...preview, c, button];
@@ -134,14 +140,14 @@ export class ShareCommands {
         preview.push(c);
       }
       if (preview.length === 0) {
-        const first = rendered.messages[0]?.components.find((c) => c.type === ComponentType.TextDisplay);
+        const first = rendered.pages[0]?.components.find((c) => c.type === ComponentType.TextDisplay);
         const text = first && first.type === ComponentType.TextDisplay ? first.content : "";
         if (text) preview.push(textDisplay(text.length > PREVIEW_CHARS ? `${text.slice(0, PREVIEW_CHARS - 1)}…` : text));
       }
       components = [...head, ...preview, button];
       store.addPaste({ pasteId, sessionId: clip.sessionId, sectionIds: clip.sectionIds, userId: where.user.id });
     }
-    const id = await r.reply({ flags: IS_COMPONENTS_V2, components, allowed_mentions: { parse: [] } });
+    const id = await r.reply({ flags: IS_COMPONENTS_V2, components, allowed_mentions: { parse: [] } }, files);
     const ephemeral = ((r.postedFlags ?? 0) & MessageFlags.Ephemeral) !== 0;
     if (id && !ephemeral) {
       store.recordMessage({ messageId: id, channelId: where.channelId, sessionId: clip.sessionId, role: "paste", turnId: null, userId: where.user.id });
@@ -159,26 +165,28 @@ export class ShareCommands {
     const host = this.deps.host;
     const [pasteId, pageStr] = i.data.custom_id.slice(VIEW_PREFIX.length).split(":");
     const inPager = ((i.message?.flags ?? 0) & MessageFlags.Ephemeral) !== 0;
-    const respond = (data: Record<string, unknown>, files?: { name: string; data: Uint8Array }[]) =>
-      host.rest.rest.post(Routes.interactionCallback(i.id, i.token), {
+    const respond = (data: Record<string, unknown>, files: UploadFile[] = []) => {
+      const { attachments, raw } = multipart(files);
+      // A page turn replaces the pager's files with its own (none: the old ones go).
+      const body = { ...data, ...(files.length || inPager ? { attachments } : {}) };
+      return host.rest.rest.post(Routes.interactionCallback(i.id, i.token), {
         body: {
           type: inPager ? InteractionResponseType.UpdateMessage : InteractionResponseType.ChannelMessageWithSource,
-          data: inPager ? data : { ...data, flags: ((data.flags as number) ?? 0) | MessageFlags.Ephemeral },
+          data: inPager ? body : { ...body, flags: ((data.flags as number) ?? 0) | MessageFlags.Ephemeral },
         },
         auth: false,
-        ...(files ? { files: files.map((f) => ({ name: f.name, data: Buffer.from(f.data), contentType: "text/markdown" })) } : {}),
+        ...(raw.length ? { files: raw } : {}),
       });
+    };
     const paste = pasteId ? host.store.paste(pasteId) : null;
     const md = paste ? await this.markdown(paste.sessionId, paste.sectionIds) : null;
     if (!paste || !md) return void (await respond({ content: "-# That response is gone", allowed_mentions: { parse: [] } }));
 
-    const rendered = this.render(md, 1_000);
-    const pages = rendered.messages;
+    const { pages } = await this.render(paste.sessionId, md, 1_000);
     if (pages.length > MAX_PAGES) {
-      return void (await respond(
-        { content: "-# The full response", allowed_mentions: { parse: [] }, attachments: [{ id: 0, filename: "response.md" }] },
-        [{ name: "response.md", data: new TextEncoder().encode(md) }],
-      ));
+      return void (await respond({ content: "-# The full response", allowed_mentions: { parse: [] } }, [
+        { name: "response.md", data: new TextEncoder().encode(md), contentType: "text/markdown" },
+      ]));
     }
     const page = Math.min(Math.max(0, Number(pageStr) || 0), pages.length - 1);
     let components = [...(pages[page]?.components ?? [])];
@@ -202,6 +210,9 @@ export class ShareCommands {
       while (components.length > 1 && !fits([...components, nav])) components = components.slice(0, -1);
       components.push(nav);
     }
-    await respond({ flags: IS_COMPONENTS_V2, components, allowed_mentions: { parse: [] } });
+    // Files the trimmed page no longer shows stay behind.
+    const shown = JSON.stringify(components);
+    const files = (pages[page]?.files ?? []).filter((f) => shown.includes(`attachment://${f.name}`));
+    await respond({ flags: IS_COMPONENTS_V2, components, allowed_mentions: { parse: [] } }, files);
   }
 }

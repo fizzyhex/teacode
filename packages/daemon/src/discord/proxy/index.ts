@@ -22,6 +22,10 @@
  * environment, that a turn's token stops working when the turn ends, and that
  * one session's token can't act as another session. Guests' sessions get the
  * same checks with the guest as the prompter.
+ *
+ * Automation runs (discord/automations) carry a cap of their own: it acts for
+ * the automation's creator, raises no cards, and allows only the categories and
+ * the server/channels its creation card approved (see automationRefusal).
  */
 
 import type { RawFile } from "@discordjs/rest";
@@ -86,6 +90,7 @@ import {
 import type { DescribeContext, Method } from "./routes.ts";
 
 export { CapRegistry } from "./caps.ts";
+export type { AutomationGrant, Cap, Prompter } from "./caps.ts";
 
 /** Longest one request waits on a card before answering "pending" (the CLI asks again). */
 export const DEFAULT_WAIT_MS = 25_000;
@@ -97,10 +102,17 @@ const SNOWFLAKE = /^\d{5,25}$/;
 export const DISCORD_TIP =
   "Discord access: run `tc discord --help`. Anything that creates, changes, deletes or reads outside this channel asks the user once per turn.";
 
+/** `tc discord automation …` (discord/automations), reached through the proxy so it is authorized by the turn's cap. */
+export interface AutomationAgentApi {
+  handleAgent(cap: Cap, ctx: DiscordProxyContext, sub: string, body: Record<string, unknown>, waitMs: number): Promise<Response>;
+}
+
 export interface DiscordProxyOptions {
   engine: SessionEngine;
   /** The running bot, or null. */
   context: () => DiscordProxyContext | null;
+  /** The automations, once built (they need the proxy too). */
+  automations?: () => AutomationAgentApi | null;
   /** Never uploaded from (the daemon's home). */
   denyRoots: string[];
   log?: (msg: string) => void;
@@ -313,6 +325,9 @@ export class DiscordProxy {
   async handle(token: string, pathname: string, body: Json): Promise<Response> {
     const found = this.caps.lookup(token);
     if (!found) return reply(401, { error: "Missing or invalid Discord capability. Use $TEACODE_DISCORD_CAP from your shell's environment." });
+    if ("ended" in found && found.automation) {
+      return reply(401, { error: "This automation run has ended, and its Discord access ended with it." });
+    }
     if ("ended" in found) {
       return reply(401, {
         error: "This turn has ended, and its Discord access ended with it. A background job can't use Discord after its turn; do it in a turn.",
@@ -324,6 +339,13 @@ export class DiscordProxy {
     const waitMs = Math.min(DEFAULT_WAIT_MS, Math.max(0, Number(body.waitMs ?? DEFAULT_WAIT_MS) || 0));
     const verb = pathname.slice("/api/discord/".length);
     try {
+      if (verb.startsWith("automation/")) {
+        // A running automation can't make or change automations (nor approve its own growth).
+        if (cap.automation) return reply(403, { error: "Automations can't manage automations." });
+        const automations = this.opts.automations?.();
+        if (!automations) return reply(503, { error: "Automations aren't available on this daemon." });
+        return await automations.handleAgent(cap, ctx, verb.slice("automation/".length), body, waitMs);
+      }
       switch (verb) {
         case "api":
           return await this.verbApi(cap, ctx, body, waitMs);
@@ -366,9 +388,20 @@ export class DiscordProxy {
     return { prompter, bot };
   }
 
-  /** The conversation's own channels: those bound to the session. */
+  /**
+   * The conversation's own channels: those bound to the session. An automation
+   * run has none (everything it does is judged against its grant); `here` in
+   * its sends means the channel its event happened in (see hereTarget).
+   */
   private hereChannels(ctx: DiscordProxyContext, cap: Cap): string[] {
+    if (cap.automation) return [];
     return ctx.store.scopesOf(cap.sessionId).map((s) => s.scopeId);
+  }
+
+  /** What `here` names in a verb: the session's channel, or an automation event's. */
+  private hereTarget(ctx: DiscordProxyContext, cap: Cap): string | undefined {
+    if (cap.automation) return cap.automation.eventChannelId ?? cap.automation.channels[0];
+    return this.hereChannels(ctx, cap)[0];
   }
 
   private async channelOrNull(ctx: DiscordProxyContext, id: string) {
@@ -379,6 +412,7 @@ export class DiscordProxy {
   private async classifyFor(cap: Cap, ctx: DiscordProxyContext, method: Method, route: string, bodyObj: Json): Promise<Classified> {
     const here = new Set(this.hereChannels(ctx, cap));
     const probe = classify(method, route, { isHere: () => false, body: bodyObj });
+    if (cap.automation) return probe;
     if (probe.channelId && !here.has(probe.channelId)) {
       const ch = await this.channelOrNull(ctx, probe.channelId);
       if (ch && isDm(ch.type) && ch.recipients?.some((u) => u.id === cap.prompter.discordId)) here.add(ch.id);
@@ -404,14 +438,22 @@ export class DiscordProxy {
 
     // The card is answered by whoever the turn acts for when it's raised; a steer by someone else cancels it.
     const prompter = cap.prompter;
+    if (cap.automation) {
+      const why = await this.automationRefusal(cap.automation, ctx, classified, bodyObj);
+      if (why) return { kind: "error", status: 403, error: why };
+    }
     const first = await this.checkPermissions(cap, ctx, classified, req);
     if ("refused" in first) return { kind: "error", status: 403, error: first.refused };
 
     const state = cap.grants;
     const needsCard =
-      classified.category !== "read-here" && !state.decided.has(classified.category) && !state.pending.has(classified.category);
+      !cap.automation &&
+      classified.category !== "read-here" &&
+      !state.decided.has(classified.category) &&
+      !state.pending.has(classified.category);
     const human = needsCard ? await this.humanise(ctx, classified, bodyObj) : "";
-    const outcome = await ensureGrant({
+    // An automation's categories were approved on its creation card (checked above): no card now.
+    const outcome = cap.automation ? "allowed" : await ensureGrant({
       broker: this.opts.engine.registry.permissions,
       state,
       category: classified.category,
@@ -421,7 +463,10 @@ export class DiscordProxy {
       signal: cardSignal(cap),
       waitMs,
     });
-    if (cap.abort.signal.aborted) return { kind: "error", status: 401, error: "This turn has ended, and its Discord access ended with it." };
+    if (cap.abort.signal.aborted) {
+      const ended = cap.automation ? "This automation run has ended" : "This turn has ended";
+      return { kind: "error", status: 401, error: `${ended}, and its Discord access ended with it.` };
+    }
     if (cap.prompter !== prompter) {
       return {
         kind: "error",
@@ -443,7 +488,7 @@ export class DiscordProxy {
       };
     }
     // Permissions can change while a card waits (a role taken away, a guest's access revoked): check again.
-    const verdict = classified.category === "read-here" ? first : await this.checkPermissions(cap, ctx, classified, req);
+    const verdict = classified.category === "read-here" || cap.automation ? first : await this.checkPermissions(cap, ctx, classified, req);
     if ("refused" in verdict) return { kind: "error", status: 403, error: verdict.refused };
 
     const files: RawFile[] | undefined = req.files?.map((f, i) => ({
@@ -475,6 +520,55 @@ export class DiscordProxy {
     data = await this.visibleOnly(ctx, prompter, classified, data ?? null);
     if (!prompter.isOwner && /\/webhooks(\/|$)/i.test(classified.path)) data = withoutWebhookTokens(data);
     return { kind: "ok", status: 200, data, classified };
+  }
+
+  /**
+   * Why an automation run may not make this call: its creator lost access,
+   * the category wasn't approved, or the target is outside the server (and
+   * channels) approved. Everything else is checkPermissions' job, as for a turn.
+   */
+  private async automationRefusal(a: NonNullable<Cap["automation"]>, ctx: DiscordProxyContext, c: Classified, body: Json): Promise<string | null> {
+    const lost = await a.creatorCheck();
+    if (lost) return `${lost} The automation is paused.`;
+    if (c.category !== "read-here" && !a.categories.includes(c.category)) {
+      return `Automation “${a.name}” wasn't approved to ${CATEGORY_LABELS[c.category]} on Discord. Update it from a turn (tc discord automation update) to ask for more.`;
+    }
+    const outside = `That's outside what automation “${a.name}” was approved for`;
+    let guildId = c.guildId;
+    let channelId = c.channelId;
+    if (c.params.webhook !== undefined) {
+      const hook = await this.webhookScope(ctx, c.params.webhook, c.params.token);
+      if (!hook?.guildId) return `${outside}: teacode can't tell which server webhook ${c.params.webhook} belongs to.`;
+      guildId = hook.guildId;
+      channelId = hook.channelId;
+    }
+    if (c.params.code !== undefined) {
+      const invite = await this.inviteScope(ctx, c.params.code);
+      if (!invite?.guildId) return `${outside}: teacode can't tell which server invite ${c.params.code} is for.`;
+      guildId = invite.guildId;
+      channelId = invite.channelId;
+    }
+    const inChannels = async (id: string): Promise<boolean> => {
+      if (a.channels.length === 0 || a.channels.includes(id)) return true;
+      const ch = await this.channelOrNull(ctx, id);
+      return Boolean(ch && isThread(ch.type) && ch.parent_id && a.channels.includes(ch.parent_id));
+    };
+    if (channelId) {
+      const ch = await this.channelOrNull(ctx, channelId);
+      if (!ch) return `teacode can't see channel ${channelId}.`;
+      if (isDm(ch.type)) return a.dms ? null : `${outside}: it may not send DMs.`;
+      guildId = ch.guild_id ?? guildId;
+      if (guildId === a.guildId && !(await inChannels(channelId))) return `${outside}: <#${channelId}> isn't one of its channels.`;
+    }
+    if (!guildId) {
+      if (c.method === "POST" && c.rule?.route === "/users/@me/channels") return a.dms ? null : `${outside}: it may not send DMs.`;
+      // teacode's own profile, or someone's public one.
+      return c.method === "GET" && c.rule ? null : `${outside}: it works in one server only.`;
+    }
+    if (guildId !== a.guildId) return `${outside}: it works in server ${a.guildId} only.`;
+    const source = referencedChannel({ ...c, ...(channelId ? { channelId } : {}) }, body);
+    if (source && source !== channelId && !(await inChannels(source))) return `${outside}: it can't share from <#${source}>.`;
+    return null;
   }
 
   /**
@@ -773,8 +867,15 @@ export class DiscordProxy {
   private channelArg(ctx: DiscordProxyContext, cap: Cap, raw: unknown): string {
     const s = String(raw ?? "").trim();
     if (!s || s === "here") {
-      const here = this.hereChannels(ctx, cap)[0];
-      if (!here) throw new ProxyError(400, "This session isn't bound to a Discord channel: name one (a channel id, <#id> or link).");
+      const here = this.hereTarget(ctx, cap);
+      if (!here) {
+        throw new ProxyError(
+          400,
+          cap.automation
+            ? "This event happened in no channel: name one (a channel id, <#id> or link)."
+            : "This session isn't bound to a Discord channel: name one (a channel id, <#id> or link).",
+        );
+      }
       return here;
     }
     const mention = /^<#(\d+)>$/.exec(s);
@@ -812,6 +913,7 @@ export class DiscordProxy {
       return reply(200, { ok: true, _untrusted: true, data, text: describeChannel(ch, guild ? `${plainName(guild.name, ch.guild_id!)} (${ch.guild_id})` : ch.guild_id) });
     }
     const hereGuild = async () => {
+      if (cap.automation) return cap.automation.guildId;
       const id = this.hereChannels(ctx, cap)[0];
       const ch = id ? await this.channelOrNull(ctx, id) : null;
       return ch?.guild_id ?? ctx.store.scopesOf(cap.sessionId)[0]?.guildId ?? null;
@@ -852,7 +954,7 @@ export class DiscordProxy {
     if (!markdown) throw new ProxyError(400, "Nothing to send.");
     const notify = body.notify === true;
     const replyTo = body.replyTo ? this.messageArg(ctx, cap, body.replyTo).messageId : undefined;
-    const prepared = await this.renderMessages(markdown, await this.sessionCwd(cap.sessionId));
+    const prepared = await this.renderMessages(markdown, await this.capCwd(cap));
     const ids: string[] = [];
     for (const m of prepared) {
       const first = ids.length === 0;
@@ -892,7 +994,7 @@ export class DiscordProxy {
     if (!existing || existing.author.id !== ctx.botUserId) {
       throw new ProxyError(403, `Only teacode's own messages can be edited; ${target.messageId} isn't one.`);
     }
-    const prepared = await this.renderMessages(markdown, await this.sessionCwd(cap.sessionId));
+    const prepared = await this.renderMessages(markdown, await this.capCwd(cap));
     if (prepared.length !== 1) {
       throw new ProxyError(400, `That's ${prepared.length} messages' worth; an edit has to fit in one. Shorten it, or send a new message.`);
     }
@@ -950,8 +1052,10 @@ export class DiscordProxy {
     return reply(200, { ok: true, text: `Uploaded ${files[0]!.name} to <#${channelId}>: ${(data as APIMessage).id}` });
   }
 
-  private async sessionCwd(sessionId: string): Promise<string | undefined> {
-    return (await this.opts.engine.store.loadMeta(sessionId).catch(() => null))?.cwd ?? undefined;
+  /** Where a send's file paths resolve: the session's folder, or an automation's own. */
+  private async capCwd(cap: Cap): Promise<string | undefined> {
+    if (cap.automation) return cap.automation.cwd;
+    return (await this.opts.engine.store.loadMeta(cap.sessionId).catch(() => null))?.cwd ?? undefined;
   }
 
   /** Teacode markdown as Components V2 messages with their uploads (the same renderer answers use). */

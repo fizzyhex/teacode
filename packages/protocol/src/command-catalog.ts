@@ -17,7 +17,21 @@ export type CommandSurface = "composer" | "discord";
 export type CommandOptionType = "string" | "integer" | "boolean" | "user" | "role" | "mentionable";
 
 /** What an option's autocomplete offers. */
-export type AutocompleteSource = "model" | "effort" | "folder" | "session";
+export type AutocompleteSource =
+  | "model"
+  | "effort"
+  | "folder"
+  | "session"
+  /** Files and folders in the session's folder (as the user may see them). */
+  | "workspace-file"
+  /** Folders in the session's folder. */
+  | "workspace-folder"
+  /** Where `/workspace cd` may go: the owner anywhere, a guest within the session's folder. */
+  | "cwd"
+  /** The session's git branches, latest first. */
+  | "branch"
+  /** Discord automations the user may manage (the owner: all of them). */
+  | "automation";
 
 export interface CommandChoice {
   name: string;
@@ -237,6 +251,13 @@ export const COMMAND_CATALOG: readonly CatalogCommand[] = [
     ],
     subcommands: [
       {
+        name: "automations",
+        description: "Automations: see, pause, resume or remove them",
+        // Anyone who may chat can manage their own; the owner sees all.
+        level: "chat",
+        options: [{ name: "automation", description: "Pick one", type: "string", autocomplete: "automation" }],
+      },
+      {
         name: "approvals",
         description: "How agents' actions are approved",
         level: "owner",
@@ -252,6 +273,40 @@ export const COMMAND_CATALOG: readonly CatalogCommand[] = [
               { name: "manual", value: "manual" },
             ],
           },
+        ],
+      },
+    ],
+  },
+  {
+    name: "workspace",
+    description: "The session's folder: browse it, open files, move, switch branch",
+    level: "chat",
+    surfaces: ["discord"],
+    subcommands: [
+      {
+        name: "browse",
+        description: "Explore the session's folder (only you see it)",
+        level: "chat",
+        options: [{ name: "path", description: "A folder in it", type: "string", autocomplete: "workspace-folder" }],
+      },
+      {
+        name: "open",
+        description: "Open a file from the session's folder (only you see it)",
+        level: "chat",
+        options: [{ name: "path", description: "The file", type: "string", required: true, autocomplete: "workspace-file" }],
+      },
+      {
+        name: "cd",
+        description: "Move the session to another folder",
+        level: "drive",
+        options: [{ name: "folder", description: "The folder", type: "string", required: true, autocomplete: "cwd" }],
+      },
+      {
+        name: "branch",
+        description: "Switch the session's repository to a branch (made if it's new)",
+        level: "drive",
+        options: [
+          { name: "name", description: "The branch", type: "string", required: true, autocomplete: "branch", maxLength: 200 },
         ],
       },
     ],

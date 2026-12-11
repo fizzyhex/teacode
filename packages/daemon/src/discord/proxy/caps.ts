@@ -5,6 +5,7 @@
 // token that only says "this turn has ended".
 
 import { randomBytes } from "node:crypto";
+import type { Category } from "./classify.ts";
 import { newGrantState, type GrantState } from "./grants.ts";
 
 /** Whom a turn acts for on Discord. */
@@ -17,6 +18,27 @@ export interface Prompter {
   isOwner: boolean;
 }
 
+/**
+ * What an automation run's cap may do (discord/automations): the categories and
+ * scope approved on its creation card, instead of per-turn cards. It acts for
+ * its creator, whose permissions and teacode access are re-checked at every call.
+ */
+export interface AutomationGrant {
+  id: string;
+  name: string;
+  guildId: string;
+  /** Empty: any channel of the guild. */
+  channels: readonly string[];
+  dms: boolean;
+  categories: readonly Exclude<Category, "read-here">[];
+  /** The channel the event happened in: what `here` means to send/react/upload. */
+  eventChannelId?: string;
+  /** Rendered sends resolve file paths from here. */
+  cwd: string;
+  /** Why the creator can no longer act for it (the automation is paused), or null. */
+  creatorCheck(): Promise<string | null>;
+}
+
 export interface Cap {
   token: string;
   sessionId: string;
@@ -27,6 +49,8 @@ export interface Cap {
   abort: AbortController;
   /** Aborts when the turn starts acting for someone else: the old prompter's open cards go away. */
   prompterAbort: AbortController;
+  /** Set for an automation run's cap: no cards, only what its creation card approved. */
+  automation?: AutomationGrant;
 }
 
 /** What a cap's cards wait under: the turn, and the prompter they were raised for. */
@@ -36,13 +60,13 @@ export function cardSignal(cap: Cap): AbortSignal {
 
 const REVOKED_KEPT = 512;
 
-export type CapLookup = { cap: Cap } | { ended: true } | null;
+export type CapLookup = { cap: Cap } | { ended: true; automation: boolean } | null;
 
 export class CapRegistry {
   private readonly byToken = new Map<string, Cap>();
   private readonly bySession = new Map<string, Cap>();
-  /** Recently revoked tokens, so a late caller hears why. */
-  private readonly revoked = new Set<string>();
+  /** Recently revoked tokens (true: an automation run's), so a late caller hears why. */
+  private readonly revoked = new Map<string, boolean>();
 
   mint(sessionId: string, turnId: string, prompter: Prompter): Cap {
     this.revokeSession(sessionId);
@@ -69,7 +93,42 @@ export class CapRegistry {
     if (!token) return null;
     const cap = this.byToken.get(token);
     if (cap) return { cap };
-    return this.revoked.has(token) ? { ended: true } : null;
+    const automation = this.revoked.get(token);
+    return automation === undefined ? null : { ended: true, automation };
+  }
+
+  /**
+   * An automation run's cap: tied to no turn (and not the session's current
+   * cap), revoked by `revokeToken` when the run ends.
+   */
+  mintRun(sessionId: string, prompter: Prompter, automation: AutomationGrant): Cap {
+    const cap: Cap = {
+      token: `tca_${randomBytes(24).toString("base64url")}`,
+      sessionId,
+      turnId: `automation:${automation.id}`,
+      prompter,
+      grants: newGrantState(),
+      abort: new AbortController(),
+      prompterAbort: new AbortController(),
+      automation,
+    };
+    this.byToken.set(cap.token, cap);
+    return cap;
+  }
+
+  /** Ends one automation run's cap. */
+  revokeToken(token: string): void {
+    const cap = this.byToken.get(token);
+    if (!cap || !cap.automation) return;
+    this.byToken.delete(token);
+    this.remember(token, true);
+    cap.abort.abort();
+    cap.prompterAbort.abort();
+  }
+
+  private remember(token: string, automation: boolean): void {
+    this.revoked.set(token, automation);
+    if (this.revoked.size > REVOKED_KEPT) this.revoked.delete(this.revoked.keys().next().value!);
   }
 
   /**
@@ -96,13 +155,13 @@ export class CapRegistry {
     if (!cap || (turnId !== undefined && cap.turnId !== turnId)) return;
     this.bySession.delete(sessionId);
     this.byToken.delete(cap.token);
-    this.revoked.add(cap.token);
-    if (this.revoked.size > REVOKED_KEPT) this.revoked.delete(this.revoked.values().next().value!);
+    this.remember(cap.token, false);
     cap.abort.abort();
     cap.prompterAbort.abort();
   }
 
   revokeAll(): void {
     for (const sessionId of [...this.bySession.keys()]) this.revokeSession(sessionId);
+    for (const cap of [...this.byToken.values()]) if (cap.automation) this.revokeToken(cap.token);
   }
 }

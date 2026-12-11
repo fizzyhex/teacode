@@ -69,6 +69,7 @@ import { PushService } from "../push/push-service.ts";
 import { DiscordService, type DiscordServiceOptions } from "../discord/service.ts";
 import { DISCORD_AUTHOR_PREFIX } from "../discord/access.ts";
 import { DiscordProxy } from "../discord/proxy/index.ts";
+import { DiscordAutomations, type DiscordAutomationsOptions } from "../discord/automations/index.ts";
 import { mayRespond } from "../models/native/permissions.ts";
 import { machineAttendance, systemIdleProbe, type ClientPresence, type IdleProbe } from "../push/attendance.ts";
 import { RemoteManager, type ListenerGrant, type ListenerKind } from "../remote/remote-manager.ts";
@@ -181,6 +182,8 @@ export interface RpcServerOptions {
   tips?: { detectors?: TipDetector[]; runner?: TipRunner };
   /** Discord overrides (tests: a fake Discord's API root, shorter waits). Default API: TEACODE_DISCORD_API, else discord.com. */
   discord?: Omit<DiscordServiceOptions, "home" | "deviceId" | "log">;
+  /** Discord automations overrides (tests: a fake clock, shorter timeouts). */
+  discordAutomations?: Pick<DiscordAutomationsOptions, "now" | "timeoutMs" | "cronTimer">;
 }
 
 /** WebSocket close codes the access layer uses. */
@@ -261,6 +264,8 @@ export class DaemonRpcServer implements UiCommandRouter {
   /** Agents' Discord access (`tc discord`, `/api/discord/*`): turn caps, permission mirroring, per-turn cards. */
   readonly discordProxy: DiscordProxy;
   private detachDiscordProxy: (() => void) | null = null;
+  /** Discord automations: scripts on gateway events or cron, under the grant their card approved. */
+  readonly discordAutomations: DiscordAutomations;
   private readonly home: string;
   private readonly fileSearch = new FileSearchIndex();
   /** This daemon's stable device id and name (`<home>/device.json`). */
@@ -326,9 +331,21 @@ export class DaemonRpcServer implements UiCommandRouter {
     this.discordProxy = new DiscordProxy({
       engine,
       context: () => this.discord.proxyContext,
+      automations: () => this.discordAutomations,
       denyRoots: [home],
       log: (msg) => console.warn(msg),
     });
+    this.discordAutomations = new DiscordAutomations({
+      home,
+      engine,
+      proxy: this.discordProxy,
+      daemonHttp: () => (this.bound ? `http://${HostPolicy.callbackHost(this.bound.hostname)}:${this.bound.port}` : undefined),
+      refreshIntents: () => this.discord.refreshIntents(),
+      commandDeferMs: opts.discord?.commandDeferMs,
+      ...opts.discordAutomations,
+      log: (msg) => console.warn(msg),
+    });
+    this.discord.setAutomations(this.discordAutomations);
     this.access = new AccessStore(home, now);
     this.pairing = new PairingManager(now);
     this.handoff = new HandoffManager(now);
@@ -1935,6 +1952,17 @@ export class DaemonRpcServer implements UiCommandRouter {
         this.broadcastEvent({ type: "settings.updated", settings: settingsInfo(readSettings(this.home)) });
         return status;
       }
+      case "discord.automations.list":
+        return { enabled: this.discordAutomations.enabled, automations: this.discordAutomations.list().map((a) => this.discordAutomations.info(a)) };
+      case "discord.automations.pause":
+      case "discord.automations.resume": {
+        const a = this.discordAutomations.setPaused(params.id as string, method === "discord.automations.pause");
+        return this.discordAutomations.info(a);
+      }
+      case "discord.automations.remove":
+        return { removed: await this.discordAutomations.remove(params.id as string) };
+      case "discord.automations.setEnabled":
+        return { enabled: this.discordAutomations.setEnabled(params.enabled as boolean) };
 
       // --- Daemon settings -----------------------------------------------------
       case "settings.get":
@@ -2107,6 +2135,7 @@ export class DaemonRpcServer implements UiCommandRouter {
     this.detachDiscordProxy = null;
     await this.detachDiscord?.().catch(() => {});
     this.detachDiscord = null;
+    this.discordAutomations.close();
     this.unsubscribeEngine?.();
     this.unsubscribeEngine = null;
     this.engine.setUiCommandRouter(null);

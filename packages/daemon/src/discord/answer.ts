@@ -15,9 +15,12 @@ import {
   renderNote,
   renderTurnFooter,
   type RenderedMessage,
+  type RenderOptions,
+  type RenderResult,
 } from "./render/markdown-v2.ts";
 import { fence } from "./render/split.ts";
 import { svgToWebp } from "./raster.ts";
+import { mermaidToWebp } from "./mermaid.ts";
 import type { DiscordRest, UploadFile } from "./rest.ts";
 import { looksLikeMedia } from "../server/web.ts";
 import { resolveCwd } from "../storage/paths.ts";
@@ -107,7 +110,8 @@ function isInside(path: string, root: string): boolean {
 export function renderAnswer(
   markdown: string,
   opts: { cwd?: string; denyRoots: string[]; emoji?: (key: string) => string | undefined },
-): ReturnType<typeof renderMarkdown> & { files: Map<string, string> } {
+  renderOpts: RenderOptions = {},
+): RenderResult & { files: Map<string, string> } {
   const named = new Set<string>();
   renderMarkdown(markdown, {
     localImage: (p) => {
@@ -133,16 +137,31 @@ export function renderAnswer(
       const a = approved.get(p);
       return a ? { name: a.name } : undefined;
     },
-  });
+  }, renderOpts);
   return { ...result, files: new Map([...approved.values()].map((a) => [a.name, a.abs])) };
 }
 
-/** Files a rendered message uploads; a raster job that can't be done shows its source instead. */
+/** A rendered message ready to send: its components and the files they name. */
+export interface PreparedMessage {
+  components: APIMessageTopLevelComponent[];
+  files: UploadFile[];
+}
+
+const rasterError = (kind: string, log: (msg: string) => void) => (err: unknown) => {
+  log(`discord: ${kind} raster failed: ${err instanceof Error ? err.message : String(err)}`);
+  return null;
+};
+
+/**
+ * Files a rendered message uploads: its approved local pictures, and its SVGs
+ * and mermaid diagrams rasterized to WebP (a gallery item, which Discord's
+ * viewer offers to download). A job that can't be done shows its source instead.
+ */
 async function filesFor(
   m: RenderedMessage,
   localFiles: Map<string, string>,
   log: (msg: string) => void,
-): Promise<{ components: APIMessageTopLevelComponent[]; files: UploadFile[] }> {
+): Promise<PreparedMessage> {
   let components = m.components;
   const files: UploadFile[] = [];
   for (const a of m.attachments) {
@@ -152,18 +171,27 @@ async function filesFor(
     else components = withoutAttachment(components, a.name, "");
   }
   for (const job of m.rasterJobs) {
-    let data: Uint8Array | null = null;
-    if (job.kind === "svg") {
-      data = await svgToWebp(job.source).catch((err: unknown) => {
-        log(`discord: svg raster failed: ${err instanceof Error ? err.message : String(err)}`);
-        return null;
-      });
-    }
-    // Mermaid: no headless renderer yet (P6); its source shows as code.
+    const data =
+      job.kind === "svg"
+        ? await svgToWebp(job.source).catch(rasterError("svg", log))
+        : await mermaidToWebp(job.source).catch(rasterError("mermaid", log));
     if (data) files.push({ name: job.name, data, contentType: "image/webp" });
     else components = withoutAttachment(components, job.name, job.kind === "svg" ? job.fallback : fence("mermaid", job.source));
   }
   return { components, files };
+}
+
+/**
+ * Every message of a render (renderAnswer's) with its uploads: what answers,
+ * /paste and View Response all send. The overflow's response.md is the caller's.
+ */
+export async function prepareRendered(
+  rendered: RenderResult & { files: Map<string, string> },
+  log: (msg: string) => void,
+): Promise<PreparedMessage[]> {
+  const out: PreparedMessage[] = [];
+  for (const m of rendered.messages) out.push(await filesFor(m, rendered.files, log));
+  return out;
 }
 
 /** Drop `attachment://<name>` from galleries and thumbnails; a gallery left empty becomes `fallback` text. */
@@ -222,8 +250,7 @@ export async function postAnswer(opts: {
 }): Promise<string[]> {
   const { rest, target, turn } = opts;
   const rendered = renderAnswer(opts.markdown, { cwd: opts.cwd, denyRoots: opts.denyRoots, emoji: opts.emoji });
-  const prepared = [];
-  for (const m of rendered.messages) prepared.push(await filesFor(m, rendered.files, opts.log));
+  const prepared = await prepareRendered(rendered, opts.log);
   const last = prepared[prepared.length - 1];
   if (rendered.overflow && last) {
     last.files.push({ name: "response.md", data: new TextEncoder().encode(rendered.overflow.markdown), contentType: "text/markdown" });

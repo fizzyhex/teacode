@@ -566,7 +566,19 @@ Scripts: POST JSON to $TEACODE_DAEMON_HTTP/api/discord/api with Authorization: B
   const r = await fetch(process.env.TEACODE_DAEMON_HTTP + "/api/discord/api", { method: "POST",
     headers: { authorization: "Bearer " + process.env.TEACODE_DISCORD_CAP, "content-type": "application/json" },
     body: JSON.stringify({ method: "GET", route: "/channels/123/messages", query: { limit: 5 } }) });
-  const { data, error } = await r.json();`;
+  const { data, error } = await r.json();
+Automations: scripts that keep running after this turn, on a Discord event or a schedule.
+  automation add <script.ts> (--on <event> [--channel <id>]... [--match <regex>] | --cron "<m h dom mon dow>")
+      [--name <name>] [--guild <server id>] [--in <channel>]... [--may read,change,delete] [--dms]
+      Events: member-join, member-leave, message, message-edit, message-delete, reaction-add, reaction-remove,
+      thread-create (never fired by bots or webhooks). --channel and --match filter the event; --in limits where its
+      calls may go (default: the --channel ones, else the whole server); --may defaults to change. The person who
+      prompted this turn approves it on one card; it then acts for them with only that, and no more cards.
+  automation update <id> <script>   New script (asks again).   automation list | pause | resume | rm | logs <id>
+  The script is one self-contained file run by Bun for each event (60 s at most). The event arrives as JSON on stdin
+  ({ event, guildId, channelId, userId, data }); call the API as above with $TEACODE_DISCORD_CAP. A call outside
+  what was approved fails with 403. 5 failures in a row pause it. Missed schedules are skipped, not replayed.
+  e.g. const ev = await Bun.stdin.json(); // then PUT /guilds/<g>/members/<ev.userId>/roles/<role>`;
 
 export const SKILL_HELP = `Usage: tc skill <name|list>
 Load or list agent skills:

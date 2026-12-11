@@ -165,6 +165,12 @@ export const METHOD_RULES = {
   "discord.configure": owner,
   "discord.status": owner,
   "discord.disable": owner,
+  // Automations run scripts on this machine: the owner's (in Discord, creators manage their own).
+  "discord.automations.list": owner,
+  "discord.automations.pause": owner,
+  "discord.automations.resume": owner,
+  "discord.automations.remove": owner,
+  "discord.automations.setEnabled": owner,
 
   // Tips run commands on this machine when accepted: the owner's alone.
   "tips.list": owner,

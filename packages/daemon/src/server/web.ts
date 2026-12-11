@@ -62,7 +62,7 @@ export function isWebSocketUpgrade(req: Request): boolean {
   return (req.headers.get("upgrade") ?? "").toLowerCase() === "websocket";
 }
 
-function isInside(child: string, parent: string): boolean {
+export function isInside(child: string, parent: string): boolean {
   const c = process.platform === "win32" ? resolve(child).toLowerCase() : resolve(child);
   const p = process.platform === "win32" ? resolve(parent).toLowerCase() : resolve(parent);
   return c === p || c.startsWith(p.endsWith(sep) ? p : p + sep);
@@ -428,7 +428,7 @@ const DEVICE_NAME = /^(?:con|prn|aux|nul|com[0-9\u00b9\u00b2\u00b3]|lpt[0-9\u00b
  * like a short 8.3 name (`ENV~1`, `CREDEN~1.JSO`) is refused too: its long
  * name may be a secret.
  */
-function guestDeniedName(path: string, canonical = false): boolean {
+export function guestDeniedName(path: string, canonical = false): boolean {
   const segs = path.replace(/^[A-Za-z]:/, "").split(/[\\/]/).filter(Boolean);
   for (let i = 0; i < segs.length; i++) {
     const raw = segs[i]!;
@@ -445,7 +445,7 @@ function guestDeniedName(path: string, canonical = false): boolean {
  * A path as the filesystem knows it: links followed, and on Windows the long
  * name of every part (`ENV~1` is `.env`) with its real casing.
  */
-function canonicalPath(path: string): string {
+export function canonicalPath(path: string): string {
   return realpathSync.native(path);
 }
 
@@ -494,7 +494,7 @@ export function transcriptFilePaths(t: SessionFileTranscript, opts: { forGuest?:
   return [...out];
 }
 
-function samePath(a: string, b: string): boolean {
+export function samePath(a: string, b: string): boolean {
   return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
@@ -643,7 +643,7 @@ function streamFile(fd: number, size: number): ReadableStream<Uint8Array> {
  * or filesystem root, the home folder or anything above it) counts as none,
  * so a guest of such a session gets media only.
  */
-function sessionWorkspace(cwd: string | undefined): { lexical: string; real: string } | null {
+export function sessionWorkspace(cwd: string | undefined): { lexical: string; real: string } | null {
   if (!cwd?.trim()) return null;
   const lexical = resolve(resolveCwd(cwd));
   try {
@@ -812,7 +812,7 @@ export async function serveSessionFile(
 }
 
 /** A folder as written and, when it exists, as the filesystem knows it. */
-function withCanonical(path: string): string[] {
+export function withCanonical(path: string): string[] {
   try {
     const real = canonicalPath(path);
     return real === path ? [path] : [path, real];

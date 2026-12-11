@@ -2046,6 +2046,16 @@ export const RpcMethods = {
   "discord.status": z.object({}),
   /** Stop the bot and turn it off (the token is kept). Result: DiscordStatus. */
   "discord.disable": z.object({}),
+  /** Discord automations (made by agents with `tc discord automation add`). Result: { enabled, automations: AutomationInfo[] }. */
+  "discord.automations.list": z.object({}),
+  /** Result: the automation's AutomationInfo. */
+  "discord.automations.pause": z.object({ id: z.string().min(1).max(64) }),
+  /** Result: the automation's AutomationInfo (it runs again; a refused intent is asked for again). */
+  "discord.automations.resume": z.object({ id: z.string().min(1).max(64) }),
+  /** Remove it with its script and logs. Result: { removed: boolean }. */
+  "discord.automations.remove": z.object({ id: z.string().min(1).max(64) }),
+  /** The kill switch (`settings.discord.automationsEnabled`); off stops runs in flight. Result: { enabled }. */
+  "discord.automations.setEnabled": z.object({ enabled: z.boolean() }),
 
   // --- Tips (owner only): decisions left for the user (see tips.ts) ---
   /** Open tips, and any being run or just run. Result: TipInfo[]. */

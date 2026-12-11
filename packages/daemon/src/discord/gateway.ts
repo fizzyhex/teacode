@@ -12,6 +12,8 @@ export const GATEWAY_INTENTS =
   GatewayIntentBits.MessageContent;
 
 export interface Gateway {
+  /** What it identified with. */
+  readonly intents: number;
   connect(): Promise<void>;
   /** Close the socket for good (no reconnect); resolves once it is closed. */
   destroy(): Promise<void>;
@@ -22,10 +24,15 @@ export function createGateway(opts: {
   rest: REST;
   onDispatch: (payload: GatewayDispatchPayload) => void;
   onError?: (err: Error) => void;
+  /** Default GATEWAY_INTENTS; automations add theirs (discord/automations). */
+  intents?: number;
+  /** Discord closed the socket (4014: a privileged intent isn't switched on for the app). */
+  onClosed?: (code: number) => void;
 }): Gateway {
+  const intents = opts.intents ?? GATEWAY_INTENTS;
   const ws = new WebSocketManager({
     token: opts.token,
-    intents: GATEWAY_INTENTS,
+    intents,
     rest: opts.rest,
     version: "10",
     shardCount: 1,
@@ -34,8 +41,12 @@ export function createGateway(opts: {
   ws.on(WebSocketShardEvents.Dispatch, (payload) => opts.onDispatch(payload));
   ws.on(WebSocketShardEvents.Error, (err) => opts.onError?.(err));
   let destroyed = false;
+  ws.on(WebSocketShardEvents.Closed, (code) => {
+    if (!destroyed) opts.onClosed?.(code);
+  });
   let connecting: Promise<unknown> | null = null;
   return {
+    intents,
     connect() {
       const p = ws.connect();
       connecting = p.catch(() => {});

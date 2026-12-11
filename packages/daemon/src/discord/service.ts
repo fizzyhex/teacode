@@ -22,7 +22,7 @@ import { readSettings, writeSettings, type DiscordSettings } from "../storage/se
 import { DiscordAccess, type Speaker } from "./access.ts";
 import { parseDetailsCustomId, postAnswer, postErrorNote, type AnswerTarget } from "./answer.ts";
 import { renderToolDetails, turnTools } from "./details.ts";
-import { createGateway, type Gateway } from "./gateway.ts";
+import { createGateway, GATEWAY_INTENTS, type Gateway } from "./gateway.ts";
 import { describe, Presence, type Trigger } from "./presence.ts";
 import { IS_COMPONENTS_V2, renderNote } from "./render/markdown-v2.ts";
 import { createRest, discordApiBase, DiscordRest } from "./rest.ts";
@@ -33,6 +33,7 @@ import { buildAllEmoji, type BuiltEmoji } from "./emoji/build.ts";
 import { syncEmojis, type EmojiSet } from "./emoji/sync.ts";
 import { EMPTY_EMOJI, emojiLookup, glyph, reaction } from "./glyphs.ts";
 import { StatusCards } from "./status.ts";
+import { Mirror } from "./mirror.ts";
 import { postChunks, shortReplyLines } from "./chunks.ts";
 import { planAnswer } from "./commands/answer-target.ts";
 import { DiscordCommands } from "./commands/dispatch.ts";
@@ -90,6 +91,19 @@ export interface DiscordProxyContext {
   ownerIds: readonly string[];
 }
 
+/** Automations (discord/automations) ride on the running bot: its events, intents and interactions. */
+export interface DiscordAutomationsHook {
+  /** Gateway intents beyond the bot's own. */
+  intents(): number;
+  started(host: DiscordProxyContext & { applicationId: string; emoji(): EmojiSet }): void;
+  stopped(): void;
+  onDispatch(payload: { t: string; d: unknown }): void;
+  /** The gateway closed; true: reconnect (with the intents asked for again). */
+  gatewayClosed(code: number, requestedIntents: number): boolean;
+  handlesInteraction(i: APIInteraction): boolean;
+  handleInteraction(i: APIInteraction): Promise<void>;
+}
+
 /** One main-conversation turn as it runs: what it wrote and ran. */
 interface TurnTrack {
   turnId: string;
@@ -120,6 +134,8 @@ interface Running {
   emoji: EmojiSet;
   /** Approval, ask and background-task cards (status.ts). */
   status: StatusCards;
+  /** Messages from teacode's other clients, mirrored into the bound channel (mirror.ts). */
+  mirror: Mirror;
 }
 
 const sectionSeq = (id: string): number | null => {
@@ -137,6 +153,7 @@ export class DiscordService {
   private readonly latestTurn = new Map<string, string>();
   private readonly pending = new Set<Promise<unknown>>();
   private readonly log: (msg: string) => void;
+  private automations: DiscordAutomationsHook | null = null;
 
   constructor(private readonly opts: DiscordServiceOptions) {
     this.log = opts.log ?? (() => {});
@@ -168,6 +185,42 @@ export class DiscordService {
     return this.running !== null;
   }
 
+  /** Attach the automations (before `attach`, or followed by a restart). */
+  setAutomations(hook: DiscordAutomationsHook | null): void {
+    this.automations = hook;
+  }
+
+  /** The automations' intents changed: reconnect the gateway if the bot's differ. */
+  refreshIntents(): void {
+    void this.queue(async () => {
+      const r = this.running;
+      if (!r) return;
+      const wanted = GATEWAY_INTENTS | (this.automations?.intents() ?? 0);
+      if (r.gateway.intents === wanted) return;
+      const old = r.gateway;
+      r.gateway = this.gatewayFor(() => r, r.settings.token, r.rest.rest, wanted);
+      await old.destroy().catch((err: unknown) => this.log(`discord: gateway close failed: ${describe(err)}`));
+      if (this.running !== r) return void (await r.gateway.destroy());
+      r.gateway.connect().catch((err: unknown) => this.log(`discord: gateway connect failed: ${describe(err)}`));
+    });
+  }
+
+  private gatewayFor(running: () => Running, token: string, rest: DiscordRest["rest"], intents: number): Gateway {
+    const gateway: Gateway = createGateway({
+      token,
+      rest,
+      intents,
+      onDispatch: (p) => this.onDispatch(running(), p),
+      onError: (err) => this.log(`discord: gateway error: ${err.message}`),
+      onClosed: (code) => {
+        const r = running();
+        if (this.running !== r || r.gateway !== gateway) return;
+        if (this.automations?.gatewayClosed(code, gateway.intents)) this.refreshIntents();
+      },
+    });
+    return gateway;
+  }
+
   /** The open discord.db while running (tests; P3's commands go through here too). */
   get store(): DiscordStore | null {
     return this.running?.store ?? null;
@@ -184,6 +237,7 @@ export class DiscordService {
 
   async configure(token: string): Promise<DiscordConfigureResult> {
     const checked = await checkToken(this.api, token.trim());
+    const kept = readSettings(this.opts.home).discord?.automationsEnabled === false ? { automationsEnabled: false } : {};
     writeSettings(this.opts.home, {
       discord: {
         token: token.trim(),
@@ -193,6 +247,7 @@ export class DiscordService {
         ownerIds: checked.ownerIds,
         hostDeviceId: this.opts.deviceId,
         enabled: true,
+        ...kept,
       },
     });
     await this.restart();
@@ -281,24 +336,29 @@ export class DiscordService {
         log: this.log,
         throttleMs: this.opts.statusThrottleMs,
       }),
+      mirror: new Mirror({
+        rest,
+        store,
+        ownerIds: () => settings.ownerIds,
+        denyRoots: () => this.deps?.denyRoots ?? [this.opts.home],
+        emoji: () => running.emoji,
+        startTrigger: (sessionId, trigger) => running.presence.start(sessionId, trigger),
+        log: this.log,
+      }),
       botUserId: settings.botUserId,
       roles: new Map(),
       channels: new Map(),
       seen: new Set(),
       creating: new Map(),
       commands: new DiscordCommands(this.commandHost(() => running), { deferMs: this.opts.commandDeferMs, now: this.opts.now }),
-      gateway: createGateway({
-        token: settings.token,
-        rest: restClient,
-        onDispatch: (p) => this.onDispatch(running, p),
-        onError: (err) => this.log(`discord: gateway error: ${err.message}`),
-      }),
+      gateway: this.gatewayFor(() => running, settings.token, restClient, GATEWAY_INTENTS | (this.automations?.intents() ?? 0)),
     };
     this.running = running;
     void this.track(running.commands.register()).catch((err: unknown) =>
       this.log(`discord: registering commands failed: ${describe(err)}`),
     );
     running.gateway.connect().catch((err: unknown) => this.log(`discord: gateway connect failed: ${describe(err)}`));
+    this.automations?.started({ ...this.proxyContext!, applicationId: settings.applicationId, emoji: () => running.emoji });
     // Cards whose request or ask is gone (the daemon restarted) come down.
     void this.track(running.status.cleanup()).catch((err: unknown) => this.log(`discord: card cleanup failed: ${describe(err)}`));
     // The emoji sync doesn't hold anything up: until it's done, unicode stands in.
@@ -323,6 +383,7 @@ export class DiscordService {
     const r = this.running;
     if (!r) return;
     this.running = null;
+    this.automations?.stopped();
     r.presence.stopAll();
     r.status.stop();
     await r.gateway.destroy().catch((err: unknown) => this.log(`discord: gateway close failed: ${describe(err)}`));
@@ -344,6 +405,7 @@ export class DiscordService {
 
   private onDispatch(r: Running, p: GatewayDispatchPayload): void {
     if (this.running !== r) return;
+    this.automations?.onDispatch(p);
     switch (p.t) {
       case GatewayDispatchEvents.Ready:
         r.botUserId = p.d.user.id;
@@ -547,6 +609,9 @@ export class DiscordService {
       get applicationId() {
         return running().settings.applicationId;
       },
+      get denyRoots() {
+        return self.deps?.denyRoots ?? [self.opts.home];
+      },
       emoji: () => running().emoji,
       names: {
         role: (id) => running().roles.get(id),
@@ -563,6 +628,7 @@ export class DiscordService {
   // --- interactions -----------------------------------------------------------
 
   private async onInteraction(r: Running, i: APIInteraction): Promise<void> {
+    if (this.automations?.handlesInteraction(i)) return this.automations.handleInteraction(i);
     if (r.commands.handles(i)) return r.commands.handle(i);
     if (r.status.handles(i)) return r.status.handle(i);
     if (i.type !== InteractionType.MessageComponent) return;
@@ -593,6 +659,8 @@ export class DiscordService {
     const r = this.running;
     if (!r) return;
     r.status.onEvent(e);
+    const mirrored = r.mirror.onEvent(e);
+    if (mirrored) void this.track(mirrored);
     switch (e.type) {
       case "thinking.delta":
         if (!e.subagentId) r.presence.activity(e.sessionId, "thinking");
@@ -633,8 +701,10 @@ export class DiscordService {
         const t = this.turns.get(e.sessionId);
         if (t?.turnId === e.turnId) this.turns.delete(e.sessionId);
         const failed = Boolean(e.error) && !e.stopped;
-        const triggers = r.presence.finish(e.sessionId, failed);
-        void this.track(this.finishTurn(r, e, t, triggers)).catch((err: unknown) =>
+        const answer = (): Promise<void> => this.finishTurn(r, e, t, r.presence.finish(e.sessionId, failed));
+        // A message mirrored from another client is this turn's trigger: the answer waits until it's posted.
+        const mirroring = r.mirror.settled(e.sessionId);
+        void this.track(mirroring ? mirroring.then(answer) : answer()).catch((err: unknown) =>
           this.log(`discord: answer failed: ${describe(err)}`),
         );
         return;

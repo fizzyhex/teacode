@@ -8,8 +8,11 @@ import type { AccessLevel, Mention } from "@teacode/protocol";
 import type { EmojiStore } from "./emoji/sync.ts";
 
 export type ScopeKind = "channel" | "thread" | "dm";
-/** `paste`: a `/paste` copy, never routed to the session it came from. */
-export type MessageRole = "trigger" | "answer" | "status" | "paste";
+/**
+ * `paste`: a `/paste` copy, never routed to the session it came from.
+ * `mirror`: a message sent from another client, posted here through our webhook (replies route like a trigger's).
+ */
+export type MessageRole = "trigger" | "answer" | "status" | "paste" | "mirror";
 
 export interface ScopeRow {
   scopeId: string;
@@ -63,6 +66,13 @@ export interface PasteRow {
   sessionId: string;
   sectionIds: string[];
   userId: string;
+}
+
+/** The application-owned webhook mirroring uses in a channel (threads post through their parent's). */
+export interface WebhookRow {
+  channelId: string;
+  webhookId: string;
+  token: string;
 }
 
 /** A user grant with this guild id applies in every server and in DMs. */
@@ -143,6 +153,13 @@ const MIGRATIONS: string[] = [
      section_ids TEXT NOT NULL,
      user_id     TEXT NOT NULL,
      created_at  INTEGER NOT NULL
+   );`,
+  // P6b: the webhook each channel's mirrored messages go out through.
+  `CREATE TABLE webhooks (
+     channel_id TEXT PRIMARY KEY,
+     webhook_id TEXT NOT NULL,
+     token      TEXT NOT NULL,
+     created_at TEXT NOT NULL
    );`,
 ];
 
@@ -436,6 +453,30 @@ export class DiscordStore {
       .query("SELECT paste_id, session_id, section_ids, user_id FROM pastes WHERE paste_id = ?")
       .get(pasteId) as { paste_id: string; session_id: string; section_ids: string; user_id: string } | null;
     return row ? { pasteId: row.paste_id, sessionId: row.session_id, sectionIds: parseIds(row.section_ids), userId: row.user_id } : null;
+  }
+
+  // --- mirroring webhooks ------------------------------------------------------------
+
+  webhook(channelId: string): WebhookRow | null {
+    const row = this.db.query("SELECT channel_id, webhook_id, token FROM webhooks WHERE channel_id = ?").get(channelId) as {
+      channel_id: string;
+      webhook_id: string;
+      token: string;
+    } | null;
+    return row ? { channelId: row.channel_id, webhookId: row.webhook_id, token: row.token } : null;
+  }
+
+  setWebhook(row: WebhookRow): void {
+    this.db
+      .query(
+        `INSERT INTO webhooks (channel_id, webhook_id, token, created_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(channel_id) DO UPDATE SET webhook_id = excluded.webhook_id, token = excluded.token`,
+      )
+      .run(row.channelId, row.webhookId, row.token, new Date().toISOString());
+  }
+
+  dropWebhook(channelId: string): void {
+    this.db.query("DELETE FROM webhooks WHERE channel_id = ?").run(channelId);
   }
 
   // --- application emoji ------------------------------------------------------------

@@ -1546,6 +1546,76 @@ async function fileForDiscord(path: string): Promise<{ name: string; base64: str
   return { name: basename(path), base64: Buffer.from(data).toString("base64") };
 }
 
+/**
+ * `tc discord automation <add|update|list|pause|resume|rm|logs>`: persistent
+ * scripts on gateway events or cron (discord/automations). Adding or updating
+ * one raises a card for the person who prompted the turn.
+ */
+async function cmdDiscordAutomation(args: string[]): Promise<void> {
+  const sub = args[0];
+  const usage = "Usage: tc discord automation add|update|list|pause|resume|rm|logs (see tc discord --help)";
+  const positional: string[] = [];
+  const flags: Record<string, string[]> = {};
+  const valued = new Set(["on", "channel", "match", "cron", "name", "guild", "in", "may"]);
+  for (let i = 1; i < args.length; i++) {
+    const a = args[i]!;
+    const m = /^--([a-z]+)(?:=(.*))?$/s.exec(a);
+    if (!m) {
+      positional.push(a);
+      continue;
+    }
+    const key = m[1]!;
+    if (key === "dms") {
+      flags.dms = ["true"];
+      continue;
+    }
+    if (!valued.has(key)) throw new Error(`Unknown flag ${a}.
+${usage}`);
+    const value = m[2] ?? args[++i];
+    if (value === undefined) throw new Error(`${a} needs a value.`);
+    (flags[key] ??= []).push(value);
+  }
+  const one = (k: string) => flags[k]?.[flags[k]!.length - 1];
+  const scriptOf = async (path: string | undefined) => {
+    if (!path) throw new Error(usage);
+    const source = await Bun.file(path).text().catch(() => {
+      throw new Error(`Can't read ${path}.`);
+    });
+    return { name: basename(path), source };
+  };
+  let res: Record<string, unknown>;
+  switch (sub) {
+    case "add":
+      res = await discordCall("automation/add", {
+        script: await scriptOf(positional[0]),
+        trigger: { event: one("on"), cron: one("cron"), channels: flags.channel ?? [], match: one("match") },
+        ...(one("name") ? { name: one("name") } : {}),
+        ...(one("guild") ? { guild: one("guild") } : {}),
+        in: flags.in ?? [],
+        ...(flags.may ? { may: flags.may } : {}),
+        dms: Boolean(flags.dms),
+      });
+      break;
+    case "update":
+      if (!positional[0]) throw new Error("Usage: tc discord automation update <id> <script>");
+      res = await discordCall("automation/update", { id: positional[0], script: await scriptOf(positional[1]) });
+      break;
+    case "list":
+      res = await discordCall("automation/list", {});
+      break;
+    case "pause":
+    case "resume":
+    case "rm":
+    case "logs":
+      if (!positional[0]) throw new Error(`Usage: tc discord automation ${sub} <id>`);
+      res = await discordCall(`automation/${sub}`, { id: positional[0] });
+      break;
+    default:
+      throw new Error(usage);
+  }
+  console.log(String(res.text ?? "OK"));
+}
+
 /** `tc discord <verb>`: see DISCORD_HELP. Not in `tc --help`; the Discord tip names it. */
 async function cmdDiscord(args: string[]): Promise<void> {
   const verb = args[0];
@@ -1553,6 +1623,7 @@ async function cmdDiscord(args: string[]): Promise<void> {
     console.log(DISCORD_HELP);
     return;
   }
+  if (verb === "automation" || verb === "automations") return cmdDiscordAutomation(args.slice(1));
   const positional: string[] = [];
   const flags: Record<string, string[]> = {};
   const valued = new Set(["json", "query", "file", "reason", "reply", "caption"]);
@@ -1635,7 +1706,6 @@ async function cmdDiscord(args: string[]): Promise<void> {
       res = await discordCall("upload", { channel, file: await fileForDiscord(path), notify, ...(one("caption") ? { caption: one("caption") } : {}) });
       break;
     }
-    // Automations (gateway events and cron) arrive in a later release: `tc discord automation add|list|rm`.
     default:
       console.error(`Unknown tc discord verb: ${verb}\n`);
       console.error(DISCORD_HELP);

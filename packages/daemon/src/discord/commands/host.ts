@@ -31,6 +31,8 @@ export interface CommandHost {
   readonly access: DiscordAccess;
   readonly applicationId: string;
   readonly names: MentionNames;
+  /** Never read or uploaded from (the daemon's home: tokens, settings). */
+  readonly denyRoots: readonly string[];
   /** The application emoji synced so far (empty until the sync is done). */
   emoji(): EmojiSet;
   /** The scope's shared session, made on first use. */

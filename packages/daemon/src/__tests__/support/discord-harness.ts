@@ -114,7 +114,10 @@ export interface Harness {
   deleted: string[];
   /** Follow-ups by interaction token. */
   followups: Map<string, Record<string, any>[]>;
-  configured(discord?: RpcServerOptions["discord"]): Promise<TestClient>;
+  /** The daemon's HTTP root (agent API), once configured. */
+  http: string;
+  /** `extra`: more server options (e.g. discordAutomations). */
+  configured(discord?: RpcServerOptions["discord"], extra?: Partial<RpcServerOptions>): Promise<TestClient>;
   message(over?: Record<string, unknown>): Record<string, any>;
   /** Dispatch an interaction; returns its id. `over`: user, channel, dm, roles, guild, absent (user install, bot not in the server). */
   interaction(type: number, data: Record<string, unknown>, over?: Record<string, any>): string;
@@ -205,7 +208,8 @@ export async function discordHarness(): Promise<Harness> {
     edits,
     deleted,
     followups,
-    async configured(discord = {}) {
+    http: "",
+    async configured(discord = {}, extra = {}) {
       h.server = new DaemonRpcServer(engine, {
         home,
         port: 0,
@@ -216,8 +220,10 @@ export async function discordHarness(): Promise<Harness> {
         idleProbe: null,
         pushSettleMs: 0,
         discord: { api: fake.api, settleMs: 20, typingRenewMs: 80, emojiBuild: async () => [], chunkDelayMs: () => 5, ...discord },
+        ...extra,
       });
       const url = h.server.start().url;
+      h.http = url.replace(/^ws/, "http");
       const { token } = h.server.access.addDevice("Desk", "desktop");
       const c = await TestClient.connect(url, token);
       clients.push(c);

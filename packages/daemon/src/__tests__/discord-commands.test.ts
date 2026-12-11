@@ -288,7 +288,7 @@ describe("registration", () => {
     const c = await configured();
     const put = await until(() => fake.callsTo("PUT", "/applications/555/commands")[0], "commands registered");
     const body = put.body as Record<string, any>[];
-    expect(body.map((x) => x.name)).toEqual(["prompt", "thread", "personal", "fork", "session", "teacode", "paste", "Reply", "Share"]);
+    expect(body.map((x) => x.name)).toEqual(["prompt", "thread", "personal", "fork", "session", "teacode", "workspace", "paste", "Reply", "Share"]);
     for (const cmd of body) {
       expect(cmd.integration_types).toEqual([0, 1]);
       // /paste answers through its own response: group DMs too.

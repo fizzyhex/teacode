@@ -25,7 +25,11 @@ export interface AutocompleteContext {
   sessionId: string | null;
   /** The other options typed so far (effort follows the chosen model). */
   values: Map<string, string | number | boolean>;
+  /** `/workspace`'s paths and branches, by its own rules (commands/workspace.ts). */
+  workspace?: (source: WorkspaceSource, query: string) => Promise<string[]>;
 }
+
+type WorkspaceSource = "workspace-file" | "workspace-folder" | "cwd" | "branch";
 
 export async function autocomplete(
   source: AutocompleteSource,
@@ -41,7 +45,26 @@ export async function autocomplete(
       return ctx.isOwner ? folderChoices(ctx.engine, query) : [];
     case "session":
       return ctx.isOwner ? sessionChoices(ctx.engine, query) : [];
+    case "cwd":
+      // The owner may move a session anywhere: a typed path lists folders as /prompt's folder does.
+      if (ctx.isOwner && /^(~|\/|\\|[A-Za-z]:)/.test(query.trim())) return folderChoices(ctx.engine, query);
+      return pathChoices(ctx, "workspace-folder", query);
+    case "workspace-file":
+    case "workspace-folder":
+    case "branch":
+      return pathChoices(ctx, source, query);
+    case "automation":
+      // `/teacode automations` is answered by discord/automations/panel.ts, before the commands see it.
+      return [];
   }
+}
+
+async function pathChoices(ctx: AutocompleteContext, source: WorkspaceSource, query: string): Promise<APIApplicationCommandOptionChoice[]> {
+  const found = (await ctx.workspace?.(source, query)) ?? [];
+  return found
+    .filter((p) => p.length <= MAX_CHARS)
+    .slice(0, MAX_CHOICES)
+    .map((p) => ({ name: p, value: p }));
 }
 
 async function modelChoices(ctx: AutocompleteContext, query: string): Promise<APIApplicationCommandOptionChoice[]> {
