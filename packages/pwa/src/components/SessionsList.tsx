@@ -29,7 +29,6 @@ import {
   showToast,
   signOut,
 } from "../state/store.ts";
-import { openDiscordSheet } from "../state/discord.ts";
 import { ConnectionCup } from "./ConnectionCup.tsx";
 import { useContextMenu } from "./ContextMenu.tsx";
 import { Icon } from "./Icon.tsx";
@@ -200,15 +199,6 @@ export function SessionsList({ compact = false }: { compact?: boolean }) {
                 onClick={() => openMcpSheet()}
               >
                 <Icon name="stack" class="icon-sm" />
-              </button>
-              <button
-                type="button"
-                class="icon-btn"
-                aria-label="Discord"
-                title="Discord (/discord)"
-                onClick={() => openDiscordSheet()}
-              >
-                <Icon name="chat-circle" class="icon-sm" />
               </button>
             </>
           )}
