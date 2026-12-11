@@ -5,7 +5,7 @@
 //  (c) a server-channel message that mentions the bot: the author's sticky
 //      personal session there (`/personal`, `/fork`), else the channel's shared
 //      session (made on first use); a first DM likewise makes the DM's session;
-//  (d) anything else is ignored.
+//  (d) anything else is ignored (a reply to a `/paste` copy too).
 // `/thread` moves a channel's shared session to the new thread, so the channel's
 // next mention starts a fresh one. Slash commands and the "Reply" menu pick the
 // same session through `routedSession` (commands/session-target.ts).
@@ -30,6 +30,8 @@ export function routeMessage(
   // A forward (type 1) is not a reply.
   if (ref?.message_id && (ref.type === undefined || ref.type === 0)) {
     const known = ctx.store.message(ref.message_id);
+    // A `/paste` is a copy: replying to it starts nothing.
+    if (known?.role === "paste") return null;
     if (known) return { kind: "session", sessionId: known.sessionId, noFollowUp: !mentionsUser(msg, ctx.botUserId) };
   }
   const scope = ctx.store.scope(msg.channel_id);

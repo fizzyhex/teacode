@@ -36,6 +36,8 @@ const INTEGRATION_TYPES = [ApplicationIntegrationType.GuildInstall, ApplicationI
  * user install) would need answers sent as interaction follow-ups only: not yet.
  */
 const CONTEXTS = [InteractionContextType.Guild, InteractionContextType.BotDM];
+/** A command that answers only through its own interaction response (`/paste`) works in group DMs too. */
+const ANYWHERE = [...CONTEXTS, InteractionContextType.PrivateChannel];
 
 function optionJson(o: CommandOption): Record<string, unknown> {
   return {
@@ -59,7 +61,7 @@ function subcommandJson(s: CatalogSubcommand): Record<string, unknown> {
 }
 
 function commandJson(c: CatalogCommand): Record<string, unknown> {
-  const base = { name: c.name, integration_types: INTEGRATION_TYPES, contexts: CONTEXTS };
+  const base = { name: c.name, integration_types: INTEGRATION_TYPES, contexts: c.anywhere ? ANYWHERE : CONTEXTS };
   if (c.kind === "message") return { ...base, type: ApplicationCommandType.Message };
   const options = [
     ...(c.groups ?? []).map((g) => ({

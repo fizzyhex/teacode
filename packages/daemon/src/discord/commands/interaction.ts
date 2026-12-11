@@ -33,6 +33,8 @@ export class Responder {
   private state: State = "new";
   private chain: Promise<unknown> = Promise.resolve();
   private timer: ReturnType<typeof setTimeout> | undefined;
+  /** The flags of the message the response posted, when Discord said (Ephemeral: it was made private). */
+  postedFlags: number | undefined;
 
   constructor(
     private readonly rest: REST,
@@ -91,9 +93,10 @@ export class Responder {
       const { token } = this.interaction;
       if (this.state === "new") {
         const res = (await this.callback({ type: InteractionResponseType.ChannelMessageWithSource, data }, true)) as {
-          resource?: { message?: { id?: string } };
+          resource?: { message?: { id?: string; flags?: number } };
         } | null;
         this.state = "replied";
+        this.postedFlags = res?.resource?.message?.flags;
         const id = res?.resource?.message?.id;
         if (id) return id;
         const original = (await this.rest
@@ -110,7 +113,8 @@ export class Responder {
         const msg = (await this.rest.patch(Routes.webhookMessage(this.applicationId, token, "@original"), {
           body: edit,
           auth: false,
-        })) as { id?: string } | null;
+        })) as { id?: string; flags?: number } | null;
+        this.postedFlags = msg?.flags;
         return msg?.id ?? null;
       }
       const msg = (await this.rest.post(Routes.webhook(this.applicationId, token), { body: data, auth: false })) as {

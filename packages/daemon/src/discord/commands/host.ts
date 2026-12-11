@@ -5,6 +5,7 @@ import type { MediaAttachmentInput, Mention } from "@teacode/protocol";
 import type { APIAttachment } from "discord-api-types/v10";
 import type { SessionEngine } from "../../engine/session-engine.ts";
 import type { DiscordAccess, Speaker } from "../access.ts";
+import type { EmojiSet } from "../emoji/sync.ts";
 import type { Trigger } from "../presence.ts";
 import type { DiscordRest } from "../rest.ts";
 import type { MentionNames } from "../router.ts";
@@ -30,6 +31,8 @@ export interface CommandHost {
   readonly access: DiscordAccess;
   readonly applicationId: string;
   readonly names: MentionNames;
+  /** The application emoji synced so far (empty until the sync is done). */
+  emoji(): EmojiSet;
   /** The scope's shared session, made on first use. */
   sessionFor(scope: Omit<ScopeRow, "sessionId">, speaker: Speaker): Promise<string>;
   channelName(channelId: string): Promise<string | undefined>;

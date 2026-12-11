@@ -288,11 +288,13 @@ describe("registration", () => {
     const c = await configured();
     const put = await until(() => fake.callsTo("PUT", "/applications/555/commands")[0], "commands registered");
     const body = put.body as Record<string, any>[];
-    expect(body.map((x) => x.name)).toEqual(["prompt", "thread", "personal", "fork", "session", "teacode", "Reply"]);
+    expect(body.map((x) => x.name)).toEqual(["prompt", "thread", "personal", "fork", "session", "teacode", "paste", "Reply", "Share"]);
     for (const cmd of body) {
       expect(cmd.integration_types).toEqual([0, 1]);
-      expect(cmd.contexts).toEqual([0, 1]);
+      // /paste answers through its own response: group DMs too.
+      expect(cmd.contexts).toEqual(cmd.name === "paste" ? [0, 1, 2] : [0, 1]);
     }
+    expect(body.find((x) => x.name === "Share")).toMatchObject({ type: 3 });
     expect(body.find((x) => x.name === "Reply")).toMatchObject({ type: 3 });
     const session = body.find((x) => x.name === "session")!;
     expect(session.options.map((o: any) => o.name)).toEqual(["stop", "clear", "compact", "model", "rename", "new", "resume"]);
@@ -323,7 +325,9 @@ describe("/prompt", () => {
     expect(fake.callsTo("POST", `/interactions/${id}/:token/callback`)[0]!.query.get("with_response")).toBe("true");
     const echo = posted.find((p) => p.body === cb.data)!;
     const answer = await until(() => sends("C1").find((p) => p.body.message_reference?.message_id === echo.id), "answer");
-    expect(answer.body.flags).toBe(IS_COMPONENTS_V2);
+    // A short plain reply: a plain message that notifies (no flags).
+    expect(answer.body.flags).toBeUndefined();
+    expect(answer.body.content).toBe("Hello from teacode");
     await until(() => reactions(echo.id).length > 0, "reaction on the echo");
     const session = await only("#general");
     const msg = (await engine.getSession(session.id))!.messages[0]!;

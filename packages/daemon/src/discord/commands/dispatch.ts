@@ -48,6 +48,8 @@ import { routedSession, scopeKindOf, type CommandHost, type Place } from "./host
 import { bool, parseOptions, Responder, str, whereOf, type ParsedOptions, type Where } from "./interaction.ts";
 import { chatModels, currentModel, effortLevels, findModel, isEffort, mentionFor, modelKey, modelName } from "./models.ts";
 import { registerCommands } from "./register.ts";
+import { ShareCommands } from "./share.ts";
+import { providerGlyph } from "../glyphs.ts";
 
 /** A /prompt form waits this long for its submit (Discord's own interaction lifetime). */
 const FORM_TTL_MS = 15 * 60_000;
@@ -76,6 +78,8 @@ interface PromptInput {
 export interface CommandsOptions {
   /** A handler still busy after this long is deferred (Discord allows 3 s). */
   deferMs?: number;
+  /** The clock Share's clipboard expires by (tests). */
+  now?: () => number;
 }
 
 function refusal(have: CommandLevel | null, need: CommandLevel): string {
@@ -130,20 +134,24 @@ const errorText = (err: unknown): string => {
 
 export class DiscordCommands {
   private readonly forms = new Map<string, Form>();
+  private readonly share: ShareCommands;
 
   constructor(
     private readonly host: CommandHost,
     private readonly opts: CommandsOptions = {},
-  ) {}
+  ) {
+    this.share = new ShareCommands({ host, emoji: () => host.emoji(), now: opts.now });
+  }
 
   /** Register the commands with Discord when they changed since last time. */
   register(): Promise<boolean> {
     return registerCommands(this.host.rest, this.host.store, this.host.applicationId);
   }
 
-  /** Whether `handle` takes this interaction (component presses are the service's). */
+  /** Whether `handle` takes this interaction (other component presses are the service's). */
   handles(i: APIInteraction): boolean {
     if (i.type === InteractionType.ApplicationCommand || i.type === InteractionType.ApplicationCommandAutocomplete) return true;
+    if (this.share.handles(i)) return true;
     return i.type === InteractionType.ModalSubmit && i.data.custom_id.startsWith(FORM_PREFIX);
   }
 
@@ -156,6 +164,17 @@ export class DiscordCommands {
     });
     try {
       if (i.type === InteractionType.ApplicationCommandAutocomplete) return await this.onAutocomplete(i, where, r);
+      // View Response works wherever the paste is (anyone who sees it may read it).
+      if (i.type === InteractionType.MessageComponent) return await this.share.view(i);
+      // Share and /paste need no access, and /paste answers through its own response, bot or not.
+      if (i.type === InteractionType.ApplicationCommand && (i.data.name === "paste" || i.data.name === "Share")) {
+        r.armDefer(i.data.name === "Share");
+        if (i.data.name === "Share") {
+          return await this.share.share((i.data as APIMessageApplicationCommandInteractionData).target_id, where, r);
+        }
+        const p = parseOptions((i.data as APIChatInputApplicationCommandInteractionData).options);
+        return await this.share.paste(where, str(p, "comment"), r);
+      }
       if (where.botAbsent) {
         await r.note("-# Add teacode to this server to use it here.");
         return;
@@ -500,7 +519,8 @@ export class DiscordCommands {
         store.setDefaultMention(sessionId, mention);
         const shown = [modelName(model), ...(effort && mention.reasoning ? [mention.reasoning] : [])].join(" · ");
         // Everyone here should know who answers now: a silent note in the channel.
-        await r.reply({ content: `-# Switched to ${escapeText(shown)}`, flags: SUPPRESS_NOTIFICATIONS, allowed_mentions: { parse: [] } });
+        const icon = providerGlyph(this.host.emoji(), model.provider);
+        await r.reply({ content: `-# Switched to ${icon}${escapeText(shown)}`, flags: SUPPRESS_NOTIFICATIONS, allowed_mentions: { parse: [] } });
         return;
       }
     }

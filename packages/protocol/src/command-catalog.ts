@@ -65,6 +65,8 @@ export interface CatalogCommand {
   detail?: string;
   /** Composer only: just the desktop app has it (`/ts-serve`). */
   desktopOnly?: boolean;
+  /** Discord: also where only the user installed the app (servers without the bot, group DMs). */
+  anywhere?: boolean;
 }
 
 export const EFFORT_LEVELS = ["none", "low", "medium", "high", "xhigh"] as const;
@@ -254,7 +256,17 @@ export const COMMAND_CATALOG: readonly CatalogCommand[] = [
       },
     ],
   },
+  {
+    name: "paste",
+    description: "Paste the answer you Shared",
+    // Anyone may paste what they copied: it was in front of them already.
+    level: "view",
+    surfaces: ["discord"],
+    anywhere: true,
+    options: [{ name: "comment", description: "A line to go with it", type: "string", maxLength: 1000 }],
+  },
   { name: "Reply", description: "Ask teacode about this message", level: "chat", surfaces: ["discord"], kind: "message" },
+  { name: "Share", description: "Copy this answer, to /paste it elsewhere", level: "view", surfaces: ["discord"], kind: "message" },
 ];
 
 const RANK: Record<CommandLevel, number> = { view: 0, chat: 1, drive: 2, owner: 3 };

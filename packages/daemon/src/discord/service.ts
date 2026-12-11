@@ -29,6 +29,11 @@ import { createRest, discordApiBase, DiscordRest } from "./rest.ts";
 import { cleanContent, routeMessage } from "./router.ts";
 import { checkToken, installUrl } from "./setup.ts";
 import { DiscordStore, type ScopeRow } from "./store.ts";
+import { buildAllEmoji, type BuiltEmoji } from "./emoji/build.ts";
+import { syncEmojis, type EmojiSet } from "./emoji/sync.ts";
+import { EMPTY_EMOJI, emojiLookup, glyph, reaction } from "./glyphs.ts";
+import { StatusCards } from "./status.ts";
+import { postChunks, shortReplyLines } from "./chunks.ts";
 import { planAnswer } from "./commands/answer-target.ts";
 import { DiscordCommands } from "./commands/dispatch.ts";
 import type { CommandHost, SubmitOptions } from "./commands/host.ts";
@@ -51,8 +56,23 @@ export interface DiscordServiceOptions {
   typingRenewMs?: number;
   /** A slash command still busy after this long is deferred (tests: shorter). */
   commandDeferMs?: number;
+  /** The wait before each later line of a short reply (default ~400 ms + 30 ms a character, at most 2.5 s). */
+  chunkDelayMs?: (chars: number) => number;
+  /** The least time the thinking / working reaction stays before it swaps. */
+  dwellMs?: number;
+  /** The background-task widget's least gap between edits. */
+  statusThrottleMs?: number;
+  /** The emoji images to sync (tests: a few); default the whole catalog, built once per process. */
+  emojiBuild?: () => Promise<BuiltEmoji[]>;
+  /** The clock Share's clipboard expires by (tests). */
+  now?: () => number;
   log?: (msg: string) => void;
 }
+
+/** The catalog's images, built once per process (rasterizing them all takes a moment). */
+let builtEmoji: Promise<BuiltEmoji[]> | null = null;
+const defaultEmojiBuild = (log: (msg: string) => void): Promise<BuiltEmoji[]> =>
+  (builtEmoji ??= buildAllEmoji(undefined, (spec, err) => log(`discord: emoji ${spec.name}: ${describe(err)}`)));
 
 export interface DiscordAttachDeps {
   /** What a guest's send may carry (the RPC server's own guest rules). */
@@ -96,6 +116,10 @@ interface Running {
   creating: Map<string, Promise<string>>;
   /** Slash commands, autocomplete, the /prompt form and the Reply menu (commands/). */
   commands: DiscordCommands;
+  /** The application emoji: empty (unicode) until the sync at start is done. */
+  emoji: EmojiSet;
+  /** Approval, ask and background-task cards (status.ts). */
+  status: StatusCards;
 }
 
 const sectionSeq = (id: string): number | null => {
@@ -109,6 +133,8 @@ export class DiscordService {
   private running: Running | null = null;
   private transition: Promise<void> = Promise.resolve();
   private readonly turns = new Map<string, TurnTrack>();
+  /** Each session's latest main turn: a short reply's later lines stop once another starts. */
+  private readonly latestTurn = new Map<string, string>();
   private readonly pending = new Set<Promise<unknown>>();
   private readonly log: (msg: string) => void;
 
@@ -226,18 +252,41 @@ export class DiscordService {
     const restClient = createRest(this.api, settings.token);
     const rest = new DiscordRest(restClient);
     const store = new DiscordStore(join(this.opts.home, "discord.db"));
+    const access = new DiscordAccess(store, () => settings.ownerIds);
     const running: Running = {
       settings,
       rest,
       store,
-      access: new DiscordAccess(store, () => settings.ownerIds),
-      presence: new Presence(rest, { typingRenewMs: this.opts.typingRenewMs, log: this.log }),
+      access,
+      emoji: EMPTY_EMOJI,
+      presence: new Presence(rest, {
+        typingRenewMs: this.opts.typingRenewMs,
+        dwellMs: this.opts.dwellMs,
+        log: this.log,
+        reaction: (key) => reaction(running.emoji, key),
+      }),
+      status: new StatusCards({
+        rest,
+        store,
+        access,
+        engine: () => this.engine,
+        emoji: () => running.emoji,
+        ownerIds: () => settings.ownerIds,
+        channelOf: (sessionId) => this.channelOf(running, sessionId),
+        prompterOf: (sessionId) => {
+          const t = running.presence.triggers(sessionId).at(-1);
+          return t ? (t.askedBy ?? t.userId) : null;
+        },
+        track: (p) => this.track(p),
+        log: this.log,
+        throttleMs: this.opts.statusThrottleMs,
+      }),
       botUserId: settings.botUserId,
       roles: new Map(),
       channels: new Map(),
       seen: new Set(),
       creating: new Map(),
-      commands: new DiscordCommands(this.commandHost(() => running), { deferMs: this.opts.commandDeferMs }),
+      commands: new DiscordCommands(this.commandHost(() => running), { deferMs: this.opts.commandDeferMs, now: this.opts.now }),
       gateway: createGateway({
         token: settings.token,
         rest: restClient,
@@ -250,6 +299,24 @@ export class DiscordService {
       this.log(`discord: registering commands failed: ${describe(err)}`),
     );
     running.gateway.connect().catch((err: unknown) => this.log(`discord: gateway connect failed: ${describe(err)}`));
+    // Cards whose request or ask is gone (the daemon restarted) come down.
+    void this.track(running.status.cleanup()).catch((err: unknown) => this.log(`discord: card cleanup failed: ${describe(err)}`));
+    // The emoji sync doesn't hold anything up: until it's done, unicode stands in.
+    void this.track(
+      (async () => {
+        const built = await (this.opts.emojiBuild ?? (() => defaultEmojiBuild(this.log)))();
+        if (this.running !== running) return;
+        const set = await syncEmojis(rest.rest, settings.applicationId, store.emojiStore(), { built, log: (m) => this.log(`discord: ${m}`) });
+        if (this.running === running) running.emoji = set;
+      })(),
+    ).catch((err: unknown) => this.log(`discord: emoji sync failed: ${describe(err)}`));
+  }
+
+  /** Where a session's status cards go: its trigger's channel, else its bound scope (or personal session's channel). */
+  private channelOf(r: Running, sessionId: string): string | null {
+    const t = r.presence.triggers(sessionId).at(-1);
+    if (t) return t.answerChannelId ?? t.channelId;
+    return r.store.scopesOf(sessionId)[0]?.scopeId ?? r.store.personalOf(sessionId)?.scopeId ?? null;
   }
 
   private async stop(): Promise<void> {
@@ -257,12 +324,14 @@ export class DiscordService {
     if (!r) return;
     this.running = null;
     r.presence.stopAll();
+    r.status.stop();
     await r.gateway.destroy().catch((err: unknown) => this.log(`discord: gateway close failed: ${describe(err)}`));
     await this.idle();
     r.rest.rest.clearHashSweeper();
     r.rest.rest.clearHandlerSweeper();
     r.store.close();
     this.turns.clear();
+    this.latestTurn.clear();
   }
 
   private track<T>(p: Promise<T>): Promise<T> {
@@ -373,6 +442,9 @@ export class DiscordService {
         userId: trigger.userId,
       });
     }
+    // Every session Discord talks to (made, forked, personal or bound) writes for Discord:
+    // its system prompt carries the Discord writing guide from this turn on.
+    await engine.setSessionSurface(sessionId, "discord");
     // Before sending: a quick turn may finish before submitChat even returns.
     if (!noFollowUp) r.presence.start(sessionId, trigger);
     try {
@@ -475,6 +547,7 @@ export class DiscordService {
       get applicationId() {
         return running().settings.applicationId;
       },
+      emoji: () => running().emoji,
       names: {
         role: (id) => running().roles.get(id),
         channel: (id) => running().channels.get(id),
@@ -491,6 +564,7 @@ export class DiscordService {
 
   private async onInteraction(r: Running, i: APIInteraction): Promise<void> {
     if (r.commands.handles(i)) return r.commands.handle(i);
+    if (r.status.handles(i)) return r.status.handle(i);
     if (i.type !== InteractionType.MessageComponent) return;
     const ref = parseDetailsCustomId(i.data.custom_id);
     if (!ref) return;
@@ -518,9 +592,17 @@ export class DiscordService {
   private onEngineEvent(e: DaemonEvent): void {
     const r = this.running;
     if (!r) return;
+    r.status.onEvent(e);
     switch (e.type) {
+      case "thinking.delta":
+        if (!e.subagentId) r.presence.activity(e.sessionId, "thinking");
+        return;
+      case "tool.started":
+        if (!e.subagentId) r.presence.activity(e.sessionId, "working");
+        return;
       case "turn.started": {
         if (e.subagentId) return;
+        this.latestTurn.set(e.sessionId, e.turnId);
         const t: TurnTrack = { turnId: e.turnId, sectionIds: new Set(), dropped: new Set(), tools: new Set() };
         this.turns.set(e.sessionId, t);
         void this.engine?.store
@@ -532,7 +614,10 @@ export class DiscordService {
         return;
       }
       case "section.delta":
-        if (!e.subagentId) this.noteSection(e.sessionId, e.sectionId);
+        if (!e.subagentId) {
+          this.noteSection(e.sessionId, e.sectionId);
+          r.presence.activity(e.sessionId, "working");
+        }
         return;
       case "section.updated":
         if (!e.section.subagentId) this.noteSection(e.sessionId, e.section.id);
@@ -556,6 +641,7 @@ export class DiscordService {
       }
       case "session.deleted":
         r.store.dropSession(e.sessionId);
+        this.latestTurn.delete(e.sessionId);
         return;
       default:
         return;
@@ -607,25 +693,42 @@ export class DiscordService {
       }
     };
     if (markdown) {
-      const ids = await postAnswer({
-        rest: r.rest,
-        target,
-        markdown,
-        turn: {
-          sessionId: e.sessionId,
-          turnId: e.turnId,
-          durationMs: e.durationMs ?? 0,
-          toolCalls: t?.tools.size ?? 0,
-          error: e.error,
-        },
-        cwd: meta?.cwd,
-        denyRoots: this.deps?.denyRoots ?? [this.opts.home],
-        log: this.log,
-      });
+      const emoji = emojiLookup(() => r.emoji);
+      const turn = {
+        sessionId: e.sessionId,
+        turnId: e.turnId,
+        durationMs: e.durationMs ?? 0,
+        toolCalls: t?.tools.size ?? 0,
+        error: e.error,
+      };
+      // Share re-renders the answer from these.
+      r.store.setAnswerSections(e.sessionId, e.turnId, sections.map((s) => s.id));
+      const lines = e.error ? null : shortReplyLines(markdown, emoji);
+      const ids = lines
+        ? await postChunks({
+            rest: r.rest,
+            target,
+            lines,
+            turn,
+            emoji,
+            delayMs: this.opts.chunkDelayMs,
+            aborted: () => this.running !== r || (this.latestTurn.get(e.sessionId) ?? e.turnId) !== e.turnId,
+            log: this.log,
+          })
+        : await postAnswer({
+            rest: r.rest,
+            target,
+            markdown,
+            turn,
+            cwd: meta?.cwd,
+            denyRoots: this.deps?.denyRoots ?? [this.opts.home],
+            log: this.log,
+            emoji,
+          });
       record(ids, "answer");
       if (plan?.announces) r.store.markAnnounced(e.sessionId);
     } else if (e.error && !e.stopped) {
-      record([await postErrorNote(r.rest, target, e.error)], "status");
+      record([await postErrorNote(r.rest, target, e.error, glyph(r.emoji, "warning"))], "status");
     }
   }
 }

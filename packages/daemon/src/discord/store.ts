@@ -5,9 +5,11 @@
 
 import { Database } from "bun:sqlite";
 import type { AccessLevel, Mention } from "@teacode/protocol";
+import type { EmojiStore } from "./emoji/sync.ts";
 
 export type ScopeKind = "channel" | "thread" | "dm";
-export type MessageRole = "trigger" | "answer" | "status";
+/** `paste`: a `/paste` copy, never routed to the session it came from. */
+export type MessageRole = "trigger" | "answer" | "status" | "paste";
 
 export interface ScopeRow {
   scopeId: string;
@@ -41,6 +43,26 @@ export interface MessageRow {
   role: MessageRole;
   turnId: string | null;
   userId: string | null;
+  /** A status card's subject (`perm:<requestId>`, `ask:<askId>`, `bg`): cleaned up when it's gone. */
+  ref?: string | null;
+}
+
+/** A Shared answer waiting for `/paste` (one per user, latest wins). */
+export interface ClipboardRow {
+  userId: string;
+  messageId: string;
+  sessionId: string;
+  turnId: string | null;
+  sectionIds: string[];
+  createdAt: number;
+}
+
+/** A `/paste` whose full response opens from its View Response button. */
+export interface PasteRow {
+  pasteId: string;
+  sessionId: string;
+  sectionIds: string[];
+  userId: string;
 }
 
 /** A user grant with this guild id applies in every server and in DMs. */
@@ -94,7 +116,44 @@ const MIGRATIONS: string[] = [
      key   TEXT PRIMARY KEY,
      value TEXT NOT NULL
    );`,
+  // P3b: application emoji, status cards' subjects, each answer's sections, Share's clipboard and pastes.
+  `CREATE TABLE emojis (
+     name TEXT PRIMARY KEY,
+     id   TEXT NOT NULL,
+     hash TEXT NOT NULL
+   );
+   ALTER TABLE messages ADD COLUMN ref TEXT;
+   CREATE TABLE answer_sections (
+     session_id  TEXT NOT NULL,
+     turn_id     TEXT NOT NULL,
+     section_ids TEXT NOT NULL,
+     PRIMARY KEY (session_id, turn_id)
+   );
+   CREATE TABLE clipboard (
+     user_id     TEXT PRIMARY KEY,
+     message_id  TEXT NOT NULL,
+     session_id  TEXT NOT NULL,
+     turn_id     TEXT,
+     section_ids TEXT NOT NULL,
+     created_at  INTEGER NOT NULL
+   );
+   CREATE TABLE pastes (
+     paste_id    TEXT PRIMARY KEY,
+     session_id  TEXT NOT NULL,
+     section_ids TEXT NOT NULL,
+     user_id     TEXT NOT NULL,
+     created_at  INTEGER NOT NULL
+   );`,
 ];
+
+const parseIds = (raw: string): string[] => {
+  try {
+    const v = JSON.parse(raw) as unknown;
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+};
 
 interface PersonalDbRow {
   scope_id: string;
@@ -103,6 +162,28 @@ interface PersonalDbRow {
   session_id: string;
   sticky: number;
   announced: number;
+}
+
+interface MessageDbRow {
+  message_id: string;
+  channel_id: string;
+  session_id: string;
+  role: MessageRole;
+  turn_id: string | null;
+  user_id: string | null;
+  ref: string | null;
+}
+
+function messageRow(row: MessageDbRow): MessageRow {
+  return {
+    messageId: row.message_id,
+    channelId: row.channel_id,
+    sessionId: row.session_id,
+    role: row.role,
+    turnId: row.turn_id,
+    userId: row.user_id,
+    ref: row.ref,
+  };
 }
 
 function personalRow(r: PersonalDbRow): PersonalRow {
@@ -172,6 +253,7 @@ export class DiscordStore {
     this.db.query("DELETE FROM messages WHERE session_id = ?").run(sessionId);
     this.db.query("DELETE FROM personal WHERE session_id = ?").run(sessionId);
     this.db.query("DELETE FROM session_prefs WHERE session_id = ?").run(sessionId);
+    this.db.query("DELETE FROM answer_sections WHERE session_id = ?").run(sessionId);
   }
 
   /** The scope talks to no session (its next message makes a new one). */
@@ -260,33 +342,120 @@ export class DiscordStore {
   recordMessage(row: MessageRow): void {
     this.db
       .query(
-        `INSERT OR REPLACE INTO messages (message_id, channel_id, session_id, role, turn_id, user_id, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT OR REPLACE INTO messages (message_id, channel_id, session_id, role, turn_id, user_id, ref, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(row.messageId, row.channelId, row.sessionId, row.role, row.turnId, row.userId, new Date().toISOString());
+      .run(row.messageId, row.channelId, row.sessionId, row.role, row.turnId, row.userId, row.ref ?? null, new Date().toISOString());
+  }
+
+  forgetMessage(messageId: string): void {
+    this.db.query("DELETE FROM messages WHERE message_id = ?").run(messageId);
+  }
+
+  /** Status cards with a subject (approvals, asks, the background widget), oldest first. */
+  statusCards(): MessageRow[] {
+    const rows = this.db
+      .query(
+        "SELECT message_id, channel_id, session_id, role, turn_id, user_id, ref FROM messages WHERE role = 'status' AND ref IS NOT NULL ORDER BY created_at",
+      )
+      .all() as MessageDbRow[];
+    return rows.map(messageRow);
   }
 
   message(messageId: string): MessageRow | null {
     const row = this.db
-      .query("SELECT message_id, channel_id, session_id, role, turn_id, user_id FROM messages WHERE message_id = ?")
-      .get(messageId) as {
+      .query("SELECT message_id, channel_id, session_id, role, turn_id, user_id, ref FROM messages WHERE message_id = ?")
+      .get(messageId) as MessageDbRow | null;
+    return row ? messageRow(row) : null;
+  }
+
+  // --- answers, Share and /paste ---------------------------------------------------
+
+  /** The sections a turn's answer was rendered from (Share re-renders them). */
+  setAnswerSections(sessionId: string, turnId: string, sectionIds: string[]): void {
+    this.db
+      .query(
+        `INSERT INTO answer_sections (session_id, turn_id, section_ids) VALUES (?, ?, ?)
+         ON CONFLICT(session_id, turn_id) DO UPDATE SET section_ids = excluded.section_ids`,
+      )
+      .run(sessionId, turnId, JSON.stringify(sectionIds));
+  }
+
+  answerSections(sessionId: string, turnId: string): string[] | null {
+    const row = this.db
+      .query("SELECT section_ids FROM answer_sections WHERE session_id = ? AND turn_id = ?")
+      .get(sessionId, turnId) as { section_ids: string } | null;
+    return row ? parseIds(row.section_ids) : null;
+  }
+
+  setClipboard(row: ClipboardRow): void {
+    this.db
+      .query(
+        `INSERT INTO clipboard (user_id, message_id, session_id, turn_id, section_ids, created_at) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET message_id = excluded.message_id, session_id = excluded.session_id,
+           turn_id = excluded.turn_id, section_ids = excluded.section_ids, created_at = excluded.created_at`,
+      )
+      .run(row.userId, row.messageId, row.sessionId, row.turnId, JSON.stringify(row.sectionIds), row.createdAt);
+  }
+
+  clipboard(userId: string): ClipboardRow | null {
+    const row = this.db
+      .query("SELECT user_id, message_id, session_id, turn_id, section_ids, created_at FROM clipboard WHERE user_id = ?")
+      .get(userId) as {
+      user_id: string;
       message_id: string;
-      channel_id: string;
       session_id: string;
-      role: MessageRole;
       turn_id: string | null;
-      user_id: string | null;
+      section_ids: string;
+      created_at: number;
     } | null;
     return row
       ? {
-          messageId: row.message_id,
-          channelId: row.channel_id,
-          sessionId: row.session_id,
-          role: row.role,
-          turnId: row.turn_id,
           userId: row.user_id,
+          messageId: row.message_id,
+          sessionId: row.session_id,
+          turnId: row.turn_id,
+          sectionIds: parseIds(row.section_ids),
+          createdAt: row.created_at,
         }
       : null;
+  }
+
+  clearClipboard(userId: string): void {
+    this.db.query("DELETE FROM clipboard WHERE user_id = ?").run(userId);
+  }
+
+  addPaste(row: PasteRow): void {
+    this.db
+      .query("INSERT OR REPLACE INTO pastes (paste_id, session_id, section_ids, user_id, created_at) VALUES (?, ?, ?, ?, ?)")
+      .run(row.pasteId, row.sessionId, JSON.stringify(row.sectionIds), row.userId, Date.now());
+  }
+
+  paste(pasteId: string): PasteRow | null {
+    const row = this.db
+      .query("SELECT paste_id, session_id, section_ids, user_id FROM pastes WHERE paste_id = ?")
+      .get(pasteId) as { paste_id: string; session_id: string; section_ids: string; user_id: string } | null;
+    return row ? { pasteId: row.paste_id, sessionId: row.session_id, sectionIds: parseIds(row.section_ids), userId: row.user_id } : null;
+  }
+
+  // --- application emoji ------------------------------------------------------------
+
+  /** What syncEmojis keeps between runs, in this database. */
+  emojiStore(): EmojiStore {
+    return {
+      get: (name) => {
+        const row = this.db.query("SELECT id, hash FROM emojis WHERE name = ?").get(name) as { id: string; hash: string } | null;
+        return row ? { id: row.id, hash: row.hash } : undefined;
+      },
+      set: (name, value) => {
+        this.db
+          .query("INSERT INTO emojis (name, id, hash) VALUES (?, ?, ?) ON CONFLICT(name) DO UPDATE SET id = excluded.id, hash = excluded.hash")
+          .run(name, value.id, value.hash);
+      },
+      delete: (name) => {
+        this.db.query("DELETE FROM emojis WHERE name = ?").run(name);
+      },
+    };
   }
 
   // --- access ---------------------------------------------------------------

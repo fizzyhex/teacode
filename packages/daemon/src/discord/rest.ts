@@ -64,6 +64,15 @@ export class DiscordRest {
     }) as Promise<APIMessage>;
   }
 
+  /** Replace a message's content or components (status cards). */
+  edit(channelId: string, messageId: string, body: Record<string, unknown>): Promise<APIMessage> {
+    return this.rest.patch(Routes.channelMessage(channelId, messageId), { body }) as Promise<APIMessage>;
+  }
+
+  remove(channelId: string, messageId: string): Promise<unknown> {
+    return this.rest.delete(Routes.channelMessage(channelId, messageId));
+  }
+
   typing(channelId: string): Promise<unknown> {
     return this.rest.post(Routes.channelTyping(channelId));
   }

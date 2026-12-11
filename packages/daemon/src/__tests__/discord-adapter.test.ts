@@ -7,7 +7,7 @@ import { SessionStore } from "../storage/session-store.ts";
 import { ModelRegistry } from "../models/registry.ts";
 import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "../models/types.ts";
 import { SessionEngine } from "../engine/session-engine.ts";
-import { DaemonRpcServer } from "../server/rpc-server.ts";
+import { DaemonRpcServer, type RpcServerOptions } from "../server/rpc-server.ts";
 import { readSettings, writeSettings } from "../storage/settings.ts";
 import { INSTALL_PERMISSIONS } from "../discord/setup.ts";
 import { IS_COMPONENTS_V2, SUPPRESS_NOTIFICATIONS } from "../discord/render/markdown-v2.ts";
@@ -88,7 +88,7 @@ async function until<T>(check: () => T | Promise<T>, what: string, timeoutMs = 8
   }
 }
 
-function makeServer() {
+function makeServer(extra: RpcServerOptions["discord"] = {}) {
   server = new DaemonRpcServer(engine, {
     home,
     port: 0,
@@ -98,7 +98,8 @@ function makeServer() {
     pwa: null,
     idleProbe: null,
     pushSettleMs: 0,
-    discord: { api: fake.api, settleMs: 20, typingRenewMs: 80 },
+    // No emoji to build or sync here (discord-status.test.ts covers that).
+    discord: { api: fake.api, settleMs: 20, typingRenewMs: 80, emojiBuild: async () => [], ...extra },
   });
   url = server.start().url;
 }
@@ -150,8 +151,8 @@ async function ownerClient(): Promise<TestClient> {
 }
 
 /** Start the daemon and configure the bot through the RPC; resolves once the gateway identified. */
-async function configured(): Promise<{ installUrl: string; botName: string; applicationId: string }> {
-  makeServer();
+async function configured(extra: RpcServerOptions["discord"] = {}): Promise<{ installUrl: string; botName: string; applicationId: string }> {
+  makeServer(extra);
   const c = await ownerClient();
   const identified = fake.waitForIdentify();
   const result = (await c.call("discord.configure", { token: "bot-token" })) as {
@@ -183,7 +184,7 @@ function message(over: Record<string, unknown> = {}) {
 
 const sends = (channel?: string) => posted.filter((p) => !channel || p.channel === channel);
 const body = (c: RestCall | (typeof posted)[number]) => c.body as Record<string, any>;
-const textOf = (c: RestCall | (typeof posted)[number]) => JSON.stringify(body(c).components ?? []);
+const textOf = (c: RestCall | (typeof posted)[number]) => JSON.stringify(body(c).components ?? body(c).content ?? []);
 const reactions = (method: "PUT" | "DELETE", messageId: string) =>
   fake.callsTo(method, `/channels/:c/messages/${messageId}/reactions/:e/@me`).map((c) => decodeURIComponent(c.path.split("/")[6]!));
 
@@ -266,6 +267,8 @@ describe("discord.configure", () => {
 describe("talking to teacode", () => {
   test("a mention makes the channel's session; the answer is a V2 reply that pings the prompter", async () => {
     await configured();
+    // Structured (a list): one Components V2 message, not line by line.
+    adapter.plan = () => text("Hello from **teacode**\n\n- one\n- two");
     const trigger = message();
     fake.dispatch("MESSAGE_CREATE", trigger);
     const answer = await until(() => sends("C1")[0], "answer");
@@ -292,13 +295,13 @@ describe("talking to teacode", () => {
     const trigger = message();
     fake.dispatch("MESSAGE_CREATE", trigger);
     await until(() => reactions("PUT", trigger.id).length > 0, "reaction");
-    expect(reactions("PUT", trigger.id)).toEqual(["☕"]);
+    expect(reactions("PUT", trigger.id)).toEqual(["🍵"]);
     await until(() => fake.callsTo("POST", "/channels/C1/typing").length >= 2, "typing renewed");
     expect(reactions("DELETE", trigger.id)).toEqual([]);
     adapter.release();
     await until(() => sends("C1")[0], "answer");
     await until(() => reactions("DELETE", trigger.id).length > 0, "reaction removed");
-    expect(reactions("DELETE", trigger.id)).toEqual(["☕"]);
+    expect(reactions("DELETE", trigger.id)).toEqual(["🍵"]);
     const typed = fake.callsTo("POST", "/channels/C1/typing").length;
     await sleep(250);
     expect(fake.callsTo("POST", "/channels/C1/typing").length).toBe(typed);
@@ -478,3 +481,83 @@ describe("the Details button", () => {
   });
 });
 
+
+describe("short replies, line by line", () => {
+  const delays: number[] = [];
+  const chunked = () => configured({ chunkDelayMs: (chars) => (delays.push(chars), 30) });
+  beforeEach(() => {
+    delays.length = 0;
+  });
+
+  test("one message per line; only the first replies and notifies; no footer without tools", async () => {
+    await chunked();
+    adapter.plan = () => text("Sure thing.\n\nIt's on **line two**.\nAnd a third.");
+    const trigger = message();
+    fake.dispatch("MESSAGE_CREATE", trigger);
+    await until(() => sends("C1").length === 3, "three lines");
+    await sleep(100);
+    const [a, b, c] = sends("C1");
+    expect(sends("C1")).toHaveLength(3);
+    expect(body(a!)).toEqual({
+      content: "Sure thing.",
+      allowed_mentions: { parse: [], replied_user: true },
+      message_reference: { message_id: trigger.id, fail_if_not_exists: false },
+    });
+    expect(body(b!)).toEqual({ content: "It's on **line two**.", flags: SUPPRESS_NOTIFICATIONS, allowed_mentions: { parse: [] } });
+    expect(body(c!)).toEqual({ content: "And a third.", flags: SUPPRESS_NOTIFICATIONS, allowed_mentions: { parse: [] } });
+    // A typing beat before each later line, sized by the line.
+    expect(delays).toEqual(["It's on **line two**.".length, "And a third.".length]);
+    expect(fake.callsTo("POST", "/channels/C1/typing").length).toBeGreaterThanOrEqual(2);
+    // Every line is the session's: a reply to any of them routes there.
+    for (const m of [a, b, c]) expect(server.discord.store!.message(m!.id)).toMatchObject({ role: "answer" });
+  });
+
+  test("the default beat: ~400 ms plus 30 ms a character, at most 2.5 s", async () => {
+    const { chunkDelayMs } = await import("../discord/chunks.ts");
+    expect(chunkDelayMs(10)).toBe(700);
+    expect(chunkDelayMs(500)).toBe(2_500);
+  });
+
+  test("with tools, the last line carries the footer and Details in a Section", async () => {
+    await chunked();
+    adapter.plan = (i) =>
+      i === 0
+        ? [
+            { type: "tool_call_done", id: "call-1", name: "bash", arguments: { command: "echo hi", title: "Say hi" } },
+            { type: "done", stopReason: "toolUse" },
+          ]
+        : text("Ran it.\nAll good.");
+    fake.dispatch("MESSAGE_CREATE", message());
+    const last = await until(() => sends("C1").find((p) => textOf(p).includes("All good.")), "last line");
+    expect(sends("C1")[0]!.body.content).toBe("Ran it.");
+    expect(body(last).flags).toBe(IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS);
+    const [section] = body(last).components;
+    expect(section.type).toBe(9);
+    expect(section.components.map((t: { content: string }) => t.content)).toEqual(["All good.", expect.stringMatching(/^-# .* · 1 tool call$/)]);
+    expect(section.accessory.custom_id).toMatch(/^tc:d:/);
+  });
+
+  test("structured or long replies keep one V2 message", async () => {
+    await chunked();
+    adapter.plan = () => text("Here:\n\n```sh\nls\n```");
+    fake.dispatch("MESSAGE_CREATE", message());
+    const answer = await until(() => sends("C1")[0], "answer");
+    await sleep(100);
+    expect(sends("C1")).toHaveLength(1);
+    expect(body(answer).flags).toBe(IS_COMPONENTS_V2);
+  });
+
+  test("a new turn in the session stops the lines still to come", async () => {
+    await configured({ chunkDelayMs: () => 400 });
+    adapter.plan = (i) => (i === 0 ? text("One.\nTwo.\nThree.\nFour.") : text("Next answer, with a list:\n\n- a\n- b"));
+    fake.dispatch("MESSAGE_CREATE", message());
+    await until(() => sends("C1").some((p) => body(p).content === "One."), "first line");
+    fake.dispatch("MESSAGE_CREATE", message({ content: `<@${BOT.id}> next` }));
+    await until(() => sends("C1").some((p) => textOf(p).includes("Next answer")), "second answer");
+    await sleep(1_000);
+    const lines = sends("C1").map((p) => body(p).content).filter(Boolean);
+    expect(lines).toContain("One.");
+    expect(lines).not.toContain("Three.");
+    expect(lines).not.toContain("Four.");
+  });
+});

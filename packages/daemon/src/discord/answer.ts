@@ -106,7 +106,7 @@ function isInside(path: string, root: string): boolean {
  */
 export function renderAnswer(
   markdown: string,
-  opts: { cwd?: string; denyRoots: string[] },
+  opts: { cwd?: string; denyRoots: string[]; emoji?: (key: string) => string | undefined },
 ): ReturnType<typeof renderMarkdown> & { files: Map<string, string> } {
   const named = new Set<string>();
   renderMarkdown(markdown, {
@@ -128,6 +128,7 @@ export function renderAnswer(
     approved.set(p, { name, abs });
   }
   const result = renderMarkdown(markdown, {
+    ...(opts.emoji ? { emoji: opts.emoji } : {}),
     localImage: (p) => {
       const a = approved.get(p);
       return a ? { name: a.name } : undefined;
@@ -166,7 +167,7 @@ async function filesFor(
 }
 
 /** Drop `attachment://<name>` from galleries and thumbnails; a gallery left empty becomes `fallback` text. */
-function withoutAttachment(
+export function withoutAttachment(
   components: APIMessageTopLevelComponent[],
   name: string,
   fallback: string,
@@ -216,9 +217,11 @@ export async function postAnswer(opts: {
   cwd?: string;
   denyRoots: string[];
   log: (msg: string) => void;
+  /** Synced application emoji by key (`details`, `check`); undefined: unicode. */
+  emoji?: (key: string) => string | undefined;
 }): Promise<string[]> {
   const { rest, target, turn } = opts;
-  const rendered = renderAnswer(opts.markdown, { cwd: opts.cwd, denyRoots: opts.denyRoots });
+  const rendered = renderAnswer(opts.markdown, { cwd: opts.cwd, denyRoots: opts.denyRoots, emoji: opts.emoji });
   const prepared = [];
   for (const m of rendered.messages) prepared.push(await filesFor(m, rendered.files, opts.log));
   const last = prepared[prepared.length - 1];
@@ -236,6 +239,7 @@ export async function postAnswer(opts: {
     durationMs: turn.durationMs,
     toolCalls: turn.toolCalls,
     detailsCustomId: turn.toolCalls > 0 ? detailsCustomId(turn.sessionId, turn.turnId) : undefined,
+    emoji: opts.emoji,
   });
   let separateFooter = false;
   if (last && fitsFooter(last.components, footer)) last.components = [...last.components, footer];
@@ -271,12 +275,12 @@ export async function postAnswer(opts: {
 }
 
 /** A failed turn that said nothing: a short silent note. */
-export async function postErrorNote(rest: DiscordRest, target: AnswerTarget, error: string): Promise<string> {
+export async function postErrorNote(rest: DiscordRest, target: AnswerTarget, error: string, warning = "⚠️"): Promise<string> {
   const short = error.replace(/\s+/g, " ").trim();
   const text = short.length > MAX_ERROR_CHARS ? `${short.slice(0, MAX_ERROR_CHARS - 1)}…` : short;
   const sent = await rest.send(target.channelId, {
     flags: IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS,
-    components: [renderNote(`⚠️ ${text || "The turn failed."}`)],
+    components: [renderNote(`${warning} ${text || "The turn failed."}`)],
     allowed_mentions: { parse: [] },
     ...(target.replyTo ? { message_reference: { message_id: target.replyTo, fail_if_not_exists: false } } : {}),
   });

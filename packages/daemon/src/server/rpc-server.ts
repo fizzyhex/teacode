@@ -66,7 +66,7 @@ import { MeshRpcError, MeshService, type MeshOptions } from "../mesh/mesh-servic
 import { PeerInstaller, setInstallCompletionHandler } from "../mesh/ssh-installer.ts";
 import { sshTargetName } from "../mesh/peer-names.ts";
 import { PushService } from "../push/push-service.ts";
-import { DiscordService } from "../discord/service.ts";
+import { DiscordService, type DiscordServiceOptions } from "../discord/service.ts";
 import { DISCORD_AUTHOR_PREFIX } from "../discord/access.ts";
 import { DiscordProxy } from "../discord/proxy/index.ts";
 import { mayRespond } from "../models/native/permissions.ts";
@@ -180,7 +180,7 @@ export interface RpcServerOptions {
   /** Tip overrides (tests: detectors instead of the built-in ones, a runner instead of spawning). */
   tips?: { detectors?: TipDetector[]; runner?: TipRunner };
   /** Discord overrides (tests: a fake Discord's API root, shorter waits). Default API: TEACODE_DISCORD_API, else discord.com. */
-  discord?: { api?: string; settleMs?: number; typingRenewMs?: number; commandDeferMs?: number };
+  discord?: Omit<DiscordServiceOptions, "home" | "deviceId" | "log">;
 }
 
 /** WebSocket close codes the access layer uses. */
@@ -316,6 +316,11 @@ export class DaemonRpcServer implements UiCommandRouter {
       settleMs: opts.discord?.settleMs,
       typingRenewMs: opts.discord?.typingRenewMs,
       commandDeferMs: opts.discord?.commandDeferMs,
+      chunkDelayMs: opts.discord?.chunkDelayMs,
+      dwellMs: opts.discord?.dwellMs,
+      statusThrottleMs: opts.discord?.statusThrottleMs,
+      emojiBuild: opts.discord?.emojiBuild,
+      now: opts.discord?.now,
       log: (msg) => console.warn(msg),
     });
     this.discordProxy = new DiscordProxy({
