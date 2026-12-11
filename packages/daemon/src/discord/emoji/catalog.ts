@@ -2,7 +2,8 @@
 // emoji, so UI glyphs are tinted a theme-neutral grey; provider logos keep
 // their brand colours (logos that are one flat `currentColor` get the grey too).
 //
-// `src` is a path under crates/teacode-ui/assets. Embedding lives in
+// `src` is a path from the repo root. SVGs are tinted and rasterized; any other
+// image (the animated bubbles) is uploaded as it is. Embedding lives in
 // assets.generated.ts (scripts/gen-emoji-assets.ts regenerates it from here).
 
 export interface EmojiSpec {
@@ -10,9 +11,9 @@ export interface EmojiSpec {
   key: string;
   /** Discord emoji name: 2-32 chars of [a-z0-9_], always `tc_`-prefixed. */
   name: string;
-  /** SVG path relative to crates/teacode-ui/assets. */
+  /** Path from the repo root: an SVG, or a ready-made 128x128 image (PNG, or an animated GIF). */
   src: string;
-  /** Replaces `currentColor`. */
+  /** Replaces `currentColor` (SVGs only). */
   tint: string;
   /** Clockwise degrees (arrow up is arrow-down turned half way). */
   rotate?: number;
@@ -20,6 +21,8 @@ export interface EmojiSpec {
 
 export const EMOJI_PREFIX = "tc_";
 export const NEUTRAL_TINT = "#a1a1aa";
+
+const UI = "crates/teacode-ui/assets";
 
 const PROVIDERS = [
   "anthropic", "antigravity", "claude", "cline", "codebuddy", "codex", "copilot", "cursor", "deepseek",
@@ -40,9 +43,11 @@ const GLYPHS: Record<string, [name: string, icon: string, rotate?: number]> = {
   back: ["back", "icons/arrow-left"],
   download: ["download", "icons/download-simple"],
   warning: ["warning", "icons/warning"],
-  working: ["working", "brew/cup"],
+  // Pixel art by the user: 24x36, 16 frames at 150 ms. assets/discord/bubbles.webp is
+  // the original; bubbles-128.gif is it scaled x3 nearest-neighbour, centred in 128x128.
+  working: ["working", "assets/discord/bubbles-128.gif"],
   done: ["done", "icons/checks"],
-  personal: ["personal", "icons/laptop"],
+  personal: ["personal", "icons/user"],
   fork: ["fork", "icons/git-branch"],
   thread: ["thread", "icons/chat-circle"],
   clock: ["clock", "icons/clock"],
@@ -54,14 +59,14 @@ export const EMOJI_CATALOG: readonly EmojiSpec[] = [
   ...Object.entries(GLYPHS).map(([k, [name, icon, rotate]]): EmojiSpec => ({
     key: `ui:${k}`,
     name: `${EMOJI_PREFIX}${name}`,
-    src: `${icon}.svg`,
+    src: /\.\w+$/.test(icon) ? icon : `${UI}/${icon}.svg`,
     tint: NEUTRAL_TINT,
     ...(rotate ? { rotate } : {}),
   })),
   ...PROVIDERS.map((p): EmojiSpec => ({
     key: `provider:${p}`,
     name: `${EMOJI_PREFIX}p_${p.replace(/-/g, "_")}`,
-    src: `providers/${p}.svg`,
+    src: `${UI}/providers/${p}.svg`,
     tint: NEUTRAL_TINT,
   })),
 ];

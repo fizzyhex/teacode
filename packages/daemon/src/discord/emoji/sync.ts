@@ -26,10 +26,10 @@ export class MemoryEmojiStore implements EmojiStore {
 }
 
 export interface EmojiSet {
-  /** `<:tc_name:id>` for a catalog key (`provider:codex`, `ui:stop`), or undefined when it isn't uploaded. */
+  /** `<:tc_name:id>` (`<a:…>` when animated) for a catalog key (`provider:codex`, `ui:stop`), or undefined when it isn't uploaded. */
   get(key: string): string | undefined;
   /** Same, for a catalog key's button/select emoji object form. */
-  object(key: string): { id: string; name: string } | undefined;
+  object(key: string): { id: string; name: string; animated?: boolean } | undefined;
   readonly size: number;
 }
 
@@ -40,21 +40,20 @@ export interface SyncOptions {
   log?: (line: string) => void;
 }
 
-export function emojiSetFrom(entries: Iterable<[key: string, name: string, id: string]>): EmojiSet {
-  const m = new Map<string, { id: string; name: string }>();
-  for (const [key, name, id] of entries) m.set(key, { id, name });
+export function emojiSetFrom(entries: Iterable<[key: string, name: string, id: string, animated?: boolean]>): EmojiSet {
+  const m = new Map<string, { id: string; name: string; animated?: boolean }>();
+  for (const [key, name, id, animated] of entries) m.set(key, animated ? { id, name, animated } : { id, name });
   return {
     get: (key) => {
       const e = m.get(key);
-      return e ? `<:${e.name}:${e.id}>` : undefined;
+      return e ? `<${e.animated ? "a" : ""}:${e.name}:${e.id}>` : undefined;
     },
     object: (key) => m.get(key),
     size: m.size,
   };
 }
 
-const mime = "image/png";
-const dataUri = (png: Uint8Array) => `data:${mime};base64,${Buffer.from(png).toString("base64")}`;
+const dataUri = (b: BuiltEmoji) => `data:${b.mime};base64,${Buffer.from(b.image).toString("base64")}`;
 
 export async function syncEmojis(rest: REST, applicationId: string, store: EmojiStore, opts: SyncOptions = {}): Promise<EmojiSet> {
   const log = opts.log ?? (() => {});
@@ -90,27 +89,28 @@ export async function syncEmojis(rest: REST, applicationId: string, store: Emoji
     if (await del(e)) store.delete(e.name);
   }
 
-  const result: Array<[string, string, string]> = [];
+  const result: Array<[string, string, string, boolean]> = [];
   for (const b of built) {
     const name = b.spec.name;
+    const animated = b.mime === "image/gif";
     const have = byName.get(name);
     const known = store.get(name);
     if (have && known && known.id === have.id && known.hash === b.hash) {
-      result.push([b.spec.key, name, have.id]);
+      result.push([b.spec.key, name, have.id, animated]);
       continue;
     }
     // Changed (or unknown, e.g. the store was lost): the image can't be patched, so replace it.
     if (have) {
       if (!(await del(have))) {
-        result.push([b.spec.key, name, have.id]); // keep showing the old one
+        result.push([b.spec.key, name, have.id, animated]); // keep showing the old one
         continue;
       }
       store.delete(name);
     }
     try {
-      const made = (await rest.post(Routes.applicationEmojis(applicationId), { body: { name, image: dataUri(b.png) } })) as APIApplicationEmoji;
+      const made = (await rest.post(Routes.applicationEmojis(applicationId), { body: { name, image: dataUri(b) } })) as APIApplicationEmoji;
       store.set(name, { id: made.id, hash: b.hash });
-      result.push([b.spec.key, name, made.id]);
+      result.push([b.spec.key, name, made.id, animated]);
     } catch (err) {
       log(`emoji ${name}: upload failed: ${err instanceof Error ? err.message : String(err)}`);
     }

@@ -1,4 +1,5 @@
-// Catalog SVG -> 128x128 PNG: tinted, padded to a square, ready for Discord.
+// Catalog entry -> a 128x128 emoji image for Discord: SVGs are tinted, padded to a
+// square and rasterized to PNG; ready-made images (the animated bubbles) pass through.
 import { createHash } from "node:crypto";
 import { svgToPng } from "../raster.ts";
 import { EMOJI_ASSETS } from "./assets.generated.ts";
@@ -12,8 +13,9 @@ export const EMOJI_MAX_BYTES = 256 * 1024;
 
 export interface BuiltEmoji {
   spec: EmojiSpec;
-  png: Uint8Array;
-  /** sha256 of the PNG (so it also changes when the build recipe does). */
+  image: Uint8Array;
+  mime: "image/png" | "image/gif";
+  /** sha256 of the image (so it also changes when the build recipe does). */
   hash: string;
 }
 
@@ -43,9 +45,14 @@ export function emojiSvg(spec: EmojiSpec, source: string): string {
 export async function buildEmoji(spec: EmojiSpec): Promise<BuiltEmoji> {
   const path = EMOJI_ASSETS[spec.src];
   if (!path) throw new Error(`no embedded asset for ${spec.src} (run scripts/gen-emoji-assets.ts)`);
-  const png = await svgToPng(emojiSvg(spec, await Bun.file(path).text()), { width: EMOJI_SIZE });
-  if (png.byteLength > EMOJI_MAX_BYTES) throw new Error(`${spec.name}: ${png.byteLength} bytes exceeds Discord's emoji limit`);
-  return { spec, png, hash: createHash("sha256").update(png).digest("hex") };
+  const svg = spec.src.endsWith(".svg");
+  const image = svg
+    ? await svgToPng(emojiSvg(spec, await Bun.file(path).text()), { width: EMOJI_SIZE })
+    : new Uint8Array(await Bun.file(path).arrayBuffer());
+  const mime = svg || spec.src.endsWith(".png") ? "image/png" : spec.src.endsWith(".gif") ? "image/gif" : null;
+  if (!mime) throw new Error(`${spec.src}: emoji images are SVG, PNG or GIF`);
+  if (image.byteLength > EMOJI_MAX_BYTES) throw new Error(`${spec.name}: ${image.byteLength} bytes exceeds Discord's emoji limit`);
+  return { spec, image, mime, hash: createHash("sha256").update(image).digest("hex") };
 }
 
 /** Builds the whole catalog (a spec that fails to build is skipped and reported through `onError`). */
