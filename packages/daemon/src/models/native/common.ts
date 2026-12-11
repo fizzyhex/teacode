@@ -164,9 +164,19 @@ export function sameCwd(a: string, b: string): boolean {
 
 export interface NativeSessionBinding {
   providerId: string;
+  /** The vendor's own session id; empty while a fork (`forkOf`) has not been made yet. */
   vendorSessionId: string;
   cwd?: string;
   updatedAt: string;
+  /**
+   * A forked teacode session whose vendor copy is made at its first turn: the
+   * source's vendor session id. Cleared once the vendor reports the copy's own id.
+   */
+  forkOf?: string;
+  /** Where in `forkOf` the copy ends (Claude Code: the last message's uuid at fork time). */
+  forkAt?: string;
+  /** When the teacode session was forked (Codex forks through the last turn finished by then). */
+  forkedAt?: string;
 }
 
 /**
@@ -194,6 +204,57 @@ export class NativeSessionBindings {
     const all = this.load();
     if (!(key in all)) return;
     delete all[key];
+    this.save(all);
+  }
+
+  /**
+   * A fork of `srcSessionKey` as `dstSessionKey`: for each of the source's role
+   * bindings (not its subagents'), a pending binding on the same role whose
+   * vendor copy is made at the fork's first turn. `pin` adds where the copy
+   * ends, or returns null when the vendor session can't be forked (no binding:
+   * the fork's first turn replays the transcript). Returns how many were written.
+   */
+  fork(
+    srcSessionKey: string,
+    dstSessionKey: string,
+    pin: (binding: NativeSessionBinding) => Pick<NativeSessionBinding, "forkAt"> | null = () => ({}),
+  ): number {
+    const all = this.load();
+    const forkedAt = new Date().toISOString();
+    let n = 0;
+    for (const [key, binding] of Object.entries(all)) {
+      if (!isSessionKeyOf(key, srcSessionKey)) continue;
+      // A source that is itself a fork not made yet forks from the same place.
+      const from = binding.forkOf ?? binding.vendorSessionId;
+      if (!from) continue;
+      const pinned = binding.forkOf ? { forkAt: binding.forkAt } : pin(binding);
+      if (!pinned) continue;
+      const role = key.slice(srcSessionKey.length + 1);
+      all[`${dstSessionKey}:${role}`] = {
+        providerId: binding.providerId,
+        vendorSessionId: "",
+        ...(binding.cwd ? { cwd: binding.cwd } : {}),
+        forkOf: from,
+        ...(pinned.forkAt ? { forkAt: pinned.forkAt } : {}),
+        forkedAt: binding.forkOf ? (binding.forkedAt ?? forkedAt) : forkedAt,
+        updatedAt: forkedAt,
+      };
+      n++;
+    }
+    if (n > 0) this.save(all);
+    return n;
+  }
+
+  /**
+   * Forget forks of `vendorSessionId` not made yet, for vendors that can't fork
+   * at a point in the past: once the source runs another turn, a copy made now
+   * would carry it. Those forks replay the transcript instead.
+   */
+  dropPendingForksOf(providerId: string, vendorSessionId: string): void {
+    const all = this.load();
+    const doomed = Object.keys(all).filter((k) => all[k]!.providerId === providerId && all[k]!.forkOf === vendorSessionId);
+    if (doomed.length === 0) return;
+    for (const k of doomed) delete all[k];
     this.save(all);
   }
 

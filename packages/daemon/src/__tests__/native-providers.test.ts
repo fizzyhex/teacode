@@ -12,7 +12,7 @@ import { autoAllowOption, PermissionBroker, standardPermissionOptions, type Vend
 import type { StreamChunk, StreamRequest } from "../models/types.ts";
 import { currentPlatformKey, getProviderSpec, PROVIDER_CATALOG, type ProviderSpec } from "../providers/catalog.ts";
 import { installForOrigin, installOrigin } from "../providers/installers.ts";
-import { pickNewest } from "../providers/manager.ts";
+import { pickNewest, ProviderManager } from "../providers/manager.ts";
 import { compareVersions, parseVersion } from "../providers/platform.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "teacode-native-"));
@@ -1016,6 +1016,189 @@ describe("attached images reach vendor agents as images", () => {
       expect(got[2]!.path).toBe(smallPng);
     } finally {
       adapter.shutdown();
+    }
+  }, 30_000);
+});
+
+describe("a forked session forks the vendor conversation", () => {
+  const folder = join(tmp, "fork-folder");
+  mkdirSync(folder, { recursive: true });
+  const mockAcpSpec: ProviderSpec = { ...spec("gemini"), id: "mock", displayName: "Mock", agentAlias: "Mock" };
+
+  function request(sessionKey: string, providerId: string, messages: StreamRequest["messages"] = [{ role: "user", content: "do it" }]): StreamRequest {
+    const base = providerId === "mock" ? modelsFromControls(mockAcpSpec, {})[0]! : codexModelsFromRows(spec("codex"), [{ id: "default", displayName: "Default" }])[0]!;
+    return {
+      sessionKey,
+      sessionId: sessionKey,
+      model: { ...base, id: providerId === "mock" ? "mock-large" : "default", provider: providerId, supportsReasoning: false },
+      systemPrompt: "",
+      messages,
+      tools: [],
+      reasoning: "medium",
+      cwd: folder,
+    };
+  }
+  async function run(adapter: { stream(req: StreamRequest): AsyncIterable<StreamChunk> }, req: StreamRequest) {
+    const chunks: StreamChunk[] = [];
+    for await (const c of adapter.stream(req)) {
+      if (c.type === "error") throw new Error(c.message);
+      chunks.push(c);
+    }
+    return chunks;
+  }
+  const text = (chunks: StreamChunk[]) => chunks.flatMap((c) => (c.type === "text_delta" ? [c.delta] : [])).join("");
+  const thinking = (chunks: StreamChunk[]) => chunks.flatMap((c) => (c.type === "thinking_delta" ? [c.delta] : [])).join("");
+  const history: StreamRequest["messages"] = [
+    { role: "user", content: "first" },
+    { role: "assistant", content: "done" },
+    { role: "user", content: "in the fork" },
+  ];
+  const manager = () => new ProviderManager(new PermissionBroker(), { bindingsFile: join(tmp, `fork-bindings-${Math.random().toString(36).slice(2)}.json`) });
+
+  test("Claude Code: --resume <source> --resume-session-at <last message> --fork-session, then the copy's own id", async () => {
+    const bin = mockClaudeBinary();
+    const configDir = join(tmp, "claude-config-fork");
+    const prevConfig = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = configDir;
+    const providers = manager();
+    const adapter = new ClaudeCodeAdapter(spec("claude-code"), { binaryFor: () => bin }, new PermissionBroker(), providers.bindings);
+    type Report = { resume: string | null; forkSession: boolean; resumeSessionAt: string | null; sessionId: string; pid: number; seeded: boolean };
+    try {
+      await run(adapter, request("src", "claude-code", [{ role: "user", content: "first" }]));
+      const source = providers.bindings.get("src:default", "claude-code")!.vendorSessionId;
+      // No transcript of the source: nothing to fork from, so no binding (the fork replays).
+      expect(providers.forkSession("src", "early")).toBe(0);
+      expect(providers.bindings.get("early:default", "claude-code")).toBeUndefined();
+
+      mkdirSync(join(configDir, "projects", "p"), { recursive: true });
+      const lines = [
+        { type: "user", uuid: "u1" },
+        { type: "assistant", uuid: "a1" },
+        { type: "assistant", uuid: "side", isSidechain: true },
+        { type: "system", uuid: "sys" },
+      ];
+      writeFileSync(join(configDir, "projects", "p", `${source}.jsonl`), `${lines.map((l) => JSON.stringify(l)).join("\n")}\n`);
+      expect(providers.forkSession("src", "dst")).toBe(1);
+      const pending = providers.bindings.get("dst:default", "claude-code")!;
+      expect(pending).toMatchObject({ vendorSessionId: "", forkOf: source, forkAt: "a1" });
+
+      const forked = JSON.parse(text(await run(adapter, request("dst", "claude-code", history)))) as Report;
+      expect(forked.resume).toBe(source);
+      expect(forked.forkSession).toBe(true);
+      expect(forked.resumeSessionAt).toBe("a1");
+      expect(forked.seeded).toBe(false);
+      expect(forked.sessionId).not.toBe(source);
+      // Rebound to the copy; the source's binding is untouched.
+      const rebound = providers.bindings.get("dst:default", "claude-code")!;
+      expect(rebound.vendorSessionId).toBe(forked.sessionId);
+      expect(rebound.forkOf).toBeUndefined();
+      expect(providers.bindings.get("src:default", "claude-code")!.vendorSessionId).toBe(source);
+
+      // The next turn carries on in the copy's own process.
+      const next = JSON.parse(text(await run(adapter, request("dst", "claude-code", history)))) as Report;
+      expect(next.pid).toBe(forked.pid);
+      expect(next.sessionId).toBe(forked.sessionId);
+    } finally {
+      adapter.shutdown();
+      if (prevConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = prevConfig;
+    }
+  }, 60_000);
+
+  test("Codex: thread/fork through the last turn finished before the fork, then the new thread", async () => {
+    const bin = scriptLauncher("mock-codex-fork", resolve(import.meta.dir, "fixtures/mock-codex-app-server.ts"));
+    const prevTurns = process.env.MOCK_CODEX_TURNS;
+    // Newest first: one finished after the fork (left out), one before.
+    process.env.MOCK_CODEX_TURNS = JSON.stringify([
+      { id: "turn-after", status: "completed", completedAt: Math.floor(Date.now() / 1000) + 3600, items: [] },
+      { id: "turn-before", status: "completed", completedAt: 1, items: [] },
+    ]);
+    const providers = manager();
+    const adapter = new CodexAppServerAdapter(spec("codex"), { binaryFor: () => bin }, new PermissionBroker(), providers.bindings);
+    type Report = { threadId: string; forkedFrom: { from: string; lastTurnId: string | null } | null; methods: string[] };
+    try {
+      await run(adapter, request("src", "codex"));
+      const source = providers.bindings.get("src:default", "codex")!.vendorSessionId;
+      expect(providers.forkSession("src", "dst")).toBe(1);
+      const forked = JSON.parse(text(await run(adapter, request("dst", "codex", history)))) as Report;
+      expect(forked.methods).toEqual(["thread/turns/list", "thread/fork"]);
+      expect(forked.forkedFrom).toEqual({ from: source, lastTurnId: "turn-before" });
+      expect(forked.threadId).not.toBe(source);
+      const rebound = providers.bindings.get("dst:default", "codex")!;
+      expect(rebound.vendorSessionId).toBe(forked.threadId);
+      expect(rebound.forkOf).toBeUndefined();
+      expect(providers.bindings.get("src:default", "codex")!.vendorSessionId).toBe(source);
+    } finally {
+      adapter.shutdown();
+      if (prevTurns === undefined) delete process.env.MOCK_CODEX_TURNS;
+      else process.env.MOCK_CODEX_TURNS = prevTurns;
+    }
+  }, 30_000);
+
+  test("Codex: a rejected thread/fork drops the binding and starts a new thread (transcript replay)", async () => {
+    const bin = scriptLauncher("mock-codex-fork-reject", resolve(import.meta.dir, "fixtures/mock-codex-app-server.ts"));
+    const prev = process.env.MOCK_CODEX_FORK;
+    process.env.MOCK_CODEX_FORK = "reject";
+    const providers = manager();
+    const adapter = new CodexAppServerAdapter(spec("codex"), { binaryFor: () => bin }, new PermissionBroker(), providers.bindings);
+    type Report = { threadId: string; forkedFrom: unknown; methods: string[] };
+    try {
+      await run(adapter, request("src", "codex"));
+      const source = providers.bindings.get("src:default", "codex")!.vendorSessionId;
+      providers.forkSession("src", "dst");
+      const fresh = JSON.parse(text(await run(adapter, request("dst", "codex", history)))) as Report;
+      expect(fresh.methods).toContain("thread/fork");
+      expect(fresh.forkedFrom).toBeNull();
+      expect(fresh.threadId).not.toBe(source);
+      const rebound = providers.bindings.get("dst:default", "codex")!;
+      expect(rebound.vendorSessionId).toBe(fresh.threadId);
+      expect(rebound.forkOf).toBeUndefined();
+    } finally {
+      adapter.shutdown();
+      if (prev === undefined) delete process.env.MOCK_CODEX_FORK;
+      else process.env.MOCK_CODEX_FORK = prev;
+    }
+  }, 30_000);
+
+  function acpHarness(fork: boolean) {
+    const agent = new AcpAgent(mockAcpSpec, {
+      binaryPath: process.execPath,
+      args: [resolve(import.meta.dir, "fixtures/mock-acp-agent.ts")],
+      env: fork ? { MOCK_ACP_FORK: "1" } : undefined,
+    });
+    const providers = manager();
+    const adapter = new AcpProviderAdapter({ agentFor: () => agent }, new PermissionBroker({ enabled: false }), providers.bindings);
+    return { agent, providers, adapter };
+  }
+
+  test("ACP without the fork capability: a new session, seeded with the transcript", async () => {
+    const { agent, providers, adapter } = acpHarness(false);
+    try {
+      expect(thinking(await run(adapter, request("src", "mock")))).toBe(`session=s1 cwd=${folder}`);
+      expect(providers.forkSession("src", "dst")).toBe(1);
+      expect(thinking(await run(adapter, request("dst", "mock", history)))).toBe(`session=s2 cwd=${folder}`);
+      expect(providers.bindings.get("dst:default", "mock")).toMatchObject({ vendorSessionId: "s2" });
+      expect(providers.bindings.get("dst:default", "mock")!.forkOf).toBeUndefined();
+    } finally {
+      agent.stop();
+    }
+  }, 30_000);
+
+  test("ACP with the fork capability: session/fork; a source turn first leaves the fork to replay", async () => {
+    const { agent, providers, adapter } = acpHarness(true);
+    try {
+      await run(adapter, request("src", "mock"));
+      providers.forkSession("src", "dst");
+      expect(thinking(await run(adapter, request("dst", "mock", history)))).toBe(`session=s2 cwd=${folder} fork=s1`);
+      expect(providers.bindings.get("dst:default", "mock")).toMatchObject({ vendorSessionId: "s2" });
+
+      // ACP can't fork at a point in the past: once the source runs on, a pending fork is dropped.
+      providers.forkSession("src", "late");
+      await run(adapter, request("src", "mock"));
+      expect(providers.bindings.get("late:default", "mock")).toBeUndefined();
+      expect(thinking(await run(adapter, request("late", "mock", history)))).toBe(`session=s3 cwd=${folder}`);
+    } finally {
+      agent.stop();
     }
   }, 30_000);
 });

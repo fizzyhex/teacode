@@ -10,6 +10,9 @@ let threadPolicy: unknown = null;
 let threadsStarted = 0;
 const threadCwds = new Map<string, string>();
 const pending = new Map<number, (result: unknown) => void>();
+/** Requests a test asks about (thread/turns/list, thread/fork), in order. */
+const methods: string[] = [];
+const forks = new Map<string, { from: string; lastTurnId: string | null }>();
 
 function send(msg: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify(msg)}\n`);
@@ -62,6 +65,8 @@ async function runTurn(threadId: string, params: any): Promise<void> {
     threadId,
     threadCwd: threadCwds.get(threadId) ?? null,
     turnCwd: params.cwd ?? null,
+    forkedFrom: forks.get(threadId) ?? null,
+    methods,
   };
   send({ method: "item/agentMessage/delta", params: { threadId, delta: JSON.stringify(report) } });
   send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed" } } });
@@ -87,6 +92,23 @@ async function handle(msg: any): Promise<void> {
       const threadId = params.threadId ?? `thread-${++threadsStarted}`;
       threadCwds.set(threadId, params.cwd);
       send({ id, result: { thread: { id: threadId } } });
+      return;
+    }
+    case "thread/turns/list":
+      // MOCK_CODEX_TURNS: the source thread's turns, newest first (JSON).
+      methods.push(method);
+      send({ id, result: { data: JSON.parse(process.env.MOCK_CODEX_TURNS ?? "[]"), nextCursor: null } });
+      return;
+    case "thread/fork": {
+      methods.push(method);
+      if (process.env.MOCK_CODEX_FORK === "reject") {
+        send({ id, error: { code: -32600, message: "no rollout for that thread" } });
+        return;
+      }
+      const threadId = `thread-${++threadsStarted}`;
+      threadCwds.set(threadId, params.cwd);
+      forks.set(threadId, { from: params.threadId, lastTurnId: params.lastTurnId ?? null });
+      send({ id, result: { thread: { id: threadId, forkedFromId: params.threadId } } });
       return;
     }
     case "turn/interrupt":

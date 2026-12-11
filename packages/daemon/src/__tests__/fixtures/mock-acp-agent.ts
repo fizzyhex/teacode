@@ -7,7 +7,7 @@ const rl = createInterface({ input: process.stdin });
 let nextId = 1000;
 const pending = new Map<number, (result: unknown) => void>();
 let cancelPrompt: (() => void) | null = null;
-const sessions = new Map<string, { model: string; effort: string; cwd?: string }>();
+const sessions = new Map<string, { model: string; effort: string; cwd?: string; forkedFrom?: string }>();
 
 function send(msg: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...msg })}\n`);
@@ -64,6 +64,8 @@ async function handle(msg: any): Promise<void> {
           protocolVersion: 1,
           agentCapabilities: {
             loadSession: false,
+            // MOCK_ACP_FORK=1: the agent can fork a session (`session/fork`).
+            ...(process.env.MOCK_ACP_FORK === "1" ? { sessionCapabilities: { fork: {} } } : {}),
             ...(process.env.MOCK_ACP_IMAGES === "1" ? { promptCapabilities: { image: true } } : {}),
           },
           agentInfo: { name: "mock", version: "9.9.9" },
@@ -78,6 +80,18 @@ async function handle(msg: any): Promise<void> {
       }
       const sessionId = `s${sessions.size + 1}`;
       const s = { model: "mock-large", effort: "medium", cwd: params.cwd as string };
+      sessions.set(sessionId, s);
+      send({ id, result: { sessionId, configOptions: configOptions(s) } });
+      return;
+    }
+    case "session/fork": {
+      const from = sessions.get(params.sessionId);
+      if (!from) {
+        send({ id, error: { code: -32602, message: "unknown session" } });
+        return;
+      }
+      const sessionId = `s${sessions.size + 1}`;
+      const s = { ...from, cwd: params.cwd as string, forkedFrom: params.sessionId as string };
       sessions.set(sessionId, s);
       send({ id, result: { sessionId, configOptions: configOptions(s) } });
       return;
@@ -115,7 +129,7 @@ async function handle(msg: any): Promise<void> {
         send({ id, result: { stopReason: "cancelled" } });
         return;
       }
-      update(sid, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: `session=${sid} cwd=${s.cwd}` } });
+      update(sid, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: `session=${sid} cwd=${s.cwd}${s.forkedFrom ? ` fork=${s.forkedFrom}` : ""}` } });
       update(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `model=${s.model} effort=${s.effort}` } });
       update(sid, {
         sessionUpdate: "plan",

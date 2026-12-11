@@ -681,6 +681,12 @@ export class ModelRegistry {
     this.providers?.forgetSession(sessionKey);
   }
 
+  /** A teacode session was forked: the vendor agents' own conversations are forked with it where they can be. */
+  forkNative(srcSessionKey: string, dstSessionKey: string): void {
+    for (const adapter of new Set(this.customAdapters.values())) adapter.fork?.(srcSessionKey, dstSessionKey);
+    this.providers?.forkSession(srcSessionKey, dstSessionKey);
+  }
+
   setDaemonHttpUrl(url: string, token?: string): void {
     this.agyAdapter.setDaemonHttpUrl(url, token);
     this.providers?.setDaemonHttpUrl(url, token);

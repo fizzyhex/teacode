@@ -11,7 +11,11 @@ import { describeInput } from "./describe-input.ts";
 const argv = process.argv.slice(2);
 const resumeAt = argv.indexOf("--resume");
 const resume = resumeAt >= 0 ? argv[resumeAt + 1] : undefined;
-const sessionId = resume ?? `claude-${randomUUID()}`;
+// `--fork-session`: the resumed conversation is copied under a new id (up to `--resume-session-at`).
+const forkSession = argv.includes("--fork-session");
+const resumeSessionAtIdx = argv.indexOf("--resume-session-at");
+const resumeSessionAt = resumeSessionAtIdx >= 0 ? argv[resumeSessionAtIdx + 1] : null;
+const sessionId = resume && !forkSession ? resume : `claude-${randomUUID()}`;
 let waitingTool: string | null = null;
 // `--settings <file>`: its env, as Claude layers it over the user's settings.
 const settingsAt = argv.indexOf("--settings");
@@ -63,6 +67,9 @@ function onUser(text: string): void {
   const report = {
     cwd: process.cwd(),
     resume: resume ?? null,
+    forkSession,
+    resumeSessionAt,
+    sessionId,
     pid: process.pid,
     seeded: text.includes("<prior_conversation>"),
     permissionMode,

@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import type { AgentCommand, ModelInfo, PermissionOption, ReasoningLevel, UsageLimit } from "@teacode/protocol";
@@ -404,6 +404,8 @@ class ClaudeCodeSession {
       model: string;
       effort?: string;
       resume?: string;
+      /** With `resume`: copy that conversation, up to this message (`--resume-session-at`), under a new id. */
+      fork?: { at?: string };
       mcpConfig?: string;
       systemPrompt?: string;
       onSessionId: (id: string) => void;
@@ -447,6 +449,10 @@ class ClaudeCodeSession {
     // (Claude's own ~/.claude.json and .mcp.json servers included, imported by the daemon).
     if (opts.mcpConfig) argv.push("--mcp-config", opts.mcpConfig, "--strict-mcp-config");
     if (opts.resume) argv.push("--resume", opts.resume);
+    if (opts.resume && opts.fork) {
+      if (opts.fork.at) argv.push("--resume-session-at", opts.fork.at);
+      argv.push("--fork-session");
+    }
     if (this.permissionMode) argv.push("--permission-mode", this.permissionMode);
     // Layered over the user's own settings for this process only; their files stay untouched.
     if (opts.approval?.settingsFile) argv.push("--settings", opts.approval.settingsFile);
@@ -799,15 +805,50 @@ class ClaudeCodeSession {
 
 /** True if Claude Code still has the transcript for `sessionId` (any project folder). */
 export function claudeTranscriptExists(sessionId: string): boolean {
+  return claudeTranscriptPath(sessionId) !== null;
+}
+
+function claudeTranscriptPath(sessionId: string): string | null {
+  if (!sessionId) return null;
   const root = join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "projects");
   try {
     for (const dir of readdirSync(root)) {
-      if (existsSync(join(root, dir, `${sessionId}.jsonl`))) return true;
+      const path = join(root, dir, `${sessionId}.jsonl`);
+      if (existsSync(path)) return path;
     }
   } catch {
     // No projects folder yet.
   }
-  return false;
+  return null;
+}
+
+/**
+ * The uuid of the last message in Claude Code's transcript for `sessionId`
+ * (`--resume-session-at` takes it), leaving out subagent (sidechain) lines.
+ * Null when there is no transcript or no message in it.
+ */
+export function claudeTranscriptTip(sessionId: string): string | null {
+  const path = claudeTranscriptPath(sessionId);
+  if (!path) return null;
+  let lines: string[];
+  try {
+    lines = readFileSync(path, "utf8").split("\n");
+  } catch {
+    return null;
+  }
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!.trim();
+    if (!line) continue;
+    try {
+      const entry = JSON.parse(line) as { type?: unknown; uuid?: unknown; isSidechain?: unknown };
+      if ((entry.type === "user" || entry.type === "assistant") && typeof entry.uuid === "string" && entry.isSidechain !== true) {
+        return entry.uuid;
+      }
+    } catch {
+      // A line cut short (still being written): skip it.
+    }
+  }
+  return null;
 }
 
 export interface ClaudeBinarySource {
@@ -944,7 +985,15 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
     } else {
       if (session?.busy) throw new Error("Claude Code is still finishing the previous turn.");
       let binding = this.bindings.get(key, this.spec.id);
-      if (binding && !claudeTranscriptExists(binding.vendorSessionId)) {
+      if (binding?.forkOf) {
+        // A forked teacode session's first turn: Claude copies the source's
+        // conversation (up to the fork point) under a new id. Without the source
+        // transcript, or from another folder, the transcript is replayed instead.
+        if (!binding.forkAt || !claudeTranscriptExists(binding.forkOf) || (binding.cwd && !sameCwd(binding.cwd, cwd))) {
+          this.bindings.delete(key);
+          binding = undefined;
+        }
+      } else if (binding && !claudeTranscriptExists(binding.vendorSessionId)) {
         // `--resume` exits immediately for a session Claude no longer has.
         this.bindings.delete(key);
         binding = undefined;
@@ -960,6 +1009,8 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
         ? writeMcpConfigFile({ mcpServers: { [mcp.name]: { type: "stdio", command: mcp.command, args: mcp.args, env: mcp.env } } })
         : undefined;
       fresh = !binding;
+      const forkOf = binding?.forkOf;
+      let gotId = false;
       const settingsFile = Object.keys(launch.env).length > 0 ? writeClaudeSettingsFile(launch.env) : undefined;
       const mainChat = !req.subagentId && (!req.role || req.role === "default");
       const suggestFor = mainChat && req.sessionId ? req.sessionId : undefined;
@@ -976,11 +1027,19 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
         systemPrompt: req.role === "licensing" ? LICENSING_SYSTEM_PROMPT : NATIVE_AGENT_INSTRUCTIONS,
         model: req.model.id,
         effort,
-        resume: binding?.vendorSessionId,
+        resume: forkOf ?? binding?.vendorSessionId,
+        fork: forkOf ? { at: binding?.forkAt } : undefined,
         mcpConfig,
         approval: { launch, settingsFile, sessionId: req.sessionId ?? "" },
-        onSessionId: (id) => this.bindings.set(key, { providerId: this.spec.id, vendorSessionId: id, cwd }),
+        onSessionId: (id) => {
+          // A fork's copy has its own id: the source's never becomes this binding.
+          if (forkOf && id === forkOf) return;
+          gotId = true;
+          this.bindings.set(key, { providerId: this.spec.id, vendorSessionId: id, cwd });
+        },
         onExit: () => {
+          // A fork Claude couldn't make (the fork point is gone): the next turn replays the transcript.
+          if (forkOf && !gotId && this.bindings.get(key, this.spec.id)?.forkOf === forkOf) this.bindings.delete(key);
           if (mcpConfig) rmSync(mcpConfig, { force: true });
           if (settingsFile) rmSync(settingsFile, { force: true });
           if (this.sessions.get(key) === session) this.sessions.delete(key);

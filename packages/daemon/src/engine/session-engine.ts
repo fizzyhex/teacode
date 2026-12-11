@@ -33,8 +33,8 @@ import type {
   UsageLimit,
   UserMessage,
 } from "@teacode/protocol";
-import { instanceLabel, mentionedDevices, parseModelHandle, pillLabel, scanAgentHandles } from "@teacode/protocol";
-import { SessionStore, markTipSent, tipSentInWindow, type SessionLogEntry, type SessionMeta, type UnreadPayload } from "../storage/session-store.ts";
+import { instanceLabel, isPeerSessionRef, mentionedDevices, parseModelHandle, pillLabel, scanAgentHandles } from "@teacode/protocol";
+import { SessionStore, markTipSent, newSessionId, tipSentInWindow, type SessionLogEntry, type SessionMeta, type UnreadPayload } from "../storage/session-store.ts";
 import { createLazyFolder, removeEmptyFolder } from "../storage/session-folder.ts";
 import {
   activitySince,
@@ -48,6 +48,7 @@ import {
 import { endOfTurnDelivery, frameNoFollowUp } from "./no-follow-up.ts";
 import {
   getSessionTmpDir,
+  isSafeId,
   resolveCwd,
   resolveSessionSectionFile,
   toDisplayPath,
@@ -1202,6 +1203,29 @@ export class SessionEngine {
 
   async createSession(opts: { cwd?: string; title?: string } = {}): Promise<SessionSummary> {
     const meta = await this.store.createSession(opts);
+    this.watcher.watchSession(meta.id);
+    const summary = this.enrichSummary(this.store.toSummary(meta, 0, 0));
+    this.emit({ type: "session.updated", session: summary });
+    return summary;
+  }
+
+  /**
+   * A new session that starts as a copy of `sessionId` and carries on on its
+   * own (see `SessionStore.forkSession` for what is copied). A running turn is
+   * left out: the fork ends at the last finished one. The vendor agents'
+   * conversations are forked with it where they can be; otherwise the fork's
+   * first turn replays the transcript. Announced like a new session.
+   */
+  async forkSession(sessionId: string, opts: { title?: string } = {}): Promise<SessionSummary> {
+    if (isPeerSessionRef(sessionId)) {
+      throw new Error("That session is on another device: only sessions on this device can be forked here.");
+    }
+    const src = isSafeId(sessionId) ? await this.store.loadMeta(sessionId) : null;
+    if (!src) throw new Error(`Session ${sessionId} not found`);
+    const inFlight = this.activeTurns.has(sessionId) || Boolean(src.inFlightTurnId);
+    const { meta } = await this.store.forkSession(sessionId, newSessionId(), { title: opts.title, cutInFlight: inFlight });
+    // Mid-turn, the vendor's conversation already holds part of the running turn.
+    if (!inFlight) this.registry.forkNative(sessionId, meta.id);
     this.watcher.watchSession(meta.id);
     const summary = this.enrichSummary(this.store.toSummary(meta, 0, 0));
     this.emit({ type: "session.updated", session: summary });

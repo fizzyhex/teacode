@@ -1,3 +1,4 @@
+import { constants as fsConstants } from "node:fs";
 import { copyFile, mkdir, readdir, readFile, rename, rm, stat, writeFile, appendFile } from "node:fs/promises";
 import { writeFileAtomic } from "./atomic-write.ts";
 import { basename, extname, join, resolve } from "node:path";
@@ -358,6 +359,70 @@ export function markTipSent(meta: TipHolder, tip: TipFlag, windowId: string): vo
   meta.tipWindows = { ...meta.tipWindows, [tip]: windowId };
 }
 
+/** A new session's id (8 hex characters), as `createSession` and `forkSession` make them. */
+export function newSessionId(): string {
+  return randomUUID().slice(0, 8);
+}
+
+/** What `forkSession` copied, for the caller (and tests). */
+export interface ForkResult {
+  meta: SessionMeta;
+  /** Log entries left out because they belong to the turn that was running (none without one). */
+  droppedEntries: number;
+}
+
+/**
+ * Rewrites `<chat|tmp root>/<srcId>` (absolute, either slash, and the
+ * `~/.chat/` / `~/.tmp/` display forms) to the same place under `dstId`.
+ */
+function sessionPathRewriter(paths: StoragePaths, srcId: string, dstId: string): (text: string) => string {
+  const pairs: Array<[string, string]> = [];
+  for (const [from, to] of [
+    [getSessionChatDir(paths, srcId), getSessionChatDir(paths, dstId)],
+    [getSessionTmpDir(paths, srcId), getSessionTmpDir(paths, dstId)],
+  ] as const) {
+    const abs = resolve(from);
+    const absTo = resolve(to);
+    pairs.push([abs, absTo]);
+    pairs.push([abs.replace(/\\/g, "/"), absTo.replace(/\\/g, "/")]);
+  }
+  pairs.push([`~/.chat/${srcId}`, `~/.chat/${dstId}`], [`~/.tmp/${srcId}`, `~/.tmp/${dstId}`]);
+  const escape = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const byKey = new Map(pairs.map(([from, to]) => [process.platform === "win32" ? from.toLowerCase() : from, to]));
+  // Longest first; the id must end there (not `<srcId>x`).
+  const re = new RegExp(
+    `(${[...byKey.keys()].sort((a, b) => b.length - a.length).map(escape).join("|")})(?![A-Za-z0-9_-])`,
+    process.platform === "win32" ? "gi" : "g",
+  );
+  return (text) =>
+    text.includes(srcId) ? text.replace(re, (m) => byKey.get(process.platform === "win32" ? m.toLowerCase() : m) ?? m) : text;
+}
+
+/** Every string in `value` (deep) through `fn`. */
+function mapStrings<T>(value: T, fn: (s: string) => string): T {
+  if (typeof value === "string") return fn(value) as T;
+  if (Array.isArray(value)) return value.map((v) => mapStrings(v, fn)) as T;
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) out[k] = mapStrings(v, fn);
+    return out as T;
+  }
+  return value;
+}
+
+/** Copies a folder's files (recursively), as reflinks where the file system can. */
+async function copyTree(from: string, to: string, skip: (name: string, isDir: boolean) => boolean = () => false): Promise<void> {
+  const entries = await readdir(from, { withFileTypes: true }).catch(() => []);
+  await mkdir(to, { recursive: true });
+  for (const ent of entries) {
+    if (skip(ent.name, ent.isDirectory())) continue;
+    const src = join(from, ent.name);
+    const dst = join(to, ent.name);
+    if (ent.isDirectory()) await copyTree(src, dst);
+    else if (ent.isFile()) await copyFile(src, dst, fsConstants.COPYFILE_FICLONE).catch(() => {});
+  }
+}
+
 export class SessionStore {
   readonly paths: StoragePaths;
   private readonly lastCheckboxWrites = new Map<string, string>();
@@ -481,7 +546,7 @@ export class SessionStore {
 
   async createSession(opts: { cwd?: string; title?: string; id?: string } = {}): Promise<SessionMeta> {
     await this.ensureRoots();
-    const id = opts.id ?? randomUUID().slice(0, 8);
+    const id = opts.id ?? newSessionId();
     const now = new Date().toISOString();
     const chatDir = getSessionChatDir(this.paths, id);
     const tmpDir = getSessionTmpDir(this.paths, id);
@@ -508,6 +573,119 @@ export class SessionStore {
 
     await this.saveMeta(meta);
     return meta;
+  }
+
+  /**
+   * A copy of session `srcId` as `newId`, carrying on independently. With
+   * `cutInFlight` (a turn is running, or was when the daemon stopped), the log
+   * ends at the last finished turn, and what that turn wrote is left out.
+   *
+   * Per file of the source's chat folder:
+   * - `meta.json`: new id, title `<title> (fork)` (or `opts.title`), new
+   *   created time. No turn in flight, no `autoCwd` (the fork never deletes the
+   *   source's folder; `cwd` still points at it), no browser tabs (they belong
+   *   to the source's page). Agents, approval mode, tips and section numbering stay.
+   * - `session.jsonl`: copied (cut as above), paths into the source's folders rewritten.
+   * - `*.md` sections: copied, paths rewritten; not those the cut turn wrote.
+   * - `ask-*.md`: answered or dismissed ones are history and are copied; a
+   *   pending one waits on the source's turn and is left out.
+   * - `media`: copied (attachments the log points at).
+   * - `sub-<id>` folders (subagents), `archive` (`/clear` undo), `schedule.json` and
+   *   `queue.json` (scheduled messages): left out; they belong to the source's runs.
+   * - Other files: copied as they are; other folders: left out.
+   * The tmp folder (tool logs, spills, captures the log points at) is copied, its subagent folders aside.
+   */
+  async forkSession(
+    srcId: string,
+    newId: string,
+    opts: { title?: string; cutInFlight?: boolean } = {},
+  ): Promise<ForkResult> {
+    const src = await this.loadMeta(srcId);
+    if (!src) throw new Error(`Session ${srcId} not found`);
+    await this.ensureRoots();
+    const srcChat = getSessionChatDir(this.paths, srcId);
+    const srcTmp = getSessionTmpDir(this.paths, srcId);
+    const dstChat = getSessionChatDir(this.paths, newId);
+    const dstTmp = getSessionTmpDir(this.paths, newId);
+    // Not recursive: an existing folder (an id already taken) fails here.
+    await mkdir(dstChat);
+    const rewrite = sessionPathRewriter(this.paths, srcId, newId);
+    try {
+      let entries = await this.readLog(srcId);
+      let droppedEntries = 0;
+      let cutTime = Number.POSITIVE_INFINITY;
+      const cutSections = new Set<string>();
+      if (opts.cutInFlight || Boolean(src.inFlightTurnId)) {
+        const keep = entries.findLastIndex((e) => e.type === "turn") + 1;
+        const dropped = entries.slice(keep);
+        if (dropped.length > 0) {
+          cutTime = Date.parse(dropped[0]!.timestamp);
+          for (const e of dropped) {
+            if (e.type === "section_author") cutSections.add(e.sectionId);
+            if (e.type === "assistant" && e.sectionId) cutSections.add(e.sectionId);
+          }
+          entries = entries.slice(0, keep);
+          droppedEntries = dropped.length;
+        }
+      }
+      const written = async (path: string) => {
+        const info = await stat(path).catch(() => null);
+        return info ? info.birthtimeMs || info.mtimeMs : 0;
+      };
+
+      for (const ent of await readdir(srcChat, { withFileTypes: true })) {
+        const from = join(srcChat, ent.name);
+        const to = join(dstChat, ent.name);
+        if (ent.isDirectory()) {
+          if (ent.name === "media") await copyTree(from, to);
+          continue;
+        }
+        if (!ent.isFile()) continue;
+        if (ent.name === "meta.json" || ent.name === "session.jsonl") continue;
+        if (ent.name === "schedule.json" || ent.name === "queue.json") continue;
+        if (ent.name.toLowerCase().endsWith(".md")) {
+          const sectionId = basename(ent.name, extname(ent.name));
+          if (cutSections.has(sectionId) || (await written(from)) >= cutTime) continue;
+          const text = await readFile(from, "utf8").catch(() => null);
+          if (text === null) continue;
+          if (isAskFileName(ent.name) && /^status:\s*"pending"\s*$/m.test(text)) continue;
+          await writeFile(to, rewrite(text), "utf8");
+          continue;
+        }
+        await copyFile(from, to, fsConstants.COPYFILE_FICLONE).catch(() => {});
+      }
+
+      await copyTree(srcTmp, dstTmp, (name, isDir) => isDir && name.startsWith("sub-"));
+      const log = entries.map((e) => JSON.stringify(mapStrings(e, rewrite))).join("\n");
+      await writeFile(join(dstChat, "session.jsonl"), log ? `${log}\n` : "", "utf8");
+
+      const now = new Date().toISOString();
+      const title = opts.title?.replace(/\s+/g, " ").trim();
+      const {
+        autoCwd: _autoCwd,
+        browsers: _browsers,
+        titleRev: _titleRev,
+        userTitle,
+        ...kept
+      } = src;
+      const meta: SessionMeta = {
+        ...kept,
+        id: newId,
+        title: title || `${src.title} (fork)`,
+        ...(title || userTitle ? { userTitle: true } : {}),
+        pinnedSections: src.pinnedSections.map(rewrite),
+        activeAgents: [...src.activeAgents],
+        createdAt: now,
+        updatedAt: now,
+        inFlightTurnId: null,
+      };
+      await this.saveMeta(meta);
+      return { meta, droppedEntries };
+    } catch (err) {
+      await rm(dstChat, { recursive: true, force: true }).catch(() => {});
+      await rm(dstTmp, { recursive: true, force: true }).catch(() => {});
+      throw err;
+    }
   }
 
   async createSubagentDir(sessionId: string, subagentId: string): Promise<string> {

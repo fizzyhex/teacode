@@ -15,6 +15,7 @@ import {
   isTeacodeBashTool,
   NATIVE_AGENT_INSTRUCTIONS,
   NativeSessionBindings,
+  type NativeSessionBinding,
   oneLine,
   promptForTurn,
   reasoningFromVendor,
@@ -699,7 +700,21 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
     }
     await server.start();
     const config = this.threadConfig(req);
-    const bound = this.bindings.get(key, this.spec.id);
+    let bound = this.bindings.get(key, this.spec.id);
+    if (bound?.forkOf) {
+      // A forked teacode session's first turn: Codex copies the source thread
+      // through the last turn it had finished when the session was forked.
+      try {
+        const threadId = await this.forkThread(server, req, bound, cwd, config);
+        this.threads.set(key, { threadId, generation: server.generation });
+        this.bindings.set(key, { providerId: this.spec.id, vendorSessionId: threadId, cwd });
+        return { threadId, fresh: false };
+      } catch {
+        // Can't fork it (gone, too old, or the source moved on): replay the transcript.
+        this.bindings.delete(key);
+        bound = undefined;
+      }
+    }
     if (bound) {
       try {
         const res = await server.request("thread/resume", { threadId: bound.vendorSessionId, cwd, ...codexThreadPolicy(await this.permissions.vendorPlan(req.sessionId ?? "", this.spec.id)), config, excludeTurns: true }, 60_000);
@@ -722,6 +737,46 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
     this.threads.set(key, { threadId, generation: server.generation });
     this.bindings.set(key, { providerId: this.spec.id, vendorSessionId: threadId, cwd });
     return { threadId, fresh: true };
+  }
+
+  /**
+   * `thread/fork` of `bound.forkOf` through the last turn finished by
+   * `bound.forkedAt`, so turns the source ran after the teacode fork stay out.
+   */
+  private async forkThread(
+    server: CodexServer,
+    req: StreamRequest,
+    bound: NativeSessionBinding,
+    cwd: string,
+    config: Record<string, unknown>,
+  ): Promise<string> {
+    const source = bound.forkOf!;
+    const forkedAt = bound.forkedAt ? Date.parse(bound.forkedAt) / 1000 : Number.NaN;
+    if (!Number.isFinite(forkedAt)) throw new Error("No fork time");
+    // Newest first.
+    const listed = await server.request("thread/turns/list", { threadId: source, limit: 50, itemsView: "notLoaded" }, 30_000);
+    const turns = (Array.isArray(listed.data) ? listed.data : []) as Array<{ id?: string; status?: string; completedAt?: number | null }>;
+    let lastTurnId: string | undefined;
+    if (turns.length > 0) {
+      const last = turns.find((t) => typeof t.id === "string" && t.status !== "inProgress" && typeof t.completedAt === "number" && t.completedAt <= forkedAt);
+      if (!last) throw new Error("No turn finished before the fork");
+      lastTurnId = last.id;
+    }
+    const res = await server.request(
+      "thread/fork",
+      {
+        threadId: source,
+        ...(lastTurnId ? { lastTurnId } : {}),
+        cwd,
+        ...codexThreadPolicy(await this.permissions.vendorPlan(req.sessionId ?? "", this.spec.id)),
+        config,
+        excludeTurns: true,
+      },
+      60_000,
+    );
+    const threadId = (res.thread as { id?: string } | undefined)?.id;
+    if (!threadId || threadId === source) throw new Error("Codex returned no forked thread id");
+    return threadId;
   }
 
   private async runTurn(req: StreamRequest, queue: ChunkQueue): Promise<void> {

@@ -13,7 +13,7 @@ import type {
   UsageLimit,
 } from "@teacode/protocol";
 import { AcpAgent, AcpProviderAdapter, AuthRequiredError } from "../models/native/acp.ts";
-import { ClaudeCodeAdapter, probeClaudeCode } from "../models/native/claude-code.ts";
+import { ClaudeCodeAdapter, claudeTranscriptTip, probeClaudeCode } from "../models/native/claude-code.ts";
 import { AgentCommandCatalog } from "../models/native/command-catalog.ts";
 import { CodexAppServerAdapter } from "../models/native/codex.ts";
 import { NativeSessionBindings, defaultBindingsFile, teacodeHome } from "../models/native/common.ts";
@@ -558,6 +558,20 @@ export class ProviderManager {
     this.claude?.forget(sessionKey);
     this.codex?.forget(sessionKey);
     this.bindings.deleteSession(sessionKey);
+  }
+
+  /**
+   * A teacode session was forked: each vendor conversation of `srcSessionKey`
+   * gets a pending copy for `dstSessionKey`, made at the fork's first turn.
+   * Claude Code's copy ends at the source's last message now; one that can't
+   * be pinned is left out (the fork replays the transcript).
+   */
+  forkSession(srcSessionKey: string, dstSessionKey: string): number {
+    return this.bindings.fork(srcSessionKey, dstSessionKey, (binding) => {
+      if (this.states.get(binding.providerId)?.spec.protocol !== "claude-code") return {};
+      const at = claudeTranscriptTip(binding.vendorSessionId);
+      return at ? { forkAt: at } : null;
+    });
   }
 
   shutdown(): void {

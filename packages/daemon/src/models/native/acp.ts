@@ -589,12 +589,40 @@ export class AcpProviderAdapter implements ModelProviderAdapter {
     const instructions = req.role === "licensing" ? LICENSING_SYSTEM_PROMPT : NATIVE_AGENT_INSTRUCTIONS;
     const meta = agent.spec.instructions === "meta-rules" ? { _meta: { rules: instructions } } : {};
 
-    const bound = this.bindings.get(key, agent.spec.id);
+    let bound = this.bindings.get(key, agent.spec.id);
     const caps = agent.capabilities;
     const sessionCaps = (caps.sessionCapabilities as Record<string, unknown>) ?? {};
     // A session is loaded in the folder it was made in; agents keep their
     // history per folder, so after a folder change start fresh with the transcript.
     const sameFolder = !bound?.cwd || sameCwd(bound.cwd, cwd);
+    if (bound?.forkOf) {
+      // A forked teacode session's first turn: the agent copies the source
+      // session (`session/fork`), if it can. Otherwise the transcript is replayed.
+      const forkOf = bound.forkOf;
+      this.bindings.delete(key);
+      bound = undefined;
+      if (sessionCaps.fork && sameFolder) {
+        try {
+          const result = await agent.request("session/fork", { sessionId: forkOf, cwd, mcpServers, ...meta }, 120_000);
+          const acpSessionId = typeof result.sessionId === "string" ? result.sessionId : "";
+          if (acpSessionId && acpSessionId !== forkOf) {
+            const session: LiveSession = {
+              providerId: agent.spec.id,
+              generation: agent.generation,
+              acpSessionId,
+              cwd,
+              controls: parseSessionControls(result),
+            };
+            this.live.set(key, session);
+            this.bindings.set(key, { providerId: agent.spec.id, vendorSessionId: acpSessionId, cwd });
+            return { session, fresh: false };
+          }
+        } catch (err) {
+          if (err instanceof AuthRequiredError) throw err;
+          // Fall through to a fresh session seeded with the transcript.
+        }
+      }
+    }
     if (bound && sameFolder && (caps.loadSession === true || sessionCaps.resume)) {
       const method = sessionCaps.resume ? "session/resume" : "session/load";
       try {
@@ -681,6 +709,8 @@ export class AcpProviderAdapter implements ModelProviderAdapter {
       throw err instanceof AuthRequiredError ? signInError() : err;
     }
     const { session, fresh } = opened;
+    // ACP can't fork at a point in the past: forks of this session not made yet would now carry this turn.
+    this.bindings.dropPendingForksOf(agent.spec.id, session.acpSessionId);
     await this.applyModel(agent, session, req);
 
     const tools = new Map<string, ToolState>();

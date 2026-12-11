@@ -192,4 +192,10 @@ export interface ModelProviderAdapter {
    * `/clear`, the next turn starts a fresh native session instead of resuming.
    */
   forget?(sessionKey: string): void;
+  /**
+   * A teacode session was forked: `dstSessionKey` carries on from the agent's
+   * own conversation for `srcSessionKey` as it is now, if the agent can copy it.
+   * Without this the fork's first turn replays the transcript.
+   */
+  fork?(srcSessionKey: string, dstSessionKey: string): void;
 }
