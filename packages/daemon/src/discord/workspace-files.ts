@@ -1,7 +1,9 @@
 // What `/workspace` may list and read, by the rules /files gives share-link
 // guests (server/web.ts serveSessionFile; __tests__/guest-files.test.ts):
-//  - The owner: anything under the session's folder (outside it is refused),
-//    though never the daemon's own home (tokens, settings).
+//  - The owner: anything under the session's folder (outside it is refused,
+//    as is a symlink or junction that leads out of it), though never the
+//    daemon's own home (tokens, settings) nor teacode's transcripts and
+//    scratch folders (~/.chat, ~/.tmp): not listed, entered or read.
 //  - A guest (chat or drive): only inside the session's folder, and only a
 //    folder that stands for a project (not a drive root or the home folder).
 //    Names like keys, credentials and secrets (under every name Windows gives
@@ -16,7 +18,7 @@ import { homedir } from "node:os";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { canonicalPath, guestDeniedName, isInside, samePath, sessionWorkspace, withCanonical } from "../server/web.ts";
 import { hardLinkNames } from "../server/hard-links.ts";
-import { resolveCwd } from "../storage/paths.ts";
+import { getDefaultStoragePaths, resolveCwd } from "../storage/paths.ts";
 
 export interface Workspace {
   /** The folder as written (what paths are checked and shown against). */
@@ -45,7 +47,9 @@ export const REFUSAL_TEXT: Record<Refusal, string> = {
 
 /** The folder `/workspace` works in for this session and viewer; a string says why there is none. */
 export function workspaceOf(cwd: string | undefined, guest: boolean, denyRoots: readonly string[]): Workspace | string {
-  const deny = denyRoots.flatMap((root) => withCanonical(resolve(root)));
+  // Every session's transcripts and scratch files, besides the daemon's home.
+  const { chatRoot, tmpRoot } = getDefaultStoragePaths();
+  const deny = [...denyRoots, chatRoot, tmpRoot].flatMap((root) => withCanonical(resolve(root)));
   if (guest) {
     const ws = sessionWorkspace(cwd);
     if (!ws) return "-# This session has no project folder to browse.";
@@ -93,9 +97,10 @@ export function checkDir(ws: Workspace, abs: string): Refusal | null {
     if (ws.guest) {
       // No symlink or junction anywhere along it.
       if (!samePath(realpathSync(abs), abs)) return "denied";
-      const real = canonicalPath(abs);
-      if (!isInside(real, ws.real) || refusedName(ws, real, true)) return "denied";
     }
+    // Where it really is: inside the folder, and not a denied root reached some other way.
+    const real = canonicalPath(abs);
+    if (!isInside(real, ws.real) || refusedName(ws, real, true)) return "denied";
     return null;
   } catch {
     return "missing";
@@ -111,11 +116,13 @@ export async function listDir(ws: Workspace, abs: string): Promise<DirEntry[]> {
     if (refusedName(ws, path)) continue;
     let dir = e.isDirectory();
     if (e.isSymbolicLink()) {
-      // A guest never follows a link; the owner sees where it leads.
+      // A guest never follows a link; the owner does while it stays in the folder (and out of denied roots).
       if (ws.guest) continue;
       try {
         const st = statSync(path);
         if (!st.isDirectory() && !st.isFile()) continue;
+        const real = canonicalPath(path);
+        if (!isInside(real, ws.real) || refusedName(ws, real, true)) continue;
         dir = st.isDirectory();
       } catch {
         continue;
@@ -161,7 +168,11 @@ export async function readFileChecked(ws: Workspace, abs: string, max: number): 
         const names = await hardLinkNames(real);
         if (!names?.every((n) => isInside(n, ws.real) && !refusedName(ws, n, true))) return "denied";
       }
-    } else if (ws.denyRoots.some((root) => isInside(canonicalPathOr(abs), root))) return "denied";
+    } else {
+      // The owner too: what it really is must be in the folder, and not in a denied root.
+      const real = canonicalPathOr(abs);
+      if (!isInside(real, ws.real) || refusedName(ws, real, true)) return "denied";
+    }
     const size = Number(st.size);
     const want = Math.min(size, max);
     const bytes = new Uint8Array(want);

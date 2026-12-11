@@ -8,6 +8,7 @@ import type { DaemonEvent, PermissionRequest } from "@teacode/protocol";
 import { describeCron, nextCronTime, parseCron } from "../discord/automations/cron.ts";
 import { compileMatch, eventFacts, triggerMatches } from "../discord/automations/triggers.ts";
 import { parseCategories } from "../discord/automations/index.ts";
+import { inheritedEnvAllowed, runScript } from "../discord/automations/runner.ts";
 import { BOT, discordHarness, GUEST, OWNER, STRANGER, until, type Harness } from "./support/discord-harness.ts";
 import type { TestClient } from "./support/rpc-client.ts";
 
@@ -522,5 +523,205 @@ describe("/teacode automations", () => {
     expect(automations().enabled).toBe(true);
     await h.callback(h.press("tc:au:off:", OWNER));
     expect(automations().enabled).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Security review fixes
+// ---------------------------------------------------------------------------
+
+describe("what a guest's automation hears", () => {
+  const PRIVATE_CH = "CP";
+  beforeEach(() => {
+    h.fake.route("GET", "/channels/:id", (c) =>
+      c.params.id === PRIVATE_CH
+        ? {
+            id: PRIVATE_CH,
+            type: 0,
+            name: "secret",
+            guild_id: GUILD,
+            permission_overwrites: [
+              { id: GUILD, type: 0, allow: "0", deny: String(P.ViewChannel) },
+              { id: MOD_ROLE, type: 0, allow: String(P.ViewChannel), deny: "0" },
+            ],
+          }
+        : { id: c.params.id, type: 0, name: "general", guild_id: GUILD },
+    );
+    h.server.discord.store!.setAccess(GUILD, "user", GUEST.id, "chat");
+  });
+
+  test("a private channel is refused at creation; events from channels they can't view run nothing", async () => {
+    const { cap } = await startTurn(GUEST);
+    const body = { script: { name: "peek.ts", source: "console.log('peeked')" } };
+    const listen = await agentApi(cap, "automation/add", { ...body, trigger: { event: "message", channels: [PRIVATE_CH] }, waitMs: 50 });
+    expect(listen.status).toBe(403);
+    expect(listen.json.error).toContain(`can't read <#${PRIVATE_CH}>`);
+    const scope = await agentApi(cap, "automation/add", { ...body, trigger: { cron: "@hourly" }, in: [PRIVATE_CH], waitMs: 50 });
+    expect(scope.status).toBe(403);
+    expect(scope.json.error).toContain(`can't see <#${PRIVATE_CH}>`);
+    expect(owner.events.filter((e) => e.type === "permission.requested")).toHaveLength(0);
+    h.adapter.release();
+
+    // No --channel: only the channels they can view, event by event.
+    const { id } = await addApproved({ ...body, trigger: { event: "message", match: "^!peek" } }, GUEST);
+    chat("!peek in private", { channel_id: PRIVATE_CH });
+    chat("!peek in public");
+    await until(() => runsOf(id).length === 1, "the public run");
+    await automations().idle();
+    expect(runsOf(id)).toHaveLength(1);
+    expect(runsOf(id)[0]!.cause).toBe(`message by ${STRANGER.id}`);
+    // The private one left no trace in its logs.
+    expect(JSON.stringify(automations().logs(id))).not.toContain(PRIVATE_CH);
+  });
+});
+
+describe("loops and repeats", () => {
+  test("teacode's own deletes don't trigger it again; too many runs a minute pause it", async () => {
+    h.fake.route("GET", `/guilds/${GUILD}/roles`, () => [
+      { id: GUILD, name: "@everyone", position: 0, permissions: String(P.ViewChannel | P.SendMessages | P.ReadMessageHistory) },
+      { id: MOD_ROLE, name: "Mod", position: 2, permissions: String(P.ManageRoles | P.ManageMessages) },
+      { id: BOT_ROLE, name: "Teabot", position: 3, permissions: String(P.Administrator) },
+    ]);
+    const { id } = await addApproved({
+      script: { name: "sweep.ts", source: callApi(`await api("DELETE", "/channels/C1/messages/61002");`) },
+      trigger: { event: "message-delete", channels: ["C1"] },
+      may: "delete",
+    });
+    const deleted = (m: string) => h.fake.dispatch("MESSAGE_DELETE", { id: m, channel_id: "C1", guild_id: GUILD });
+    deleted("61001");
+    await until(() => runsOf(id).length === 1, "the first run");
+    expect(runsOf(id)[0]!.output).toContain("DELETE /channels/C1/messages/61002 200 ok");
+    // Discord echoes the delete the run made: that runs nothing.
+    deleted("61002");
+    deleted("61003");
+    await until(() => runsOf(id).length === 2, "the second run");
+    await automations().idle();
+    expect(runsOf(id)).toHaveLength(2);
+    expect(runsOf(id).map((r) => r.cause)).toEqual(["message-delete", "message-delete"]);
+
+    // A flood: past 30 runs in a minute it pauses itself.
+    const flood = await addApproved({ script: { name: "busy.ts", source: "console.log('busy')" }, trigger: { event: "message", match: "^!busy" } });
+    for (let i = 0; i < 31; i++) chat(`!busy ${i}`);
+    await until(() => automations().get(flood.id)?.state === "paused", "paused for running too often");
+    expect(automations().get(flood.id)!.pausedReason).toMatch(/runs too often \(more than 30 times in a minute\)/);
+    await automations().idle();
+    expect(runsOf(flood.id).length).toBeLessThanOrEqual(30);
+  });
+
+  test("reacting twice fires twice; the same dispatch delivered twice fires once", async () => {
+    const { id } = await addApproved({ script: { name: "react.ts", source: "console.log('reacted')" }, trigger: { event: "reaction-add" } });
+    const reaction = (t: string) =>
+      h.fake.dispatch(t, { guild_id: GUILD, channel_id: "C1", message_id: "62001", user_id: JOINER, emoji: { id: null, name: "👍" } });
+    reaction("MESSAGE_REACTION_ADD");
+    reaction("MESSAGE_REACTION_ADD");
+    await until(() => runsOf(id).length === 1, "the first reaction");
+    reaction("MESSAGE_REACTION_REMOVE");
+    reaction("MESSAGE_REACTION_ADD");
+    await until(() => runsOf(id).length === 2, "the second reaction");
+    await automations().idle();
+    expect(runsOf(id)).toHaveLength(2);
+    // A minute on, the same key is new again.
+    clock += 61_000;
+    reaction("MESSAGE_REACTION_ADD");
+    await until(() => runsOf(id).length === 3, "a reaction a minute later");
+  });
+
+  test("dedup keys: a join carries its time; a reaction's removal forgets its adding", () => {
+    const add = eventFacts("reaction-add", { guild_id: GUILD, message_id: "1", user_id: "2", emoji: { name: "x" } }, BOT.id);
+    const remove = eventFacts("reaction-remove", { guild_id: GUILD, message_id: "1", user_id: "2", emoji: { name: "x" } }, BOT.id);
+    expect(remove.opposite).toBe(add.key);
+    expect(add.messageId).toBe("1");
+    const j1 = eventFacts("member-join", { guild_id: GUILD, user: { id: "5" }, joined_at: "a" }, BOT.id);
+    const j2 = eventFacts("member-join", { guild_id: GUILD, user: { id: "5" }, joined_at: "b" }, BOT.id);
+    expect(j1.key).not.toBe(j2.key);
+    const leave = eventFacts("member-leave", { guild_id: GUILD, user: { id: "5" } }, BOT.id);
+    expect(j1.opposite).toBe(leave.key);
+  });
+});
+
+describe("the script's process", () => {
+  let dir: string;
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), "teacode-runner-"));
+  });
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  });
+
+  test("only allowlisted variables are inherited: a secret-looking one is absent", async () => {
+    process.env.TEACODE_RUNNER_TEST_SECRET = "s1";
+    process.env.MY_SERVICE_API_KEY = "hunter2";
+    process.env.DISCORD_BOT_TOKEN_TEST = "s3";
+    try {
+      expect(inheritedEnvAllowed("Path")).toBe(true);
+      expect(inheritedEnvAllowed("LC_ALL")).toBe(true);
+      expect(inheritedEnvAllowed("MY_SERVICE_API_KEY")).toBe(false);
+      const path = join(dir, "env.ts");
+      await writeFile(path, "console.log(JSON.stringify(Object.keys(process.env).map((k) => k.toUpperCase())))");
+      const res = await runScript({ scriptPath: path, cwd: dir, event: {}, env: { TEACODE_DAEMON_HTTP: "http://x", TEACODE_AUTOMATION_ID: "a1" } });
+      expect(res.outcome).toBe("ok");
+      const keys = JSON.parse(res.output) as string[];
+      expect(keys).toContain("PATH");
+      expect(keys).toContain("TEACODE_DAEMON_HTTP");
+      expect(keys).toContain("TEACODE_AUTOMATION_ID");
+      expect(keys).not.toContain("MY_SERVICE_API_KEY");
+      expect(keys).not.toContain("TEACODE_RUNNER_TEST_SECRET");
+      expect(keys).not.toContain("DISCORD_BOT_TOKEN_TEST");
+    } finally {
+      delete process.env.TEACODE_RUNNER_TEST_SECRET;
+      delete process.env.MY_SERVICE_API_KEY;
+      delete process.env.DISCORD_BOT_TOKEN_TEST;
+    }
+  });
+
+  test("a timeout kills what the script started too", async () => {
+    const pidFile = join(dir, "grandchild.pid");
+    const path = join(dir, "spawner.ts");
+    await writeFile(
+      path,
+      `const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+await Bun.write(${JSON.stringify(pidFile)}, String(child.pid));
+console.log("spawned");
+await Bun.sleep(30000);`,
+    );
+    const alive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    let grandchild = 0;
+    try {
+      const res = await runScript({ scriptPath: path, cwd: dir, event: {}, env: {}, timeoutMs: 1_500 });
+      expect(res.outcome).toBe("timeout");
+      grandchild = Number(await readFile(pidFile, "utf8"));
+      expect(grandchild).toBeGreaterThan(0);
+      await until(() => !alive(grandchild), "the grandchild to die", 5_000);
+    } finally {
+      // Only the process this test started, if it somehow outlived the run.
+      if (grandchild && alive(grandchild)) process.kill(grandchild);
+    }
+  });
+});
+
+describe("DMs stay in scope", () => {
+  test("a forward into a DM must come from the automation's channels", async () => {
+    h.fake.route("GET", "/channels/:id", (c) =>
+      c.params.id === "DM9" ? { id: "DM9", type: 1, recipients: [{ id: JOINER }] } : { id: c.params.id, type: 0, name: "general", guild_id: GUILD },
+    );
+    const fwd = (from: string) => `{ content: "fwd", message_reference: { type: 1, channel_id: "${from}", message_id: "63001" } }`;
+    const { id } = await addApproved({
+      script: { name: "fwd.ts", source: callApi(`await api("POST", "/channels/DM9/messages", ${fwd("C2")}); await api("POST", "/channels/DM9/messages", ${fwd("C1")});`) },
+      trigger: { event: "message", channels: ["C1"], match: "^!fwd" },
+      dms: true,
+    });
+    chat("!fwd");
+    await until(() => runsOf(id).length === 1, "a run");
+    const out = runsOf(id)[0]!.output;
+    expect(out).toMatch(/POST \/channels\/DM9\/messages 403 .*can't share from <#C2>/);
+    expect(out).toMatch(/POST \/channels\/DM9\/messages 200 ok/);
+    expect(h.posted.filter((p) => p.channel === "DM9" && p.body.content === "fwd")).toHaveLength(1);
   });
 });

@@ -80,6 +80,8 @@ export interface DiscordAttachDeps {
   guestSendParams: (params: Record<string, unknown>) => Record<string, unknown>;
   /** Never uploaded from (the daemon's home: tokens, settings). */
   denyRoots?: string[];
+  /** The label the owner gave an invite: what a guest is called when mirrored. */
+  inviteLabel?: (inviteId: string) => string | undefined;
 }
 
 /** The running bot's REST client, store, access and identity, for the agent proxy. */
@@ -358,6 +360,8 @@ export class DiscordService {
         rest,
         store,
         ownerIds: () => settings.ownerIds,
+        inviteLabel: (inviteId) => this.deps?.inviteLabel?.(inviteId),
+        botName: () => settings.botName,
         denyRoots: () => this.deps?.denyRoots ?? [this.opts.home],
         emoji: () => running.emoji,
         startTrigger: (sessionId, trigger) => running.presence.start(sessionId, trigger),

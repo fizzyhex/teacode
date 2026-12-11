@@ -100,8 +100,19 @@ export interface EventFacts {
   text: string | null;
   /** A bot or webhook did it: never a trigger (no loops). */
   byBot: boolean;
-  /** A stable key, so a replayed dispatch runs nothing twice. */
+  /**
+   * A key for this occurrence, so the same dispatch delivered twice runs
+   * nothing twice. It carries what varies per occurrence where Discord sends
+   * it (an edit's timestamp, a join's time); keys expire after a minute.
+   */
   key: string;
+  /**
+   * The key of the opposite event this one ends (a reaction's removal ends
+   * its adding): forgotten, so reacting again fires again.
+   */
+  opposite?: string;
+  /** The message it is about (edits, deletes, reactions): teacode's own changes are skipped. */
+  messageId?: string;
 }
 
 export function eventFacts(event: EventName, d: Json, botUserId: string): EventFacts {
@@ -115,7 +126,8 @@ export function eventFacts(event: EventName, d: Json, botUserId: string): EventF
         userId: d.user?.id ?? null,
         text: null,
         byBot: d.user?.id === botUserId,
-        key: `${event}:${guildId}:${d.user?.id}:${d.joined_at ?? ""}`,
+        key: `${event}:${guildId}:${d.user?.id}:${event === "member-join" ? (d.joined_at ?? "") : ""}`,
+        ...(event === "member-join" ? { opposite: `member-leave:${guildId}:${d.user?.id}:` } : {}),
       };
     case "message":
     case "message-edit":
@@ -127,19 +139,33 @@ export function eventFacts(event: EventName, d: Json, botUserId: string): EventF
         // Ours, any other bot's, or a webhook's (ours mirror sessions): never a trigger.
         byBot: Boolean(d.webhook_id) || Boolean(d.author?.bot) || d.author?.id === botUserId,
         key: `${event}:${d.id}:${d.edited_timestamp ?? ""}`,
+        ...(event === "message-edit" && d.id ? { messageId: String(d.id) } : {}),
       };
     case "message-delete":
-      return { guildId, channelId: d.channel_id ?? null, userId: null, text: null, byBot: false, key: `${event}:${d.id}` };
+      return {
+        guildId,
+        channelId: d.channel_id ?? null,
+        userId: null,
+        text: null,
+        byBot: false,
+        key: `${event}:${d.id}`,
+        ...(d.id ? { messageId: String(d.id) } : {}),
+      };
     case "reaction-add":
-    case "reaction-remove":
+    case "reaction-remove": {
+      // Discord sends nothing that varies per reaction: adding one again needs its removal in between, which forgets the add.
+      const which = `${d.message_id}:${d.user_id}:${d.emoji?.id ?? d.emoji?.name}`;
       return {
         guildId,
         channelId: d.channel_id ?? null,
         userId: d.user_id ?? null,
         text: d.emoji?.name ?? null,
         byBot: d.user_id === botUserId || Boolean(d.member?.user?.bot),
-        key: `${event}:${d.message_id}:${d.user_id}:${d.emoji?.id ?? d.emoji?.name}`,
+        key: `${event}:${which}`,
+        opposite: `${event === "reaction-add" ? "reaction-remove" : "reaction-add"}:${which}`,
+        ...(d.message_id ? { messageId: String(d.message_id) } : {}),
       };
+    }
     case "thread-create":
       return {
         guildId,

@@ -492,6 +492,7 @@ export class DaemonRpcServer implements UiCommandRouter {
     this.detachDiscord = this.discord.attach(this.engine, {
       guestSendParams: (params) => this.guestSendParams(params),
       denyRoots: [this.home],
+      inviteLabel: (inviteId) => this.access.getInvite(inviteId)?.label,
     });
     this.detachDiscordProxy = this.discordProxy.attach();
     // Undo Tailscale settings a previous daemon left behind (only ever our own).

@@ -99,8 +99,8 @@ describe("browse", () => {
     expect(root.type).toBe(4);
     expect(root.data.flags).toBe(EPHEMERAL | IS_COMPONENTS_V2);
     expect(root.data.components[0].content).toContain("**proj**");
-    // Folders first. The owner sees the junction and the .env too.
-    expect(options(root)).toEqual(["docs/", "linked/", "src/", ".env", "big.bin", "blob.bin", "notes.txt", "pic.png", "README.md"]);
+    // Folders first. The owner sees the .env too, but not the junction that leads out of the folder.
+    expect(options(root)).toEqual(["docs/", "src/", ".env", "big.bin", "blob.bin", "notes.txt", "pic.png", "README.md"]);
     // Nothing was posted publicly.
     expect(h.fake.callsTo("POST", "/channels/C1/messages").filter((c) => json(c.body).includes("proj"))).toHaveLength(0);
 
@@ -199,6 +199,36 @@ describe("open", () => {
   test("the owner may not leave the session's folder", async () => {
     const cb = await h.callback(workspace("open", { path: join(outside, "secret.txt") }));
     expect(cb.data.content).toBe("-# That's outside the session's folder.");
+  });
+
+  test("the owner can't leave it through a junction either", async () => {
+    const linked = await h.callback(workspace("open", { path: "linked/secret.txt" }));
+    expect(json(linked.data)).not.toContain("outside secret");
+    expect(json(linked.data)).toContain("isn't available here");
+    const dir = await h.callback(workspace("browse", { path: "linked" }));
+    expect(dir.data.content).toBe("-# That one isn't available here.");
+  });
+
+  test("teacode's transcripts and scratch folders are never listed, entered or read, even by the owner", async () => {
+    const chatRoot = join(h.root, "chat");
+    mkdirSync(chatRoot, { recursive: true });
+    mkdirSync(join(h.root, "tmp"), { recursive: true });
+    writeFileSync(join(chatRoot, "transcript.txt"), "someone's transcript");
+    await h.engine.setSessionCwd(sessionId, realpathSync(h.root));
+    const root = await h.callback(workspace("browse"));
+    expect(options(root)).toContain("work/");
+    expect(options(root)).not.toContain("chat/");
+    expect(options(root)).not.toContain("tmp/");
+    expect(options(root)).not.toContain("home/");
+    const list = await h.callback(workspace("browse", { path: "chat" }));
+    expect(list.data.content).toBe("-# That one isn't available here.");
+    const read = await h.callback(workspace("open", { path: "chat/transcript.txt" }));
+    expect(json(read.data)).not.toContain("someone's transcript");
+    expect(json(read.data)).toContain("isn't available here");
+    // Nor through a junction to it from inside the folder.
+    symlinkSync(chatRoot, join(h.root, "work", "to-chat"), "junction");
+    const via = await h.callback(workspace("browse", { path: "work/to-chat" }));
+    expect(via.data.content).toBe("-# That one isn't available here.");
   });
 });
 

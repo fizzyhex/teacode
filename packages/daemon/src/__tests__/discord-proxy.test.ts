@@ -781,6 +781,28 @@ describe("security regressions", () => {
     expect(fake.callsTo("POST", "/webhooks/:id/:token")).toHaveLength(0);
   });
 
+  test("no webhook token comes back, not even on the owner's turn", async () => {
+    // The owner as an administrator here, so the read is theirs to make.
+    fake.route("GET", `/guilds/${GUILD}/members/:user`, (c) =>
+      c.params.user === OWNER.id
+        ? { user: OWNER, roles: [MOD_ROLE, BOT_ROLE], joined_at: "2026-01-01T00:00:00Z", nick: null }
+        : { user: BOT, roles: [BOT_ROLE], joined_at: "2026-01-01T00:00:00Z", nick: null },
+    );
+    fake.route("GET", "/channels/:id/webhooks", (c) => [
+      { id: "88002", type: 1, channel_id: c.params.id, guild_id: GUILD, name: "hook", token: "hook-secret", url: "https://discord.com/api/webhooks/88002/hook-secret" },
+    ]);
+    const { sessionId, cap } = await startTurn(OWNER);
+    const route = `/channels/${HERE}/webhooks`;
+    let res = await api(cap, "api", { method: "GET", route, waitMs: 100 });
+    if (res.status === 202) {
+      await owner.call("permission.respond", { requestId: ((await cardFor(sessionId)).request as PermissionRequest).requestId, optionId: "allow" });
+      res = await api(cap, "api", { method: "GET", route });
+    }
+    expect(res.status).toBe(200);
+    expect(res.json.data).toEqual([{ id: "88002", type: 1, channel_id: HERE, guild_id: GUILD, name: "hook" }]);
+    expect(JSON.stringify(res.json)).not.toContain("hook-secret");
+  });
+
   test("unknown GETs need an administrator; owner-only reads stay the owner's", async () => {
     const { cap } = await asGuest();
     const unknown = await api(cap, "api", { method: "GET", route: `/guilds/${GUILD}/something-new` });

@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { IS_COMPONENTS_V2, SUPPRESS_NOTIFICATIONS } from "../discord/render/markdown-v2.ts";
 import { discordHarness, OWNER, text, until, type Harness } from "./support/discord-harness.ts";
-import type { TestClient } from "./support/rpc-client.ts";
-import { sleep } from "./support/rpc-client.ts";
+import { foldName, impersonates } from "../discord/mirror.ts";
+import { sleep, TestClient } from "./support/rpc-client.ts";
 
 // Webhook mirroring (P6b): a message sent from the PWA or desktop into a
 // Discord-bound session shows in its channel, as its writer, and is the turn's
@@ -159,5 +159,36 @@ describe("mirroring", () => {
     await boundSession();
     expect(webhookPosts).toHaveLength(0);
     expect(webhooksMade).toBe(0);
+  });
+});
+
+describe("guests' names", () => {
+  test("a guest posts under the owner's label for their invite, marked (guest), whatever their client says", async () => {
+    const sessionId = await boundSession();
+    const ws = h.http.replace(/^http/, "ws");
+    const asGuest = async (label: string | undefined, words: string) => {
+      const { token } = await c.call<{ token: string }>("invite.create", { sessionId, level: "chat", ...(label !== undefined ? { label } : {}) });
+      const g = await TestClient.connect(ws, token, { name: "Owner Person", kind: "browser" });
+      const before = webhookPosts.length;
+      h.adapter.plan = () => text("ok");
+      await g.call("chat.send", { sessionId, text: words });
+      await until(() => webhookPosts.length > before, `the mirror of ${words}`);
+      await h.server.discord.idle();
+      g.close();
+      return webhookPosts.at(-1)!.body.username as string;
+    };
+    expect(await asGuest("Sam", "hello from Sam")).toBe("Sam (guest)");
+    expect(await asGuest(undefined, "no label")).toBe("Guest (guest)");
+    // Labels that read as the owner, the bot or teacode (any case, width or invisible characters) are neutralised.
+    expect(await asGuest("  owner   PERSON ", "as the owner")).toBe("Guest (guest)");
+    expect(await asGuest("ｔｅａｃｏｄｅ", "as teacode")).toBe("Guest (guest)");
+    expect(await asGuest("Tea​bot", "as the bot")).toBe("Guest (guest)");
+  });
+
+  test("impersonation folding", () => {
+    expect(foldName("  Ｏｗｎｅｒ‍  Person ")).toBe("owner person");
+    expect(impersonates("TEACODE", ["teacode"])).toBe(true);
+    expect(impersonates("teacode fan", ["teacode"])).toBe(false);
+    expect(impersonates("​", [])).toBe(true);
   });
 });

@@ -3,8 +3,10 @@
 // reads as the whole conversation:
 //  - Posted through an application-owned webhook the bot makes per channel (one
 //    the app owns may carry components), as the writer: the owner under their
-//    own Discord name and avatar, a guest under their invite name. Threads post
-//    through their parent channel's webhook, with `thread_id`.
+//    own Discord name and avatar, a guest under the label the owner gave their
+//    invite, marked " (guest)" (never the name their client sent, and never one
+//    that reads as the owner, the bot or teacode). Threads post through their
+//    parent channel's webhook, with `thread_id`.
 //  - Silent, mentioning no one. Recorded as role `mirror`, and it is the turn's
 //    trigger: the answer replies to it, and the reaction and typing go on it.
 //  - No Manage Webhooks (or any other failure) falls back to a silent bot message,
@@ -32,6 +34,9 @@ import type { DiscordStore } from "./store.ts";
 const REFUSED_MS = 10 * 60_000;
 /** The name Discord shows for the owner when their own can't be fetched. */
 export const OWNER_FALLBACK_NAME = "teacode owner";
+/** What a guest's name ends with, and what a guest with no usable label is called. */
+export const GUEST_SUFFIX = " (guest)";
+export const GUEST_FALLBACK_NAME = "Guest";
 const WEBHOOK_NAME = "teacode";
 /** Discord's webhook usernames are 1-80 characters. */
 const MAX_NAME = 80;
@@ -40,6 +45,10 @@ export interface MirrorDeps {
   rest: DiscordRest;
   store: DiscordStore;
   ownerIds: () => readonly string[];
+  /** The label the owner gave an invite (a guest author's id is their invite's). */
+  inviteLabel?: (inviteId: string) => string | undefined;
+  /** The bot's own name: a guest can't post as it. */
+  botName?: () => string | undefined;
   /** Never uploaded from (the daemon's home). */
   denyRoots: () => string[];
   emoji: () => EmojiSet;
@@ -61,6 +70,11 @@ interface Who {
   avatarUrl?: string;
 }
 
+interface OwnerWho extends Who {
+  /** Every name the owner goes by on Discord (display name and username). */
+  aliases: string[];
+}
+
 const status = (err: unknown): number | undefined => (err as { status?: number })?.status;
 const describe = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
@@ -72,7 +86,7 @@ export function mirrorable(e: DaemonEvent): e is Extract<DaemonEvent, { type: "u
 }
 
 export class Mirror {
-  private owner: Promise<Who> | null = null;
+  private owner: Promise<OwnerWho> | null = null;
   private readonly refused = new Map<string, number>();
   private readonly parents = new Map<string, string>();
   /** Mirrors under way, per session: the turn's answer waits for its trigger. */
@@ -123,20 +137,39 @@ export class Mirror {
       : { channelId: scope.scopeId, hookChannelId: null };
   }
 
-  /** The writer as Discord shows them: the owner's own Discord name and avatar (fetched once), a guest's invite name. */
+  /** The writer as Discord shows them: the owner's own Discord name and avatar (fetched once), a guest's invite label. */
   private async who(message: UserMessage): Promise<Who> {
     const author = message.author!;
-    if (author.kind === "guest") return { name: author.name || "guest" };
+    if (author.kind === "guest") return { name: await this.guestName(author.id) };
+    const { name, avatarUrl } = await this.ownerWho();
+    return { name, ...(avatarUrl ? { avatarUrl } : {}) };
+  }
+
+  /**
+   * "<invite label> (guest)": the owner chose the label, the guest didn't. A
+   * label that reads as the owner, the bot or teacode becomes "Guest".
+   */
+  private async guestName(inviteId: string): Promise<string> {
+    const label = this.deps.inviteLabel?.(inviteId)?.replace(/\s+/g, " ").trim() ?? "";
+    const owner = await this.ownerWho();
+    const taken = [...owner.aliases, OWNER_FALLBACK_NAME, this.deps.botName?.() ?? "", WEBHOOK_NAME];
+    const base = label && !impersonates(label, taken) ? label : GUEST_FALLBACK_NAME;
+    const room = MAX_NAME - GUEST_SUFFIX.length;
+    return `${base.length <= room ? base : `${base.slice(0, room - 1)}…`}${GUEST_SUFFIX}`;
+  }
+
+  private ownerWho(): Promise<OwnerWho> {
     this.owner ??= (async () => {
       const id = this.deps.ownerIds()[0];
-      if (!id) return { name: OWNER_FALLBACK_NAME };
+      if (!id) return { name: OWNER_FALLBACK_NAME, aliases: [] };
       const user = (await this.deps.rest.rest.get(Routes.user(id))) as APIUser;
       const url = avatarUrl(user);
-      return { name: user.global_name || user.username || OWNER_FALLBACK_NAME, ...(url ? { avatarUrl: url } : {}) };
+      const aliases = [user.global_name, user.username].filter((n): n is string => Boolean(n));
+      return { name: user.global_name || user.username || OWNER_FALLBACK_NAME, aliases, ...(url ? { avatarUrl: url } : {}) };
     })().catch((err: unknown) => {
       this.deps.log(`discord: fetching the owner failed: ${describe(err)}`);
       this.owner = null;
-      return { name: OWNER_FALLBACK_NAME };
+      return { name: OWNER_FALLBACK_NAME, aliases: [] };
     });
     return this.owner;
   }
@@ -293,6 +326,17 @@ function fits(cs: APIMessageTopLevelComponent[]): boolean {
   return (
     cs.reduce((n, c) => n + componentCost(c), 0) <= LIMITS.components && cs.reduce((n, c) => n + componentChars(c), 0) <= LIMITS.text
   );
+}
+
+/** A name folded for comparing: NFKC, invisible format characters dropped, spaces collapsed, lower case. */
+export function foldName(name: string): string {
+  return name.normalize("NFKC").replace(/\p{Cf}/gu, "").replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+/** Whether `name` reads as one of `taken` (after folding). */
+export function impersonates(name: string, taken: readonly string[]): boolean {
+  const n = foldName(name);
+  return !n || taken.some((t) => t && foldName(t) === n);
 }
 
 function clipName(name: string): string {

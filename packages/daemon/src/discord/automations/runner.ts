@@ -41,18 +41,68 @@ export function scriptArgv(scriptPath: string): string[] {
 }
 
 /**
- * The daemon's environment without teacode's own secrets and tokens (an
- * automation gets only its run's capability), plus `extra`.
+ * What a script inherits from the daemon's environment: only what a program
+ * needs to start and find its way (PATH, the system and temp folders, the
+ * user's profile, locale and time zone). Everything else, API keys and tokens
+ * among it, stays out; a run gets its own capability in `extra`.
  */
+export const ENV_ALLOWLIST: readonly string[] = [
+  "PATH",
+  "PATHEXT",
+  "SYSTEMROOT",
+  "SYSTEMDRIVE",
+  "WINDIR",
+  "COMSPEC",
+  "TEMP",
+  "TMP",
+  "TMPDIR",
+  "HOME",
+  "USERPROFILE",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "LANG",
+  "LANGUAGE",
+  "TZ",
+];
+
+export function inheritedEnvAllowed(name: string): boolean {
+  const upper = name.toUpperCase();
+  return ENV_ALLOWLIST.includes(upper) || upper.startsWith("LC_");
+}
+
+/** The allowed part of the daemon's environment, plus `extra`. */
 export function scriptEnv(extra: Record<string, string>): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) {
-    if (v === undefined) continue;
-    const upper = k.toUpperCase();
-    if (upper.startsWith("TEACODE_") || upper.startsWith("DISCORD_") || upper === "BUN_BE_BUN") continue;
-    env[k] = v;
+    if (v !== undefined && inheritedEnvAllowed(k)) env[k] = v;
   }
   return { ...env, ...extra };
+}
+
+/**
+ * Kill the script and everything it started. Windows: `taskkill /T` on its
+ * PID (the tree under that one process, nothing matched by name). Elsewhere it
+ * leads its own process group, which is killed whole.
+ */
+export function killTree(proc: { pid: number; kill(signal?: number | NodeJS.Signals): void }): void {
+  if (process.platform === "win32") {
+    try {
+      Bun.spawnSync(["taskkill", "/PID", String(proc.pid), "/T", "/F"], { stdin: "ignore", stdout: "ignore", stderr: "ignore", windowsHide: true });
+    } catch {
+      // Falls back to the script alone below.
+    }
+  } else {
+    try {
+      process.kill(-proc.pid, "SIGKILL");
+    } catch {
+      // Already gone, or no group: the script alone below.
+    }
+  }
+  try {
+    proc.kill("SIGKILL");
+  } catch {
+    // Already gone.
+  }
 }
 
 const tail = (s: string): string => (s.length > KEEP_CHARS ? `…${s.slice(-KEEP_CHARS)}` : s);
@@ -66,13 +116,15 @@ export async function runScript(input: RunInput): Promise<RunResult> {
     stdout: "pipe",
     stderr: "pipe",
     windowsHide: true,
+    // Its own process group, so a timeout takes what it started too (Windows: taskkill /T).
+    ...(process.platform === "win32" ? {} : { detached: true }),
   });
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;
-    proc.kill();
+    killTree(proc);
   }, input.timeoutMs ?? RUN_TIMEOUT_MS);
-  const stop = () => proc.kill();
+  const stop = () => killTree(proc);
   input.signal?.addEventListener("abort", stop, { once: true });
   if (input.signal?.aborted) stop();
   try {

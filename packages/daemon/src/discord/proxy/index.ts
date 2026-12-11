@@ -73,6 +73,7 @@ import {
   untrusted,
 } from "./format.ts";
 import { ensureGrant } from "./grants.ts";
+import { OwnMessages, touchedMessages } from "./own-messages.ts";
 import {
   has,
   highestPosition,
@@ -159,6 +160,8 @@ export class DiscordProxy {
   private readonly runningTurn = new Map<string, string>();
   private resolver: { rest: unknown; resolver: PermissionResolver } | null = null;
   private readonly log: (msg: string) => void;
+  /** Messages teacode sent, edited or deleted through here lately: their gateway echoes trigger no automation. */
+  readonly ownMessages = new OwnMessages();
 
   constructor(private readonly opts: DiscordProxyOptions) {
     this.log = opts.log ?? (() => {});
@@ -371,7 +374,8 @@ export class DiscordProxy {
 
   // --- the one path every call takes ---------------------------------------------------
 
-  private permissionResolver(ctx: DiscordProxyContext): PermissionResolver {
+  /** Discord permissions behind a short cache (the automations check their creators' with it too). */
+  permissionResolver(ctx: DiscordProxyContext): PermissionResolver {
     if (this.resolver?.rest !== ctx.rest) {
       this.resolver = { rest: ctx.rest, resolver: new PermissionResolver({ get: (route) => ctx.rest.rest.get(route) }) };
     }
@@ -517,8 +521,10 @@ export class DiscordProxy {
       const detail = e.rawError?.errors ? ` ${JSON.stringify(e.rawError.errors).slice(0, 600)}` : "";
       return { kind: "error", status: e.status && e.status >= 400 && e.status < 600 ? e.status : 502, error: `Discord ${e.status ?? "error"}: ${e.message ?? String(err)}${detail}` };
     }
+    for (const id of touchedMessages(classified, bodyObj, data)) this.ownMessages.add(id);
     data = await this.visibleOnly(ctx, prompter, classified, data ?? null);
-    if (!prompter.isOwner && /\/webhooks(\/|$)/i.test(classified.path)) data = withoutWebhookTokens(data);
+    // Never a webhook's token, the owner's turns and automations included: posting goes through `tc discord send`.
+    if (/\/webhooks(\/|$)/i.test(classified.path)) data = withoutWebhookTokens(data);
     return { kind: "ok", status: 200, data, classified };
   }
 
@@ -553,6 +559,13 @@ export class DiscordProxy {
       const ch = await this.channelOrNull(ctx, id);
       return Boolean(ch && isThread(ch.type) && ch.parent_id && a.channels.includes(ch.parent_id));
     };
+    // What a forward (or a reply into another channel) carries must come from its scope, wherever it goes (a DM too).
+    const source = referencedChannel({ ...c, ...(channelId ? { channelId } : {}) }, body);
+    if (source && source !== channelId) {
+      const from = await this.channelOrNull(ctx, source);
+      if (!from) return `teacode can't see channel ${source}.`;
+      if (isDm(from.type) || from.guild_id !== a.guildId || !(await inChannels(source))) return `${outside}: it can't share from <#${source}>.`;
+    }
     if (channelId) {
       const ch = await this.channelOrNull(ctx, channelId);
       if (!ch) return `teacode can't see channel ${channelId}.`;
@@ -566,8 +579,6 @@ export class DiscordProxy {
       return c.method === "GET" && c.rule ? null : `${outside}: it works in one server only.`;
     }
     if (guildId !== a.guildId) return `${outside}: it works in server ${a.guildId} only.`;
-    const source = referencedChannel({ ...c, ...(channelId ? { channelId } : {}) }, body);
-    if (source && source !== channelId && !(await inChannels(source))) return `${outside}: it can't share from <#${source}>.`;
     return null;
   }
 

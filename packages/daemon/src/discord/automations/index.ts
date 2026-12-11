@@ -24,8 +24,16 @@
  * prompt-injected follow-up), not against someone who owns the machine. The
  * proxy's checks are what bind a run to its creator's permissions.
  *
+ * A guest's automation hears only what they could read (visibility.ts): its
+ * channels are checked against theirs when it's made, and each event against
+ * them as they stand when it happens; an event they can't see runs nothing
+ * and leaves no trace in its logs.
+ *
  * Limits: 60 s a run, 2 runs at once per automation and 8 in all, the last 20
- * runs' output kept, paused after 5 failures in a row. The kill switch is
+ * runs' output kept, paused after 5 failures in a row, paused when it fires
+ * more than 30 times in a minute. Edits, deletes and reactions on messages
+ * teacode itself just touched (proxy/own-messages.ts) trigger nothing, so an
+ * automation can't feed on its own work. The kill switch is
  * `settings.discord.automationsEnabled`; `discord.disable` stops the bot and
  * every run with it. Cron runs missed while the daemon was off (or asleep) are
  * skipped, never replayed, like teacode's own schedules, which come back
@@ -36,7 +44,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
-import { GatewayCloseCodes, type APIInteraction } from "discord-api-types/v10";
+import { GatewayCloseCodes, PermissionFlagsBits, type APIInteraction } from "discord-api-types/v10";
 import type { PermissionOption } from "@teacode/protocol";
 import { levelAtLeast } from "../../auth/authorization.ts";
 import type { SessionEngine } from "../../engine/session-engine.ts";
@@ -70,6 +78,7 @@ import {
   type EventName,
   type Trigger,
 } from "./triggers.ts";
+import { canIn, creatorMaySee, eventNeeds } from "./visibility.ts";
 
 export const MAX_RUNS_PER_AUTOMATION = 2;
 export const MAX_RUNS = 8;
@@ -78,7 +87,12 @@ export const MAX_FAILURES = 5;
 const CRON_GRACE_MS = 90_000;
 const MAX_SCRIPT_BYTES = 256 * 1024;
 const SCRIPT_EXTENSIONS = new Set([".ts", ".js", ".mjs", ".cjs", ".mts", ".cts", ".tsx", ".jsx"]);
-const SEEN_LIMIT = 512;
+const SEEN_LIMIT = 2_048;
+/** A dispatch seen this long ago may happen again (the same reaction, added again). */
+export const DEDUP_TTL_MS = 60_000;
+/** More runs than this within RATE_WINDOW_MS pause the automation ("runs too often"). */
+export const RATE_LIMIT_RUNS = 30;
+export const RATE_WINDOW_MS = 60_000;
 /** A creator check is reused this long within a run (a script may make many calls). */
 const CREATOR_CHECK_TTL_MS = 5_000;
 
@@ -111,6 +125,8 @@ export interface DiscordAutomationsOptions {
   timeoutMs?: number;
   /** Fire cron on a timer (default true; tests call cronTick). */
   cronTimer?: boolean;
+  /** At most `runs` runs within `windowMs`; more pause it (default 30 a minute). */
+  rateLimit?: { runs: number; windowMs: number };
   /** The panel's slash command defers after this long (tests: shorter). */
   commandDeferMs?: number;
   log?: (msg: string) => void;
@@ -207,7 +223,10 @@ export class DiscordAutomations {
   private readonly crons = new Map<string, CronSpec | null>();
   private readonly nextFire = new Map<string, number>();
   private cronTimer: ReturnType<typeof setTimeout> | undefined;
-  private readonly seen = new Set<string>();
+  /** Dispatch keys seen, and when (forgotten after DEDUP_TTL_MS). */
+  private readonly seen = new Map<string, number>();
+  /** Each automation's recent run starts, for the rate limit. */
+  private readonly recentRuns = new Map<string, number[]>();
   private readonly active = new Map<string, ActiveRun>();
   private readonly runs = new Set<Promise<void>>();
   private readonly approvals = new Map<string, Approval>();
@@ -342,30 +361,69 @@ export class DiscordAutomations {
 
   // --- events and cron -----------------------------------------------------------
 
-  /** A gateway dispatch: runs every active automation it matches. */
+  /** A gateway dispatch: runs every active automation it matches (and its creator may see). */
   onDispatch(p: { t: string; d: unknown }): void {
     const host = this.host;
     if (!host) return;
     const event = eventOfDispatch(p.t);
     if (!event) return;
-    const list = this.all().filter((a) => a.state === "active" && a.trigger.kind === "event" && a.trigger.event === event);
-    if (list.length === 0) return;
+    const active = this.all().filter((a) => a.state === "active" && a.trigger.kind === "event");
+    if (active.length === 0) return;
     const d = (p.d ?? {}) as Record<string, any>;
     const facts = eventFacts(event, d, host.botUserId);
-    if (this.seen.has(facts.key)) return;
-    this.seen.add(facts.key);
-    if (this.seen.size > SEEN_LIMIT) this.seen.delete(this.seen.values().next().value!);
+    // Seen even when nothing listens to it: a reaction's removal must forget its adding.
+    if (!this.firstSeen(facts.key, facts.opposite)) return;
+    const list = active.filter((a) => a.trigger.kind === "event" && a.trigger.event === event);
+    if (list.length === 0) return;
+    // teacode's own edits, deletes and reaction changes come back as events: never a trigger (no loops).
+    if (facts.messageId && this.opts.proxy.ownMessages.has(facts.messageId)) return;
     for (const a of list) {
       if (a.trigger.kind !== "event" || !triggerMatches(a.trigger, a.scope.guildId, facts, this.regex(a))) continue;
-      this.launch(a, `${event}${facts.userId ? ` by ${facts.userId}` : ""}`, {
+      const payload = {
         event,
         dispatch: p.t,
         guildId: facts.guildId,
         channelId: facts.channelId,
         userId: facts.userId,
         data: d,
-      });
+      };
+      const cause = `${event}${facts.userId ? ` by ${facts.userId}` : ""}`;
+      if (host.access.isOwner(a.creator.discordId)) {
+        this.launch(a, cause, payload);
+        continue;
+      }
+      // A guest's automation hears only what they can see now.
+      const resolver = this.opts.proxy.permissionResolver(host);
+      this.track(
+        creatorMaySee(resolver, a.creator.discordId, a.scope.guildId, event, facts.channelId).then((ok) => {
+          if (ok) this.launch(a, cause, payload);
+        }),
+      );
     }
+  }
+
+  /** Whether a dispatch key is new (seen keys expire); `opposite` is the key this one ends. */
+  private firstSeen(key: string, opposite?: string): boolean {
+    const now = this.now();
+    if (opposite) this.seen.delete(opposite);
+    const at = this.seen.get(key);
+    if (at !== undefined && now - at < DEDUP_TTL_MS) return false;
+    this.seen.delete(key);
+    this.seen.set(key, now);
+    for (const [k, t] of this.seen) {
+      if (this.seen.size <= SEEN_LIMIT && now - t < DEDUP_TTL_MS) break;
+      this.seen.delete(k);
+    }
+    return true;
+  }
+
+  /** Keeps `idle()` waiting on work that may start a run. */
+  private track(p: Promise<unknown>): void {
+    const tracked: Promise<void> = p
+      .then(() => {})
+      .catch((err: unknown) => this.log(`discord: automation check failed: ${describe(err)}`))
+      .finally(() => this.runs.delete(tracked));
+    this.runs.add(tracked);
   }
 
   private regex(a: Automation): RegExp | null {
@@ -438,6 +496,7 @@ export class DiscordAutomations {
 
   private launch(a: Automation, cause: string, event: Json): void {
     if (!this.host || !this.enabled) return;
+    if (this.tooOften(a)) return;
     let mine = 0;
     for (const r of this.active.values()) if (r.automationId === a.id) mine++;
     if (mine >= MAX_RUNS_PER_AUTOMATION || this.active.size >= MAX_RUNS) {
@@ -454,6 +513,25 @@ export class DiscordAutomations {
         this.runs.delete(p);
       });
     this.runs.add(p);
+  }
+
+  /**
+   * Counts this run against the rate limit; over it, the automation is paused
+   * (a loop, or an event far busier than it was made for).
+   */
+  private tooOften(a: Automation): boolean {
+    const { runs, windowMs } = this.opts.rateLimit ?? { runs: RATE_LIMIT_RUNS, windowMs: RATE_WINDOW_MS };
+    const now = this.now();
+    const recent = (this.recentRuns.get(a.id) ?? []).filter((t) => now - t < windowMs);
+    if (recent.length >= runs) {
+      this.recentRuns.delete(a.id);
+      const minutes = windowMs === 60_000 ? "a minute" : `${Math.round(windowMs / 1000)} seconds`;
+      void this.pause(a, `It runs too often (more than ${runs} times in ${minutes}). Check what triggers it, then resume it.`, true);
+      return true;
+    }
+    recent.push(now);
+    this.recentRuns.set(a.id, recent);
+    return false;
   }
 
   /** Who the run acts for: its creator, as they stand now. */
@@ -649,6 +727,7 @@ export class DiscordAutomations {
     for (const run of this.active.values()) if (run.automationId === id) run.abort.abort();
     this.store.remove(id);
     this.nextFire.delete(id);
+    this.recentRuns.delete(id);
     this.changed();
     await rm(this.folder(id), { recursive: true, force: true }).catch(() => {});
     return true;
@@ -662,7 +741,7 @@ export class DiscordAutomations {
         case "add":
           return await this.agentAdd(cap, ctx, body, waitMs);
         case "update":
-          return await this.agentUpdate(cap, body, waitMs);
+          return await this.agentUpdate(cap, ctx, body, waitMs);
         case "list": {
           const mine = this.list(cap.prompter.isOwner ? undefined : cap.prompter.discordId).map((a) => this.info(a));
           return reply(200, { ok: true, automations: mine, text: this.listText(mine) });
@@ -771,6 +850,30 @@ export class DiscordAutomations {
     return names;
   }
 
+  /**
+   * A guest may only set an automation on channels they can view (and read,
+   * for message and reaction events): it would otherwise tell them what's
+   * said where they can't look. Without --channel the same holds per event.
+   */
+  private async mustSee(ctx: DiscordProxyContext, cap: Cap, guildId: string, trigger: Trigger, scope: readonly string[]): Promise<void> {
+    if (cap.prompter.isOwner) return;
+    const resolver = this.opts.proxy.permissionResolver(ctx);
+    const who = cap.prompter.name;
+    if (trigger.kind === "event") {
+      const needs = eventNeeds(trigger.event) | PermissionFlagsBits.ViewChannel;
+      for (const id of trigger.channels) {
+        if (!(await canIn(resolver, cap.prompter.discordId, guildId, id, needs))) {
+          throw new ApiError(403, `${who} can't read <#${id}>, so an automation of theirs can't listen there.`);
+        }
+      }
+    }
+    for (const id of scope) {
+      if (!(await canIn(resolver, cap.prompter.discordId, guildId, id, PermissionFlagsBits.ViewChannel))) {
+        throw new ApiError(403, `${who} can't see <#${id}>, so an automation of theirs can't work there.`);
+      }
+    }
+  }
+
   /** Raise (or join) the creation card for this request; allowed runs `onAllow` once. */
   private async approve(
     cap: Cap,
@@ -843,6 +946,7 @@ export class DiscordAutomations {
     if (!guild) throw new ApiError(400, `teacode isn't in server ${guildId}.`);
     await this.channelNames(ctx, guildId, triggerChannels);
     const channelNames = await this.channelNames(ctx, guildId, channels);
+    await this.mustSee(ctx, cap, guildId, trigger, channels);
     const draft = {
       creator: { authorId: cap.prompter.authorId, name: cap.prompter.name, discordId: cap.prompter.discordId },
       scope: { guildId, channels, dms },
@@ -888,8 +992,10 @@ export class DiscordAutomations {
     });
   }
 
-  private async agentUpdate(cap: Cap, body: Json, waitMs: number): Promise<Response> {
+  private async agentUpdate(cap: Cap, ctx: DiscordProxyContext, body: Json, waitMs: number): Promise<Response> {
     const a = this.mayManage(cap, body.id);
+    // The new script acts for whoever approves it: a guest must see what it listens to and works in.
+    await this.mustSee(ctx, cap, a.scope.guildId, a.trigger, a.scope.channels);
     const script = this.script(body);
     const hash = sha256(script.source);
     const command = [
