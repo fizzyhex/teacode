@@ -1,0 +1,302 @@
+// teacode's commands, in one typed tree: the composer's `/` menu (PWA; the
+// desktop app mirrors it in crates/teacode-ui/src/app/commands.rs) and Discord's
+// application commands are both built from it.
+//
+// Each command (and subcommand) says the least access it needs and where it
+// shows. Options carry Discord's shapes (types, choices, an autocomplete source);
+// the composer only reads the name, hint and description.
+//
+// Pure, no zod: the PWA bundles it.
+
+/** Who may run it: the owner, or a guest with at least this level. */
+export type CommandLevel = "owner" | "drive" | "chat" | "view";
+
+/** Where it shows: the composer's `/` menu, or Discord. */
+export type CommandSurface = "composer" | "discord";
+
+export type CommandOptionType = "string" | "integer" | "boolean" | "user" | "role" | "mentionable";
+
+/** What an option's autocomplete offers. */
+export type AutocompleteSource = "model" | "effort" | "folder" | "session";
+
+export interface CommandChoice {
+  name: string;
+  value: string;
+}
+
+export interface CommandOption {
+  name: string;
+  description: string;
+  type: CommandOptionType;
+  required?: boolean;
+  choices?: readonly CommandChoice[];
+  autocomplete?: AutocompleteSource;
+  maxLength?: number;
+  /** The least access that may set it (the command's own level otherwise). */
+  level?: CommandLevel;
+}
+
+export interface CatalogSubcommand {
+  name: string;
+  description: string;
+  level: CommandLevel;
+  options?: readonly CommandOption[];
+}
+
+export interface CatalogGroup {
+  name: string;
+  description: string;
+  subcommands: readonly CatalogSubcommand[];
+}
+
+export interface CatalogCommand {
+  name: string;
+  description: string;
+  level: CommandLevel;
+  surfaces: readonly CommandSurface[];
+  /** A chat command (`/name`), or a message context menu entry (Discord's "Apps → Reply"). */
+  kind?: "chat" | "message";
+  options?: readonly CommandOption[];
+  subcommands?: readonly CatalogSubcommand[];
+  groups?: readonly CatalogGroup[];
+  /** Composer only: its optional argument shown after the name (`[keep]`). */
+  hint?: string;
+  /** Composer only: what the card above the composer says. */
+  detail?: string;
+  /** Composer only: just the desktop app has it (`/ts-serve`). */
+  desktopOnly?: boolean;
+}
+
+export const EFFORT_LEVELS = ["none", "low", "medium", "high", "xhigh"] as const;
+
+const promptOptions: readonly CommandOption[] = [
+  { name: "text", description: "What to ask (leave out to write it in a form)", type: "string", maxLength: 4000 },
+  { name: "model", description: "Who answers", type: "string", autocomplete: "model" },
+  { name: "effort", description: "Reasoning effort", type: "string", autocomplete: "effort" },
+  { name: "folder", description: "The session's working folder", type: "string", autocomplete: "folder", level: "drive" },
+];
+
+export const COMMAND_CATALOG: readonly CatalogCommand[] = [
+  // --- composer -----------------------------------------------------------
+  {
+    name: "ts-serve",
+    description: "Serve teacode on your tailnet",
+    level: "owner",
+    surfaces: ["composer"],
+    desktopOnly: true,
+  },
+  {
+    name: "ts-share",
+    description: "Share this session with an invite link",
+    level: "owner",
+    surfaces: ["composer"],
+    desktopOnly: true,
+  },
+  { name: "devices", description: "Manage mesh and paired devices", level: "owner", surfaces: ["composer"] },
+  { name: "mcp", description: "Toggle MCP servers across devices", level: "owner", surfaces: ["composer"] },
+  {
+    name: "approvals",
+    description: "Choose how agents' actions are approved",
+    detail: "Unrestricted, Auto review or Manual approvals, for this session or as the default, and who reviews.",
+    level: "owner",
+    surfaces: ["composer"],
+  },
+  {
+    name: "schedule",
+    hint: "[message]",
+    description: "Schedule the current draft for later",
+    detail: "Schedule the current draft for later. Whatever follows /schedule is the message.",
+    level: "chat",
+    surfaces: ["composer"],
+  },
+  {
+    name: "compact",
+    hint: "[instructions]",
+    description: "Summarise the context to free up space",
+    detail: "Summarise the context to free up space. Instructions steer the summary, e.g. /compact keep the API decisions.",
+    level: "drive",
+    surfaces: ["composer"],
+  },
+  {
+    name: "clear",
+    hint: "[keep]",
+    description: "Start the conversation fresh; keep leaves the transcript visible",
+    detail:
+      "Start the conversation fresh: the transcript is archived (Undo is available). keep: clear the model's context but leave the transcript.",
+    level: "drive",
+    surfaces: ["composer"],
+  },
+
+  // --- discord ------------------------------------------------------------
+  { name: "prompt", description: "Ask teacode", level: "chat", surfaces: ["discord"], options: promptOptions },
+  {
+    name: "thread",
+    description: "Ask teacode in a new thread",
+    level: "chat",
+    surfaces: ["discord"],
+    options: [{ name: "name", description: "The thread's name", type: "string", maxLength: 100 }, ...promptOptions],
+  },
+  {
+    name: "personal",
+    description: "Your own session in this channel: your mentions go there",
+    level: "chat",
+    surfaces: ["discord"],
+    options: [{ name: "off", description: "Back to the channel's shared session", type: "boolean" }],
+  },
+  {
+    name: "fork",
+    description: "Copy the channel's session into your own",
+    level: "chat",
+    surfaces: ["discord"],
+  },
+  {
+    name: "session",
+    description: "The session you talk to here",
+    level: "chat",
+    surfaces: ["discord"],
+    subcommands: [
+      { name: "stop", description: "Stop the running turn", level: "drive" },
+      {
+        name: "clear",
+        description: "Start the conversation fresh",
+        level: "drive",
+        options: [{ name: "keep", description: "Keep the transcript visible", type: "boolean" }],
+      },
+      {
+        name: "compact",
+        description: "Summarise the context to free up space",
+        level: "drive",
+        options: [{ name: "instructions", description: "What the summary should keep", type: "string", maxLength: 1000 }],
+      },
+      {
+        name: "model",
+        description: "Who answers from now on",
+        level: "chat",
+        options: [
+          { name: "model", description: "The model", type: "string", required: true, autocomplete: "model" },
+          { name: "effort", description: "Reasoning effort", type: "string", autocomplete: "effort" },
+        ],
+      },
+      {
+        name: "rename",
+        description: "Name the session",
+        level: "owner",
+        options: [{ name: "title", description: "The new name", type: "string", required: true, maxLength: 200 }],
+      },
+      { name: "new", description: "A fresh session for this channel", level: "drive" },
+      {
+        name: "resume",
+        description: "Talk to another of your sessions here",
+        level: "owner",
+        options: [
+          { name: "session", description: "The session", type: "string", required: true, autocomplete: "session" },
+        ],
+      },
+    ],
+  },
+  {
+    name: "teacode",
+    description: "Set up teacode",
+    level: "owner",
+    surfaces: ["discord"],
+    groups: [
+      {
+        name: "access",
+        description: "Who may talk to teacode",
+        subcommands: [
+          {
+            name: "grant",
+            description: "Let a user or role talk to teacode",
+            level: "owner",
+            options: [
+              { name: "who", description: "A user or role", type: "mentionable", required: true },
+              {
+                name: "level",
+                description: "What they may do",
+                type: "string",
+                required: true,
+                choices: [
+                  { name: "view", value: "view" },
+                  { name: "chat", value: "chat" },
+                  { name: "drive", value: "drive" },
+                ],
+              },
+            ],
+          },
+          {
+            name: "revoke",
+            description: "Take a user's or role's access away",
+            level: "owner",
+            options: [{ name: "who", description: "A user or role", type: "mentionable", required: true }],
+          },
+          { name: "list", description: "Who has access here", level: "owner" },
+        ],
+      },
+    ],
+    subcommands: [
+      {
+        name: "approvals",
+        description: "How agents' actions are approved",
+        level: "owner",
+        options: [
+          {
+            name: "mode",
+            description: "The default mode",
+            type: "string",
+            required: true,
+            choices: [
+              { name: "unrestricted", value: "unrestricted" },
+              { name: "auto review", value: "auto" },
+              { name: "manual", value: "manual" },
+            ],
+          },
+        ],
+      },
+    ],
+  },
+  { name: "Reply", description: "Ask teacode about this message", level: "chat", surfaces: ["discord"], kind: "message" },
+];
+
+const RANK: Record<CommandLevel, number> = { view: 0, chat: 1, drive: 2, owner: 3 };
+
+/** Whether `have` (the owner, a guest's level, or nothing) meets `need`. */
+export function meetsLevel(have: CommandLevel | null | undefined, need: CommandLevel): boolean {
+  return have != null && RANK[have] >= RANK[need];
+}
+
+/** The commands a surface shows, in catalog order. */
+export function commandsFor(surface: CommandSurface): CatalogCommand[] {
+  return COMMAND_CATALOG.filter((c) => c.surfaces.includes(surface));
+}
+
+/** One command by name (throws for a name the catalog doesn't have: callers name their own). */
+export function catalogCommand(name: string): CatalogCommand {
+  const c = COMMAND_CATALOG.find((x) => x.name === name);
+  if (!c) throw new Error(`No command ${name} in the catalog`);
+  return c;
+}
+
+/**
+ * What the composer's menu takes from a catalog entry: its name, words,
+ * and who may use it.
+ */
+export function composerEntry(name: string): {
+  name: string;
+  description: string;
+  hint?: string;
+  detail?: string;
+  ownerOnly: boolean;
+  requiresChat?: boolean;
+  requiresDrive?: boolean;
+} {
+  const c = catalogCommand(name);
+  return {
+    name: c.name,
+    description: c.description,
+    ...(c.hint ? { hint: c.hint } : {}),
+    ...(c.detail ? { detail: c.detail } : {}),
+    ownerOnly: c.level === "owner",
+    ...(c.level === "chat" ? { requiresChat: true } : {}),
+    ...(c.level === "drive" ? { requiresDrive: true } : {}),
+  };
+}

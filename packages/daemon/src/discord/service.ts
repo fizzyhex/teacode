@@ -16,6 +16,7 @@ import {
   type GatewayMessageCreateDispatchData,
 } from "discord-api-types/v10";
 import type { DaemonEvent, DiscordConfigureResult, DiscordStatus, MediaAttachmentInput } from "@teacode/protocol";
+import type { APIAttachment } from "discord-api-types/v10";
 import type { ChatSendOptions, SessionEngine } from "../engine/session-engine.ts";
 import { readSettings, writeSettings, type DiscordSettings } from "../storage/settings.ts";
 import { DiscordAccess, type Speaker } from "./access.ts";
@@ -28,6 +29,9 @@ import { createRest, discordApiBase, DiscordRest } from "./rest.ts";
 import { cleanContent, routeMessage } from "./router.ts";
 import { checkToken, installUrl } from "./setup.ts";
 import { DiscordStore, type ScopeRow } from "./store.ts";
+import { planAnswer } from "./commands/answer-target.ts";
+import { DiscordCommands } from "./commands/dispatch.ts";
+import type { CommandHost, SubmitOptions } from "./commands/host.ts";
 
 /** How long after turn.finished the answer waits, so late section writes (file watcher) land. */
 const DEFAULT_SETTLE_MS = 400;
@@ -45,6 +49,8 @@ export interface DiscordServiceOptions {
   api?: string;
   settleMs?: number;
   typingRenewMs?: number;
+  /** A slash command still busy after this long is deferred (tests: shorter). */
+  commandDeferMs?: number;
   log?: (msg: string) => void;
 }
 
@@ -53,6 +59,15 @@ export interface DiscordAttachDeps {
   guestSendParams: (params: Record<string, unknown>) => Record<string, unknown>;
   /** Never uploaded from (the daemon's home: tokens, settings). */
   denyRoots?: string[];
+}
+
+/** The running bot's REST client, store, access and identity, for the agent proxy. */
+export interface DiscordProxyContext {
+  rest: DiscordRest;
+  store: DiscordStore;
+  access: DiscordAccess;
+  botUserId: string;
+  ownerIds: readonly string[];
 }
 
 /** One main-conversation turn as it runs: what it wrote and ran. */
@@ -79,6 +94,8 @@ interface Running {
   seen: Set<string>;
   /** Sessions being made for a channel, so two first messages share one. */
   creating: Map<string, Promise<string>>;
+  /** Slash commands, autocomplete, the /prompt form and the Reply menu (commands/). */
+  commands: DiscordCommands;
 }
 
 const sectionSeq = (id: string): number | null => {
@@ -128,6 +145,13 @@ export class DiscordService {
   /** The open discord.db while running (tests; P3's commands go through here too). */
   get store(): DiscordStore | null {
     return this.running?.store ?? null;
+  }
+
+  /** What the agent proxy (proxy/) acts through while the bot runs; null while it doesn't. */
+  get proxyContext(): DiscordProxyContext | null {
+    const r = this.running;
+    if (!r) return null;
+    return { rest: r.rest, store: r.store, access: r.access, botUserId: r.botUserId, ownerIds: r.settings.ownerIds };
   }
 
   // --- RPCs ---------------------------------------------------------------
@@ -213,6 +237,7 @@ export class DiscordService {
       channels: new Map(),
       seen: new Set(),
       creating: new Map(),
+      commands: new DiscordCommands(this.commandHost(() => running), { deferMs: this.opts.commandDeferMs }),
       gateway: createGateway({
         token: settings.token,
         rest: restClient,
@@ -221,6 +246,9 @@ export class DiscordService {
       }),
     };
     this.running = running;
+    void this.track(running.commands.register()).catch((err: unknown) =>
+      this.log(`discord: registering commands failed: ${describe(err)}`),
+    );
     running.gateway.connect().catch((err: unknown) => this.log(`discord: gateway connect failed: ${describe(err)}`));
   }
 
@@ -300,7 +328,7 @@ export class DiscordService {
       role: (id) => r.roles.get(id),
       channel: (id) => r.channels.get(id),
     });
-    const attachments = await this.images(msg);
+    const attachments = await this.images(msg.attachments ?? []);
     if (!text && attachments.length === 0) return;
 
     const sessionId =
@@ -308,36 +336,43 @@ export class DiscordService {
         ? route.sessionId
         : await this.sessionFor(r, { scopeId: route.scopeId, kind: route.scopeKind, guildId: route.guildId }, speaker);
     const noFollowUp = route.kind === "session" && route.noFollowUp;
-    await this.send(r, msg, sessionId, speaker, text, attachments, noFollowUp);
+    await this.submit(r, {
+      sessionId,
+      speaker,
+      text,
+      attachments,
+      noFollowUp,
+      trigger: { channelId: msg.channel_id, messageId: msg.id, userId: msg.author.id },
+      record: true,
+    });
   }
 
-  private async send(
-    r: Running,
-    msg: GatewayMessageCreateDispatchData,
-    sessionId: string,
-    speaker: Speaker,
-    text: string,
-    attachments: MediaAttachmentInput[],
-    noFollowUp: boolean,
-  ): Promise<void> {
+  /** Into the session as the speaker; the trigger gets the reaction and typing, and its answer. */
+  private async submit(r: Running, opts: SubmitOptions): Promise<void> {
     const engine = this.engine;
     if (!engine || !this.deps) return;
+    const { sessionId, speaker, text, trigger } = opts;
+    const attachments = opts.attachments ?? [];
+    const noFollowUp = Boolean(opts.noFollowUp);
+    // No model of its own (no mention given, none typed first): the one `/session model` picked, like the PWA's chip.
+    const fallback = !opts.mentions?.length && !/^\s*@/.test(text) ? r.store.defaultMention(sessionId) : null;
     let params: Record<string, unknown> = {
       sessionId,
       text,
-      mentions: [],
+      mentions: opts.mentions?.length ? opts.mentions : fallback ? [fallback] : [],
       ...(attachments.length > 0 ? { attachments } : {}),
     };
     if (speaker.author.kind === "guest") params = this.deps.guestSendParams(params);
-    r.store.recordMessage({
-      messageId: msg.id,
-      channelId: msg.channel_id,
-      sessionId,
-      role: "trigger",
-      turnId: null,
-      userId: msg.author.id,
-    });
-    const trigger: Trigger = { channelId: msg.channel_id, messageId: msg.id, userId: msg.author.id };
+    if (opts.record) {
+      r.store.recordMessage({
+        messageId: trigger.messageId,
+        channelId: trigger.channelId,
+        sessionId,
+        role: "trigger",
+        turnId: null,
+        userId: trigger.userId,
+      });
+    }
     // Before sending: a quick turn may finish before submitChat even returns.
     if (!noFollowUp) r.presence.start(sessionId, trigger);
     try {
@@ -386,11 +421,11 @@ export class DiscordService {
     return channel?.name ?? undefined;
   }
 
-  /** Pictures attached to the message, downloaded from Discord's CDN for the session's media. */
-  private async images(msg: GatewayMessageCreateDispatchData): Promise<MediaAttachmentInput[]> {
+  /** Pictures attached to a message, downloaded from Discord's CDN for the session's media. */
+  private async images(list: readonly APIAttachment[]): Promise<MediaAttachmentInput[]> {
     const out: MediaAttachmentInput[] = [];
     const apiOrigin = new URL(this.api).origin;
-    for (const a of msg.attachments ?? []) {
+    for (const a of list) {
       if (out.length >= MAX_IMAGES) break;
       if (!a.content_type?.startsWith("image/") || a.size > MAX_IMAGE_BYTES) continue;
       let url: URL;
@@ -420,9 +455,42 @@ export class DiscordService {
     return out;
   }
 
+  /** What the commands act through: this running bot's clients, and the adapter's own send path. */
+  private commandHost(running: () => Running): CommandHost {
+    const self = this;
+    return {
+      get engine() {
+        if (!self.engine) throw new Error("teacode is shutting down.");
+        return self.engine;
+      },
+      get rest() {
+        return running().rest;
+      },
+      get store() {
+        return running().store;
+      },
+      get access() {
+        return running().access;
+      },
+      get applicationId() {
+        return running().settings.applicationId;
+      },
+      names: {
+        role: (id) => running().roles.get(id),
+        channel: (id) => running().channels.get(id),
+      },
+      sessionFor: (scope, speaker) => this.sessionFor(running(), scope, speaker),
+      channelName: (id) => this.channelName(running(), id),
+      submit: (opts) => this.submit(running(), opts),
+      images: (list) => this.images(list),
+      log: (msg) => this.log(msg),
+    };
+  }
+
   // --- interactions -----------------------------------------------------------
 
   private async onInteraction(r: Running, i: APIInteraction): Promise<void> {
+    if (r.commands.handles(i)) return r.commands.handle(i);
     if (i.type !== InteractionType.MessageComponent) return;
     const ref = parseDetailsCustomId(i.data.custom_id);
     if (!ref) return;
@@ -514,7 +582,8 @@ export class DiscordService {
     const latest = triggers[triggers.length - 1];
     const scope = latest ? null : r.store.scopesOf(e.sessionId)[0];
     if (!latest && !scope) return;
-    const target: AnswerTarget = latest ? { channelId: latest.channelId, replyTo: latest.messageId } : { channelId: scope!.scopeId };
+    const plan = latest ? planAnswer(r.store, e.sessionId, latest) : null;
+    const target: AnswerTarget = plan ? plan.target : { channelId: scope!.scopeId };
 
     const meta = await engine.store.loadMeta(e.sessionId);
     const endSeq = meta?.nextResponseSeq;
@@ -554,6 +623,7 @@ export class DiscordService {
         log: this.log,
       });
       record(ids, "answer");
+      if (plan?.announces) r.store.markAnnounced(e.sessionId);
     } else if (e.error && !e.stopped) {
       record([await postErrorNote(r.rest, target, e.error)], "status");
     }

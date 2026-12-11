@@ -55,11 +55,15 @@ export class DiscordAccess {
     return { author: { id: `${DISCORD_AUTHOR_PREFIX}${user.id}`, kind: "guest", ...base }, level };
   }
 
-  /** The guest's level in a session: the best it has in any channel, thread or DM bound to it. */
+  /** The guest's level in a session: the best it has in any channel, thread or DM bound to it (or, for their own personal session, its channel). */
   levelIn(userId: string, sessionId: string, roles?: { guildId: string | null; roles: readonly string[] }): AccessLevel | "owner" | null {
     if (this.isOwner(userId)) return "owner";
     let best: AccessLevel | null = null;
-    for (const scope of this.store.scopesOf(sessionId)) {
+    // A personal session is bound to no scope: it counts as its channel's (for its own user only).
+    const personal = this.store.personalOf(sessionId);
+    const scopes: { guildId: string | null }[] = this.store.scopesOf(sessionId);
+    if (personal?.userId === userId) scopes.push({ guildId: personal.guildId });
+    for (const scope of scopes) {
       const r =
         roles && roles.guildId === scope.guildId
           ? roles.roles

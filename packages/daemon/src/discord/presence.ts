@@ -13,8 +13,12 @@ const TYPING_RENEW_MS = 8_000;
 export interface Trigger {
   channelId: string;
   messageId: string;
-  /** The Discord user who sent it. */
+  /** The Discord user who sent it (or, for "Reply", who asked). */
   userId: string;
+  /** Where typing shows and the answer goes, when not beside the message (`/thread`: the new thread). */
+  answerChannelId?: string;
+  /** "Reply" on someone else's message: the answer replies to it without pinging its author, and names who asked. */
+  askedBy?: string;
 }
 
 interface Working {
@@ -45,7 +49,8 @@ export class Presence {
     }
     w.triggers.push(trigger);
     this.quietly("react", this.rest.react(trigger.channelId, trigger.messageId, WORKING_EMOJI));
-    if (!w.typing.has(trigger.channelId)) this.startTyping(w, trigger.channelId);
+    const channel = trigger.answerChannelId ?? trigger.channelId;
+    if (!w.typing.has(channel)) this.startTyping(w, channel);
   }
 
   private startTyping(w: Working, channelId: string): void {

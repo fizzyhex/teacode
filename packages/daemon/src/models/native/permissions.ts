@@ -223,10 +223,20 @@ export class PermissionBroker {
     ask: Omit<PermissionAsk, "options">,
     review: ToolReview | undefined,
     signal?: AbortSignal,
+    opts: { options?: PermissionOption[] } = {},
   ): Promise<{ allowed: boolean; always: boolean }> {
-    const options = standardPermissionOptions({ allowAlways: true });
+    const options = opts.options ?? standardPermissionOptions({ allowAlways: true });
     const optionId = await this.showCard(cardFields({ ...ask, options }, review), signal, null);
-    return { allowed: optionId === "allow" || optionId === "allow_always", always: optionId === "allow_always" };
+    const chosen = options.find((o) => o.optionId === optionId);
+    return {
+      allowed: chosen?.kind === "allow_once" || chosen?.kind === "allow_always",
+      always: chosen?.kind === "allow_always",
+    };
+  }
+
+  /** A request still waiting for an answer. */
+  request(requestId: string): PermissionRequest | undefined {
+    return this.waiters.get(requestId)?.request;
   }
 
   /** Shows a permission card and waits for the user's choice (null: cancelled). */
@@ -310,6 +320,15 @@ function cardFields(ask: PermissionAsk, review: ToolReview | undefined): Permiss
     ...(review?.reason ? { reviewReason: review.reason } : {}),
     ...(review && review.by !== "user" ? { reviewer: reviewerLabel(review) } : {}),
   };
+}
+
+/**
+ * Whether someone may answer a card: the owner always; with a `respondent`,
+ * only that author besides the owner; without one, anyone the session lets answer.
+ */
+export function mayRespond(request: Pick<PermissionRequest, "respondent">, who: { owner: boolean; id?: string }): boolean {
+  if (who.owner || !request.respondent) return true;
+  return who.id !== undefined && who.id === request.respondent.id;
 }
 
 /** The option that refuses (null when the agent offers none: the request is cancelled instead). */

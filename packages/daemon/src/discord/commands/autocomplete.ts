@@ -1,0 +1,119 @@
+// Suggestions while an option is typed: models (with nicknames and where they
+// run), effort levels, folders and sessions. Folders and sessions are the
+// owner's own: a guest is never offered a path or another session.
+
+import { readdir } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, sep } from "node:path";
+import type { APIApplicationCommandOptionChoice } from "discord-api-types/v10";
+import type { AutocompleteSource } from "@teacode/protocol/command-catalog";
+import type { SessionEngine } from "../../engine/session-engine.ts";
+import type { DiscordStore } from "../store.ts";
+import { chatModels, currentModel, effortLevels, findModel, modelKey, modelName } from "./models.ts";
+
+/** Discord shows at most 25, with names and values of at most 100 characters. */
+const MAX_CHOICES = 25;
+const MAX_CHARS = 100;
+
+const clip = (s: string): string => (s.length <= MAX_CHARS ? s : `${s.slice(0, MAX_CHARS - 1)}…`);
+
+export interface AutocompleteContext {
+  engine: SessionEngine;
+  store: DiscordStore;
+  isOwner: boolean;
+  /** The session the user's words go to here, if there is one (its model comes first). */
+  sessionId: string | null;
+  /** The other options typed so far (effort follows the chosen model). */
+  values: Map<string, string | number | boolean>;
+}
+
+export async function autocomplete(
+  source: AutocompleteSource,
+  query: string,
+  ctx: AutocompleteContext,
+): Promise<APIApplicationCommandOptionChoice[]> {
+  switch (source) {
+    case "model":
+      return modelChoices(ctx, query);
+    case "effort":
+      return effortChoices(ctx, query);
+    case "folder":
+      return ctx.isOwner ? folderChoices(ctx.engine, query) : [];
+    case "session":
+      return ctx.isOwner ? sessionChoices(ctx.engine, query) : [];
+  }
+}
+
+async function modelChoices(ctx: AutocompleteContext, query: string): Promise<APIApplicationCommandOptionChoice[]> {
+  const models = chatModels(ctx.engine);
+  const current = await currentModel(ctx.engine, ctx.store, ctx.sessionId);
+  const q = query.trim().toLowerCase();
+  const ordered = current ? [current.model, ...models.filter((m) => modelKey(m) !== modelKey(current.model))] : models;
+  return ordered
+    .filter((m) =>
+      !q ||
+      [m.displayName, m.nickname ?? "", m.id, m.provider, m.agentAlias, m.device?.name ?? ""].some((s) => s.toLowerCase().includes(q)),
+    )
+    .filter((m) => modelKey(m).length <= MAX_CHARS)
+    .slice(0, MAX_CHOICES)
+    .map((m) => ({ name: clip(`${modelName(m)} · ${m.device ? m.device.name : m.provider}`), value: modelKey(m) }));
+}
+
+function effortChoices(ctx: AutocompleteContext, query: string): APIApplicationCommandOptionChoice[] {
+  const picked = ctx.values.get("model");
+  const model = typeof picked === "string" ? findModel(chatModels(ctx.engine), picked) : undefined;
+  const q = query.trim().toLowerCase();
+  return effortLevels(model)
+    .filter((l) => l.startsWith(q))
+    .map((l) => ({ name: l, value: l }));
+}
+
+/**
+ * Folders: a typed path lists the folders in it (`~/code/te` → `~/code/teacode`);
+ * other text filters the folders the owner's sessions work in, latest first.
+ */
+export async function folderChoices(engine: SessionEngine, query: string): Promise<APIApplicationCommandOptionChoice[]> {
+  const q = query.trim();
+  const home = homedir();
+  const show = (abs: string) => (abs === home ? "~" : abs.startsWith(home + sep) ? `~${abs.slice(home.length)}` : abs);
+  const choices = (paths: string[]) =>
+    paths
+      .filter((p) => p.length <= MAX_CHARS)
+      .slice(0, MAX_CHOICES)
+      .map((p) => ({ name: clip(show(p)), value: p }));
+
+  if (/^(~|\/|\\|[A-Za-z]:)/.test(q)) {
+    const abs = q === "~" || q.startsWith("~/") || q.startsWith("~\\") ? join(home, q.slice(1)) : q;
+    if (!isAbsolute(abs)) return [];
+    const endsInSep = /[\\/]$/.test(q) || q === "~";
+    const dir = endsInSep ? abs : dirname(abs);
+    const prefix = endsInSep ? "" : basename(abs).toLowerCase();
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    const found = entries
+      .filter((e) => e.isDirectory() && e.name.toLowerCase().startsWith(prefix) && (prefix.startsWith(".") || !e.name.startsWith(".")))
+      .map((e) => join(dir, e.name))
+      .sort((a, b) => a.localeCompare(b));
+    return choices(found);
+  }
+
+  const sessions = await engine.listSessions();
+  sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  const seen = new Set<string>();
+  const recent: string[] = [];
+  const lower = q.toLowerCase();
+  for (const s of sessions) {
+    const cwd = s.cwd?.trim();
+    if (!cwd || cwd === "~" || s.cwdAuto) continue;
+    const abs = cwd.startsWith("~") ? join(home, cwd.slice(1)) : cwd;
+    if (seen.has(abs)) continue;
+    seen.add(abs);
+    if (!lower || abs.toLowerCase().includes(lower)) recent.push(abs);
+  }
+  return choices(recent);
+}
+
+async function sessionChoices(engine: SessionEngine, query: string): Promise<APIApplicationCommandOptionChoice[]> {
+  const sessions = await engine.listSessions(query.trim() || undefined);
+  sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  return sessions.slice(0, MAX_CHOICES).map((s) => ({ name: clip(s.title || "New Session"), value: s.id }));
+}

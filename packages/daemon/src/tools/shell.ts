@@ -530,6 +530,8 @@ export class ShellManager {
   private readonly binDir: string;
   private daemonHttpUrl?: string;
   private daemonToken?: string;
+  /** Per-turn variables an agent's shell gets on top (the Discord proxy's TEACODE_DISCORD_CAP). */
+  private agentEnv: ((sessionId: string, subagentId?: string) => Record<string, string | undefined>) | null = null;
   /** Waits and caps (see ShellLimits); the defaults, or the env's. */
   readonly limits: ShellLimits;
   /** Ended shells' results for `tc wait`, newest last. */
@@ -663,6 +665,15 @@ export class ShellManager {
   setDaemonHttpUrl(url: string, token?: string): void {
     this.daemonHttpUrl = url;
     this.daemonToken = token;
+  }
+
+  /**
+   * Variables for each agent shell, read when it starts (never the user's own
+   * terminals). Each command is a new process, so a value that changes per
+   * turn reaches the next command; one still running keeps what it started with.
+   */
+  setAgentEnvProvider(provider: ((sessionId: string, subagentId?: string) => Record<string, string | undefined>) | null): void {
+    this.agentEnv = provider;
   }
 
   private buildChildEnv(extra: Record<string, string | undefined> = {}): Record<string, string> {
@@ -870,6 +881,7 @@ export class ShellManager {
         // Its own process group, so stopping it reaches all it started (see killProcessTree).
         detached: process.platform !== "win32",
         env: this.buildChildEnv({
+          ...this.agentEnv?.(opts.sessionId, opts.subagentId),
           TEACODE_SESSION_ID: opts.sessionId,
           TEACODE_SUBAGENT_ID: opts.subagentId,
           TEACODE_PARENT_TOOL_ID: id,

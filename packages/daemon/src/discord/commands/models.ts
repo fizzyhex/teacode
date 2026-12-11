@@ -1,0 +1,68 @@
+// Models in commands: picking one from what the user typed or chose, the mention
+// that sends to it (as the PWA's model chip does), and the session's current one.
+
+import { pillLabel, type Mention, type ModelInfo, type ReasoningLevel } from "@teacode/protocol";
+import { EFFORT_LEVELS } from "@teacode/protocol/command-catalog";
+import type { SessionEngine } from "../../engine/session-engine.ts";
+import type { DiscordStore } from "../store.ts";
+
+/** Models that can take a turn and answer in a chat (no setup placeholders, no researcher or licensing profiles). */
+export function chatModels(engine: SessionEngine): ModelInfo[] {
+  return engine.registry.list().filter((m) => !m.placeholder && m.role !== "researcher" && m.role !== "licensing");
+}
+
+/** An option value for a model: `provider/id`. */
+export const modelKey = (m: Pick<ModelInfo, "provider" | "id">): string => `${m.provider}/${m.id}`;
+
+export const modelName = (m: ModelInfo): string => pillLabel(m);
+
+/** The model an option names: its key, else its id, nickname, display name or alias. */
+export function findModel(models: readonly ModelInfo[], input: string): ModelInfo | undefined {
+  const q = input.trim().toLowerCase();
+  if (!q) return undefined;
+  return (
+    models.find((m) => modelKey(m).toLowerCase() === q) ??
+    models.find((m) => m.id.toLowerCase() === q) ??
+    models.find((m) => m.nickname?.toLowerCase() === q) ??
+    models.find((m) => m.displayName.toLowerCase() === q || pillLabel(m).toLowerCase() === q) ??
+    models.find((m) => m.agentAlias.toLowerCase() === q)
+  );
+}
+
+export function isEffort(v: string | undefined): v is ReasoningLevel {
+  return v !== undefined && (EFFORT_LEVELS as readonly string[]).includes(v);
+}
+
+export function effortLevels(m: ModelInfo | undefined): ReasoningLevel[] {
+  if (!m) return [...EFFORT_LEVELS];
+  if (!m.supportsReasoning) return [];
+  return m.supportedReasoningLevels?.length ? m.supportedReasoningLevels : [...EFFORT_LEVELS];
+}
+
+/** The mention that sends to `model` at `effort` (the PWA's `mentionFor`). */
+export function mentionFor(model: ModelInfo, effort?: ReasoningLevel): Mention {
+  if (!model.supportsReasoning) return { agent: model.agentAlias, provider: model.provider, model: model.id };
+  const levels = effortLevels(model);
+  const reasoning =
+    effort && levels.includes(effort) ? effort : levels.includes(model.defaultReasoning) ? model.defaultReasoning : (levels[0] ?? model.defaultReasoning);
+  return { agent: model.agentAlias, provider: model.provider, model: model.id, reasoning };
+}
+
+/**
+ * Who answers the session's next message without a mention of its own: the
+ * model `/session model` picked, else the session's agent, else the default.
+ * Like the PWA's chip: its pick, else the session's agent, else the first model.
+ */
+export async function currentModel(
+  engine: SessionEngine,
+  store: DiscordStore,
+  sessionId: string | null,
+): Promise<{ model: ModelInfo; reasoning: ReasoningLevel } | null> {
+  const picked = sessionId ? store.defaultMention(sessionId) : null;
+  if (picked) {
+    const r = engine.registry.resolveMention(picked);
+    if (r) return r;
+  }
+  const meta = sessionId ? await engine.store.loadMeta(sessionId).catch(() => null) : null;
+  return engine.registry.resolveMention(meta?.activeAgents[0]);
+}

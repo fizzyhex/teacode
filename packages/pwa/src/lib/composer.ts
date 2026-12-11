@@ -4,6 +4,7 @@
 // app.rs, app/commands.rs) so the daemon reads a phone message like a desktop one.
 
 import type { FileRef, Mention, ModelInfo } from "./protocol.ts";
+import { composerEntry } from "@teacode/protocol/command-catalog";
 import { providerLabel } from "./providers.ts";
 
 export type ReasoningLevel = NonNullable<Mention["reasoning"]>;
@@ -142,73 +143,18 @@ export interface SlashCommand {
 }
 
 /**
- * Client-side slash commands available in the PWA composer.
- * Mirrors `SLASH_COMMANDS` in `crates/teacode-ui/src/app/commands.rs`
- * (minus `/ts-serve` and `/ts-share`, which the desktop owns).
+ * Client-side slash commands available in the PWA composer. Names, words and
+ * who may use them come from the shared catalog (`@teacode/protocol/command-catalog`),
+ * also mirrored by `SLASH_COMMANDS` in `crates/teacode-ui/src/app/commands.rs`
+ * (which adds `/ts-serve` and `/ts-share`, the desktop's own).
  */
 export const SLASH_COMMANDS: readonly SlashCommand[] = [
-  {
-    name: "devices",
-    description: "Manage mesh and paired devices",
-    icon: "laptop",
-    ownerOnly: true,
-    runsOnSend: false,
-    action: "devices",
-  },
-  {
-    name: "mcp",
-    description: "Toggle MCP servers across devices",
-    icon: "stack",
-    ownerOnly: true,
-    runsOnSend: false,
-    action: "mcp",
-  },
-  {
-    name: "approvals",
-    description: "Choose how agents' actions are approved",
-    detail: "Unrestricted, Auto review or Manual approvals, for this session or as the default, and who reviews.",
-    icon: "shield-check",
-    ownerOnly: true,
-    runsOnSend: false,
-    action: "approvals",
-  },
-  {
-    name: "schedule",
-    hint: "[message]",
-    args: "text",
-    description: "Schedule the current draft for later",
-    detail: "Schedule the current draft for later. Whatever follows /schedule is the message.",
-    icon: "clock",
-    ownerOnly: false,
-    requiresChat: true,
-    runsOnSend: false,
-    action: "schedule",
-  },
-  {
-    name: "compact",
-    hint: "[instructions]",
-    args: "text",
-    description: "Summarise the context to free up space",
-    detail: "Summarise the context to free up space. Instructions steer the summary, e.g. /compact keep the API decisions.",
-    icon: "arrows-in-simple",
-    ownerOnly: false,
-    requiresDrive: true,
-    runsOnSend: true,
-    action: "compact",
-  },
-  {
-    name: "clear",
-    hint: "[keep]",
-    args: ["keep", "--keep"],
-    description: "Start the conversation fresh; keep leaves the transcript visible",
-    detail:
-      "Start the conversation fresh: the transcript is archived (Undo is available). keep: clear the model's context but leave the transcript.",
-    icon: "eraser",
-    ownerOnly: false,
-    requiresDrive: true,
-    runsOnSend: true,
-    action: "clear",
-  },
+  { ...composerEntry("devices"), icon: "laptop", runsOnSend: false, action: "devices" },
+  { ...composerEntry("mcp"), icon: "stack", runsOnSend: false, action: "mcp" },
+  { ...composerEntry("approvals"), icon: "shield-check", runsOnSend: false, action: "approvals" },
+  { ...composerEntry("schedule"), args: "text", icon: "clock", runsOnSend: false, action: "schedule" },
+  { ...composerEntry("compact"), args: "text", icon: "arrows-in-simple", runsOnSend: true, action: "compact" },
+  { ...composerEntry("clear"), args: ["keep", "--keep"], icon: "eraser", runsOnSend: true, action: "clear" },
 ];
 
 /** The card's description. */

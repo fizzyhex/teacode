@@ -4,7 +4,7 @@ import { access } from "node:fs/promises";
 import { basename } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseAskQuestions } from "@teacode/protocol";
-import { ASK_HELP, BROWSER_HELP, DELEGATE_HELP, formatMcpServerLine, MCP_HELP,PS_HELP, SKILL_HELP, STOP_HELP, SWITCH_HELP, TAB_HELP, TIP_HELP, WAIT_HELP } from "../context/system-prompt.ts";
+import { ASK_HELP, BROWSER_HELP, DELEGATE_HELP, DISCORD_HELP, formatMcpServerLine, MCP_HELP,PS_HELP, SKILL_HELP, STOP_HELP, SWITCH_HELP, TAB_HELP, TIP_HELP, WAIT_HELP } from "../context/system-prompt.ts";
 import { tipCommandFromArgv } from "../tips/command.ts";
 import {
   executeEditFile,
@@ -1485,6 +1485,165 @@ function formatMcpContent(result: Record<string, unknown>): string {
   return parts.join("\n");
 }
 
+// --- tc discord ---------------------------------------------------------------
+
+const DISCORD_CAP = process.env.TEACODE_DISCORD_CAP;
+
+/**
+ * One `/api/discord/<verb>` call, authorized by the turn's cap. A 202 means a
+ * card is waiting for the person who prompted the turn: ask again until it's
+ * answered (each request waits up to ~25s), the way `tc ask` long-polls.
+ */
+async function discordCall(verb: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
+  if (!DAEMON_HTTP || !DISCORD_CAP) {
+    throw new Error(
+      "tc discord works only during a teacode turn while the Discord bot runs on this daemon (TEACODE_DISCORD_CAP is not set).",
+    );
+  }
+  let told = false;
+  let failures = 0;
+  for (;;) {
+    let res: Response;
+    try {
+      res = await fetch(`${DAEMON_HTTP}/api/discord/${verb}`, {
+        timeout: false,
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${DISCORD_CAP}` },
+        body: JSON.stringify({ ...body, parentToolId: PARENT_TOOL_ID || undefined }),
+      });
+    } catch (err) {
+      // The daemon restarting: a few tries, then give up.
+      if (++failures > 5) throw err;
+      await new Promise((r) => setTimeout(r, 2_000));
+      continue;
+    }
+    const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (res.status === 202 && json.pending) {
+      if (!told) console.error(String(json.text ?? "Waiting for the user to allow this."));
+      told = true;
+      continue;
+    }
+    if (!res.ok) {
+      console.error(`tc discord: ${typeof json.error === "string" ? json.error : `daemon error ${res.status}`}`);
+      process.exit(res.status === 400 ? 2 : 1);
+    }
+    return json;
+  }
+}
+
+/** Markdown from `--file <path>` / `-file <path>`, `-` (stdin), the words given, or piped stdin. */
+async function discordMarkdown(words: string[], file: string | undefined): Promise<string> {
+  if (file) return Bun.file(file).text();
+  if (words.length === 1 && words[0] === "-") return (await readStdinIfPiped()) ?? "";
+  if (words.length > 0) return words.join(" ");
+  return (await readStdinIfPiped()) ?? "";
+}
+
+async function fileForDiscord(path: string): Promise<{ name: string; base64: string }> {
+  const data = await Bun.file(path).arrayBuffer().catch(() => {
+    throw new Error(`Can't read ${path}.`);
+  });
+  return { name: basename(path), base64: Buffer.from(data).toString("base64") };
+}
+
+/** `tc discord <verb>`: see DISCORD_HELP. Not in `tc --help`; the Discord tip names it. */
+async function cmdDiscord(args: string[]): Promise<void> {
+  const verb = args[0];
+  if (!verb || verb === "--help" || verb === "-h" || verb === "help" || args.includes("--help")) {
+    console.log(DISCORD_HELP);
+    return;
+  }
+  const positional: string[] = [];
+  const flags: Record<string, string[]> = {};
+  const valued = new Set(["json", "query", "file", "reason", "reply", "caption"]);
+  const rest = args.slice(1);
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i]!;
+    const m = /^--?(json|query|file|reason|reply|caption|notify)(?:=(.*))?$/s.exec(a);
+    if (m && (a.startsWith("--") || m[1] === "file")) {
+      const key = m[1]!;
+      if (!valued.has(key)) {
+        flags[key] = ["true"];
+        continue;
+      }
+      const value = m[2] ?? rest[++i];
+      if (value === undefined) throw new Error(`${a} needs a value.\n\n${DISCORD_HELP}`);
+      (flags[key] ??= []).push(value);
+    } else positional.push(a);
+  }
+  const one = (k: string) => flags[k]?.[flags[k]!.length - 1];
+  const notify = Boolean(flags.notify);
+  let res: Record<string, unknown>;
+  switch (verb) {
+    case "api": {
+      const [method, route] = positional;
+      if (!method || !route) throw new Error(`Usage: tc discord api <METHOD> <route> [--json '<body>']\n\n${DISCORD_HELP}`);
+      let body: unknown;
+      const raw = one("json");
+      if (raw !== undefined) {
+        try {
+          body = JSON.parse(raw);
+        } catch (err) {
+          throw new Error(`--json is not valid JSON: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      const query: [string, string][] = (flags.query ?? []).map((q) => {
+        const eq = q.indexOf("=");
+        if (eq <= 0) throw new Error(`--query takes k=v, not ${q}`);
+        return [q.slice(0, eq), q.slice(eq + 1)];
+      });
+      const files = await Promise.all((flags.file ?? []).map(fileForDiscord));
+      res = await discordCall("api", {
+        method,
+        route,
+        ...(body !== undefined ? { body } : {}),
+        ...(query.length ? { query } : {}),
+        ...(files.length ? { files } : {}),
+        ...(one("reason") ? { reason: one("reason") } : {}),
+      });
+      break;
+    }
+    case "resolve":
+      if (positional.length === 0) throw new Error(`Usage: tc discord resolve <message link | <@id> | <#id> | <@&id>>`);
+      res = await discordCall("resolve", { target: positional.join(" ") });
+      break;
+    case "send": {
+      const [channel, ...words] = positional;
+      if (!channel) throw new Error(`Usage: tc discord send <here|channel> [--reply <message>] [--notify] <markdown>`);
+      const markdown = await discordMarkdown(words, one("file"));
+      if (!markdown.trim()) throw new Error("Nothing to send.");
+      res = await discordCall("send", { channel, markdown, notify, ...(one("reply") ? { replyTo: one("reply") } : {}) });
+      break;
+    }
+    case "edit": {
+      const [message, ...words] = positional;
+      if (!message) throw new Error(`Usage: tc discord edit <message link|id> <markdown>`);
+      const markdown = await discordMarkdown(words, one("file"));
+      if (!markdown.trim()) throw new Error("Nothing to edit to.");
+      res = await discordCall("edit", { message, markdown });
+      break;
+    }
+    case "react": {
+      const [message, emoji] = positional;
+      if (!message || !emoji) throw new Error(`Usage: tc discord react <message link|id> <emoji>`);
+      res = await discordCall("react", { message, emoji });
+      break;
+    }
+    case "upload": {
+      const [channel, path] = positional;
+      if (!channel || !path) throw new Error(`Usage: tc discord upload <here|channel> <file> [--caption <text>]`);
+      res = await discordCall("upload", { channel, file: await fileForDiscord(path), notify, ...(one("caption") ? { caption: one("caption") } : {}) });
+      break;
+    }
+    // Automations (gateway events and cron) arrive in a later release: `tc discord automation add|list|rm`.
+    default:
+      console.error(`Unknown tc discord verb: ${verb}\n`);
+      console.error(DISCORD_HELP);
+      process.exit(1);
+  }
+  console.log(String(res.text ?? "OK"));
+}
+
 async function cmdMcp(args: string[]): Promise<void> {
   const sub = args[0];
   if (!sub || sub === "--help" || sub === "-h" || sub === "help") {
@@ -1646,6 +1805,10 @@ async function main(): Promise<void> {
       break;
     case "skill":
       await cmdSkill(rest);
+      break;
+    // Hidden from `tc --help`: the Discord tip points at `tc discord --help`.
+    case "discord":
+      await cmdDiscord(rest);
       break;
     default:
       console.error(`Unknown teacode tool: ${cmd}\n`);

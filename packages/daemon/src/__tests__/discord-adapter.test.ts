@@ -124,6 +124,7 @@ beforeEach(async () => {
   fake.route("PUT", "/channels/:c/messages/:m/reactions/:e/@me", () => undefined);
   fake.route("DELETE", "/channels/:c/messages/:m/reactions/:e/@me", () => undefined);
   fake.route("POST", "/interactions/:id/:token/callback", () => undefined);
+  fake.route("PUT", "/applications/:app/commands", (c) => c.body);
   adapter = new ScriptedAdapter();
   const registry = new ModelRegistry({ enableAgyProbe: false, customAdapters: new Map([["mock", adapter]]) });
   registry.registerModels([MODEL]);

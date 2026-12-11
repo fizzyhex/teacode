@@ -2,9 +2,13 @@
 //  (a) a reply to a message we know: that message's session; with the reply ping
 //      off (the bot not in `mentions`) it is sent without follow-up;
 //  (b) any message in a bound thread or DM;
-//  (c) a server-channel message that mentions the bot: the channel's shared
+//  (c) a server-channel message that mentions the bot: the author's sticky
+//      personal session there (`/personal`, `/fork`), else the channel's shared
 //      session (made on first use); a first DM likewise makes the DM's session;
 //  (d) anything else is ignored.
+// `/thread` moves a channel's shared session to the new thread, so the channel's
+// next mention starts a fresh one. Slash commands and the "Reply" menu pick the
+// same session through `routedSession` (commands/session-target.ts).
 
 import type { GatewayMessageCreateDispatchData } from "discord-api-types/v10";
 import type { DiscordStore, ScopeKind } from "./store.ts";
@@ -34,6 +38,8 @@ export function routeMessage(
   }
   if (!guildId) return { kind: "create", scopeId: msg.channel_id, scopeKind: "dm", guildId: null };
   if (!mentionsUser(msg, ctx.botUserId)) return null;
+  const personal = ctx.store.personal(msg.channel_id, msg.author.id);
+  if (personal?.sticky) return { kind: "session", sessionId: personal.sessionId, noFollowUp: false };
   if (scope) return { kind: "session", sessionId: scope.sessionId, noFollowUp: false };
   return { kind: "create", scopeId: msg.channel_id, scopeKind: "channel", guildId };
 }

@@ -7,6 +7,7 @@
     ".": "./src/index.ts",
     "./app-icon": "./src/app-icon.ts",
     "./chips": "./src/chips.ts",
+    "./command-catalog": "./src/command-catalog.ts",
     "./file-links": "./src/file-links.ts",
     "./file-viewer": "./src/file-viewer.ts",
     "./mentions": "./src/mentions.ts",

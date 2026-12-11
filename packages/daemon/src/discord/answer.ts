@@ -49,6 +49,12 @@ export interface AnswerTarget {
   channelId: string;
   /** The message that asked; the answer replies to it (and pings its author). */
   replyTo?: string;
+  /** Don't ping the replied-to author (someone else asked: "Reply" on their message). */
+  noReplyPing?: boolean;
+  /** A `-#` line the answer starts with (a personal session's first answer, who asked). */
+  lead?: string;
+  /** Users `lead` may ping. */
+  pingUsers?: string[];
 }
 
 export interface TurnSummary {
@@ -220,6 +226,12 @@ export async function postAnswer(opts: {
     last.files.push({ name: "response.md", data: new TextEncoder().encode(rendered.overflow.markdown), contentType: "text/markdown" });
   }
 
+  const opening = prepared[0];
+  if (target.lead && opening) {
+    const lead = textDisplay(target.lead);
+    if (fitsFooter(opening.components, lead)) opening.components = [lead, ...opening.components];
+  }
+
   const footer = renderTurnFooter({
     durationMs: turn.durationMs,
     toolCalls: turn.toolCalls,
@@ -237,7 +249,11 @@ export async function postAnswer(opts: {
     const body: RESTPostAPIChannelMessageJSONBody = {
       flags: first ? IS_COMPONENTS_V2 : IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS,
       components: m.components,
-      allowed_mentions: { parse: [], replied_user: first },
+      allowed_mentions: {
+        parse: [],
+        replied_user: first && !target.noReplyPing,
+        ...(first && target.pingUsers?.length ? { users: target.pingUsers } : {}),
+      },
       ...(first && target.replyTo ? { message_reference: { message_id: target.replyTo, fail_if_not_exists: false } } : {}),
     };
     const sent = await rest.send(target.channelId, body, m.files);

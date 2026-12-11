@@ -339,8 +339,13 @@ export const PermissionRequestSchema = z.object({
   reviewReason: z.string().optional(),
   /** Who escalated it, e.g. "Strata reviewer", "Claude Code's classifier". */
   reviewer: z.string().optional(),
+  /**
+   * Who may answer besides the owner (an Author id, e.g. `discord:<userId>`):
+   * Discord-proxy cards are the prompter's to answer. Absent: whoever may drive the session.
+   */
+  respondent: z.object({ id: z.string(), name: z.string() }).optional(),
 });
-export type PermissionRequest = z.infer<typeof PermissionRequestSchema>;
+export type PermissionRequest =z.infer<typeof PermissionRequestSchema>;
 
 export const MentionSchema = z.object({
   agent: z.string(), // e.g. "Claude", "Gemini"

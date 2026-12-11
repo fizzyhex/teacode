@@ -1,0 +1,635 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ModelInfo } from "@teacode/protocol";
+import { SessionStore } from "../storage/session-store.ts";
+import { ModelRegistry } from "../models/registry.ts";
+import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "../models/types.ts";
+import { SessionEngine } from "../engine/session-engine.ts";
+import { DaemonRpcServer } from "../server/rpc-server.ts";
+import { IS_COMPONENTS_V2, SUPPRESS_NOTIFICATIONS } from "../discord/render/markdown-v2.ts";
+import { applicationCommands } from "../discord/commands/register.ts";
+import { startFakeDiscord, type FakeDiscord, type RestCall } from "./support/fake-discord.ts";
+import { sleep, TestClient } from "./support/rpc-client.ts";
+
+// Slash commands, autocomplete, the /prompt form and the Reply menu (P3a),
+// against a fake Discord and a real daemon.
+
+const MODEL: ModelInfo = {
+  id: "claude-test",
+  provider: "mock",
+  transport: "pi-ai",
+  displayName: "Claude Test",
+  agentAlias: "Claude",
+  contextWindow: 200_000,
+  supportsReasoning: false,
+  defaultReasoning: "none",
+  supportsPromptCache: false,
+};
+const DEEP: ModelInfo = {
+  ...MODEL,
+  id: "deep-test",
+  displayName: "Deep Test",
+  agentAlias: "Deep",
+  supportsReasoning: true,
+  defaultReasoning: "medium",
+};
+
+const OWNER = { id: "1", username: "owner", global_name: "Owner Person", avatar: null };
+const GUEST = { id: "2", username: "guest", global_name: "Guest", avatar: null };
+const STRANGER = { id: "3", username: "stranger", global_name: null, avatar: null };
+const BOT = { id: "100", username: "teabot", global_name: "Teabot", avatar: null, bot: true };
+const EPHEMERAL = 1 << 6;
+
+class ScriptedAdapter implements ModelProviderAdapter {
+  readonly calls: StreamRequest[] = [];
+  gated = false;
+  plan: (index: number) => StreamChunk[] = () => text("Hello from teacode");
+  private gates: Array<() => void> = [];
+
+  async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+    const index = this.calls.length;
+    this.calls.push(req);
+    if (this.gated) {
+      await new Promise<void>((resolve) => {
+        this.gates.push(resolve);
+        req.signal?.addEventListener("abort", () => resolve(), { once: true });
+      });
+    }
+    if (req.signal?.aborted) return;
+    for (const c of this.plan(index)) yield c;
+  }
+
+  release(): void {
+    this.gated = false;
+    for (const g of this.gates.splice(0)) g();
+  }
+}
+
+const text = (t: string): StreamChunk[] => [
+  { type: "text_delta", delta: t },
+  { type: "done", stopReason: "stop" },
+];
+
+let root: string;
+let home: string;
+let fake: FakeDiscord;
+let adapter: ScriptedAdapter;
+let engine: SessionEngine;
+let server: DaemonRpcServer;
+let url: string;
+let clients: TestClient[];
+let snowflake: number;
+/** Messages the bot posted (REST, interaction responses and follow-ups), in order. */
+let posted: Array<{ id: string; channel: string; body: Record<string, any> }>;
+/** Interaction callbacks by interaction id. */
+let callbacks: Map<string, Record<string, any>[]>;
+/** Edits of deferred responses by interaction token. */
+let edits: Map<string, Record<string, any>[]>;
+/** Channel each interaction (by token) happened in. */
+let interactionChannel: Map<string, string>;
+
+async function until<T>(check: () => T | Promise<T>, what: string, timeoutMs = 8_000): Promise<NonNullable<T>> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const v = await check();
+    if (v) return v as NonNullable<T>;
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+    await sleep(10);
+  }
+}
+
+/** The test preload's own isolated dirs, put back after each test. */
+const savedEnv = { chat: process.env.TEACODE_CHAT_DIR, tmp: process.env.TEACODE_TMP_DIR };
+
+beforeEach(async () => {
+  root = await mkdtemp(join(tmpdir(), "teacode-discord-cmd-"));
+  home = join(root, "home");
+  process.env.TEACODE_CHAT_DIR = join(root, "chat");
+  process.env.TEACODE_TMP_DIR = join(root, "tmp");
+  clients = [];
+  snowflake = 7000;
+  posted = [];
+  callbacks = new Map();
+  edits = new Map();
+  interactionChannel = new Map();
+  fake = startFakeDiscord({ heartbeatInterval: 30_000 });
+  fake.route("GET", "/users/@me", () => BOT);
+  fake.route("GET", "/oauth2/applications/@me", () => ({ id: "555", name: "teacode", owner: { id: OWNER.id, username: "owner" }, flags: 0 }));
+  fake.route("GET", "/channels/:id", (c) => ({ id: c.params.id, type: 0, name: c.params.id!.startsWith("T") ? "a-thread" : "general" }));
+  fake.route("POST", "/channels/:id/messages", (c) => {
+    const id = String(++snowflake);
+    const json = c.body instanceof FormData ? JSON.parse(String(c.body.get("payload_json"))) : c.body;
+    posted.push({ id, channel: c.params.id!, body: json as Record<string, any> });
+    return { id, channel_id: c.params.id };
+  });
+  fake.route("POST", "/channels/:id/typing", () => undefined);
+  fake.route("PUT", "/channels/:c/messages/:m/reactions/:e/@me", () => undefined);
+  fake.route("DELETE", "/channels/:c/messages/:m/reactions/:e/@me", () => undefined);
+  fake.route("PUT", "/applications/:app/commands", (c) => c.body);
+  fake.route("POST", "/channels/:c/messages/:m/threads", (c) => ({ id: `T${c.params.m}`, type: 11, parent_id: c.params.c }));
+  fake.route("POST", "/channels/:c/threads", () => ({ id: `T${++snowflake}`, type: 11 }));
+  fake.route("PUT", "/channels/:t/thread-members/:u", () => undefined);
+  fake.route("POST", "/interactions/:id/:token/callback", (c) => {
+    const list = callbacks.get(c.params.id!) ?? [];
+    list.push(c.body as Record<string, any>);
+    callbacks.set(c.params.id!, list);
+    const b = c.body as Record<string, any>;
+    if (b.type === 4) {
+      const id = String(++snowflake);
+      posted.push({ id, channel: interactionChannel.get(c.params.token!) ?? "?", body: b.data });
+      return { interaction: { id: c.params.id }, resource: { type: 4, message: { id } } };
+    }
+    return undefined;
+  });
+  // `@original` goes out percent-encoded.
+  fake.route("PATCH", "/webhooks/:app/:token/messages/:message", (c) => {
+    const list = edits.get(c.params.token!) ?? [];
+    list.push(c.body as Record<string, any>);
+    edits.set(c.params.token!, list);
+    return { id: String(++snowflake) };
+  });
+  fake.route("POST", "/webhooks/:app/:token", (c) => {
+    const list = edits.get(c.params.token!) ?? [];
+    list.push(c.body as Record<string, any>);
+    edits.set(c.params.token!, list);
+    return { id: String(++snowflake) };
+  });
+  adapter = new ScriptedAdapter();
+  const registry = new ModelRegistry({ enableAgyProbe: false, customAdapters: new Map([["mock", adapter]]) });
+  registry.registerModels([MODEL, DEEP]);
+  engine = new SessionEngine({
+    store: new SessionStore({ chatRoot: join(root, "chat"), tmpRoot: join(root, "tmp") }),
+    registry,
+  });
+});
+
+afterEach(async () => {
+  for (const c of clients) c.close();
+  await server?.stop();
+  await engine.shutdown();
+  fake.stop();
+  for (const [key, value] of [["TEACODE_CHAT_DIR", savedEnv.chat], ["TEACODE_TMP_DIR", savedEnv.tmp]] as const) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  await rm(root, { recursive: true, force: true }).catch(() => {});
+});
+
+async function configured(commandDeferMs?: number): Promise<TestClient> {
+  server = new DaemonRpcServer(engine, {
+    home,
+    port: 0,
+    hostname: "127.0.0.1",
+    sweepIntervalMs: 60_000,
+    tailscale: null,
+    pwa: null,
+    idleProbe: null,
+    pushSettleMs: 0,
+    discord: { api: fake.api, settleMs: 20, typingRenewMs: 80, ...(commandDeferMs ? { commandDeferMs } : {}) },
+  });
+  url = server.start().url;
+  const { token } = server.access.addDevice("Desk", "desktop");
+  const c = await TestClient.connect(url, token);
+  clients.push(c);
+  const identified = fake.waitForIdentify();
+  await c.call("discord.configure", { token: "bot-token" });
+  await identified;
+  return c;
+}
+
+const store = () => server.discord.store!;
+
+let nextInteraction = 0;
+function interaction(type: number, data: Record<string, unknown>, over: Record<string, any> = {}) {
+  const id = `i${++nextInteraction}`;
+  const user = over.user ?? OWNER;
+  const channel = over.channel ?? { id: "C1", type: 0 };
+  const dm = over.dm === true;
+  interactionChannel.set(`tok-${id}`, channel.id);
+  const payload: Record<string, unknown> = {
+    id,
+    application_id: "555",
+    type,
+    token: `tok-${id}`,
+    version: 1,
+    channel,
+    channel_id: channel.id,
+    data,
+    authorizing_integration_owners: dm ? { "1": user.id } : { "0": "G1" },
+    ...(dm ? { user } : { guild_id: "G1", member: { user, roles: over.roles ?? [], permissions: "0", nick: null } }),
+  };
+  fake.dispatch("INTERACTION_CREATE", payload);
+  return id;
+}
+
+/** `/name` with options (`sub` / `group` nest them). */
+function command(name: string, options: Record<string, unknown> = {}, over: Record<string, any> = {}) {
+  let opts: unknown[] = Object.entries(options).map(([k, v]) => ({
+    name: k,
+    type: typeof v === "boolean" ? 5 : 3,
+    value: v,
+  }));
+  if (over.sub) opts = [{ name: over.sub, type: 1, options: opts }];
+  if (over.group) opts = [{ name: over.group, type: 2, options: opts }];
+  return interaction(2, { id: "cmd", name, type: 1, options: opts, ...(over.resolved ? { resolved: over.resolved } : {}) }, over);
+}
+
+const firstCallback = (id: string) => until(() => callbacks.get(id)?.[0], `callback for ${id}`);
+async function note(id: string): Promise<string> {
+  const cb = await firstCallback(id);
+  expect(cb.type).toBe(4);
+  expect(cb.data.flags & EPHEMERAL).toBe(EPHEMERAL);
+  return cb.data.content as string;
+}
+
+function message(over: Record<string, unknown> = {}) {
+  return {
+    id: String(++snowflake),
+    channel_id: "C1",
+    guild_id: "G1",
+    author: OWNER,
+    member: { roles: [], nick: null },
+    content: `<@${BOT.id}> hello there`,
+    mentions: [BOT],
+    mention_roles: [],
+    attachments: [],
+    embeds: [],
+    type: 0,
+    timestamp: new Date().toISOString(),
+    ...over,
+  };
+}
+
+const sends = (channel?: string) => posted.filter((p) => !channel || p.channel === channel);
+const answers = (channel: string) => sends(channel).filter((p) => p.body.message_reference || JSON.stringify(p.body).includes("Hello from"));
+const textOf = (p: { body: Record<string, any> }) => JSON.stringify(p.body.components ?? p.body.content ?? []);
+const reactions = (messageId: string) =>
+  fake.callsTo("PUT", `/channels/:c/messages/${messageId}/reactions/:e/@me`).map((c) => decodeURIComponent(c.path.split("/")[6]!));
+
+async function only(title: string) {
+  const list = (await engine.listSessions()).filter((s) => s.title === title);
+  expect(list).toHaveLength(1);
+  return list[0]!;
+}
+
+/** A mention in C1, waiting for its answer; returns the answer. */
+async function mention(over: Record<string, unknown> = {}) {
+  const before = sends().length;
+  const m = message(over);
+  fake.dispatch("MESSAGE_CREATE", m);
+  const answer = await until(() => sends().slice(before).find((p) => p.body.message_reference?.message_id === m.id), "answer");
+  return { trigger: m, answer };
+}
+
+describe("registration", () => {
+  test("builds the tree from the catalog and only re-sends it when it changed", async () => {
+    const c = await configured();
+    const put = await until(() => fake.callsTo("PUT", "/applications/555/commands")[0], "commands registered");
+    const body = put.body as Record<string, any>[];
+    expect(body.map((x) => x.name)).toEqual(["prompt", "thread", "personal", "fork", "session", "teacode", "Reply"]);
+    for (const cmd of body) {
+      expect(cmd.integration_types).toEqual([0, 1]);
+      expect(cmd.contexts).toEqual([0, 1]);
+    }
+    expect(body.find((x) => x.name === "Reply")).toMatchObject({ type: 3 });
+    const session = body.find((x) => x.name === "session")!;
+    expect(session.options.map((o: any) => o.name)).toEqual(["stop", "clear", "compact", "model", "rename", "new", "resume"]);
+    const prompt = body.find((x) => x.name === "prompt")!;
+    expect(prompt.options.find((o: any) => o.name === "model")).toMatchObject({ type: 3, autocomplete: true });
+    expect(body).toEqual(applicationCommands() as Record<string, any>[]);
+
+    // A restart with the same commands doesn't send them again.
+    const identified = fake.waitForIdentify();
+    await c.call("discord.configure", { token: "bot-token" });
+    await identified;
+    await sleep(150);
+    expect(fake.callsTo("PUT", "/applications/555/commands")).toHaveLength(1);
+  });
+});
+
+describe("/prompt", () => {
+  test("with text: a silent echo that the answer replies to, with the model as the mention", async () => {
+    await configured();
+    const id = command("prompt", { text: "fix the bug", model: "mock/deep-test", effort: "high" });
+    const cb = await firstCallback(id);
+    expect(cb.type).toBe(4);
+    expect(cb.data.flags).toBe(IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS);
+    expect(cb.data.components).toEqual([
+      { type: 10, content: "> fix the bug" },
+      { type: 10, content: "-# Deep Test · high" },
+    ]);
+    expect(fake.callsTo("POST", `/interactions/${id}/:token/callback`)[0]!.query.get("with_response")).toBe("true");
+    const echo = posted.find((p) => p.body === cb.data)!;
+    const answer = await until(() => sends("C1").find((p) => p.body.message_reference?.message_id === echo.id), "answer");
+    expect(answer.body.flags).toBe(IS_COMPONENTS_V2);
+    await until(() => reactions(echo.id).length > 0, "reaction on the echo");
+    const session = await only("#general");
+    const msg = (await engine.getSession(session.id))!.messages[0]!;
+    expect(msg.text).toBe("fix the bug");
+    expect(msg.mentions[0]).toMatchObject({ provider: "mock", model: "deep-test", reasoning: "high" });
+    // The echo is the session's: a reply to it goes there.
+    expect(store().message(echo.id)).toMatchObject({ sessionId: session.id, role: "trigger", userId: OWNER.id });
+  });
+
+  test("without text: a form with the prompt, model and effort; its submit is the prompt", async () => {
+    await configured();
+    const id = command("prompt", { model: "mock/deep-test" });
+    const cb = await firstCallback(id);
+    expect(cb.type).toBe(9);
+    const form = cb.data;
+    expect(form.title).toBe("Ask teacode");
+    expect(form.components.map((c: any) => [c.type, c.label, c.component.type])).toEqual([
+      [18, "Prompt", 4],
+      [18, "Model", 3],
+      [18, "Effort", 3],
+    ]);
+    expect(form.components[0].component.style).toBe(2);
+    const modelOptions = form.components[1].component.options;
+    expect(modelOptions[0]).toMatchObject({ value: "mock/deep-test", default: true });
+    expect(modelOptions.length).toBeLessThanOrEqual(25);
+    expect(form.components[2].component.options.map((o: any) => o.value)).toEqual(["none", "low", "medium", "high", "xhigh"]);
+
+    const submit = interaction(5, {
+      custom_id: form.custom_id,
+      components: [
+        { type: 18, id: 1, component: { type: 4, custom_id: "text", value: "from the form" } },
+        { type: 18, id: 2, component: { type: 3, custom_id: "model", values: ["mock/deep-test"] } },
+        { type: 18, id: 3, component: { type: 3, custom_id: "effort", values: ["low"] } },
+      ],
+    });
+    const echoCb = await firstCallback(submit);
+    expect(echoCb.data.components[0].content).toBe("> from the form");
+    expect(echoCb.data.components[1].content).toBe("-# Deep Test · low");
+    const session = await until(async () => (await engine.listSessions())[0], "session");
+    await until(() => sends("C1").find((p) => p.body.message_reference), "answer");
+    const msg = (await engine.getSession(session.id))!.messages[0]!;
+    expect(msg.text).toBe("from the form");
+    expect(msg.mentions[0]).toMatchObject({ model: "deep-test", reasoning: "low" });
+
+    // A form is used once.
+    const again = interaction(5, { custom_id: form.custom_id, components: [] });
+    expect(await note(again)).toBe("-# That form expired. Run /prompt again.");
+  });
+
+  test("an unknown model or a guest's folder is refused before anything is posted", async () => {
+    await configured();
+    expect(await note(command("prompt", { text: "x", model: "nope" }))).toBe("-# No model called nope.");
+    store().setAccess("G1", "user", GUEST.id, "chat");
+    expect(await note(command("prompt", { text: "x", folder: root }, { user: GUEST }))).toBe("-# That needs drive access.");
+    expect(await engine.listSessions()).toHaveLength(0);
+  });
+});
+
+describe("/thread", () => {
+  test("in a channel: a thread from the echo takes the channel's session; the channel starts afresh", async () => {
+    await configured();
+    await mention();
+    const shared = await only("#general");
+    const id = command("thread", { text: "look into the crash", name: "Crash" });
+    const cb = await firstCallback(id);
+    const echo = posted.find((p) => p.body === cb.data)!;
+    const made = await until(() => fake.callsTo("POST", `/channels/C1/messages/${echo.id}/threads`)[0], "thread");
+    expect(made.body).toMatchObject({ name: "Crash" });
+    const thread = `T${echo.id}`;
+    expect(store().scope(thread)).toMatchObject({ kind: "thread", sessionId: shared.id });
+    expect(store().scope("C1")).toBeNull();
+    expect(fake.callsTo("PUT", `/channels/${thread}/thread-members/${OWNER.id}`)).toHaveLength(1);
+    // The answer goes in the thread.
+    const answer = await until(() => sends(thread)[0], "answer in the thread");
+    expect(textOf(answer)).toContain("Hello from");
+    expect((await engine.getSession(shared.id))!.messages.map((m) => m.text)).toEqual(["hello there", "look into the crash"]);
+    // The thread talks to it without mentions; the channel's next mention makes a new session.
+    fake.dispatch("MESSAGE_CREATE", message({ channel_id: thread, content: "and more", mentions: [] }));
+    await until(() => sends(thread)[1], "second answer in the thread");
+    await mention();
+    expect((await engine.listSessions()).filter((s) => s.title === "#general")).toHaveLength(2);
+  });
+
+  test("without text: a standalone thread; inside a thread: refused; in a DM: just a prompt", async () => {
+    await configured();
+    const id = command("thread", { name: "Plans" });
+    const n = await note(id);
+    const created = await until(() => fake.callsTo("POST", "/channels/C1/threads")[0], "thread");
+    expect(created.body).toMatchObject({ name: "Plans", type: 11 });
+    expect(n).toMatch(/^-# Started <#T\d+>$/);
+    const thread = /<#(T\d+)>/.exec(n)![1]!;
+    expect(store().scope(thread)).toMatchObject({ kind: "thread" });
+
+    expect(await note(command("thread", { text: "x" }, { channel: { id: thread, type: 11 } }))).toBe("-# Already in a thread.");
+
+    const dm = command("thread", { text: "hi from a DM" }, { dm: true, channel: { id: "D1", type: 1 } });
+    const cb = await firstCallback(dm);
+    expect(cb.data.components[0].content).toBe("> hi from a DM");
+    await until(() => sends("D1").find((p) => p.body.message_reference), "DM answer");
+    expect(fake.callsTo("POST", "/channels/D1/threads")).toHaveLength(0);
+  });
+});
+
+describe("personal sessions", () => {
+  test("/personal: your mentions go to your own session; its first answer says so, once", async () => {
+    await configured();
+    expect(await note(command("personal"))).toBe("-# Your messages here now go to your own session.");
+    const own = await only("#general · Owner Person");
+    const first = await mention();
+    expect(textOf(first.answer)).toContain("-# personal · <@1>");
+    expect((await engine.getSession(own.id))!.messages).toHaveLength(1);
+    const second = await mention({ content: `<@${BOT.id}> again` });
+    expect(textOf(second.answer)).not.toContain("personal");
+    expect((await engine.getSession(own.id))!.messages).toHaveLength(2);
+
+    expect(await note(command("personal", { off: true }))).toBe("-# Your messages here go to the shared session again.");
+    await mention();
+    expect((await engine.listSessions()).find((s) => s.title === "#general")).toBeDefined();
+
+    expect(await note(command("personal", {}, { dm: true, channel: { id: "D1", type: 1 } }))).toBe("-# A DM is already just yours.");
+  });
+
+  test("/fork: a copy of the channel's session becomes yours", async () => {
+    await configured();
+    expect(await note(command("fork"))).toBe("-# Nothing to fork yet.");
+    await mention();
+    const shared = await only("#general");
+    expect(await note(command("fork"))).toBe("-# Forked · your messages here now go to your copy");
+    const fork = await only("#general (fork)");
+    const { answer } = await mention({ content: `<@${BOT.id}> in my copy` });
+    expect(textOf(answer)).toContain("-# personal · <@1>");
+    expect((await engine.getSession(fork.id))!.messages.map((m) => m.text)).toEqual(["hello there", "in my copy"]);
+    expect((await engine.getSession(shared.id))!.messages).toHaveLength(1);
+  });
+});
+
+describe("/session", () => {
+  test("model, rename, stop, clear and new act on the session you talk to", async () => {
+    await configured();
+    await mention();
+    const shared = await only("#general");
+
+    const sw = await firstCallback(command("session", { model: "mock/deep-test", effort: "high" }, { sub: "model" }));
+    expect(sw.data).toMatchObject({ content: "-# Switched to Deep Test · high", flags: SUPPRESS_NOTIFICATIONS });
+    await mention({ content: `<@${BOT.id}> next` });
+    const msgs = (await engine.getSession(shared.id))!.messages;
+    expect(msgs[1]!.mentions[0]).toMatchObject({ model: "deep-test", reasoning: "high" });
+    // A message that names its own model keeps it.
+    await mention({ content: `<@${BOT.id}> @Claude you` });
+    expect((await engine.getSession(shared.id))!.messages[2]!.mentions.map((m) => m.model ?? m.agent)).not.toContain("deep-test");
+
+    expect(await note(command("session", { title: "Bug hunt" }, { sub: "rename" }))).toBe("-# Renamed");
+    expect((await engine.getSession(shared.id))!.title).toBe("Bug hunt");
+    expect(await note(command("session", {}, { sub: "stop" }))).toBe("-# Nothing's running.");
+    expect(await note(command("session", { keep: true }, { sub: "clear" }))).toBe("-# Cleared");
+
+    expect(await note(command("session", {}, { sub: "new" }))).toBe("-# A fresh session here · the old one stays in teacode");
+    expect(store().scope("C1")!.sessionId).not.toBe(shared.id);
+    expect(await note(command("session", { session: shared.id }, { sub: "resume" }))).toBe("-# Now talking to Bug hunt");
+    expect(store().scope("C1")!.sessionId).toBe(shared.id);
+  });
+
+  test("a slow command is deferred within the 3 s, then its placeholder is edited", async () => {
+    await configured(50);
+    await mention();
+    adapter.gated = true;
+    const id = command("session", {}, { sub: "compact" });
+    const cb = await firstCallback(id);
+    expect(cb).toEqual({ type: 5, data: { flags: EPHEMERAL } });
+    adapter.release();
+    const edit = await until(() => edits.get(`tok-${id}`)?.[0], "edited placeholder", 15_000);
+    expect(edit.content).toBe("-# Compacted");
+    expect(fake.callsTo("PATCH", `/webhooks/555/tok-${id}/messages/:m`)[0]!.path).toMatch(/(@|%40)original$/);
+    expect(callbacks.get(id)).toHaveLength(1);
+  });
+});
+
+describe("access", () => {
+  test("refusals: strangers, guests below the level, owner-only commands", async () => {
+    await configured();
+    expect(await note(command("prompt", { text: "hi" }, { user: STRANGER }))).toBe("-# You don't have access to teacode here.");
+    store().setAccess("G1", "user", GUEST.id, "chat");
+    expect(await note(command("session", {}, { sub: "clear", user: GUEST }))).toBe("-# That needs drive access.");
+    expect(await note(command("teacode", { mode: "auto" }, { sub: "approvals", user: GUEST }))).toBe("-# Only the owner can do that.");
+    // A user-installed command in a server without the bot.
+    const id = interaction(2, { id: "cmd", name: "prompt", type: 1, options: [] }, {});
+    await firstCallback(id);
+    const absent = `i${++nextInteraction}`;
+    fake.dispatch("INTERACTION_CREATE", {
+      id: absent,
+      application_id: "555",
+      type: 2,
+      token: `tok-${absent}`,
+      version: 1,
+      guild_id: "G9",
+      channel: { id: "C9", type: 0 },
+      channel_id: "C9",
+      member: { user: OWNER, roles: [], permissions: "0" },
+      authorizing_integration_owners: { "1": OWNER.id },
+      data: { id: "cmd", name: "prompt", type: 1, options: [{ name: "text", type: 3, value: "x" }] },
+    });
+    expect(await note(absent)).toBe("-# Add teacode to this server to use it here.");
+  });
+
+  test("/teacode access grant, list and revoke change who is heard", async () => {
+    await configured();
+    const resolvedUser = { users: { [GUEST.id]: GUEST } };
+    expect(await note(command("teacode", { who: GUEST.id, level: "chat" }, { group: "access", sub: "grant", resolved: resolvedUser }))).toBe(
+      "-# <@2> · chat",
+    );
+    await mention({ author: GUEST });
+    const session = await only("#general");
+    expect((await engine.getSession(session.id))!.messages[0]!.author).toMatchObject({ id: "discord:2", kind: "guest" });
+
+    const roles = { roles: { R1: { id: "R1", name: "devs" } } };
+    expect(await note(command("teacode", { who: "R1", level: "view" }, { group: "access", sub: "grant", resolved: roles }))).toBe("-# <@&R1> · view");
+    expect(await note(command("teacode", {}, { group: "access", sub: "list" }))).toBe("-# <@2> · chat\n-# <@&R1> · view");
+
+    expect(await note(command("teacode", { who: GUEST.id }, { group: "access", sub: "revoke", resolved: resolvedUser }))).toBe("-# Revoked <@2>");
+    fake.dispatch("MESSAGE_CREATE", message({ author: GUEST, content: `<@${BOT.id}> still there?` }));
+    await sleep(250);
+    expect((await engine.getSession(session.id))!.messages).toHaveLength(1);
+
+    expect(await note(command("teacode", { mode: "auto" }, { sub: "approvals" }))).toBe("-# Approvals: auto review");
+    expect((await engine.approvals.info()).config.mode).toBe("auto");
+  });
+});
+
+describe("the Reply menu", () => {
+  test("sends the message, with a link and its pictures; the answer replies to it", async () => {
+    await configured();
+    fake.route("GET", "/cdn/pic.png", () => new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10, 1, 2]), { headers: { "content-type": "image/png" } }));
+    const target = {
+      id: "M9",
+      channel_id: "C1",
+      author: GUEST,
+      content: "is this right?",
+      mentions: [],
+      attachments: [{ id: "a1", filename: "pic.png", size: 10, url: `${fake.api}/cdn/pic.png`, proxy_url: "", content_type: "image/png" }],
+      embeds: [],
+      type: 0,
+      timestamp: new Date().toISOString(),
+    };
+    const id = interaction(2, { id: "cmd", name: "Reply", type: 3, target_id: "M9", resolved: { messages: { M9: target } } });
+    expect(await note(id)).toBe("-# On it");
+    const answer = await until(() => sends("C1").find((p) => p.body.message_reference?.message_id === "M9"), "answer");
+    expect(answer.body.allowed_mentions).toEqual({ parse: [], replied_user: false, users: [OWNER.id] });
+    expect(textOf(answer)).toContain("-# asked by <@1>");
+    await until(() => reactions("M9").length > 0, "reaction on the target");
+    const session = await only("#general");
+    const msg = (await engine.getSession(session.id))!.messages[0]!;
+    expect(msg.text).toBe("Guest wrote:\n> is this right?\nhttps://discord.com/channels/G1/C1/M9");
+    expect(msg.attachments).toHaveLength(1);
+    // The target isn't the session's: replies to it don't route.
+    expect(store().message("M9")).toBeNull();
+  });
+});
+
+describe("autocomplete", () => {
+  const ask = (name: string, focused: string, options: Record<string, string>, over: Record<string, any> = {}) =>
+    interaction(
+      4,
+      {
+        id: "cmd",
+        name,
+        type: 1,
+        options: [
+          ...(over.sub
+            ? [
+                {
+                  name: over.sub,
+                  type: 1,
+                  options: Object.entries(options).map(([k, v]) => ({ name: k, type: 3, value: v, ...(k === focused ? { focused: true } : {}) })),
+                },
+              ]
+            : Object.entries(options).map(([k, v]) => ({ name: k, type: 3, value: v, ...(k === focused ? { focused: true } : {}) }))),
+        ],
+      },
+      over,
+    );
+  const choices = async (id: string) => {
+    const cb = await firstCallback(id);
+    expect(cb.type).toBe(8);
+    return cb.data.choices as { name: string; value: string }[];
+  };
+
+  test("models, effort, folders and sessions; never a path for a guest", async () => {
+    await configured();
+    const work = join(root, "work", "teacode");
+    await mkdir(work, { recursive: true });
+    await engine.createSession({ cwd: work, title: "Work" });
+
+    expect(await choices(ask("prompt", "model", { model: "deep" }))).toEqual([{ name: "Deep Test · mock", value: "mock/deep-test" }]);
+    expect((await choices(ask("prompt", "model", { model: "" }))).map((c) => c.value)).toEqual(["mock/claude-test", "mock/deep-test"]);
+    expect((await choices(ask("prompt", "effort", { model: "mock/deep-test", effort: "h" }))).map((c) => c.value)).toEqual(["high"]);
+    expect(await choices(ask("prompt", "effort", { model: "mock/claude-test", effort: "" }))).toEqual([]);
+
+    expect((await choices(ask("prompt", "folder", { folder: "" }))).map((c) => c.value)).toEqual([work]);
+    const typed = await choices(ask("prompt", "folder", { folder: join(root, "work", "tea") }));
+    expect(typed.map((c) => c.value)).toEqual([work]);
+    expect((await choices(ask("session", "session", { session: "Wor" }, { sub: "resume" }))).map((c) => c.name)).toEqual(["Work"]);
+
+    store().setAccess("G1", "user", GUEST.id, "drive");
+    expect(await choices(ask("prompt", "folder", { folder: "" }, { user: GUEST }))).toEqual([]);
+    expect(await choices(ask("prompt", "folder", { folder: root }, { user: GUEST }))).toEqual([]);
+    expect((await choices(ask("prompt", "model", { model: "" }, { user: GUEST }))).length).toBe(2);
+    expect(await choices(ask("prompt", "model", { model: "" }, { user: STRANGER }))).toEqual([]);
+  });
+});

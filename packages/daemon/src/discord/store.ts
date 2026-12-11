@@ -1,9 +1,10 @@
 // Discord bookkeeping in `<home>/discord.db`: which session a channel, thread or DM
 // talks to, which Discord message belongs to which session (so replies route), and
-// who besides the owner may talk to the bot.
+// who besides the owner may talk to the bot, each user's personal sessions, and
+// a session's default model.
 
 import { Database } from "bun:sqlite";
-import type { AccessLevel } from "@teacode/protocol";
+import type { AccessLevel, Mention } from "@teacode/protocol";
 
 export type ScopeKind = "channel" | "thread" | "dm";
 export type MessageRole = "trigger" | "answer" | "status";
@@ -13,6 +14,24 @@ export interface ScopeRow {
   kind: ScopeKind;
   guildId: string | null;
   sessionId: string;
+}
+
+/** A user's own session in a server channel; `sticky`: their mentions there go to it. */
+export interface PersonalRow {
+  scopeId: string;
+  userId: string;
+  guildId: string | null;
+  sessionId: string;
+  sticky: boolean;
+  /** Its first answer carried the `-# personal · @user` line. */
+  announced: boolean;
+}
+
+export interface AccessRow {
+  guildId: string;
+  kind: "user" | "role";
+  subjectId: string;
+  level: AccessLevel;
 }
 
 export interface MessageRow {
@@ -55,7 +74,47 @@ const MIGRATIONS: string[] = [
      created_at TEXT NOT NULL,
      PRIMARY KEY (guild_id, kind, subject_id)
    );`,
+  // P3: personal sessions in a channel, a session's default model, and small values (the command hash).
+  `CREATE TABLE personal (
+     scope_id   TEXT NOT NULL,
+     user_id    TEXT NOT NULL,
+     guild_id   TEXT,
+     session_id TEXT NOT NULL,
+     sticky     INTEGER NOT NULL DEFAULT 1,
+     announced  INTEGER NOT NULL DEFAULT 0,
+     created_at TEXT NOT NULL,
+     PRIMARY KEY (scope_id, user_id)
+   );
+   CREATE INDEX personal_session ON personal(session_id);
+   CREATE TABLE session_prefs (
+     session_id TEXT PRIMARY KEY,
+     mention    TEXT
+   );
+   CREATE TABLE kv (
+     key   TEXT PRIMARY KEY,
+     value TEXT NOT NULL
+   );`,
 ];
+
+interface PersonalDbRow {
+  scope_id: string;
+  user_id: string;
+  guild_id: string | null;
+  session_id: string;
+  sticky: number;
+  announced: number;
+}
+
+function personalRow(r: PersonalDbRow): PersonalRow {
+  return {
+    scopeId: r.scope_id,
+    userId: r.user_id,
+    guildId: r.guild_id,
+    sessionId: r.session_id,
+    sticky: r.sticky === 1,
+    announced: r.announced === 1,
+  };
+}
 
 const RANK: Record<AccessLevel, number> = { view: 0, chat: 1, drive: 2 };
 
@@ -111,6 +170,89 @@ export class DiscordStore {
   dropSession(sessionId: string): void {
     this.db.query("DELETE FROM scopes WHERE session_id = ?").run(sessionId);
     this.db.query("DELETE FROM messages WHERE session_id = ?").run(sessionId);
+    this.db.query("DELETE FROM personal WHERE session_id = ?").run(sessionId);
+    this.db.query("DELETE FROM session_prefs WHERE session_id = ?").run(sessionId);
+  }
+
+  /** The scope talks to no session (its next message makes a new one). */
+  unbindScope(scopeId: string): void {
+    this.db.query("DELETE FROM scopes WHERE scope_id = ?").run(scopeId);
+  }
+
+  /** `/thread`: the channel's session moves to the thread; the channel starts afresh at its next mention. */
+  moveScope(fromId: string, to: { scopeId: string; kind: ScopeKind }): ScopeRow | null {
+    const from = this.scope(fromId);
+    if (!from) return null;
+    this.db.transaction(() => {
+      this.db.query("DELETE FROM scopes WHERE scope_id = ?").run(fromId);
+      this.bindScope({ ...from, scopeId: to.scopeId, kind: to.kind });
+    })();
+    return { ...from, scopeId: to.scopeId, kind: to.kind };
+  }
+
+  // --- personal sessions ------------------------------------------------------
+
+  personal(scopeId: string, userId: string): PersonalRow | null {
+    const row = this.db
+      .query("SELECT scope_id, user_id, guild_id, session_id, sticky, announced FROM personal WHERE scope_id = ? AND user_id = ?")
+      .get(scopeId, userId) as PersonalDbRow | null;
+    return row ? personalRow(row) : null;
+  }
+
+  /** The personal row a session is, if it is one. */
+  personalOf(sessionId: string): PersonalRow | null {
+    const row = this.db
+      .query("SELECT scope_id, user_id, guild_id, session_id, sticky, announced FROM personal WHERE session_id = ? LIMIT 1")
+      .get(sessionId) as PersonalDbRow | null;
+    return row ? personalRow(row) : null;
+  }
+
+  setPersonal(row: Omit<PersonalRow, "announced">): void {
+    this.db
+      .query(
+        `INSERT INTO personal (scope_id, user_id, guild_id, session_id, sticky, announced, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)
+         ON CONFLICT(scope_id, user_id) DO UPDATE SET guild_id = excluded.guild_id, sticky = excluded.sticky,
+           announced = CASE WHEN personal.session_id = excluded.session_id THEN personal.announced ELSE 0 END,
+           session_id = excluded.session_id`,
+      )
+      .run(row.scopeId, row.userId, row.guildId, row.sessionId, row.sticky ? 1 : 0, new Date().toISOString());
+  }
+
+  markAnnounced(sessionId: string): void {
+    this.db.query("UPDATE personal SET announced = 1 WHERE session_id = ?").run(sessionId);
+  }
+
+  // --- per-session defaults -------------------------------------------------------
+
+  /** The model `/session model` picked: sent with routed messages that don't name their own. */
+  defaultMention(sessionId: string): Mention | null {
+    const row = this.db.query("SELECT mention FROM session_prefs WHERE session_id = ?").get(sessionId) as { mention: string | null } | null;
+    if (!row?.mention) return null;
+    try {
+      return JSON.parse(row.mention) as Mention;
+    } catch {
+      return null;
+    }
+  }
+
+  setDefaultMention(sessionId: string, mention: Mention | null): void {
+    this.db
+      .query(
+        `INSERT INTO session_prefs (session_id, mention) VALUES (?, ?)
+         ON CONFLICT(session_id) DO UPDATE SET mention = excluded.mention`,
+      )
+      .run(sessionId, mention ? JSON.stringify(mention) : null);
+  }
+
+  // --- small values -------------------------------------------------------------
+
+  get(key: string): string | null {
+    const row = this.db.query("SELECT value FROM kv WHERE key = ?").get(key) as { value: string } | null;
+    return row?.value ?? null;
+  }
+
+  set(key: string, value: string): void {
+    this.db.query("INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(key, value);
   }
 
   // --- messages -------------------------------------------------------------
@@ -149,7 +291,7 @@ export class DiscordStore {
 
   // --- access ---------------------------------------------------------------
 
-  /** Grant (or with `level` null, revoke) a user's or role's access in a guild. Filled by P3's commands. */
+  /** Grant (or with `level` null, revoke) a user's or role's access in a guild (`/teacode access`). */
   setAccess(guildId: string, kind: "user" | "role", subjectId: string, level: AccessLevel | null): void {
     if (level === null) {
       this.db.query("DELETE FROM access WHERE guild_id = ? AND kind = ? AND subject_id = ?").run(guildId, kind, subjectId);
@@ -161,6 +303,17 @@ export class DiscordStore {
          ON CONFLICT(guild_id, kind, subject_id) DO UPDATE SET level = excluded.level`,
       )
       .run(guildId, kind, subjectId, level, new Date().toISOString());
+  }
+
+  /** The grants that apply in a guild (with the everywhere ones), or in DMs. */
+  listAccess(guildId: string | null): AccessRow[] {
+    const guilds = guildId ? [guildId, ANY_GUILD] : [ANY_GUILD];
+    const rows = this.db
+      .query(
+        `SELECT guild_id, kind, subject_id, level FROM access WHERE guild_id IN (${guilds.map(() => "?").join(",")}) ORDER BY created_at`,
+      )
+      .all(...guilds) as { guild_id: string; kind: "user" | "role"; subject_id: string; level: AccessLevel }[];
+    return rows.map((r) => ({ guildId: r.guild_id, kind: r.kind, subjectId: r.subject_id, level: r.level }));
   }
 
   /**

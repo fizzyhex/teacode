@@ -272,6 +272,7 @@ export interface SessionMeta {
   delegateUnlocked: boolean;
   delegateTipSent?: boolean;
   browserTipSent?: boolean;
+  discordTipSent?: boolean;
   tabTipSent?: boolean;
   checkboxTipSent: boolean;
   responseWriteTipCompactionId?: string;
@@ -323,6 +324,7 @@ const CLEAR_META_FIELDS = [
   "delegateTipSent",
   "tabTipSent",
   "browserTipSent",
+  "discordTipSent",
   "tipWindows",
   "responseWriteTipCompactionId",
   "nativeClearId",
@@ -339,7 +341,7 @@ export interface ConversationArchive {
   subagents: string[];
 }
 
-type TipFlag = "checkboxTipSent" | "responseEditTipSent" | "delegateTipSent" | "tabTipSent" | "browserTipSent";
+type TipFlag = "checkboxTipSent" | "responseEditTipSent" | "delegateTipSent" | "tabTipSent" | "browserTipSent" | "discordTipSent";
 type TipHolder = { tipWindows?: Record<string, string> } & Partial<Record<TipFlag, boolean>>;
 
 /**
@@ -1022,7 +1024,7 @@ export class SessionStore {
 
     fields.hiddenSections = [...new Set([...(meta.hiddenSections ?? []), ...leaving])];
     fields.transcriptSince = createdAt;
-    for (const k of ["checkboxTipSent", "responseEditTipSent", "delegateTipSent", "tabTipSent", "browserTipSent"]) {
+    for (const k of ["checkboxTipSent", "responseEditTipSent", "delegateTipSent", "tabTipSent", "browserTipSent", "discordTipSent"]) {
       if (k in fields) fields[k] = false;
     }
     delete fields.tipWindows;

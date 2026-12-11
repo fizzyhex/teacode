@@ -4,6 +4,7 @@ import { formatAskResult, normalizeAskId } from "../engine/asks.ts";
 import { isSafeId, resolveCwd } from "../storage/paths.ts";
 import { parseYieldArg } from "../tools/bash-tool-schema.ts";
 import { shellAge } from "../context/system-prompt.ts";
+import { DISCORD_HOLD_GRACE_MS, type DiscordProxy } from "../discord/proxy/index.ts";
 
 /**
  * `/api/*` routes that spawned agents (the `tc` CLI, the MCP bash server) call
@@ -233,6 +234,31 @@ export async function handleAgentApiHolding(
       if (grace > 0) setTimeout(release, grace);
       else release();
     }
+  }
+}
+
+/**
+ * `/api/discord/*` (`tc discord`, scripts): authorized by the turn's
+ * capability token alone (the bearer), never by the body's sessionId. A call
+ * waiting on its card answers 202 "pending" within a poll window and the CLI
+ * asks again, so its shell is held in the foreground for DISCORD_HOLD_GRACE_MS
+ * after each request, like `tc ask`'s waits (see holdGraceMs).
+ */
+export async function handleDiscordAgentApi(
+  engine: SessionEngine,
+  proxy: DiscordProxy,
+  pathname: string,
+  token: string,
+  body: Record<string, unknown>,
+): Promise<Response> {
+  const sessionId = proxy.sessionOf(token);
+  const parentToolId = typeof body.parentToolId === "string" ? body.parentToolId : "";
+  const owner = sessionId && parentToolId ? engine.shells.shellOwner(parentToolId) : null;
+  const release = owner && owner.sessionId === sessionId ? engine.shells.holdForeground(parentToolId) : null;
+  try {
+    return await proxy.handle(token, pathname, body);
+  } finally {
+    if (release) setTimeout(release, DISCORD_HOLD_GRACE_MS);
   }
 }
 

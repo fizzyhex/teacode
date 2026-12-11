@@ -55,6 +55,8 @@ impl SlashCommand {
     }
 }
 
+/// Mirrors the shared catalog, `packages/protocol/src/command-catalog.ts`, which
+/// is the source of these names, descriptions and access levels.
 pub(super) const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "ts-serve",

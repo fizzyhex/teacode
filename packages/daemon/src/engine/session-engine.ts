@@ -140,6 +140,12 @@ const MAX_INLINE_MEDIA_BYTES = 20 * 1024 * 1024; // 20MB safety cap
 
 export type EventListener = (event: DaemonEvent) => void;
 
+/** See SessionEngine.setContextNoteProvider: a note for this message, and a once-per-window tip. */
+export type ContextNoteProvider = (ctx: {
+  sessionId: string;
+  author: Author;
+}) => Promise<{ note?: string; tip?: string } | null>;
+
 export type UiCommandEvent = Extract<DaemonEvent, { type: "browser.command" | "tab.command" }>;
 
 /**
@@ -315,6 +321,8 @@ export class SessionEngine {
   readonly promptSuggestions: PromptSuggestions;
   /** Whether a message's author may still drive the session (owner, or a chat/drive guest of it). */
   private authorCanChat: (author: Author, sessionId: string) => boolean = (author) => author.kind === "owner";
+  /** Extra context for a message (the Discord adapter: where it came from, and its tip). */
+  private contextNoteProvider: ContextNoteProvider | null = null;
   private deviceDirectory: DeviceDirectory | null = null;
   /** A `tc switch` waiting for the current turn to end, by session. */
   private readonly pendingHandovers = new Map<
@@ -489,6 +497,15 @@ export class SessionEngine {
   /** The server's check of a message author's current access (tickets act with it). */
   setAuthorAccessCheck(check: (author: Author, sessionId: string) => boolean): void {
     this.authorCanChat = check;
+  }
+
+  /**
+   * A note added to each message the main agent reads (and a tip, once per
+   * context window), e.g. where a Discord message came from. Keep both short
+   * and stable: they sit in the prompt.
+   */
+  setContextNoteProvider(provider: ContextNoteProvider | null): void {
+    this.contextNoteProvider = provider;
   }
 
   /** Where agents call back (`/api/*`) and the bearer token they must send. */
@@ -2780,6 +2797,16 @@ export class SessionEngine {
         } else {
           agentText = `${agentText}\n\n${formatNote(contextBlock)}`;
         }
+      }
+    }
+
+    // Where the message came from, for a client that says (Discord), and its tip once per window.
+    if (this.contextNoteProvider) {
+      const extra = await this.contextNoteProvider({ sessionId, author: msg.author }).catch(() => null);
+      if (extra?.note) agentText = agentText ? `${agentText}\n\n${formatNote(extra.note)}` : formatNote(extra.note);
+      if (extra?.tip && !tipSentInWindow(meta, "discordTipSent", tipWindow)) {
+        markTipSent(meta, "discordTipSent", tipWindow);
+        agentText = `${agentText}\n\n${formatNote(extra.tip)}`;
       }
     }
 
