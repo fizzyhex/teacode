@@ -1,0 +1,479 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ModelInfo } from "@teacode/protocol";
+import { SessionStore } from "../storage/session-store.ts";
+import { ModelRegistry } from "../models/registry.ts";
+import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "../models/types.ts";
+import { SessionEngine } from "../engine/session-engine.ts";
+import { DaemonRpcServer } from "../server/rpc-server.ts";
+import { readSettings, writeSettings } from "../storage/settings.ts";
+import { INSTALL_PERMISSIONS } from "../discord/setup.ts";
+import { IS_COMPONENTS_V2, SUPPRESS_NOTIFICATIONS } from "../discord/render/markdown-v2.ts";
+import { startFakeDiscord, type FakeDiscord, type RestCall } from "./support/fake-discord.ts";
+import { sleep, TestClient } from "./support/rpc-client.ts";
+
+// The Discord adapter (P2) against a fake Discord and a real daemon.
+
+const MODEL: ModelInfo = {
+  id: "claude-test",
+  provider: "mock",
+  transport: "pi-ai",
+  displayName: "Claude Test",
+  agentAlias: "Claude",
+  contextWindow: 200_000,
+  supportsReasoning: false,
+  defaultReasoning: "none",
+  supportsPromptCache: false,
+};
+
+const OWNER = { id: "1", username: "owner", global_name: "Owner Person", avatar: "abc" };
+const GUEST = { id: "2", username: "guest", global_name: "Guest", avatar: null };
+const STRANGER = { id: "3", username: "stranger", global_name: null, avatar: null };
+const BOT = { id: "100", username: "teabot", global_name: "Teabot", avatar: null, bot: true };
+const EPHEMERAL = 1 << 6;
+
+/** Each model call: wait while `gated`, then play `plan(index)`. */
+class ScriptedAdapter implements ModelProviderAdapter {
+  readonly calls: StreamRequest[] = [];
+  gated = false;
+  plan: (index: number) => StreamChunk[] = () => text("Hello from **teacode**");
+  private gates: Array<() => void> = [];
+
+  async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
+    const index = this.calls.length;
+    this.calls.push(req);
+    if (this.gated) {
+      await new Promise<void>((resolve) => {
+        this.gates.push(resolve);
+        req.signal?.addEventListener("abort", () => resolve(), { once: true });
+      });
+    }
+    if (req.signal?.aborted) return;
+    for (const c of this.plan(index)) yield c;
+  }
+
+  release(): void {
+    this.gated = false;
+    for (const g of this.gates.splice(0)) g();
+  }
+}
+
+const text = (t: string): StreamChunk[] => [
+  { type: "text_delta", delta: t },
+  { type: "done", stopReason: "stop" },
+];
+
+let root: string;
+let home: string;
+let fake: FakeDiscord;
+let adapter: ScriptedAdapter;
+let engine: SessionEngine;
+let server: DaemonRpcServer;
+let url: string;
+let clients: TestClient[];
+let snowflake: number;
+let app: Record<string, unknown>;
+/** Messages the bot created, in order, with the ids the fake gave them. */
+let posted: Array<{ id: string; channel: string; body: Record<string, any> }>;
+
+async function until<T>(check: () => T | Promise<T>, what: string, timeoutMs = 8_000): Promise<NonNullable<T>> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const v = await check();
+    if (v) return v as NonNullable<T>;
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+    await sleep(10);
+  }
+}
+
+function makeServer() {
+  server = new DaemonRpcServer(engine, {
+    home,
+    port: 0,
+    hostname: "127.0.0.1",
+    sweepIntervalMs: 60_000,
+    tailscale: null,
+    pwa: null,
+    idleProbe: null,
+    pushSettleMs: 0,
+    discord: { api: fake.api, settleMs: 20, typingRenewMs: 80 },
+  });
+  url = server.start().url;
+}
+
+beforeEach(async () => {
+  root = await mkdtemp(join(tmpdir(), "teacode-discord-"));
+  home = join(root, "home");
+  clients = [];
+  snowflake = 5000;
+  posted = [];
+  app = { id: "555", name: "teacode", owner: { id: OWNER.id, username: "owner" }, flags: 0 };
+  fake = startFakeDiscord({ heartbeatInterval: 30_000 });
+  fake.route("GET", "/users/@me", () => BOT);
+  fake.route("GET", "/oauth2/applications/@me", () => app);
+  fake.route("GET", "/channels/:id", (c) => ({ id: c.params.id, type: 0, name: "general" }));
+  fake.route("POST", "/channels/:id/messages", (c) => {
+    const id = String(++snowflake);
+    const json = c.body instanceof FormData ? JSON.parse(String(c.body.get("payload_json"))) : c.body;
+    posted.push({ id, channel: c.params.id!, body: json as Record<string, any> });
+    return { id, channel_id: c.params.id };
+  });
+  fake.route("POST", "/channels/:id/typing", () => undefined);
+  fake.route("PUT", "/channels/:c/messages/:m/reactions/:e/@me", () => undefined);
+  fake.route("DELETE", "/channels/:c/messages/:m/reactions/:e/@me", () => undefined);
+  fake.route("POST", "/interactions/:id/:token/callback", () => undefined);
+  adapter = new ScriptedAdapter();
+  const registry = new ModelRegistry({ enableAgyProbe: false, customAdapters: new Map([["mock", adapter]]) });
+  registry.registerModels([MODEL]);
+  engine = new SessionEngine({
+    store: new SessionStore({ chatRoot: join(root, "chat"), tmpRoot: join(root, "tmp") }),
+    registry,
+  });
+});
+
+afterEach(async () => {
+  for (const c of clients) c.close();
+  await server?.stop();
+  await engine.shutdown();
+  fake.stop();
+  await rm(root, { recursive: true, force: true }).catch(() => {});
+});
+
+async function ownerClient(): Promise<TestClient> {
+  const { token } = server.access.addDevice("Desk", "desktop");
+  const c = await TestClient.connect(url, token);
+  clients.push(c);
+  return c;
+}
+
+/** Start the daemon and configure the bot through the RPC; resolves once the gateway identified. */
+async function configured(): Promise<{ installUrl: string; botName: string; applicationId: string }> {
+  makeServer();
+  const c = await ownerClient();
+  const identified = fake.waitForIdentify();
+  const result = (await c.call("discord.configure", { token: "bot-token" })) as {
+    installUrl: string;
+    botName: string;
+    applicationId: string;
+  };
+  await identified;
+  return result;
+}
+
+function message(over: Record<string, unknown> = {}) {
+  return {
+    id: String(++snowflake),
+    channel_id: "C1",
+    guild_id: "G1",
+    author: OWNER,
+    member: { roles: [], nick: null },
+    content: `<@${BOT.id}> hello there`,
+    mentions: [BOT],
+    mention_roles: [],
+    attachments: [],
+    embeds: [],
+    type: 0,
+    timestamp: new Date().toISOString(),
+    ...over,
+  };
+}
+
+const sends = (channel?: string) => posted.filter((p) => !channel || p.channel === channel);
+const body = (c: RestCall | (typeof posted)[number]) => c.body as Record<string, any>;
+const textOf = (c: RestCall | (typeof posted)[number]) => JSON.stringify(body(c).components ?? []);
+const reactions = (method: "PUT" | "DELETE", messageId: string) =>
+  fake.callsTo(method, `/channels/:c/messages/${messageId}/reactions/:e/@me`).map((c) => decodeURIComponent(c.path.split("/")[6]!));
+
+async function sessionsTitled(title: string) {
+  return (await engine.listSessions()).filter((s) => s.title === title);
+}
+
+describe("discord.configure", () => {
+  test("checks the token, finds the app owner, saves it and returns the install link", async () => {
+    const result = await configured();
+    expect(result.botName).toBe("Teabot");
+    expect(result.applicationId).toBe("555");
+    expect(result.installUrl).toBe(
+      `https://discord.com/oauth2/authorize?client_id=555&scope=bot+applications.commands&permissions=${INSTALL_PERMISSIONS}`,
+    );
+    const saved = readSettings(home).discord!;
+    expect(saved).toMatchObject({ token: "bot-token", ownerIds: ["1"], botUserId: "100", enabled: true, hostDeviceId: server.device.id });
+    // Clients never see the token.
+    const c = clients[0]!;
+    const info = (await c.call("settings.get", {})) as Record<string, unknown>;
+    expect(info.discord).toEqual({ enabled: true, hasToken: true, botName: "Teabot", applicationId: "555" });
+    expect(JSON.stringify(info)).not.toContain("bot-token");
+    expect(await c.call("discord.status", {})).toMatchObject({ enabled: true, running: true, isHost: true });
+  });
+
+  test("a team app: its accepted members are the owner", async () => {
+    app = {
+      id: "555",
+      name: "teacode",
+      team: {
+        id: "9",
+        owner_user_id: "7",
+        members: [
+          { user: { id: "7", username: "a" }, membership_state: 2, team_id: "9", permissions: ["*"] },
+          { user: { id: "8", username: "b" }, membership_state: 1, team_id: "9", permissions: ["*"] },
+          { user: { id: "6", username: "c" }, membership_state: 2, team_id: "9", permissions: ["*"] },
+        ],
+      },
+      flags: 0,
+    };
+    await configured();
+    expect(readSettings(home).discord!.ownerIds.sort()).toEqual(["6", "7"]);
+  });
+
+  test("a bad token is refused and nothing is saved", async () => {
+    fake.route("GET", "/users/@me", () => Response.json({ message: "401: Unauthorized", code: 0 }, { status: 401 }));
+    makeServer();
+    const c = await ownerClient();
+    await expect(c.call("discord.configure", { token: "nope" })).rejects.toThrow(/didn't accept/);
+    expect(readSettings(home).discord).toBeUndefined();
+  });
+
+  test("another device is the Discord host: the bot doesn't start here", async () => {
+    writeSettings(home, {
+      discord: { token: "t", applicationId: "555", botUserId: "100", ownerIds: ["1"], hostDeviceId: "other-device", enabled: true },
+    });
+    makeServer();
+    await sleep(150);
+    expect(server.discord.isRunning).toBe(false);
+    expect(fake.received.filter((p) => p.op === 2)).toHaveLength(0);
+    expect(server.discord.status()).toMatchObject({ enabled: true, running: false, isHost: false });
+  });
+
+  test("stopping the daemon closes the gateway", async () => {
+    await configured();
+    await until(() => fake.openSockets === 1, "socket");
+    await server.stop();
+    expect(server.discord.isRunning).toBe(false);
+    await until(() => fake.openSockets === 0, "socket closed");
+  });
+
+  test("discord.disable stops the bot and keeps the token", async () => {
+    await configured();
+    const status = await clients[0]!.call("discord.disable", {});
+    expect(status).toMatchObject({ enabled: false, running: false, hasToken: true });
+    await until(() => fake.openSockets === 0, "socket closed");
+  });
+});
+
+describe("talking to teacode", () => {
+  test("a mention makes the channel's session; the answer is a V2 reply that pings the prompter", async () => {
+    await configured();
+    const trigger = message();
+    fake.dispatch("MESSAGE_CREATE", trigger);
+    const answer = await until(() => sends("C1")[0], "answer");
+    const [session] = await sessionsTitled("#general");
+    expect(session).toBeDefined();
+    expect(body(answer).flags).toBe(IS_COMPONENTS_V2);
+    expect(body(answer).message_reference).toEqual({ message_id: trigger.id, fail_if_not_exists: false });
+    expect(body(answer).allowed_mentions).toEqual({ parse: [], replied_user: true });
+    expect(textOf(answer)).toContain("Hello from **teacode**");
+    // The footer (no tools: no Details button).
+    expect(textOf(answer)).toMatch(/-# \d/);
+    // The agent read it without the mention, as the owner via Discord.
+    const detail = (await engine.getSession(session!.id))!;
+    expect(detail.messages[0]).toMatchObject({
+      text: "hello there",
+      author: { id: "owner", kind: "owner", name: "Owner Person", via: "discord", discordId: "1" },
+    });
+    expect(detail.messages[0]!.author!.avatarUrl).toContain("/avatars/1/abc.png");
+  });
+
+  test("typing and a reaction while it works; the reaction goes when it's done", async () => {
+    await configured();
+    adapter.gated = true;
+    const trigger = message();
+    fake.dispatch("MESSAGE_CREATE", trigger);
+    await until(() => reactions("PUT", trigger.id).length > 0, "reaction");
+    expect(reactions("PUT", trigger.id)).toEqual(["☕"]);
+    await until(() => fake.callsTo("POST", "/channels/C1/typing").length >= 2, "typing renewed");
+    expect(reactions("DELETE", trigger.id)).toEqual([]);
+    adapter.release();
+    await until(() => sends("C1")[0], "answer");
+    await until(() => reactions("DELETE", trigger.id).length > 0, "reaction removed");
+    expect(reactions("DELETE", trigger.id)).toEqual(["☕"]);
+    const typed = fake.callsTo("POST", "/channels/C1/typing").length;
+    await sleep(250);
+    expect(fake.callsTo("POST", "/channels/C1/typing").length).toBe(typed);
+  });
+
+  test("a failed turn: ⚠️ stays, and a short silent note says why", async () => {
+    await configured();
+    adapter.plan = () => {
+      throw new Error("model exploded");
+    };
+    const trigger = message();
+    fake.dispatch("MESSAGE_CREATE", trigger);
+    const note = await until(() => sends("C1")[0], "note");
+    expect(body(note).flags).toBe(IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS);
+    expect(textOf(note)).toContain("model exploded");
+    await until(() => reactions("PUT", trigger.id).includes("⚠️"), "warning reaction");
+  });
+
+  test("a reply to an answer, bot pinged: the same session, and the agent answers", async () => {
+    await configured();
+    fake.dispatch("MESSAGE_CREATE", message());
+    const first = await until(() => sends("C1")[0], "first answer");
+    const [session] = await sessionsTitled("#general");
+    const answerId = first.id;
+    adapter.plan = () => text("Second answer");
+    const reply = message({
+      content: "and then?",
+      message_reference: { message_id: answerId, channel_id: "C1", guild_id: "G1" },
+      mentions: [BOT],
+    });
+    fake.dispatch("MESSAGE_CREATE", reply);
+    const second = await until(() => sends("C1")[1], "second answer");
+    expect(textOf(second)).toContain("Second answer");
+    expect(body(second).message_reference.message_id).toBe(reply.id);
+    expect(await sessionsTitled("#general")).toHaveLength(1);
+    const detail = (await engine.getSession(session!.id))!;
+    expect(detail.messages.map((m) => m.text)).toEqual(["hello there", "and then?"]);
+  });
+
+  test("a reply with the ping off is sent without follow-up", async () => {
+    await configured();
+    fake.dispatch("MESSAGE_CREATE", message());
+    const first = await until(() => sends("C1")[0], "first answer");
+    const [session] = await sessionsTitled("#general");
+    const calls = adapter.calls.length;
+    fake.dispatch(
+      "MESSAGE_CREATE",
+      message({
+        content: "fyi, later",
+        message_reference: { message_id: first.id, channel_id: "C1", guild_id: "G1" },
+        mentions: [],
+      }),
+    );
+    await until(async () => (await engine.getSession(session!.id))!.messages.length === 2, "note in transcript");
+    const note = (await engine.getSession(session!.id))!.messages[1]!;
+    expect(note).toMatchObject({ text: "fyi, later", noFollowUp: true, delivery: "unread" });
+    await sleep(150);
+    expect(adapter.calls.length).toBe(calls);
+    expect(sends("C1")).toHaveLength(1);
+  });
+
+  test("a DM needs no mention", async () => {
+    await configured();
+    fake.dispatch("MESSAGE_CREATE", message({ channel_id: "D1", guild_id: undefined, member: undefined, content: "hi bot", mentions: [] }));
+    const answer = await until(() => sends("D1")[0], "DM answer");
+    expect(textOf(answer)).toContain("Hello from");
+    const [session] = await sessionsTitled("DM with Owner Person");
+    expect(session).toBeDefined();
+    // The next DM goes to the same session.
+    fake.dispatch("MESSAGE_CREATE", message({ channel_id: "D1", guild_id: undefined, member: undefined, content: "again", mentions: [] }));
+    await until(() => sends("D1")[1], "second DM answer");
+    expect((await engine.getSession(session!.id))!.messages.map((m) => m.text)).toEqual(["hi bot", "again"]);
+  });
+
+  test("someone without access is ignored, as are bots and webhooks", async () => {
+    await configured();
+    fake.dispatch("MESSAGE_CREATE", message({ author: STRANGER }));
+    fake.dispatch("MESSAGE_CREATE", message({ author: { ...STRANGER, id: "4", bot: true } }));
+    fake.dispatch("MESSAGE_CREATE", message({ webhook_id: "77" }));
+    await sleep(250);
+    expect(await engine.listSessions()).toHaveLength(0);
+    expect(fake.callsTo("PUT", "/channels/:c/messages/:m/reactions/:e/@me")).toHaveLength(0);
+    expect(sends()).toHaveLength(0);
+  });
+
+  test("a guest with a role grant talks as a guest", async () => {
+    await configured();
+    server.discord.store!.setAccess("G1", "role", "R1", "chat");
+    fake.dispatch("MESSAGE_CREATE", message({ author: GUEST, member: { roles: ["R1"], nick: "Guesty" } }));
+    await until(() => sends("C1")[0], "answer");
+    const [session] = await sessionsTitled("#general");
+    const detail = (await engine.getSession(session!.id))!;
+    expect(detail.messages[0]!.author).toMatchObject({ id: "discord:2", kind: "guest", name: "Guesty", via: "discord" });
+    // `tc switch` tickets consult the same grants.
+    expect(server.discord.canChat("discord:2", session!.id)).toBe(true);
+    expect(server.discord.canChat("discord:3", session!.id)).toBe(false);
+    // A view-only grant can't send.
+    server.discord.store!.setAccess("G1", "user", "3", "view");
+    fake.dispatch("MESSAGE_CREATE", message({ author: STRANGER }));
+    await sleep(200);
+    expect((await engine.getSession(session!.id))!.messages).toHaveLength(1);
+  });
+
+  test("mentions read as names; image attachments reach the session", async () => {
+    await configured();
+    fake.route("GET", "/cdn/pic.png", () => new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10, 1, 2]), { headers: { "content-type": "image/png" } }));
+    fake.dispatch("GUILD_CREATE", { id: "G1", roles: [{ id: "999", name: "devs" }], channels: [{ id: "777", name: "random" }], threads: [] });
+    fake.dispatch(
+      "MESSAGE_CREATE",
+      message({
+        content: `<@${BOT.id}> ask <@2> and <@&999> in <#777> or <#778>`,
+        mentions: [BOT, { ...GUEST, member: { nick: "Gee" } }],
+        attachments: [
+          { id: "a1", filename: "pic.png", size: 10, url: `${fake.api}/cdn/pic.png`, proxy_url: "", content_type: "image/png" },
+        ],
+      }),
+    );
+    await until(() => sends("C1")[0], "answer");
+    const [session] = await sessionsTitled("#general");
+    const m = (await engine.getSession(session!.id))!.messages[0]!;
+    // An unknown channel stays as written.
+    expect(m.text).toBe("ask @Gee and @devs in #random or <#778>");
+    expect(m.attachments).toHaveLength(1);
+    expect(m.attachments![0]!.kind).toBe("image");
+  });
+});
+
+describe("the Details button", () => {
+  async function turnWithTool(): Promise<{ customId: string; sessionId: string }> {
+    await configured();
+    adapter.plan = (i) =>
+      i === 0
+        ? [
+            { type: "tool_call_done", id: "call-1", name: "bash", arguments: { command: "echo hi", title: "Say hi" } },
+            { type: "done", stopReason: "toolUse" },
+          ]
+        : text("Ran it.");
+    fake.dispatch("MESSAGE_CREATE", message());
+    const answer = await until(() => sends("C1").find((c) => textOf(c).includes("Ran it.")), "answer");
+    const match = /"custom_id":"(tc:d:[^"]+)"/.exec(JSON.stringify(body(answer)));
+    expect(match).not.toBeNull();
+    expect(textOf(answer)).toContain("1 tool call");
+    const [session] = await sessionsTitled("#general");
+    return { customId: match![1]!, sessionId: session!.id };
+  }
+
+  const press = (customId: string, user: typeof OWNER | typeof STRANGER, id: string) =>
+    fake.dispatch("INTERACTION_CREATE", {
+      id,
+      application_id: "555",
+      type: 3,
+      token: `tok-${id}`,
+      version: 1,
+      guild_id: "G1",
+      channel_id: "C1",
+      member: { user, roles: [], permissions: "0" },
+      data: { custom_id: customId, component_type: 2 },
+      message: { id: "m" },
+    });
+
+  test("opens the turn's tool runs, just for whoever pressed it", async () => {
+    const { customId } = await turnWithTool();
+    press(customId, OWNER, "i1");
+    const cb = await until(() => fake.callsTo("POST", "/interactions/i1/:token/callback")[0], "callback");
+    expect(body(cb).type).toBe(4);
+    expect(body(cb).data.flags).toBe(EPHEMERAL | IS_COMPONENTS_V2);
+    const shown = JSON.stringify(body(cb).data.components);
+    expect(shown).toContain("Say hi");
+    expect(shown).toContain("```sh\\necho hi\\n```");
+  });
+
+  test("someone without access to the session gets a short refusal", async () => {
+    const { customId } = await turnWithTool();
+    press(customId, STRANGER, "i2");
+    const cb = await until(() => fake.callsTo("POST", "/interactions/i2/:token/callback")[0], "callback");
+    expect(body(cb).data).toEqual({ flags: EPHEMERAL, content: "You don't have access to this session." });
+  });
+});
+

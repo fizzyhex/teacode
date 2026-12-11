@@ -49,6 +49,44 @@ export interface DaemonSettings {
   sessionsRoot: string;
   /** The app icon on this device (Devices -> This device -> App icon). */
   appIcon: AppIcon;
+  /**
+   * The Discord bot (`discord.configure`). The token stays in this file (0600): it is
+   * never sent to clients and never put in an agent's environment.
+   */
+  discord?: DiscordSettings;
+}
+
+export interface DiscordSettings {
+  token: string;
+  applicationId: string;
+  botUserId: string;
+  botName?: string;
+  /** Discord users who are the teacode owner: the app's owner, or its team's members. */
+  ownerIds: string[];
+  /** The one device of a mesh that runs the bot (one gateway connection per token). */
+  hostDeviceId: string;
+  enabled: boolean;
+}
+
+function parseDiscord(raw: unknown): DiscordSettings | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
+  const token = str(r.token);
+  const applicationId = str(r.applicationId);
+  const botUserId = str(r.botUserId);
+  const hostDeviceId = str(r.hostDeviceId);
+  if (!token || !applicationId || !botUserId || !hostDeviceId) return undefined;
+  const botName = str(r.botName);
+  return {
+    token,
+    applicationId,
+    botUserId,
+    ...(botName ? { botName } : {}),
+    ownerIds: Array.isArray(r.ownerIds) ? r.ownerIds.filter((id): id is string => typeof id === "string" && /^\d+$/.test(id)) : [],
+    hostDeviceId,
+    enabled: r.enabled === true,
+  };
 }
 
 /** The sessions root when settings.json has none (kept here so settings has no dependency on session folders). */
@@ -109,6 +147,7 @@ function parseNicknames(raw: unknown): Record<string, string> {
 export function readSettings(home: string): DaemonSettings {
   const raw = readRaw(home);
   const parsedLicensing = LicensingPreferenceSchema.safeParse(raw.licensing);
+  const discord = parseDiscord(raw.discord);
   return {
     approvals: parseApprovals(raw),
     licensing: parsedLicensing.success ? parsedLicensing.data : null,
@@ -118,6 +157,7 @@ export function readSettings(home: string): DaemonSettings {
     pushIdleMinutes: cleanIdleMinutes(raw.pushIdleMinutes),
     appIcon: parseAppIcon(raw.appIcon),
     sessionsRoot: typeof raw.sessionsRoot === "string" && raw.sessionsRoot.trim() ? raw.sessionsRoot.trim() : DEFAULT_SESSIONS_ROOT,
+    ...(discord ? { discord } : {}),
   };
 }
 
@@ -212,5 +252,15 @@ export function settingsInfo(s: DaemonSettings): DaemonSettingsInfo {
     })),
     pushIdleMinutes: s.pushIdleMinutes,
     appIcon: s.appIcon,
+    ...(s.discord
+      ? {
+          discord: {
+            enabled: s.discord.enabled,
+            hasToken: Boolean(s.discord.token),
+            ...(s.discord.botName ? { botName: s.discord.botName } : {}),
+            applicationId: s.discord.applicationId,
+          },
+        }
+      : {}),
   };
 }

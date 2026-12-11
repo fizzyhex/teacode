@@ -79,6 +79,8 @@ export interface FakeDiscord {
   readonly calls: RestCall[];
   /** Every payload received from gateway clients (identify, heartbeat, resume...). */
   readonly received: GatewayPayload[];
+  /** Gateway sockets open right now. */
+  readonly openSockets: number;
   /** Register (or replace) a handler. `:name` segments become `params`. */
   route(method: string, pattern: string, handler: RouteHandler): void;
   /** Send a dispatch (op 0) to all connected gateway clients. Sequence numbers are tracked. */
@@ -182,6 +184,9 @@ export function startFakeDiscord(opts: FakeDiscordOptions = {}): FakeDiscord {
     }),
     calls,
     received,
+    get openSockets() {
+      return sockets.size;
+    },
     route(method, pattern, handler) {
       const { regex, keys } = compile(pattern);
       const i = routes.findIndex((r) => r.method === method && r.regex.source === regex.source);

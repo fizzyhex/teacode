@@ -66,6 +66,8 @@ import { MeshRpcError, MeshService, type MeshOptions } from "../mesh/mesh-servic
 import { PeerInstaller, setInstallCompletionHandler } from "../mesh/ssh-installer.ts";
 import { sshTargetName } from "../mesh/peer-names.ts";
 import { PushService } from "../push/push-service.ts";
+import { DiscordService } from "../discord/service.ts";
+import { DISCORD_AUTHOR_PREFIX } from "../discord/access.ts";
 import { machineAttendance, systemIdleProbe, type ClientPresence, type IdleProbe } from "../push/attendance.ts";
 import { RemoteManager, type ListenerGrant, type ListenerKind } from "../remote/remote-manager.ts";
 import type { McpAddInput } from "../mcp/mcp-config.ts";
@@ -175,6 +177,8 @@ export interface RpcServerOptions {
   mesh?: MeshOptions;
   /** Tip overrides (tests: detectors instead of the built-in ones, a runner instead of spawning). */
   tips?: { detectors?: TipDetector[]; runner?: TipRunner };
+  /** Discord overrides (tests: a fake Discord's API root, shorter waits). Default API: TEACODE_DISCORD_API, else discord.com. */
+  discord?: { api?: string; settleMs?: number; typingRenewMs?: number };
 }
 
 /** WebSocket close codes the access layer uses. */
@@ -249,6 +253,9 @@ export class DaemonRpcServer implements UiCommandRouter {
   private readonly pwa: PwaAssets;
   private readonly listeners: Partial<Record<ListenerKind, Listener>> = {};
   private detachPush: (() => void) | null = null;
+  private detachDiscord: (() => Promise<void>) | null = null;
+  /** The Discord bot, on the device that hosts it (`discord.configure`). */
+  readonly discord: DiscordService;
   private readonly home: string;
   private readonly fileSearch = new FileSearchIndex();
   /** This daemon's stable device id and name (`<home>/device.json`). */
@@ -297,6 +304,14 @@ export class DaemonRpcServer implements UiCommandRouter {
     void this.engine.registry.setOpenAICompatEndpoints(initialSettings.endpoints).catch(() => {});
     this.device = loadDeviceIdentity(home);
     this.engine.mcp.setDevice(this.device);
+    this.discord = new DiscordService({
+      home,
+      deviceId: this.device.id,
+      api: opts.discord?.api,
+      settleMs: opts.discord?.settleMs,
+      typingRenewMs: opts.discord?.typingRenewMs,
+      log: (msg) => console.warn(msg),
+    });
     this.access = new AccessStore(home, now);
     this.pairing = new PairingManager(now);
     this.handoff = new HandoffManager(now);
@@ -399,6 +414,7 @@ export class DaemonRpcServer implements UiCommandRouter {
     // `tc switch` tickets act with their message author's access as it is now.
     this.engine.setAuthorAccessCheck((author, sessionId) => {
       if (author.kind === "owner") return true;
+      if (author.id.startsWith(DISCORD_AUTHOR_PREFIX)) return this.discord.canChat(author.id, sessionId);
       const invite = this.access.getInvite(author.id);
       return Boolean(
         invite && !this.access.isExpired(invite) && invite.sessionId === sessionId && levelAtLeast(invite.level, "chat"),
@@ -438,6 +454,10 @@ export class DaemonRpcServer implements UiCommandRouter {
           ...(model?.role ? { role: model.role } : {}),
         };
       },
+    });
+    this.detachDiscord = this.discord.attach(this.engine, {
+      guestSendParams: (params) => this.guestSendParams(params),
+      denyRoots: [this.home],
     });
     // Undo Tailscale settings a previous daemon left behind (only ever our own).
     void this.remote.cleanupStale().catch(() => {});
@@ -1469,6 +1489,8 @@ export class DaemonRpcServer implements UiCommandRouter {
         }
         return this.engine.createSession({ cwd: params.cwd as string | undefined, title: params.title as string | undefined });
       }
+      case "session.fork":
+        return this.engine.forkSession(params.id as string, { title: params.title as string | undefined });
       case "session.list": {
         const list = (await this.engine.listSessions(params.query as string | undefined)).map((s) =>
           this.isSessionShared(s.id) ? { ...s, shared: true } : s,
@@ -1864,6 +1886,20 @@ export class DaemonRpcServer implements UiCommandRouter {
       case "remote.share.stop":
         return this.remote.shareStop();
 
+      // --- Discord -------------------------------------------------------------
+      case "discord.configure": {
+        const result = await this.discord.configure(params.token as string);
+        this.broadcastEvent({ type: "settings.updated", settings: settingsInfo(readSettings(this.home)) });
+        return result;
+      }
+      case "discord.status":
+        return this.discord.status();
+      case "discord.disable": {
+        const status = await this.discord.disable();
+        this.broadcastEvent({ type: "settings.updated", settings: settingsInfo(readSettings(this.home)) });
+        return status;
+      }
+
       // --- Daemon settings -----------------------------------------------------
       case "settings.get":
         return settingsInfo(readSettings(this.home));
@@ -2031,6 +2067,8 @@ export class DaemonRpcServer implements UiCommandRouter {
     for (const kind of ["serve", "share"] as const) this.releaseListener(kind);
     this.detachPush?.();
     this.detachPush = null;
+    await this.detachDiscord?.().catch(() => {});
+    this.detachDiscord = null;
     this.unsubscribeEngine?.();
     this.unsubscribeEngine = null;
     this.engine.setUiCommandRouter(null);

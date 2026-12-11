@@ -693,6 +693,12 @@ export const AuthorSchema = z.object({
   id: z.string(),
   kind: z.enum(["owner", "guest"]),
   name: z.string(),
+  /** Where it was written, when not in a teacode client (Discord authors' ids are `discord:<userId>`, or "owner"). */
+  via: z.literal("discord").optional(),
+  /** The Discord user id, with `via: "discord"`. */
+  discordId: z.string().optional(),
+  /** Their Discord avatar, with `via: "discord"`. */
+  avatarUrl: z.string().optional(),
 });
 export type Author = z.infer<typeof AuthorSchema>;
 
@@ -1446,8 +1452,41 @@ export const DaemonSettingsInfoSchema = z.object({
   pushIdleMinutes: z.number().int().min(1).max(240).optional(),
   /** The app icon on this device (desktop window and shortcut, PWA favicon and manifest). Missing: the default. */
   appIcon: AppIconSchema.optional(),
+  /** The Discord bot (see `discord.configure`); the token itself is never sent. */
+  discord: z
+    .object({
+      enabled: z.boolean(),
+      hasToken: z.boolean(),
+      botName: z.string().optional(),
+      applicationId: z.string().optional(),
+    })
+    .optional(),
 });
 export type DaemonSettingsInfo = z.infer<typeof DaemonSettingsInfoSchema>;
+
+/** `discord.configure`. */
+export const DiscordConfigureResultSchema = z.object({
+  botName: z.string(),
+  applicationId: z.string(),
+  /** Adds the bot to a server with the permissions teacode uses. */
+  installUrl: z.string(),
+});
+export type DiscordConfigureResult = z.infer<typeof DiscordConfigureResultSchema>;
+
+/** `discord.status` / `discord.disable`. */
+export const DiscordStatusSchema = z.object({
+  enabled: z.boolean(),
+  hasToken: z.boolean(),
+  /** The gateway is up on this device. */
+  running: z.boolean(),
+  /** This device runs the bot (only one device of a mesh does). */
+  isHost: z.boolean(),
+  hostDeviceId: z.string().optional(),
+  botName: z.string().optional(),
+  applicationId: z.string().optional(),
+  installUrl: z.string().optional(),
+});
+export type DiscordStatus = z.infer<typeof DiscordStatusSchema>;
 
 /** `presence.get`: whether anyone is at this machine. */
 export const PresenceInfoSchema = z.object({
@@ -1619,6 +1658,14 @@ export const RpcMethods = {
     title: z.string().optional(),
     /** Create it on a linked device (its device id); omitted or this daemon's own id = here. */
     device: DeviceIdSchema.optional(),
+  }),
+  /**
+   * A new session that starts as a copy of this one at its last finished turn
+   * (vendor conversations included). Result: SessionSummary.
+   */
+  "session.fork": z.object({
+    id: z.string(),
+    title: z.string().optional(),
   }),
   "session.list": z.object({
     query: z.string().optional(),
@@ -1982,6 +2029,18 @@ export const RpcMethods = {
     endpoints: z.array(OpenAICompatEndpointSchema).max(32).optional(),
     appIcon: AppIconSchema.optional(),
   }),
+
+  // --- Discord (owner only): chat with teacode from Discord ---
+  /**
+   * Check a bot token with Discord, save it, make this device the Discord host and
+   * (re)start the bot. The app's owner (or its team's members) is the teacode owner.
+   * Result: DiscordConfigureResult.
+   */
+  "discord.configure": z.object({ token: z.string().min(1).max(512) }),
+  /** Result: DiscordStatus. */
+  "discord.status": z.object({}),
+  /** Stop the bot and turn it off (the token is kept). Result: DiscordStatus. */
+  "discord.disable": z.object({}),
 
   // --- Tips (owner only): decisions left for the user (see tips.ts) ---
   /** Open tips, and any being run or just run. Result: TipInfo[]. */

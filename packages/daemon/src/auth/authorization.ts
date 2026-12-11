@@ -85,6 +85,7 @@ export const METHOD_RULES = {
   "presence.get": owner,
 
   "session.create": owner,
+  "session.fork": owner,
   "session.list": view("none"),
   "session.get": view("id"),
   "session.delete": owner,
@@ -159,6 +160,11 @@ export const METHOD_RULES = {
 
   "settings.get": owner,
   "settings.set": owner,
+
+  // The bot acts on this machine for whoever Discord lets talk to it: the owner's alone.
+  "discord.configure": owner,
+  "discord.status": owner,
+  "discord.disable": owner,
 
   // Tips run commands on this machine when accepted: the owner's alone.
   "tips.list": owner,

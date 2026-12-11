@@ -1,0 +1,561 @@
+// The Discord adapter: hears the gateway, sends messages into sessions as their
+// Discord authors, and posts each finished turn's answer back. It reads through
+// `engine.onEvent` and writes through `engine.submitChat`, like any other client.
+// Only one device of a mesh runs it (`settings.discord.hostDeviceId`).
+
+import { join } from "node:path";
+import {
+  GatewayDispatchEvents,
+  InteractionResponseType,
+  InteractionType,
+  MessageFlags,
+  MessageType,
+  type APIChannel,
+  type APIInteraction,
+  type GatewayDispatchPayload,
+  type GatewayMessageCreateDispatchData,
+} from "discord-api-types/v10";
+import type { DaemonEvent, DiscordConfigureResult, DiscordStatus, MediaAttachmentInput } from "@teacode/protocol";
+import type { ChatSendOptions, SessionEngine } from "../engine/session-engine.ts";
+import { readSettings, writeSettings, type DiscordSettings } from "../storage/settings.ts";
+import { DiscordAccess, type Speaker } from "./access.ts";
+import { parseDetailsCustomId, postAnswer, postErrorNote, type AnswerTarget } from "./answer.ts";
+import { renderToolDetails, turnTools } from "./details.ts";
+import { createGateway, type Gateway } from "./gateway.ts";
+import { describe, Presence, type Trigger } from "./presence.ts";
+import { IS_COMPONENTS_V2, renderNote } from "./render/markdown-v2.ts";
+import { createRest, discordApiBase, DiscordRest } from "./rest.ts";
+import { cleanContent, routeMessage } from "./router.ts";
+import { checkToken, installUrl } from "./setup.ts";
+import { DiscordStore, type ScopeRow } from "./store.ts";
+
+/** How long after turn.finished the answer waits, so late section writes (file watcher) land. */
+const DEFAULT_SETTLE_MS = 400;
+/** MESSAGE_CREATE ids remembered for dedupe (a resumed gateway may replay). */
+const SEEN_LIMIT = 512;
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_IMAGES = 4;
+const DISCORD_MEDIA_HOSTS = new Set(["cdn.discordapp.com", "media.discordapp.net"]);
+
+export interface DiscordServiceOptions {
+  home: string;
+  /** This daemon's device id: the bot runs only where it is the Discord host. */
+  deviceId: string;
+  /** Discord's API root (tests: a fake). Default TEACODE_DISCORD_API, else discord.com. */
+  api?: string;
+  settleMs?: number;
+  typingRenewMs?: number;
+  log?: (msg: string) => void;
+}
+
+export interface DiscordAttachDeps {
+  /** What a guest's send may carry (the RPC server's own guest rules). */
+  guestSendParams: (params: Record<string, unknown>) => Record<string, unknown>;
+  /** Never uploaded from (the daemon's home: tokens, settings). */
+  denyRoots?: string[];
+}
+
+/** One main-conversation turn as it runs: what it wrote and ran. */
+interface TurnTrack {
+  turnId: string;
+  /** The session's next section number when it started: its sections are numbered from here. */
+  startSeq?: number;
+  sectionIds: Set<string>;
+  dropped: Set<string>;
+  tools: Set<string>;
+}
+
+interface Running {
+  settings: DiscordSettings;
+  rest: DiscordRest;
+  gateway: Gateway;
+  store: DiscordStore;
+  access: DiscordAccess;
+  presence: Presence;
+  botUserId: string;
+  /** Names for mentions: roles and channels seen in GUILD_CREATE and later updates. */
+  roles: Map<string, string>;
+  channels: Map<string, string>;
+  seen: Set<string>;
+  /** Sessions being made for a channel, so two first messages share one. */
+  creating: Map<string, Promise<string>>;
+}
+
+const sectionSeq = (id: string): number | null => {
+  const m = /^response-(\d+)$/.exec(id);
+  return m ? Number.parseInt(m[1]!, 10) : null;
+};
+
+export class DiscordService {
+  private engine: SessionEngine | null = null;
+  private deps: DiscordAttachDeps | null = null;
+  private running: Running | null = null;
+  private transition: Promise<void> = Promise.resolve();
+  private readonly turns = new Map<string, TurnTrack>();
+  private readonly pending = new Set<Promise<unknown>>();
+  private readonly log: (msg: string) => void;
+
+  constructor(private readonly opts: DiscordServiceOptions) {
+    this.log = opts.log ?? (() => {});
+  }
+
+  private get api(): string {
+    return discordApiBase(this.opts.api);
+  }
+
+  /** Start (when this device is the Discord host and it is on) and follow the engine. Returns detach. */
+  attach(engine: SessionEngine, deps: DiscordAttachDeps): () => Promise<void> {
+    this.engine = engine;
+    this.deps = deps;
+    const off = engine.onEvent((e) => this.onEngineEvent(e));
+    void this.restart();
+    return async () => {
+      off();
+      await this.queue(() => this.stop());
+      this.engine = null;
+    };
+  }
+
+  /** Waits for answers and notes in flight (tests). */
+  async idle(): Promise<void> {
+    while (this.pending.size > 0) await Promise.allSettled([...this.pending]);
+  }
+
+  get isRunning(): boolean {
+    return this.running !== null;
+  }
+
+  /** The open discord.db while running (tests; P3's commands go through here too). */
+  get store(): DiscordStore | null {
+    return this.running?.store ?? null;
+  }
+
+  // --- RPCs ---------------------------------------------------------------
+
+  async configure(token: string): Promise<DiscordConfigureResult> {
+    const checked = await checkToken(this.api, token.trim());
+    writeSettings(this.opts.home, {
+      discord: {
+        token: token.trim(),
+        applicationId: checked.applicationId,
+        botUserId: checked.botUserId,
+        botName: checked.botName,
+        ownerIds: checked.ownerIds,
+        hostDeviceId: this.opts.deviceId,
+        enabled: true,
+      },
+    });
+    await this.restart();
+    return { botName: checked.botName, applicationId: checked.applicationId, installUrl: installUrl(checked.applicationId) };
+  }
+
+  status(): DiscordStatus {
+    const d = readSettings(this.opts.home).discord;
+    return {
+      enabled: d?.enabled ?? false,
+      hasToken: Boolean(d?.token),
+      running: this.running !== null,
+      isHost: d ? d.hostDeviceId === this.opts.deviceId : false,
+      ...(d
+        ? {
+            hostDeviceId: d.hostDeviceId,
+            applicationId: d.applicationId,
+            installUrl: installUrl(d.applicationId),
+            ...(d.botName ? { botName: d.botName } : {}),
+          }
+        : {}),
+    };
+  }
+
+  async disable(): Promise<DiscordStatus> {
+    const d = readSettings(this.opts.home).discord;
+    if (d) writeSettings(this.opts.home, { discord: { ...d, enabled: false } });
+    await this.restart();
+    return this.status();
+  }
+
+  /** `setAuthorAccessCheck` for `discord:<id>` guests. Off: none of them may act. */
+  canChat(authorId: string, sessionId: string): boolean {
+    return Boolean(this.running?.access.canChat(authorId, sessionId));
+  }
+
+  // --- lifecycle ----------------------------------------------------------
+
+  /** Start, stop and restart run one at a time. */
+  private queue(fn: () => Promise<void>): Promise<void> {
+    const next = this.transition.then(fn, fn);
+    this.transition = next.catch(() => {});
+    return next;
+  }
+
+  private restart(): Promise<void> {
+    return this.queue(async () => {
+      await this.stop();
+      if (!this.engine) return;
+      const d = readSettings(this.opts.home).discord;
+      if (!d?.enabled || d.hostDeviceId !== this.opts.deviceId) return;
+      this.start(d);
+    });
+  }
+
+  private start(settings: DiscordSettings): void {
+    const restClient = createRest(this.api, settings.token);
+    const rest = new DiscordRest(restClient);
+    const store = new DiscordStore(join(this.opts.home, "discord.db"));
+    const running: Running = {
+      settings,
+      rest,
+      store,
+      access: new DiscordAccess(store, () => settings.ownerIds),
+      presence: new Presence(rest, { typingRenewMs: this.opts.typingRenewMs, log: this.log }),
+      botUserId: settings.botUserId,
+      roles: new Map(),
+      channels: new Map(),
+      seen: new Set(),
+      creating: new Map(),
+      gateway: createGateway({
+        token: settings.token,
+        rest: restClient,
+        onDispatch: (p) => this.onDispatch(running, p),
+        onError: (err) => this.log(`discord: gateway error: ${err.message}`),
+      }),
+    };
+    this.running = running;
+    running.gateway.connect().catch((err: unknown) => this.log(`discord: gateway connect failed: ${describe(err)}`));
+  }
+
+  private async stop(): Promise<void> {
+    const r = this.running;
+    if (!r) return;
+    this.running = null;
+    r.presence.stopAll();
+    await r.gateway.destroy().catch((err: unknown) => this.log(`discord: gateway close failed: ${describe(err)}`));
+    await this.idle();
+    r.rest.rest.clearHashSweeper();
+    r.rest.rest.clearHandlerSweeper();
+    r.store.close();
+    this.turns.clear();
+  }
+
+  private track<T>(p: Promise<T>): Promise<T> {
+    this.pending.add(p);
+    void p.finally(() => this.pending.delete(p)).catch(() => {});
+    return p;
+  }
+
+  // --- gateway --------------------------------------------------------------
+
+  private onDispatch(r: Running, p: GatewayDispatchPayload): void {
+    if (this.running !== r) return;
+    switch (p.t) {
+      case GatewayDispatchEvents.Ready:
+        r.botUserId = p.d.user.id;
+        return;
+      case GatewayDispatchEvents.GuildCreate: {
+        const d = p.d as { roles?: { id: string; name: string }[]; channels?: { id: string; name?: string }[]; threads?: { id: string; name?: string }[] };
+        for (const role of d.roles ?? []) r.roles.set(role.id, role.name);
+        for (const c of [...(d.channels ?? []), ...(d.threads ?? [])]) if (c.name) r.channels.set(c.id, c.name);
+        return;
+      }
+      case GatewayDispatchEvents.ChannelCreate:
+      case GatewayDispatchEvents.ChannelUpdate:
+      case GatewayDispatchEvents.ThreadCreate:
+      case GatewayDispatchEvents.ThreadUpdate: {
+        const c = p.d as { id: string; name?: string | null };
+        if (c.name) r.channels.set(c.id, c.name);
+        return;
+      }
+      case GatewayDispatchEvents.GuildRoleCreate:
+      case GatewayDispatchEvents.GuildRoleUpdate:
+        r.roles.set(p.d.role.id, p.d.role.name);
+        return;
+      case GatewayDispatchEvents.MessageCreate:
+        void this.track(this.onMessage(r, p.d)).catch((err: unknown) => this.log(`discord: message failed: ${describe(err)}`));
+        return;
+      case GatewayDispatchEvents.InteractionCreate:
+        void this.track(this.onInteraction(r, p.d)).catch((err: unknown) =>
+          this.log(`discord: interaction failed: ${describe(err)}`),
+        );
+        return;
+      default:
+        return;
+    }
+  }
+
+  private async onMessage(r: Running, msg: GatewayMessageCreateDispatchData): Promise<void> {
+    if (r.seen.has(msg.id)) return;
+    r.seen.add(msg.id);
+    if (r.seen.size > SEEN_LIMIT) r.seen.delete(r.seen.values().next().value!);
+    // Bots (us included) and webhooks (ours, and everyone else's) never talk to the agent.
+    if (msg.author.bot || msg.webhook_id || msg.author.id === r.botUserId) return;
+    if (msg.type !== MessageType.Default && msg.type !== MessageType.Reply) return;
+
+    const guildId = msg.guild_id ?? null;
+    const speaker = r.access.speaker(msg.author, guildId, msg.member);
+    if (!speaker || speaker.level === "view") return;
+    const route = routeMessage(msg, { botUserId: r.botUserId, store: r.store });
+    if (!route) return;
+
+    const text = cleanContent(msg, r.botUserId, {
+      role: (id) => r.roles.get(id),
+      channel: (id) => r.channels.get(id),
+    });
+    const attachments = await this.images(msg);
+    if (!text && attachments.length === 0) return;
+
+    const sessionId =
+      route.kind === "session"
+        ? route.sessionId
+        : await this.sessionFor(r, { scopeId: route.scopeId, kind: route.scopeKind, guildId: route.guildId }, speaker);
+    const noFollowUp = route.kind === "session" && route.noFollowUp;
+    await this.send(r, msg, sessionId, speaker, text, attachments, noFollowUp);
+  }
+
+  private async send(
+    r: Running,
+    msg: GatewayMessageCreateDispatchData,
+    sessionId: string,
+    speaker: Speaker,
+    text: string,
+    attachments: MediaAttachmentInput[],
+    noFollowUp: boolean,
+  ): Promise<void> {
+    const engine = this.engine;
+    if (!engine || !this.deps) return;
+    let params: Record<string, unknown> = {
+      sessionId,
+      text,
+      mentions: [],
+      ...(attachments.length > 0 ? { attachments } : {}),
+    };
+    if (speaker.author.kind === "guest") params = this.deps.guestSendParams(params);
+    r.store.recordMessage({
+      messageId: msg.id,
+      channelId: msg.channel_id,
+      sessionId,
+      role: "trigger",
+      turnId: null,
+      userId: msg.author.id,
+    });
+    const trigger: Trigger = { channelId: msg.channel_id, messageId: msg.id, userId: msg.author.id };
+    // Before sending: a quick turn may finish before submitChat even returns.
+    if (!noFollowUp) r.presence.start(sessionId, trigger);
+    try {
+      const { done } = await engine.submitChat({
+        ...(params as unknown as ChatSendOptions),
+        author: speaker.author,
+        ...(noFollowUp ? { noFollowUp: true } : {}),
+      });
+      done.catch(() => {});
+    } catch (err) {
+      if (!noFollowUp) r.presence.drop(sessionId, trigger, true);
+      throw err;
+    }
+  }
+
+  /** The channel's (or DM's) shared session, made on its first message. */
+  private sessionFor(
+    r: Running,
+    scope: Omit<ScopeRow, "sessionId">,
+    speaker: Speaker,
+  ): Promise<string> {
+    const existing = r.store.scope(scope.scopeId);
+    if (existing) return Promise.resolve(existing.sessionId);
+    let making = r.creating.get(scope.scopeId);
+    if (!making) {
+      making = (async () => {
+        const title =
+          scope.kind === "dm"
+            ? `DM with ${speaker.author.name}`
+            : await this.channelName(r, scope.scopeId).then((n) => (n ? `#${n}` : "Discord"));
+        // Like `session.create` with no folder: it gets a lazy one at the first message.
+        const session = await this.engine!.createSession({ title });
+        r.store.bindScope({ ...scope, sessionId: session.id });
+        return session.id;
+      })().finally(() => r.creating.delete(scope.scopeId));
+      r.creating.set(scope.scopeId, making);
+    }
+    return making;
+  }
+
+  private async channelName(r: Running, channelId: string): Promise<string | undefined> {
+    const known = r.channels.get(channelId);
+    if (known) return known;
+    const channel = (await r.rest.channel(channelId).catch(() => null)) as (APIChannel & { name?: string | null }) | null;
+    if (channel?.name) r.channels.set(channelId, channel.name);
+    return channel?.name ?? undefined;
+  }
+
+  /** Pictures attached to the message, downloaded from Discord's CDN for the session's media. */
+  private async images(msg: GatewayMessageCreateDispatchData): Promise<MediaAttachmentInput[]> {
+    const out: MediaAttachmentInput[] = [];
+    const apiOrigin = new URL(this.api).origin;
+    for (const a of msg.attachments ?? []) {
+      if (out.length >= MAX_IMAGES) break;
+      if (!a.content_type?.startsWith("image/") || a.size > MAX_IMAGE_BYTES) continue;
+      let url: URL;
+      try {
+        url = new URL(a.url);
+      } catch {
+        continue;
+      }
+      // Discord's CDN only (or the fake Discord a test runs).
+      if (!(url.protocol === "https:" && DISCORD_MEDIA_HOSTS.has(url.hostname)) && url.origin !== apiOrigin) continue;
+      try {
+        const res = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(20_000) });
+        if (!res.ok) continue;
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        if (bytes.byteLength > MAX_IMAGE_BYTES) continue;
+        out.push({
+          name: a.filename,
+          originalFilename: a.filename,
+          kind: "image",
+          mimeType: a.content_type,
+          base64: Buffer.from(bytes).toString("base64"),
+        });
+      } catch (err) {
+        this.log(`discord: image download failed: ${describe(err)}`);
+      }
+    }
+    return out;
+  }
+
+  // --- interactions -----------------------------------------------------------
+
+  private async onInteraction(r: Running, i: APIInteraction): Promise<void> {
+    if (i.type !== InteractionType.MessageComponent) return;
+    const ref = parseDetailsCustomId(i.data.custom_id);
+    if (!ref) return;
+    const user = i.member?.user ?? i.user;
+    if (!user) return;
+    const level = r.access.levelIn(user.id, ref.sessionId, {
+      guildId: i.guild_id ?? null,
+      roles: i.member?.roles ?? [],
+    });
+    const reply = (data: Record<string, unknown>) =>
+      r.rest.interactionReply(i.id, i.token, { type: InteractionResponseType.ChannelMessageWithSource, data });
+    if (!level) {
+      await reply({ flags: MessageFlags.Ephemeral, content: "You don't have access to this session." });
+      return;
+    }
+    const tools = this.engine ? await turnTools(this.engine.store, ref.sessionId, ref.turnId).catch(() => null) : null;
+    await reply({
+      flags: MessageFlags.Ephemeral | IS_COMPONENTS_V2,
+      components: tools ? renderToolDetails(tools) : [renderNote("That turn's details are gone.")],
+    });
+  }
+
+  // --- engine events: a turn's answer -------------------------------------------
+
+  private onEngineEvent(e: DaemonEvent): void {
+    const r = this.running;
+    if (!r) return;
+    switch (e.type) {
+      case "turn.started": {
+        if (e.subagentId) return;
+        const t: TurnTrack = { turnId: e.turnId, sectionIds: new Set(), dropped: new Set(), tools: new Set() };
+        this.turns.set(e.sessionId, t);
+        void this.engine?.store
+          .loadMeta(e.sessionId)
+          .then((meta) => {
+            if (meta && t.startSeq === undefined) t.startSeq = meta.nextResponseSeq;
+          })
+          .catch(() => {});
+        return;
+      }
+      case "section.delta":
+        if (!e.subagentId) this.noteSection(e.sessionId, e.sectionId);
+        return;
+      case "section.updated":
+        if (!e.section.subagentId) this.noteSection(e.sessionId, e.section.id);
+        return;
+      case "section.dropped":
+        if (!e.subagentId) this.turns.get(e.sessionId)?.dropped.add(e.sectionId);
+        return;
+      case "tool.finished":
+        if (!e.subagentId) this.turns.get(e.sessionId)?.tools.add(e.tool.id);
+        return;
+      case "turn.finished": {
+        if (e.subagentId) return;
+        const t = this.turns.get(e.sessionId);
+        if (t?.turnId === e.turnId) this.turns.delete(e.sessionId);
+        const failed = Boolean(e.error) && !e.stopped;
+        const triggers = r.presence.finish(e.sessionId, failed);
+        void this.track(this.finishTurn(r, e, t, triggers)).catch((err: unknown) =>
+          this.log(`discord: answer failed: ${describe(err)}`),
+        );
+        return;
+      }
+      case "session.deleted":
+        r.store.dropSession(e.sessionId);
+        return;
+      default:
+        return;
+    }
+  }
+
+  private noteSection(sessionId: string, sectionId: string): void {
+    const t = this.turns.get(sessionId);
+    if (!t) return;
+    t.sectionIds.add(sectionId);
+    const seq = sectionSeq(sectionId);
+    if (seq !== null && (t.startSeq === undefined || seq < t.startSeq)) t.startSeq = seq;
+  }
+
+  private async finishTurn(
+    r: Running,
+    e: Extract<DaemonEvent, { type: "turn.finished" }>,
+    t: TurnTrack | undefined,
+    triggers: Trigger[],
+  ): Promise<void> {
+    const engine = this.engine;
+    if (!engine) return;
+    // The latest Discord message the turn answered; a turn started elsewhere goes to the bound channel.
+    const latest = triggers[triggers.length - 1];
+    const scope = latest ? null : r.store.scopesOf(e.sessionId)[0];
+    if (!latest && !scope) return;
+    const target: AnswerTarget = latest ? { channelId: latest.channelId, replyTo: latest.messageId } : { channelId: scope!.scopeId };
+
+    const meta = await engine.store.loadMeta(e.sessionId);
+    const endSeq = meta?.nextResponseSeq;
+    await new Promise((resolve) => setTimeout(resolve, this.opts.settleMs ?? DEFAULT_SETTLE_MS));
+    const sections = (await engine.store.listSections(e.sessionId)).filter((s) => {
+      if (s.subagentId || t?.dropped.has(s.id)) return false;
+      if (t?.sectionIds.has(s.id)) return true;
+      const seq = sectionSeq(s.id);
+      return seq !== null && t?.startSeq !== undefined && seq >= t.startSeq && (endSeq === undefined || seq < endSeq);
+    });
+    sections.sort((a, b) => (sectionSeq(a.id) ?? 0) - (sectionSeq(b.id) ?? 0));
+    const markdown = sections
+      .map((s) => s.content.trim())
+      .filter(Boolean)
+      .join("\n\n");
+    if (this.running !== r) return;
+
+    const record = (ids: string[], role: "answer" | "status") => {
+      for (const id of ids) {
+        r.store.recordMessage({ messageId: id, channelId: target.channelId, sessionId: e.sessionId, role, turnId: e.turnId, userId: null });
+      }
+    };
+    if (markdown) {
+      const ids = await postAnswer({
+        rest: r.rest,
+        target,
+        markdown,
+        turn: {
+          sessionId: e.sessionId,
+          turnId: e.turnId,
+          durationMs: e.durationMs ?? 0,
+          toolCalls: t?.tools.size ?? 0,
+          error: e.error,
+        },
+        cwd: meta?.cwd,
+        denyRoots: this.deps?.denyRoots ?? [this.opts.home],
+        log: this.log,
+      });
+      record(ids, "answer");
+    } else if (e.error && !e.stopped) {
+      record([await postErrorNote(r.rest, target, e.error)], "status");
+    }
+  }
+}
