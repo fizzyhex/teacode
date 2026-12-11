@@ -14,7 +14,7 @@ export const EMOJI_MAX_BYTES = 256 * 1024;
 export interface BuiltEmoji {
   spec: EmojiSpec;
   image: Uint8Array;
-  mime: "image/png" | "image/gif";
+  mime: "image/png" | "image/gif" | "image/webp";
   /** sha256 of the image (so it also changes when the build recipe does). */
   hash: string;
 }
@@ -49,8 +49,9 @@ export async function buildEmoji(spec: EmojiSpec): Promise<BuiltEmoji> {
   const image = svg
     ? await svgToPng(emojiSvg(spec, await Bun.file(path).text()), { width: EMOJI_SIZE })
     : new Uint8Array(await Bun.file(path).arrayBuffer());
-  const mime = svg || spec.src.endsWith(".png") ? "image/png" : spec.src.endsWith(".gif") ? "image/gif" : null;
-  if (!mime) throw new Error(`${spec.src}: emoji images are SVG, PNG or GIF`);
+  const ext = spec.src.slice(spec.src.lastIndexOf(".") + 1);
+  const mime = svg || ext === "png" ? "image/png" : ext === "gif" ? "image/gif" : ext === "webp" ? "image/webp" : null;
+  if (!mime) throw new Error(`${spec.src}: emoji images are SVG, PNG, GIF or WebP`);
   if (image.byteLength > EMOJI_MAX_BYTES) throw new Error(`${spec.name}: ${image.byteLength} bytes exceeds Discord's emoji limit`);
   return { spec, image, mime, hash: createHash("sha256").update(image).digest("hex") };
 }

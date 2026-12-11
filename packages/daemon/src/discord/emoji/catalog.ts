@@ -11,12 +11,14 @@ export interface EmojiSpec {
   key: string;
   /** Discord emoji name: 2-32 chars of [a-z0-9_], always `tc_`-prefixed. */
   name: string;
-  /** Path from the repo root: an SVG, or a ready-made 128x128 image (PNG, or an animated GIF). */
+  /** Path from the repo root: an SVG, or a ready-made 128x128 image (PNG, GIF or WebP). */
   src: string;
   /** Replaces `currentColor` (SVGs only). */
   tint: string;
   /** Clockwise degrees (arrow up is arrow-down turned half way). */
   rotate?: number;
+  /** An animated image: shown as `<a:name:id>`. */
+  animated?: boolean;
 }
 
 export const EMOJI_PREFIX = "tc_";
@@ -30,7 +32,7 @@ const PROVIDERS = [
   "mimo", "mistral", "ollama", "omp", "openai", "opencode", "openrouter", "qoder-cn", "qwen-code", "xai",
 ] as const;
 
-/** UI key -> [emoji name, asset path without .svg, rotation]. */
+/** UI key -> [emoji name, asset path without .svg (or a whole image path), rotation]. */
 const GLYPHS: Record<string, [name: string, icon: string, rotate?: number]> = {
   details: ["details", "icons/list-checks"],
   stop: ["stop", "icons/stop-fill"],
@@ -43,9 +45,12 @@ const GLYPHS: Record<string, [name: string, icon: string, rotate?: number]> = {
   back: ["back", "icons/arrow-left"],
   download: ["download", "icons/download-simple"],
   warning: ["warning", "icons/warning"],
-  // Pixel art by the user: 24x36, 16 frames at 150 ms. assets/discord/bubbles.webp is
-  // the original; bubbles-128.gif is it scaled x3 nearest-neighbour, centred in 128x128.
-  working: ["working", "assets/discord/bubbles-128.gif"],
+  // Thinking: the user's pixel-art bubbles (24x36, 16 frames at 150 ms). bubbles.webp is the
+  // original; bubbles-128.gif is it scaled x3 nearest-neighbour, centred in 128x128.
+  thinking: ["thinking", "assets/discord/bubbles-128.gif"],
+  // Everything else under way: the desktop's corner throbber (crates/teacode-ui/assets/status
+  // ring-track at 24% + ring-arc, a turn every 850 ms), as a lossless animated WebP.
+  working: ["working", "assets/discord/throbber-128.webp"],
   done: ["done", "icons/checks"],
   personal: ["personal", "icons/user"],
   fork: ["fork", "icons/git-branch"],
@@ -62,6 +67,7 @@ export const EMOJI_CATALOG: readonly EmojiSpec[] = [
     src: /\.\w+$/.test(icon) ? icon : `${UI}/${icon}.svg`,
     tint: NEUTRAL_TINT,
     ...(rotate ? { rotate } : {}),
+    ...(/\.(gif|webp)$/.test(icon) ? { animated: true } : {}),
   })),
   ...PROVIDERS.map((p): EmojiSpec => ({
     key: `provider:${p}`,

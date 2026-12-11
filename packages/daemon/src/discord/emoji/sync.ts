@@ -92,7 +92,7 @@ export async function syncEmojis(rest: REST, applicationId: string, store: Emoji
   const result: Array<[string, string, string, boolean]> = [];
   for (const b of built) {
     const name = b.spec.name;
-    const animated = b.mime === "image/gif";
+    const animated = Boolean(b.spec.animated);
     const have = byName.get(name);
     const known = store.get(name);
     if (have && known && known.id === have.id && known.hash === b.hash) {

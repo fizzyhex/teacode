@@ -19,7 +19,7 @@ beforeEach(() => {
   fake.route("GET", `/applications/${APP}/emojis`, () => ({ items: remote }));
   fake.route("POST", `/applications/${APP}/emojis`, (c) => {
     const body = c.body as { name: string; image: string };
-    expect(body.image).toMatch(/^data:image\/(png|gif);base64,/);
+    expect(body.image).toMatch(/^data:image\/(png|gif|webp);base64,/);
     const e = { id: String(nextId++), name: body.name };
     remote.push(e);
     return e;
@@ -46,7 +46,7 @@ test("catalog: valid names, unique keys", () => {
   expect(new Set(EMOJI_CATALOG.map((e) => e.key)).size).toBe(EMOJI_CATALOG.length);
 });
 
-test("every built emoji is a 128x128 PNG or GIF of at most 256 KiB", async () => {
+test("every built emoji is a 128x128 PNG, GIF or WebP of at most 256 KiB", async () => {
   const all = await built();
   expect(all.length).toBe(EMOJI_CATALOG.length);
   for (const b of all) {
@@ -55,6 +55,13 @@ test("every built emoji is a 128x128 PNG or GIF of at most 256 KiB", async () =>
     if (b.mime === "image/png") {
       expect(Array.from(b.image.slice(1, 4))).toEqual([0x50, 0x4e, 0x47]);
       expect([v.getUint32(16), v.getUint32(20)]).toEqual([EMOJI_SIZE, EMOJI_SIZE]);
+    } else if (b.mime === "image/webp") {
+      const ascii = new TextDecoder().decode(b.image.slice(0, 16));
+      expect(ascii.slice(0, 4) + ascii.slice(8, 16)).toBe("RIFFWEBPVP8X");
+      // VP8X canvas size: 24-bit width-1 and height-1 at bytes 24..29.
+      const w = 1 + (b.image[24]! | (b.image[25]! << 8) | (b.image[26]! << 16));
+      const h = 1 + (b.image[27]! | (b.image[28]! << 8) | (b.image[29]! << 16));
+      expect([w, h]).toEqual([EMOJI_SIZE, EMOJI_SIZE]);
     } else {
       expect(new TextDecoder().decode(b.image.slice(0, 6))).toBe("GIF89a");
       expect([v.getUint16(6, true), v.getUint16(8, true)]).toEqual([EMOJI_SIZE, EMOJI_SIZE]);
@@ -62,10 +69,12 @@ test("every built emoji is a 128x128 PNG or GIF of at most 256 KiB", async () =>
   }
 });
 
-test("the working throbber is an animated emoji", async () => {
-  const b = (await built()).find((x) => x.spec.key === "ui:working")!;
-  expect(b.mime).toBe("image/gif");
-  const set = await syncEmojis(rest, APP, new MemoryEmojiStore(), { built: [b] });
+test("thinking (bubbles) and working (throbber) are animated emoji", async () => {
+  const all = await built();
+  const b = all.filter((x) => x.spec.key === "ui:thinking" || x.spec.key === "ui:working");
+  expect(b.map((x) => x.mime).sort()).toEqual(["image/gif", "image/webp"]);
+  const set = await syncEmojis(rest, APP, new MemoryEmojiStore(), { built: b });
+  expect(set.get("ui:thinking")).toMatch(/^<a:tc_thinking:\d+>$/);
   expect(set.get("ui:working")).toMatch(/^<a:tc_working:\d+>$/);
   expect(set.object("ui:working")?.animated).toBe(true);
 });
