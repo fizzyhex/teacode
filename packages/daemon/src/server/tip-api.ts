@@ -19,6 +19,8 @@ export async function handleTipApi(
   const sessionId = String(body.sessionId ?? "");
   const meta = isSafeId(sessionId) ? await engine.store.loadMeta(sessionId).catch(() => null) : null;
   if (!meta) return Response.json({ error: `Session ${sessionId} not found` }, { status: 404 });
+  // A prose lab run is a rehearsal: nobody would see its tips.
+  if (meta.lab) return Response.json({ ok: false, reason: "lab", text: "Not added: tips are off in this session." });
   const subagentId = typeof body.subagentId === "string" && isSafeId(body.subagentId) ? body.subagentId : undefined;
 
   if (pathname === "/api/tip") {

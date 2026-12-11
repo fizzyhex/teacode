@@ -1497,6 +1497,63 @@ export const DiscordStatusSchema = z.object({
 });
 export type DiscordStatus = z.infer<typeof DiscordStatusSchema>;
 
+// --- Prose lab: the Discord writing guide (discord/prose.md) tried on real turns ---
+
+/** `proseLab.get` / `proseLab.save`. */
+export const ProseLabInfoSchema = z.object({
+  /** The guide as the source file has it, or the embedded one when there is no source file. */
+  prose: z.string(),
+  /** The source file the lab saves to; null in the compiled daemon (nothing to save). */
+  path: z.string().nullable(),
+  /** The guide this daemon was built with (what real Discord sessions use until it restarts). */
+  embedded: z.string(),
+});
+export type ProseLabInfo = z.infer<typeof ProseLabInfoSchema>;
+
+/** `proseLab.run`: the hidden session the run's turn streams in (its normal session events). */
+export const ProseLabRunResultSchema = z.object({ sessionId: z.string(), turnId: z.string() });
+export type ProseLabRunResult = z.infer<typeof ProseLabRunResultSchema>;
+
+/** One tool run of a lab turn, as the answer's Details lists it. */
+export const ProseLabToolSchema = z.object({
+  title: z.string(),
+  status: z.string(),
+  command: z.string().optional(),
+  durationMs: z.number().optional(),
+});
+export type ProseLabTool = z.infer<typeof ProseLabToolSchema>;
+
+const ProseLabPreviewBaseSchema = z.object({
+  /** The answer as the adapter reads it: the turn's sections, joined. */
+  markdown: z.string(),
+  toolCalls: z.number(),
+  durationMs: z.number(),
+  /** The Details summary line (`3 tool calls in 12s`). */
+  summary: z.string(),
+  tools: z.array(ProseLabToolSchema),
+  error: z.string().optional(),
+});
+
+/**
+ * `proseLab.preview`: how the Discord adapter would post a lab turn's answer.
+ * `lines`: a short reply, one message per line, each later line after `delaysMs[i]`
+ * of typing (0 for the first); the last carries the Details button when tools ran.
+ * `v2`: Components V2 messages (`components` as Discord gets them; `files` the
+ * uploads they name, which the preview shows as placeholders).
+ */
+export const ProseLabPreviewSchema = z.discriminatedUnion("kind", [
+  ProseLabPreviewBaseSchema.extend({
+    kind: z.literal("lines"),
+    lines: z.array(z.string()),
+    delaysMs: z.array(z.number()),
+  }),
+  ProseLabPreviewBaseSchema.extend({
+    kind: z.literal("v2"),
+    messages: z.array(z.object({ components: z.array(z.unknown()), files: z.array(z.string()) })),
+  }),
+]);
+export type ProseLabPreview = z.infer<typeof ProseLabPreviewSchema>;
+
 /** `presence.get`: whether anyone is at this machine. */
 export const PresenceInfoSchema = z.object({
   unattended: z.boolean(),
@@ -2069,6 +2126,32 @@ export const RpcMethods = {
    * their default). An empty list: just the daemon's default model. Result: DiscordStatus.
    */
   "discord.guestModels.set": z.object({ models: z.array(z.string().min(1).max(200)).max(100) }),
+
+  // --- Prose lab (owner only): the Discord writing guide tried on real turns (discord/prose-lab.ts) ---
+  /** Result: ProseLabInfo. */
+  "proseLab.get": z.object({}),
+  /** Write the guide's source file, keeping its line endings; refused in the compiled daemon. Result: ProseLabInfo. */
+  "proseLab.save": z.object({ prose: z.string().max(200_000) }),
+  /**
+   * Answer `message` in a hidden Discord session written by `prose`, after `history`
+   * (earlier exchanges, as finished turns), with `model`'s agent, tools on. The turn
+   * streams as the session's events, to connections subscribed to it: a client picks
+   * `sessionId` (a new one) and subscribes first, so it sees the turn from its start
+   * and knows its events from any other session's. Result: ProseLabRunResult.
+   */
+  "proseLab.run": z.object({
+    sessionId: SafeIdSchema.optional(),
+    prose: z.string().max(200_000),
+    model: MentionSchema,
+    history: z.array(z.object({ user: z.string().max(100_000), assistant: z.string().max(100_000) })).max(100),
+    message: z.string().min(1).max(100_000),
+    /** Who speaks, as the Discord context note names them (default: the owner). */
+    author: z.object({ name: z.string().min(1).max(80) }).optional(),
+  }),
+  /** How the Discord adapter would post a finished lab turn. Result: ProseLabPreview. */
+  "proseLab.preview": z.object({ sessionId: SafeIdSchema, turnId: z.string().min(1).max(100) }),
+  /** Delete lab sessions (other sessions are left alone). Result: { discarded: number }. */
+  "proseLab.discard": z.object({ sessionIds: z.array(SafeIdSchema).max(1000) }),
 
   // --- Tips (owner only): decisions left for the user (see tips.ts) ---
   /** Open tips, and any being run or just run. Result: TipInfo[]. */

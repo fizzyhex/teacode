@@ -174,6 +174,12 @@ export const METHOD_RULES = {
   "discord.automations.remove": owner,
   "discord.automations.setEnabled": owner,
   "discord.guestModels.set": owner,
+  // The prose lab runs agents with tools on, and writes a source file: the owner's alone.
+  "proseLab.get": owner,
+  "proseLab.save": owner,
+  "proseLab.run": owner,
+  "proseLab.preview": owner,
+  "proseLab.discard": owner,
 
   // Tips run commands on this machine when accepted: the owner's alone.
   "tips.list": owner,

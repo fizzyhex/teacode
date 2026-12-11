@@ -9,6 +9,7 @@ import { Icon } from "./components/Icon.tsx";
 import { McpSheet } from "./components/McpSheet.tsx";
 import { ApprovalsSheet } from "./components/ApprovalsSheet.tsx";
 import { DiscordSheet } from "./components/DiscordSheet.tsx";
+import { ProseLab } from "./components/ProseLab.tsx";
 import { RunOnSheet } from "./components/RunOnSheet.tsx";
 import { SessionView } from "./components/SessionView.tsx";
 import { SessionsList } from "./components/SessionsList.tsx";
@@ -96,6 +97,9 @@ export function App() {
         </div>
       );
     }
+
+    // The prose lab takes the whole window (it has two panes of its own).
+    if (r.kind === "prose-lab") return <ProseLab />;
 
     // Owner: responsive split on desktop, single-pane navigation on phone
     const hasOpenSession = r.kind === "session" || Boolean(activeSession.value);

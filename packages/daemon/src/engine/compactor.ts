@@ -15,7 +15,7 @@
  *    which leaves room to undo the clear until then.
  */
 import type { CompactionInfo, ContextUsage, DaemonEvent, ModelInfo, ReasoningLevel } from "@teacode/protocol";
-import type { SessionLogEntry, SessionStore } from "../storage/session-store.ts";
+import type { SessionLogEntry, SessionMeta, SessionStore } from "../storage/session-store.ts";
 import { isNativeAgentTransport, type ModelRegistry } from "../models/registry.ts";
 import type { StreamChunk, ThinkingReplay } from "../models/types.ts";
 import { activeContext, compactionInfoOf, isClearEntry, latestBoundaryIndex } from "../context/active-context.ts";
@@ -23,7 +23,6 @@ import { autoCompactPolicy } from "../context/auto-compact.ts";
 import { activeEntries, estimateEntryTokens, planCompaction, summarizeEntries } from "../context/compaction.ts";
 import { computeContextUsage, measuredOverEstimate } from "../context/context-usage.ts";
 import { buildMessagesFromLog, buildToolDefinitions } from "../context/prompt-builder.ts";
-import type { SessionSurface } from "../context/system-prompt.ts";
 
 export interface CompactionResult {
   compactedEntries: number;
@@ -51,6 +50,8 @@ export interface CompactorDeps {
 
 type NewCompaction = Omit<Extract<SessionLogEntry, { type: "compaction" }>, "id" | "parentId" | "timestamp">;
 type CompactionEntry = Extract<SessionLogEntry, { type: "compaction" }>;
+/** What picks a session's main-chat system prompt (see systemPromptFor). */
+type SurfaceOf = Pick<SessionMeta, "surface" | "prose">;
 
 /** An auto-compaction this soon after the previous one ... */
 export const THRASH_WINDOW_MS = 60_000;
@@ -92,6 +93,15 @@ export class SessionCompactor {
 
   constructor(private readonly deps: CompactorDeps) {}
 
+  /** The session's surface and own writing guide, as a turn's StreamRequest carries them. */
+  private async surfaceOf(sessionId: string): Promise<SurfaceOf> {
+    const meta = await this.deps.store.loadMeta(sessionId);
+    return {
+      surface: meta?.surface,
+      ...(meta?.surface === "discord" && meta.prose !== undefined ? { prose: meta.prose } : {}),
+    };
+  }
+
   isRunning(sessionId: string): boolean {
     return this.running.has(sessionId);
   }
@@ -100,15 +110,15 @@ export class SessionCompactor {
   async usage(sessionId: string, model: ModelInfo | null): Promise<ContextUsage | null> {
     const meta = await this.deps.store.loadMeta(sessionId);
     if (!meta) return null;
-    return this.usageOf(sessionId, await this.deps.store.readLog(sessionId), model, meta.surface);
+    return this.usageOf(sessionId, await this.deps.store.readLog(sessionId), model, meta);
   }
 
   private usageOf(
     sessionId: string,
     entries: readonly SessionLogEntry[],
     model: ModelInfo | null,
-    /** The session's surface: its system prompt is the main chat's (see systemPromptFor). */
-    surface: SessionSurface | undefined,
+    /** The session's surface (and own writing guide): its system prompt is the main chat's (see systemPromptFor). */
+    surface: SurfaceOf | null | undefined,
   ): ContextUsage {
     const vendor = model ? isNativeAgentTransport(model.transport) : false;
     return computeContextUsage({
@@ -116,7 +126,7 @@ export class SessionCompactor {
       entries,
       model,
       vendor,
-      systemPrompt: vendor ? undefined : buildMessagesFromLog([...entries], "default", surface).systemPrompt,
+      systemPrompt: vendor ? undefined : buildMessagesFromLog([...entries], "default", surface?.surface, surface?.prose).systemPrompt,
       tools: vendor ? undefined : buildToolDefinitions(),
       openCodeReserve: this.servedOverV1(model),
       resendsThinking: this.resendsThinking(model),
@@ -169,7 +179,7 @@ export class SessionCompactor {
     escalate = false,
   ): Promise<CompactionResult> {
     const entries = await this.deps.store.readLog(sessionId);
-    const surface = (await this.deps.store.loadMeta(sessionId))?.surface;
+    const surface = await this.deps.store.loadMeta(sessionId);
     const before = this.usageOf(sessionId, entries, model, surface);
     const replay = this.resendsThinking(model);
     const policy = model ? autoCompactPolicy(model, undefined, { openCodeReserve: this.servedOverV1(model) }) : null;
@@ -248,9 +258,9 @@ export class SessionCompactor {
   }
 
   /** The system prompt and tool definitions teacode sends ahead of the messages (characters / 4), as `usageOf` counts them. */
-  private fixedTokens(model: ModelInfo | null, entries: readonly SessionLogEntry[], surface: SessionSurface | undefined): number {
+  private fixedTokens(model: ModelInfo | null, entries: readonly SessionLogEntry[], surface: SurfaceOf | null | undefined): number {
     if (model && isNativeAgentTransport(model.transport)) return 0;
-    const systemPrompt = buildMessagesFromLog([...entries], "default", surface).systemPrompt;
+    const systemPrompt = buildMessagesFromLog([...entries], "default", surface?.surface, surface?.prose).systemPrompt;
     return Math.ceil(systemPrompt.length / 4) + Math.ceil(JSON.stringify(buildToolDefinitions()).length / 4);
   }
 
@@ -299,7 +309,7 @@ export class SessionCompactor {
         reasoning: opts.reasoning ?? model.defaultReasoning,
         cwd: opts.cwd,
         // As the main chat's turns send it, so the agent's process carries on as it is.
-        surface: (await this.deps.store.loadMeta(sessionId))?.surface,
+        ...(await this.surfaceOf(sessionId)),
       },
       opts.instructions,
     );
@@ -382,7 +392,7 @@ export class SessionCompactor {
     if (conversation.length === 0 && !hasSummary) return { note: "The context is already clear." };
     const tokensBefore = subagentId
       ? undefined
-      : this.usageOf(sessionId, entries, model, (await this.deps.store.loadMeta(sessionId))?.surface).usedTokens;
+      : this.usageOf(sessionId, entries, model, await this.deps.store.loadMeta(sessionId)).usedTokens;
     const saved = await this.deps.store.appendLog(
       sessionId,
       {

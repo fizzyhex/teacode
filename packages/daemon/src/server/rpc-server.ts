@@ -69,6 +69,7 @@ import { PushService } from "../push/push-service.ts";
 import { DiscordService, type DiscordServiceOptions } from "../discord/service.ts";
 import { DISCORD_AUTHOR_PREFIX } from "../discord/access.ts";
 import { DiscordProxy } from "../discord/proxy/index.ts";
+import { ProseLab, type ProseLabOptions } from "../discord/prose-lab.ts";
 import { DiscordAutomations, type DiscordAutomationsOptions } from "../discord/automations/index.ts";
 import { mayRespond } from "../models/native/permissions.ts";
 import { machineAttendance, systemIdleProbe, type ClientPresence, type IdleProbe } from "../push/attendance.ts";
@@ -184,6 +185,8 @@ export interface RpcServerOptions {
   discord?: Omit<DiscordServiceOptions, "home" | "deviceId" | "log">;
   /** Discord automations overrides (tests: a fake clock, shorter timeouts). */
   discordAutomations?: Pick<DiscordAutomationsOptions, "now" | "timeoutMs" | "cronTimer">;
+  /** Prose lab overrides (tests: a temp source file, no settle wait). */
+  proseLab?: Pick<ProseLabOptions, "sourcePath" | "settleMs">;
 }
 
 /** WebSocket close codes the access layer uses. */
@@ -263,6 +266,7 @@ export class DaemonRpcServer implements UiCommandRouter {
   readonly discord: DiscordService;
   /** Agents' Discord access (`tc discord`, `/api/discord/*`): turn caps, permission mirroring, per-turn cards. */
   readonly discordProxy: DiscordProxy;
+  readonly proseLab: ProseLab;
   private detachDiscordProxy: (() => void) | null = null;
   /** Discord automations: scripts on gateway events or cron, under the grant their card approved. */
   readonly discordAutomations: DiscordAutomations;
@@ -346,6 +350,7 @@ export class DaemonRpcServer implements UiCommandRouter {
       log: (msg) => console.warn(msg),
     });
     this.discord.setAutomations(this.discordAutomations);
+    this.proseLab = new ProseLab({ engine, denyRoots: [home], ...opts.proseLab });
     this.access = new AccessStore(home, now);
     this.pairing = new PairingManager(now);
     this.handoff = new HandoffManager(now);
@@ -496,6 +501,7 @@ export class DaemonRpcServer implements UiCommandRouter {
       settingsChanged: () => this.broadcastEvent({ type: "settings.updated", settings: settingsInfo(readSettings(this.home)) }),
     });
     this.detachDiscordProxy = this.discordProxy.attach();
+    void this.proseLab.start().catch((err: unknown) => console.warn(`prose lab: cleanup failed: ${String(err)}`));
     // Undo Tailscale settings a previous daemon left behind (only ever our own).
     void this.remote.cleanupStale().catch(() => {});
     // "Available to my devices": served on the tailnet from the start.
@@ -795,6 +801,10 @@ export class DaemonRpcServer implements UiCommandRouter {
 
     const eventSessionId =
       "sessionId" in event ? event.sessionId : "session" in event ? (event.session?.id ?? null) : null;
+    // A prose lab run: only the lab page that follows it (session.subscribe), never a list.
+    if (eventSessionId !== null && this.engine.isLabSession(eventSessionId)) {
+      return p.kind === "owner" && ws.data.subscribedSessions.has(eventSessionId);
+    }
 
     if (p.kind === "guest") {
       // Only their session; nothing global (providers, models) and no terminals.
@@ -1969,6 +1979,16 @@ export class DaemonRpcServer implements UiCommandRouter {
         this.broadcastEvent({ type: "settings.updated", settings: settingsInfo(readSettings(this.home)) });
         return status;
       }
+      case "proseLab.get":
+        return this.proseLab.get();
+      case "proseLab.save":
+        return this.proseLab.save(params.prose as string);
+      case "proseLab.run":
+        return this.proseLab.run(params as unknown as Parameters<ProseLab["run"]>[0]);
+      case "proseLab.preview":
+        return this.proseLab.preview(params.sessionId as string, params.turnId as string);
+      case "proseLab.discard":
+        return this.proseLab.discard(params.sessionIds as string[]);
       case "discord.automations.list":
         return { enabled: this.discordAutomations.enabled, automations: this.discordAutomations.list().map((a) => this.discordAutomations.info(a)) };
       case "discord.automations.pause":

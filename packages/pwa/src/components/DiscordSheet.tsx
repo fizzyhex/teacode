@@ -17,6 +17,7 @@ import {
   guestModelKey,
   setGuestModels,
 } from "../state/discord.ts";
+import { openProseLab } from "../state/prose-lab.ts";
 import { daemonSettings, showToast } from "../state/store.ts";
 import { Icon } from "./Icon.tsx";
 import { useConfirmTap } from "./useConfirmTap.ts";
@@ -226,6 +227,31 @@ function TurnedOff() {
   );
 }
 
+/** The prose lab: the writing guide tried on real turns, in a page of its own. */
+function ProseLabEntry() {
+  return (
+    <section class="mesh-section">
+      <h3 class="mesh-section-label">Writing</h3>
+      <div class="mesh-card">
+        <div class="mesh-row">
+          <div class="mesh-avatar">
+            <Icon name="pencil-simple" class="icon-sm" />
+          </div>
+          <div class="mesh-row-copy">
+            <div class="mesh-row-title">Prose lab</div>
+            <div class="mesh-row-sub">Edit how teapilot writes on Discord, and try it on real turns</div>
+          </div>
+          <div class="mesh-inline-actions">
+            <button type="button" class="mesh-btn mesh-btn-primary" onClick={openProseLab}>
+              Open
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
 /** `/discord`: connect the bot (a token from Discord's developer portal), add it to servers, or disconnect it. Owner only. */
 export function DiscordSheet() {
   const open = discordSheetOpen.value;
@@ -255,6 +281,7 @@ export function DiscordSheet() {
           ) : (
             <SetUp />
           )}
+          <ProseLabEntry />
         </div>
       </div>
     </div>

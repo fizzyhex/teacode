@@ -57,6 +57,8 @@ export function buildMessagesFromLog(
   role: AgentRole = "default",
   /** The session's surface, for a main chat (see systemPromptFor). */
   surface?: SessionSurface,
+  /** The session's own Discord writing guide (the prose lab's), if any. */
+  prose?: string,
 ): {
   systemPrompt: string;
   messages: CanonicalMessage[];
@@ -163,7 +165,7 @@ export function buildMessagesFromLog(
   }
 
   return {
-    systemPrompt: systemPromptFor(role, surface),
+    systemPrompt: systemPromptFor(role, surface, prose),
     messages,
   };
 }

@@ -348,6 +348,10 @@ export class SessionEngine {
   private readonly prompters = new Map<string, Author>();
   /** Extra context for a message (the Discord adapter: where it came from, and its tip). */
   private contextNoteProvider: ContextNoteProvider | null = null;
+  /** The note for a prose lab run's messages, in place of contextNoteProvider's (discord/prose-lab.ts). */
+  private labContextNoteProvider: ContextNoteProvider | null = null;
+  /** Prose lab sessions: hidden from every list, mirror and notification (see isLabSession). */
+  private readonly labSessions = new Set<string>();
   private deviceDirectory: DeviceDirectory | null = null;
   /** A `tc switch` waiting for the current turn to end, by session. */
   private readonly pendingHandovers = new Map<
@@ -592,6 +596,24 @@ export class SessionEngine {
    */
   setContextNoteProvider(provider: ContextNoteProvider | null): void {
     this.contextNoteProvider = provider;
+  }
+
+  /** The context note for prose lab sessions' messages (no Discord channel stands behind them). */
+  setLabContextNoteProvider(provider: ContextNoteProvider | null): void {
+    this.labContextNoteProvider = provider;
+  }
+
+  /** Mark `sessionId` as a prose lab run (its meta says `lab: true`); deleting it forgets it. */
+  markLabSession(sessionId: string): void {
+    this.labSessions.add(sessionId);
+  }
+
+  /**
+   * A prose lab run: only the lab page sees it. Clients that list sessions,
+   * mirror them to Discord or notify about them leave its events alone.
+   */
+  isLabSession(sessionId: string): boolean {
+    return this.labSessions.has(sessionId);
   }
 
   /** Where agents call back (`/api/*`) and the bearer token they must send. */
@@ -1306,8 +1328,23 @@ export class SessionEngine {
   // Session Lifecycle
   // -------------------------------------------------------------------------
 
-  async createSession(opts: { cwd?: string; title?: string } = {}): Promise<SessionSummary> {
+  async createSession(
+    opts: {
+      cwd?: string;
+      title?: string;
+      /** The new session's id (the prose lab's client picks its runs'); must be free. */
+      id?: string;
+      /** A prose lab run (discord/prose-lab.ts): a hidden Discord session written by `prose`. */
+      lab?: { prose: string };
+    } = {},
+  ): Promise<SessionSummary> {
     const meta = await this.store.createSession(opts);
+    if (opts.lab) {
+      // Marked before anything is announced, so no client ever lists it.
+      this.labSessions.add(meta.id);
+      Object.assign(meta, { lab: true, surface: "discord", prose: opts.lab.prose } satisfies Partial<typeof meta>);
+      await this.store.saveMeta(meta);
+    }
     this.watcher.watchSession(meta.id);
     const summary = this.enrichSummary(this.store.toSummary(meta, 0, 0));
     this.emit({ type: "session.updated", session: summary });
@@ -1497,6 +1534,7 @@ export class SessionEngine {
     this.asks.drop(id);
     this.prompters.delete(id);
     this.emit({ type: "session.deleted", sessionId: id });
+    this.labSessions.delete(id);
   }
 
   async resumeSession(id: string): Promise<SessionDetail | null> {
@@ -2910,8 +2948,9 @@ export class SessionEngine {
     }
 
     // Where the message came from, for a client that says (Discord), and its tip once per window.
-    if (this.contextNoteProvider) {
-      const extra = await this.contextNoteProvider({ sessionId, author: msg.author }).catch(() => null);
+    const noteProvider = meta.lab ? this.labContextNoteProvider : this.contextNoteProvider;
+    if (noteProvider) {
+      const extra = await noteProvider({ sessionId, author: msg.author }).catch(() => null);
       if (extra?.note) agentText = agentText ? `${agentText}\n\n${formatNote(extra.note)}` : formatNote(extra.note);
       if (extra?.tip && !tipSentInWindow(meta, "discordTipSent", tipWindow)) {
         markTipSent(meta, "discordTipSent", tipWindow);
@@ -3404,7 +3443,9 @@ export class SessionEngine {
         const freshMeta = (await this.store.loadMeta(sessionId)) ?? meta;
         // Only the main chat writes for the session's surface (Discord): a subagent answers its parent.
         const surface = !opts.subagentId && effectiveRole === "default" ? freshMeta.surface : undefined;
-        const { systemPrompt, messages } = buildMessagesFromLog(logEntries, effectiveRole, surface);
+        // A prose lab session writes by its own copy of the Discord writing guide.
+        const prose = surface === "discord" ? freshMeta.prose : undefined;
+        const { systemPrompt, messages } = buildMessagesFromLog(logEntries, effectiveRole, surface, prose);
 
         const tools =
           effectiveRole === "licensing" ? buildLicensingToolDefinitions() : buildToolDefinitions();
@@ -3458,6 +3499,7 @@ export class SessionEngine {
           reasoning: resolved.reasoning,
           cwd: freshMeta.cwd,
           surface,
+          ...(prose !== undefined ? { prose } : {}),
           signal: abortController.signal,
         });
         // An interrupt (send now) lets a vendor agent wind down, so it is idle

@@ -297,6 +297,16 @@ export interface SessionMeta {
    * them as chat messages). Picks the main chat's system prompt; forks inherit it.
    */
   surface?: SessionSurface;
+  /**
+   * With `surface` "discord": the writing guide this session's system prompt
+   * uses in place of the embedded one (prose lab sessions; see discord/prose-lab.ts).
+   */
+  prose?: string;
+  /**
+   * A prose lab run: a throwaway session no list, mirror or notification shows
+   * (see discord/prose-lab.ts). Deleted with the lab's conversation, or a day on.
+   */
+  lab?: true;
   /** Non-null if a turn was in flight when the daemon last persisted state */
   inFlightTurnId?: string | null;
 }
@@ -857,7 +867,8 @@ export class SessionStore {
       // Other things live beside sessions (the UI's open-docs.json, skills-config.json…).
       if (!isSafeId(dir)) continue;
       const meta = await this.loadMeta(dir);
-      if (!meta) continue;
+      // Prose lab runs belong to the lab page alone.
+      if (!meta || meta.lab) continue;
       if (q && !meta.title.toLowerCase().includes(q) && !meta.id.toLowerCase().includes(q) && !(meta.cwd?.toLowerCase().includes(q))) {
         continue;
       }

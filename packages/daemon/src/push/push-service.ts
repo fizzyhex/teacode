@@ -625,7 +625,11 @@ export class PushService {
     this.sessionTitle =
       describe.sessionTitle ?? (async (sessionId) => (await engine.store.loadMeta(sessionId).catch(() => null))?.title);
     if (describe.agentInfo) this.agentInfo = describe.agentInfo;
-    const offEvents = engine.onEvent((event: DaemonEvent) => this.observe(event));
+    // Prose lab runs notify nobody.
+    const offEvents = engine.onEvent((event: DaemonEvent) => {
+      if ("sessionId" in event && engine.isLabSession(event.sessionId)) return;
+      this.observe(event);
+    });
     this.retryTimer = setInterval(() => void this.retryPending(), RETRY_INTERVAL_MS);
     (this.retryTimer as { unref?: () => void }).unref?.();
     return () => {

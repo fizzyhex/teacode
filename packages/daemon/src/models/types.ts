@@ -163,6 +163,11 @@ export interface StreamRequest {
    * systemPromptFor): vendor agents add the matching instructions to theirs.
    */
   surface?: SessionSurface;
+  /**
+   * With `surface` "discord": the session's own writing guide (the prose
+   * lab's), in place of the embedded one. Fixed for a session's lifetime.
+   */
+  prose?: string;
   signal?: AbortSignal;
 }
 

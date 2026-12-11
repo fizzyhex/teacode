@@ -8,6 +8,8 @@ import type { ModelInfo, ReasoningLevel, UsageLimit } from "@teacode/protocol";
 import {
   AGY_DISCORD_SYSTEM_PROMPT,
   AGY_STATIC_SYSTEM_PROMPT,
+  DISCORD_IDENTITY,
+  discordSurfacePrompt,
   LICENSING_SYSTEM_PROMPT,
   RESEARCHER_SYSTEM_PROMPT,
 } from "../context/system-prompt.ts";
@@ -670,7 +672,15 @@ export class AgyAcpProviderAdapter implements ModelProviderAdapter {
     const isLicensing = req.role === "licensing";
     // AGY's system prompt is its agent's file: a Discord session talks to the
     // `teacode-discord` agent, in its own ACP session (seeded with the transcript).
-    const isDiscord = !isResearcher && !isLicensing && req.surface === "discord" && Boolean(this.discordClient);
+    // A session with its own writing guide (the prose lab's) can't have an agent
+    // file per guide: it talks to the `teacode` agent and gets the guide in its
+    // first prompt instead (labContext below).
+    const mainChat = !isResearcher && !isLicensing && req.surface === "discord";
+    const isDiscord = mainChat && req.prose === undefined && Boolean(this.discordClient);
+    const labContext =
+      mainChat && req.prose !== undefined
+        ? `<teacode_context>\n${DISCORD_IDENTITY}\n\n${discordSurfacePrompt(req.prose)}\n</teacode_context>`
+        : null;
     const activeClient =
       isLicensing && this.licensingClient
         ? this.licensingClient
@@ -755,6 +765,7 @@ export class AgyAcpProviderAdapter implements ModelProviderAdapter {
       const lastUser = [...req.messages].reverse().find((m) => m.role === "user");
       promptText = lastUser && lastUser.role === "user" ? lastUser.content : "";
     }
+    if (isFreshAcpSession && labContext) promptText = `${labContext}\n\n${promptText}`;
 
     const queue: StreamChunk[] = [];
     let notify: (() => void) | null = null;

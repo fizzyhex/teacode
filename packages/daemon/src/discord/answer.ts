@@ -236,6 +236,27 @@ function fitsFooter(components: APIMessageTopLevelComponent[], footer: APIMessag
   return cost <= LIMITS.components && chars <= LIMITS.text;
 }
 
+/**
+ * A turn that used tools ends with its Details button (how long it took and
+ * what ran are in there); one that didn't ends with the answer. Puts it on
+ * the last message when it fits there; `separate`: it goes in one of its own.
+ */
+export function placeDetailsFooter(
+  messages: { components: APIMessageTopLevelComponent[] }[],
+  turn: TurnSummary,
+  emoji?: (key: string) => string | undefined,
+): { footer: APIMessageTopLevelComponent | null; separate: boolean } {
+  const detailsId = turn.toolCalls > 0 ? detailsCustomId(turn.sessionId, turn.turnId) : undefined;
+  if (!detailsId) return { footer: null, separate: false };
+  const footer: APIMessageTopLevelComponent = { type: ComponentType.ActionRow, components: [detailsButton(detailsId, emoji)] };
+  const last = messages[messages.length - 1];
+  if (last && fitsFooter(last.components, footer)) {
+    last.components = [...last.components, footer];
+    return { footer, separate: false };
+  }
+  return { footer, separate: true };
+}
+
 /** Post a turn's answer. Returns the ids of the messages sent, in order. */
 export async function postAnswer(opts: {
   rest: DiscordRest;
@@ -262,15 +283,7 @@ export async function postAnswer(opts: {
     if (fitsFooter(opening.components, lead)) opening.components = [lead, ...opening.components];
   }
 
-  // A turn that used tools ends with its Details button (how long it took and what ran are in there);
-  // one that didn't ends with the answer.
-  const detailsId = turn.toolCalls > 0 ? detailsCustomId(turn.sessionId, turn.turnId) : undefined;
-  const footer: APIMessageTopLevelComponent | null = detailsId
-    ? { type: ComponentType.ActionRow, components: [detailsButton(detailsId, opts.emoji)] }
-    : null;
-  let separateFooter = false;
-  if (footer && last && fitsFooter(last.components, footer)) last.components = [...last.components, footer];
-  else if (footer) separateFooter = true;
+  const { footer, separate: separateFooter } = placeDetailsFooter(prepared, turn, opts.emoji);
 
   const ids: string[] = [];
   for (const m of prepared) {
@@ -303,13 +316,18 @@ export async function postAnswer(opts: {
 
 /** A failed turn that said nothing: a short silent note. */
 export async function postErrorNote(rest: DiscordRest, target: AnswerTarget, error: string, warning = "⚠️"): Promise<string> {
-  const short = error.replace(/\s+/g, " ").trim();
-  const text = short.length > MAX_ERROR_CHARS ? `${short.slice(0, MAX_ERROR_CHARS - 1)}…` : short;
   const sent = await rest.send(target.channelId, {
     flags: IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS,
-    components: [renderNote(`${warning} ${text || "The turn failed."}`)],
+    components: [errorNote(error, warning)],
     allowed_mentions: { parse: [] },
     ...(target.replyTo ? { message_reference: { message_id: target.replyTo, fail_if_not_exists: false } } : {}),
   });
   return sent.id;
+}
+
+/** The note a failed turn that said nothing posts. */
+export function errorNote(error: string, warning = "⚠️"): APIMessageTopLevelComponent {
+  const short = error.replace(/\s+/g, " ").trim();
+  const text = short.length > MAX_ERROR_CHARS ? `${short.slice(0, MAX_ERROR_CHARS - 1)}…` : short;
+  return renderNote(`${warning} ${text || "The turn failed."}`);
 }

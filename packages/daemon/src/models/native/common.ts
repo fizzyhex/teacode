@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { selfCommand } from "../../runtime.ts";
 import { computeCompactDiff } from "../../tools/file-tools.ts";
 import type { CanonicalMessage, StreamChunk, StreamRequest } from "../types.ts";
-import { DISCORD_IDENTITY, DISCORD_SURFACE_PROMPT, LICENSING_SYSTEM_PROMPT, type SessionSurface } from "../../context/system-prompt.ts";
+import { DISCORD_IDENTITY, DISCORD_SURFACE_PROMPT, discordSurfacePrompt, LICENSING_SYSTEM_PROMPT, type SessionSurface } from "../../context/system-prompt.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 export const MCP_BASH_SERVER_PATH = resolve(__dirname, "../../tools/mcp-bash-server.ts");
@@ -31,11 +31,16 @@ When you create something visual (an SVG, chart or screenshot), embed it in your
  * TeaCode's, with how to write for the session's surface (Discord) when the
  * main chat's replies are read there. Static per surface, so cacheable.
  */
-export function nativeAgentInstructions(req: Pick<StreamRequest, "role" | "surface">): string {
+export function nativeAgentInstructions(req: Pick<StreamRequest, "role" | "surface" | "prose">): string {
   if (req.role === "licensing") return LICENSING_SYSTEM_PROMPT;
   return req.surface === "discord"
-    ? `${DISCORD_IDENTITY}\n\n${NATIVE_AGENT_INSTRUCTIONS}\n\n${DISCORD_SURFACE_PROMPT}`
+    ? `${DISCORD_IDENTITY}\n\n${NATIVE_AGENT_INSTRUCTIONS}\n\n${surfacePromptFor(req)}`
     : NATIVE_AGENT_INSTRUCTIONS;
+}
+
+/** The Discord surface prompt for `req`: its own writing guide (the prose lab's), else the embedded one. */
+export function surfacePromptFor(req: Pick<StreamRequest, "prose">): string {
+  return req.prose === undefined ? DISCORD_SURFACE_PROMPT : discordSurfacePrompt(req.prose);
 }
 
 /** A session surface as a vendor binding keeps it: "" for TeaCode alone. */
@@ -48,12 +53,12 @@ export function surfaceKey(surface: SessionSurface | undefined): string {
  * instructions written for another surface, and can't change them: a note
  * for the next prompt saying how to write now. Null when nothing changed.
  */
-export function surfaceChangeNote(req: Pick<StreamRequest, "role" | "surface">, instructedFor: string | undefined): string | null {
+export function surfaceChangeNote(req: Pick<StreamRequest, "role" | "surface" | "prose">, instructedFor: string | undefined): string | null {
   if (req.role === "licensing") return null;
   if ((instructedFor ?? "") === surfaceKey(req.surface)) return null;
   const body =
     req.surface === "discord"
-      ? `From now on this session's replies are posted to Discord. ${DISCORD_IDENTITY}\n\n${DISCORD_SURFACE_PROMPT}`
+      ? `From now on this session's replies are posted to Discord. ${DISCORD_IDENTITY}\n\n${surfacePromptFor(req)}`
       : "This session's replies are no longer posted to Discord: write for TeaCode, which renders your replies as Markdown, and set the Discord writing guide aside.";
   return `<teacode_context>\n${body}\n</teacode_context>`;
 }

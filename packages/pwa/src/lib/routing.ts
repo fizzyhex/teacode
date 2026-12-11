@@ -2,11 +2,16 @@ export type HashRoute =
   | { kind: "home" }
   | { kind: "pair"; code: string }
   | { kind: "invite"; token: string }
-  | { kind: "session"; sessionId: string };
+  | { kind: "session"; sessionId: string }
+  /** The prose lab (owner only): the Discord writing guide tried on real turns. */
+  | { kind: "prose-lab" };
+
+export const PROSE_LAB_HASH = "#prose-lab";
 
 export function parseHashRoute(hash: string): HashRoute {
   const clean = hash.startsWith("#") ? hash.slice(1) : hash;
   if (!clean) return { kind: "home" };
+  if (clean === "prose-lab" || clean === "/prose-lab") return { kind: "prose-lab" };
 
   if (clean.startsWith("pair=")) {
     const code = decodeURIComponent(clean.slice("pair=".length)).trim();

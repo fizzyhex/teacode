@@ -90,6 +90,7 @@ import { applyContextEvent, compactionInProgress, contextUsage, loadContextUsage
 import { applyComposerEvent, loadAgentCommands } from "./composer.ts";
 import { applyApprovalsEvent, approvalsSheetOpen } from "./approvals.ts";
 import { applyTipsEvent, loadTips } from "./tips.ts";
+import { applyProseLabEvent } from "./prose-lab.ts";
 
 // ---------------------------------------------------------------------------
 // Core signals
@@ -521,6 +522,8 @@ function onSessionDeleted(id: string): void {
 }
 
 function handleDaemonEvent(event: DaemonEvent): void {
+  // Prose lab runs are hidden sessions: their events are the lab page's alone.
+  if (applyProseLabEvent(event)) return;
   if (event.type === "session.updated" && pendingDeletes.has(event.session.id)) return;
   if (event.type === "session.deleted") {
     onSessionDeleted(event.sessionId);

@@ -88,23 +88,37 @@ Images the user attaches are included in their message itself: look at them ther
 /** Where a session's replies are read, when not the teacode app: Discord posts them as chat messages. */
 export type SessionSurface = "discord";
 
+/** The writing guide as embedded at build time (discord/prose.md). */
+export const EMBEDDED_DISCORD_PROSE: string = discordProse;
+
 /**
- * How to write for Discord: the user's writing guide (discord/prose.md,
- * embedded at build time) and how teacode posts a short reply. Static, so a
- * Discord session's system prompt stays byte-identical from turn to turn.
+ * How to write for Discord: the user's writing guide `prose` and how teacode
+ * posts a short reply. A session with no prose of its own (all but the prose
+ * lab's) gets DISCORD_SURFACE_PROMPT, so its system prompt stays
+ * byte-identical from turn to turn.
  */
-export const DISCORD_SURFACE_PROMPT = `## Discord
+export function discordSurfacePrompt(prose: string): string {
+  return `## Discord
 
 Your replies in this session are posted to Discord, as chat messages. Write them by this guide:
 
-${discordProse.trim()}
+${prose.trim()}
 
 In short replies, each line you write is sent as its own Discord message, so break lines where a person would hit send.`;
+}
+
+/** The Discord surface prompt with the embedded writing guide. */
+export const DISCORD_SURFACE_PROMPT = discordSurfacePrompt(EMBEDDED_DISCORD_PROSE);
+
+/** The built-in loop's main-chat system prompt for a Discord session written by `prose`. */
+export function discordSystemPrompt(prose: string): string {
+  return `${asTeapilot(STATIC_SYSTEM_PROMPT)}
+${discordSurfacePrompt(prose)}
+`;
+}
 
 /** The built-in loop's main-chat system prompt for a Discord session. */
-export const DISCORD_STATIC_SYSTEM_PROMPT = `${asTeapilot(STATIC_SYSTEM_PROMPT)}
-${DISCORD_SURFACE_PROMPT}
-`;
+export const DISCORD_STATIC_SYSTEM_PROMPT = discordSystemPrompt(EMBEDDED_DISCORD_PROSE);
 
 /** AGY's main-chat system prompt for a Discord session (its `teacode-discord` agent). */
 export const AGY_DISCORD_SYSTEM_PROMPT = `${asTeapilot(AGY_STATIC_SYSTEM_PROMPT)}
@@ -116,10 +130,16 @@ ${DISCORD_SURFACE_PROMPT}
  * writes for the session's surface: a subagent answers its parent, and
  * researcher and licensing agents keep their own prompts.
  */
-export function systemPromptFor(role: AgentRole, surface?: SessionSurface): string {
+export function systemPromptFor(
+  role: AgentRole,
+  surface?: SessionSurface,
+  /** The session's own writing guide (the prose lab's), in place of the embedded one. */
+  prose?: string,
+): string {
   if (role === "researcher") return RESEARCHER_SYSTEM_PROMPT;
   if (role === "licensing") return LICENSING_SYSTEM_PROMPT;
-  return surface === "discord" ? DISCORD_STATIC_SYSTEM_PROMPT : STATIC_SYSTEM_PROMPT;
+  if (surface !== "discord") return STATIC_SYSTEM_PROMPT;
+  return prose === undefined ? DISCORD_STATIC_SYSTEM_PROMPT : discordSystemPrompt(prose);
 }
 
 /**

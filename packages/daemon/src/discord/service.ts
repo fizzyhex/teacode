@@ -730,6 +730,8 @@ export class DiscordService {
   private onEngineEvent(e: DaemonEvent): void {
     const r = this.running;
     if (!r) return;
+    // Prose lab runs only look like Discord sessions: nothing of theirs goes to Discord.
+    if ("sessionId" in e && this.engine?.isLabSession(e.sessionId)) return;
     r.status.onEvent(e);
     const mirrored = r.mirror.onEvent(e);
     if (mirrored) void this.track(mirrored);
