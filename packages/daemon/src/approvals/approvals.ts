@@ -11,6 +11,7 @@ import type {
   ToolReview,
 } from "@teacode/protocol";
 import type { ApprovalPolicy, PermissionAsk, PermissionBroker, PolicyOutcome, VendorApprovalPlan } from "../models/native/permissions.ts";
+import { modeGated } from "../models/native/permissions.ts";
 import { isNativeAgentTransport, type ModelRegistry } from "../models/registry.ts";
 import type { SessionLogEntry, SessionStore } from "../storage/session-store.ts";
 import { localPort, ProtectedProcesses } from "../tools/protected-processes.ts";
@@ -190,6 +191,8 @@ export class Approvals implements ApprovalPolicy {
   /** Requests waiting on a card that the new mode no longer gates are let through. */
   private async releaseWaiting(sessionId?: string): Promise<void> {
     for (const req of this.broker.pending(sessionId)) {
+      // Cards that always ask (the Discord proxy's consent, or any card with a named respondent) aren't approval-mode gated.
+      if (!modeGated(req)) continue;
       const mode = await this.modeFor(req.sessionId, req.providerId);
       if (mode === "unrestricted") this.broker.allowPending(req.requestId);
     }

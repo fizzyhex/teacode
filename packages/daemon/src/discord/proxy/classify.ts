@@ -17,7 +17,7 @@ export interface Classified {
   channelId?: string;
   guildId?: string;
   perms: PermissionName[];
-  /** An unknown change: the prompter must be an administrator of the guild (no guild: the teacode owner). */
+  /** An unknown call (read or change): the prompter must be an administrator of the guild (no guild: the teacode owner). */
   requireAdmin: boolean;
   ownerOnly: boolean;
   /** The response carries what other people wrote (messages, names, bios). */
@@ -32,18 +32,41 @@ export function parseMethod(raw: string): Method {
   return m;
 }
 
-/** `/guilds/1/roles` from `guilds/1/roles`, `/api/v10/guilds/1/roles` or a full discord.com URL. Refuses anything odd. */
+/**
+ * `/guilds/1/roles` from `guilds/1/roles`, `/api/v10/guilds/1/roles` or a full
+ * discord.com URL. Refuses anything odd. The result is both what is matched
+ * against the table and exactly what is sent to Discord, so no encoding may
+ * make the two disagree: `%` is refused everywhere except in the emoji segment
+ * of a reaction route, where a URL-encoded emoji is legitimate.
+ */
 export function normalizeRoute(raw: string): string {
   let route = raw.trim();
   const url = /^https?:\/\/[^/]+(\/.*)$/i.exec(route);
   if (url) route = url[1]!;
   if (!route.startsWith("/")) route = `/${route}`;
-  route = route.replace(/^\/api(\/v\d+)?(?=\/)/, "");
+  route = route.replace(/^\/api(\/v\d+)?(?=\/)/i, "");
   if (/[?#]/.test(route)) throw new Error("Put query parameters in --query k=v, not in the route.");
   if (!/^(\/[A-Za-z0-9@_.%:~-]+)+\/?$/.test(route)) throw new Error(`Not a Discord API route: ${raw}`);
+  route = route.replace(/\/$/, "");
   const segments = route.split("/").slice(1);
-  if (segments.some((s) => s === "." || s === ".." || /%2e|%2f|%5c/i.test(s))) throw new Error(`Not a Discord API route: ${raw}`);
-  return route.replace(/\/$/, "");
+  segments.forEach((s, i) => {
+    if (s === "." || s === "..") throw new Error(`Not a Discord API route: ${raw}`);
+    if (!s.includes("%")) return;
+    if (!isReactionEmojiSegment(segments, i) || /%2e|%2f|%5c|%25/i.test(s) || !/^(?:[^%]|%[0-9A-Fa-f]{2})+$/.test(s)) {
+      throw new Error(`Not a Discord API route: ${raw} (percent-encoding is only accepted in a reaction's emoji)`);
+    }
+  });
+  return route;
+}
+
+/** `/channels/:c/messages/:m/reactions/<emoji>[/...]`: segment 5 is the emoji. */
+function isReactionEmojiSegment(segments: string[], i: number): boolean {
+  return (
+    i === 5 &&
+    segments[0]?.toLowerCase() === "channels" &&
+    segments[2]?.toLowerCase() === "messages" &&
+    segments[4]?.toLowerCase() === "reactions"
+  );
 }
 
 interface Compiled {
@@ -66,7 +89,8 @@ const COMPILED: Compiled[] = ROUTES.map((rule) => {
       return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     })
     .join("/");
-  return { rule, regex: new RegExp(`^/${src}$`), keys, literals: segments.filter((s) => !s.startsWith(":")).length };
+  // Case-insensitive, on the very string that is sent: `/CHANNELS/1/Messages` is still a message route.
+  return { rule, regex: new RegExp(`^/${src}$`, "i"), keys, literals: segments.filter((s) => !s.startsWith(":")).length };
 });
 
 export function matchRoute(method: Method, path: string): { rule: RouteRule; params: Record<string, string> } | null {
@@ -85,7 +109,8 @@ const SNOWFLAKE = /^\d{5,25}$/;
 
 /** The channel or guild a route is about, by its leading segments (for unknown routes). */
 function targetOf(path: string): { channelId?: string; guildId?: string } {
-  const [, top, id] = path.split("/");
+  const [, rawTop, id] = path.split("/");
+  const top = rawTop?.toLowerCase();
   if (!id || !SNOWFLAKE.test(id)) return {};
   if (top === "channels") return { channelId: id };
   if (top === "guilds") return { guildId: id };
@@ -114,7 +139,8 @@ export function classify(
       params: {},
       ...target,
       perms: [],
-      requireAdmin: !reads,
+      // An unknown read is as unknown as an unknown change: it could expose anything.
+      requireAdmin: true,
       ownerOnly: false,
       untrusted: reads,
     };
@@ -145,7 +171,7 @@ export function classify(
     perms,
     requireAdmin: false,
     ownerOnly: rule.ownerOnly === true,
-    untrusted: rule.kind === "read" && rule.scope !== "self",
+    untrusted: rule.untrusted ?? (rule.kind === "read" && rule.scope !== "self"),
   };
 }
 

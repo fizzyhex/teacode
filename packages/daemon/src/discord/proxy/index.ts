@@ -26,6 +26,7 @@
 
 import type { RawFile } from "@discordjs/rest";
 import {
+  ChannelType,
   ComponentType,
   PermissionFlagsBits,
   type APIChannel,
@@ -47,7 +48,16 @@ import { textDisplay } from "../render/components.ts";
 import { IS_COMPONENTS_V2, SUPPRESS_NOTIFICATIONS } from "../render/markdown-v2.ts";
 import type { UploadFile } from "../rest.ts";
 import type { DiscordProxyContext } from "../service.ts";
-import { CapRegistry, type Cap, type Prompter } from "./caps.ts";
+import { CapRegistry, cardSignal, type Cap, type Prompter } from "./caps.ts";
+import {
+  bodyPermissions,
+  grantedBits,
+  hierarchyTargets,
+  referencedChannel,
+  withoutWebhookTokens,
+  withUserMentionsOnly,
+  type HierarchyTargets,
+} from "./checks.ts";
 import { CATEGORY_LABELS, classify, parseMethod, type Classified } from "./classify.ts";
 import {
   describeChannel,
@@ -61,15 +71,19 @@ import {
 import { ensureGrant } from "./grants.ts";
 import {
   has,
+  highestPosition,
   humanPermission,
   isDm,
   isThread,
   missing,
   notablePermissions,
+  permissionNames,
   PermissionResolver,
+  type ChannelInfo,
   type PermissionName,
+  type Standing,
 } from "./permissions.ts";
-import type { DescribeContext } from "./routes.ts";
+import type { DescribeContext, Method } from "./routes.ts";
 
 export { CapRegistry } from "./caps.ts";
 
@@ -94,6 +108,20 @@ export interface DiscordProxyOptions {
 
 type Json = Record<string, unknown>;
 
+const asJson = (v: unknown): Json => (v && typeof v === "object" && !Array.isArray(v) ? (v as Json) : {});
+
+interface ProxyRequest {
+  method: string;
+  route: string;
+  query?: URLSearchParams;
+  body?: unknown;
+  files?: UploadFile[];
+  reason?: string;
+}
+
+/** A refusal, or what to adjust on the way out. */
+type Verdict = { refused: string } | { defuseMentions: boolean };
+
 /** What a proxy call came to. */
 type CallResult =
   | { kind: "ok"; status: number; data: unknown; classified: Classified }
@@ -115,6 +143,8 @@ export class DiscordProxy {
   readonly caps = new CapRegistry();
   /** The latest author who wrote into each session (the next turn acts for them). */
   private readonly lastAuthor = new Map<string, Author>();
+  /** Each session's running main turn, so a cap minted after an await isn't minted for a finished turn. */
+  private readonly runningTurn = new Map<string, string>();
   private resolver: { rest: unknown; resolver: PermissionResolver } | null = null;
   private readonly log: (msg: string) => void;
 
@@ -148,7 +178,7 @@ export class DiscordProxy {
         this.lastAuthor.set(e.sessionId, e.message.author);
         // A steer: the running turn now acts for whoever steered it.
         if (e.message.steered && this.caps.current(e.sessionId)) {
-          const prompter = this.prompterOf(e.message.author);
+          const prompter = this.prompterOf(e.message.author, e.sessionId);
           if (prompter) this.caps.setPrompter(e.sessionId, prompter);
           else this.caps.revokeSession(e.sessionId);
         }
@@ -158,35 +188,67 @@ export class DiscordProxy {
         // Subagents use their parent turn's cap.
         if (e.subagentId) return;
         this.caps.revokeSession(e.sessionId);
-        if (!this.opts.context()) return;
-        const author = this.lastAuthor.get(e.sessionId) ?? ({ id: "owner", kind: "owner", name: "Owner" } as Author);
-        const prompter = this.prompterOf(author);
-        if (prompter) this.caps.mint(e.sessionId, e.turnId, prompter);
+        this.runningTurn.set(e.sessionId, e.turnId);
+        void this.mintFor(e.sessionId, e.turnId).catch((err) => this.log(`discord proxy: no cap for ${e.sessionId}: ${String(err)}`));
         return;
       }
       case "turn.finished":
-        if (!e.subagentId) this.caps.revokeSession(e.sessionId, e.turnId);
+        if (!e.subagentId) {
+          this.caps.revokeSession(e.sessionId, e.turnId);
+          if (this.runningTurn.get(e.sessionId) === e.turnId) this.runningTurn.delete(e.sessionId);
+        }
         return;
       case "session.deleted":
         this.caps.revokeSession(e.sessionId);
         this.lastAuthor.delete(e.sessionId);
+        this.runningTurn.delete(e.sessionId);
         return;
       default:
         return;
     }
   }
 
-  /** Whom a message's author acts as on Discord; null for someone with no Discord identity (a PWA guest). */
-  private prompterOf(author: Author): Prompter | null {
+  /**
+   * A turn's cap, for whoever wrote the message it answers: the latest author
+   * seen, or after a restart the last user entry in the session's log. No
+   * known author, no cap: a turn never acts as the owner by default.
+   */
+  private async mintFor(sessionId: string, turnId: string): Promise<void> {
+    if (!this.opts.context()) return;
+    const author = this.lastAuthor.get(sessionId) ?? (await this.authorFromLog(sessionId));
+    // The turn may have ended (or another begun) while the log was read.
+    if (this.runningTurn.get(sessionId) !== turnId || this.caps.current(sessionId)) return;
+    if (!author) {
+      this.log(`discord proxy: no known author for ${sessionId}'s turn; no Discord access`);
+      return;
+    }
+    const prompter = this.prompterOf(author, sessionId);
+    if (prompter) this.caps.mint(sessionId, turnId, prompter);
+  }
+
+  /** The author of the session's last user message that starts or steers turns (null: none, or none recorded). */
+  private async authorFromLog(sessionId: string): Promise<Author | null> {
+    const entries = await this.opts.engine.store.readLog(sessionId).catch(() => []);
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const e = entries[i]!;
+      if (e.type !== "user" || e.noFollowUp) continue;
+      return e.author ?? null;
+    }
+    return null;
+  }
+
+  /**
+   * Whom a message's author acts as on Discord; null for someone with no
+   * Discord identity (a PWA guest), or a Discord guest who can no longer chat
+   * in the session (access revoked since they wrote).
+   */
+  private prompterOf(author: Author, sessionId: string): Prompter | null {
     const ctx = this.opts.context();
     if (!ctx) return null;
     if (author.via === "discord" && author.discordId) {
-      return {
-        authorId: author.id,
-        name: author.name,
-        discordId: author.discordId,
-        isOwner: author.kind === "owner" || ctx.access.isOwner(author.discordId),
-      };
+      const isOwner = ctx.access.isOwner(author.discordId);
+      if (!isOwner && !ctx.access.canChat(author.id, sessionId)) return null;
+      return { authorId: isOwner ? "owner" : author.id, name: author.name, discordId: author.discordId, isOwner };
     }
     if (author.kind === "owner") {
       const ownerId = ctx.ownerIds[0];
@@ -313,36 +375,37 @@ export class DiscordProxy {
     return this.permissionResolver(ctx).channel(id).catch(() => null);
   }
 
-  /** Classify, check permissions, get consent, then make the call. */
-  private async call(
-    cap: Cap,
-    ctx: DiscordProxyContext,
-    req: { method: string; route: string; query?: URLSearchParams; body?: unknown; files?: UploadFile[]; reason?: string },
-    waitMs: number,
-  ): Promise<CallResult> {
-    let method;
+  /** The call's category and scope ("here" is a channel bound to the session, or the prompter's own DM with the bot). */
+  private async classifyFor(cap: Cap, ctx: DiscordProxyContext, method: Method, route: string, bodyObj: Json): Promise<Classified> {
+    const here = new Set(this.hereChannels(ctx, cap));
+    const probe = classify(method, route, { isHere: () => false, body: bodyObj });
+    if (probe.channelId && !here.has(probe.channelId)) {
+      const ch = await this.channelOrNull(ctx, probe.channelId);
+      if (ch && isDm(ch.type) && ch.recipients?.some((u) => u.id === cap.prompter.discordId)) here.add(ch.id);
+    }
+    return classify(method, route, { isHere: (id) => here.has(id), body: bodyObj });
+  }
+
+  /** Classify, check permissions, get consent, check again, then make the call. */
+  private async call(cap: Cap, ctx: DiscordProxyContext, req: ProxyRequest, waitMs: number): Promise<CallResult> {
+    let method: Method;
     try {
       method = parseMethod(req.method);
     } catch (err) {
       return { kind: "error", status: 400, error: (err as Error).message };
     }
-    const bodyObj = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? (req.body as Json) : {};
-    const here = new Set(this.hereChannels(ctx, cap));
+    const bodyObj = asJson(req.body);
     let classified: Classified;
     try {
-      // A DM between the bot and the prompter is theirs: it counts as here.
-      const probe = classify(method, req.route, { isHere: () => false, body: bodyObj });
-      if (probe.channelId && !here.has(probe.channelId)) {
-        const ch = await this.channelOrNull(ctx, probe.channelId);
-        if (ch && isDm(ch.type) && ch.recipients?.some((u) => u.id === cap.prompter.discordId)) here.add(ch.id);
-      }
-      classified = classify(method, req.route, { isHere: (id) => here.has(id), body: bodyObj });
+      classified = await this.classifyFor(cap, ctx, method, req.route, bodyObj);
     } catch (err) {
       return { kind: "error", status: 400, error: (err as Error).message };
     }
 
-    const refused = await this.checkPermissions(cap, ctx, classified);
-    if (refused) return { kind: "error", status: 403, error: refused };
+    // The card is answered by whoever the turn acts for when it's raised; a steer by someone else cancels it.
+    const prompter = cap.prompter;
+    const first = await this.checkPermissions(cap, ctx, classified, req);
+    if ("refused" in first) return { kind: "error", status: 403, error: first.refused };
 
     const state = cap.grants;
     const needsCard =
@@ -354,24 +417,34 @@ export class DiscordProxy {
       category: classified.category,
       human,
       sessionId: cap.sessionId,
-      respondent: { id: cap.prompter.authorId, name: cap.prompter.name },
-      signal: cap.abort.signal,
+      respondent: { id: prompter.authorId, name: prompter.name },
+      signal: cardSignal(cap),
       waitMs,
     });
     if (cap.abort.signal.aborted) return { kind: "error", status: 401, error: "This turn has ended, and its Discord access ended with it." };
+    if (cap.prompter !== prompter) {
+      return {
+        kind: "error",
+        status: 409,
+        error: `This turn now acts for ${cap.prompter.name}, so ${prompter.name}'s Discord consent no longer holds. Ask again if it's still wanted.`,
+      };
+    }
     if (outcome === "pending") {
       return {
         kind: "pending",
-        text: `Waiting for ${cap.prompter.name} to allow Discord actions (${CATEGORY_LABELS[classified.category]}) for this turn.`,
+        text: `Waiting for ${prompter.name} to allow Discord actions (${CATEGORY_LABELS[classified.category]}) for this turn.`,
       };
     }
     if (outcome === "denied") {
       return {
         kind: "error",
         status: 403,
-        error: `${cap.prompter.name} denied Discord actions that ${CATEGORY_LABELS[classified.category]} for this turn. Don't retry them this turn; say what you would have done instead.`,
+        error: `${prompter.name} denied Discord actions that ${CATEGORY_LABELS[classified.category]} for this turn. Don't retry them this turn; say what you would have done instead.`,
       };
     }
+    // Permissions can change while a card waits (a role taken away, a guest's access revoked): check again.
+    const verdict = classified.category === "read-here" ? first : await this.checkPermissions(cap, ctx, classified, req);
+    if ("refused" in verdict) return { kind: "error", status: 403, error: verdict.refused };
 
     const files: RawFile[] | undefined = req.files?.map((f, i) => ({
       key: `files[${i}]`,
@@ -380,11 +453,13 @@ export class DiscordProxy {
       ...(f.contentType ? { contentType: f.contentType } : {}),
     }));
     let body = req.body;
+    if (verdict.defuseMentions && asJson(body) === body) body = withUserMentionsOnly(classified, body as Json);
     if (files && files.length > 0 && !("attachments" in bodyObj)) {
-      body = { ...bodyObj, attachments: req.files!.map((f, i) => ({ id: i, filename: f.name })) };
+      body = { ...asJson(body), attachments: req.files!.map((f, i) => ({ id: i, filename: f.name })) };
     }
+    let data: unknown;
     try {
-      const data = await ctx.rest.rest.request({
+      data = await ctx.rest.rest.request({
         fullRoute: classified.path as `/${string}`,
         method: method as never,
         ...(method === "GET" || body === undefined ? {} : { body }),
@@ -392,59 +467,236 @@ export class DiscordProxy {
         ...(files && files.length > 0 ? { files } : {}),
         ...(req.reason ? { reason: req.reason } : {}),
       });
-      return { kind: "ok", status: 200, data: data ?? null, classified };
     } catch (err) {
       const e = err as { status?: number; message?: string; rawError?: { errors?: unknown } };
       const detail = e.rawError?.errors ? ` ${JSON.stringify(e.rawError.errors).slice(0, 600)}` : "";
       return { kind: "error", status: e.status && e.status >= 400 && e.status < 600 ? e.status : 502, error: `Discord ${e.status ?? "error"}: ${e.message ?? String(err)}${detail}` };
     }
+    data = await this.visibleOnly(ctx, prompter, classified, data ?? null);
+    if (!prompter.isOwner && /\/webhooks(\/|$)/i.test(classified.path)) data = withoutWebhookTokens(data);
+    return { kind: "ok", status: 200, data, classified };
   }
 
-  /** Why the prompter (or the bot) can't make this call, or null when they can. */
-  private async checkPermissions(cap: Cap, ctx: DiscordProxyContext, c: Classified): Promise<string | null> {
+  /**
+   * Why the prompter (or the bot) can't make this call, or what to adjust
+   * when they can. Every call scoped to a server needs the prompter to be a
+   * member of it, and to see the channel when one is involved; webhooks and
+   * invites are resolved to their channel first.
+   */
+  private async checkPermissions(cap: Cap, ctx: DiscordProxyContext, c: Classified, req: ProxyRequest): Promise<Verdict> {
     const p = cap.prompter;
-    if (c.ownerOnly && !p.isOwner) return "Only the teacode owner's turns can change the bot itself.";
+    const no = (refused: string): Verdict => ({ refused });
+    const ok: Verdict = { defuseMentions: false };
+    if (c.ownerOnly && !p.isOwner) {
+      return no(c.rule?.kind === "read" ? "Only the teacode owner's turns can read that." : "Only the teacode owner's turns can change the bot itself.");
+    }
+    const body = asJson(req.body);
+    const resolver = this.permissionResolver(ctx);
     let guildId = c.guildId;
-    let perms: PermissionName[] = c.perms;
-    if (c.channelId) {
-      const ch = await this.channelOrNull(ctx, c.channelId);
-      if (!ch) {
-        // Not visible to the bot: let Discord say so, unless this needs checks we can't make.
-        return c.perms.length > 0 || c.requireAdmin ? `teacode can't see channel ${c.channelId}.` : null;
+    let channelId = c.channelId;
+    let perms: PermissionName[] = [...c.perms];
+
+    // Webhooks and invites name no server: find where they are before anything else.
+    if (c.params.webhook !== undefined) {
+      // Posting with a webhook's token is the owner's; anyone else needs Manage Webhooks where it posts.
+      if (c.params.token !== undefined && p.isOwner) return ok;
+      const hook = await this.webhookScope(ctx, c.params.webhook, c.params.token);
+      if (!hook?.guildId) {
+        return p.isOwner && c.params.token === undefined
+          ? ok
+          : no(`teacode can't tell which server webhook ${c.params.webhook} belongs to, so only the teacode owner's turns can use it.`);
       }
-      if (isDm(ch.type)) {
-        const theirs = ch.recipients?.some((u) => u.id === p.discordId);
-        return theirs || p.isOwner ? null : `That's a DM with someone else; ${p.name} can't act in it.`;
+      guildId = hook.guildId;
+      channelId = hook.channelId;
+    }
+    if (c.params.code !== undefined) {
+      const invite = await this.inviteScope(ctx, c.params.code);
+      if (!invite?.guildId) {
+        return p.isOwner ? ok : no(`teacode can't tell which server invite ${c.params.code} is for, so only the teacode owner's turns can use it.`);
       }
-      guildId = ch.guild_id ?? guildId;
+      guildId = invite.guildId;
+      channelId = invite.channelId;
+    }
+
+    // A forward (or a reply into another channel) carries that channel's content: they must be able to read it there.
+    const source = referencedChannel({ ...c, ...(channelId ? { channelId } : {}) }, body);
+    if (source) {
+      const why = await this.readableBy(ctx, p, source);
+      if (why) return no(why);
+    }
+
+    let channel: ChannelInfo | null = null;
+    if (channelId) {
+      channel = await this.channelOrNull(ctx, channelId);
+      if (!channel) return no(`teacode can't see channel ${channelId}.`);
+      if (isDm(channel.type)) {
+        const theirs = channel.recipients?.some((u) => u.id === p.discordId);
+        return theirs || p.isOwner ? ok : no(`That's a DM with someone else; ${p.name} can't act in it.`);
+      }
+      guildId = channel.guild_id ?? guildId;
+      if (!guildId) return no(`teacode can't tell which server channel ${channelId} is in.`);
       // Threads have their own send permission.
-      if (isThread(ch.type)) perms = perms.map((n) => (n === "SendMessages" ? "SendMessagesInThreads" : n));
+      if (isThread(channel.type)) perms = perms.map((n) => (n === "SendMessages" ? "SendMessagesInThreads" : n));
     }
     if (c.requireAdmin) {
-      if (!guildId) return p.isOwner ? null : "teacode doesn't know this call; outside a server only the owner's turns can make it.";
-      const mine = await this.permissionResolver(ctx).permissions(p.discordId, { guildId }).catch(() => 0n);
+      if (!guildId) return p.isOwner ? ok : no("teacode doesn't know this call; outside a server only the owner's turns can make it.");
+      const mine = await resolver.permissions(p.discordId, { guildId }).catch(() => 0n);
       return mine & PermissionFlagsBits.Administrator
-        ? null
-        : `teacode doesn't know this call, so it needs ${p.name} to be an administrator of the server.`;
+        ? ok
+        : no(`teacode doesn't know this call, so it needs ${p.name} to be an administrator of the server.`);
     }
-    if (!guildId || perms.length === 0) return null;
-    let both: { prompter: bigint; bot: bigint };
+    if (!guildId) return ok;
+
+    if (channelId && !perms.includes("ViewChannel")) perms.unshift("ViewChannel");
+    for (const n of bodyPermissions(c, body, (req.files?.length ?? 0) > 0)) if (!perms.includes(n)) perms.push(n);
+
+    let mine: Standing | null;
+    let bots: Standing | null;
+    let permsChannel: ChannelInfo | null = channel;
     try {
-      both = await this.bothPermissions(ctx, p.discordId, { guildId, ...(c.channelId ? { channelId: c.channelId } : {}) });
+      [mine, bots] = await Promise.all([resolver.standing(p.discordId, guildId), resolver.standing(ctx.botUserId, guildId)]);
+      if (channel && isThread(channel.type) && channel.parent_id) permsChannel = await resolver.channel(channel.parent_id);
     } catch (err) {
-      return `Couldn't check permissions: ${err instanceof Error ? err.message : String(err)}`;
+      return no(`Couldn't check permissions: ${err instanceof Error ? err.message : String(err)}`);
     }
-    const where = c.channelId ? `in <#${c.channelId}>` : "in that server";
-    if (!has(both.prompter, perms)) {
-      const lack = missing(both.prompter, perms);
-      return both.prompter === 0n
-        ? `${p.name} isn't a member of that server (or can't see that channel).`
-        : `${p.name} doesn't have ${lack.map(humanPermission).join(", ")} ${where}, so teacode can't do it for them.`;
+    if (!mine) return no(`${p.name} isn't a member of that server, so teacode can't act there for them.`);
+    if (!bots) return no("The teacode bot isn't a member of that server.");
+    const prompterPerms = permsChannel ? mine.inChannel(permsChannel) : mine.timedOut(mine.base);
+    const botPerms = permsChannel ? bots.inChannel(permsChannel) : bots.timedOut(bots.base);
+    if (channelId && !(prompterPerms & PermissionFlagsBits.ViewChannel)) return no(`${p.name} can't see that channel.`);
+
+    // Deleting an invite takes Manage Channels where it points, or Manage Server.
+    if (c.rule?.method === "DELETE" && c.rule.route === "/invites/:code") {
+      const manageGuild = (s: Standing) => (s.timedOut(s.base) & PermissionFlagsBits.ManageGuild) !== 0n;
+      if (manageGuild(mine) && manageGuild(bots)) perms = perms.filter((n) => n !== "ManageChannels");
     }
-    if (!has(both.bot, perms)) {
-      return `The teacode bot doesn't have ${missing(both.bot, perms).map(humanPermission).join(", ")} ${where}.`;
+
+    const where = channelId ? `in <#${channelId}>` : "in that server";
+    if (!has(prompterPerms, perms)) {
+      return no(`${p.name} doesn't have ${missing(prompterPerms, perms).map(humanPermission).join(", ")} ${where}, so teacode can't do it for them.`);
+    }
+    if (!has(botPerms, perms)) return no(`The teacode bot doesn't have ${missing(botPerms, perms).map(humanPermission).join(", ")} ${where}.`);
+
+    // Grant only what you have (the server owner and administrators have everything).
+    const granted = grantedBits(c, body);
+    if (granted) {
+      const have = granted.where === "channel" && permsChannel ? mine.inChannel(permsChannel) : mine.base;
+      const extra = granted.bits & ~have;
+      if (extra) return no(`${p.name} can't grant permissions they don't have themselves: ${permissionNames(extra).map(humanPermission).join(", ")}.`);
+    }
+
+    const ranked = hierarchyTargets(c, body, req.body);
+    if (ranked) {
+      const why = await this.outranks(ctx, p, mine, guildId, ranked);
+      if (why) return no(why);
+    }
+
+    // @everyone, @here and role pings need Mention Everyone; otherwise only users can be pinged.
+    const mention: PermissionName[] = ["MentionEveryone"];
+    return { defuseMentions: !has(prompterPerms, mention) || !has(botPerms, mention) };
+  }
+
+  /** Discord's role hierarchy: the prompter acts only on roles and members strictly below their highest role (the server owner on all). */
+  private async outranks(ctx: DiscordProxyContext, p: Prompter, mine: Standing, guildId: string, t: HierarchyTargets): Promise<string | null> {
+    if (mine.owner) return null;
+    const resolver = this.permissionResolver(ctx);
+    const roleBelow = (id: string): string | null => {
+      const at = mine.roles.find((r) => r.id === id)?.position;
+      return at !== undefined && at >= mine.highest ? `Role ${id} isn't below ${p.name}'s highest role, so teacode can't change it for them.` : null;
+    };
+    for (const id of t.roles) {
+      const why = roleBelow(id);
+      if (why) return why;
+    }
+    if (t.positions.some((n) => n >= mine.highest)) return `${p.name} can't move a role to or above their own highest role.`;
+    for (const user of t.members) {
+      if (user === p.discordId) continue;
+      if (user === mine.ownerId) return `${p.name} can't act on the server's owner.`;
+      const member = await resolver.member(guildId, user).catch(() => null);
+      if (!member) continue;
+      if (highestPosition(mine.roles, member.roles, guildId) >= mine.highest) {
+        return `User ${user}'s highest role isn't below ${p.name}'s, so teacode can't act on them for ${p.name}.`;
+      }
+    }
+    if (t.memberRoles) {
+      const current = (await resolver.member(guildId, t.memberRoles.user).catch(() => null))?.roles ?? [];
+      const next = new Set(t.memberRoles.roles);
+      const changed = [...t.memberRoles.roles.filter((r) => !current.includes(r)), ...current.filter((r) => !next.has(r))];
+      for (const id of changed) {
+        const why = roleBelow(id);
+        if (why) return why;
+      }
     }
     return null;
+  }
+
+  /** Why the prompter (and the bot) can't read a channel's messages, or null. */
+  private async readableBy(ctx: DiscordProxyContext, p: Prompter, channelId: string): Promise<string | null> {
+    const ch = await this.channelOrNull(ctx, channelId);
+    if (!ch) return `teacode can't see channel ${channelId}.`;
+    if (isDm(ch.type)) {
+      return ch.recipients?.some((u) => u.id === p.discordId) || p.isOwner ? null : `That's a DM with someone else; ${p.name} can't share from it.`;
+    }
+    if (!ch.guild_id) return `teacode can't tell which server channel ${channelId} is in.`;
+    const need: PermissionName[] = ["ViewChannel", "ReadMessageHistory"];
+    const both = await this.bothPermissions(ctx, p.discordId, { guildId: ch.guild_id, channelId }).catch(() => null);
+    if (!both || !has(both.prompter, need)) return `${p.name} can't read <#${channelId}>, so teacode can't share from it for them.`;
+    if (!has(both.bot, need)) return `The teacode bot can't read <#${channelId}>.`;
+    return null;
+  }
+
+  /** A webhook's server and channel, asked of Discord (with its token when given: that read needs no permission). */
+  private async webhookScope(ctx: DiscordProxyContext, id: string, token?: string): Promise<{ guildId?: string; channelId?: string } | null> {
+    if (!SNOWFLAKE.test(id)) return null;
+    const route = (token ? `/webhooks/${id}/${token}` : `/webhooks/${id}`) as `/${string}`;
+    const hook = (await ctx.rest.rest.get(route).catch(() => null)) as { guild_id?: string | null; channel_id?: string | null } | null;
+    return hook ? { ...(hook.guild_id ? { guildId: hook.guild_id } : {}), ...(hook.channel_id ? { channelId: hook.channel_id } : {}) } : null;
+  }
+
+  /** An invite's server and channel, asked of Discord. */
+  private async inviteScope(ctx: DiscordProxyContext, code: string): Promise<{ guildId?: string; channelId?: string } | null> {
+    const invite = (await ctx.rest.rest.get(`/invites/${code}`).catch(() => null)) as {
+      guild?: { id?: string } | null;
+      channel?: { id?: string } | null;
+    } | null;
+    if (!invite) return null;
+    return { ...(invite.guild?.id ? { guildId: invite.guild.id } : {}), ...(invite.channel?.id ? { channelId: invite.channel.id } : {}) };
+  }
+
+  /**
+   * A server's channel and active-thread lists, cut to what the prompter can
+   * see (Discord answers with the bot's view). Roles stay whole: every member sees them.
+   */
+  private async visibleOnly(ctx: DiscordProxyContext, p: Prompter, c: Classified, data: unknown): Promise<unknown> {
+    const route = c.method === "GET" ? c.rule?.route : undefined;
+    if (!c.guildId || (route !== "/guilds/:guild/channels" && route !== "/guilds/:guild/threads/active")) return data;
+    const mine = await this.permissionResolver(ctx).standing(p.discordId, c.guildId).catch(() => null);
+    if (!mine) return route === "/guilds/:guild/channels" ? [] : { threads: [], members: [] };
+    const listed = new Map<string, ChannelInfo>();
+    if (Array.isArray(data)) for (const ch of data as ChannelInfo[]) listed.set(ch.id, ch);
+    const sees = async (ch: ChannelInfo): Promise<boolean> => {
+      let perms: bigint;
+      if (isThread(ch.type)) {
+        const parent = ch.parent_id ? (listed.get(ch.parent_id) ?? (await this.channelOrNull(ctx, ch.parent_id))) : null;
+        if (!parent) return false;
+        perms = mine.inChannel(parent);
+        // A private thread's members aren't known here: only those who manage threads see it listed.
+        if (ch.type === ChannelType.PrivateThread && !(perms & PermissionFlagsBits.ManageThreads)) return false;
+      } else {
+        perms = mine.inChannel(ch);
+      }
+      return (perms & PermissionFlagsBits.ViewChannel) !== 0n;
+    };
+    const keep = async (list: ChannelInfo[]) => {
+      const out: ChannelInfo[] = [];
+      for (const ch of list) if (await sees(ch)) out.push(ch);
+      return out;
+    };
+    if (Array.isArray(data)) return keep(data as ChannelInfo[]);
+    const active = asJson(data) as { threads?: ChannelInfo[]; members?: { id?: string }[] };
+    const threads = await keep(Array.isArray(active.threads) ? active.threads : []);
+    const ids = new Set(threads.map((t) => t.id));
+    return { ...active, threads, members: (Array.isArray(active.members) ? active.members : []).filter((m) => m.id && ids.has(m.id)) };
   }
 
   /** "Create role “Rosewater” in Catppuccin": names from Discord, ids where it doesn't know them. */
@@ -472,7 +724,7 @@ export class DiscordProxy {
   private async must(
     cap: Cap,
     ctx: DiscordProxyContext,
-    req: Parameters<DiscordProxy["call"]>[2],
+    req: ProxyRequest,
     waitMs: number,
   ): Promise<{ data: unknown; classified: Classified }> {
     const res = await this.call(cap, ctx, req, waitMs);
@@ -625,11 +877,20 @@ export class DiscordProxy {
     const target = this.messageArg(ctx, cap, body.message);
     const markdown = String(body.markdown ?? "").trim();
     if (!markdown) throw new ProxyError(400, "Nothing to edit to.");
-    // Who wrote it is all this checks; the content isn't returned.
-    const existing = (await ctx.rest.rest.get(`/channels/${target.channelId}/messages/${target.messageId}`).catch(() => null)) as APIMessage | null;
-    if (!existing) throw new ProxyError(404, `teacode can't see message ${target.messageId}.`);
-    if (existing.author.id !== ctx.botUserId) {
-      throw new ProxyError(403, "Only teacode's own messages can be edited; that one was written by someone else.");
+    const route = `/channels/${target.channelId}/messages/${target.messageId}`;
+    // The prompter's permissions first: whether the message exists, or who wrote it, is only said to someone who can see the channel.
+    let pre: Classified;
+    try {
+      pre = await this.classifyFor(cap, ctx, "PATCH", route, {});
+    } catch (err) {
+      throw new ProxyError(400, (err as Error).message);
+    }
+    const verdict = await this.checkPermissions(cap, ctx, pre, { method: "PATCH", route });
+    if ("refused" in verdict) throw new ProxyError(403, verdict.refused);
+    // Who wrote it is all this checks; the content isn't returned. Missing or someone else's: the same answer.
+    const existing = (await ctx.rest.rest.get(route as `/${string}`).catch(() => null)) as APIMessage | null;
+    if (!existing || existing.author.id !== ctx.botUserId) {
+      throw new ProxyError(403, `Only teacode's own messages can be edited; ${target.messageId} isn't one.`);
     }
     const prepared = await this.renderMessages(markdown, await this.sessionCwd(cap.sessionId));
     if (prepared.length !== 1) {

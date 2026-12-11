@@ -2,8 +2,9 @@
 // elsewhere, an additive or a destructive change), the permissions it needs,
 // and how a card names it. Templates follow discord-api-types' `Routes`
 // (`:name` segments); paths are relative to /api/v10. A route not listed here
-// still works: an unknown GET reads elsewhere, and an unknown change counts as
-// destructive and needs Administrator (see classify.ts), so drift fails safe.
+// still works, but fails safe: an unknown GET reads elsewhere and an unknown
+// change counts as destructive, and both need Administrator in the server
+// (outside one, the teacode owner's turn; see classify.ts).
 
 import type { PermissionName } from "./permissions.ts";
 
@@ -38,8 +39,10 @@ export interface RouteRule {
   perms?: PermissionName[];
   /** In this conversation's own channel, needs no card: posting, editing and reacting is what teacode does anyway. */
   hereFree?: boolean;
-  /** Only in the teacode owner's turns (the bot's own profile, commands, leaving a server). */
+  /** Only in the teacode owner's turns (the bot's own profile, commands, leaving a server, its DMs). */
   ownerOnly?: boolean;
+  /** Overrides whether the response is marked untrusted (default: every read but the bot's own data). */
+  untrusted?: boolean;
   what(c: DescribeContext): string;
 }
 
@@ -53,18 +56,25 @@ const r = (
   route: string,
   kind: RuleKind,
   what: RouteRule["what"],
-  extra: Partial<Pick<RouteRule, "scope" | "perms" | "hereFree" | "ownerOnly">> = {},
+  extra: Partial<Pick<RouteRule, "scope" | "perms" | "hereFree" | "ownerOnly" | "untrusted">> = {},
 ): RouteRule => ({ method, route, kind, what, ...extra });
 
-const read = (route: string, scope: ReadScope, what: RouteRule["what"], perms?: PermissionName[]): RouteRule =>
-  r("GET", route, "read", what, { scope, ...(perms ? { perms } : {}) });
+const read = (
+  route: string,
+  scope: ReadScope,
+  what: RouteRule["what"],
+  perms?: PermissionName[],
+  extra: Partial<Pick<RouteRule, "ownerOnly" | "untrusted">> = {},
+): RouteRule => r("GET", route, "read", what, { scope, ...(perms ? { perms } : {}), ...extra });
 
 export const ROUTES: RouteRule[] = [
   // --- the bot's own data -----------------------------------------------------
   read("/users/@me", "self", () => "Read teacode's own profile"),
-  read("/users/@me/guilds", "self", () => "List teacode's servers"),
+  // Server names are other people's words.
+  read("/users/@me/guilds", "self", () => "List teacode's servers", undefined, { untrusted: true }),
   read("/users/@me/guilds/:guild/member", "self", (c) => `Read teacode's membership in ${c.guild}`),
-  read("/users/@me/channels", "self", () => "List teacode's DMs"),
+  // The bot's DMs with everyone: not a guest's business.
+  read("/users/@me/channels", "self", () => "List teacode's DMs", undefined, { ownerOnly: true, untrusted: true }),
   read("/oauth2/applications/@me", "self", () => "Read teacode's application"),
   read("/applications/@me", "self", () => "Read teacode's application"),
   read("/applications/:app/commands", "self", () => "List teacode's commands"),
@@ -115,6 +125,7 @@ export const ROUTES: RouteRule[] = [
   read("/guilds/:guild/bans/:user", "elsewhere", (c) => `Read the ban of ${user(c.params.user)} in ${c.guild}`, ["BanMembers"]),
   read("/guilds/:guild/scheduled-events/:event/users", "elsewhere", (c) => `List who is going to an event in ${c.guild}`),
   read("/invites/:code", "elsewhere", (c) => `Read invite ${c.params.code}`),
+  read("/webhooks/:webhook", "elsewhere", () => "Read a webhook", ["ManageWebhooks"]),
 
   // --- additive: create and change ---------------------------------------------------
   r("POST", "/channels/:channel/messages", "additive", (c) => `Send a message in ${c.channel}`, { perms: ["ViewChannel", "SendMessages"], hereFree: true }),
@@ -131,7 +142,7 @@ export const ROUTES: RouteRule[] = [
   r("PUT", "/channels/:channel/pins/:message", "additive", (c) => `Pin a message in ${c.channel}`, { perms: ["ViewChannel", "ManageMessages"] }),
   r("PUT", "/channels/:channel/messages/pins/:message", "additive", (c) => `Pin a message in ${c.channel}`, { perms: ["ViewChannel", "PinMessages"] }),
   r("POST", "/channels/:channel/webhooks", "additive", (c) => `Create webhook ${nm(c.body.name)}in ${c.channel}`, { perms: ["ManageWebhooks"] }),
-  r("PATCH", "/channels/:channel", "additive", (c) => `Change ${c.channel}`, { perms: ["ManageChannels"] }),
+  r("PATCH", "/channels/:channel", "additive", (c) => `Change ${c.channel}`, { perms: ["ViewChannel", "ManageChannels"] }),
   r("POST", "/guilds/:guild/channels", "additive", (c) => `Create channel ${nm(c.body.name)}in ${c.guild}`, { perms: ["ManageChannels"] }),
   r("PATCH", "/guilds/:guild/channels", "additive", (c) => `Reorder channels in ${c.guild}`, { perms: ["ManageChannels"] }),
   r("POST", "/guilds/:guild/roles", "additive", (c) => `Create role ${q(c.body.name, "“new role”")} in ${c.guild}`, { perms: ["ManageRoles"] }),
@@ -146,7 +157,8 @@ export const ROUTES: RouteRule[] = [
   r("PATCH", "/guilds/:guild", "additive", (c) => `Change ${c.guild}'s settings`, { perms: ["ManageGuild"] }),
   r("POST", "/users/@me/channels", "additive", (c) => `Open a DM with ${user(String(c.body.recipient_id ?? "?"))}`),
   r("PATCH", "/webhooks/:webhook", "additive", () => "Change a webhook", { perms: ["ManageWebhooks"] }),
-  r("POST", "/webhooks/:webhook/:token", "additive", () => "Post through a webhook"),
+  // Resolved to its channel first: the owner's turns, or a prompter with Manage Webhooks there.
+  r("POST", "/webhooks/:webhook/:token", "additive", () => "Post through a webhook", { perms: ["ManageWebhooks"] }),
 
   // --- destructive: delete, remove, moderate ------------------------------------------
   r("DELETE", "/channels/:channel/messages/:message", "destructive", (c) => `Delete a message in ${c.channel}`, { perms: ["ViewChannel", "ManageMessages"] }),

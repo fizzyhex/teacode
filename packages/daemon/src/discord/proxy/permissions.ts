@@ -115,7 +115,7 @@ export interface RestReader {
   get(route: `/${string}`): Promise<unknown>;
 }
 
-type ChannelInfo = APIChannel & {
+export type ChannelInfo = APIChannel & {
   guild_id?: string;
   parent_id?: string | null;
   permission_overwrites?: OverwriteLike[];
@@ -175,25 +175,65 @@ export class PermissionResolver {
 
   /** The user's permissions in the guild, or in a channel of it (a thread takes its parent's overwrites). 0n: not a member. */
   async permissions(userId: string, where: { guildId: string; channelId?: string }): Promise<bigint> {
-    const [guild, roles, member] = await Promise.all([
-      this.guild(where.guildId),
-      this.roles(where.guildId),
-      this.member(where.guildId, userId),
-    ]);
-    if (!member && userId !== guild.owner_id) return 0n;
-    const memberRoles = member?.roles ?? [];
-    const base = basePermissions({ guildId: where.guildId, ownerId: guild.owner_id, userId, memberRoles, roles });
-    let perms = base;
-    if (where.channelId) {
-      let channel = await this.channel(where.channelId);
-      if (isThread(channel.type) && channel.parent_id) channel = await this.channel(channel.parent_id);
-      perms = applyOverwrites(base, {
-        guildId: where.guildId,
-        userId,
-        memberRoles,
-        overwrites: channel.permission_overwrites ?? [],
-      });
-    }
-    return applyTimeout(perms, member?.communication_disabled_until, this.now());
+    const st = await this.standing(userId, where.guildId);
+    if (!st) return 0n;
+    if (!where.channelId) return st.timedOut(st.base);
+    let channel = await this.channel(where.channelId);
+    if (isThread(channel.type) && channel.parent_id) channel = await this.channel(channel.parent_id);
+    return st.inChannel(channel);
   }
+
+  /**
+   * Where a user stands in a guild: their guild permissions, their highest
+   * role's position (Infinity for the guild owner, who outranks everyone) and
+   * how they see a given channel. Null: not a member.
+   */
+  async standing(userId: string, guildId: string): Promise<Standing | null> {
+    const [guild, roles, member] = await Promise.all([this.guild(guildId), this.roles(guildId), this.member(guildId, userId)]);
+    const owner = userId === guild.owner_id;
+    if (!member && !owner) return null;
+    const memberRoles = member?.roles ?? [];
+    const base = basePermissions({ guildId, ownerId: guild.owner_id, userId, memberRoles, roles });
+    const until = member?.communication_disabled_until;
+    const timedOut = (perms: bigint) => applyTimeout(perms, until, this.now());
+    return {
+      owner,
+      base,
+      highest: owner ? Infinity : highestPosition(roles, memberRoles, guildId),
+      memberRoles,
+      roles,
+      ownerId: guild.owner_id,
+      timedOut,
+      inChannel: (channel) =>
+        timedOut(applyOverwrites(base, { guildId, userId, memberRoles, overwrites: channel.permission_overwrites ?? [] })),
+    };
+  }
+}
+
+export interface Standing {
+  /** The guild owner. */
+  owner: boolean;
+  ownerId: string;
+  /** Guild-level permissions (no timeout applied). */
+  base: bigint;
+  /** Their highest role's position: they can only act on roles and members strictly below it. */
+  highest: number;
+  memberRoles: readonly string[];
+  roles: readonly APIRole[];
+  timedOut(perms: bigint): bigint;
+  /** Their permissions in a channel (for a thread, pass its parent). */
+  inChannel(channel: { permission_overwrites?: OverwriteLike[] }): bigint;
+}
+
+/** The highest position among a member's roles (@everyone, the guild id, is position 0). */
+export function highestPosition(roles: readonly Pick<APIRole, "id" | "position">[], memberRoles: readonly string[], guildId?: string): number {
+  const mine = new Set(memberRoles);
+  let best = 0;
+  for (const r of roles) if ((mine.has(r.id) || r.id === guildId) && r.position > best) best = r.position;
+  return best;
+}
+
+/** The names of the permission bits set in `bits`. */
+export function permissionNames(bits: bigint): PermissionName[] {
+  return (Object.keys(P) as PermissionName[]).filter((n) => (bits & P[n]) === P[n] && P[n] !== 0n);
 }

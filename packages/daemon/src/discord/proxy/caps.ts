@@ -25,6 +25,13 @@ export interface Cap {
   grants: GrantState;
   /** Aborts at revocation: open cards go away. */
   abort: AbortController;
+  /** Aborts when the turn starts acting for someone else: the old prompter's open cards go away. */
+  prompterAbort: AbortController;
+}
+
+/** What a cap's cards wait under: the turn, and the prompter they were raised for. */
+export function cardSignal(cap: Cap): AbortSignal {
+  return AbortSignal.any([cap.abort.signal, cap.prompterAbort.signal]);
 }
 
 const REVOKED_KEPT = 512;
@@ -46,6 +53,7 @@ export class CapRegistry {
       prompter,
       grants: newGrantState(),
       abort: new AbortController(),
+      prompterAbort: new AbortController(),
     };
     this.byToken.set(cap.token, cap);
     this.bySession.set(sessionId, cap);
@@ -64,12 +72,20 @@ export class CapRegistry {
     return this.revoked.has(token) ? { ended: true } : null;
   }
 
-  /** A steer from someone else changes whom the turn acts for; their consent starts over. */
+  /**
+   * A steer from someone else changes whom the turn acts for: their consent
+   * starts over, and the old prompter's open cards are cancelled (a card the
+   * old prompter answers must not stand for the new one, nor the reverse).
+   */
   setPrompter(sessionId: string, prompter: Prompter): void {
     const cap = this.bySession.get(sessionId);
     if (!cap) return;
     if (cap.prompter.authorId !== prompter.authorId || cap.prompter.discordId !== prompter.discordId) {
+      const old = cap.prompterAbort;
+      cap.prompterAbort = new AbortController();
       cap.grants.decided.clear();
+      cap.grants.pending.clear();
+      old.abort();
     }
     cap.prompter = prompter;
   }
@@ -83,6 +99,7 @@ export class CapRegistry {
     this.revoked.add(cap.token);
     if (this.revoked.size > REVOKED_KEPT) this.revoked.delete(this.revoked.values().next().value!);
     cap.abort.abort();
+    cap.prompterAbort.abort();
   }
 
   revokeAll(): void {

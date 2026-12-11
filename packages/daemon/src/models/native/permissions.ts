@@ -133,7 +133,7 @@ export class PermissionBroker {
     this.enabled = enabled;
     // With a policy, it decides per session which waiting requests to let through.
     if (!enabled && !this.policy) {
-      for (const waiter of [...this.waiters.values()]) waiter.resolve(autoAllowOption(waiter.request.options));
+      for (const waiter of [...this.waiters.values()]) if (modeGated(waiter.request)) waiter.resolve(autoAllowOption(waiter.request.options));
     }
     if (!opts.quiet) this.emit({ type: "approvals.updated", enabled, mode: enabled ? "manual" : "unrestricted" });
   }
@@ -207,10 +207,10 @@ export class PermissionBroker {
     };
   }
 
-  /** Lets a waiting request through (its session no longer gates it). */
+  /** Lets a waiting request through (its session no longer gates it). Cards that always ask are left alone. */
   allowPending(requestId: string): boolean {
     const waiter = this.waiters.get(requestId);
-    if (!waiter) return false;
+    if (!waiter || !modeGated(waiter.request)) return false;
     waiter.resolve(autoAllowOption(waiter.request.options));
     return true;
   }
@@ -320,6 +320,15 @@ function cardFields(ask: PermissionAsk, review: ToolReview | undefined): Permiss
     ...(review?.reason ? { reviewReason: review.reason } : {}),
     ...(review && review.by !== "user" ? { reviewer: reviewerLabel(review) } : {}),
   };
+}
+
+/**
+ * Whether a waiting card follows the approvals mode. The Discord proxy's
+ * consent cards (and any card with a named respondent) always ask: switching
+ * approvals off, or a session to unrestricted, never answers them.
+ */
+export function modeGated(request: Pick<PermissionRequest, "providerId" | "respondent">): boolean {
+  return request.providerId !== "discord" && !request.respondent;
 }
 
 /**

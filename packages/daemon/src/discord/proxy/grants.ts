@@ -42,7 +42,7 @@ export async function ensureGrant(opts: {
   human: string;
   sessionId: string;
   respondent?: { id: string; name: string };
-  /** Aborts when the turn ends: the card goes away unanswered. */
+  /** Aborts when the turn ends or acts for someone else: the card goes away unanswered. */
   signal: AbortSignal;
   waitMs: number;
 }): Promise<GrantOutcome> {
@@ -71,7 +71,10 @@ export async function ensureGrant(opts: {
         if (!opts.signal.aborted) opts.state.decided.set(category, allowed);
         return allowed;
       })
-      .finally(() => opts.state.pending.delete(category));
+      .finally(() => {
+        // Only its own entry: after a prompter change a newer card may hold the slot.
+        if (opts.state.pending.get(category) === card) opts.state.pending.delete(category);
+      });
     opts.state.pending.set(category, card);
   }
   let timer: ReturnType<typeof setTimeout> | undefined;
