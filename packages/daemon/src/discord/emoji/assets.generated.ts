@@ -12,43 +12,46 @@ import a9 from "../../../../../crates/teacode-ui/assets/icons/file.svg" with { t
 import a10 from "../../../../../crates/teacode-ui/assets/icons/folder.svg" with { type: "file" };
 import a11 from "../../../../../crates/teacode-ui/assets/icons/git-branch.svg" with { type: "file" };
 import a12 from "../../../../../crates/teacode-ui/assets/icons/list-checks.svg" with { type: "file" };
-import a13 from "../../../../../crates/teacode-ui/assets/icons/shield-check.svg" with { type: "file" };
-import a14 from "../../../../../crates/teacode-ui/assets/icons/stop-fill.svg" with { type: "file" };
-import a15 from "../../../../../crates/teacode-ui/assets/icons/stop.svg" with { type: "file" };
-import a16 from "../../../../../crates/teacode-ui/assets/icons/user.svg" with { type: "file" };
-import a17 from "../../../../../crates/teacode-ui/assets/icons/warning.svg" with { type: "file" };
-import a18 from "../../../../../crates/teacode-ui/assets/icons/x.svg" with { type: "file" };
-import a19 from "../../../../../crates/teacode-ui/assets/providers/anthropic.svg" with { type: "file" };
-import a20 from "../../../../../crates/teacode-ui/assets/providers/antigravity.svg" with { type: "file" };
-import a21 from "../../../../../crates/teacode-ui/assets/providers/claude.svg" with { type: "file" };
-import a22 from "../../../../../crates/teacode-ui/assets/providers/cline.svg" with { type: "file" };
-import a23 from "../../../../../crates/teacode-ui/assets/providers/codebuddy.svg" with { type: "file" };
-import a24 from "../../../../../crates/teacode-ui/assets/providers/codex.svg" with { type: "file" };
-import a25 from "../../../../../crates/teacode-ui/assets/providers/copilot.svg" with { type: "file" };
-import a26 from "../../../../../crates/teacode-ui/assets/providers/cursor.svg" with { type: "file" };
-import a27 from "../../../../../crates/teacode-ui/assets/providers/deepseek.svg" with { type: "file" };
-import a28 from "../../../../../crates/teacode-ui/assets/providers/devin.svg" with { type: "file" };
-import a29 from "../../../../../crates/teacode-ui/assets/providers/droid.svg" with { type: "file" };
-import a30 from "../../../../../crates/teacode-ui/assets/providers/dsh.svg" with { type: "file" };
-import a31 from "../../../../../crates/teacode-ui/assets/providers/gemini.svg" with { type: "file" };
-import a32 from "../../../../../crates/teacode-ui/assets/providers/google.svg" with { type: "file" };
-import a33 from "../../../../../crates/teacode-ui/assets/providers/goose.svg" with { type: "file" };
-import a34 from "../../../../../crates/teacode-ui/assets/providers/grok.svg" with { type: "file" };
-import a35 from "../../../../../crates/teacode-ui/assets/providers/groq.svg" with { type: "file" };
-import a36 from "../../../../../crates/teacode-ui/assets/providers/hermes.svg" with { type: "file" };
-import a37 from "../../../../../crates/teacode-ui/assets/providers/kilo.svg" with { type: "file" };
-import a38 from "../../../../../crates/teacode-ui/assets/providers/kimi.svg" with { type: "file" };
-import a39 from "../../../../../crates/teacode-ui/assets/providers/kiro.svg" with { type: "file" };
-import a40 from "../../../../../crates/teacode-ui/assets/providers/mimo.svg" with { type: "file" };
-import a41 from "../../../../../crates/teacode-ui/assets/providers/mistral.svg" with { type: "file" };
-import a42 from "../../../../../crates/teacode-ui/assets/providers/ollama.svg" with { type: "file" };
-import a43 from "../../../../../crates/teacode-ui/assets/providers/omp.svg" with { type: "file" };
-import a44 from "../../../../../crates/teacode-ui/assets/providers/openai.svg" with { type: "file" };
-import a45 from "../../../../../crates/teacode-ui/assets/providers/opencode.svg" with { type: "file" };
-import a46 from "../../../../../crates/teacode-ui/assets/providers/openrouter.svg" with { type: "file" };
-import a47 from "../../../../../crates/teacode-ui/assets/providers/qoder-cn.svg" with { type: "file" };
-import a48 from "../../../../../crates/teacode-ui/assets/providers/qwen-code.svg" with { type: "file" };
-import a49 from "../../../../../crates/teacode-ui/assets/providers/xai.svg" with { type: "file" };
+import a13 from "../../../../../crates/teacode-ui/assets/icons/pause.svg" with { type: "file" };
+import a14 from "../../../../../crates/teacode-ui/assets/icons/play.svg" with { type: "file" };
+import a15 from "../../../../../crates/teacode-ui/assets/icons/shield-check.svg" with { type: "file" };
+import a16 from "../../../../../crates/teacode-ui/assets/icons/stop-fill.svg" with { type: "file" };
+import a17 from "../../../../../crates/teacode-ui/assets/icons/stop.svg" with { type: "file" };
+import a18 from "../../../../../crates/teacode-ui/assets/icons/trash.svg" with { type: "file" };
+import a19 from "../../../../../crates/teacode-ui/assets/icons/user.svg" with { type: "file" };
+import a20 from "../../../../../crates/teacode-ui/assets/icons/warning.svg" with { type: "file" };
+import a21 from "../../../../../crates/teacode-ui/assets/icons/x.svg" with { type: "file" };
+import a22 from "../../../../../crates/teacode-ui/assets/providers/anthropic.svg" with { type: "file" };
+import a23 from "../../../../../crates/teacode-ui/assets/providers/antigravity.svg" with { type: "file" };
+import a24 from "../../../../../crates/teacode-ui/assets/providers/claude.svg" with { type: "file" };
+import a25 from "../../../../../crates/teacode-ui/assets/providers/cline.svg" with { type: "file" };
+import a26 from "../../../../../crates/teacode-ui/assets/providers/codebuddy.svg" with { type: "file" };
+import a27 from "../../../../../crates/teacode-ui/assets/providers/codex.svg" with { type: "file" };
+import a28 from "../../../../../crates/teacode-ui/assets/providers/copilot.svg" with { type: "file" };
+import a29 from "../../../../../crates/teacode-ui/assets/providers/cursor.svg" with { type: "file" };
+import a30 from "../../../../../crates/teacode-ui/assets/providers/deepseek.svg" with { type: "file" };
+import a31 from "../../../../../crates/teacode-ui/assets/providers/devin.svg" with { type: "file" };
+import a32 from "../../../../../crates/teacode-ui/assets/providers/droid.svg" with { type: "file" };
+import a33 from "../../../../../crates/teacode-ui/assets/providers/dsh.svg" with { type: "file" };
+import a34 from "../../../../../crates/teacode-ui/assets/providers/gemini.svg" with { type: "file" };
+import a35 from "../../../../../crates/teacode-ui/assets/providers/google.svg" with { type: "file" };
+import a36 from "../../../../../crates/teacode-ui/assets/providers/goose.svg" with { type: "file" };
+import a37 from "../../../../../crates/teacode-ui/assets/providers/grok.svg" with { type: "file" };
+import a38 from "../../../../../crates/teacode-ui/assets/providers/groq.svg" with { type: "file" };
+import a39 from "../../../../../crates/teacode-ui/assets/providers/hermes.svg" with { type: "file" };
+import a40 from "../../../../../crates/teacode-ui/assets/providers/kilo.svg" with { type: "file" };
+import a41 from "../../../../../crates/teacode-ui/assets/providers/kimi.svg" with { type: "file" };
+import a42 from "../../../../../crates/teacode-ui/assets/providers/kiro.svg" with { type: "file" };
+import a43 from "../../../../../crates/teacode-ui/assets/providers/mimo.svg" with { type: "file" };
+import a44 from "../../../../../crates/teacode-ui/assets/providers/mistral.svg" with { type: "file" };
+import a45 from "../../../../../crates/teacode-ui/assets/providers/ollama.svg" with { type: "file" };
+import a46 from "../../../../../crates/teacode-ui/assets/providers/omp.svg" with { type: "file" };
+import a47 from "../../../../../crates/teacode-ui/assets/providers/openai.svg" with { type: "file" };
+import a48 from "../../../../../crates/teacode-ui/assets/providers/opencode.svg" with { type: "file" };
+import a49 from "../../../../../crates/teacode-ui/assets/providers/openrouter.svg" with { type: "file" };
+import a50 from "../../../../../crates/teacode-ui/assets/providers/qoder-cn.svg" with { type: "file" };
+import a51 from "../../../../../crates/teacode-ui/assets/providers/qwen-code.svg" with { type: "file" };
+import a52 from "../../../../../crates/teacode-ui/assets/providers/xai.svg" with { type: "file" };
 
 /** Catalog `src` -> path of the embedded image (readable with Bun.file, also inside a compiled binary). */
 export const EMOJI_ASSETS: Readonly<Record<string, string>> = {
@@ -65,41 +68,44 @@ export const EMOJI_ASSETS: Readonly<Record<string, string>> = {
   "crates/teacode-ui/assets/icons/folder.svg": a10,
   "crates/teacode-ui/assets/icons/git-branch.svg": a11,
   "crates/teacode-ui/assets/icons/list-checks.svg": a12,
-  "crates/teacode-ui/assets/icons/shield-check.svg": a13,
-  "crates/teacode-ui/assets/icons/stop-fill.svg": a14,
-  "crates/teacode-ui/assets/icons/stop.svg": a15,
-  "crates/teacode-ui/assets/icons/user.svg": a16,
-  "crates/teacode-ui/assets/icons/warning.svg": a17,
-  "crates/teacode-ui/assets/icons/x.svg": a18,
-  "crates/teacode-ui/assets/providers/anthropic.svg": a19,
-  "crates/teacode-ui/assets/providers/antigravity.svg": a20,
-  "crates/teacode-ui/assets/providers/claude.svg": a21,
-  "crates/teacode-ui/assets/providers/cline.svg": a22,
-  "crates/teacode-ui/assets/providers/codebuddy.svg": a23,
-  "crates/teacode-ui/assets/providers/codex.svg": a24,
-  "crates/teacode-ui/assets/providers/copilot.svg": a25,
-  "crates/teacode-ui/assets/providers/cursor.svg": a26,
-  "crates/teacode-ui/assets/providers/deepseek.svg": a27,
-  "crates/teacode-ui/assets/providers/devin.svg": a28,
-  "crates/teacode-ui/assets/providers/droid.svg": a29,
-  "crates/teacode-ui/assets/providers/dsh.svg": a30,
-  "crates/teacode-ui/assets/providers/gemini.svg": a31,
-  "crates/teacode-ui/assets/providers/google.svg": a32,
-  "crates/teacode-ui/assets/providers/goose.svg": a33,
-  "crates/teacode-ui/assets/providers/grok.svg": a34,
-  "crates/teacode-ui/assets/providers/groq.svg": a35,
-  "crates/teacode-ui/assets/providers/hermes.svg": a36,
-  "crates/teacode-ui/assets/providers/kilo.svg": a37,
-  "crates/teacode-ui/assets/providers/kimi.svg": a38,
-  "crates/teacode-ui/assets/providers/kiro.svg": a39,
-  "crates/teacode-ui/assets/providers/mimo.svg": a40,
-  "crates/teacode-ui/assets/providers/mistral.svg": a41,
-  "crates/teacode-ui/assets/providers/ollama.svg": a42,
-  "crates/teacode-ui/assets/providers/omp.svg": a43,
-  "crates/teacode-ui/assets/providers/openai.svg": a44,
-  "crates/teacode-ui/assets/providers/opencode.svg": a45,
-  "crates/teacode-ui/assets/providers/openrouter.svg": a46,
-  "crates/teacode-ui/assets/providers/qoder-cn.svg": a47,
-  "crates/teacode-ui/assets/providers/qwen-code.svg": a48,
-  "crates/teacode-ui/assets/providers/xai.svg": a49,
+  "crates/teacode-ui/assets/icons/pause.svg": a13,
+  "crates/teacode-ui/assets/icons/play.svg": a14,
+  "crates/teacode-ui/assets/icons/shield-check.svg": a15,
+  "crates/teacode-ui/assets/icons/stop-fill.svg": a16,
+  "crates/teacode-ui/assets/icons/stop.svg": a17,
+  "crates/teacode-ui/assets/icons/trash.svg": a18,
+  "crates/teacode-ui/assets/icons/user.svg": a19,
+  "crates/teacode-ui/assets/icons/warning.svg": a20,
+  "crates/teacode-ui/assets/icons/x.svg": a21,
+  "crates/teacode-ui/assets/providers/anthropic.svg": a22,
+  "crates/teacode-ui/assets/providers/antigravity.svg": a23,
+  "crates/teacode-ui/assets/providers/claude.svg": a24,
+  "crates/teacode-ui/assets/providers/cline.svg": a25,
+  "crates/teacode-ui/assets/providers/codebuddy.svg": a26,
+  "crates/teacode-ui/assets/providers/codex.svg": a27,
+  "crates/teacode-ui/assets/providers/copilot.svg": a28,
+  "crates/teacode-ui/assets/providers/cursor.svg": a29,
+  "crates/teacode-ui/assets/providers/deepseek.svg": a30,
+  "crates/teacode-ui/assets/providers/devin.svg": a31,
+  "crates/teacode-ui/assets/providers/droid.svg": a32,
+  "crates/teacode-ui/assets/providers/dsh.svg": a33,
+  "crates/teacode-ui/assets/providers/gemini.svg": a34,
+  "crates/teacode-ui/assets/providers/google.svg": a35,
+  "crates/teacode-ui/assets/providers/goose.svg": a36,
+  "crates/teacode-ui/assets/providers/grok.svg": a37,
+  "crates/teacode-ui/assets/providers/groq.svg": a38,
+  "crates/teacode-ui/assets/providers/hermes.svg": a39,
+  "crates/teacode-ui/assets/providers/kilo.svg": a40,
+  "crates/teacode-ui/assets/providers/kimi.svg": a41,
+  "crates/teacode-ui/assets/providers/kiro.svg": a42,
+  "crates/teacode-ui/assets/providers/mimo.svg": a43,
+  "crates/teacode-ui/assets/providers/mistral.svg": a44,
+  "crates/teacode-ui/assets/providers/ollama.svg": a45,
+  "crates/teacode-ui/assets/providers/omp.svg": a46,
+  "crates/teacode-ui/assets/providers/openai.svg": a47,
+  "crates/teacode-ui/assets/providers/opencode.svg": a48,
+  "crates/teacode-ui/assets/providers/openrouter.svg": a49,
+  "crates/teacode-ui/assets/providers/qoder-cn.svg": a50,
+  "crates/teacode-ui/assets/providers/qwen-code.svg": a51,
+  "crates/teacode-ui/assets/providers/xai.svg": a52,
 };

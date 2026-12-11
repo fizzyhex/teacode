@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -261,6 +262,58 @@ describe("discord.configure", () => {
     const status = await clients[0]!.call("discord.disable", {});
     expect(status).toMatchObject({ enabled: false, running: false, hasToken: true });
     await until(() => fake.openSockets === 0, "socket closed");
+  });
+
+  test("discord.enable turns the bot back on with the stored token, without pasting it again", async () => {
+    await configured();
+    const c = clients[0]!;
+    await c.call("discord.disable", {});
+    await until(() => fake.openSockets === 0, "socket closed");
+    const identified = fake.waitForIdentify();
+    const result = (await c.call("discord.enable", {})) as { botName: string; installUrl: string };
+    await identified;
+    expect(result.botName).toBe("Teabot");
+    expect(result.installUrl).toContain("client_id=555");
+    expect(await c.call("discord.status", {})).toMatchObject({ enabled: true, running: true, isHost: true, hasToken: true });
+  });
+
+  test("discord.enable takes over from another host", async () => {
+    writeSettings(home, {
+      discord: { token: "bot-token", applicationId: "555", botUserId: "100", ownerIds: ["1"], hostDeviceId: "other-device", enabled: true },
+    });
+    makeServer();
+    const c = await ownerClient();
+    expect(await c.call("discord.status", {})).toMatchObject({ isHost: false, running: false, hasToken: true });
+    const identified = fake.waitForIdentify();
+    await c.call("discord.enable", {});
+    await identified;
+    expect(readSettings(home).discord).toMatchObject({ hostDeviceId: server.device.id, enabled: true });
+    expect(await c.call("discord.status", {})).toMatchObject({ isHost: true, running: true });
+  });
+
+  test("discord.enable without a stored token, or with one Discord refuses, changes nothing", async () => {
+    makeServer();
+    const c = await ownerClient();
+    await expect(c.call("discord.enable", {})).rejects.toThrow(/No Discord bot/);
+    writeSettings(home, {
+      discord: { token: "stale", applicationId: "555", botUserId: "100", ownerIds: ["1"], hostDeviceId: server.device.id, enabled: false },
+    });
+    fake.route("GET", "/users/@me", () => Response.json({ message: "401: Unauthorized", code: 0 }, { status: 401 }));
+    await expect(c.call("discord.enable", {})).rejects.toThrow(/didn't accept/);
+    expect(readSettings(home).discord).toMatchObject({ enabled: false, token: "stale" });
+  });
+
+  test("discord.forget stops the bot and removes the token, leaving discord.db", async () => {
+    await configured();
+    const c = clients[0]!;
+    await until(() => existsSync(join(home, "discord.db")), "db");
+    const status = await c.call("discord.forget", {});
+    expect(status).toMatchObject({ enabled: false, running: false, hasToken: false });
+    await until(() => fake.openSockets === 0, "socket closed");
+    expect(readSettings(home).discord).toBeUndefined();
+    expect(JSON.stringify(await c.call("settings.get", {}))).not.toContain("bot-token");
+    expect(existsSync(join(home, "discord.db"))).toBe(true);
+    expect(await c.call("discord.status", {})).toMatchObject({ enabled: false, hasToken: false });
   });
 });
 

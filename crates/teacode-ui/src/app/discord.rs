@@ -1,5 +1,6 @@
 //! `/discord` sheet: connect the Discord bot (a token from Discord's developer
-//! portal), add it to servers, or disconnect it. Owner only. The token goes to
+//! portal), add it to servers, turn it on again or run it here, or disconnect it
+//! and forget the token. Owner only. The token goes to
 //! the daemon and is never shown again.
 
 use super::*;
@@ -15,8 +16,10 @@ pub(super) struct DiscordUiState {
     pub token_input: Entity<TextInput>,
     pub connecting: bool,
     pub error: Option<String>,
-    /// The first tap on Disconnect is made; the second confirms.
+    /// The first tap on Disconnect (or Forget token, when off) is made; the second confirms.
     pub confirm_disconnect: bool,
+    /// Turn on / Run here is in flight.
+    pub enabling: bool,
 }
 
 impl DiscordUiState {
@@ -30,6 +33,7 @@ impl DiscordUiState {
             connecting: false,
             error: None,
             confirm_disconnect: false,
+            enabling: false,
         }
     }
 }
@@ -41,6 +45,7 @@ pub(super) struct DiscordSnapshot {
     connecting: bool,
     error: Option<String>,
     confirm_disconnect: bool,
+    enabling: bool,
     /// The device that runs the bot, when it is not this one.
     host: Option<String>,
     token_ready: bool,
@@ -94,16 +99,34 @@ impl TeaCodeApp {
         cx.notify();
     }
 
+    /// Turn the bot on with the stored token, here (this device becomes the host).
+    fn enable_discord(&mut self, cx: &mut Context<Self>) {
+        if self.discord_ui.enabling {
+            return;
+        }
+        self.discord_ui.enabling = true;
+        self.client.call("discord.enable", "discord.enable", json!({}));
+        cx.notify();
+    }
+
+    /// Remove the stored token; the sheet goes back to the setup form.
+    fn forget_discord(&mut self, cx: &mut Context<Self>) {
+        self.discord_ui.confirm_disconnect = false;
+        self.client.call("discord.forget", "discord.forget", json!({}));
+        cx.notify();
+    }
+
     pub(super) fn handle_discord_response(&mut self, tag: &str, result: Result<Value, String>, cx: &mut Context<Self>) {
         match (tag, result) {
-            ("discord.status" | "discord.disable", Ok(val)) => {
+            ("discord.status" | "discord.disable" | "discord.forget", Ok(val)) => {
                 self.discord_ui.loading = false;
                 if let Ok(status) = serde_json::from_value::<DiscordStatus>(val) {
                     self.discord_ui.status = Some(status);
                 }
             }
-            ("discord.configure", Ok(val)) => {
+            ("discord.configure" | "discord.enable", Ok(val)) => {
                 self.discord_ui.connecting = false;
+                self.discord_ui.enabling = false;
                 if let Ok(res) = serde_json::from_value::<DiscordConfigureResult>(val) {
                     self.discord_ui.status = Some(DiscordStatus {
                         enabled: true,
@@ -125,6 +148,7 @@ impl TeaCodeApp {
             }
             (_, Err(err)) => {
                 self.discord_ui.loading = false;
+                self.discord_ui.enabling = false;
                 self.toast(err, true, cx);
             }
             _ => {}
@@ -157,6 +181,7 @@ impl TeaCodeApp {
             connecting: ui.connecting,
             error: ui.error.clone(),
             confirm_disconnect: ui.confirm_disconnect,
+            enabling: ui.enabling,
             token_ready: !ui.token_input.read(cx).value().trim().is_empty(),
         }
     }
@@ -188,12 +213,18 @@ impl TeaCodeApp {
             cx.listener(|this, _ev, _w, cx| this.close_discord_sheet(cx)),
         );
         let connected = snap.status.as_ref().is_some_and(|s| s.enabled);
+        // Off with the token still stored: Turn on, or Forget token.
+        let turned_off = !connected && snap.status.as_ref().is_some_and(|s| s.has_token);
 
-        let body: AnyElement = if connected {
+        let body: AnyElement = if connected || turned_off {
             let status = snap.status.as_ref().expect("connected");
             let name = status.bot_name.clone().unwrap_or_else(|| "Bot".into());
-            let runs_on = format!("Runs on {}", snap.host.clone().unwrap_or_else(|| self.local_device_name()));
-            let install = status.install_url.clone();
+            let runs_on = connected.then(|| format!("Runs on {}", snap.host.clone().unwrap_or_else(|| self.local_device_name())));
+            let install = status.install_url.clone().filter(|_| connected && snap.host.is_none());
+            let quiet_label = if turned_off { "Forget token" } else { "Disconnect" };
+            let enabling = snap.enabling;
+            // Another device hosts: this one can take over. Off: turn it on here.
+            let run_label = if turned_off { Some("Turn on") } else { snap.host.as_ref().map(|_| "Run here") };
             let actions = if snap.confirm_disconnect {
                 div()
                     .flex_shrink_0()
@@ -209,8 +240,14 @@ impl TeaCodeApp {
                         }),
                     )
                     .child(
-                        inline_action(SharedString::from(format!("{id_pfx}-off-ok")), "Disconnect", ActionTone::Destructive).when(live, |d| {
-                            d.on_click(cx.listener(|this, _ev, _w, cx| this.disconnect_discord(cx)))
+                        inline_action(SharedString::from(format!("{id_pfx}-off-ok")), quiet_label, ActionTone::Destructive).when(live, |d| {
+                            d.on_click(cx.listener(move |this, _ev, _w, cx| {
+                                if turned_off {
+                                    this.forget_discord(cx)
+                                } else {
+                                    this.disconnect_discord(cx)
+                                }
+                            }))
                         }),
                     )
             } else {
@@ -220,13 +257,23 @@ impl TeaCodeApp {
                     .items_center()
                     .gap(px(6.0))
                     .child(
-                        inline_action(SharedString::from(format!("{id_pfx}-off")), "Disconnect", ActionTone::Quiet).when(live, |d| {
+                        inline_action(SharedString::from(format!("{id_pfx}-off")), quiet_label, ActionTone::Quiet).when(live, |d| {
                             d.on_click(cx.listener(|this, _ev, _w, cx| {
                                 this.discord_ui.confirm_disconnect = true;
                                 cx.notify();
                             }))
                         }),
                     )
+                    .when_some(run_label, |d, label| {
+                        d.child(
+                            inline_action(
+                                SharedString::from(format!("{id_pfx}-run")),
+                                if enabling { "Starting…" } else { label },
+                                ActionTone::Primary,
+                            )
+                            .when(live && !enabling, |d| d.on_click(cx.listener(|this, _ev, _w, cx| this.enable_discord(cx)))),
+                        )
+                    })
                     .when_some(install, |d, url| {
                         d.child(
                             inline_action(SharedString::from(format!("{id_pfx}-add")), "Add to server", ActionTone::Primary).when(live, |d| {
@@ -276,7 +323,9 @@ impl TeaCodeApp {
                                 .text_color(colors::TEXT_PRIMARY())
                                 .child(name),
                         )
-                        .child(div().min_w_0().truncate().text_size(px(11.0)).text_color(colors::TEXT_MUTED()).child(runs_on)),
+                        .when_some(runs_on, |d, runs_on| {
+                            d.child(div().min_w_0().truncate().text_size(px(11.0)).text_color(colors::TEXT_MUTED()).child(runs_on))
+                        }),
                 )
                 .child(actions)
                 .into_any_element()

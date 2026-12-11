@@ -12,6 +12,9 @@ export const discordLoading = signal<boolean>(false);
 /** Whether the bot is on: the status when we have it, else what `settings.get` said. */
 export const discordEnabled = computed(() => discordStatus.value?.enabled ?? daemonSettings.value.discord?.enabled ?? false);
 
+/** Whether a token is stored (the bot can be turned on without pasting it again). */
+export const discordHasToken = computed(() => discordStatus.value?.hasToken ?? daemonSettings.value.discord?.hasToken ?? false);
+
 /** The device that runs the bot, by name; null when this one does. */
 export function discordHostName(status: DiscordStatus): string | null {
   if (status.isHost || !status.hostDeviceId) return null;
@@ -61,6 +64,36 @@ export async function connectDiscord(token: string): Promise<string | null> {
     return null;
   } catch (err) {
     return err instanceof Error && err.message ? err.message : "Could not connect to Discord.";
+  }
+}
+
+/** Turns the bot back on with the stored token, here. Resolves to the error to show, or null. */
+export async function enableDiscord(): Promise<string | null> {
+  try {
+    const res = await rpc.call<DiscordConfigureResult>("discord.enable", {});
+    discordStatus.value = {
+      enabled: true,
+      hasToken: true,
+      running: true,
+      isHost: true,
+      hostDeviceId: daemonIdentity.value?.deviceId,
+      botName: res.botName,
+      applicationId: res.applicationId,
+      installUrl: res.installUrl,
+    };
+    void loadDiscordStatus();
+    return null;
+  } catch (err) {
+    return err instanceof Error && err.message ? err.message : "Could not turn Discord on.";
+  }
+}
+
+/** Removes the stored token; the sheet goes back to the setup form. */
+export async function forgetDiscord(): Promise<void> {
+  try {
+    discordStatus.value = await rpc.call<DiscordStatus>("discord.forget", {});
+  } catch (err) {
+    showToast(err instanceof Error && err.message ? err.message : "Could not forget the token.");
   }
 }
 

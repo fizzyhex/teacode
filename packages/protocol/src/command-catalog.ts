@@ -117,6 +117,7 @@ export const COMMAND_CATALOG: readonly CatalogCommand[] = [
     level: "owner",
     surfaces: ["composer"],
   },
+  { name: "discord", description: "Connect a Discord bot to chat with teacode", level: "owner", surfaces: ["composer"] },
   {
     name: "schedule",
     hint: "[message]",

@@ -1952,6 +1952,16 @@ export class DaemonRpcServer implements UiCommandRouter {
         this.broadcastEvent({ type: "settings.updated", settings: settingsInfo(readSettings(this.home)) });
         return status;
       }
+      case "discord.enable": {
+        const result = await this.discord.enable();
+        this.broadcastEvent({ type: "settings.updated", settings: settingsInfo(readSettings(this.home)) });
+        return result;
+      }
+      case "discord.forget": {
+        const status = await this.discord.forget();
+        this.broadcastEvent({ type: "settings.updated", settings: settingsInfo(readSettings(this.home)) });
+        return status;
+      }
       case "discord.automations.list":
         return { enabled: this.discordAutomations.enabled, automations: this.discordAutomations.list().map((a) => this.discordAutomations.info(a)) };
       case "discord.automations.pause":

@@ -30,9 +30,6 @@ const PREFIX = "tc:au:";
 const MAX_LISTED = 15;
 const MAX_OUTPUT_CHARS = 600;
 
-const PAUSE = { name: "⏸️" };
-const TRASH = { name: "🗑️" };
-
 export class AutomationPanel {
   constructor(
     private readonly automations: DiscordAutomations,
@@ -138,8 +135,8 @@ export class AutomationPanel {
   }
 
   private stateGlyph(host: AutomationsHost, a: AutomationInfo): string {
-    if (a.state === "active") return glyph(host.emoji(), "next");
-    return a.pausedReason && a.pausedReason !== "Paused by hand." ? glyph(host.emoji(), "warning") : PAUSE.name;
+    if (a.state === "active") return glyph(host.emoji(), "play");
+    return a.pausedReason && a.pausedReason !== "Paused by hand." ? glyph(host.emoji(), "warning") : glyph(host.emoji(), "pause");
   }
 
   private backRow(host: AutomationsHost): APIMessageTopLevelComponent {
@@ -175,7 +172,7 @@ export class AutomationPanel {
       });
     }
     if (owner) {
-      const stop = buttonEmoji(host.emoji(), on ? "stop" : "next");
+      const stop = buttonEmoji(host.emoji(), on ? "stop" : "play");
       out.push(
         actionRow([
           {
@@ -211,19 +208,19 @@ export class AutomationPanel {
     } else lines.push("-# never run");
     const toggle: APIButtonComponent =
       a.state === "active"
-        ? { type: ComponentType.Button, style: ButtonStyle.Secondary, custom_id: `${PREFIX}pause:${a.id}`, emoji: PAUSE }
+        ? { type: ComponentType.Button, style: ButtonStyle.Secondary, custom_id: `${PREFIX}pause:${a.id}`, emoji: buttonEmoji(host.emoji(), "pause") }
         : {
             type: ComponentType.Button,
             style: ButtonStyle.Primary,
             custom_id: `${PREFIX}resume:${a.id}`,
-            emoji: buttonEmoji(host.emoji(), "next") ?? { name: "▶️" },
+            emoji: buttonEmoji(host.emoji(), "play"),
           };
     const back = buttonEmoji(host.emoji(), "back");
     return [
       textDisplay(lines.join("\n")),
       actionRow([
         toggle,
-        { type: ComponentType.Button, style: ButtonStyle.Secondary, custom_id: `${PREFIX}rm:${a.id}`, emoji: TRASH },
+        { type: ComponentType.Button, style: ButtonStyle.Secondary, custom_id: `${PREFIX}rm:${a.id}`, emoji: buttonEmoji(host.emoji(), "trash") },
         { type: ComponentType.Button, style: ButtonStyle.Secondary, custom_id: `${PREFIX}list:`, ...(back ? { emoji: back } : { label: "All" }) },
       ]),
     ];

@@ -2046,6 +2046,10 @@ export const RpcMethods = {
   "discord.status": z.object({}),
   /** Stop the bot and turn it off (the token is kept). Result: DiscordStatus. */
   "discord.disable": z.object({}),
+  /** Turn the bot back on with the stored token and make this device the host. Result: DiscordConfigureResult. */
+  "discord.enable": z.object({}),
+  /** Stop the bot and remove the token and app ids (the databases stay). Result: DiscordStatus. */
+  "discord.forget": z.object({}),
   /** Discord automations (made by agents with `tc discord automation add`). Result: { enabled, automations: AutomationInfo[] }. */
   "discord.automations.list": z.object({}),
   /** Result: the automation's AutomationInfo. */

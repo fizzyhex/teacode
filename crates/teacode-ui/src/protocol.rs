@@ -1219,7 +1219,7 @@ pub struct Author {
     pub avatar_url: Option<String>,
 }
 
-/// `discord.status` / `discord.disable`.
+/// `discord.status` / `discord.disable` / `discord.forget`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscordStatus {
@@ -1242,7 +1242,7 @@ pub struct DiscordStatus {
     pub install_url: Option<String>,
 }
 
-/// `discord.configure`.
+/// `discord.configure` / `discord.enable`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscordConfigureResult {

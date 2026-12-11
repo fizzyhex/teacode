@@ -236,11 +236,22 @@ export class DiscordService {
   // --- RPCs ---------------------------------------------------------------
 
   async configure(token: string): Promise<DiscordConfigureResult> {
-    const checked = await checkToken(this.api, token.trim());
+    return this.connect(token.trim());
+  }
+
+  /** Turn the bot back on with the stored token, on this device (making it the host). */
+  async enable(): Promise<DiscordConfigureResult> {
+    const token = readSettings(this.opts.home).discord?.token;
+    if (!token) throw new Error("No Discord bot is set up yet.");
+    return this.connect(token);
+  }
+
+  private async connect(token: string): Promise<DiscordConfigureResult> {
+    const checked = await checkToken(this.api, token);
     const kept = readSettings(this.opts.home).discord?.automationsEnabled === false ? { automationsEnabled: false } : {};
     writeSettings(this.opts.home, {
       discord: {
-        token: token.trim(),
+        token,
         applicationId: checked.applicationId,
         botUserId: checked.botUserId,
         botName: checked.botName,
@@ -275,6 +286,13 @@ export class DiscordService {
   async disable(): Promise<DiscordStatus> {
     const d = readSettings(this.opts.home).discord;
     if (d) writeSettings(this.opts.home, { discord: { ...d, enabled: false } });
+    await this.restart();
+    return this.status();
+  }
+
+  /** Stop the bot and remove the token and app ids (discord.db and the automations stay). */
+  async forget(): Promise<DiscordStatus> {
+    writeSettings(this.opts.home, { discord: undefined });
     await this.restart();
     return this.status();
   }

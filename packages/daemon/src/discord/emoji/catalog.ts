@@ -58,6 +58,9 @@ const GLYPHS: Record<string, [name: string, icon: string, rotate?: number]> = {
   clock: ["clock", "icons/clock"],
   allow: ["allow", "icons/shield-check"],
   deny: ["deny", "icons/x"],
+  pause: ["pause", "icons/pause"],
+  play: ["play", "icons/play"],
+  trash: ["trash", "icons/trash"],
 };
 
 export const EMOJI_CATALOG: readonly EmojiSpec[] = [

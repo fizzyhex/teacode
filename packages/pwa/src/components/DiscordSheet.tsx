@@ -4,12 +4,15 @@ import {
   connectDiscord,
   disconnectDiscord,
   discordEnabled,
+  discordHasToken,
+  enableDiscord,
+  forgetDiscord,
   discordHostName,
   discordLoading,
   discordSheetOpen,
   discordStatus,
 } from "../state/discord.ts";
-import { daemonSettings } from "../state/store.ts";
+import { daemonSettings, showToast } from "../state/store.ts";
 import { Icon } from "./Icon.tsx";
 import { useConfirmTap } from "./useConfirmTap.ts";
 import { useEscape } from "./useDismiss.ts";
@@ -81,6 +84,14 @@ function Connected() {
   const name = status?.botName ?? daemonSettings.value.discord?.botName ?? "Bot";
   const host = status ? discordHostName(status) : null;
   const [armed, tap] = useConfirmTap(() => void disconnectDiscord());
+  const [busy, setBusy] = useState(false);
+  const runHere = async () => {
+    if (busy) return;
+    setBusy(true);
+    const failed = await enableDiscord();
+    setBusy(false);
+    if (failed) showToast(failed);
+  };
   const where = status ? `Runs on ${host ?? "this device"}` : null;
   return (
     <div class="mesh-card">
@@ -96,11 +107,52 @@ function Connected() {
           <button type="button" class={armed ? "mesh-btn mesh-btn-danger" : "mesh-btn mesh-btn-quiet"} onClick={tap}>
             {armed ? "Tap again" : "Disconnect"}
           </button>
-          {status?.installUrl && (
-            <a class="mesh-btn mesh-btn-primary discord-link" href={status.installUrl} target="_blank" rel="noopener noreferrer">
-              Add to server
-            </a>
+          {host ? (
+            <button type="button" class="mesh-btn mesh-btn-primary" disabled={busy} onClick={() => void runHere()}>
+              {busy ? "Starting…" : "Run here"}
+            </button>
+          ) : (
+            status?.installUrl && (
+              <a class="mesh-btn mesh-btn-primary discord-link" href={status.installUrl} target="_blank" rel="noopener noreferrer">
+                Add to server
+              </a>
+            )
           )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Off, with the token still stored: turn it on again, or forget the token. */
+function TurnedOff() {
+  const status = discordStatus.value;
+  const name = status?.botName ?? daemonSettings.value.discord?.botName ?? "Bot";
+  const [busy, setBusy] = useState(false);
+  const [armed, tap] = useConfirmTap(() => void forgetDiscord());
+  const turnOn = async () => {
+    if (busy) return;
+    setBusy(true);
+    const failed = await enableDiscord();
+    setBusy(false);
+    if (failed) showToast(failed);
+  };
+  return (
+    <div class="mesh-card">
+      <div class="mesh-row">
+        <div class="mesh-avatar mesh-avatar-leaf">
+          <Icon name="chat-circle" class="icon-sm" />
+        </div>
+        <div class="mesh-row-copy">
+          <div class="mesh-row-title">{name}</div>
+        </div>
+        <div class="mesh-inline-actions">
+          <button type="button" class={armed ? "mesh-btn mesh-btn-danger" : "mesh-btn mesh-btn-quiet"} onClick={tap}>
+            {armed ? "Tap again" : "Forget token"}
+          </button>
+          <button type="button" class="mesh-btn mesh-btn-primary" disabled={busy} onClick={() => void turnOn()}>
+            {busy ? "Starting…" : "Turn on"}
+          </button>
         </div>
       </div>
     </div>
@@ -124,7 +176,15 @@ export function DiscordSheet() {
           </button>
         </div>
         <div class="mesh-sheet-body">
-          {enabled ? <Connected /> : !discordStatus.value && discordLoading.value ? <p class="mesh-empty">Loading…</p> : <SetUp />}
+          {enabled ? (
+            <Connected />
+          ) : !discordStatus.value && discordLoading.value ? (
+            <p class="mesh-empty">Loading…</p>
+          ) : discordHasToken.value ? (
+            <TurnedOff />
+          ) : (
+            <SetUp />
+          )}
         </div>
       </div>
     </div>
