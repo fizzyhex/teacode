@@ -7,7 +7,7 @@ const rl = createInterface({ input: process.stdin });
 let nextId = 1000;
 const pending = new Map<number, (result: unknown) => void>();
 let cancelPrompt: (() => void) | null = null;
-const sessions = new Map<string, { model: string; effort: string; cwd?: string; forkedFrom?: string }>();
+const sessions = new Map<string, { model: string; effort: string; cwd?: string; forkedFrom?: string; rules?: string }>();
 
 function send(msg: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...msg })}\n`);
@@ -79,7 +79,7 @@ async function handle(msg: any): Promise<void> {
         return;
       }
       const sessionId = `s${sessions.size + 1}`;
-      const s = { model: "mock-large", effort: "medium", cwd: params.cwd as string };
+      const s = { model: "mock-large", effort: "medium", cwd: params.cwd as string, rules: params._meta?.rules as string | undefined };
       sessions.set(sessionId, s);
       send({ id, result: { sessionId, configOptions: configOptions(s) } });
       return;
@@ -91,7 +91,7 @@ async function handle(msg: any): Promise<void> {
         return;
       }
       const sessionId = `s${sessions.size + 1}`;
-      const s = { ...from, cwd: params.cwd as string, forkedFrom: params.sessionId as string };
+      const s = { ...from, cwd: params.cwd as string, forkedFrom: params.sessionId as string, rules: params._meta?.rules as string | undefined };
       sessions.set(sessionId, s);
       send({ id, result: { sessionId, configOptions: configOptions(s) } });
       return;
@@ -110,6 +110,13 @@ async function handle(msg: any): Promise<void> {
     case "session/prompt": {
       const sid = params.sessionId as string;
       const s = sessions.get(sid)!;
+      if (JSON.stringify(params.prompt).includes("REPORT_PROMPT")) {
+        // The session's rules (`_meta.rules`) and the prompt's text, as received.
+        const prompt = (params.prompt as Array<{ text?: string }>).map((b) => b.text ?? "").join("");
+        update(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: JSON.stringify({ sessionId: sid, rules: s.rules ?? null, prompt }) } });
+        send({ id, result: { stopReason: "end_turn" } });
+        return;
+      }
       if (JSON.stringify(params.prompt).includes("REPORT_INPUT")) {
         const report = await describeInput(params.prompt);
         update(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: JSON.stringify(report) } });

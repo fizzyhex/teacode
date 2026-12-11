@@ -1,5 +1,8 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
+import type { AgentRole } from "@teacode/protocol";
 import { resolveCwd } from "../storage/paths.ts";
+// Embedded into the compiled daemon (`bun build --compile` inlines text imports).
+import discordProse from "../discord/prose.md" with { type: "text" };
 
 const STATIC_SYSTEM_PROMPT_BASE = `You are the user's agent.
 
@@ -69,6 +72,43 @@ export const AGY_STATIC_SYSTEM_PROMPT = `${STATIC_SYSTEM_PROMPT_BASE}
 
 Images the user attaches are included in their message itself: look at them there. Images in tool results (\`tc read\`, browser captures) are saved to disk and shown as \`[Resource offloaded to file:///…]\`: open that file with \`read_file\` to see the image. \`tc read\` reads text and images only: for any other file type (PDF, audio, video and so on), use \`read_file\`.
 `;
+
+/** Where a session's replies are read, when not the teacode app: Discord posts them as chat messages. */
+export type SessionSurface = "discord";
+
+/**
+ * How to write for Discord: the user's writing guide (discord/prose.md,
+ * embedded at build time) and how teacode posts a short reply. Static, so a
+ * Discord session's system prompt stays byte-identical from turn to turn.
+ */
+export const DISCORD_SURFACE_PROMPT = `## Discord
+
+Your replies in this session are posted to Discord, as chat messages. Write them by this guide:
+
+${discordProse.trim()}
+
+In short replies, each line you write is sent as its own Discord message, so break lines where a person would hit send.`;
+
+/** The built-in loop's main-chat system prompt for a Discord session. */
+export const DISCORD_STATIC_SYSTEM_PROMPT = `${STATIC_SYSTEM_PROMPT}
+${DISCORD_SURFACE_PROMPT}
+`;
+
+/** AGY's main-chat system prompt for a Discord session (its `teacode-discord` agent). */
+export const AGY_DISCORD_SYSTEM_PROMPT = `${AGY_STATIC_SYSTEM_PROMPT}
+${DISCORD_SURFACE_PROMPT}
+`;
+
+/**
+ * The system prompt for the built-in loop. Only a main chat's default agent
+ * writes for the session's surface: a subagent answers its parent, and
+ * researcher and licensing agents keep their own prompts.
+ */
+export function systemPromptFor(role: AgentRole, surface?: SessionSurface): string {
+  if (role === "researcher") return RESEARCHER_SYSTEM_PROMPT;
+  if (role === "licensing") return LICENSING_SYSTEM_PROMPT;
+  return surface === "discord" ? DISCORD_STATIC_SYSTEM_PROMPT : STATIC_SYSTEM_PROMPT;
+}
 
 /**
  * Strictly static system prompt for `researcher` agents.

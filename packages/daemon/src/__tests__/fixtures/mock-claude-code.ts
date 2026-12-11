@@ -25,6 +25,12 @@ const settingsEnv: Record<string, string> = settingsPath ? (JSON.parse(readFileS
 const modeAt = argv.indexOf("--permission-mode");
 const askedMode = modeAt >= 0 ? argv[modeAt + 1] : null;
 let permissionMode = askedMode === "auto" && settingsEnv.CLAUDE_CODE_AUTO_MODE_MODEL === "refuse-me" ? "default" : (askedMode ?? "default");
+// `--append-system-prompt <text>` or `--append-system-prompt-file <file>`: what it adds to the system prompt.
+const appendAt = argv.indexOf("--append-system-prompt");
+const appendFileAt = argv.indexOf("--append-system-prompt-file");
+const appendSystemPrompt =
+  appendFileAt >= 0 ? readFileSync(argv[appendFileAt + 1]!, "utf8") : appendAt >= 0 ? (argv[appendAt + 1] ?? null) : null;
+const appendSystemPromptFile = appendFileAt >= 0 ? argv[appendFileAt + 1]! : null;
 
 const REJECTION =
   "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed.";
@@ -76,6 +82,9 @@ function onUser(text: string): void {
     askedMode,
     settingsPath,
     settingsEnv,
+    appendSystemPrompt,
+    appendSystemPromptFile,
+    prompt: text,
   };
   send({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: JSON.stringify(report) } } });
   send({

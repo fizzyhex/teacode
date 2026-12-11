@@ -41,7 +41,7 @@ import { defaultSessionsRoot, displayFolder, pendingFolderPath } from "./session
 import { transcriptMessages } from "./user-messages.ts";
 import { keptOutput } from "../tools/kept-output.ts";
 import { compactionInfos, isContextBoundary } from "../context/active-context.ts";
-import { responseEditedTipNote, responseWrittenTipNote } from "../context/system-prompt.ts";
+import { responseEditedTipNote, responseWrittenTipNote, type SessionSurface } from "../context/system-prompt.ts";
 import { legacyStepReplies, withStepReplies } from "./step-replies.ts";
 import { backfillTurnPerf } from "../engine/turn-perf.ts";
 
@@ -292,6 +292,11 @@ export interface SessionMeta {
   approvalMode?: ApprovalMode;
   /** This session's reviewer for Auto review, over the agent's and the default. */
   reviewer?: ReviewerConfig;
+  /**
+   * Where the session's replies are read, when not only in teacode (Discord posts
+   * them as chat messages). Picks the main chat's system prompt; forks inherit it.
+   */
+  surface?: SessionSurface;
   /** Non-null if a turn was in flight when the daemon last persisted state */
   inFlightTurnId?: string | null;
 }

@@ -3,7 +3,6 @@ import { pathToFileURL } from "node:url";
 import type { AgentCommand, ModelInfo, PermissionOption, ProviderAuthMethod, ReasoningLevel } from "@teacode/protocol";
 import { acpCommands } from "./command-catalog.ts";
 import type { ProviderSpec } from "../../providers/catalog.ts";
-import { LICENSING_SYSTEM_PROMPT } from "../../context/system-prompt.ts";
 import { resolveCwd } from "../../storage/paths.ts";
 import { inlineImagesNote, latestUserImages, prepareImageForModel } from "../image-prep.ts";
 import { inferModelModalities } from "../modalities.ts";
@@ -12,13 +11,15 @@ import {
   buildDiff,
   ChunkQueue,
   isTeacodeBashTool,
-  NATIVE_AGENT_INSTRUCTIONS,
   NativeSessionBindings,
+  nativeAgentInstructions,
   oneLine,
   promptForTurn,
   reasoningFromVendor,
   isInterruptRejection,
   sameCwd,
+  surfaceChangeNote,
+  surfaceKey,
   teacodeMcpServer,
   isSessionKeyOf,
 } from "./common.ts";
@@ -378,6 +379,8 @@ interface LiveSession {
   controls: AcpSessionControls;
   modelValue?: string;
   effortValue?: string;
+  /** The session surface it was told to write for (instructions, or a note since; see surfaceKey). */
+  surface: string;
 }
 
 interface ToolState {
@@ -586,8 +589,11 @@ export class AcpProviderAdapter implements ModelProviderAdapter {
     const mcpServers = mcp
       ? [{ name: mcp.name, command: mcp.command, args: mcp.args, env: Object.entries(mcp.env).map(([name, value]) => ({ name, value })) }]
       : [];
-    const instructions = req.role === "licensing" ? LICENSING_SYSTEM_PROMPT : NATIVE_AGENT_INSTRUCTIONS;
+    // Agents that take rules (`_meta.rules`) get them with every session they open; the
+    // others read them in a new session's first prompt (see runTurn).
+    const instructions = nativeAgentInstructions(req);
     const meta = agent.spec.instructions === "meta-rules" ? { _meta: { rules: instructions } } : {};
+    const surface = surfaceKey(req.surface);
 
     let bound = this.bindings.get(key, agent.spec.id);
     const caps = agent.capabilities;
@@ -599,6 +605,8 @@ export class AcpProviderAdapter implements ModelProviderAdapter {
       // A forked teacode session's first turn: the agent copies the source
       // session (`session/fork`), if it can. Otherwise the transcript is replayed.
       const forkOf = bound.forkOf;
+      // The copy carries on from the source's conversation, told what the source was.
+      const told = bound.surface ?? "";
       this.bindings.delete(key);
       bound = undefined;
       if (sessionCaps.fork && sameFolder) {
@@ -612,9 +620,10 @@ export class AcpProviderAdapter implements ModelProviderAdapter {
               acpSessionId,
               cwd,
               controls: parseSessionControls(result),
+              surface: told,
             };
             this.live.set(key, session);
-            this.bindings.set(key, { providerId: agent.spec.id, vendorSessionId: acpSessionId, cwd });
+            this.bindings.set(key, { providerId: agent.spec.id, vendorSessionId: acpSessionId, cwd, ...(told ? { surface: told } : {}) });
             return { session, fresh: false };
           }
         } catch (err) {
@@ -634,6 +643,7 @@ export class AcpProviderAdapter implements ModelProviderAdapter {
           acpSessionId: bound.vendorSessionId,
           cwd,
           controls: parseSessionControls(result),
+          surface: bound.surface ?? "",
         };
         this.live.set(key, session);
         return { session, fresh: false };
@@ -652,10 +662,22 @@ export class AcpProviderAdapter implements ModelProviderAdapter {
       acpSessionId,
       cwd,
       controls: parseSessionControls(result),
+      surface,
     };
     this.live.set(key, session);
-    this.bindings.set(key, { providerId: agent.spec.id, vendorSessionId: acpSessionId, cwd });
+    this.bindings.set(key, { providerId: agent.spec.id, vendorSessionId: acpSessionId, cwd, ...(surface ? { surface } : {}) });
     return { session, fresh: true };
+  }
+
+  /** The session was told (in a prompt) to write for the session's surface now: tell it once. */
+  private markToldSurface(key: string, session: LiveSession, req: StreamRequest): void {
+    const surface = surfaceKey(req.surface);
+    session.surface = surface;
+    const bound = this.bindings.get(key, session.providerId);
+    if (bound?.vendorSessionId === session.acpSessionId) {
+      const { updatedAt: _updatedAt, surface: _surface, ...rest } = bound;
+      this.bindings.set(key, { ...rest, ...(surface ? { surface } : {}) });
+    }
   }
 
   private async applyModel(agent: AcpAgent, session: LiveSession, req: StreamRequest): Promise<void> {
@@ -825,15 +847,15 @@ export class AcpProviderAdapter implements ModelProviderAdapter {
     req.signal?.addEventListener("abort", onAbort, { once: true });
 
     try {
-      const text = promptForTurn(req.messages, {
+      const prompt = promptForTurn(req.messages, {
         fresh,
-        instructions:
-          agent.spec.instructions === "meta-rules"
-            ? undefined
-            : req.role === "licensing"
-              ? LICENSING_SYSTEM_PROMPT
-              : NATIVE_AGENT_INSTRUCTIONS,
+        instructions: agent.spec.instructions === "meta-rules" ? undefined : nativeAgentInstructions(req),
       });
+      // ACP has no way to change a session's instructions: one carrying on under
+      // another surface's (resumed, forked, or live) reads the change once here.
+      const surfaceNote = fresh ? null : surfaceChangeNote(req, session.surface);
+      if (surfaceNote) this.markToldSurface(key, session, req);
+      const text = surfaceNote ? `${surfaceNote}\n\n${prompt}` : prompt;
       const result = await agent.request(
         "session/prompt",
         { sessionId: session.acpSessionId, prompt: await acpPromptBlocks(text, req.messages, agent.acceptsImages) },

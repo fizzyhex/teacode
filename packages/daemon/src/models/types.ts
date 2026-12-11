@@ -1,3 +1,4 @@
+import type { SessionSurface } from "../context/system-prompt.ts";
 import type {
   AgentRole,
   CacheStats,
@@ -157,6 +158,11 @@ export interface StreamRequest {
   tools: ToolDefinition[];
   reasoning: ReasoningLevel;
   cwd?: string;
+  /**
+   * The session's surface, for a main chat's default agent only (see
+   * systemPromptFor): vendor agents add the matching instructions to theirs.
+   */
+  surface?: SessionSurface;
   signal?: AbortSignal;
 }
 

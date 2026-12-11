@@ -13,8 +13,10 @@ import { ProviderManager } from "../providers/manager.ts";
 import {
   AgyAcpClient,
   AgyAcpProviderAdapter,
+  ensureTeacodeDiscordAgyAgent,
   ensureTeacodeLicensingAgyAgent,
   ensureTeacodeResearcherAgyAgent,
+  TEACODE_AGY_DISCORD_AGENT_NAME,
 } from "./agy-acp.ts";
 import { isTestRun } from "../vendor-guard.ts";
 import { buildSyntheticLicensingModels } from "./licensing.ts";
@@ -83,6 +85,7 @@ export class ModelRegistry {
   private readonly agyClient: AgyAcpClient;
   private readonly agyResearcherClient: AgyAcpClient;
   private readonly agyLicensingClient: AgyAcpClient;
+  private readonly agyDiscordClient: AgyAcpClient;
   private readonly agyAdapter: AgyAcpProviderAdapter;
   private readonly customAdapters: Map<string, ModelProviderAdapter>;
   private readonly enableAgyProbe: boolean;
@@ -110,10 +113,12 @@ export class ModelRegistry {
       "teacode-licensing",
       ensureTeacodeLicensingAgyAgent,
     );
+    this.agyDiscordClient = new AgyAcpClient("agy", TEACODE_AGY_DISCORD_AGENT_NAME, ensureTeacodeDiscordAgyAgent);
     this.agyAdapter = new AgyAcpProviderAdapter(
       this.agyClient,
       this.agyResearcherClient,
       this.agyLicensingClient,
+      this.agyDiscordClient,
     );
     this.customAdapters = opts.customAdapters ?? new Map();
     // Under tests a registry built without options probes nothing (no agy, no vendor
@@ -700,6 +705,7 @@ export class ModelRegistry {
     this.compatRetryTimer = null;
     this.agyClient.stop();
     this.agyResearcherClient.stop();
+    this.agyDiscordClient.stop();
     this.providers?.shutdown();
   }
 }

@@ -9,6 +9,8 @@ let nextId = 1000;
 let threadPolicy: unknown = null;
 let threadsStarted = 0;
 const threadCwds = new Map<string, string>();
+/** Each thread's `developerInstructions`, as the last thread/start, resume or fork gave them. */
+const threadDeveloperInstructions = new Map<string, string | null>();
 const pending = new Map<number, (result: unknown) => void>();
 /** Requests a test asks about (thread/turns/list, thread/fork), in order. */
 const methods: string[] = [];
@@ -67,6 +69,8 @@ async function runTurn(threadId: string, params: any): Promise<void> {
     turnCwd: params.cwd ?? null,
     forkedFrom: forks.get(threadId) ?? null,
     methods,
+    developerInstructions: threadDeveloperInstructions.get(threadId) ?? null,
+    input: (params.input as Array<{ text?: string }>).map((i) => i.text ?? "").join(""),
   };
   send({ method: "item/agentMessage/delta", params: { threadId, delta: JSON.stringify(report) } });
   send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed" } } });
@@ -91,6 +95,7 @@ async function handle(msg: any): Promise<void> {
       // A new thread each thread/start (thread-1, thread-2...); a resume keeps its id.
       const threadId = params.threadId ?? `thread-${++threadsStarted}`;
       threadCwds.set(threadId, params.cwd);
+      threadDeveloperInstructions.set(threadId, params.developerInstructions ?? null);
       send({ id, result: { thread: { id: threadId } } });
       return;
     }
@@ -107,6 +112,7 @@ async function handle(msg: any): Promise<void> {
       }
       const threadId = `thread-${++threadsStarted}`;
       threadCwds.set(threadId, params.cwd);
+      threadDeveloperInstructions.set(threadId, params.developerInstructions ?? null);
       forks.set(threadId, { from: params.threadId, lastTurnId: params.lastTurnId ?? null });
       send({ id, result: { thread: { id: threadId, forkedFromId: params.threadId } } });
       return;

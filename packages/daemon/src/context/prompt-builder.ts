@@ -4,7 +4,7 @@ import type { CanonicalMessage, ToolDefinition, ToolResultMedia } from "../model
 import { activeContext, latestBoundaryIndex } from "./active-context.ts";
 import { reasoningTokensOf } from "./compaction.ts";
 import { BASH_TOOL_DESCRIPTION, BASH_TOOL_INPUT_SCHEMA } from "../tools/bash-tool-schema.ts";
-import { LICENSING_SYSTEM_PROMPT, RESEARCHER_SYSTEM_PROMPT, STATIC_SYSTEM_PROMPT } from "./system-prompt.ts";
+import { systemPromptFor, type SessionSurface } from "./system-prompt.ts";
 
 /**
  * Read-only tool set for `licensing` agents (pure text + read_file, no shell).
@@ -55,6 +55,8 @@ export function buildToolDefinitions(): ToolDefinition[] {
 export function buildMessagesFromLog(
   entries: SessionLogEntry[],
   role: AgentRole = "default",
+  /** The session's surface, for a main chat (see systemPromptFor). */
+  surface?: SessionSurface,
 ): {
   systemPrompt: string;
   messages: CanonicalMessage[];
@@ -161,12 +163,7 @@ export function buildMessagesFromLog(
   }
 
   return {
-    systemPrompt:
-      role === "researcher"
-        ? RESEARCHER_SYSTEM_PROMPT
-        : role === "licensing"
-          ? LICENSING_SYSTEM_PROMPT
-          : STATIC_SYSTEM_PROMPT,
+    systemPrompt: systemPromptFor(role, surface),
     messages,
   };
 }

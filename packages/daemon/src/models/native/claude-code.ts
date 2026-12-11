@@ -1,12 +1,11 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import type { AgentCommand, ModelInfo, PermissionOption, ReasoningLevel, UsageLimit } from "@teacode/protocol";
 import { AgentCommandCatalog, claudeCommands, leadingSlashCommand } from "./command-catalog.ts";
 import type { ProviderSpec } from "../../providers/catalog.ts";
-import { LICENSING_SYSTEM_PROMPT } from "../../context/system-prompt.ts";
-import { resolveCwd } from "../../storage/paths.ts";
+import { getDefaultStoragePaths, getSessionTmpDir, resolveCwd } from "../../storage/paths.ts";
 import { inlineImagesNote, latestUserImages, prepareImageForModel } from "../image-prep.ts";
 import { inferModelModalities } from "../modalities.ts";
 import type { CanonicalMessage, ModelProviderAdapter, StreamChunk, StreamRequest } from "../types.ts";
@@ -16,11 +15,14 @@ import {
   isTeacodeBashTool,
   NATIVE_AGENT_INSTRUCTIONS,
   NativeSessionBindings,
+  nativeAgentInstructions,
   oneLine,
   promptForTurn,
   reasoningFromVendor,
   isInterruptRejection,
   sameCwd,
+  surfaceChangeNote,
+  surfaceKey,
   teacodeMcpServer,
   isSessionKeyOf,
 } from "./common.ts";
@@ -394,6 +396,8 @@ class ClaudeCodeSession {
   readonly approvalKey: string;
   /** The teacode session whose approval mode this follows. */
   private readonly approvalSessionId: string;
+  /** The session surface its system prompt was written for ("" for TeaCode alone; see surfaceKey). */
+  readonly surface: string;
 
   constructor(
     private readonly spec: ProviderSpec,
@@ -408,6 +412,10 @@ class ClaudeCodeSession {
       fork?: { at?: string };
       mcpConfig?: string;
       systemPrompt?: string;
+      /** Read instead of `systemPrompt` (`--append-system-prompt-file`): a long prompt stays off the command line. */
+      systemPromptFile?: string;
+      /** The session surface the system prompt is written for (see surfaceKey). */
+      surface?: string;
       onSessionId: (id: string) => void;
       onExit: () => void;
       /** The teacode session whose main chat this process serves; only those predict prompts. */
@@ -427,6 +435,7 @@ class ClaudeCodeSession {
     this.effort = opts.effort;
     this.cwd = opts.cwd;
     this.suggestFor = opts.suggestFor;
+    this.surface = opts.surface ?? "";
     const argv = [
       opts.binaryPath,
       "-p",
@@ -440,8 +449,9 @@ class ClaudeCodeSession {
       "stdio",
       "--setting-sources",
       "user,project,local",
-      "--append-system-prompt",
-      opts.systemPrompt ?? NATIVE_AGENT_INSTRUCTIONS,
+      ...(opts.systemPromptFile
+        ? ["--append-system-prompt-file", opts.systemPromptFile]
+        : ["--append-system-prompt", opts.systemPrompt ?? NATIVE_AGENT_INSTRUCTIONS]),
     ];
     if (opts.model !== "default") argv.push("--model", opts.model);
     if (opts.effort) argv.push("--effort", opts.effort);
@@ -856,6 +866,22 @@ export interface ClaudeBinarySource {
 }
 
 /** Write an `--mcp-config` file readable only by this user; the caller deletes it when Claude exits. */
+/** The system prompt for `--append-system-prompt-file`, in the session's tmp folder; removed when Claude exits. */
+function writeSystemPromptFile(text: string, sessionId: string | undefined): string {
+  let dir = tmpdir();
+  if (sessionId) {
+    try {
+      dir = getSessionTmpDir(getDefaultStoragePaths(), sessionId);
+    } catch {
+      // Not a session id the store would make: the system tmp folder.
+    }
+  }
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, `claude-system-prompt-${randomBytes(6).toString("hex")}.md`);
+  writeFileSync(path, text, "utf8");
+  return path;
+}
+
 export function writeMcpConfigFile(config: unknown): string {
   const path = join(tmpdir(), `teacode-mcp-${randomBytes(8).toString("hex")}.json`);
   writePrivateFileAtomic(path, JSON.stringify(config));
@@ -960,13 +986,17 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
     const key = `${req.sessionKey ?? "default"}:${req.role ?? "default"}`;
     const cwd = resolveCwd(req.cwd);
     const effort = req.model.supportsReasoning && req.reasoning !== "none" ? req.reasoning : undefined;
+    const surface = surfaceKey(req.surface);
     let session = this.sessions.get(key);
     let fresh = false;
+    /** How to write now, for a conversation whose system prompt says otherwise. */
+    let surfaceNote: string | null = null;
 
-    if (session?.proc.isAlive && !session.busy && (!sameCwd(session.cwd, cwd) || session.approvalKey !== launch.key || (session.permissionMode !== null) !== (launch.permissionMode !== null))) {
+    if (session?.proc.isAlive && !session.busy && (!sameCwd(session.cwd, cwd) || session.approvalKey !== launch.key || (session.permissionMode !== null) !== (launch.permissionMode !== null) || session.surface !== surface)) {
       // The session's folder changed: a Claude process can't move, so end it
       // and start one in the new folder. The same for the approval env (or
-      // leaving / entering the user's own default mode): it resumes.
+      // leaving / entering the user's own default mode), and for a new session
+      // surface (its system prompt, which Claude reads at launch): it resumes.
       this.sessions.delete(key);
       session.retire();
       session = undefined;
@@ -1002,6 +1032,10 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
         // this one from the new folder: start fresh, seeded with the transcript.
         binding = undefined;
       }
+      // Claude keeps a conversation's system prompt as first sent until it is
+      // compacted (`--system-prompt-snapshot`), so one carrying on under
+      // another surface's hears about the change in its next prompt.
+      if (binding && !text) surfaceNote = surfaceChangeNote(req, binding.surface);
       const mcp = req.role === "licensing" ? null : teacodeMcpServer(this.daemonHttpUrl, req, this.daemonToken);
       // The MCP env carries the daemon callback token, so it goes in a private
       // file rather than on Claude's command line (where `ps` would show it).
@@ -1012,6 +1046,10 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
       const forkOf = binding?.forkOf;
       let gotId = false;
       const settingsFile = Object.keys(launch.env).length > 0 ? writeClaudeSettingsFile(launch.env) : undefined;
+      const instructions = nativeAgentInstructions(req);
+      // The Discord writing guide makes the prompt long: a file keeps it off the
+      // command line (Windows caps one at 32K characters, 8K through a .cmd shim).
+      const systemPromptFile = surface ? writeSystemPromptFile(instructions, req.sessionId) : undefined;
       const mainChat = !req.subagentId && (!req.role || req.role === "default");
       const suggestFor = mainChat && req.sessionId ? req.sessionId : undefined;
       session = new ClaudeCodeSession(this.spec, this.permissions, {
@@ -1024,7 +1062,9 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
         },
         binaryPath: this.binaries.binaryFor(this.spec.id),
         cwd,
-        systemPrompt: req.role === "licensing" ? LICENSING_SYSTEM_PROMPT : NATIVE_AGENT_INSTRUCTIONS,
+        systemPrompt: instructions,
+        systemPromptFile,
+        surface,
         model: req.model.id,
         effort,
         resume: forkOf ?? binding?.vendorSessionId,
@@ -1035,13 +1075,14 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
           // A fork's copy has its own id: the source's never becomes this binding.
           if (forkOf && id === forkOf) return;
           gotId = true;
-          this.bindings.set(key, { providerId: this.spec.id, vendorSessionId: id, cwd });
+          this.bindings.set(key, { providerId: this.spec.id, vendorSessionId: id, cwd, ...(surface ? { surface } : {}) });
         },
         onExit: () => {
           // A fork Claude couldn't make (the fork point is gone): the next turn replays the transcript.
           if (forkOf && !gotId && this.bindings.get(key, this.spec.id)?.forkOf === forkOf) this.bindings.delete(key);
           if (mcpConfig) rmSync(mcpConfig, { force: true });
           if (settingsFile) rmSync(settingsFile, { force: true });
+          if (systemPromptFile) rmSync(systemPromptFile, { force: true });
           if (this.sessions.get(key) === session) this.sessions.delete(key);
         },
       });
@@ -1055,7 +1096,8 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
       req.signal?.removeEventListener("abort", onAbort);
       this.permissions.cancelSession(req.sessionId ?? "", req.subagentId);
     });
-    active.runTurn(req, queue, text ?? this.promptText(req, fresh), images);
+    const prompt = text ?? this.promptText(req, fresh);
+    active.runTurn(req, queue, surfaceNote ? `${surfaceNote}\n\n${prompt}` : prompt, images);
   }
 
   /**

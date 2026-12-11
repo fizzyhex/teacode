@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import { isAbsolute, resolve } from "node:path";
 import type { ModelInfo, PermissionOption, ReasoningLevel, ToolReview, UsageLimit } from "@teacode/protocol";
 import type { ProviderSpec } from "../../providers/catalog.ts";
-import { LICENSING_SYSTEM_PROMPT } from "../../context/system-prompt.ts";
 import { resolveCwd } from "../../storage/paths.ts";
 import { codexImportedServerNames } from "../../mcp/mcp-config.ts";
 import { inlineImagesNote, latestUserImages, prepareImageFile } from "../image-prep.ts";
@@ -13,13 +12,15 @@ import {
   ChunkQueue,
   countDiffLines,
   isTeacodeBashTool,
-  NATIVE_AGENT_INSTRUCTIONS,
   NativeSessionBindings,
   type NativeSessionBinding,
+  nativeAgentInstructions,
   oneLine,
   promptForTurn,
   reasoningFromVendor,
   sameCwd,
+  surfaceChangeNote,
+  surfaceKey,
   teacodeMcpServer,
   withoutNativeDelivered,
   isSessionKeyOf,
@@ -625,7 +626,8 @@ export interface CodexBinarySource {
 /** `ModelProviderAdapter` for Codex via `codex app-server`. */
 export class CodexAppServerAdapter implements ModelProviderAdapter {
   private server: CodexServer | null = null;
-  private readonly threads = new Map<string, { threadId: string; generation: number }>();
+  /** `surface`: the session surface the thread was told to write for (see surfaceKey). */
+  private readonly threads = new Map<string, { threadId: string; generation: number; surface: string }>();
   private daemonHttpUrl?: string;
   private daemonToken?: string;
 
@@ -687,28 +689,43 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
     return config;
   }
 
-  private async openThread(server: CodexServer, req: StreamRequest, key: string): Promise<{ threadId: string; fresh: boolean }> {
+  /**
+   * The thread for `key`: the live one, a resumed or forked one, or a new one.
+   * `toldSurface`: the session surface its instructions (or a note since) were
+   * written for, as `surfaceKey` gives it (see surfaceChangeNote).
+   */
+  private async openThread(
+    server: CodexServer,
+    req: StreamRequest,
+    key: string,
+  ): Promise<{ threadId: string; fresh: boolean; toldSurface: string }> {
     const known = this.threads.get(key);
     const cwd = resolveCwd(req.cwd);
+    const binding = (threadId: string, surface: string) => ({ providerId: this.spec.id, vendorSessionId: threadId, cwd, ...(surface ? { surface } : {}) });
     if (known && known.generation === server.generation) {
       // turn/start carries the new folder; remember it for resumes after a restart.
       const bound = this.bindings.get(key, this.spec.id);
       if (bound && bound.vendorSessionId === known.threadId && !sameCwd(bound.cwd ?? cwd, cwd)) {
-        this.bindings.set(key, { providerId: this.spec.id, vendorSessionId: known.threadId, cwd });
+        this.bindings.set(key, binding(known.threadId, known.surface));
       }
-      return { threadId: known.threadId, fresh: false };
+      return { threadId: known.threadId, fresh: false, toldSurface: known.surface };
     }
     await server.start();
     const config = this.threadConfig(req);
+    // The instructions for the session's surface now. A thread that carries on
+    // gets them as config (Codex's own compaction rebuilds its context with
+    // them); its history keeps the ones it started with.
+    const developerInstructions = nativeAgentInstructions(req);
     let bound = this.bindings.get(key, this.spec.id);
     if (bound?.forkOf) {
       // A forked teacode session's first turn: Codex copies the source thread
       // through the last turn it had finished when the session was forked.
       try {
-        const threadId = await this.forkThread(server, req, bound, cwd, config);
-        this.threads.set(key, { threadId, generation: server.generation });
-        this.bindings.set(key, { providerId: this.spec.id, vendorSessionId: threadId, cwd });
-        return { threadId, fresh: false };
+        const threadId = await this.forkThread(server, req, bound, cwd, config, developerInstructions);
+        const told = bound.surface ?? "";
+        this.threads.set(key, { threadId, generation: server.generation, surface: told });
+        this.bindings.set(key, binding(threadId, told));
+        return { threadId, fresh: false, toldSurface: told };
       } catch {
         // Can't fork it (gone, too old, or the source moved on): replay the transcript.
         this.bindings.delete(key);
@@ -717,26 +734,39 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
     }
     if (bound) {
       try {
-        const res = await server.request("thread/resume", { threadId: bound.vendorSessionId, cwd, ...codexThreadPolicy(await this.permissions.vendorPlan(req.sessionId ?? "", this.spec.id)), config, excludeTurns: true }, 60_000);
+        const res = await server.request("thread/resume", { threadId: bound.vendorSessionId, cwd, ...codexThreadPolicy(await this.permissions.vendorPlan(req.sessionId ?? "", this.spec.id)), config, developerInstructions, excludeTurns: true }, 60_000);
         const threadId = (res.thread as { id?: string } | undefined)?.id ?? bound.vendorSessionId;
-        this.threads.set(key, { threadId, generation: server.generation });
-        if (!sameCwd(bound.cwd ?? cwd, cwd)) this.bindings.set(key, { providerId: this.spec.id, vendorSessionId: threadId, cwd });
-        return { threadId, fresh: false };
+        const told = bound.surface ?? "";
+        this.threads.set(key, { threadId, generation: server.generation, surface: told });
+        if (!sameCwd(bound.cwd ?? cwd, cwd)) this.bindings.set(key, binding(threadId, told));
+        return { threadId, fresh: false, toldSurface: told };
       } catch {
         // No rollout for that thread any more: start fresh with the transcript.
       }
     }
-    const instructions = req.role === "licensing" ? LICENSING_SYSTEM_PROMPT : NATIVE_AGENT_INSTRUCTIONS;
     const res = await server.request(
       "thread/start",
-      { cwd, ...codexThreadPolicy(await this.permissions.vendorPlan(req.sessionId ?? "", this.spec.id)), config, developerInstructions: instructions, ...(req.model.id !== "default" ? { model: req.model.id } : {}) },
+      { cwd, ...codexThreadPolicy(await this.permissions.vendorPlan(req.sessionId ?? "", this.spec.id)), config, developerInstructions, ...(req.model.id !== "default" ? { model: req.model.id } : {}) },
       60_000,
     );
     const threadId = (res.thread as { id?: string } | undefined)?.id;
     if (!threadId) throw new Error("Codex returned no thread id");
-    this.threads.set(key, { threadId, generation: server.generation });
-    this.bindings.set(key, { providerId: this.spec.id, vendorSessionId: threadId, cwd });
-    return { threadId, fresh: true };
+    const surface = surfaceKey(req.surface);
+    this.threads.set(key, { threadId, generation: server.generation, surface });
+    this.bindings.set(key, binding(threadId, surface));
+    return { threadId, fresh: true, toldSurface: surface };
+  }
+
+  /** The thread was told (in a turn's input) to write for the session's surface now: tell it once. */
+  private markToldSurface(key: string, threadId: string, req: StreamRequest): void {
+    const surface = surfaceKey(req.surface);
+    const known = this.threads.get(key);
+    if (known?.threadId === threadId) known.surface = surface;
+    const bound = this.bindings.get(key, this.spec.id);
+    if (bound?.vendorSessionId === threadId) {
+      const { updatedAt: _updatedAt, surface: _surface, ...rest } = bound;
+      this.bindings.set(key, { ...rest, ...(surface ? { surface } : {}) });
+    }
   }
 
   /**
@@ -749,6 +779,7 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
     bound: NativeSessionBinding,
     cwd: string,
     config: Record<string, unknown>,
+    developerInstructions: string,
   ): Promise<string> {
     const source = bound.forkOf!;
     const forkedAt = bound.forkedAt ? Date.parse(bound.forkedAt) / 1000 : Number.NaN;
@@ -770,6 +801,7 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
         cwd,
         ...codexThreadPolicy(await this.permissions.vendorPlan(req.sessionId ?? "", this.spec.id)),
         config,
+        developerInstructions,
         excludeTurns: true,
       },
       60_000,
@@ -782,11 +814,15 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
   private async runTurn(req: StreamRequest, queue: ChunkQueue): Promise<void> {
     const server = this.srv;
     const key = `${req.sessionKey ?? "default"}:${req.role ?? "default"}`;
-    const { threadId, fresh } = await this.openThread(server, req, key);
+    const { threadId, fresh, toldSurface } = await this.openThread(server, req, key);
     // A thread that carries on already has what was injected between turns.
     const messages = fresh ? req.messages : withoutNativeDelivered(req.messages);
-    const input = await codexTurnInput(promptForTurn(messages, { fresh: fresh && req.messages.length > 1 }), req.messages);
+    const prompt = promptForTurn(messages, { fresh: fresh && req.messages.length > 1 });
+    // A thread written for another surface keeps its developer instructions: the input says what changed.
+    const surfaceNote = surfaceChangeNote(req, toldSurface);
+    const input = await codexTurnInput(surfaceNote ? `${surfaceNote}\n\n${prompt}` : prompt, req.messages);
     if (server.turns.has(threadId)) throw new Error("Codex is still finishing the previous turn.");
+    if (surfaceNote) this.markToldSurface(key, threadId, req);
 
     const turn: CodexTurn = {
       threadId,

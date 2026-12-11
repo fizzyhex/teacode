@@ -6,6 +6,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ModelInfo, ReasoningLevel, UsageLimit } from "@teacode/protocol";
 import {
+  AGY_DISCORD_SYSTEM_PROMPT,
   AGY_STATIC_SYSTEM_PROMPT,
   LICENSING_SYSTEM_PROMPT,
   RESEARCHER_SYSTEM_PROMPT,
@@ -21,6 +22,7 @@ const MCP_BASH_SERVER_PATH = resolve(__dirname, "../tools/mcp-bash-server.ts");
 const TEACODE_AGY_AGENT_NAME = "teacode";
 const TEACODE_AGY_RESEARCHER_AGENT_NAME = "teacode-researcher";
 const TEACODE_AGY_LICENSING_AGENT_NAME = "teacode-licensing";
+export const TEACODE_AGY_DISCORD_AGENT_NAME = "teacode-discord";
 
 /**
  * Ensures the custom `teacode` AGY agent definition exists globally with only
@@ -43,6 +45,30 @@ subagent: false
 ---
 
 ${AGY_STATIC_SYSTEM_PROMPT}
+`;
+  writeFileSync(agentFile, content, "utf8");
+  return agentFile;
+}
+
+/**
+ * Ensures the custom `teacode-discord` AGY agent definition exists globally: the
+ * `teacode` agent for a session whose replies are posted to Discord, its system
+ * prompt with the Discord writing guide (AGY reads it from the agent file).
+ */
+export function ensureTeacodeDiscordAgyAgent(): string {
+  const agentDir = join(homedir(), ".gemini", "config", "agents", TEACODE_AGY_DISCORD_AGENT_NAME);
+  mkdirSync(agentDir, { recursive: true });
+  const agentFile = join(agentDir, "agent.md");
+  const content = `---
+name: ${TEACODE_AGY_DISCORD_AGENT_NAME}
+description: TeaCode minimal agent for Discord sessions, default tools disabled except read_file.
+tools:
+  - read_file
+mainAgent: true
+subagent: false
+---
+
+${AGY_DISCORD_SYSTEM_PROMPT}
 `;
   writeFileSync(agentFile, content, "utf8");
   return agentFile;
@@ -630,6 +656,8 @@ export class AgyAcpProviderAdapter implements ModelProviderAdapter {
     private readonly client: AgyAcpClient,
     private readonly researcherClient?: AgyAcpClient,
     private readonly licensingClient?: AgyAcpClient,
+    /** The `teacode-discord` agent, for a main chat whose replies are posted to Discord. */
+    private readonly discordClient?: AgyAcpClient,
   ) {}
 
   setDaemonHttpUrl(url: string, token?: string): void {
@@ -640,15 +668,20 @@ export class AgyAcpProviderAdapter implements ModelProviderAdapter {
   async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
     const isResearcher = req.role === "researcher";
     const isLicensing = req.role === "licensing";
+    // AGY's system prompt is its agent's file: a Discord session talks to the
+    // `teacode-discord` agent, in its own ACP session (seeded with the transcript).
+    const isDiscord = !isResearcher && !isLicensing && req.surface === "discord" && Boolean(this.discordClient);
     const activeClient =
       isLicensing && this.licensingClient
         ? this.licensingClient
         : isResearcher && this.researcherClient
           ? this.researcherClient
-          : this.client;
+          : isDiscord && this.discordClient
+            ? this.discordClient
+            : this.client;
     await activeClient.start();
 
-    const roleSuffix = isLicensing ? "licensing" : isResearcher ? "researcher" : "default";
+    const roleSuffix = isLicensing ? "licensing" : isResearcher ? "researcher" : isDiscord ? "discord" : "default";
     const key = `${req.sessionKey ?? "default"}:${roleSuffix}`;
     let existing = this.sessionMap.get(key);
     let isFreshAcpSession = false;

@@ -91,6 +91,7 @@ import {
   secondAnswerNote,
   type MentionedInstance,
   type MentionedModel,
+  type SessionSurface,
   sectionEditedNote,
   sectionPinnedNote,
   sectionUnpinnedNote,
@@ -1694,6 +1695,23 @@ export class SessionEngine {
     return summary;
   }
 
+  /**
+   * Where the session's replies are read (`"discord"`: posted to Discord), or
+   * undefined for teacode alone. The main chat's next turn writes for it: the
+   * built-in loop picks the matching system prompt, vendor agents add the
+   * matching instructions (see systemPromptFor, nativeAgentInstructions).
+   */
+  async setSessionSurface(sessionId: string, surface: SessionSurface | undefined): Promise<void> {
+    const meta = await this.store.loadMeta(sessionId);
+    if (!meta) throw new Error(`Session ${sessionId} not found`);
+    if (meta.surface === surface) return;
+    if (surface) meta.surface = surface;
+    else delete meta.surface;
+    await this.store.saveMeta(meta);
+    // The system prompt counts toward the context: show its new size.
+    await this.compactor.emitUsage(sessionId, this.contextAgent(sessionId, meta.activeAgents[0])?.model ?? null).catch(() => {});
+  }
+
   private formatAttachmentsSection(attachments: MediaAttachment[]): string {
     if (attachments.length === 0) return "";
     const lines = attachments.map(
@@ -3292,8 +3310,10 @@ export class SessionEngine {
         // After a /clear, a vendor agent starts a fresh native conversation.
         if (nativeAgent) await this.compactor.resetNativeAfterClear(sessionId, opts.subagentId, turnKey);
         const logEntries = await this.store.readLog(sessionId, opts.subagentId);
-        const { systemPrompt, messages } = buildMessagesFromLog(logEntries, effectiveRole);
         const freshMeta = (await this.store.loadMeta(sessionId)) ?? meta;
+        // Only the main chat writes for the session's surface (Discord): a subagent answers its parent.
+        const surface = !opts.subagentId && effectiveRole === "default" ? freshMeta.surface : undefined;
+        const { systemPrompt, messages } = buildMessagesFromLog(logEntries, effectiveRole, surface);
 
         const tools =
           effectiveRole === "licensing" ? buildLicensingToolDefinitions() : buildToolDefinitions();
@@ -3346,6 +3366,7 @@ export class SessionEngine {
           tools,
           reasoning: resolved.reasoning,
           cwd: freshMeta.cwd,
+          surface,
           signal: abortController.signal,
         });
         // An interrupt (send now) lets a vendor agent wind down, so it is idle

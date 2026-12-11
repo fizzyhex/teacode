@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { selfCommand } from "../../runtime.ts";
 import { computeCompactDiff } from "../../tools/file-tools.ts";
 import type { CanonicalMessage, StreamChunk, StreamRequest } from "../types.ts";
+import { DISCORD_SURFACE_PROMPT, LICENSING_SYSTEM_PROMPT, type SessionSurface } from "../../context/system-prompt.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 export const MCP_BASH_SERVER_PATH = resolve(__dirname, "../../tools/mcp-bash-server.ts");
@@ -24,6 +25,36 @@ Keep using your own tools for files, search and shell work. TeaCode adds a \`tea
 - \`tc skill <name|list>\`: load one of the user's skills
 Images the user attaches are included in their message as images; look at them there. \`tc read\` reads text and images only: for any other file type (PDF, audio, video and so on), use your own file-reading tool.
 When you create something visual (an SVG, chart or screenshot), embed it in your reply with Markdown image syntax and an absolute path so it renders inline.`;
+
+/**
+ * A vendor agent's standing instructions for `req`: the licensing prompt, or
+ * TeaCode's, with how to write for the session's surface (Discord) when the
+ * main chat's replies are read there. Static per surface, so cacheable.
+ */
+export function nativeAgentInstructions(req: Pick<StreamRequest, "role" | "surface">): string {
+  if (req.role === "licensing") return LICENSING_SYSTEM_PROMPT;
+  return req.surface === "discord" ? `${NATIVE_AGENT_INSTRUCTIONS}\n\n${DISCORD_SURFACE_PROMPT}` : NATIVE_AGENT_INSTRUCTIONS;
+}
+
+/** A session surface as a vendor binding keeps it: "" for TeaCode alone. */
+export function surfaceKey(surface: SessionSurface | undefined): string {
+  return surface ?? "";
+}
+
+/**
+ * For a vendor conversation that carries on (resumed or live) under
+ * instructions written for another surface, and can't change them: a note
+ * for the next prompt saying how to write now. Null when nothing changed.
+ */
+export function surfaceChangeNote(req: Pick<StreamRequest, "role" | "surface">, instructedFor: string | undefined): string | null {
+  if (req.role === "licensing") return null;
+  if ((instructedFor ?? "") === surfaceKey(req.surface)) return null;
+  const body =
+    req.surface === "discord"
+      ? `From now on this session's replies are posted to Discord.\n\n${DISCORD_SURFACE_PROMPT}`
+      : "This session's replies are no longer posted to Discord: write for TeaCode, which renders your replies as Markdown, and set the Discord writing guide aside.";
+  return `<teacode_context>\n${body}\n</teacode_context>`;
+}
 
 export interface McpServerSpec {
   name: string;
@@ -177,6 +208,12 @@ export interface NativeSessionBinding {
   forkAt?: string;
   /** When the teacode session was forked (Codex forks through the last turn finished by then). */
   forkedAt?: string;
+  /**
+   * The session surface the vendor conversation was told to write for (in its
+   * instructions, or a note since): "discord", or unset for TeaCode alone. A
+   * turn for another surface tells it once (surfaceChangeNote).
+   */
+  surface?: string;
 }
 
 /**
@@ -234,6 +271,7 @@ export class NativeSessionBindings {
         providerId: binding.providerId,
         vendorSessionId: "",
         ...(binding.cwd ? { cwd: binding.cwd } : {}),
+        ...(binding.surface ? { surface: binding.surface } : {}),
         forkOf: from,
         ...(pinned.forkAt ? { forkAt: pinned.forkAt } : {}),
         forkedAt: binding.forkOf ? (binding.forkedAt ?? forkedAt) : forkedAt,
