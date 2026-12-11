@@ -4,7 +4,8 @@
 //! the daemon and is never shown again.
 
 use super::*;
-use crate::protocol::{DiscordConfigureResult, DiscordStatus};
+use crate::mentions::model_label;
+use crate::protocol::{DiscordConfigureResult, DiscordStatus, ModelInfo};
 
 const DEVELOPER_PORTAL: &str = "https://discord.com/developers/applications";
 
@@ -49,6 +50,25 @@ pub(super) struct DiscordSnapshot {
     /// The device that runs the bot, when it is not this one.
     host: Option<String>,
     token_ready: bool,
+    /// Models for everyone else: the allowed ones in order, then the rest.
+    guest_models: Vec<GuestModelRow>,
+}
+
+/// A chat model in the guests' list, with the list a tap on it would save.
+#[derive(Clone)]
+struct GuestModelRow {
+    label: String,
+    sub: String,
+    on: bool,
+    first: bool,
+    /// The list after switching it on or off (unchanged when it is the only one on).
+    toggled: Vec<String>,
+    /// The list with it first, for an allowed model that isn't.
+    as_default: Option<Vec<String>>,
+}
+
+fn model_key(m: &ModelInfo) -> String {
+    format!("{}/{}", m.provider, m.id)
 }
 
 impl TeaCodeApp {
@@ -109,6 +129,12 @@ impl TeaCodeApp {
         cx.notify();
     }
 
+    /// Save the models guests may use (an empty list: the daemon's default model only).
+    fn set_guest_models(&mut self, keys: Vec<String>, cx: &mut Context<Self>) {
+        self.client.call("discord.guestModels.set", "discord.guestModels.set", json!({ "models": keys }));
+        cx.notify();
+    }
+
     /// Remove the stored token; the sheet goes back to the setup form.
     fn forget_discord(&mut self, cx: &mut Context<Self>) {
         self.discord_ui.confirm_disconnect = false;
@@ -118,7 +144,7 @@ impl TeaCodeApp {
 
     pub(super) fn handle_discord_response(&mut self, tag: &str, result: Result<Value, String>, cx: &mut Context<Self>) {
         match (tag, result) {
-            ("discord.status" | "discord.disable" | "discord.forget", Ok(val)) => {
+            ("discord.status" | "discord.disable" | "discord.forget" | "discord.guestModels.set", Ok(val)) => {
                 self.discord_ui.loading = false;
                 if let Ok(status) = serde_json::from_value::<DiscordStatus>(val) {
                     self.discord_ui.status = Some(status);
@@ -137,6 +163,7 @@ impl TeaCodeApp {
                         bot_name: Some(res.bot_name),
                         application_id: Some(res.application_id),
                         install_url: Some(res.install_url),
+                        guest_models: self.discord_ui.status.as_ref().map(|s| s.guest_models.clone()).unwrap_or_default(),
                     });
                     self.discord_ui.token_input.update(cx, |input, cx| input.clear(cx));
                     self.load_discord_status(cx);
@@ -172,9 +199,48 @@ impl TeaCodeApp {
         )
     }
 
+    /// The chat models (no setup placeholders, researcher or licensing profiles) as guests' rows: the allowed ones in order, then the rest.
+    fn guest_model_rows(&self, status: &DiscordStatus) -> Vec<GuestModelRow> {
+        let chat: Vec<&ModelInfo> = self
+            .models
+            .iter()
+            .filter(|m| !m.placeholder && m.role.as_deref() != Some("researcher") && m.role.as_deref() != Some("licensing"))
+            .collect();
+        let keys = &status.guest_models;
+        let allowed: Vec<&ModelInfo> = keys.iter().filter_map(|k| chat.iter().copied().find(|m| model_key(m) == *k)).collect();
+        let allowed_keys: Vec<String> = allowed.iter().map(|m| model_key(m)).collect();
+        let rest = chat.iter().copied().filter(|m| !allowed_keys.contains(&model_key(m)));
+        let row = |m: &ModelInfo, on: bool, first: bool| {
+            let key = model_key(m);
+            let others: Vec<String> = allowed_keys.iter().filter(|k| **k != key).cloned().collect();
+            GuestModelRow {
+                label: model_label(m),
+                sub: m.device.as_ref().map(|d| d.name.clone()).unwrap_or_else(|| m.provider.clone()),
+                on,
+                first,
+                // The last one on can't be switched off: guests always have a model.
+                toggled: if on && allowed_keys.len() == 1 {
+                    allowed_keys.clone()
+                } else if on {
+                    others.clone()
+                } else {
+                    [allowed_keys.clone(), vec![key.clone()]].concat()
+                },
+                as_default: (on && !first).then(|| [vec![key], others].concat()),
+            }
+        };
+        allowed
+            .iter()
+            .enumerate()
+            .map(|(i, m)| row(m, true, i == 0))
+            .chain(rest.map(|m| row(m, false, false)))
+            .collect()
+    }
+
     fn discord_snapshot(&self, cx: &App) -> DiscordSnapshot {
         let ui = &self.discord_ui;
         DiscordSnapshot {
+            guest_models: ui.status.as_ref().map(|s| self.guest_model_rows(s)).unwrap_or_default(),
             host: ui.status.as_ref().and_then(|s| self.discord_host_name(s)),
             status: ui.status.clone(),
             loading: ui.loading,
@@ -282,7 +348,7 @@ impl TeaCodeApp {
                         )
                     })
             };
-            div()
+            let card = div()
                 .id(SharedString::from(format!("{id_pfx}-card")))
                 .w_full()
                 .px(px(10.0))
@@ -328,7 +394,18 @@ impl TeaCodeApp {
                         }),
                 )
                 .child(actions)
-                .into_any_element()
+                .into_any_element();
+            if connected && !snap.guest_models.is_empty() {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(card)
+                    .child(self.render_guest_models(snap, id_pfx, live, cx))
+                    .into_any_element()
+            } else {
+                card
+            }
         } else if snap.loading && snap.status.is_none() {
             div().py(px(20.0)).flex().justify_center().text_size(px(12.0)).text_color(colors::TEXT_MUTED()).child("Loading…").into_any_element()
         } else {
@@ -386,5 +463,88 @@ impl TeaCodeApp {
         };
 
         self.sheet_frame(id_pfx, live, presence, cx.listener(|this, _ev, _w, cx| this.close_discord_sheet(cx)), vec![header, body])
+    }
+}
+
+impl TeaCodeApp {
+    /// Models for everyone else: the owner may use any; guests get these, the first being their default.
+    fn render_guest_models(&self, snap: &DiscordSnapshot, id_pfx: &str, live: bool, cx: &mut Context<Self>) -> AnyElement {
+        let rows = snap.guest_models.iter().enumerate().map(|(i, m)| {
+            let toggled = m.toggled.clone();
+            let as_default = m.as_default.clone();
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(colors::TEXT_PRIMARY())
+                                        .child(m.label.clone()),
+                                )
+                                .when(m.first, |d| d.child(pill("Default".into(), colors::ACCENT_LEAF()))),
+                        )
+                        .child(div().min_w_0().truncate().text_size(px(11.0)).text_color(colors::TEXT_MUTED()).child(m.sub.clone())),
+                )
+                .when_some(as_default, |d, keys| {
+                    d.child(
+                        inline_action(SharedString::from(format!("{id_pfx}-model-default-{i}")), "Make default", ActionTone::Quiet).when(live, |d| {
+                            d.on_click(cx.listener(move |this, _ev, _w, cx| this.set_guest_models(keys.clone(), cx)))
+                        }),
+                    )
+                })
+                .child(toggle_switch(
+                    SharedString::from(format!("{id_pfx}-model-toggle-{i}")),
+                    m.on,
+                    live,
+                    None,
+                    cx.listener(move |this, _ev, _w, cx| this.set_guest_models(toggled.clone(), cx)),
+                ))
+                .into_any_element()
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(section_label("Models for everyone else").px(px(2.0)))
+            .child(
+                div()
+                    .px(px(2.0))
+                    .text_size(px(12.0))
+                    .line_height(px(17.0))
+                    .text_color(colors::TEXT_SECONDARY())
+                    .child("You can use any model. Everyone else gets these, and the first answers unless they pick another."),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(scale::RADIUS_CARD))
+                    .bg(colors::BG_SURFACE())
+                    .border_1()
+                    .border_color(colors::BORDER_SUBTLE())
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .children(rows),
+            )
+            .into_any_element()
     }
 }

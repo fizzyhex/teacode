@@ -1464,6 +1464,8 @@ export const DaemonSettingsInfoSchema = z.object({
       hasToken: z.boolean(),
       botName: z.string().optional(),
       applicationId: z.string().optional(),
+      /** The models (`provider/id`, first = default) guests may use from Discord; absent: the daemon's default model only. */
+      guestModels: z.array(z.string()).optional(),
     })
     .optional(),
 });
@@ -1490,6 +1492,8 @@ export const DiscordStatusSchema = z.object({
   botName: z.string().optional(),
   applicationId: z.string().optional(),
   installUrl: z.string().optional(),
+  /** The models guests may use from Discord, in order (the first is their default): the owner's list, else the daemon's default model. */
+  guestModels: z.array(z.string()).optional(),
 });
 export type DiscordStatus = z.infer<typeof DiscordStatusSchema>;
 
@@ -2060,6 +2064,11 @@ export const RpcMethods = {
   "discord.automations.remove": z.object({ id: z.string().min(1).max(64) }),
   /** The kill switch (`settings.discord.automationsEnabled`); off stops runs in flight. Result: { enabled }. */
   "discord.automations.setEnabled": z.object({ enabled: z.boolean() }),
+  /**
+   * The models everyone but the owner may use from Discord (`provider/id`, in order; the first is
+   * their default). An empty list: just the daemon's default model. Result: DiscordStatus.
+   */
+  "discord.guestModels.set": z.object({ models: z.array(z.string().min(1).max(200)).max(100) }),
 
   // --- Tips (owner only): decisions left for the user (see tips.ts) ---
   /** Open tips, and any being run or just run. Result: TipInfo[]. */

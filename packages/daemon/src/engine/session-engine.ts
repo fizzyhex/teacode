@@ -147,6 +147,26 @@ export type ContextNoteProvider = (ctx: {
   author: Author;
 }) => Promise<{ note?: string; tip?: string } | null>;
 
+/**
+ * A client's limit on which models a message's author may reach (see
+ * SessionEngine.setModelPolicy). Returns the refusal text, or null when `model` is fine.
+ * `for`: a message the author wrote, or an agent acting on a turn they prompted (`tc delegate`, `tc switch`).
+ */
+export type ModelPolicy = (ctx: {
+  sessionId: string;
+  author: Author;
+  model: ModelInfo;
+  for: "message" | "agent";
+}) => string | null;
+
+/** A message was refused by the model policy (see SessionEngine.setModelPolicy). */
+export class ModelPolicyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ModelPolicyError";
+  }
+}
+
 export type UiCommandEvent = Extract<DaemonEvent, { type: "browser.command" | "tab.command" }>;
 
 /**
@@ -322,6 +342,10 @@ export class SessionEngine {
   readonly promptSuggestions: PromptSuggestions;
   /** Whether a message's author may still drive the session (owner, or a chat/drive guest of it). */
   private authorCanChat: (author: Author, sessionId: string) => boolean = (author) => author.kind === "owner";
+  /** Which models an author may reach (the Discord adapter limits its guests to the owner's list). */
+  private modelPolicy: ModelPolicy | null = null;
+  /** Each session's latest author of a message that starts or steers its turns: who an agent's `tc delegate` and `tc switch` act for. */
+  private readonly prompters = new Map<string, Author>();
   /** Extra context for a message (the Discord adapter: where it came from, and its tip). */
   private contextNoteProvider: ContextNoteProvider | null = null;
   private deviceDirectory: DeviceDirectory | null = null;
@@ -498,6 +522,67 @@ export class SessionEngine {
   /** The server's check of a message author's current access (tickets act with it). */
   setAuthorAccessCheck(check: (author: Author, sessionId: string) => boolean): void {
     this.authorCanChat = check;
+  }
+
+  /**
+   * Limit the models an author may reach: a message of theirs that addresses a
+   * model outside the policy is refused (ModelPolicyError) before it is
+   * recorded, and `tc delegate` / `tc switch` on a turn they prompted can't
+   * reach one either (the agent gets the refusal as the tool's error).
+   */
+  setModelPolicy(policy: ModelPolicy | null): void {
+    this.modelPolicy = policy;
+  }
+
+  /** The refusal for `author` using `model`, or null. */
+  private modelRefusal(sessionId: string, author: Author, model: ModelInfo, why: "message" | "agent"): string | null {
+    return this.modelPolicy?.({ sessionId, author, model, for: why }) ?? null;
+  }
+
+  /**
+   * Who the session's running turn acts for: its latest message author, else
+   * (after a restart) the last one in its log. Null: none known (the owner's).
+   */
+  private async promptingAuthor(sessionId: string): Promise<Author | null> {
+    const known = this.prompters.get(sessionId);
+    if (known) return known;
+    const entries = await this.store.readLog(sessionId).catch(() => []);
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const e = entries[i]!;
+      if (e.type !== "user" || e.noFollowUp || e.sender === "parent") continue;
+      return e.author ?? null;
+    }
+    return null;
+  }
+
+  /** The refusal for the agent on the session's turn reaching `model`, or null (see setModelPolicy). */
+  private async agentModelRefusal(sessionId: string, model: ModelInfo): Promise<string | null> {
+    if (!this.modelPolicy) return null;
+    const author = await this.promptingAuthor(sessionId);
+    return author ? this.modelRefusal(sessionId, author, model, "agent") : null;
+  }
+
+  /** Throws ModelPolicyError when a message names (as who answers) a model its author may not reach. */
+  private async enforceModelPolicy(opts: ChatSendOptions, author: Author): Promise<void> {
+    if (!this.modelPolicy || opts.noFollowUp) return;
+    const handles = expandModelHandles(opts.text, (p, id) => this.registry.findModel(p, id));
+    const merged = this.mergeMentions(opts.text, opts.mentions ?? []);
+    const { addressed } = this.splitMentions(handles.routing, merged);
+    let named = false;
+    for (const mention of addressed) {
+      const resolved = this.registry.resolveMention(mention);
+      if (!resolved) continue;
+      named = true;
+      const refusal = this.modelRefusal(opts.sessionId, author, resolved.model, "message");
+      if (refusal) throw new ModelPolicyError(refusal);
+    }
+    if (named) return;
+    // No model named: the session's responder answers. A subagent tab keeps its own model.
+    if (opts.subagentId) return;
+    const meta = await this.store.loadMeta(opts.sessionId);
+    const resolved = this.registry.resolveMention(meta?.activeAgents[0]);
+    const refusal = resolved ? this.modelRefusal(opts.sessionId, author, resolved.model, "message") : null;
+    if (refusal) throw new ModelPolicyError(refusal);
   }
 
   /**
@@ -828,6 +913,8 @@ export class SessionEngine {
       target = this.registry.resolveMention(peek.target);
       const unavailable = target ? this.registry.unavailableReason(target.model) : `${peek.targetLabel} isn't available.`;
       if (unavailable) return fail(unavailable);
+      const refused = target ? await this.agentModelRefusal(opts.sessionId, target.model) : null;
+      if (refused) return fail(refused);
     }
     const running = this.activeModels.get(opts.sessionId);
     const from =
@@ -1408,6 +1495,7 @@ export class SessionEngine {
     // The folder made for the session goes too, but only when nothing was put in it.
     if (autoCwd) await removeEmptyFolder(autoCwd);
     this.asks.drop(id);
+    this.prompters.delete(id);
     this.emit({ type: "session.deleted", sessionId: id });
   }
 
@@ -1764,6 +1852,7 @@ export class SessionEngine {
     }
     await this.schedules.ensureLoaded(sessionId);
     const author = opts.author ?? ownerAuthor();
+    await this.enforceModelPolicy(opts, author);
     const payload = sendPayload(opts);
 
     if (opts.schedule) {
@@ -2471,6 +2560,8 @@ export class SessionEngine {
     if (!meta) throw new Error(`Session ${sessionId} not found`);
     this.watcher.watchSession(sessionId);
     await this.registry.detect();
+    // A message from a person (not a parent agent, not a note) starts or steers turns: its author is who the agent acts for.
+    if (!subagentId && !flags.noFollowUp && !flags.sender) this.prompters.set(sessionId, author);
 
     // `@plan.md` names a file, not an agent: the agent reads its path.
     const files = opts.files && opts.files.length > 0 ? opts.files : undefined;
@@ -4093,6 +4184,11 @@ export class SessionEngine {
     const key = scheduleKey(opts.sessionId, to);
     const prompt = opts.prompt.trim();
     if (prompt) {
+      // The subagent keeps the model it was made with: a turn whose author can't reach it can't use it.
+      const slash = sub.model.indexOf("/");
+      const subModel = slash > 0 ? this.registry.findModel(sub.model.slice(0, slash), sub.model.slice(slash + 1)) : undefined;
+      const refused = subModel ? await this.agentModelRefusal(opts.sessionId, subModel) : null;
+      if (refused) return { content: `Delegate error: ${refused}`, isError: true };
       const { done } = await this.submitChat({ sessionId: opts.sessionId, subagentId: to, text: prompt }, false, {
         sender: "parent",
       });
@@ -4236,6 +4332,11 @@ export class SessionEngine {
         content: `Delegate error: could not resolve model${opts.model ? ` "${opts.model}"` : ""}.`,
         isError: true,
       };
+    }
+    // Researcher and licensing profiles aren't chat models (a policy's list can't name them): they stay open.
+    if (role === "default") {
+      const refused = await this.agentModelRefusal(opts.sessionId, resolved.model);
+      if (refused) return { content: `Delegate error: ${refused}`, isError: true };
     }
 
     const subagentId = randomUUID().slice(0, 6);

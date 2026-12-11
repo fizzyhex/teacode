@@ -1,7 +1,7 @@
 // teacode markdown -> Discord Components V2 JSON. Pure and synchronous; the adapter
 // owns flags, uploads, rasterizing and sending. Semantics follow packages/pwa/src/lib/markdown.ts.
 
-import { ButtonStyle, ComponentType } from "discord-api-types/v10";
+import { ButtonStyle, ComponentType, type APIButtonComponent } from "discord-api-types/v10";
 import MarkdownIt from "markdown-it";
 import type { StateBlock, StateInline, Token } from "markdown-it";
 import { fileBaseName } from "@teacode/protocol/file-links";
@@ -349,23 +349,17 @@ export function renderMarkdown(md_: string, ctx: RenderContext = {}, opts: Rende
   return { messages: kept.map(finish), overflow: { markdown: md_ } };
 }
 
-/** `-# 12s · 3 tool calls`, with a Details button beside it when the adapter has somewhere to send the tap. */
-export function renderTurnFooter(info: {
-  durationMs: number;
-  toolCalls: number;
-  detailsCustomId?: string;
-  emoji?: (k: string) => string | undefined;
-}) {
-  const parts = [formatDuration(info.durationMs)];
-  if (info.toolCalls > 0) parts.push(`${info.toolCalls} tool call${info.toolCalls === 1 ? "" : "s"}`);
-  const label = parts.join(" · ");
-  if (!info.detailsCustomId) return textDisplay(`-# ${label}`);
-  const emoji = parseEmoji(info.emoji?.("details"));
-  return {
-    type: ComponentType.Section as const,
-    components: [textDisplay(`-# ${label}`)],
-    accessory: { ...actionButton("Details", info.detailsCustomId), ...(emoji ? { emoji } : {}) },
-  };
+/** `12s · 3 tool calls`: how the turn went, the first line of its Details. */
+export function turnSummaryLine(durationMs: number, toolCalls: number): string {
+  const parts = [formatDuration(durationMs)];
+  if (toolCalls > 0) parts.push(`${toolCalls} tool call${toolCalls === 1 ? "" : "s"}`);
+  return parts.join(" · ");
+}
+
+/** The Details button under an answer that used tools: the turn's summary and tool runs, shown to whoever taps it. */
+export function detailsButton(customId: string, emoji?: (k: string) => string | undefined): APIButtonComponent {
+  const icon = parseEmoji(emoji?.("details"));
+  return { ...actionButton("Details", customId), ...(icon ? { emoji: icon } : {}) };
 }
 
 export function formatDuration(ms: number): string {

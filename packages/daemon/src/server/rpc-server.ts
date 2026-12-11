@@ -493,6 +493,7 @@ export class DaemonRpcServer implements UiCommandRouter {
       guestSendParams: (params) => this.guestSendParams(params),
       denyRoots: [this.home],
       inviteLabel: (inviteId) => this.access.getInvite(inviteId)?.label,
+      settingsChanged: () => this.broadcastEvent({ type: "settings.updated", settings: settingsInfo(readSettings(this.home)) }),
     });
     this.detachDiscordProxy = this.discordProxy.attach();
     // Undo Tailscale settings a previous daemon left behind (only ever our own).
@@ -1960,6 +1961,11 @@ export class DaemonRpcServer implements UiCommandRouter {
       }
       case "discord.forget": {
         const status = await this.discord.forget();
+        this.broadcastEvent({ type: "settings.updated", settings: settingsInfo(readSettings(this.home)) });
+        return status;
+      }
+      case "discord.guestModels.set": {
+        const status = this.discord.setGuestModels(params.models as string[]);
         this.broadcastEvent({ type: "settings.updated", settings: settingsInfo(readSettings(this.home)) });
         return status;
       }

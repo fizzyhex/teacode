@@ -5,7 +5,7 @@ import type { ToolRunInfo } from "@teacode/protocol";
 import type { APIMessageTopLevelComponent } from "discord-api-types/v10";
 import { LIMITS, textDisplay } from "./render/components.ts";
 import { escapeText } from "./render/inline.ts";
-import { formatDuration } from "./render/markdown-v2.ts";
+import { formatDuration, turnSummaryLine } from "./render/markdown-v2.ts";
 import { fence } from "./render/split.ts";
 import type { SessionStore } from "../storage/session-store.ts";
 
@@ -20,16 +20,23 @@ const GLYPH: Record<ToolRunInfo["status"], string> = {
 const MAX_COMMAND_CHARS = 300;
 const MAX_COMMAND_LINES = 6;
 
-/** The turn's tool runs, from the session log (so it still works after a restart). */
-export async function turnTools(store: SessionStore, sessionId: string, turnId: string): Promise<ToolRunInfo[] | null> {
+export interface TurnDetails {
+  /** From start to finish (to now while it runs). */
+  durationMs: number;
+  tools: ToolRunInfo[];
+}
+
+/** The turn's time and tool runs, from the session log (so it still works after a restart). */
+export async function turnTools(store: SessionStore, sessionId: string, turnId: string): Promise<TurnDetails | null> {
   const entries = await store.readLog(sessionId);
   const turn = store.reconstructTurns(entries).find((t) => t.id === turnId);
   if (!turn) return null;
   const end = turn.finishedAt ?? new Date().toISOString();
-  return store
+  const tools = store
     .reconstructTools(entries)
     .filter((t) => t.startedAt >= turn.startedAt && t.startedAt <= end)
     .sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+  return { durationMs: Math.max(0, Date.parse(end) - Date.parse(turn.startedAt)), tools };
 }
 
 function toolLine(t: ToolRunInfo): string {
@@ -42,11 +49,12 @@ function toolLine(t: ToolRunInfo): string {
   return `${head}\n${fence("sh", cmd)}`;
 }
 
-/** One text display within the message budget; what doesn't fit is counted. */
-export function renderToolDetails(tools: ToolRunInfo[]): APIMessageTopLevelComponent[] {
-  if (tools.length === 0) return [textDisplay("-# No tool calls in this turn.")];
-  const room = LIMITS.text - 40;
-  const lines: string[] = [];
+/** The turn's summary (`-# 17s · 13 tool calls`), then its tool runs in one text display within the budget; what doesn't fit is counted. */
+export function renderToolDetails({ durationMs, tools }: TurnDetails): APIMessageTopLevelComponent[] {
+  const summary = `-# ${turnSummaryLine(durationMs, tools.length)}`;
+  if (tools.length === 0) return [textDisplay(summary)];
+  const room = LIMITS.text - 40 - summary.length;
+  const lines: string[] = [summary];
   let used = 0;
   let shown = 0;
   for (const t of tools) {

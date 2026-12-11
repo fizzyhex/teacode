@@ -331,8 +331,9 @@ describe("talking to teacode", () => {
     expect(body(answer).message_reference).toEqual({ message_id: trigger.id, fail_if_not_exists: false });
     expect(body(answer).allowed_mentions).toEqual({ parse: [], replied_user: true });
     expect(textOf(answer)).toContain("Hello from **teacode**");
-    // The footer (no tools: no Details button).
-    expect(textOf(answer)).toMatch(/-# \d/);
+    // No tools: the answer ends with itself (no summary line, no Details button).
+    expect(textOf(answer)).not.toMatch(/-# \d/);
+    expect(JSON.stringify(body(answer))).not.toContain("tc:d:");
     // The agent read it without the mention, as the owner via Discord.
     const detail = (await engine.getSession(session!.id))!;
     expect(detail.messages[0]).toMatchObject({
@@ -496,7 +497,8 @@ describe("the Details button", () => {
     const answer = await until(() => sends("C1").find((c) => textOf(c).includes("Ran it.")), "answer");
     const match = /"custom_id":"(tc:d:[^"]+)"/.exec(JSON.stringify(body(answer)));
     expect(match).not.toBeNull();
-    expect(textOf(answer)).toContain("1 tool call");
+    // The turn's time and tool count are in Details, not under the answer.
+    expect(textOf(answer)).not.toContain("tool call");
     const [session] = await sessionsTitled("#general");
     return { customId: match![1]!, sessionId: session!.id };
   }
@@ -522,6 +524,7 @@ describe("the Details button", () => {
     expect(body(cb).type).toBe(4);
     expect(body(cb).data.flags).toBe(EPHEMERAL | IS_COMPONENTS_V2);
     const shown = JSON.stringify(body(cb).data.components);
+    expect(shown).toMatch(/"-# [^"·]+ · 1 tool call\\n/);
     expect(shown).toContain("Say hi");
     expect(shown).toContain("```sh\\necho hi\\n```");
   });
@@ -542,7 +545,7 @@ describe("short replies, line by line", () => {
     delays.length = 0;
   });
 
-  test("one message per line; only the first replies and notifies; no footer without tools", async () => {
+  test("one message per line; only the first replies; none are silent; no footer without tools", async () => {
     await chunked();
     adapter.plan = () => text("Sure thing.\n\nIt's on **line two**.\nAnd a third.");
     const trigger = message();
@@ -556,8 +559,9 @@ describe("short replies, line by line", () => {
       allowed_mentions: { parse: [], replied_user: true },
       message_reference: { message_id: trigger.id, fail_if_not_exists: false },
     });
-    expect(body(b!)).toEqual({ content: "It's on **line two**.", flags: SUPPRESS_NOTIFICATIONS, allowed_mentions: { parse: [] } });
-    expect(body(c!)).toEqual({ content: "And a third.", flags: SUPPRESS_NOTIFICATIONS, allowed_mentions: { parse: [] } });
+    // Later lines are not @silent: silent messages break up the run in the chat.
+    expect(body(b!)).toEqual({ content: "It's on **line two**.", allowed_mentions: { parse: [] } });
+    expect(body(c!)).toEqual({ content: "And a third.", allowed_mentions: { parse: [] } });
     // A typing beat before each later line, sized by the line.
     expect(delays).toEqual(["It's on **line two**.".length, "And a third.".length]);
     expect(fake.callsTo("POST", "/channels/C1/typing").length).toBeGreaterThanOrEqual(2);
@@ -567,11 +571,11 @@ describe("short replies, line by line", () => {
 
   test("the default beat: ~400 ms plus 30 ms a character, at most 2.5 s", async () => {
     const { chunkDelayMs } = await import("../discord/chunks.ts");
-    expect(chunkDelayMs(10)).toBe(700);
-    expect(chunkDelayMs(500)).toBe(2_500);
+    expect(chunkDelayMs(10)).toBe(1_400);
+    expect(chunkDelayMs(500)).toBe(5_000);
   });
 
-  test("with tools, the last line carries the footer and Details in a Section", async () => {
+  test("with tools, the last line carries the Details button in a Section", async () => {
     await chunked();
     adapter.plan = (i) =>
       i === 0
@@ -583,10 +587,10 @@ describe("short replies, line by line", () => {
     fake.dispatch("MESSAGE_CREATE", message());
     const last = await until(() => sends("C1").find((p) => textOf(p).includes("All good.")), "last line");
     expect(sends("C1")[0]!.body.content).toBe("Ran it.");
-    expect(body(last).flags).toBe(IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS);
+    expect(body(last).flags).toBe(IS_COMPONENTS_V2);
     const [section] = body(last).components;
     expect(section.type).toBe(9);
-    expect(section.components.map((t: { content: string }) => t.content)).toEqual(["All good.", expect.stringMatching(/^-# .* · 1 tool call$/)]);
+    expect(section.components.map((t: { content: string }) => t.content)).toEqual(["All good."]);
     expect(section.accessory.custom_id).toMatch(/^tc:d:/);
   });
 

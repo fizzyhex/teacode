@@ -633,7 +633,8 @@ describe("autocomplete", () => {
     store().setAccess("G1", "user", GUEST.id, "drive");
     expect(await choices(ask("prompt", "folder", { folder: "" }, { user: GUEST }))).toEqual([]);
     expect(await choices(ask("prompt", "folder", { folder: root }, { user: GUEST }))).toEqual([]);
-    expect((await choices(ask("prompt", "model", { model: "" }, { user: GUEST }))).length).toBe(2);
+    // A guest is offered the owner's list: until it is set, the daemon's default model alone.
+    expect(await choices(ask("prompt", "model", { model: "" }, { user: GUEST }))).toEqual([{ name: "Claude Test · mock", value: "mock/claude-test" }]);
     expect(await choices(ask("prompt", "model", { model: "" }, { user: STRANGER }))).toEqual([]);
   });
 });

@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { selfCommand } from "../../runtime.ts";
 import { computeCompactDiff } from "../../tools/file-tools.ts";
 import type { CanonicalMessage, StreamChunk, StreamRequest } from "../types.ts";
-import { DISCORD_SURFACE_PROMPT, LICENSING_SYSTEM_PROMPT, type SessionSurface } from "../../context/system-prompt.ts";
+import { DISCORD_IDENTITY, DISCORD_SURFACE_PROMPT, LICENSING_SYSTEM_PROMPT, type SessionSurface } from "../../context/system-prompt.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 export const MCP_BASH_SERVER_PATH = resolve(__dirname, "../../tools/mcp-bash-server.ts");
@@ -33,7 +33,9 @@ When you create something visual (an SVG, chart or screenshot), embed it in your
  */
 export function nativeAgentInstructions(req: Pick<StreamRequest, "role" | "surface">): string {
   if (req.role === "licensing") return LICENSING_SYSTEM_PROMPT;
-  return req.surface === "discord" ? `${NATIVE_AGENT_INSTRUCTIONS}\n\n${DISCORD_SURFACE_PROMPT}` : NATIVE_AGENT_INSTRUCTIONS;
+  return req.surface === "discord"
+    ? `${DISCORD_IDENTITY}\n\n${NATIVE_AGENT_INSTRUCTIONS}\n\n${DISCORD_SURFACE_PROMPT}`
+    : NATIVE_AGENT_INSTRUCTIONS;
 }
 
 /** A session surface as a vendor binding keeps it: "" for TeaCode alone. */
@@ -51,7 +53,7 @@ export function surfaceChangeNote(req: Pick<StreamRequest, "role" | "surface">, 
   if ((instructedFor ?? "") === surfaceKey(req.surface)) return null;
   const body =
     req.surface === "discord"
-      ? `From now on this session's replies are posted to Discord.\n\n${DISCORD_SURFACE_PROMPT}`
+      ? `From now on this session's replies are posted to Discord. ${DISCORD_IDENTITY}\n\n${DISCORD_SURFACE_PROMPT}`
       : "This session's replies are no longer posted to Discord: write for TeaCode, which renders your replies as Markdown, and set the Discord writing guide aside.";
   return `<teacode_context>\n${body}\n</teacode_context>`;
 }

@@ -68,6 +68,11 @@ export interface DiscordSettings {
   enabled: boolean;
   /** Discord automations may run (the kill switch; absent: true). */
   automationsEnabled?: boolean;
+  /**
+   * The models (`provider/id`, in order) everyone but the owner may use from Discord; the
+   * first is their default. Unset or empty: just the daemon's default chat model.
+   */
+  guestModels?: string[];
 }
 
 function parseDiscord(raw: unknown): DiscordSettings | undefined {
@@ -80,6 +85,9 @@ function parseDiscord(raw: unknown): DiscordSettings | undefined {
   const hostDeviceId = str(r.hostDeviceId);
   if (!token || !applicationId || !botUserId || !hostDeviceId) return undefined;
   const botName = str(r.botName);
+  const guestModels = Array.isArray(r.guestModels)
+    ? [...new Set(r.guestModels.map(str).filter((k): k is string => k !== undefined))]
+    : [];
   return {
     token,
     applicationId,
@@ -89,6 +97,7 @@ function parseDiscord(raw: unknown): DiscordSettings | undefined {
     hostDeviceId,
     enabled: r.enabled === true,
     ...(r.automationsEnabled === false ? { automationsEnabled: false } : {}),
+    ...(guestModels.length > 0 ? { guestModels } : {}),
   };
 }
 
@@ -262,6 +271,7 @@ export function settingsInfo(s: DaemonSettings): DaemonSettingsInfo {
             hasToken: Boolean(s.discord.token),
             ...(s.discord.botName ? { botName: s.discord.botName } : {}),
             applicationId: s.discord.applicationId,
+            ...(s.discord.guestModels?.length ? { guestModels: s.discord.guestModels } : {}),
           },
         }
       : {}),

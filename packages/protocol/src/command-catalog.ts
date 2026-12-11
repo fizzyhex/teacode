@@ -19,6 +19,8 @@ export type CommandOptionType = "string" | "integer" | "boolean" | "user" | "rol
 /** What an option's autocomplete offers. */
 export type AutocompleteSource =
   | "model"
+  /** The models guests may use now (`/teacode models remove`). */
+  | "guest-model"
   | "effort"
   | "folder"
   | "session"
@@ -247,6 +249,31 @@ export const COMMAND_CATALOG: readonly CatalogCommand[] = [
             options: [{ name: "who", description: "A user or role", type: "mentionable", required: true }],
           },
           { name: "list", description: "Who has access here", level: "owner" },
+        ],
+      },
+      {
+        name: "models",
+        description: "Which models everyone else may use",
+        subcommands: [
+          { name: "list", description: "The models everyone else may use", level: "owner" },
+          {
+            name: "add",
+            description: "Let everyone else use a model",
+            level: "owner",
+            options: [{ name: "model", description: "The model", type: "string", required: true, autocomplete: "model" }],
+          },
+          {
+            name: "remove",
+            description: "Take a model away from everyone else",
+            level: "owner",
+            options: [{ name: "model", description: "The model", type: "string", required: true, autocomplete: "guest-model" }],
+          },
+          {
+            name: "default",
+            description: "The model everyone else gets unless they pick another",
+            level: "owner",
+            options: [{ name: "model", description: "The model", type: "string", required: true, autocomplete: "model" }],
+          },
         ],
       },
     ],

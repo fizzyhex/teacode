@@ -6,10 +6,11 @@ import { readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import type { APIApplicationCommandOptionChoice } from "discord-api-types/v10";
+import type { ModelInfo } from "@teacode/protocol";
 import type { AutocompleteSource } from "@teacode/protocol/command-catalog";
 import type { SessionEngine } from "../../engine/session-engine.ts";
 import type { DiscordStore } from "../store.ts";
-import { chatModels, currentModel, effortLevels, findModel, modelKey, modelName } from "./models.ts";
+import { chatModels, currentModel, effortLevels, findModel, inModels, modelKey, modelName } from "./models.ts";
 
 /** Discord shows at most 25, with names and values of at most 100 characters. */
 const MAX_CHOICES = 25;
@@ -21,6 +22,10 @@ export interface AutocompleteContext {
   engine: SessionEngine;
   store: DiscordStore;
   isOwner: boolean;
+  /** The only models to offer: a guest's (the owner may use any). */
+  models?: readonly ModelInfo[];
+  /** The models guests may use now (`remove` offers these). */
+  guestModels: readonly ModelInfo[];
   /** The session the user's words go to here, if there is one (its model comes first). */
   sessionId: string | null;
   /** The other options typed so far (effort follows the chosen model). */
@@ -38,7 +43,9 @@ export async function autocomplete(
 ): Promise<APIApplicationCommandOptionChoice[]> {
   switch (source) {
     case "model":
-      return modelChoices(ctx, query);
+      return modelChoices(ctx, query, ctx.models ?? chatModels(ctx.engine));
+    case "guest-model":
+      return modelChoices(ctx, query, ctx.guestModels);
     case "effort":
       return effortChoices(ctx, query);
     case "folder":
@@ -67,9 +74,10 @@ async function pathChoices(ctx: AutocompleteContext, source: WorkspaceSource, qu
     .map((p) => ({ name: p, value: p }));
 }
 
-async function modelChoices(ctx: AutocompleteContext, query: string): Promise<APIApplicationCommandOptionChoice[]> {
-  const models = chatModels(ctx.engine);
-  const current = await currentModel(ctx.engine, ctx.store, ctx.sessionId);
+async function modelChoices(ctx: AutocompleteContext, query: string, models: readonly ModelInfo[]): Promise<APIApplicationCommandOptionChoice[]> {
+  const found = await currentModel(ctx.engine, ctx.store, ctx.sessionId);
+  // The model answering now comes first, when it's one of these.
+  const current = found && inModels(models, found.model) ? found : null;
   const q = query.trim().toLowerCase();
   const ordered = current ? [current.model, ...models.filter((m) => modelKey(m) !== modelKey(current.model))] : models;
   return ordered

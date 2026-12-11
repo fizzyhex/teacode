@@ -1,7 +1,7 @@
 // What the commands need from the running adapter (service.ts implements it),
 // and the session a user's words go to in a channel.
 
-import type { MediaAttachmentInput, Mention } from "@teacode/protocol";
+import type { MediaAttachmentInput, Mention, ModelInfo } from "@teacode/protocol";
 import type { APIAttachment } from "discord-api-types/v10";
 import type { SessionEngine } from "../../engine/session-engine.ts";
 import type { DiscordAccess, Speaker } from "../access.ts";
@@ -40,6 +40,10 @@ export interface CommandHost {
   channelName(channelId: string): Promise<string | undefined>;
   /** Send into a session as the speaker, with the reaction and typing on the trigger. */
   submit(opts: SubmitOptions): Promise<void>;
+  /** The models guests may use, the first being their default (`settings.discord.guestModels`). */
+  guestModels(): ModelInfo[];
+  /** The owner's list of models for guests (`provider/id`, in order). */
+  setGuestModels(keys: string[]): void;
   /** Image attachments, downloaded for the session's media. */
   images(attachments: readonly APIAttachment[]): Promise<MediaAttachmentInput[]>;
   log(msg: string): void;

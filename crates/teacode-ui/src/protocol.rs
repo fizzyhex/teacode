@@ -1240,6 +1240,9 @@ pub struct DiscordStatus {
     pub application_id: Option<String>,
     #[serde(default)]
     pub install_url: Option<String>,
+    /// The models guests may use from Discord (`provider/id`, the first is their default): the owner's list, else the daemon's default model.
+    #[serde(default)]
+    pub guest_models: Vec<String>,
 }
 
 /// `discord.configure` / `discord.enable`.

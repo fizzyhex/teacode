@@ -1,6 +1,6 @@
 // A finished turn's reply, posted to Discord: its sections rendered as Components V2,
 // local pictures and rasterized SVGs uploaded, sent as a reply to the message that
-// asked (the one notifying message), with the turn footer and its Details button.
+// asked (the one notifying message), and a Details button when the turn ran tools.
 
 import { closeSync, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -13,7 +13,7 @@ import {
   SUPPRESS_NOTIFICATIONS,
   renderMarkdown,
   renderNote,
-  renderTurnFooter,
+  detailsButton,
   type RenderedMessage,
   type RenderOptions,
   type RenderResult,
@@ -262,15 +262,15 @@ export async function postAnswer(opts: {
     if (fitsFooter(opening.components, lead)) opening.components = [lead, ...opening.components];
   }
 
-  const footer = renderTurnFooter({
-    durationMs: turn.durationMs,
-    toolCalls: turn.toolCalls,
-    detailsCustomId: turn.toolCalls > 0 ? detailsCustomId(turn.sessionId, turn.turnId) : undefined,
-    emoji: opts.emoji,
-  });
+  // A turn that used tools ends with its Details button (how long it took and what ran are in there);
+  // one that didn't ends with the answer.
+  const detailsId = turn.toolCalls > 0 ? detailsCustomId(turn.sessionId, turn.turnId) : undefined;
+  const footer: APIMessageTopLevelComponent | null = detailsId
+    ? { type: ComponentType.ActionRow, components: [detailsButton(detailsId, opts.emoji)] }
+    : null;
   let separateFooter = false;
-  if (last && fitsFooter(last.components, footer)) last.components = [...last.components, footer];
-  else separateFooter = true;
+  if (footer && last && fitsFooter(last.components, footer)) last.components = [...last.components, footer];
+  else if (footer) separateFooter = true;
 
   const ids: string[] = [];
   for (const m of prepared) {
@@ -290,7 +290,7 @@ export async function postAnswer(opts: {
     const sent = await rest.send(target.channelId, body, m.files);
     ids.push(sent.id);
   }
-  if (separateFooter) {
+  if (separateFooter && footer) {
     const sent = await rest.send(target.channelId, {
       flags: IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS,
       components: [footer],

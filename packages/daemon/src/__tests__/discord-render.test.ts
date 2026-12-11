@@ -5,7 +5,8 @@ import {
   SUPPRESS_NOTIFICATIONS,
   renderMarkdown,
   renderNote,
-  renderTurnFooter,
+  detailsButton,
+  turnSummaryLine,
   type RenderContext,
 } from "../discord/render/markdown-v2.ts";
 import { splitText } from "../discord/render/split.ts";
@@ -247,21 +248,21 @@ describe("fences", () => {
 });
 
 describe("footer and note", () => {
-  test("footer without details is a subtext line", () => {
-    expect(renderTurnFooter({ durationMs: 12_400, toolCalls: 3 })).toEqual({
-      type: ComponentType.TextDisplay,
-      content: "-# 12s · 3 tool calls",
-    });
-    expect(renderTurnFooter({ durationMs: 800, toolCalls: 0 })).toMatchObject({ content: "-# 800ms" });
-    expect(renderTurnFooter({ durationMs: 65_000, toolCalls: 1 })).toMatchObject({ content: "-# 1m 05s · 1 tool call" });
+  test("the turn's summary line (shown in Details)", () => {
+    expect(turnSummaryLine(12_400, 3)).toBe("12s · 3 tool calls");
+    expect(turnSummaryLine(800, 0)).toBe("800ms");
+    expect(turnSummaryLine(65_000, 1)).toBe("1m 05s · 1 tool call");
   });
 
-  test("footer with a details id is a section with a button", () => {
-    expect(renderTurnFooter({ durationMs: 2000, toolCalls: 2, detailsCustomId: "details:1", emoji: () => "<:i:9>" })).toEqual({
-      type: ComponentType.Section,
-      components: [{ type: ComponentType.TextDisplay, content: "-# 2.0s · 2 tool calls" }],
-      accessory: { type: ComponentType.Button, style: ButtonStyle.Secondary, label: "Details", custom_id: "details:1", emoji: { id: "9", name: "i" } },
+  test("the Details button, with its icon when synced", () => {
+    expect(detailsButton("details:1", () => "<:i:9>")).toEqual({
+      type: ComponentType.Button,
+      style: ButtonStyle.Secondary,
+      label: "Details",
+      custom_id: "details:1",
+      emoji: { id: "9", name: "i" },
     });
+    expect(detailsButton("details:1")).not.toHaveProperty("emoji");
   });
 
   test("note is subtext on every line", () => {

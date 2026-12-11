@@ -1,9 +1,12 @@
 import { useState } from "preact/hooks";
+import { modelLabel } from "@teacode/protocol/mentions";
 import {
+  chatModels,
   closeDiscordSheet,
   connectDiscord,
   disconnectDiscord,
   discordEnabled,
+  discordGuestModels,
   discordHasToken,
   enableDiscord,
   forgetDiscord,
@@ -11,6 +14,8 @@ import {
   discordLoading,
   discordSheetOpen,
   discordStatus,
+  guestModelKey,
+  setGuestModels,
 } from "../state/discord.ts";
 import { daemonSettings, showToast } from "../state/store.ts";
 import { Icon } from "./Icon.tsx";
@@ -124,6 +129,68 @@ function Connected() {
   );
 }
 
+/**
+ * Models for everyone else: the owner may use any; guests get these, the first
+ * being their default. Checking a model adds it, "Default" moves it first.
+ */
+function GuestModels() {
+  const keys = discordGuestModels.value;
+  const all = chatModels.value;
+  const byKey = new Map(all.map((m) => [guestModelKey(m), m]));
+  const allowed = keys.flatMap((k) => byKey.get(k) ?? []);
+  const rest = all.filter((m) => !keys.includes(guestModelKey(m)));
+  if (all.length === 0) return null;
+
+  const row = (m: (typeof all)[number], on: boolean, first: boolean) => {
+    const key = guestModelKey(m);
+    const only = on && allowed.length === 1;
+    return (
+      <div class="mesh-row" key={key}>
+        <div class="mesh-row-copy">
+          <div class="mesh-row-title-line">
+            <span class="mesh-row-title">{modelLabel(m)}</span>
+            {first && <span class="mesh-pill mesh-pill-leaf">Default</span>}
+          </div>
+          <div class="mesh-row-sub">{m.device?.name ?? m.provider}</div>
+        </div>
+        <div class="mesh-inline-actions">
+          {on && !first && (
+            <button
+              type="button"
+              class="mesh-btn mesh-btn-quiet"
+              onClick={() => void setGuestModels([key, ...allowed.map(guestModelKey).filter((k) => k !== key)])}
+            >
+              Make default
+            </button>
+          )}
+          <button
+            type="button"
+            role="switch"
+            aria-label={modelLabel(m)}
+            aria-checked={on}
+            disabled={only}
+            class={on ? "switch switch-on" : "switch"}
+            onClick={() => void setGuestModels(on ? allowed.map(guestModelKey).filter((k) => k !== key) : [...allowed.map(guestModelKey), key])}
+          >
+            <span class="switch-knob" />
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <section class="mesh-section">
+      <h3 class="mesh-section-label">Models for everyone else</h3>
+      <p class="discord-lede">You can use any model. Everyone else gets these, and the first answers unless they pick another.</p>
+      <div class="mesh-card">
+        {allowed.map((m, i) => row(m, true, i === 0))}
+        {rest.map((m) => row(m, false, false))}
+      </div>
+    </section>
+  );
+}
+
 /** Off, with the token still stored: turn it on again, or forget the token. */
 function TurnedOff() {
   const status = discordStatus.value;
@@ -177,7 +244,10 @@ export function DiscordSheet() {
         </div>
         <div class="mesh-sheet-body">
           {enabled ? (
-            <Connected />
+            <>
+              <Connected />
+              <GuestModels />
+            </>
           ) : !discordStatus.value && discordLoading.value ? (
             <p class="mesh-empty">Loading…</p>
           ) : discordHasToken.value ? (

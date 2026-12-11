@@ -173,6 +173,7 @@ export const METHOD_RULES = {
   "discord.automations.resume": owner,
   "discord.automations.remove": owner,
   "discord.automations.setEnabled": owner,
+  "discord.guestModels.set": owner,
 
   // Tips run commands on this machine when accepted: the owner's alone.
   "tips.list": owner,

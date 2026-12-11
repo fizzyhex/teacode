@@ -1,7 +1,7 @@
 import { computed, signal } from "@preact/signals";
-import type { DiscordConfigureResult, DiscordStatus } from "../lib/protocol.ts";
+import type { DiscordConfigureResult, DiscordStatus, ModelInfo } from "../lib/protocol.ts";
 import { approvalsSheetOpen } from "./approvals.ts";
-import { daemonIdentity, daemonSettings, devicesSheetOpen, isOwner, mcpSheetOpen, peers, rpc, runOnSheetOpen, showToast } from "./store.ts";
+import { daemonIdentity, daemonSettings, devicesSheetOpen, isOwner, mcpSheetOpen, models, peers, rpc, runOnSheetOpen, showToast } from "./store.ts";
 
 /** The Discord sheet (`/discord`). */
 export const discordSheetOpen = signal<boolean>(false);
@@ -14,6 +14,27 @@ export const discordEnabled = computed(() => discordStatus.value?.enabled ?? dae
 
 /** Whether a token is stored (the bot can be turned on without pasting it again). */
 export const discordHasToken = computed(() => discordStatus.value?.hasToken ?? daemonSettings.value.discord?.hasToken ?? false);
+
+/** A model's key in the guest list (`provider/id`, as the daemon writes it). */
+export const guestModelKey = (m: Pick<ModelInfo, "provider" | "id">): string => `${m.provider}/${m.id}`;
+
+/** The models that can take a turn (no setup placeholders, researcher or licensing profiles), as the daemon's chat models. */
+export const chatModels = computed(() => models.value.filter((m) => !m.placeholder && m.role !== "researcher" && m.role !== "licensing"));
+
+/**
+ * The models everyone but the owner may use from Discord, the first being their
+ * default: the list in effect (the owner's, else the daemon's default model).
+ */
+export const discordGuestModels = computed(() => discordStatus.value?.guestModels ?? daemonSettings.value.discord?.guestModels ?? []);
+
+/** Saves the guest list (an empty one: the daemon's default model only). */
+export async function setGuestModels(keys: string[]): Promise<void> {
+  try {
+    discordStatus.value = await rpc.call<DiscordStatus>("discord.guestModels.set", { models: keys });
+  } catch (err) {
+    showToast(err instanceof Error && err.message ? err.message : "Could not save the models.");
+  }
+}
 
 /** The device that runs the bot, by name; null when this one does. */
 export function discordHostName(status: DiscordStatus): string | null {

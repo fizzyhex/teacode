@@ -15,16 +15,17 @@ import {
   type GatewayDispatchPayload,
   type GatewayMessageCreateDispatchData,
 } from "discord-api-types/v10";
-import type { DaemonEvent, DiscordConfigureResult, DiscordStatus, MediaAttachmentInput } from "@teacode/protocol";
+import type { DaemonEvent, DiscordConfigureResult, DiscordStatus, MediaAttachmentInput, ModelInfo } from "@teacode/protocol";
 import type { APIAttachment } from "discord-api-types/v10";
-import type { ChatSendOptions, SessionEngine } from "../engine/session-engine.ts";
+import { ModelPolicyError, type ChatSendOptions, type SessionEngine } from "../engine/session-engine.ts";
 import { readSettings, writeSettings, type DiscordSettings } from "../storage/settings.ts";
 import { DiscordAccess, type Speaker } from "./access.ts";
 import { parseDetailsCustomId, postAnswer, postErrorNote, type AnswerTarget } from "./answer.ts";
 import { renderToolDetails, turnTools } from "./details.ts";
 import { createGateway, GATEWAY_INTENTS, type Gateway } from "./gateway.ts";
 import { describe, Presence, type Trigger } from "./presence.ts";
-import { IS_COMPONENTS_V2, renderNote } from "./render/markdown-v2.ts";
+import { escapeText } from "./render/inline.ts";
+import { IS_COMPONENTS_V2, renderNote, SUPPRESS_NOTIFICATIONS } from "./render/markdown-v2.ts";
 import { createRest, discordApiBase, DiscordRest } from "./rest.ts";
 import { cleanContent, routeMessage } from "./router.ts";
 import { checkToken, installUrl } from "./setup.ts";
@@ -38,6 +39,7 @@ import { postChunks, shortReplyLines } from "./chunks.ts";
 import { planAnswer } from "./commands/answer-target.ts";
 import { DiscordCommands } from "./commands/dispatch.ts";
 import type { CommandHost, SubmitOptions } from "./commands/host.ts";
+import { currentModel, guestModels, inModels, mentionFor, modelKey, notAllowedText } from "./commands/models.ts";
 
 /** How long after turn.finished the answer waits, so late section writes (file watcher) land. */
 const DEFAULT_SETTLE_MS = 400;
@@ -57,7 +59,7 @@ export interface DiscordServiceOptions {
   typingRenewMs?: number;
   /** A slash command still busy after this long is deferred (tests: shorter). */
   commandDeferMs?: number;
-  /** The wait before each later line of a short reply (default ~400 ms + 30 ms a character, at most 2.5 s). */
+  /** The wait before each later line of a short reply (default ~800 ms + 60 ms a character, at most 5 s). */
   chunkDelayMs?: (chars: number) => number;
   /** The least time the thinking / working reaction stays before it swaps. */
   dwellMs?: number;
@@ -82,6 +84,8 @@ export interface DiscordAttachDeps {
   denyRoots?: string[];
   /** The label the owner gave an invite: what a guest is called when mirrored. */
   inviteLabel?: (inviteId: string) => string | undefined;
+  /** The settings changed outside an RPC (a Discord command): tell the clients. */
+  settingsChanged?: () => void;
 }
 
 /** The running bot's REST client, store, access and identity, for the agent proxy. */
@@ -170,9 +174,16 @@ export class DiscordService {
     this.engine = engine;
     this.deps = deps;
     const off = engine.onEvent((e) => this.onEngineEvent(e));
+    // Guests' models are the owner's list: agents acting on a guest's turn can't reach others either.
+    engine.setModelPolicy((c) => {
+      if (c.author.via !== "discord" || c.author.kind !== "guest") return null;
+      const allowed = this.guestModels();
+      return inModels(allowed, c.model) ? null : notAllowedText(c.model, allowed, c.for === "agent" ? "agent" : "guest");
+    });
     void this.restart();
     return async () => {
       off();
+      engine.setModelPolicy(null);
       await this.queue(() => this.stop());
       this.engine = null;
     };
@@ -250,7 +261,11 @@ export class DiscordService {
 
   private async connect(token: string): Promise<DiscordConfigureResult> {
     const checked = await checkToken(this.api, token);
-    const kept = readSettings(this.opts.home).discord?.automationsEnabled === false ? { automationsEnabled: false } : {};
+    const before = readSettings(this.opts.home).discord;
+    const kept = {
+      ...(before?.automationsEnabled === false ? { automationsEnabled: false } : {}),
+      ...(before?.guestModels?.length ? { guestModels: before.guestModels } : {}),
+    };
     writeSettings(this.opts.home, {
       discord: {
         token,
@@ -267,9 +282,26 @@ export class DiscordService {
     return { botName: checked.botName, applicationId: checked.applicationId, installUrl: installUrl(checked.applicationId) };
   }
 
+  /** The models guests may use, the first being their default (the owner's list, else the daemon's default model). */
+  guestModels(): ModelInfo[] {
+    return this.engine ? guestModels(this.engine, readSettings(this.opts.home).discord?.guestModels) : [];
+  }
+
+  /** `discord.guestModels.set`: the owner's list (`provider/id`, in order; empty: the daemon's default model only). */
+  setGuestModels(keys: string[]): DiscordStatus {
+    const d = readSettings(this.opts.home).discord;
+    if (!d) throw new Error("No Discord bot is set up yet.");
+    const list = [...new Set(keys.map((k) => k.trim()).filter(Boolean))];
+    const { guestModels: _old, ...rest } = d;
+    writeSettings(this.opts.home, { discord: { ...rest, ...(list.length > 0 ? { guestModels: list } : {}) } });
+    this.deps?.settingsChanged?.();
+    return this.status();
+  }
+
   status(): DiscordStatus {
     const d = readSettings(this.opts.home).discord;
     return {
+      guestModels: this.guestModels().map(modelKey),
       enabled: d?.enabled ?? false,
       hasToken: Boolean(d?.token),
       running: this.running !== null,
@@ -508,7 +540,14 @@ export class DiscordService {
     const attachments = opts.attachments ?? [];
     const noFollowUp = Boolean(opts.noFollowUp);
     // No model of its own (no mention given, none typed first): the one `/session model` picked, like the PWA's chip.
-    const fallback = !opts.mentions?.length && !/^\s*@/.test(text) ? r.store.defaultMention(sessionId) : null;
+    const unaddressed = !opts.mentions?.length && !/^\s*@/.test(text);
+    let fallback = unaddressed ? r.store.defaultMention(sessionId) : null;
+    // A guest is answered by the session's model only if the owner allows it; else by the guests' default.
+    if (unaddressed && speaker.author.kind === "guest") {
+      const allowed = this.guestModels();
+      const current = await currentModel(engine, r.store, sessionId);
+      if (!current || !inModels(allowed, current.model)) fallback = allowed[0] ? mentionFor(allowed[0]) : null;
+    }
     let params: Record<string, unknown> = {
       sessionId,
       text,
@@ -540,7 +579,16 @@ export class DiscordService {
       done.catch(() => {});
     } catch (err) {
       if (!noFollowUp) r.presence.drop(sessionId, trigger, true);
-      throw err;
+      if (!(err instanceof ModelPolicyError)) throw err;
+      // A model the owner doesn't allow: a quiet note under the message, not a failure.
+      await r.rest
+        .send(trigger.answerChannelId ?? trigger.channelId, {
+          flags: IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS,
+          components: [renderNote(escapeText(err.message))],
+          allowed_mentions: { parse: [] },
+          message_reference: { message_id: trigger.messageId, fail_if_not_exists: false },
+        })
+        .catch((e: unknown) => this.log(`discord: model note failed: ${describe(e)}`));
     }
   }
 
@@ -641,6 +689,8 @@ export class DiscordService {
       },
       sessionFor: (scope, speaker) => this.sessionFor(running(), scope, speaker),
       channelName: (id) => this.channelName(running(), id),
+      guestModels: () => this.guestModels(),
+      setGuestModels: (keys) => void this.setGuestModels(keys),
       submit: (opts) => this.submit(running(), opts),
       images: (list) => this.images(list),
       log: (msg) => this.log(msg),
@@ -668,10 +718,10 @@ export class DiscordService {
       await reply({ flags: MessageFlags.Ephemeral, content: "You don't have access to this session." });
       return;
     }
-    const tools = this.engine ? await turnTools(this.engine.store, ref.sessionId, ref.turnId).catch(() => null) : null;
+    const details = this.engine ? await turnTools(this.engine.store, ref.sessionId, ref.turnId).catch(() => null) : null;
     await reply({
       flags: MessageFlags.Ephemeral | IS_COMPONENTS_V2,
-      components: tools ? renderToolDetails(tools) : [renderNote("That turn's details are gone.")],
+      components: details ? renderToolDetails(details) : [renderNote("That turn's details are gone.")],
     });
   }
 

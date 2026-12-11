@@ -1,23 +1,24 @@
 // Short replies, sent the way people type them: one line per message (user,
 // 2026-12-11). A short reply is plain prose (no code, tables, images, lists,
 // headings, quotes, chips or buttons), at most ~600 characters on at most 4
-// lines. The first line replies to the trigger and is the only one that
-// notifies; before each later line the channel shows typing for a beat that
-// grows with the line. A casual reply with no tool calls has no footer; one
-// that ran tools ends with a Section carrying the footer and its Details button.
+// lines. The first line replies to the trigger; the later lines are not
+// @silent (silent ones read as a separate block in the chat; user,
+// 2026-12-11). Before each later line the channel shows typing for a beat that
+// grows with the line. A reply from a turn that ran tools ends with its Details
+// button beside the last line (the turn's time and tool count are in there).
 
 import { ComponentType, type APIMessageTopLevelComponent, type RESTPostAPIChannelMessageJSONBody } from "discord-api-types/v10";
 import { detailsCustomId, type AnswerTarget, type TurnSummary } from "./answer.ts";
 import { textDisplay } from "./render/components.ts";
-import { IS_COMPONENTS_V2, SUPPRESS_NOTIFICATIONS, renderMarkdown, renderTurnFooter } from "./render/markdown-v2.ts";
+import { IS_COMPONENTS_V2, detailsButton, renderMarkdown } from "./render/markdown-v2.ts";
 import type { DiscordRest } from "./rest.ts";
 
 export const SHORT_MAX_CHARS = 600;
 export const SHORT_MAX_LINES = 4;
 
-/** The beat before a later line: ~400 ms plus ~30 ms a character, at most 2.5 s. */
+/** The beat before a later line: ~800 ms plus ~60 ms a character, at most 5 s. */
 export function chunkDelayMs(chars: number): number {
-  return Math.min(2_500, 400 + 30 * chars);
+  return Math.min(5_000, 800 + 60 * chars);
 }
 
 /** Block syntax that makes a reply more than prose. */
@@ -99,17 +100,17 @@ export async function postChunks(opts: {
       : { parse: [] };
     const lead = first && target.lead ? target.lead : undefined;
     let body: RESTPostAPIChannelMessageJSONBody;
-    if (last && turn.toolCalls > 0) {
+    const detailsId = last && turn.toolCalls > 0 ? detailsCustomId(turn.sessionId, turn.turnId) : undefined;
+    if (detailsId) {
       body = {
-        flags: first ? IS_COMPONENTS_V2 : IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS,
-        components: withFooter(line, lead, turn, opts.emoji),
+        flags: IS_COMPONENTS_V2,
+        components: withDetails(line, lead, detailsId, opts.emoji),
         allowed_mentions: allowed,
         ...reply,
       };
     } else {
       body = {
         content: lead ? `${lead}\n${line}` : line,
-        ...(first ? {} : { flags: SUPPRESS_NOTIFICATIONS }),
         allowed_mentions: allowed,
         ...reply,
       };
@@ -120,22 +121,18 @@ export async function postChunks(opts: {
   return ids;
 }
 
-/** The last line with the turn's footer beside its Details button. */
-function withFooter(
+/** The last line with the turn's Details button beside it. */
+function withDetails(
   line: string,
   lead: string | undefined,
-  turn: TurnSummary,
+  detailsId: string,
   emoji: ((key: string) => string | undefined) | undefined,
 ): APIMessageTopLevelComponent[] {
-  const footer = renderTurnFooter({
-    durationMs: turn.durationMs,
-    toolCalls: turn.toolCalls,
-    detailsCustomId: detailsCustomId(turn.sessionId, turn.turnId),
-    emoji,
-  });
-  const texts = [...(lead ? [textDisplay(lead)] : []), textDisplay(line)];
-  if (footer.type === ComponentType.Section) {
-    return [{ ...footer, components: [...texts, ...footer.components] }];
-  }
-  return [...texts, footer];
+  return [
+    {
+      type: ComponentType.Section,
+      components: [...(lead ? [textDisplay(lead)] : []), textDisplay(line)],
+      accessory: detailsButton(detailsId, emoji),
+    },
+  ];
 }

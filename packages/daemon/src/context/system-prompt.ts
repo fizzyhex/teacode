@@ -4,7 +4,19 @@ import { resolveCwd } from "../storage/paths.ts";
 // Embedded into the compiled daemon (`bun build --compile` inlines text imports).
 import discordProse from "../discord/prose.md" with { type: "text" };
 
-const STATIC_SYSTEM_PROMPT_BASE = `You are the user's agent.
+/** Who the agent is: the opening line of every main-chat system prompt. */
+const IDENTITY = "You are the user's agent.";
+
+/** Who the agent is on Discord, in place of IDENTITY. */
+export const DISCORD_IDENTITY = "You are teapilot, the user's agent :3";
+
+/** `prompt`, opening with DISCORD_IDENTITY instead of IDENTITY. */
+function asTeapilot(prompt: string): string {
+  if (!prompt.startsWith(IDENTITY)) throw new Error("system prompt no longer opens with its identity line");
+  return DISCORD_IDENTITY + prompt.slice(IDENTITY.length);
+}
+
+const STATIC_SYSTEM_PROMPT_BASE = `${IDENTITY}
 
 ## Tools
 
@@ -90,12 +102,12 @@ ${discordProse.trim()}
 In short replies, each line you write is sent as its own Discord message, so break lines where a person would hit send.`;
 
 /** The built-in loop's main-chat system prompt for a Discord session. */
-export const DISCORD_STATIC_SYSTEM_PROMPT = `${STATIC_SYSTEM_PROMPT}
+export const DISCORD_STATIC_SYSTEM_PROMPT = `${asTeapilot(STATIC_SYSTEM_PROMPT)}
 ${DISCORD_SURFACE_PROMPT}
 `;
 
 /** AGY's main-chat system prompt for a Discord session (its `teacode-discord` agent). */
-export const AGY_DISCORD_SYSTEM_PROMPT = `${AGY_STATIC_SYSTEM_PROMPT}
+export const AGY_DISCORD_SYSTEM_PROMPT = `${asTeapilot(AGY_STATIC_SYSTEM_PROMPT)}
 ${DISCORD_SURFACE_PROMPT}
 `;
 

@@ -46,7 +46,7 @@ import { cleanContent } from "../router.ts";
 import { autocomplete } from "./autocomplete.ts";
 import { routedSession, scopeKindOf, type CommandHost, type Place } from "./host.ts";
 import { bool, parseOptions, Responder, str, whereOf, type ParsedOptions, type Where } from "./interaction.ts";
-import { chatModels, currentModel, effortLevels, findModel, isEffort, mentionFor, modelKey, modelName } from "./models.ts";
+import { chatModels, currentModel, effortLevels, findModel, inModels, isEffort, mentionFor, modelKey, modelName, notAllowedText } from "./models.ts";
 import { registerCommands } from "./register.ts";
 import { ShareCommands } from "./share.ts";
 import { WorkspaceCommands } from "./workspace.ts";
@@ -232,6 +232,19 @@ export class DiscordCommands {
     return { text: str(p, "text"), model: str(p, "model"), effort: str(p, "effort"), folder: str(p, "folder") };
   }
 
+  // --- guests' models ------------------------------------------------------------------
+
+  /** The models a guest may use; null for the owner (any). */
+  private allowedFor(speaker: Speaker): ModelInfo[] | null {
+    return speaker.author.kind === "guest" ? this.host.guestModels() : null;
+  }
+
+  /** The note refusing `model` to a guest outside the owner's list, or null. */
+  private modelRefusal(speaker: Speaker, model: ModelInfo): string | null {
+    const allowed = this.allowedFor(speaker);
+    return allowed && !inModels(allowed, model) ? `-# ${escapeText(notAllowedText(model, allowed, "guest"))}` : null;
+  }
+
   // --- /prompt and /thread ---------------------------------------------------------
 
   private async prompt(
@@ -247,6 +260,8 @@ export class DiscordCommands {
     if (input.folder && !meetsLevel(speaker.level, "drive")) return void (await r.note(refusal(speaker.level, "drive")));
     const model = input.model ? findModel(chatModels(engine), input.model) : undefined;
     if (input.model && !model) return void (await r.note(`-# No model called ${escapeText(input.model)}.`));
+    const refused = model ? this.modelRefusal(speaker, model) : null;
+    if (refused) return void (await r.note(refused));
     if (input.effort && !isEffort(input.effort)) return void (await r.note(`-# Effort is one of ${EFFORT_LEVELS.join(", ")}.`));
     let folder: string | undefined;
     if (input.folder) {
@@ -267,9 +282,12 @@ export class DiscordCommands {
     else if (effort) {
       const existing = await routedSession(this.host, place, speaker, where.user.id, false);
       const current = await currentModel(engine, this.host.store, existing?.sessionId ?? null);
-      if (current) {
-        mention = mentionFor(current.model, effort);
-        shownModel = current.model;
+      // A guest's effort goes to the model that would answer them: the current one, if they may use it.
+      const allowed = this.allowedFor(speaker);
+      const answering = current && (!allowed || inModels(allowed, current.model)) ? current.model : allowed?.[0];
+      if (answering) {
+        mention = mentionFor(answering, effort);
+        shownModel = answering;
       }
     }
 
@@ -373,8 +391,9 @@ export class DiscordCommands {
     const place: Place = { channelId: where.channelId, guildId: where.guildId, isThread: where.isThread };
     const existing = await routedSession(this.host, place, speaker, where.user.id, false);
     const current = await currentModel(this.host.engine, this.host.store, existing?.sessionId ?? null);
-    const models = chatModels(this.host.engine);
-    const first = form.model ?? current?.model;
+    const allowed = this.allowedFor(speaker);
+    const models = allowed ?? chatModels(this.host.engine);
+    const first = [form.model, current?.model].find((m) => m && inModels(models, m));
     const ordered = (first ? [first, ...models.filter((m) => modelKey(m) !== modelKey(first))] : models)
       .filter((m) => modelKey(m).length <= 100)
       .slice(0, 25);
@@ -400,7 +419,7 @@ export class DiscordCommands {
               {
                 type: ComponentType.Label as const,
                 label: "Model",
-                ...(current && !form.model ? { description: `Now: ${modelName(current.model)}`.slice(0, 100) } : {}),
+                ...(current && !form.model && first === current.model ? { description: `Now: ${modelName(current.model)}`.slice(0, 100) } : {}),
                 component: {
                   type: ComponentType.StringSelect as const,
                   custom_id: "model",
@@ -519,6 +538,8 @@ export class DiscordCommands {
       case "model": {
         const model = findModel(chatModels(engine), str(p, "model") ?? "");
         if (!model) return void (await r.note(`-# No model called ${escapeText(str(p, "model") ?? "")}.`));
+        const refused = this.modelRefusal(speaker, model);
+        if (refused) return void (await r.note(refused));
         const effort = str(p, "effort");
         if (effort && !isEffort(effort)) return void (await r.note(`-# Effort is one of ${EFFORT_LEVELS.join(", ")}.`));
         const { sessionId } = (await target(true))!;
@@ -560,6 +581,7 @@ export class DiscordCommands {
       await this.host.engine.approvals.setMode({ mode });
       return void (await r.note(`-# Approvals: ${mode === "auto" ? "auto review" : mode}`));
     }
+    if (p.group === "models") return this.guestModels(r, p);
     if (p.group !== "access") return;
     if (p.sub === "list") {
       const rows = store.listAccess(where.guildId);
@@ -585,6 +607,39 @@ export class DiscordCommands {
       if (where.guildId) store.setAccess(where.guildId, kind, who, null);
       if (kind === "user") store.setAccess(ANY_GUILD, kind, who, null);
       return void (await r.note(`-# Revoked ${mention}`));
+    }
+  }
+
+  /** `/teacode models`: the models everyone but the owner may use. They are edited as the list in effect now (the daemon's default, until set). */
+  private async guestModels(r: Responder, p: ParsedOptions): Promise<void> {
+    const engine = this.host.engine;
+    const current = this.host.guestModels();
+    if (p.sub === "list") {
+      const icon = (m: ModelInfo) => providerGlyph(this.host.emoji(), m.provider);
+      const lines = current.map((m, i) => `-# ${icon(m)}${escapeText(modelName(m))}${i === 0 ? " · default" : ""}`);
+      return void (await r.note(lines.join("\n") || "-# No models to offer yet."));
+    }
+    const input = str(p, "model") ?? "";
+    const model = findModel(chatModels(engine), input);
+    if (!model) return void (await r.note(`-# No model called ${escapeText(input)}.`));
+    const name = escapeText(modelName(model));
+    const has = inModels(current, model);
+    const save = (list: readonly ModelInfo[]) => this.host.setGuestModels(list.map(modelKey));
+    switch (p.sub) {
+      case "add":
+        if (has) return void (await r.note(`-# ${name} is already in the list.`));
+        save([...current, model]);
+        return void (await r.note(`-# Added ${name}`));
+      case "remove": {
+        if (!has) return void (await r.note(`-# ${name} isn't in the list.`));
+        const rest = current.filter((m) => modelKey(m) !== modelKey(model));
+        save(rest);
+        const now = this.host.guestModels();
+        return void (await r.note(`-# Removed ${name}${rest.length === 0 && now[0] ? ` · ${escapeText(modelName(now[0]))} is all that's left` : ""}`));
+      }
+      case "default":
+        save([model, ...current.filter((m) => modelKey(m) !== modelKey(model))]);
+        return void (await r.note(`-# ${name} is the default now`));
     }
   }
 
@@ -636,6 +691,8 @@ export class DiscordCommands {
       engine: this.host.engine,
       store: this.host.store,
       isOwner: speaker.level === "owner",
+      guestModels: this.host.guestModels(),
+      ...(this.allowedFor(speaker) ? { models: this.allowedFor(speaker)! } : {}),
       sessionId: routed?.sessionId ?? null,
       values: p.values,
       workspace: (src, q) => this.workspace.choices(src, q, { sessionId: routed?.sessionId ?? null, isOwner: speaker.level === "owner" }),
