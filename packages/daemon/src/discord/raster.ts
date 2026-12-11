@@ -4,6 +4,8 @@
 // binary alike (Bun.file reads the embedded copy from its virtual FS).
 import resvgWasmPath from "@resvg/resvg-wasm/index_bg.wasm" with { type: "file" };
 import webpWasmPath from "@jsquash/webp/codec/enc/webp_enc_simd.wasm" with { type: "file" };
+import plexRegularPath from "./fonts/IBMPlexSans-Regular.ttf" with { type: "file" };
+import plexSemiBoldPath from "./fonts/IBMPlexSans-SemiBold.ttf" with { type: "file" };
 import { initWasm, Resvg } from "@resvg/resvg-wasm";
 import { init as initWebp, default as encodeWebp } from "@jsquash/webp/encode.js";
 
@@ -14,12 +16,21 @@ export interface SvgToWebpOptions {
   background?: string;
   /**
    * Raw font files (ttf/otf). resvg-wasm cannot see system fonts, so SVG text
-   * draws only in fonts given here; with none, text is simply omitted.
+   * draws only in fonts given here. Default: the embedded IBM Plex Sans (OFL),
+   * which also answers to every generic/unknown family.
    */
   fonts?: Uint8Array[];
 }
 
+const PLEX = "IBM Plex Sans";
 let ready: Promise<void> | undefined;
+let defaultFonts: Promise<Uint8Array[]> | undefined;
+
+/** The embedded font files (read once; Bun.file reads the compiled binary's virtual FS too). */
+function embeddedFonts(): Promise<Uint8Array[]> {
+  defaultFonts ??= Promise.all([plexRegularPath, plexSemiBoldPath].map(async (p) => new Uint8Array(await Bun.file(p).arrayBuffer())));
+  return defaultFonts;
+}
 
 function load(): Promise<void> {
   ready ??= (async () => {
@@ -30,13 +41,34 @@ function load(): Promise<void> {
   return ready;
 }
 
-/** Rasterizes `svg` and returns a lossless WebP file. */
-export async function svgToWebp(svg: string, opts: SvgToWebpOptions = {}): Promise<Uint8Array> {
-  await load();
+/** Rasterizes `svg` and returns a PNG file. */
+export async function svgToPng(svg: string, opts: SvgToWebpOptions = {}): Promise<Uint8Array> {
+  const [, fonts] = await Promise.all([load(), opts.fonts ? Promise.resolve(opts.fonts) : embeddedFonts()]);
   const resvg = new Resvg(svg, {
     ...(opts.width ? { fitTo: { mode: "width" as const, value: opts.width } } : {}),
     ...(opts.background ? { background: opts.background } : {}),
-    font: { loadSystemFonts: false, fontBuffers: opts.fonts ?? [] },
+    font: { loadSystemFonts: false, fontBuffers: fonts, defaultFontFamily: PLEX, sansSerifFamily: PLEX },
+  });
+  const img = resvg.render();
+  try {
+    return img.asPng();
+  } finally {
+    img.free();
+    resvg.free();
+  }
+}
+
+/** Rasterizes `svg` and returns a lossless WebP file. */
+export async function svgToWebp(svg: string, opts: SvgToWebpOptions = {}): Promise<Uint8Array> {
+  const [, fonts] = await Promise.all([load(), opts.fonts ? Promise.resolve(opts.fonts) : embeddedFonts()]);
+  const resvg = new Resvg(svg, {
+    ...(opts.width ? { fitTo: { mode: "width" as const, value: opts.width } } : {}),
+    ...(opts.background ? { background: opts.background } : {}),
+    font: {
+      loadSystemFonts: false,
+      fontBuffers: fonts,
+      ...(opts.fonts ? {} : { defaultFontFamily: PLEX, sansSerifFamily: PLEX, serifFamily: PLEX, monospaceFamily: PLEX }),
+    },
   });
   const img = resvg.render();
   try {

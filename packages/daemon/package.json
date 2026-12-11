@@ -17,6 +17,7 @@
     "chokidar": "^4.0.3",
     "discord-api-types": "^0.38.62",
     "markdown-it": "^14.1.0",
+    "pele": "^1.13.0",
     "zod": "^3.24.2"
   },
   "devDependencies": {
