@@ -1280,6 +1280,25 @@ button:disabled {
   font-weight: 500;
 }
 
+.author-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.author-avatar {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  object-fit: cover;
+  flex-shrink: 0;
+}
+
+.author-via {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
 .msg-user-text {
   margin: 0;
   white-space: pre-wrap;
@@ -7367,6 +7386,42 @@ button.tc-chip:active {
   margin: 0;
   font-size: 12px;
   color: var(--accent-red);
+}
+
+/* Discord sheet */
+.discord-lede {
+  margin: 0;
+  padding: 0 2px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.discord-form-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.discord-form-actions .discord-link {
+  margin-left: -10px;
+}
+
+.discord-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.discord-sheet .mesh-row {
+  flex-wrap: wrap;
+}
+
+.discord-sheet .mesh-inline-actions {
+  margin-left: auto;
 }
 
 .mesh-srv-error {

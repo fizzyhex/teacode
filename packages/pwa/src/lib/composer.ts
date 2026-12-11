@@ -4,7 +4,7 @@
 // app.rs, app/commands.rs) so the daemon reads a phone message like a desktop one.
 
 import type { FileRef, Mention, ModelInfo } from "./protocol.ts";
-import { composerEntry } from "@teacode/protocol/command-catalog";
+import { COMMAND_CATALOG, composerEntry } from "@teacode/protocol/command-catalog";
 import { providerLabel } from "./providers.ts";
 
 export type ReasoningLevel = NonNullable<Mention["reasoning"]>;
@@ -116,8 +116,8 @@ export function insertToken(
 // Slash commands (mirrors crates/teacode-ui/src/app/commands.rs)
 // ---------------------------------------------------------------------------
 
-export type SlashCommandAction = "devices" | "mcp" | "approvals" | "schedule" | "compact" | "clear";
-export type SlashCommandIcon = "laptop" | "stack" | "shield-check" | "clock" | "arrows-in-simple" | "eraser";
+export type SlashCommandAction = "devices" | "mcp" | "approvals" | "discord" | "schedule" | "compact" | "clear";
+export type SlashCommandIcon = "laptop" | "stack" | "shield-check" | "chat-circle" | "clock" | "arrows-in-simple" | "eraser";
 
 export interface SlashCommand {
   name: string;
@@ -152,6 +152,10 @@ export const SLASH_COMMANDS: readonly SlashCommand[] = [
   { ...composerEntry("devices"), icon: "laptop", runsOnSend: false, action: "devices" },
   { ...composerEntry("mcp"), icon: "stack", runsOnSend: false, action: "mcp" },
   { ...composerEntry("approvals"), icon: "shield-check", runsOnSend: false, action: "approvals" },
+  // Appears once the shared catalog lists `/discord` (composer surface, owner level).
+  ...(COMMAND_CATALOG.some((c) => c.name === "discord" && c.surfaces.includes("composer"))
+    ? [{ ...composerEntry("discord"), icon: "chat-circle" as const, runsOnSend: false, action: "discord" as const }]
+    : []),
   { ...composerEntry("schedule"), args: "text", icon: "clock", runsOnSend: false, action: "schedule" },
   { ...composerEntry("compact"), args: "text", icon: "arrows-in-simple", runsOnSend: true, action: "compact" },
   { ...composerEntry("clear"), args: ["keep", "--keep"], icon: "eraser", runsOnSend: true, action: "clear" },

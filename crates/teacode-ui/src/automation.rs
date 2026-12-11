@@ -254,6 +254,7 @@ async fn run(window: AnyWindowHandle, script: String, cx: &mut AsyncApp) {
                     "devices" => Some(crate::app::Sheet::Devices),
                     "mcp" => Some(crate::app::Sheet::Mcp),
                     "approvals" => Some(crate::app::Sheet::Approvals),
+                    "discord" => Some(crate::app::Sheet::Discord),
                     _ => None,
                 };
                 match sheet {

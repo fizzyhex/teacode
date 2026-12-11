@@ -1,4 +1,4 @@
-//! Client-side slash commands (`/ts-serve`, `/ts-share`, `/devices`, `/mcp`, `/approvals`, `/schedule`, `/compact`, `/clear`),
+//! Client-side slash commands (`/ts-serve`, `/ts-share`, `/devices`, `/mcp`, `/approvals`, `/discord`, `/schedule`, `/compact`, `/clear`),
 //! the command picker popover anchored to the composer, and the card over it
 //! while a command is typed out. Choosing a command that acts on the session
 //! (`runs_on_send`) only types it; Enter runs it.
@@ -14,6 +14,7 @@ pub(super) enum SlashCommandAction {
     Devices,
     Mcp,
     Approvals,
+    Discord,
     Schedule,
     Compact,
     Clear,
@@ -112,6 +113,17 @@ pub(super) const SLASH_COMMANDS: &[SlashCommand] = &[
         runs_on_send: false,
         args: SlashArgs::None,
         action: SlashCommandAction::Approvals,
+    },
+    SlashCommand {
+        name: "discord",
+        hint: "",
+        description: "Connect a Discord bot to chat with teacode",
+        detail: "",
+        icon: Icon::ChatCircle,
+        owner_only: true,
+        runs_on_send: false,
+        args: SlashArgs::None,
+        action: SlashCommandAction::Discord,
     },
     SlashCommand {
         name: "schedule",
@@ -376,6 +388,7 @@ impl TeaCodeApp {
             SlashCommandAction::Devices => self.open_devices_sheet(cx),
             SlashCommandAction::Mcp => self.open_mcp_sheet(cx),
             SlashCommandAction::Approvals => self.open_approvals_sheet(cx),
+            SlashCommandAction::Discord => self.open_discord_sheet(cx),
             SlashCommandAction::Schedule => self.open_schedule_popover_for_draft(anchor, cx),
             // The words after it are the instructions.
             SlashCommandAction::Compact => self.run_compaction(args.to_string(), cx),
@@ -791,7 +804,7 @@ mod tests {
     fn owner_sees_all_commands_and_guest_sees_only_non_owner() {
         let owner_all = filter_slash_commands("", true, true, true);
         let names: Vec<&str> = owner_all.iter().map(|c| c.name).collect();
-        assert_eq!(names, vec!["ts-serve", "ts-share", "devices", "mcp", "approvals", "schedule", "compact", "clear"]);
+        assert_eq!(names, vec!["ts-serve", "ts-share", "devices", "mcp", "approvals", "discord", "schedule", "compact", "clear"]);
 
         let guest_chat = filter_slash_commands("", false, true, false);
         let guest_names: Vec<&str> = guest_chat.iter().map(|c| c.name).collect();
@@ -842,7 +855,7 @@ mod tests {
         let waits: Vec<&str> = SLASH_COMMANDS.iter().filter(|c| c.runs_on_send).map(|c| c.name).collect();
         assert_eq!(waits, vec!["compact", "clear"]);
         let at_once: Vec<&str> = SLASH_COMMANDS.iter().filter(|c| !c.runs_on_send).map(|c| c.name).collect();
-        assert_eq!(at_once, vec!["ts-serve", "ts-share", "devices", "mcp", "approvals", "schedule"]);
+        assert_eq!(at_once, vec!["ts-serve", "ts-share", "devices", "mcp", "approvals", "discord", "schedule"]);
     }
 
     #[test]

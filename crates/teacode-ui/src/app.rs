@@ -95,6 +95,7 @@ mod composer_menu;
 mod context_ring;
 mod device_pills;
 mod devices;
+mod discord;
 mod docs;
 mod file_chips;
 mod files;
@@ -136,6 +137,7 @@ use devices::{DevicesSheetSnapshot, DevicesUiState, PairingUiState};
 use git_switcher::GitPicker;
 use mcp::{McpSheetSnapshot, McpUiState};
 use approvals::{ApprovalsMenuAction, ApprovalsSnapshot, ApprovalsUiState};
+use discord::{DiscordSnapshot, DiscordUiState};
 use providers::ProviderUiState;
 use remote::{RemoteFocus, RemoteSheetSnapshot, RemoteUiState};
 use run_on::{RunOnSnapshot, RunOnUiState};
@@ -900,6 +902,7 @@ pub enum Sheet {
     Devices,
     Mcp,
     Approvals,
+    Discord,
 }
 
 /// Commands the desktop shell (`tray.rs`, `main.rs`) sends into the app.
@@ -917,6 +920,7 @@ impl TeaCodeApp {
             AppCommand::OpenSheet(Sheet::Devices) => self.open_devices_sheet(cx),
             AppCommand::OpenSheet(Sheet::Mcp) => self.open_mcp_sheet(cx),
             AppCommand::OpenSheet(Sheet::Approvals) => self.open_approvals_sheet(cx),
+            AppCommand::OpenSheet(Sheet::Discord) => self.open_discord_sheet(cx),
             AppCommand::OpenSession(id) => {
                 self.select_session(id, cx);
                 cx.notify();
@@ -943,6 +947,7 @@ pub struct TeaCodeApp {
     remote_ui: RemoteUiState,
     mcp_ui: McpUiState,
     approvals_ui: ApprovalsUiState,
+    discord_ui: DiscordUiState,
     /// Decisions left for the owner (tips.rs).
     tips_ui: tips::TipsUi,
     context_ui: context_ring::ContextUiState,
@@ -1137,6 +1142,7 @@ pub struct TeaCodeApp {
     remote_track: PopoverTrack<RemoteSheetSnapshot>,
     mcp_track: PopoverTrack<McpSheetSnapshot>,
     approvals_track: PopoverTrack<ApprovalsSnapshot>,
+    discord_track: PopoverTrack<DiscordSnapshot>,
     run_on_track: PopoverTrack<RunOnSnapshot>,
     lightbox_track: PopoverTrack<ImageLightbox>,
     /// The composer's leaf glow: lit while there's a draft or a reply is pending.
@@ -1345,6 +1351,17 @@ impl TeaCodeApp {
         })
         .detach();
         let approvals_ui = ApprovalsUiState::new(protected_input);
+        let discord_token_input = cx.new(|cx| TextInput::new("Bot token", false, cx).with_field_height().masked());
+        cx.subscribe(&discord_token_input, |this, _input, ev, cx| match ev {
+            TextInputEvent::Submit(_) => this.connect_discord(cx),
+            TextInputEvent::Changed(_) => {
+                this.discord_ui.error = None;
+                cx.notify();
+            }
+            _ => {}
+        })
+        .detach();
+        let discord_ui = DiscordUiState::new(discord_token_input);
         let mut daemon_identity = None;
         let mut initial_models = Vec::new();
         let mut initial_sessions = Vec::new();
@@ -1374,6 +1391,7 @@ impl TeaCodeApp {
             remote_ui: RemoteUiState::new(invite_label_input),
             mcp_ui,
             approvals_ui,
+            discord_ui,
             tips_ui: Default::default(),
             context_ui: Default::default(),
             turn_tools: Default::default(),
@@ -1513,6 +1531,7 @@ impl TeaCodeApp {
             remote_track: PopoverTrack::default(),
             mcp_track: PopoverTrack::default(),
             approvals_track: PopoverTrack::default(),
+            discord_track: PopoverTrack::default(),
             run_on_track: PopoverTrack::default(),
             lightbox_track: PopoverTrack::default(),
             composer_glow: std::cell::Cell::new(Fade::new(Duration::from_millis(320), Duration::from_millis(900))),
@@ -1645,6 +1664,17 @@ impl TeaCodeApp {
 
         if self.approvals_ui.open && key == "escape" {
             self.close_approvals_sheet(cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        if self.discord_ui.open && key == "escape" {
+            if self.discord_ui.confirm_disconnect {
+                self.discord_ui.confirm_disconnect = false;
+                cx.notify();
+            } else {
+                self.close_discord_sheet(cx);
+            }
             cx.stop_propagation();
             return;
         }
@@ -2252,6 +2282,9 @@ impl TeaCodeApp {
             }
             RpcInbox::Response { tag, result } if tag.starts_with("composer.") => {
                 self.handle_composer_response(&tag, result, cx);
+            }
+            RpcInbox::Response { tag, result } if tag.starts_with("discord.") => {
+                self.handle_discord_response(&tag, result, cx);
             }
             RpcInbox::Response { tag, result } if tag.starts_with("approvals.") => {
                 self.handle_approvals_response(&tag, result, cx);
@@ -8394,6 +8427,7 @@ impl TeaCodeApp {
         let active_sid = self.active_session_id.clone();
         let active_sub = self.active_subagent_id().map(str::to_string);
         let msg_id = msg.id.clone();
+        let discord_author = msg.author.as_ref().filter(|a| a.via.as_deref() == Some("discord"));
         let is_editing = is_own_unread
             && self.editing_message.as_ref().is_some_and(|e| {
                 active_sid.as_deref() == Some(e.session_id.as_str())
@@ -8533,18 +8567,38 @@ impl TeaCodeApp {
                             .gap(px(6.))
                             .text_size(px(11.0))
                             .text_color(colors::TEXT_MUTED())
+                            .when_some(discord_author.filter(|_| msg.sender.as_deref() != Some("parent")), |d, a| {
+                                // Their avatar needs an HTTP image loader the app doesn't have: their initial stands in.
+                                d.child(
+                                    div()
+                                        .size(px(14.0))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(tint(colors::TEXT_MUTED(), 0.2))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(8.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors::TEXT_SECONDARY())
+                                        .child(a.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()),
+                                )
+                            })
                             .child(
                                 div()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(colors::TEXT_SECONDARY())
                                     .child(if msg.sender.as_deref() == Some("parent") {
                                         "Parent Agent".to_string()
-                                    } else if let Some(author) = msg.author.as_ref().filter(|a| a.kind == AuthorKind::Guest) {
+                                    } else if let Some(author) =
+                                        msg.author.as_ref().filter(|a| a.kind == AuthorKind::Guest || a.via.as_deref() == Some("discord"))
+                                    {
                                         author.name.clone()
                                     } else {
                                         "You".to_string()
                                     }),
                             )
+                            .when(discord_author.is_some() && msg.sender.as_deref() != Some("parent"), |d| d.child("· Discord"))
                             .child(
                                 // Time and ticks sit together; the tick button's
                                 // padding should not widen the gap to the author.
@@ -14127,6 +14181,8 @@ impl Render for TeaCodeApp {
             )
         }));
         self.approvals_track.sync(self.approvals_ui.open.then(|| (self.approvals_ui.opened_at, self.approvals_snapshot())));
+        let discord_state = self.discord_track_state(cx);
+        self.discord_track.sync(discord_state);
         self.run_on_track.sync(self.run_on_ui.open.then(|| {
             (
                 self.run_on_ui.opened_at,
@@ -14203,6 +14259,8 @@ impl Render for TeaCodeApp {
         let closing_approvals = self.render_closing_approvals_sheet(cx);
         let approvals_sheet = self.render_approvals_sheet(cx);
         let approvals_popover = self.render_approvals_popover(cx);
+        let closing_discord = self.render_closing_discord_sheet(cx);
+        let discord_sheet = self.render_discord_sheet(cx);
         let closing_run_on = self.render_closing_run_on_picker(cx);
         let run_on_picker = self.render_run_on_picker(cx);
         let sidebar_w = if self.sidebar_collapsed { 0.0 } else { SIDEBAR_W };
@@ -14358,6 +14416,8 @@ impl Render for TeaCodeApp {
             .children(closing_approvals)
             .children(approvals_sheet)
             .children(approvals_popover)
+            .children(closing_discord)
+            .children(discord_sheet)
             .children(closing_run_on)
             .children(run_on_picker)
             .children(self.file_drop.map(teabag_overlay))

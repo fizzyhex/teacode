@@ -1,0 +1,73 @@
+import { computed, signal } from "@preact/signals";
+import type { DiscordConfigureResult, DiscordStatus } from "../lib/protocol.ts";
+import { approvalsSheetOpen } from "./approvals.ts";
+import { daemonIdentity, daemonSettings, devicesSheetOpen, isOwner, mcpSheetOpen, peers, rpc, runOnSheetOpen, showToast } from "./store.ts";
+
+/** The Discord sheet (`/discord`). */
+export const discordSheetOpen = signal<boolean>(false);
+/** `discord.status`, once asked. */
+export const discordStatus = signal<DiscordStatus | null>(null);
+export const discordLoading = signal<boolean>(false);
+
+/** Whether the bot is on: the status when we have it, else what `settings.get` said. */
+export const discordEnabled = computed(() => discordStatus.value?.enabled ?? daemonSettings.value.discord?.enabled ?? false);
+
+/** The device that runs the bot, by name; null when this one does. */
+export function discordHostName(status: DiscordStatus): string | null {
+  if (status.isHost || !status.hostDeviceId) return null;
+  return peers.value.find((p) => p.deviceId === status.hostDeviceId)?.name ?? "another device";
+}
+
+export function openDiscordSheet(): void {
+  if (!isOwner.value) return;
+  devicesSheetOpen.value = false;
+  mcpSheetOpen.value = false;
+  approvalsSheetOpen.value = false;
+  runOnSheetOpen.value = false;
+  discordSheetOpen.value = true;
+  void loadDiscordStatus();
+}
+
+export function closeDiscordSheet(): void {
+  discordSheetOpen.value = false;
+}
+
+export async function loadDiscordStatus(): Promise<void> {
+  discordLoading.value = true;
+  try {
+    discordStatus.value = await rpc.call<DiscordStatus>("discord.status", {});
+  } catch {
+    // An older daemon: the sheet falls back to what settings.get said.
+  } finally {
+    discordLoading.value = false;
+  }
+}
+
+/** Checks the token with Discord and makes this device the host. Resolves to the error to show, or null. */
+export async function connectDiscord(token: string): Promise<string | null> {
+  try {
+    const res = await rpc.call<DiscordConfigureResult>("discord.configure", { token });
+    discordStatus.value = {
+      enabled: true,
+      hasToken: true,
+      running: true,
+      isHost: true,
+      hostDeviceId: daemonIdentity.value?.deviceId,
+      botName: res.botName,
+      applicationId: res.applicationId,
+      installUrl: res.installUrl,
+    };
+    void loadDiscordStatus();
+    return null;
+  } catch (err) {
+    return err instanceof Error && err.message ? err.message : "Could not connect to Discord.";
+  }
+}
+
+export async function disconnectDiscord(): Promise<void> {
+  try {
+    discordStatus.value = await rpc.call<DiscordStatus>("discord.disable", {});
+  } catch (err) {
+    showToast(err instanceof Error && err.message ? err.message : "Could not disconnect Discord.");
+  }
+}

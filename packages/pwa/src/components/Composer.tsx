@@ -96,6 +96,7 @@ import { FolderChip } from "./FolderChip.tsx";
 import { ComposerChip } from "./ComposerChip.tsx";
 import { composerRowOpen } from "../lib/composer-chip.ts";
 import { openApprovalsSheet } from "../state/approvals.ts";
+import { openDiscordSheet } from "../state/discord.ts";
 import { Icon } from "./Icon.tsx";
 import { ComposerSheet } from "./ComposerSheet.tsx";
 import { ProviderLogo } from "./ProviderLogo.tsx";
@@ -664,6 +665,7 @@ export function Composer() {
     else if (action === "devices") openDevicesSheet();
     else if (action === "mcp") openMcpSheet();
     else if (action === "approvals") openApprovalsSheet();
+    else if (action === "discord") openDiscordSheet();
   };
 
   const choose = (row: PickerRow, keepOpen = false) => {

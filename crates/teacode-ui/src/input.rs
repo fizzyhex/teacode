@@ -643,6 +643,8 @@ pub struct TextInput {
     /// A suggested prompt shown in place of the placeholder while empty;
     /// Tab or Right takes it (see `crate::app::ghost_text`).
     ghost: Option<SharedString>,
+    /// Shown as asterisks (a token), byte for byte so offsets still line up.
+    masked: bool,
     id: SharedString,
 }
 
@@ -675,6 +677,7 @@ impl TextInput {
             bare: false,
             markdown: false,
             ghost: None,
+            masked: false,
             id: SharedString::from(format!("text-input-{n}")),
         }
     }
@@ -688,6 +691,12 @@ impl TextInput {
     /// Drops the field's own background and border.
     pub fn bare(mut self) -> Self {
         self.bare = true;
+        self
+    }
+
+    /// Shows what is typed as asterisks, as a password field does.
+    pub fn masked(mut self) -> Self {
+        self.masked = true;
         self
     }
 
@@ -1451,7 +1460,8 @@ impl Element for InputElement {
             } else {
                 build_runs(&input.ed.text, &style, &spans)
             };
-            (SharedString::from(input.ed.text.clone()), runs)
+            let shown = if input.masked { input.ed.text.chars().flat_map(|c| std::iter::repeat_n('*', c.len_utf8())).collect() } else { input.ed.text.clone() };
+            (SharedString::from(shown), runs)
         };
 
         let measured: Measured = Rc::new(RefCell::new(Some(Shaped {

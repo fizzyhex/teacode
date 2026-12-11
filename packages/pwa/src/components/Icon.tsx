@@ -59,6 +59,7 @@ export type IconName =
   | "image"
   | "laptop"
   | "link"
+  | "arrow-square-out"
   | "checks"
   | "caret-right"
   | "desktop"
@@ -535,6 +536,14 @@ export function Icon({ name, class: className }: IconProps): JSX.Element {
           <path d="M40,176V72A16,16,0,0,1,56,56H200a16,16,0,0,1,16,16V176" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
           <path d="M24,176H232v16a16,16,0,0,1-16,16H40a16,16,0,0,1-16-16Z" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
           <line x1="144" y1="88" x2="112" y2="88" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+        </svg>
+      );
+    case "arrow-square-out":
+      return (
+        <svg class={cls} viewBox="0 0 256 256" aria-hidden="true">
+          <polyline points="216 104 216 40 152 40" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+          <line x1="144" y1="112" x2="216" y2="40" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
+          <path d="M184,144v64a8,8,0,0,1-8,8H48a8,8,0,0,1-8-8V80a8,8,0,0,1,8-8h64" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="18" />
         </svg>
       );
     case "link":

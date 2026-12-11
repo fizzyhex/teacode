@@ -1208,6 +1208,47 @@ pub struct Author {
     pub id: String,
     pub kind: AuthorKind,
     pub name: String,
+    /// Where it was written, when not in a teacode client: `"discord"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    /// The Discord user id, with `via: "discord"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discord_id: Option<String>,
+    /// Their Discord avatar, with `via: "discord"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+}
+
+/// `discord.status` / `discord.disable`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscordStatus {
+    pub enabled: bool,
+    #[serde(default)]
+    pub has_token: bool,
+    /// The gateway is up on this device.
+    #[serde(default)]
+    pub running: bool,
+    /// This device runs the bot (only one device of a mesh does).
+    #[serde(default)]
+    pub is_host: bool,
+    #[serde(default)]
+    pub host_device_id: Option<String>,
+    #[serde(default)]
+    pub bot_name: Option<String>,
+    #[serde(default)]
+    pub application_id: Option<String>,
+    #[serde(default)]
+    pub install_url: Option<String>,
+}
+
+/// `discord.configure`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscordConfigureResult {
+    pub bot_name: String,
+    pub application_id: String,
+    pub install_url: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

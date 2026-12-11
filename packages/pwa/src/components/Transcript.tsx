@@ -201,8 +201,10 @@ function UserMessageBubble({
   // Sent without follow-up: sending it now would defeat the point.
   const canSendNow = isUnread && !message.noFollowUp && (mine || canDrive.value);
   // Name other people's messages; your own need no label.
+  // Except from Discord: there, even the owner's messages say where they came from.
+  const fromDiscord = message.author?.via === "discord";
   const showAuthor =
-    message.author && !mine && (message.author.kind === "guest" || message.sender !== "parent");
+    message.author && (fromDiscord || (!mine && (message.author.kind === "guest" || message.sender !== "parent")));
   const files = message.files ?? [];
   // Files are highlighted where the text names them; list only any it doesn't.
   const unnamedFiles = files.filter((f) => !hasFileToken(message.text, f.label));
@@ -284,8 +286,11 @@ function UserMessageBubble({
         {showAuthor && message.author && (
           <div class="msg-user-meta">
             <span class="author-tag">
+              {fromDiscord && message.author.avatarUrl && (
+                <img class="author-avatar" src={message.author.avatarUrl} alt="" width={14} height={14} loading="lazy" referrerpolicy="no-referrer" />
+              )}
               {message.author.name}
-              {message.author.kind === "guest" ? " · Guest" : ""}
+              {fromDiscord ? <span class="author-via">· Discord</span> : message.author.kind === "guest" ? " · Guest" : ""}
             </span>
           </div>
         )}

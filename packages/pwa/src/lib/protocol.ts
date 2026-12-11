@@ -26,6 +26,8 @@ export type {
   DaemonSettingsInfo,
   DeliveryState,
   DeviceInfo,
+  DiscordConfigureResult,
+  DiscordStatus,
   DeviceRef,
   FileRef,
   FileSearchHit,
