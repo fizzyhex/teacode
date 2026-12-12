@@ -10,7 +10,7 @@ import type { ModelInfo } from "@teacode/protocol";
 import type { AutocompleteSource } from "@teacode/protocol/command-catalog";
 import type { SessionEngine } from "../../engine/session-engine.ts";
 import type { DiscordStore } from "../store.ts";
-import { chatModels, currentModel, effortLevels, findModel, inModels, modelKey, modelName } from "./models.ts";
+import { chatModels, currentModel, effortLevels, findModel, inModels, modelKey, modelName, sessionSandboxed } from "./models.ts";
 
 /** Discord shows at most 25, with names and values of at most 100 characters. */
 const MAX_CHOICES = 25;
@@ -43,7 +43,7 @@ export async function autocomplete(
 ): Promise<APIApplicationCommandOptionChoice[]> {
   switch (source) {
     case "model":
-      return modelChoices(ctx, query, ctx.models ?? chatModels(ctx.engine));
+      return modelChoices(ctx, query, ctx.models ?? chatModels(ctx.engine, { sandboxed: await sessionSandboxed(ctx.engine, ctx.sessionId) }));
     case "guest-model":
       return modelChoices(ctx, query, ctx.guestModels);
     case "effort":

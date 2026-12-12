@@ -19,6 +19,7 @@ import { CodexAppServerAdapter } from "../models/native/codex.ts";
 import { NativeSessionBindings, defaultBindingsFile, teacodeHome } from "../models/native/common.ts";
 import type { PermissionBroker } from "../models/native/permissions.ts";
 import type { ModelProviderAdapter } from "../models/types.ts";
+import type { ClaudeSandboxHook, CodexSandboxHook } from "../sandbox/vendor-host.ts";
 import { PROVIDER_CATALOG, currentPlatformKey, type InstallSpec, type ProviderSpec } from "./catalog.ts";
 import {
   InstallCancelledError,
@@ -148,6 +149,12 @@ export class ProviderManager {
     this.acp.setDaemonHttpUrl(url, token);
     this.claude?.setDaemonHttpUrl(url, token);
     this.codex?.setDaemonHttpUrl(url, token);
+  }
+
+  /** How vendor agents run in sandboxed sessions (sandbox/vendor-host.ts). */
+  setVendorSandbox(hooks: (ClaudeSandboxHook & CodexSandboxHook) | null): void {
+    this.claude?.setSandbox(hooks);
+    this.codex?.setSandbox(hooks);
   }
 
   adapterFor(transport: ModelTransport): ModelProviderAdapter | null {

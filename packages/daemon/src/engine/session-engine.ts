@@ -107,6 +107,10 @@ import { formatSize } from "../tools/file-tools.ts";
 import { bunScriptCommand } from "../runtime.ts";
 import { resolveBashExecutable, ShellManager } from "../tools/shell.ts";
 import { SandboxService, type SandboxServiceDeps } from "../sandbox/service.ts";
+import { classifySandboxUrl, sandboxPathRefusal } from "../sandbox/limits.ts";
+import { sandboxModelRefusal } from "../sandbox/models.ts";
+import { attachVendorSandboxes, type VendorSandboxes } from "../sandbox/vendor-host.ts";
+import { AgentTokens } from "../auth/agent-tokens.ts";
 import { parseYieldArg } from "../tools/bash-tool-schema.ts";
 import { resolveFilePath } from "../tools/file-tools.ts";
 import { executeWebFetch, executeWebSearch } from "../tools/web-tools.ts";
@@ -269,6 +273,10 @@ export class SessionEngine {
   readonly shells: ShellManager;
   /** Sandboxed sessions (sandbox/): their workers, network grants and kept write grants. */
   readonly sandbox: SandboxService;
+  /** Vendor agents' sandboxes (Claude Code's srt hosts). */
+  readonly vendorSandboxes: VendorSandboxes;
+  /** Per-session tokens agents' shells call `/api/*` with (auth/agent-tokens.ts). */
+  readonly agentTokens = new AgentTokens();
   private daemonHttpUrl: string | undefined;
   /** Approval modes and reviewers (see approvals/). */
   readonly approvals: Approvals;
@@ -459,6 +467,13 @@ export class SessionEngine {
       ...opts.sandbox,
     });
     this.shells.setSandbox(this.sandbox);
+    // Vendor agents in sandboxed sessions: Claude Code inside srt, the rest refused.
+    this.vendorSandboxes = attachVendorSandboxes({
+      sandbox: this.sandbox,
+      registry: this.registry,
+      agentToken: (sessionId) => this.agentTokens.issue(sessionId, { sandboxed: true }),
+    });
+    this.shells.setSessionTokens((sessionId, tokenOpts) => this.agentTokens.issue(sessionId, tokenOpts));
     // Kept write grants of sessions deleted while the daemon was down, and expired network grants.
     void this.sandbox.sweepOnStart();
 
@@ -651,6 +666,45 @@ export class SessionEngine {
     this.shells.setDaemonHttpUrl(url, token);
     this.registry.setDaemonHttpUrl(url, token);
     this.anthropicGateway.setDaemonUrl(url);
+  }
+
+  /**
+   * A sandboxed session's folders, where daemon-side tools may read and write
+   * for it (see sandbox/limits.ts). Null: the session runs unsandboxed and
+   * `force` (a sandboxed shell's token) isn't set.
+   */
+  async sandboxRoots(sessionId: string, force = false): Promise<string[] | null> {
+    const meta = await this.store.loadMeta(sessionId).catch(() => null);
+    if (!meta) return force ? [] : null;
+    if (!force && !meta.sandbox?.enabled) return null;
+    return this.sandbox.sessionRoots(meta);
+  }
+
+  /** Why the daemon won't open `path` for a sandboxed session; null when it may (or the session isn't sandboxed). */
+  async sandboxPathRefusal(sessionId: string, path: string, what?: string, force = false): Promise<string | null> {
+    const roots = await this.sandboxRoots(sessionId, force);
+    if (!roots) return null;
+    return sandboxPathRefusal(path, roots, what);
+  }
+
+  /**
+   * Why a sandboxed session's browser or web fetch may not load `url`; null
+   * when it may. Hosts go through the sandbox's network policy (default
+   * allowlist, folder and turn grants, else a person is asked).
+   */
+  async sandboxUrlRefusal(sessionId: string, url: string, opts: { allowBlank: boolean; force?: boolean }): Promise<string | null> {
+    if (!opts.force && !(await this.sandbox.isSandboxed(sessionId))) return null;
+    const verdict = classifySandboxUrl(url, { allowBlank: opts.allowBlank });
+    if (!verdict.ok) return verdict.reason;
+    if (verdict.blank) return null;
+    const answer = await this.sandbox.checkNetwork(sessionId, verdict.host, verdict.port);
+    return answer.allow ? null : `Not opened: ${answer.reason}.`;
+  }
+
+  /** Why a sandboxed session can't hand work to `model`; null when it can (or the session isn't sandboxed). */
+  private async sandboxModelRefusalFor(sessionId: string, model: ModelInfo, force = false): Promise<string | null> {
+    if (!force && !(await this.sandbox.isSandboxed(sessionId))) return null;
+    return sandboxModelRefusal(model);
   }
 
   async reportCliToolEvent(opts: {
@@ -947,6 +1001,8 @@ export class SessionEngine {
     subagentId?: string;
     /** `--background`: the ticket's model answers too, after this turn, and the responder stays. */
     background?: boolean;
+    /** The caller's token is a sandboxed shell's (limits apply even if the session's sandbox was turned off). */
+    sandboxed?: boolean;
   }): Promise<{ ok: boolean; content: string }> {
     const fail = (content: string) => ({ ok: false, content });
     if (opts.subagentId) return fail("tc switch only works for the main chat's agent.");
@@ -966,6 +1022,12 @@ export class SessionEngine {
       const unavailable = target ? this.registry.unavailableReason(target.model) : `${peek.targetLabel} isn't available.`;
       if (unavailable) return fail(unavailable);
       const refused = target ? await this.agentModelRefusal(opts.sessionId, target.model) : null;
+      if (refused) return fail(refused);
+    }
+    // A sandboxed session's responder must work inside its sandbox too.
+    {
+      const peeked = peek && peek.sessionId === opts.sessionId ? this.registry.resolveMention(peek.target) : null;
+      const refused = peeked ? await this.sandboxModelRefusalFor(opts.sessionId, peeked.model, opts.sandboxed) : null;
       if (refused) return fail(refused);
     }
     const running = this.activeModels.get(opts.sessionId);
@@ -1216,6 +1278,7 @@ export class SessionEngine {
     focus?: string;
     subagentId?: string;
     parentToolId?: string;
+    sandboxed?: boolean;
   }): Promise<{ output: string; backend?: string; isError?: boolean; statusCode?: number }> {
     const allowed = await this.isResearcherTurn(opts.sessionId, opts.subagentId);
     if (!allowed) {
@@ -1227,6 +1290,9 @@ export class SessionEngine {
       };
     }
 
+    const refusedUrl = await this.sandboxUrlRefusal(opts.sessionId, opts.url, { allowBlank: false, force: opts.sandboxed });
+    if (refusedUrl) return { output: refusedUrl, isError: true, statusCode: 403 };
+
     let title = opts.url.trim();
     try {
       const u = new URL(opts.url.trim());
@@ -1236,7 +1302,14 @@ export class SessionEngine {
     }
 
     try {
-      const res = await executeWebFetch({ url: opts.url, focus: opts.focus });
+      const sandboxed = opts.sandboxed || (await this.sandbox.isSandboxed(opts.sessionId));
+      const res = await executeWebFetch({
+        url: opts.url,
+        focus: opts.focus,
+        ...(sandboxed
+          ? { checkUrl: (next: string) => this.sandboxUrlRefusal(opts.sessionId, next, { allowBlank: false, force: true }) }
+          : {}),
+      });
       await this.reportCliToolEvent({
         sessionId: opts.sessionId,
         subagentId: opts.subagentId,
@@ -1558,6 +1631,8 @@ export class SessionEngine {
     this.schedules.dropSession(id);
     this.armScheduler();
     this.stopSession(id);
+    // Its agents' tokens stop working at once.
+    this.agentTokens.revoke(id);
     await this.watcher.unwatchSession(id);
     const autoCwd = (await this.store.loadMeta(id))?.autoCwd;
     // Its sandbox worker stops, and srt's kept write grants on its folders go.
@@ -3959,6 +4034,14 @@ export class SessionEngine {
             const offset = typeof call.arguments.offset === "number" ? call.arguments.offset : undefined;
             const limit = typeof call.arguments.limit === "number" ? call.arguments.limit : undefined;
             try {
+              // A sandboxed session's daemon-side reads stay in its folders.
+              if (freshMeta.sandbox?.enabled) {
+                const refused = sandboxPathRefusal(
+                  resolveFilePath(targetPath, resolveCwd(freshMeta.cwd)),
+                  this.sandbox.sessionRoots(freshMeta),
+                );
+                if (refused) throw new Error(refused);
+              }
               const res = await executeReadFile({
                 path: targetPath,
                 cwd: freshMeta.cwd,
@@ -4271,6 +4354,7 @@ export class SessionEngine {
     prompt: string;
     /** The subagent asking, if any. */
     subagentId?: string;
+    sandboxed?: boolean;
   }): Promise<{ content: string; subagentId?: string; isError?: boolean }> {
     const to = opts.to.trim().replace(/^sub-/, "");
     if (to === opts.subagentId) return { content: "Delegate error: a subagent can't message itself.", isError: true };
@@ -4282,7 +4366,9 @@ export class SessionEngine {
       // The subagent keeps the model it was made with: a turn whose author can't reach it can't use it.
       const slash = sub.model.indexOf("/");
       const subModel = slash > 0 ? this.registry.findModel(sub.model.slice(0, slash), sub.model.slice(slash + 1)) : undefined;
-      const refused = subModel ? await this.agentModelRefusal(opts.sessionId, subModel) : null;
+      const refused = subModel
+        ? ((await this.agentModelRefusal(opts.sessionId, subModel)) ?? (await this.sandboxModelRefusalFor(opts.sessionId, subModel, opts.sandboxed)))
+        : null;
       if (refused) return { content: `Delegate error: ${refused}`, isError: true };
       const { done } = await this.submitChat({ sessionId: opts.sessionId, subagentId: to, text: prompt }, false, {
         sender: "parent",
@@ -4341,6 +4427,7 @@ export class SessionEngine {
     title?: string;
     subagentId?: string;
     parentToolId?: string;
+    sandboxed?: boolean;
   }): Promise<{ content: string; subagentId?: string; isError?: boolean }> {
     await this.registry.detect();
 
@@ -4431,6 +4518,11 @@ export class SessionEngine {
     // Researcher and licensing profiles aren't chat models (a policy's list can't name them): they stay open.
     if (role === "default") {
       const refused = await this.agentModelRefusal(opts.sessionId, resolved.model);
+      if (refused) return { content: `Delegate error: ${refused}`, isError: true };
+    }
+    // A subagent works in its session's sandbox: every role's model must be able to.
+    {
+      const refused = await this.sandboxModelRefusalFor(opts.sessionId, resolved.model, opts.sandboxed);
       if (refused) return { content: `Delegate error: ${refused}`, isError: true };
     }
 
@@ -4836,11 +4928,14 @@ export class SessionEngine {
     action: "new" | "page" | "exec" | "move" | "input" | "capture" | "resize" | "logs" | "snapshot";
     tabId?: string;
     params?: Record<string, unknown>;
+    /** The caller's token is a sandboxed shell's. */
+    sandboxed?: boolean;
   }): Promise<{ ok: boolean; output: string; result?: unknown; isError?: boolean }> {
     const meta = await this.store.loadMeta(opts.sessionId);
     if (!meta) {
       return { ok: false, output: `Session ${opts.sessionId} not found`, isError: true };
     }
+    const sandboxed = opts.sandboxed === true || meta.sandbox?.enabled === true;
 
     let targetTabId = opts.tabId?.trim() || undefined;
     if (!targetTabId && opts.action !== "new") {
@@ -4851,6 +4946,18 @@ export class SessionEngine {
     }
 
     const params: Record<string, unknown> = { ...(opts.params ?? {}) };
+    // A sandboxed session's browser: its own tabs, private ones (none of the
+    // user's sign-ins), and only pages its network policy allows.
+    if (sandboxed) {
+      if (targetTabId && !this.isOwnTab(meta, targetTabId)) {
+        return { ok: false, output: `${targetTabId} isn't one of this session's tabs.`, isError: true };
+      }
+      if (opts.action === "new") params.ephemeral = true;
+      if ((opts.action === "new" || opts.action === "page") && typeof params.url === "string" && params.url.trim()) {
+        const refused = await this.sandboxUrlRefusal(opts.sessionId, params.url, { allowBlank: true, force: true });
+        if (refused) return { ok: false, output: refused, isError: true };
+      }
+    }
     let timeoutMs = 30_000;
 
     // The desktop stops an exec script at its own deadline and says so; wait past that.
@@ -4878,6 +4985,10 @@ export class SessionEngine {
           return { ok: false, output: `Capture path must be absolute, not "${out}".`, isError: true };
         }
         params.outPath = resolveFilePath(out);
+        if (sandboxed) {
+          const refused = await this.sandboxPathRefusal(opts.sessionId, params.outPath as string, "The capture path", true);
+          if (refused) return { ok: false, output: refused, isError: true };
+        }
       }
     }
 
@@ -4914,6 +5025,39 @@ export class SessionEngine {
       uiRes.result && typeof uiRes.result === "object"
         ? (uiRes.result as Record<string, unknown>)
         : {};
+
+    // Where the page went (a link, a script, history): the same policy, after
+    // the fact. A page it doesn't allow is closed for a blank one.
+    if (sandboxed && typeof resObj.url === "string" && resObj.url.trim()) {
+      const refused = await this.sandboxUrlRefusal(opts.sessionId, resObj.url, { allowBlank: true, force: true });
+      if (refused) {
+        const tabId = typeof resObj.tabId === "string" ? resObj.tabId : targetTabId;
+        await this.sendUiCommand(
+          {
+            type: "browser.command",
+            requestId: `br-${randomUUID().slice(0, 10)}`,
+            sessionId: opts.sessionId,
+            subagentId: opts.subagentId,
+            action: "page",
+            tabId,
+            params: { url: "about:blank" },
+          },
+          10_000,
+        ).catch(() => null);
+        if (opts.action === "new" && typeof resObj.id === "string" && typeof resObj.tabId === "string") {
+          await this.store.upsertBrowserTab(opts.sessionId, {
+            id: resObj.id,
+            tabId: resObj.tabId,
+            sessionId: opts.sessionId,
+            title: "Browser",
+            url: "about:blank",
+            ephemeral: true,
+            createdAt: new Date().toISOString(),
+          });
+        }
+        return { ok: false, output: `The page went to ${resObj.url}, which this sandboxed session may not open: ${refused} The tab was blanked.`, isError: true };
+      }
+    }
 
     // Keep persisted browser state in sync
     if (opts.action === "new" && typeof resObj.id === "string" && typeof resObj.tabId === "string") {
@@ -5027,6 +5171,8 @@ export class SessionEngine {
     action: "list" | "focus" | "close" | "open";
     tabId?: string;
     path?: string;
+    /** The caller's token is a sandboxed shell's. */
+    sandboxed?: boolean;
   }): Promise<{ ok: boolean; output: string; result?: unknown; isError?: boolean }> {
     const meta = await this.store.loadMeta(opts.sessionId);
     if (!meta) {
@@ -5034,6 +5180,17 @@ export class SessionEngine {
     }
     if (opts.action === "open" && !isAgentPathAbsolute(opts.path ?? "")) {
       return { ok: false, output: `Path must be absolute, not "${opts.path ?? ""}".`, isError: true };
+    }
+    // A sandboxed session opens its own files and handles its own tabs only.
+    const sandboxed = opts.sandboxed === true || meta.sandbox?.enabled === true;
+    if (sandboxed) {
+      if (opts.action === "open") {
+        const refused = await this.sandboxPathRefusal(opts.sessionId, resolveFilePath(opts.path ?? ""), "That file", true);
+        if (refused) return { ok: false, output: refused, isError: true };
+      }
+      if ((opts.action === "focus" || opts.action === "close") && opts.tabId && !this.isOwnTab(meta, opts.tabId.trim())) {
+        return { ok: false, output: `${opts.tabId.trim()} isn't one of this session's tabs.`, isError: true };
+      }
     }
     // A shell isn't a tab: closing is the UI's, stopping a process is `tc stop`.
     if ((opts.action === "close" || opts.action === "focus") && opts.tabId && /^sh-[a-zA-Z0-9]{1,32}$/.test(opts.tabId.trim())) {
@@ -5046,7 +5203,8 @@ export class SessionEngine {
     }
 
     const requestId = `tab-${randomUUID().slice(0, 10)}`;
-    const uiRes = await this.sendUiCommand(
+    // The desktop's list names every session's tabs: a sandboxed session gets its own from here.
+    const uiRes: { ok: boolean; error?: string; result?: unknown } = sandboxed && opts.action === "list" ? { ok: false } : await this.sendUiCommand(
       {
         type: "tab.command",
         requestId,
@@ -5119,6 +5277,12 @@ export class SessionEngine {
     });
 
     return { ok: true, output, result: resObj };
+  }
+
+  /** Whether `tabId` names one of the session's own tabs (`<session>:…`, or one of its browsers). */
+  private isOwnTab(meta: SessionMeta, tabId: string): boolean {
+    if (tabId.startsWith(`${meta.id}:`)) return true;
+    return (meta.browsers ?? []).some((b) => b.tabId === tabId || b.id === tabId);
   }
 
   async runSkillCommand(opts: {
@@ -5231,6 +5395,7 @@ export class SessionEngine {
     for (const ctrl of this.activeTurns.values()) ctrl.abort();
     this.activeTurns.clear();
     this.shells.killAll();
+    this.vendorSandboxes.shutdown();
     await this.sandbox.shutdown().catch(() => {});
     this.registry.shutdown();
     await this.mcp.shutdown().catch(() => {});

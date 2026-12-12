@@ -60,7 +60,7 @@ function shortHash(...parts: (string | number)[]): string {
   return createHash("sha256").update(parts.join("\u0000")).digest("hex").slice(0, 12);
 }
 
-function fileStamp(path: string): string {
+export function fileStamp(path: string): string {
   const st = statSync(path);
   return `${st.size}:${Math.floor(st.mtimeMs)}`;
 }
@@ -74,7 +74,7 @@ async function copyInto(src: string, dest: string): Promise<void> {
  * Makes `<root>/<name>` with `fill` unless it is there and complete; returns
  * its path. Concurrent stagers race harmlessly: the loser's copy is dropped.
  */
-async function stageDir(root: string, name: string, fill: (dir: string) => Promise<void>): Promise<string> {
+export async function stageDir(root: string, name: string, fill: (dir: string) => Promise<void>): Promise<string> {
   const final = join(root, name);
   if (existsSync(join(final, ".complete"))) return final;
   const tmp = join(root, `.${name}.${process.pid}.${Date.now().toString(36)}`);
@@ -179,6 +179,8 @@ export interface StagedRuntime {
   binDir: string;
   /** The staged uv, or null when no uv was found on PATH. */
   uv: string | null;
+  /** The staged teacode-daemon.exe (compiled) or bun.exe (from source). */
+  exe?: string;
 }
 
 function posix(p: string): string {
@@ -220,7 +222,7 @@ export async function stageRuntime(root = sandboxRoot()): Promise<StagedRuntime>
     } else writeShims(d, [stagedExe, "tc"]);
     if (uvSrc) await copyInto(uvSrc, join(d, "uv.exe"));
   });
-  return { binDir: cliDir, uv: uvSrc ? join(cliDir, "uv.exe") : null };
+  return { binDir: cliDir, uv: uvSrc ? join(cliDir, "uv.exe") : null, exe: stagedExe };
 }
 
 /** The final path of a folder `stageDir` is filling under a temporary name. */

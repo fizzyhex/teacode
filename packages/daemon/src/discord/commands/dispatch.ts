@@ -52,6 +52,7 @@ import { ShareCommands } from "./share.ts";
 import { WorkspaceCommands } from "./workspace.ts";
 import { providerGlyph } from "../glyphs.ts";
 import type { HeldPrompt } from "../thread-choice.ts";
+import { sandboxModelRefusal } from "../../sandbox/models.ts";
 
 /** A /prompt form waits this long for its submit (Discord's own interaction lifetime). */
 const FORM_TTL_MS = 15 * 60_000;
@@ -448,7 +449,7 @@ export class DiscordCommands {
     const existing = await routedSession(this.host, place, speaker, where.user.id, false);
     const current = await currentModel(this.host.engine, this.host.store, existing?.sessionId ?? null);
     const allowed = this.allowedFor(speaker);
-    const models = allowed ?? chatModels(this.host.engine);
+    const models = allowed ?? chatModels(this.host.engine, { sandboxed: existing ? await this.host.isSandboxed(existing.sessionId) : false });
     const first = [form.model, current?.model].find((m) => m && inModels(models, m));
     const ordered = (first ? [first, ...models.filter((m) => modelKey(m) !== modelKey(first))] : models)
       .filter((m) => modelKey(m).length <= 100)
@@ -630,6 +631,8 @@ export class DiscordCommands {
         const effort = str(p, "effort");
         if (effort && !isEffort(effort)) return void (await r.note(`-# Effort is one of ${EFFORT_LEVELS.join(", ")}.`));
         const { sessionId } = (await target(true))!;
+        const unsandboxable = sandboxModelRefusal(model);
+        if (unsandboxable && (await this.host.isSandboxed(sessionId))) return void (await r.note(`-# ${escapeText(unsandboxable)}`));
         const mention = mentionFor(model, effort as ReasoningLevel | undefined);
         store.setDefaultMention(sessionId, mention);
         const shown = `${modelName(model)}${effort && mention.reasoning ? ` (${mention.reasoning})` : ""}`;

@@ -1107,6 +1107,7 @@ export class DiscordService {
             turn,
             cwd: meta?.cwd,
             denyRoots: this.deps?.denyRoots ?? [this.opts.home],
+            ...(meta?.sandbox?.enabled && this.engine ? { allowRoots: this.engine.sandbox.sessionRoots(meta) } : {}),
             log: this.log,
             emoji,
           });

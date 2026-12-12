@@ -5,10 +5,22 @@ import { pillLabel, type Mention, type ModelInfo, type ReasoningLevel } from "@t
 import { EFFORT_LEVELS } from "@teacode/protocol/command-catalog";
 import type { SessionEngine } from "../../engine/session-engine.ts";
 import type { DiscordStore } from "../store.ts";
+import { canRunSandboxed } from "../../sandbox/models.ts";
 
-/** Models that can take a turn and answer in a chat (no setup placeholders, no researcher or licensing profiles). */
-export function chatModels(engine: SessionEngine): ModelInfo[] {
-  return engine.registry.list().filter((m) => !m.placeholder && m.role !== "researcher" && m.role !== "licensing");
+/**
+ * Models that can take a turn and answer in a chat (no setup placeholders, no
+ * researcher or licensing profiles). `sandboxed`: only those that can work in
+ * a sandboxed session (no vendor agent whose tools would run outside it).
+ */
+export function chatModels(engine: SessionEngine, opts: { sandboxed?: boolean } = {}): ModelInfo[] {
+  return engine.registry
+    .list()
+    .filter((m) => !m.placeholder && m.role !== "researcher" && m.role !== "licensing" && (!opts.sandboxed || canRunSandboxed(m)));
+}
+
+/** Whether the session runs sandboxed (no session: no). */
+export async function sessionSandboxed(engine: SessionEngine, sessionId: string | null | undefined): Promise<boolean> {
+  return sessionId ? engine.sandbox.isSandboxed(sessionId).catch(() => true) : false;
 }
 
 /** An option value for a model: `provider/id`. */
@@ -22,7 +34,8 @@ export const modelName = (m: ModelInfo): string => pillLabel(m);
  * first is the friends' default.
  */
 export function guestModels(engine: SessionEngine, keys: readonly string[] | undefined): ModelInfo[] {
-  const models = chatModels(engine);
+  // Friends' sessions always run sandboxed.
+  const models = chatModels(engine, { sandboxed: true });
   const out: ModelInfo[] = [];
   for (const key of keys ?? []) {
     const m = models.find((x) => modelKey(x) === key);
@@ -30,7 +43,7 @@ export function guestModels(engine: SessionEngine, keys: readonly string[] | und
   }
   if (out.length > 0) return out;
   const fallback = engine.registry.resolveMention(undefined)?.model;
-  return fallback ? [fallback] : [];
+  return fallback && canRunSandboxed(fallback) ? [fallback] : [];
 }
 
 export const inModels = (models: readonly ModelInfo[], model: Pick<ModelInfo, "provider" | "id">): boolean =>

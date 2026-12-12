@@ -23,6 +23,17 @@ export interface WorkerPolicy {
   srtWinPath?: string;
   /** The shell commands run under (`bash -c <command>`): Git Bash on Windows, /bin/bash elsewhere. */
   shell: string;
+  /**
+   * A vendor host's (vendor-host.ts): terminate TLS in srt's proxy, so masked
+   * credentials can be put back on the way out. Off for session workers.
+   */
+  tlsTerminate?: boolean;
+  /**
+   * Environment variables the sandbox sees only a sentinel of: the worker holds
+   * the real value (a `secret` message) and srt's proxy puts it back in
+   * requests to `injectHosts`, over verified TLS only.
+   */
+  credentials?: { envVars: Array<{ name: string; injectHosts: string[] }> };
 }
 
 export type DaemonToWorker =
@@ -35,7 +46,17 @@ export type DaemonToWorker =
       cwd: string;
       /** Laid over the environment the sandbox builds for the command (it inherits nothing else). */
       env: Record<string, string>;
+      /** Keep the command's stdin open for `stdin` messages (a vendor agent's stream-json); else it gets none. */
+      stdin?: boolean;
     }
+  | { t: "stdin"; id: string; data: string /* base64 */ }
+  | { t: "stdin-end"; id: string }
+  /**
+   * The real value of a masked credential (`policy.credentials`), kept in the
+   * worker's own environment, outside the sandbox; sent before `init` and
+   * again whenever it changes (a refreshed token).
+   */
+  | { t: "secret"; name: string; value: string }
   | { t: "kill"; id: string }
   | { t: "answer"; askId: string; allow: true }
   | { t: "answer"; askId: string; allow: false; reason: string }

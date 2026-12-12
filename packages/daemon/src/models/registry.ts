@@ -18,6 +18,7 @@ import {
   ensureTeacodeResearcherAgyAgent,
   TEACODE_AGY_DISCORD_AGENT_NAME,
 } from "./agy-acp.ts";
+import { canRunSandboxed, sandboxModelRefusal } from "../sandbox/models.ts";
 import { isTestRun } from "../vendor-guard.ts";
 import { buildSyntheticLicensingModels } from "./licensing.ts";
 import { PermissionBroker } from "./native/permissions.ts";
@@ -623,11 +624,38 @@ export class ModelRegistry {
     return this.piAdapter.resendsThinking(model);
   }
 
+  /**
+   * Whether a session runs sandboxed (sandbox/vendor-host.ts sets it): a model
+   * that can't work there (canRunSandboxed) is refused for its turns.
+   */
+  private sessionSandboxed: ((sessionId: string) => Promise<boolean>) | null = null;
+
+  setSandboxCheck(check: ((sessionId: string) => Promise<boolean>) | null): void {
+    this.sessionSandboxed = check;
+  }
+
   stream(req: StreamRequest): AsyncIterable<StreamChunk> {
     const custom = this.customAdapters.get(req.model.provider) ?? this.customAdapters.get("*");
     if (custom) return custom.stream(req);
     const reason = this.unavailableReason(req.model);
     if (reason) return singleError(reason);
+    const check = this.sessionSandboxed;
+    if (check && req.sessionId && !canRunSandboxed(req.model)) {
+      // A vendor agent whose tools would run outside a sandboxed session's sandbox never starts there.
+      const sessionId = req.sessionId;
+      const run = () => this.streamUnchecked(req);
+      return (async function* () {
+        if (await check(sessionId).catch(() => true)) {
+          yield { type: "error" as const, message: sandboxModelRefusal(req.model) ?? `${req.model.displayName} can't work in a sandboxed session.` };
+          return;
+        }
+        yield* run();
+      })();
+    }
+    return this.streamUnchecked(req);
+  }
+
+  private streamUnchecked(req: StreamRequest): AsyncIterable<StreamChunk> {
     if (req.model.transport === "agy-acp") {
       return this.agyAdapter.stream(req);
     }

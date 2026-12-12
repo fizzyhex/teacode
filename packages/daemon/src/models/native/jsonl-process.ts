@@ -1,10 +1,26 @@
 import { spawn, type Subprocess } from "bun";
 import { assertVendorSpawnAllowed, trackChild } from "../../vendor-guard.ts";
 
+/** What JsonlProcess drives: a Bun subprocess, or a command in a session's sandbox (sandbox/host.ts). */
+export interface JsonlChild {
+  readonly pid?: number;
+  readonly stdin: { write(data: string): unknown; flush(): unknown; end(): unknown };
+  readonly stdout: ReadableStream<Uint8Array>;
+  readonly stderr: ReadableStream<Uint8Array>;
+  readonly exited: Promise<number | null>;
+  kill(): void;
+}
+
 export interface JsonlProcessOptions {
   argv: string[];
   cwd?: string;
   env?: Record<string, string | undefined>;
+  /**
+   * Starts the process instead of a plain spawn (a sandboxed session's vendor
+   * agent, inside its sandbox). It gets `env` as given, without the daemon's
+   * own environment.
+   */
+  spawn?: (argv: string[], opts: { cwd?: string; env: Record<string, string> }) => JsonlChild;
   /** Called for every stdout line that parses as JSON. */
   onMessage: (msg: Record<string, unknown>) => void;
   /** Called once when the process exits (after all buffered lines are delivered). */
@@ -21,27 +37,32 @@ const STDERR_TAIL_BYTES = 8 * 1024;
  * tail of stderr is kept so a crash can be reported with its real cause.
  */
 export class JsonlProcess {
-  private proc: Subprocess<"pipe", "pipe", "pipe"> | null;
+  private proc: JsonlChild | null;
   private stderrTail = "";
   private closed = false;
   readonly exited: Promise<number | null>;
 
   constructor(private readonly opts: JsonlProcessOptions) {
     const env: Record<string, string> = {};
-    for (const [k, v] of Object.entries({ ...process.env, ...opts.env })) {
+    for (const [k, v] of Object.entries(opts.spawn ? { ...opts.env } : { ...process.env, ...opts.env })) {
       if (v !== undefined) env[k] = v;
     }
     assertVendorSpawnAllowed(opts.argv);
-    this.proc = spawn(opts.argv, {
-      cwd: opts.cwd,
-      env,
-      stdin: "pipe",
-      stdout: "pipe",
-      stderr: "pipe",
-      windowsHide: true,
-    });
-    const proc = this.proc;
-    trackChild(proc);
+    let proc: JsonlChild;
+    if (opts.spawn) proc = opts.spawn(opts.argv, { cwd: opts.cwd, env });
+    else {
+      const child: Subprocess<"pipe", "pipe", "pipe"> = spawn(opts.argv, {
+        cwd: opts.cwd,
+        env,
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+        windowsHide: true,
+      });
+      trackChild(child);
+      proc = child;
+    }
+    this.proc = proc;
     const stdoutDone = this.readStdout(proc);
     void this.readStderr(proc);
     this.exited = (async () => {
@@ -95,7 +116,7 @@ export class JsonlProcess {
     }
   }
 
-  private async readStdout(proc: Subprocess<"pipe", "pipe", "pipe">): Promise<void> {
+  private async readStdout(proc: JsonlChild): Promise<void> {
     const reader = proc.stdout.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
@@ -134,7 +155,7 @@ export class JsonlProcess {
     }
   }
 
-  private async readStderr(proc: Subprocess<"pipe", "pipe", "pipe">): Promise<void> {
+  private async readStderr(proc: JsonlChild): Promise<void> {
     const reader = proc.stderr.getReader();
     const decoder = new TextDecoder();
     try {
@@ -192,6 +213,7 @@ export class JsonRpcPeer {
       argv: opts.argv,
       cwd: opts.cwd,
       env: opts.env,
+      spawn: opts.spawn,
       onMessage: (msg) => this.handle(msg),
       onExit: (code, stderr) => {
         const reason = stderr ? `: ${lastLines(stderr, 6)}` : "";

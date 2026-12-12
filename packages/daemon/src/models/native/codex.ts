@@ -27,6 +27,7 @@ import {
 } from "./common.ts";
 import { JsonRpcPeer, RpcError, lastLines } from "./jsonl-process.ts";
 import type { PermissionBroker, VendorApprovalPlan } from "./permissions.ts";
+import type { CodexSandboxHook } from "../../sandbox/vendor-host.ts";
 
 const REASONING_ORDER: ReasoningLevel[] = ["none", "low", "medium", "high", "xhigh"];
 
@@ -630,6 +631,7 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
   private readonly threads = new Map<string, { threadId: string; generation: number; surface: string }>();
   private daemonHttpUrl?: string;
   private daemonToken?: string;
+  private sandboxHook: CodexSandboxHook | null = null;
 
   constructor(
     private readonly spec: ProviderSpec,
@@ -641,6 +643,11 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
   setDaemonHttpUrl(url: string, token?: string): void {
     this.daemonHttpUrl = url;
     this.daemonToken = token;
+  }
+
+  /** Who says whether a session is sandboxed (Codex can't run there yet: see sandbox/vendor-host.ts). */
+  setSandbox(hook: CodexSandboxHook | null): void {
+    this.sandboxHook = hook;
   }
 
   private get srv(): CodexServer {
@@ -814,6 +821,9 @@ export class CodexAppServerAdapter implements ModelProviderAdapter {
   private async runTurn(req: StreamRequest, queue: ChunkQueue): Promise<void> {
     const server = this.srv;
     const key = `${req.sessionKey ?? "default"}:${req.role ?? "default"}`;
+    // A sandboxed session's turn never runs Codex's tools outside its sandbox.
+    const refused = this.sandboxHook && req.sessionId && req.role !== "licensing" ? await this.sandboxHook.codexRefusal(req.sessionId) : null;
+    if (refused) throw new Error(refused);
     const { threadId, fresh, toldSurface } = await this.openThread(server, req, key);
     // A thread that carries on already has what was injected between turns.
     const messages = fresh ? req.messages : withoutNativeDelivered(req.messages);

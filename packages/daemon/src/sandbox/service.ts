@@ -21,7 +21,7 @@ import { existsSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, dirname, join, resolve, sep } from "node:path";
-import { resolveCwd } from "../storage/paths.ts";
+import { getSessionChatDir, getSessionTmpDir, resolveCwd } from "../storage/paths.ts";
 import { createLazyFolder } from "../storage/session-folder.ts";
 import type { SessionMeta, SessionStore } from "../storage/session-store.ts";
 import { probeAvailability } from "./availability.ts";
@@ -516,6 +516,34 @@ export class SandboxService implements SandboxControl {
   }
 
   /**
+   * A destination the daemon would reach for a sandboxed session (its
+   * browser, a web fetch): the same policy its commands get. The default
+   * allowlist, else its folder grants, "just this turn" answers, and an ask.
+   */
+  async checkNetwork(sessionId: string, host: string, port: number): Promise<{ allow: true } | { allow: false; reason: string }> {
+    const h = host.toLowerCase().replace(/\.$/, "");
+    if ((DEFAULT_NETWORK_ALLOWLIST as readonly string[]).includes(h)) return { allow: true };
+    const meta = await this.deps.store.loadMeta(sessionId).catch(() => null);
+    if (!meta?.cwd || meta.cwd.trim() === "~") return { allow: false, reason: `this sandboxed session has no folder yet, so ${h} can't be approved for it` };
+    return this.handleAsk(sessionId, resolve(resolveCwd(meta.cwd)), h, port);
+  }
+
+  /**
+   * Where the daemon may read and write by path for a sandboxed session: its
+   * folder, its extra write folders, its sandbox folder, and its own chat and
+   * temp folders (attachments, browser captures, offloaded tool output).
+   */
+  sessionRoots(meta: SessionMeta): string[] {
+    const paths = this.deps.store.paths;
+    const roots: string[] = [];
+    if (meta.cwd && meta.cwd.trim() !== "~") roots.push(resolve(resolveCwd(meta.cwd)));
+    for (const r of meta.sandbox?.writeRoots ?? []) roots.push(resolve(r));
+    roots.push(sessionSandboxDir(meta.id, { root: this.root, tmpRoot: paths.tmpRoot }));
+    roots.push(getSessionChatDir(paths, meta.id), getSessionTmpDir(paths, meta.id));
+    return roots;
+  }
+
+  /**
    * A turn of the session ended. Once none runs: "just this turn" answers
    * end, and asks made during the turn that nobody answered are denied.
    */
@@ -637,6 +665,7 @@ export class SandboxService implements SandboxControl {
       `- You can write only in ${cwd}${extra} and $TMP. The rest of the computer is read-only or unreadable (the user's home folder included).`,
       `- Network: ${DEFAULT_NETWORK_ALLOWLIST.join(", ")} and teacode itself are open. Any other host is asked of a person and the command waits for the answer; a refusal comes back as an HTTP 403 with the reason. Don't retry a refused host.`,
       python,
+      "- teacode's own tools keep to the same limits: files they open for you (`tc tab open`, captures, images you attach) must be in your folders, `tc browser` and web fetches follow the same network rules (private tabs, http and https only), MCP servers are off, and tips can't carry commands. Subagents and `tc switch` take only models that run on teacode's tools.",
       ...(process.platform === "win32"
         ? ["- Tools on Windows' own TLS stack (System32 curl.exe, Invoke-WebRequest, .NET) can't make HTTPS requests here: use Python, Node or Git Bash's curl."]
         : []),

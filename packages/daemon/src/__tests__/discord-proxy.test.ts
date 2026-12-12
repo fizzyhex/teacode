@@ -529,10 +529,16 @@ async function finishTurn(sessionId: string) {
   await until(() => !server.discordProxy.caps.current(sessionId), "the cap to go");
 }
 
+/** The agent token of the session a cap belongs to (an agent shell holds both). */
+function agentTokenFor(cap: string): string {
+  const sessionId = server.discordProxy.sessionOf(cap);
+  return sessionId ? engine.agentTokens.issue(sessionId, { sandboxed: false }) : "";
+}
+
 async function api(cap: string, verb: string, body: Record<string, unknown>) {
   const res = await fetch(`${http}/api/discord/${verb}`, {
     method: "POST",
-    headers: { authorization: `Bearer ${cap}`, "content-type": "application/json" },
+    headers: { authorization: `Bearer ${cap}`, "x-teacode-agent-token": agentTokenFor(cap), "content-type": "application/json" },
     body: JSON.stringify(body),
   });
   return { status: res.status, json: (await res.json()) as Record<string, any> };
@@ -544,6 +550,7 @@ function tc(cap: string, ...args: string[]) {
   Object.assign(env, {
     TEACODE_DAEMON_HTTP: http,
     TEACODE_DISCORD_CAP: cap,
+    TEACODE_DAEMON_TOKEN: agentTokenFor(cap),
     TEACODE_CHAT_DIR: join(root, "chat"),
     TEACODE_TMP_DIR: join(root, "tmp"),
     TEACODE_HOME: join(root, "home"),
@@ -589,6 +596,16 @@ describe("capabilities", () => {
     expect(posted.map((p) => p.channel)).toEqual([HERE]);
     expect((await api("tcd_nope", "api", { method: "GET", route: "/users/@me" })).status).toBe(401);
     expect((await api(server.agentToken, "api", { method: "GET", route: "/users/@me", sessionId: a.sessionId })).status).toBe(401);
+    // A turn's cap works only beside its session's agent token: alone, or with another session's, it's refused.
+    const raw = (agentToken: string | null) =>
+      fetch(`${http}/api/discord/api`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${a.cap}`, "content-type": "application/json", ...(agentToken !== null ? { "x-teacode-agent-token": agentToken } : {}) },
+        body: JSON.stringify({ method: "GET", route: "/users/@me" }),
+      });
+    expect((await raw(null)).status).toBe(401);
+    expect((await raw(engine.agentTokens.issue(b.sessionId, { sandboxed: false }))).status).toBe(403);
+    expect((await raw(engine.agentTokens.issue(a.sessionId, { sandboxed: false }))).status).toBe(200);
   });
 });
 

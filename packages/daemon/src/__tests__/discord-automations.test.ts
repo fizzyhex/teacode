@@ -164,9 +164,12 @@ async function startTurn(author: typeof OWNER = OWNER) {
 }
 
 async function agentApi(cap: string, verb: string, body: Record<string, unknown>) {
+  // An agent shell holds its session's token beside the turn's cap.
+  const sessionId = h.server.discordProxy.sessionOf(cap);
+  const agentToken = sessionId ? h.engine.agentTokens.issue(sessionId, { sandboxed: false }) : "";
   const res = await fetch(`${h.http}/api/discord/${verb}`, {
     method: "POST",
-    headers: { authorization: `Bearer ${cap}`, "content-type": "application/json" },
+    headers: { authorization: `Bearer ${cap}`, "x-teacode-agent-token": agentToken, "content-type": "application/json" },
     body: JSON.stringify(body),
   });
   return { status: res.status, json: (await res.json()) as Record<string, any> };
@@ -234,7 +237,7 @@ describe("making an automation", () => {
     const { sessionId, cap } = await startTurn();
     const env: Record<string, string> = {};
     for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !k.startsWith("TEACODE_")) env[k] = v;
-    Object.assign(env, { TEACODE_DAEMON_HTTP: h.http, TEACODE_DISCORD_CAP: cap, TEACODE_CHAT_DIR: join(h.root, "chat"), TEACODE_TMP_DIR: join(h.root, "tmp"), TEACODE_HOME: h.home });
+    Object.assign(env, { TEACODE_DAEMON_HTTP: h.http, TEACODE_DISCORD_CAP: cap, TEACODE_DAEMON_TOKEN: h.engine.agentTokens.issue(sessionId, { sandboxed: false }), TEACODE_CHAT_DIR: join(h.root, "chat"), TEACODE_TMP_DIR: join(h.root, "tmp"), TEACODE_HOME: h.home });
     const cardP = cardFor(sessionId);
     const proc = Bun.spawn([process.execPath, "run", CLI, "discord", "automation", "add", path, "--on", "member-join", "--name", "Greeter"], {
       env,

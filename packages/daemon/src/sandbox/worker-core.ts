@@ -13,6 +13,8 @@ import type { DaemonToWorker, WorkerToDaemon } from "./protocol.ts";
 
 type Spawned = {
   pid: number;
+  /** Only for a run that asked for it (`stdin: true`). */
+  stdin?: { write(data: Uint8Array): unknown; flush?(): unknown; end(): unknown } | null;
   stdout: ReadableStream<Uint8Array>;
   stderr: ReadableStream<Uint8Array>;
   exited: Promise<number>;
@@ -20,14 +22,14 @@ type Spawned = {
   kill(): void;
 };
 
-export type SpawnFn = (argv: string[], opts: { cwd: string; env: Record<string, string> }) => Spawned;
+export type SpawnFn = (argv: string[], opts: { cwd: string; env: Record<string, string>; stdin?: boolean }) => Spawned;
 
 const bunSpawn: SpawnFn = (argv, opts) =>
   Bun.spawn(argv, {
     cwd: opts.cwd,
     env: opts.env,
-    // The worker's stdin is its line from the daemon; nobody types into an agent's shell.
-    stdin: "ignore",
+    // Nobody types into an agent's shell; a vendor agent's stream-json comes in `stdin` messages.
+    stdin: opts.stdin ? "pipe" : "ignore",
     stdout: "pipe",
     stderr: "pipe",
     windowsHide: true,
@@ -63,6 +65,8 @@ export class SandboxWorkerCore {
           );
         return;
       case "run":
+        // Input sent while it is being wrapped waits for it.
+        if (msg.stdin) this.queuedInput.set(msg.id, []);
         void this.run(msg);
         return;
       case "kill": {
@@ -78,10 +82,42 @@ export class SandboxWorkerCore {
         resolve(msg.allow ? true : { allow: false, reason: msg.reason || "denied" });
         return;
       }
+      case "stdin": {
+        const p = this.running.get(msg.id);
+        const bytes = Uint8Array.from(Buffer.from(msg.data, "base64"));
+        if (!p?.stdin) return void this.pendingInput(msg.id)?.push(bytes);
+        try {
+          p.stdin.write(bytes);
+          p.stdin.flush?.();
+        } catch {
+          // It exited: `exit` tells.
+        }
+        return;
+      }
+      case "stdin-end": {
+        const p = this.running.get(msg.id);
+        if (!p?.stdin) return void this.pendingInput(msg.id)?.push(null);
+        try {
+          p.stdin.end();
+        } catch {
+          // Gone
+        }
+        return;
+      }
+      case "secret":
+        this.backend.setSecret?.(msg.name, msg.value);
+        return;
       case "shutdown":
         void this.shutdown();
         return;
     }
+  }
+
+  /** Input for a run still being wrapped (`null`: its end); written once it starts. */
+  private readonly queuedInput = new Map<string, (Uint8Array | null)[]>();
+
+  private pendingInput(id: string): (Uint8Array | null)[] | undefined {
+    return this.queuedInput.get(id);
   }
 
   private ask(dest: { host: string; port: number }): Promise<AskAnswer> {
@@ -94,7 +130,10 @@ export class SandboxWorkerCore {
   }
 
   private async run(msg: Extract<DaemonToWorker, { t: "run" }>): Promise<void> {
-    const fail = (message: string) => this.send({ t: "spawn-error", id: msg.id, message });
+    const fail = (message: string) => {
+      this.queuedInput.delete(msg.id);
+      this.send({ t: "spawn-error", id: msg.id, message });
+    };
     if (!this.initialized) return fail("the sandbox was not set up");
     await this.initialized;
     if (this.initError) return fail(`the sandbox could not be set up: ${this.initError}`);
@@ -105,11 +144,25 @@ export class SandboxWorkerCore {
       const commandId = randomBytes(16).toString("base64url");
       const wrapped = await this.backend.wrap(msg.command, { cwd: msg.cwd, env: msg.env, commandId });
       if (this.killedEarly.delete(msg.id)) return this.send({ t: "exit", id: msg.id, code: null, signal: "SIGKILL" });
-      proc = this.spawn(wrapped.argv, { cwd: msg.cwd, env: wrapped.env });
+      proc = this.spawn(wrapped.argv, { cwd: msg.cwd, env: wrapped.env, stdin: msg.stdin === true });
     } catch (err) {
+      this.queuedInput.delete(msg.id);
       return fail(err instanceof Error ? err.message : String(err));
     }
     this.running.set(msg.id, proc);
+    const queued = this.queuedInput.get(msg.id);
+    this.queuedInput.delete(msg.id);
+    if (queued && proc.stdin) {
+      try {
+        for (const chunk of queued) {
+          if (chunk === null) proc.stdin.end();
+          else proc.stdin.write(chunk);
+        }
+        proc.stdin.flush?.();
+      } catch {
+        // It exited: `exit` tells.
+      }
+    }
     this.send({ t: "started", id: msg.id, pid: proc.pid });
     const pump = async (stream: ReadableStream<Uint8Array>, name: "stdout" | "stderr") => {
       try {

@@ -1508,7 +1508,12 @@ async function discordCall(verb: string, body: Record<string, unknown>): Promise
       res = await fetch(`${DAEMON_HTTP}/api/discord/${verb}`, {
         timeout: false,
         method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${DISCORD_CAP}` },
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${DISCORD_CAP}`,
+          // The session's own token: a turn's cap works only beside it.
+          ...(DAEMON_TOKEN ? { "x-teacode-agent-token": DAEMON_TOKEN } : {}),
+        },
         body: JSON.stringify({ ...body, parentToolId: PARENT_TOOL_ID || undefined }),
       });
     } catch (err) {

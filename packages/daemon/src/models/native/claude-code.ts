@@ -30,6 +30,7 @@ import { JsonlProcess, lastLines } from "./jsonl-process.ts";
 import { writePrivateFileAtomic } from "../../auth/tokens.ts";
 import type { PermissionBroker } from "./permissions.ts";
 import { claudeApprovalLaunch, writeClaudeSettingsFile, type ClaudeApprovalLaunch } from "../../approvals/claude-launch.ts";
+import type { ClaudeSandboxHook, ClaudeSandboxLaunch } from "../../sandbox/vendor-host.ts";
 
 const IDLE_PROCESS_MS = 20 * 60_000;
 
@@ -398,6 +399,8 @@ class ClaudeCodeSession {
   private readonly approvalSessionId: string;
   /** The session surface its system prompt was written for ("" for TeaCode alone; see surfaceKey). */
   readonly surface: string;
+  /** The sandbox it runs in (a sandboxed session), else null. */
+  readonly sandbox: ClaudeSandboxLaunch | null;
 
   constructor(
     private readonly spec: ProviderSpec,
@@ -426,8 +429,11 @@ class ClaudeCodeSession {
       onSuggestion?: (suggestion: string) => void;
       /** How approvals run (`--permission-mode`, the teacode `--settings` file). */
       approval?: { launch: ClaudeApprovalLaunch; settingsFile?: string; sessionId: string };
+      /** A sandboxed session's: the whole process runs inside its sandbox. */
+      sandbox?: ClaudeSandboxLaunch | null;
     },
   ) {
+    this.sandbox = opts.sandbox ?? null;
     this.model = opts.model;
     this.permissionMode = opts.approval?.launch.permissionMode ?? null;
     this.approvalKey = opts.approval?.launch.key ?? "";
@@ -437,7 +443,7 @@ class ClaudeCodeSession {
     this.suggestFor = opts.suggestFor;
     this.surface = opts.surface ?? "";
     const argv = [
-      opts.binaryPath,
+      this.sandbox ? this.sandbox.binaryPath : opts.binaryPath,
       "-p",
       "--input-format",
       "stream-json",
@@ -467,10 +473,13 @@ class ClaudeCodeSession {
     // Layered over the user's own settings for this process only; their files stay untouched.
     if (opts.approval?.settingsFile) argv.push("--settings", opts.approval.settingsFile);
     this.argv = argv;
+    const sandbox = this.sandbox;
     this.proc = new JsonlProcess({
       argv,
       cwd: opts.cwd,
-      env: CLAUDE_MCP_ENV,
+      // Sandboxed: only the sandbox's environment (no daemon variables, and no credential but srt's sentinel).
+      env: sandbox ? { ...sandbox.env, ...CLAUDE_MCP_ENV } : CLAUDE_MCP_ENV,
+      ...(sandbox ? { spawn: (a: string[], o: { cwd?: string; env: Record<string, string> }) => sandbox.spawn(a, o) } : {}),
       onMessage: (msg) => this.onMessage(msg, opts),
       onExit: (code, stderr) => {
         for (const [, w] of this.controlWaiters) w(false);
@@ -482,6 +491,7 @@ class ClaudeCodeSession {
           this.turn.queue.close();
           this.turn = null;
         }
+        sandbox?.release();
         opts.onExit();
       },
     });
@@ -814,13 +824,14 @@ class ClaudeCodeSession {
 }
 
 /** True if Claude Code still has the transcript for `sessionId` (any project folder). */
-export function claudeTranscriptExists(sessionId: string): boolean {
-  return claudeTranscriptPath(sessionId) !== null;
+export function claudeTranscriptExists(sessionId: string, configDir?: string): boolean {
+  return claudeTranscriptPath(sessionId, configDir) !== null;
 }
 
-function claudeTranscriptPath(sessionId: string): string | null {
+/** `configDir`: a sandboxed session's own CLAUDE_CONFIG_DIR (else the user's). */
+function claudeTranscriptPath(sessionId: string, configDir?: string): string | null {
   if (!sessionId) return null;
-  const root = join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "projects");
+  const root = join(configDir || process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "projects");
   try {
     for (const dir of readdirSync(root)) {
       const path = join(root, dir, `${sessionId}.jsonl`);
@@ -867,9 +878,9 @@ export interface ClaudeBinarySource {
 
 /** Write an `--mcp-config` file readable only by this user; the caller deletes it when Claude exits. */
 /** The system prompt for `--append-system-prompt-file`, in the session's tmp folder; removed when Claude exits. */
-function writeSystemPromptFile(text: string, sessionId: string | undefined): string {
-  let dir = tmpdir();
-  if (sessionId) {
+function writeSystemPromptFile(text: string, sessionId: string | undefined, inDir?: string): string {
+  let dir = inDir ?? tmpdir();
+  if (sessionId && !inDir) {
     try {
       dir = getSessionTmpDir(getDefaultStoragePaths(), sessionId);
     } catch {
@@ -882,8 +893,8 @@ function writeSystemPromptFile(text: string, sessionId: string | undefined): str
   return path;
 }
 
-export function writeMcpConfigFile(config: unknown): string {
-  const path = join(tmpdir(), `teacode-mcp-${randomBytes(8).toString("hex")}.json`);
+export function writeMcpConfigFile(config: unknown, dir = tmpdir()): string {
+  const path = join(dir, `teacode-mcp-${randomBytes(8).toString("hex")}.json`);
   writePrivateFileAtomic(path, JSON.stringify(config));
   return path;
 }
@@ -897,6 +908,8 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
   private readonly suggestionListeners = new Set<(s: ClaudePromptSuggestion) => void>();
   /** teacode sessions someone is watching (their composer is on screen). */
   private readonly watched = new Set<string>();
+  /** Runs a sandboxed session's Claude inside its sandbox (sandbox/vendor-host.ts). */
+  private sandboxHook: ClaudeSandboxHook | null = null;
 
   constructor(
     private readonly spec: ProviderSpec,
@@ -930,15 +943,40 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
     this.daemonToken = token;
   }
 
+  /** Who says whether a session is sandboxed and how Claude runs in it there. */
+  setSandbox(hook: ClaudeSandboxHook | null): void {
+    this.sandboxHook = hook;
+  }
+
   getUsageLimits(): UsageLimit[] {
     return [...this.lastLimits];
+  }
+
+  /**
+   * The sandbox for this turn's process: null when the session isn't
+   * sandboxed. Throws (the turn fails with the reason) when it is and Claude
+   * can't run in it: never a fallback to running it outside.
+   */
+  private async sandboxFor(req: StreamRequest): Promise<ClaudeSandboxLaunch | null> {
+    if (!this.sandboxHook || !req.sessionId || req.role === "licensing") return null;
+    const res = await this.sandboxHook.claudeLaunch(req.sessionId, this.binaries.binaryFor(this.spec.id));
+    if (res === null) return null;
+    if (!res.ok) throw new Error(res.reason);
+    try {
+      await res.launch.refresh();
+    } catch (err) {
+      res.launch.release();
+      throw new Error(`Claude Code can't run in this sandboxed session: ${err instanceof Error ? err.message : String(err)}.`);
+    }
+    return res.launch;
   }
 
   async *stream(req: StreamRequest): AsyncIterable<StreamChunk> {
     const queue = new ChunkQueue();
     try {
       const images = latestUserImages(req.messages).length > 0 ? await claudeImageBlocks(req.messages) : [];
-      this.startTurn(req, queue, await this.approvalLaunch(req), images);
+      const sandbox = await this.sandboxFor(req);
+      this.startTurn(req, queue, await this.approvalLaunch(req), images, undefined, sandbox);
     } catch (err) {
       yield { type: "error", message: err instanceof Error ? err.message : String(err) };
       return;
@@ -964,7 +1002,8 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
     const queue = new ChunkQueue();
     const text = instructions?.trim() ? `/compact ${instructions.trim()}` : "/compact";
     try {
-      this.startTurn(req, queue, await this.approvalLaunch(req), [], text);
+      const sandbox = await this.sandboxFor(req);
+      this.startTurn(req, queue, await this.approvalLaunch(req), [], text, sandbox);
     } catch (err) {
       yield { type: "error", message: err instanceof Error ? err.message : String(err) };
       return;
@@ -982,7 +1021,30 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
     return launch;
   }
 
-  private startTurn(req: StreamRequest, queue: ChunkQueue, launch: ClaudeApprovalLaunch, images: Array<Record<string, unknown>> = [], text?: string): void {
+  private startTurn(
+    req: StreamRequest,
+    queue: ChunkQueue,
+    launch: ClaudeApprovalLaunch,
+    images: Array<Record<string, unknown>> = [],
+    text?: string,
+    sandbox: ClaudeSandboxLaunch | null = null,
+  ): void {
+    try {
+      this.startTurnIn(req, queue, launch, images, text, sandbox);
+    } catch (err) {
+      sandbox?.release();
+      throw err;
+    }
+  }
+
+  private startTurnIn(
+    req: StreamRequest,
+    queue: ChunkQueue,
+    launch: ClaudeApprovalLaunch,
+    images: Array<Record<string, unknown>>,
+    text: string | undefined,
+    sandbox: ClaudeSandboxLaunch | null,
+  ): void {
     const key = `${req.sessionKey ?? "default"}:${req.role ?? "default"}`;
     const cwd = resolveCwd(req.cwd);
     const effort = req.model.supportsReasoning && req.reasoning !== "none" ? req.reasoning : undefined;
@@ -992,7 +1054,9 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
     /** How to write now, for a conversation whose system prompt says otherwise. */
     let surfaceNote: string | null = null;
 
-    if (session?.proc.isAlive && !session.busy && (!sameCwd(session.cwd, cwd) || session.approvalKey !== launch.key || (session.permissionMode !== null) !== (launch.permissionMode !== null) || session.surface !== surface)) {
+    // A process started outside the sandbox (or in another one) never carries on in a sandboxed session, nor the reverse.
+    const sandboxChanged = (s: ClaudeCodeSession) => (s.sandbox?.key ?? null) !== (sandbox?.key ?? null);
+    if (session?.proc.isAlive && !session.busy && (!sameCwd(session.cwd, cwd) || session.approvalKey !== launch.key || (session.permissionMode !== null) !== (launch.permissionMode !== null) || session.surface !== surface || sandboxChanged(session))) {
       // The session's folder changed: a Claude process can't move, so end it
       // and start one in the new folder. The same for the approval env (or
       // leaving / entering the user's own default mode), and for a new session
@@ -1003,6 +1067,8 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
     }
 
     if (session?.proc.isAlive && !session.busy) {
+      // The live process already holds its own claim on the sandbox.
+      sandbox?.release();
       if (session.model !== req.model.id) {
         void session.control({ subtype: "set_model", model: req.model.id === "default" ? undefined : req.model.id });
         session.model = req.model.id;
@@ -1014,16 +1080,17 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
       if (launch.permissionMode) session.setPermissionMode(launch.permissionMode);
     } else {
       if (session?.busy) throw new Error("Claude Code is still finishing the previous turn.");
+      const configDir = sandbox?.configDir;
       let binding = this.bindings.get(key, this.spec.id);
       if (binding?.forkOf) {
         // A forked teacode session's first turn: Claude copies the source's
         // conversation (up to the fork point) under a new id. Without the source
         // transcript, or from another folder, the transcript is replayed instead.
-        if (!binding.forkAt || !claudeTranscriptExists(binding.forkOf) || (binding.cwd && !sameCwd(binding.cwd, cwd))) {
+        if (!binding.forkAt || !claudeTranscriptExists(binding.forkOf, configDir) || (binding.cwd && !sameCwd(binding.cwd, cwd))) {
           this.bindings.delete(key);
           binding = undefined;
         }
-      } else if (binding && !claudeTranscriptExists(binding.vendorSessionId)) {
+      } else if (binding && !claudeTranscriptExists(binding.vendorSessionId, configDir)) {
         // `--resume` exits immediately for a session Claude no longer has.
         this.bindings.delete(key);
         binding = undefined;
@@ -1036,20 +1103,22 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
       // compacted (`--system-prompt-snapshot`), so one carrying on under
       // another surface's hears about the change in its next prompt.
       if (binding && !text) surfaceNote = surfaceChangeNote(req, binding.surface);
-      const mcp = req.role === "licensing" ? null : teacodeMcpServer(this.daemonHttpUrl, req, this.daemonToken);
+      const mcp = req.role === "licensing" ? null : teacodeMcpServer(this.daemonHttpUrl, req, sandbox ? (sandbox.agentToken ?? this.daemonToken) : this.daemonToken);
+      // Sandboxed: the server runs inside the sandbox too, from files it can read.
+      const mcpCommand = sandbox?.mcpCommand ?? (mcp ? { command: mcp.command, args: mcp.args } : null);
       // The MCP env carries the daemon callback token, so it goes in a private
       // file rather than on Claude's command line (where `ps` would show it).
-      const mcpConfig = mcp
-        ? writeMcpConfigFile({ mcpServers: { [mcp.name]: { type: "stdio", command: mcp.command, args: mcp.args, env: mcp.env } } })
+      const mcpConfig = mcp && mcpCommand
+        ? writeMcpConfigFile({ mcpServers: { [mcp.name]: { type: "stdio", command: mcpCommand.command, args: mcpCommand.args, env: mcp.env } } }, sandbox?.fileDir)
         : undefined;
       fresh = !binding;
       const forkOf = binding?.forkOf;
       let gotId = false;
-      const settingsFile = Object.keys(launch.env).length > 0 ? writeClaudeSettingsFile(launch.env) : undefined;
+      const settingsFile = Object.keys(launch.env).length > 0 ? writeClaudeSettingsFile(launch.env, sandbox?.fileDir) : undefined;
       const instructions = nativeAgentInstructions(req);
       // The Discord writing guide makes the prompt long: a file keeps it off the
       // command line (Windows caps one at 32K characters, 8K through a .cmd shim).
-      const systemPromptFile = surface ? writeSystemPromptFile(instructions, req.sessionId) : undefined;
+      const systemPromptFile = surface || sandbox ? writeSystemPromptFile(instructions, req.sessionId, sandbox?.fileDir) : undefined;
       const mainChat = !req.subagentId && (!req.role || req.role === "default");
       const suggestFor = mainChat && req.sessionId ? req.sessionId : undefined;
       session = new ClaudeCodeSession(this.spec, this.permissions, {
@@ -1071,6 +1140,7 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
         fork: forkOf ? { at: binding?.forkAt } : undefined,
         mcpConfig,
         approval: { launch, settingsFile, sessionId: req.sessionId ?? "" },
+        sandbox,
         onSessionId: (id) => {
           // A fork's copy has its own id: the source's never becomes this binding.
           if (forkOf && id === forkOf) return;

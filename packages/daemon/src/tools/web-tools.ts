@@ -16,6 +16,12 @@ export interface WebFetchOptions {
   focus?: string;
   maxChars?: number;
   timeoutMs?: number;
+  /**
+   * Checks every URL the fetch goes to, redirects included (a sandboxed
+   * session's network policy): a reason stops it. When set, donsetch (whose
+   * redirects teacode can't see) isn't used.
+   */
+  checkUrl?: (url: string) => Promise<string | null>;
 }
 
 export interface WebFetchResult {
@@ -151,7 +157,7 @@ export async function executeWebFetch(opts: WebFetchOptions): Promise<WebFetchRe
   const timeoutMs = opts.timeoutMs ?? 30_000;
 
   // 1. Prefer `donsetch fetch` when installed (supports `--focus` and stealth escalation)
-  const bin = resolveDonsetchBinary();
+  const bin = opts.checkUrl ? null : resolveDonsetchBinary();
   if (bin) {
     const args = [bin, "fetch", url];
     if (opts.focus?.trim()) {
@@ -176,14 +182,24 @@ export async function executeWebFetch(opts: WebFetchOptions): Promise<WebFetchRe
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(url, {
-      signal: controller.signal,
-      headers: {
-        "user-agent": "TeaCode-Researcher/0.1 (+https://github.com/teacode)",
-        accept: "text/markdown, text/plain, text/html;q=0.9, */*;q=0.8",
-      },
-      redirect: "follow",
-    });
+    const get = (target: string) =>
+      fetch(target, {
+        signal: controller.signal,
+        headers: {
+          "user-agent": "TeaCode-Researcher/0.1 (+https://github.com/teacode)",
+          accept: "text/markdown, text/plain, text/html;q=0.9, */*;q=0.8",
+        },
+        redirect: opts.checkUrl ? "manual" : "follow",
+      });
+    let res = await get(url);
+    // Checked redirects: each hop goes through the caller's check.
+    for (let hops = 0; opts.checkUrl && res.status >= 300 && res.status < 400 && res.headers.get("location"); hops++) {
+      if (hops >= 5) throw new Error(`Too many redirects fetching ${url}`);
+      const next = new URL(res.headers.get("location")!, res.url || url).toString();
+      const refused = await opts.checkUrl(next);
+      if (refused) throw new Error(`Redirected to ${next}: ${refused}`);
+      res = await get(next);
+    }
     if (!res.ok) {
       throw new Error(`HTTP ${res.status} ${res.statusText} fetching ${url}`);
     }

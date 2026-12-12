@@ -7,13 +7,61 @@ import { shellAge } from "../context/system-prompt.ts";
 import { DISCORD_HOLD_GRACE_MS, type DiscordProxy } from "../discord/proxy/index.ts";
 
 /**
+ * Who called `/api/*`, from its bearer token:
+ *  - owner:   the owner token (the owner's own CLI): any session.
+ *  - agent:   the daemon's agent token (vendor agents' MCP servers): any
+ *             session that isn't sandboxed.
+ *  - session: a per-session token (agents' shells): that session only, and
+ *             sandboxed when it was minted for a sandboxed shell.
+ */
+export type AgentCaller = { kind: "owner" } | { kind: "agent" } | { kind: "session"; sessionId: string; sandboxed: boolean };
+
+/** What a route may do for its caller: `sandboxed` turns on the daemon-side limits (sandbox/limits.ts). */
+export interface AgentCallContext {
+  sandboxed: boolean;
+}
+
+const forbid = (error: string) => Response.json({ error }, { status: 403 });
+
+/**
+ * Binds a request to its caller's session: a session token's session fills a
+ * missing body `sessionId` and refuses a different one (a subagent id of the
+ * same session is fine: subagents live under their session). The sandbox's
+ * limits apply when the token or the session says so; never on loopback
+ * origin, which sandboxed code can reach too (srt's anonymous-loopback residual).
+ */
+export async function authorizeAgentCall(
+  engine: SessionEngine,
+  caller: AgentCaller,
+  body: Record<string, unknown>,
+): Promise<{ ok: true; ctx: AgentCallContext } | { ok: false; res: Response }> {
+  const named = body.sessionId;
+  if (caller.kind === "session") {
+    if (named !== undefined && named !== null && named !== "" && named !== caller.sessionId) {
+      return { ok: false, res: forbid("This token belongs to another session: an agent can act only for its own session.") };
+    }
+    body.sessionId = caller.sessionId;
+    const sandboxed = caller.sandboxed || (await engine.sandbox.isSandboxed(caller.sessionId));
+    return { ok: true, ctx: { sandboxed } };
+  }
+  const sessionId = typeof named === "string" && isSafeId(named) ? named : "";
+  const sandboxed = sessionId ? await engine.sandbox.isSandboxed(sessionId) : false;
+  if (caller.kind === "agent" && sandboxed) {
+    return { ok: false, res: forbid("A sandboxed session's agents call teacode with their session's own token, not the daemon's.") };
+  }
+  return { ok: true, ctx: { sandboxed } };
+}
+
+/**
  * `/api/*` routes that spawned agents (the `tc` CLI, the MCP bash server) call
- * back into. The caller has already checked the bearer token.
+ * back into. The caller has already checked the bearer token and bound the
+ * body to its session (authorizeAgentCall).
  */
 export async function handleAgentApi(
   engine: SessionEngine,
   pathname: string,
   body: Record<string, unknown>,
+  ctx: AgentCallContext = { sandboxed: false },
 ): Promise<Response> {
   // Ids become directory names: refuse anything that isn't a plain id.
   for (const key of ["sessionId", "subagentId"] as const) {
@@ -28,6 +76,15 @@ export async function handleAgentApi(
     // beside it, so an agent must not be able to post one.
     if (String(body.tool ?? "").trim().toLowerCase() === "handover") {
       return Response.json({ error: "Reserved tool name." }, { status: 400 });
+    }
+    // Media the daemon would read (into the model's context, the UI) stays in a sandboxed session's folders.
+    if (ctx.sandboxed) {
+      for (const key of ["mediaPath", "imagePath"] as const) {
+        const value = body[key];
+        if (typeof value !== "string" || !value) continue;
+        const refused = await engine.sandboxPathRefusal(String(body.sessionId ?? ""), value, "That file", true);
+        if (refused) return forbid(refused);
+      }
     }
     const result = await engine.reportCliToolEvent({
       sessionId: String(body.sessionId ?? ""),
@@ -101,6 +158,7 @@ export async function handleAgentApi(
         to: body.to,
         prompt: typeof body.prompt === "string" ? body.prompt : "",
         subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
+        sandboxed: ctx.sandboxed,
       });
       return Response.json(result);
     }
@@ -113,6 +171,7 @@ export async function handleAgentApi(
       title: typeof body.title === "string" ? body.title : undefined,
       subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
       parentToolId: typeof body.parentToolId === "string" ? body.parentToolId : undefined,
+      sandboxed: ctx.sandboxed,
     });
     return Response.json(result);
   }
@@ -122,6 +181,7 @@ export async function handleAgentApi(
       ticket: String(body.ticket ?? ""),
       subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
       background: body.background === true,
+      sandboxed: ctx.sandboxed,
     });
     return Response.json(result);
   }
@@ -142,6 +202,7 @@ export async function handleAgentApi(
       focus: typeof body.focus === "string" ? body.focus : undefined,
       subagentId: typeof body.subagentId === "string" ? body.subagentId : undefined,
       parentToolId: typeof body.parentToolId === "string" ? body.parentToolId : undefined,
+      sandboxed: ctx.sandboxed,
     });
     return Response.json(result, { status: result.statusCode ?? 200 });
   }
@@ -166,6 +227,7 @@ export async function handleAgentApi(
         body.params && typeof body.params === "object"
           ? (body.params as Record<string, unknown>)
           : {},
+      sandboxed: ctx.sandboxed,
     });
     return Response.json(result);
   }
@@ -178,6 +240,7 @@ export async function handleAgentApi(
       action,
       tabId: typeof body.tabId === "string" ? body.tabId : undefined,
       path: typeof body.path === "string" ? body.path : undefined,
+      sandboxed: ctx.sandboxed,
     });
     return Response.json(result);
   }
@@ -196,7 +259,7 @@ export async function handleAgentApi(
   if (pathname === "/api/shell/wait") return handleShellWait(engine, body);
   if (pathname === "/api/shell/list") return handleShellList(engine, body);
   if (pathname === "/api/shell/stop") return handleShellStop(engine, body);
-  if (pathname.startsWith("/api/mcp/")) return handleMcpApi(engine, pathname, body);
+  if (pathname.startsWith("/api/mcp/")) return handleMcpApi(engine, pathname, body, ctx);
   return Response.json({ error: `Unknown API route: ${pathname}` }, { status: 404 });
 }
 
@@ -223,11 +286,14 @@ export async function handleAgentApiHolding(
   engine: SessionEngine,
   pathname: string,
   body: Record<string, unknown>,
+  ctx: AgentCallContext = { sandboxed: false },
 ): Promise<Response> {
   const parentToolId = typeof body.parentToolId === "string" ? body.parentToolId : "";
-  const release = parentToolId ? engine.shells.holdForeground(parentToolId) : null;
+  // Only the caller's own shell is held (a shell id is no secret across sessions).
+  const owner = parentToolId ? engine.shells.shellOwner(parentToolId) : null;
+  const release = owner && owner.sessionId === body.sessionId ? engine.shells.holdForeground(parentToolId) : null;
   try {
-    return await handleAgentApi(engine, pathname, body);
+    return await handleAgentApi(engine, pathname, body, ctx);
   } finally {
     if (release) {
       const grace = holdGraceMs(pathname, body);
@@ -415,8 +481,18 @@ async function handleAskApi(engine: SessionEngine, pathname: string, body: Recor
  *  - /api/mcp/tools:   { version, tools, servers } the session's agents get
  *  - /api/mcp/call:    { name, arguments } -> the MCP tools/call result
  */
-async function handleMcpApi(engine: SessionEngine, pathname: string, body: Record<string, unknown>): Promise<Response> {
+async function handleMcpApi(engine: SessionEngine, pathname: string, body: Record<string, unknown>, ctx: AgentCallContext): Promise<Response> {
   if (pathname === "/api/mcp/version") return Response.json({ version: engine.mcp.version });
+  // MCP servers run as the user, outside any sandbox: a sandboxed session gets none.
+  if (ctx.sandboxed) {
+    if (pathname === "/api/mcp/tools") return Response.json({ version: engine.mcp.version, tools: [], servers: [] });
+    if (pathname === "/api/mcp/call") {
+      return Response.json({
+        content: [{ type: "text", text: "MCP servers aren't available in a sandboxed session: they run outside the sandbox." }],
+        isError: true,
+      });
+    }
+  }
   const sessionId = String(body.sessionId ?? "");
   const meta = sessionId ? await engine.store.loadMeta(sessionId).catch(() => null) : null;
   if (!meta) return Response.json({ error: `Session ${sessionId} not found` }, { status: 404 });

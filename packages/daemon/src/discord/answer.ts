@@ -24,6 +24,7 @@ import { mermaidToWebp } from "./mermaid.ts";
 import type { DiscordRest, UploadFile } from "./rest.ts";
 import { looksLikeMedia } from "../server/web.ts";
 import { resolveCwd } from "../storage/paths.ts";
+import { pathInRoots } from "../sandbox/limits.ts";
 
 /** Pictures an answer may upload (Discord's own per-file cap is higher; replies stay light). */
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
@@ -73,7 +74,7 @@ export interface TurnSummary {
  * bytes, a plain file (no symlink), not too big, and not in the daemon's own home.
  * The agent linked it in its answer, so the owner's transcript shows it anyway.
  */
-export function uploadableImage(path: string, cwd: string | undefined, denyRoots: string[]): string | null {
+export function uploadableImage(path: string, cwd: string | undefined, denyRoots: string[], allowRoots?: readonly string[]): string | null {
   const ext = extname(path).toLowerCase();
   if (!IMAGE_TYPES[ext]) return null;
   let abs: string;
@@ -81,6 +82,8 @@ export function uploadableImage(path: string, cwd: string | undefined, denyRoots
   else if (isAbsolute(path)) abs = resolve(path);
   else abs = resolve(resolveCwd(cwd), path);
   if (denyRoots.some((root) => isInside(abs, root))) return null;
+  // A sandboxed session's pictures: only from its own folders, links resolved.
+  if (allowRoots && !pathInRoots(abs, allowRoots)) return null;
   try {
     if (lstatSync(abs).isSymbolicLink()) return null;
     const fd = openSync(abs, "r");
@@ -109,7 +112,7 @@ function isInside(path: string, root: string): boolean {
  */
 export function renderAnswer(
   markdown: string,
-  opts: { cwd?: string; denyRoots: string[]; emoji?: (key: string) => string | undefined },
+  opts: { cwd?: string; denyRoots: string[]; allowRoots?: readonly string[]; emoji?: (key: string) => string | undefined },
   renderOpts: RenderOptions = {},
 ): RenderResult & { files: Map<string, string> } {
   const named = new Set<string>();
@@ -122,7 +125,7 @@ export function renderAnswer(
   const approved = new Map<string, { name: string; abs: string }>();
   const used = new Set<string>();
   for (const p of named) {
-    const abs = uploadableImage(p, opts.cwd, opts.denyRoots);
+    const abs = uploadableImage(p, opts.cwd, opts.denyRoots, opts.allowRoots);
     if (!abs) continue;
     const ext = extname(abs).toLowerCase();
     const stem = basename(abs, extname(abs)).replace(/[^\w.-]+/g, "_").slice(0, 60) || "image";
@@ -265,12 +268,14 @@ export async function postAnswer(opts: {
   turn: TurnSummary;
   cwd?: string;
   denyRoots: string[];
+  /** A sandboxed session's folders: its pictures upload only from there. */
+  allowRoots?: readonly string[];
   log: (msg: string) => void;
   /** Synced application emoji by key (`details`, `check`); undefined: unicode. */
   emoji?: (key: string) => string | undefined;
 }): Promise<string[]> {
   const { rest, target, turn } = opts;
-  const rendered = renderAnswer(opts.markdown, { cwd: opts.cwd, denyRoots: opts.denyRoots, emoji: opts.emoji });
+  const rendered = renderAnswer(opts.markdown, { cwd: opts.cwd, denyRoots: opts.denyRoots, allowRoots: opts.allowRoots, emoji: opts.emoji });
   const prepared = await prepareRendered(rendered, opts.log);
   const last = prepared[prepared.length - 1];
   if (rendered.overflow && last) {

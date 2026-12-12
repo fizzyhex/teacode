@@ -24,6 +24,12 @@ export interface SandboxBackend {
   }>;
   /** Undo what initialize did (except srt's kept write grants). */
   reset(): Promise<void>;
+  /**
+   * A masked credential's real value (`policy.credentials`): kept in this
+   * process's environment, where srt reads it, and swapped in for the
+   * sentinel a running command already holds once initialized.
+   */
+  setSecret?(name: string, value: string): void;
 }
 
 /**
@@ -66,13 +72,21 @@ export function srtBackend(): SandboxBackend {
       policy = p;
       await m.SandboxManager.initialize(
         {
-          network: { allowedDomains: p.network.allowedDomains, deniedDomains: p.network.deniedDomains },
+          network: {
+            allowedDomains: p.network.allowedDomains,
+            deniedDomains: p.network.deniedDomains,
+            // A vendor host: the proxy sees inside TLS, so it can put masked credentials back.
+            ...(p.tlsTerminate ? { tlsTerminate: {} } : {}),
+          },
           filesystem: {
             denyRead: p.filesystem.denyRead,
             allowWrite: p.filesystem.allowWrite,
             denyWrite: p.filesystem.denyWrite,
           },
           ...(p.srtWinPath ? { windows: { srtWin: { path: p.srtWinPath } } } : {}),
+          ...(p.credentials?.envVars.length
+            ? { credentials: { envVars: p.credentials.envVars.map((v) => ({ name: v.name, mode: "mask" as const, injectHosts: v.injectHosts })) } }
+            : {}),
         },
         async (dest) => ask({ host: dest.host, port: dest.port ?? 0 }),
       );
@@ -83,14 +97,26 @@ export function srtBackend(): SandboxBackend {
       const wrapped = await m.SandboxManager.wrapWithSandboxArgv(command, policy.shell, undefined, undefined, opts.cwd, {
         commandId: opts.commandId,
       });
+      // A masked credential's name is srt's to set (to its sentinel): never from
+      // the caller, and never its real value in what the sandbox is spawned with.
+      const masked = new Set((policy.credentials?.envVars ?? []).map((v) => v.name.toUpperCase()));
+      const caller: Record<string, string> = {};
+      for (const [k, v] of Object.entries(opts.env)) if (!masked.has(k.toUpperCase())) caller[k] = v;
       const env: Record<string, string> = {};
-      for (const [k, v] of Object.entries(wrapped.env)) if (v !== undefined) env[k] = v;
-      if (process.platform === "win32") return { argv: overlaySrtWinEnv(wrapped.argv, opts.env), env };
+      for (const [k, v] of Object.entries(wrapped.env)) if (v !== undefined && !masked.has(k.toUpperCase())) env[k] = v;
+      if (process.platform === "win32") return { argv: overlaySrtWinEnv(wrapped.argv, caller), env };
       // macOS/Linux: the sandboxed process inherits the spawn environment.
-      return { argv: wrapped.argv, env: { ...env, ...opts.env } };
+      return { argv: wrapped.argv, env: { ...env, ...caller } };
     },
     async reset() {
       if (srt) await srt.SandboxManager.reset();
+    },
+    setSecret(name, value) {
+      process.env[name] = value;
+      const entry = policy?.credentials?.envVars.find((v) => v.name === name);
+      // Whole-value masking registers under the variable's name: the same
+      // sentinel, now standing for the new value (srt's register is idempotent on it).
+      if (srt && entry) srt.SandboxManager.getSentinelRegistry().register(name, value, entry.injectHosts);
     },
   };
 }

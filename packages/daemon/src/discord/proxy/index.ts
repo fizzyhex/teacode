@@ -965,7 +965,7 @@ export class DiscordProxy {
     if (!markdown) throw new ProxyError(400, "Nothing to send.");
     const notify = body.notify === true;
     const replyTo = body.replyTo ? this.messageArg(ctx, cap, body.replyTo).messageId : undefined;
-    const prepared = await this.renderMessages(markdown, await this.capCwd(cap));
+    const prepared = await this.renderMessages(markdown, await this.capCwd(cap), await this.capAllowRoots(cap));
     const ids: string[] = [];
     for (const m of prepared) {
       const first = ids.length === 0;
@@ -1005,7 +1005,7 @@ export class DiscordProxy {
     if (!existing || existing.author.id !== ctx.botUserId) {
       throw new ProxyError(403, `Only teacode's own messages can be edited; ${target.messageId} isn't one.`);
     }
-    const prepared = await this.renderMessages(markdown, await this.capCwd(cap));
+    const prepared = await this.renderMessages(markdown, await this.capCwd(cap), await this.capAllowRoots(cap));
     if (prepared.length !== 1) {
       throw new ProxyError(400, `That's ${prepared.length} messages' worth; an edit has to fit in one. Shorten it, or send a new message.`);
     }
@@ -1069,9 +1069,19 @@ export class DiscordProxy {
     return (await this.opts.engine.store.loadMeta(cap.sessionId).catch(() => null))?.cwd ?? undefined;
   }
 
+  /** A sandboxed session's folders, where its pictures may upload from (undefined: not sandboxed, or an automation's). */
+  private async capAllowRoots(cap: Cap): Promise<string[] | undefined> {
+    if (cap.automation) return undefined;
+    return (await this.opts.engine.sandboxRoots(cap.sessionId)) ?? undefined;
+  }
+
   /** Teacode markdown as Components V2 messages with their uploads (the same renderer answers use). */
-  private async renderMessages(markdown: string, cwd: string | undefined): Promise<{ components: APIMessageTopLevelComponent[]; files: UploadFile[] }[]> {
-    const rendered = renderAnswer(markdown, { cwd, denyRoots: this.opts.denyRoots });
+  private async renderMessages(
+    markdown: string,
+    cwd: string | undefined,
+    allowRoots?: readonly string[],
+  ): Promise<{ components: APIMessageTopLevelComponent[]; files: UploadFile[] }[]> {
+    const rendered = renderAnswer(markdown, { cwd, denyRoots: this.opts.denyRoots, ...(allowRoots ? { allowRoots } : {}) });
     const out: { components: APIMessageTopLevelComponent[]; files: UploadFile[] }[] = [];
     for (const m of rendered.messages) {
       let components = m.components;

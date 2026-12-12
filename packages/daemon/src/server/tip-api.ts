@@ -15,6 +15,7 @@ export async function handleTipApi(
   engine: SessionEngine,
   pathname: string,
   body: Record<string, unknown>,
+  ctx: { sandboxed: boolean } = { sandboxed: false },
 ): Promise<Response> {
   const sessionId = String(body.sessionId ?? "");
   const meta = isSafeId(sessionId) ? await engine.store.loadMeta(sessionId).catch(() => null) : null;
@@ -48,6 +49,14 @@ export async function handleTipApi(
     if (label && !command) errors.push("--action needs a command after --");
     if (command && !label) label = "Run it";
     if (errors.length > 0) return Response.json({ error: errors.join("\n") }, { status: 400 });
+    // A tip's --unless check and its action run as the user, outside any
+    // sandbox: a sandboxed session may leave only a note (title and why).
+    if (ctx.sandboxed && (command || unless)) {
+      return Response.json(
+        { error: "A sandboxed session's tips can't carry a command or an --unless check (they would run outside the sandbox). Leave the title and why only." },
+        { status: 403 },
+      );
+    }
 
     const cwd = meta.cwd ? resolveCwd(meta.cwd) : undefined;
     // Already true: nothing to leave the user.

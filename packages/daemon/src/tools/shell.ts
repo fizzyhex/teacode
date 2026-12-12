@@ -547,6 +547,7 @@ export class ShellManager {
   private readonly binDir: string;
   private daemonHttpUrl?: string;
   private daemonToken?: string;
+  private sessionTokens: ((sessionId: string, opts: { sandboxed: boolean }) => string) | null = null;
   /** Per-turn variables an agent's shell gets on top (the Discord proxy's TEACODE_DISCORD_CAP). */
   private agentEnv: ((sessionId: string, subagentId?: string) => Record<string, string | undefined>) | null = null;
   /** Waits and caps (see ShellLimits); the defaults, or the env's. */
@@ -698,6 +699,20 @@ export class ShellManager {
   }
 
   /**
+   * Where each shell's TEACODE_DAEMON_TOKEN comes from: a token bound to its
+   * session (see auth/agent-tokens.ts), flagged for sandboxed shells. Unset
+   * (tests): unsandboxed shells get the daemon's agent token, sandboxed ones none.
+   */
+  setSessionTokens(mint: ((sessionId: string, opts: { sandboxed: boolean }) => string) | null): void {
+    this.sessionTokens = mint;
+  }
+
+  private tokenFor(sessionId: string, sandboxed: boolean): string | undefined {
+    if (this.sessionTokens) return this.sessionTokens(sessionId, { sandboxed });
+    return sandboxed ? undefined : this.daemonToken;
+  }
+
+  /**
    * Variables for each agent shell, read when it starts (never the user's own
    * terminals). Each command is a new process, so a value that changes per
    * turn reaches the next command; one still running keeps what it started with.
@@ -711,18 +726,20 @@ export class ShellManager {
    * teacode's, nothing else of the daemon's environment (srt passes nothing
    * else into the sandbox either).
    */
-  private buildSandboxEnv(base: Record<string, string>, extra: Record<string, string | undefined>): Record<string, string> {
+  private buildSandboxEnv(sessionId: string, base: Record<string, string>, extra: Record<string, string | undefined>): Record<string, string> {
     const env: Record<string, string> = { ...base, TERM: "xterm-256color" };
     if (this.daemonHttpUrl) env.TEACODE_DAEMON_HTTP = this.daemonHttpUrl;
-    // TODO(S2): a per-session agent token instead of the daemon's agent token.
-    if (this.daemonToken) env.TEACODE_DAEMON_TOKEN = this.daemonToken;
     for (const [k, v] of Object.entries(extra)) {
-      if (v !== undefined) env[k] = v;
+      if (v !== undefined && k !== "TEACODE_DAEMON_TOKEN") env[k] = v;
     }
+    // The session's own token, flagged sandboxed: never the daemon's agent token.
+    const token = this.tokenFor(sessionId, true);
+    if (token) env.TEACODE_DAEMON_TOKEN = token;
+    else delete env.TEACODE_DAEMON_TOKEN;
     return env;
   }
 
-  private buildChildEnv(extra: Record<string, string | undefined> = {}): Record<string, string> {
+  private buildChildEnv(sessionId: string, extra: Record<string, string | undefined> = {}): Record<string, string> {
     const env: Record<string, string> = {};
     let existingPath = "";
     for (const [k, v] of Object.entries(process.env)) {
@@ -742,9 +759,9 @@ export class ShellManager {
     if (this.daemonHttpUrl) {
       env.TEACODE_DAEMON_HTTP = this.daemonHttpUrl;
     }
-    if (this.daemonToken) {
-      env.TEACODE_DAEMON_TOKEN = this.daemonToken;
-    }
+    const token = this.tokenFor(sessionId, false);
+    if (token) env.TEACODE_DAEMON_TOKEN = token;
+    else delete env.TEACODE_DAEMON_TOKEN;
     for (const [k, v] of Object.entries(extra)) {
       if (v !== undefined) env[k] = v;
     }
@@ -946,7 +963,7 @@ export class ShellManager {
         proc = runner.run({
           command: `. ${bashQuotedPath(script.path)}`,
           cwd: runner.cwd,
-          env: this.buildSandboxEnv(runner.env, shellEnv),
+          env: this.buildSandboxEnv(opts.sessionId, runner.env, shellEnv),
         }) as unknown as ShellProc;
       } else {
         const script = writeScriptFile(tmpDir, id, opts.command, this.shell, { startMarker: true });
@@ -963,7 +980,7 @@ export class ShellManager {
           windowsHide: true,
           // Its own process group, so stopping it reaches all it started (see killProcessTree).
           detached: process.platform !== "win32",
-          env: this.buildChildEnv(shellEnv),
+          env: this.buildChildEnv(opts.sessionId, shellEnv),
         });
       }
     } catch (err) {
@@ -1374,7 +1391,7 @@ export class ShellManager {
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
-      env: this.buildChildEnv({
+      env: this.buildChildEnv(opts.sessionId, {
         TEACODE_SESSION_ID: opts.sessionId,
       }),
     });
@@ -1469,7 +1486,7 @@ export class ShellManager {
         stdout: "pipe",
         stderr: "pipe",
         windowsHide: true,
-        env: this.buildChildEnv({
+        env: this.buildChildEnv(opts.sessionId, {
           TEACODE_SESSION_ID: opts.sessionId,
         }),
       });

@@ -102,11 +102,19 @@ export function processTransport(env: Record<string, string>, argv = workerComma
 }
 
 /** A command running in the sandbox, as ShellManager sees an agent shell's process. */
+/** A sandboxed command's stdin, for a run started with `stdin: true` (Bun's FileSink shape, the parts used). */
+export interface SandboxedStdin {
+  write(data: string | Uint8Array): number;
+  flush(): void;
+  end(): void;
+}
+
 export class SandboxedProc {
   pid = 0;
   exitCode: number | null = null;
   signalCode: string | null = null;
-  readonly stdin = undefined;
+  /** Set for a run started with `stdin: true`. */
+  stdin: SandboxedStdin | undefined = undefined;
   readonly stdout: ReadableStream<Uint8Array>;
   readonly stderr: ReadableStream<Uint8Array>;
   readonly exited: Promise<number>;
@@ -176,6 +184,8 @@ export class SandboxHost {
     readonly policy: WorkerPolicy,
     private readonly onAsk: AskHandler,
     private readonly onGone?: (reason: string) => void,
+    /** Masked credentials' real values (policy.credentials), sent ahead of `init`. */
+    secrets?: Record<string, string>,
   ) {
     let resolveReady!: () => void;
     this.readyPromise = new Promise<void>((res, rej) => {
@@ -235,7 +245,13 @@ export class SandboxHost {
       }
     });
     transport.onExit((reason) => this.gone(reason));
+    for (const [name, value] of Object.entries(secrets ?? {})) transport.send({ t: "secret", name, value });
     transport.send({ t: "init", policy });
+  }
+
+  /** A masked credential's new value (a refreshed token): commands already running get it from here on. */
+  setSecret(name: string, value: string): void {
+    if (this.alive) this.transport.send({ t: "secret", name, value });
   }
 
   /** Resolves once the sandbox is set up; rejects with srt's reason when it can't be. */
@@ -248,16 +264,32 @@ export class SandboxHost {
   }
 
   /** Runs `command` (shell text) in the sandbox. Never throws: a failure comes back as the process's output and exit. */
-  run(req: { command: string; cwd: string; env: Record<string, string> }): SandboxedProc {
+  run(req: { command: string; cwd: string; env: Record<string, string>; stdin?: boolean }): SandboxedProc {
     const id = randomUUID();
     const proc = new SandboxedProc(() => this.transport.send({ t: "kill", id }));
+    if (req.stdin) {
+      let ended = false;
+      proc.stdin = {
+        write: (data) => {
+          const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
+          if (!ended && this.alive) this.transport.send({ t: "stdin", id, data: Buffer.from(bytes).toString("base64") });
+          return bytes.byteLength;
+        },
+        flush: () => {},
+        end: () => {
+          if (ended) return;
+          ended = true;
+          if (this.alive) this.transport.send({ t: "stdin-end", id });
+        },
+      };
+    }
     if (!this.alive) {
       proc.push("stderr", new TextEncoder().encode(`[teacode] Not run: ${this.stoppedReason}\n`));
       proc.finish(126, null, true);
       return proc;
     }
     this.procs.set(id, proc);
-    this.transport.send({ t: "run", id, command: req.command, cwd: req.cwd, env: req.env });
+    this.transport.send({ t: "run", id, command: req.command, cwd: req.cwd, env: req.env, ...(req.stdin ? { stdin: true } : {}) });
     void proc.exited.then(() => {
       // Its streams close on their own `eof`; then it is done with.
       void Promise.resolve().then(() => {

@@ -75,7 +75,8 @@ import { mayRespond } from "../models/native/permissions.ts";
 import { machineAttendance, systemIdleProbe, type ClientPresence, type IdleProbe } from "../push/attendance.ts";
 import { RemoteManager, type ListenerGrant, type ListenerKind } from "../remote/remote-manager.ts";
 import type { McpAddInput } from "../mcp/mcp-config.ts";
-import { handleAgentApiHolding, handleDiscordAgentApi } from "./agent-api.ts";
+import { authorizeAgentCall, handleAgentApiHolding, handleDiscordAgentApi, type AgentCaller } from "./agent-api.ts";
+import { tokensEqual } from "../auth/tokens.ts";
 import {
   isWebSocketUpgrade,
   notFound,
@@ -605,6 +606,19 @@ export class DaemonRpcServer implements UiCommandRouter {
     };
   }
 
+  /**
+   * Who a `/api/*` bearer token belongs to: the owner, the daemon's agent
+   * token, or a session's own token (auth/agent-tokens.ts). Null: refused.
+   */
+  private agentCaller(token: string): AgentCaller | null {
+    if (!token) return null;
+    const bound = this.engine.agentTokens.resolve(token);
+    if (bound) return { kind: "session", sessionId: bound.sessionId, sandboxed: bound.sandboxed };
+    if (tokensEqual(token, this.access.agentToken)) return { kind: "agent" };
+    if (this.access.isCallbackToken(token)) return { kind: "owner" };
+    return null;
+  }
+
   /** Who a bearer token belongs to, for /media. On the share gateway only invites to the shared session count. */
   private principalForToken(token: string, gateway: Gateway): Principal | null {
     const match = this.access.match(token);
@@ -668,6 +682,17 @@ export class DaemonRpcServer implements UiCommandRouter {
     // Agents' Discord calls carry their turn's capability instead of the agent token (see discord/proxy).
     if (gateway === "main" && url.pathname.startsWith("/api/discord/")) {
       if (req.method !== "POST") return Response.json({ error: "Use POST for this route." }, { status: 405 });
+      // A turn's cap is used from that session's agent shells, which also hold
+      // the session's token: both must be shown, for the same session. An
+      // automation's run cap (an approved script, no agent shell) stands alone.
+      const found = this.discordProxy.caps.lookup(bearerToken(req));
+      if (found && "cap" in found && !found.cap.automation) {
+        const caller = this.agentCaller(req.headers.get("x-teacode-agent-token")?.trim() ?? "");
+        if (!caller) return Response.json({ error: "Missing or invalid agent token (X-Teacode-Agent-Token)." }, { status: 401 });
+        if (caller.kind === "session" && caller.sessionId !== found.cap.sessionId) {
+          return Response.json({ error: "This token belongs to another session." }, { status: 403 });
+        }
+      }
       server.timeout(req, 0);
       try {
         const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
@@ -678,7 +703,8 @@ export class DaemonRpcServer implements UiCommandRouter {
     }
 
     if (gateway === "main" && url.pathname.startsWith("/api/")) {
-      if (!this.access.isCallbackToken(bearerToken(req))) {
+      const caller = this.agentCaller(bearerToken(req));
+      if (!caller) {
         return Response.json({ error: "Missing or invalid daemon token." }, { status: 401 });
       }
       if (req.method !== "POST") {
@@ -689,11 +715,14 @@ export class DaemonRpcServer implements UiCommandRouter {
       // until the subagent is done, a `tc browser` wait, an MCP tool call).
       server.timeout(req, 0);
       try {
-        const body = (await req.json()) as Record<string, unknown>;
+        const raw = (await req.json()) as unknown;
+        const body = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+        const bound = await authorizeAgentCall(this.engine, caller, body);
+        if (!bound.ok) return bound.res;
         if (url.pathname === "/api/tip" || url.pathname.startsWith("/api/tip/")) {
-          return await handleTipApi(this.tips, this.engine, url.pathname, body);
+          return await handleTipApi(this.tips, this.engine, url.pathname, body, bound.ctx);
         }
-        return await handleAgentApiHolding(this.engine, url.pathname, body);
+        return await handleAgentApiHolding(this.engine, url.pathname, body, bound.ctx);
       } catch (err) {
         return Response.json({ error: err instanceof Error ? err.message : String(err) }, { status: 500 });
       }

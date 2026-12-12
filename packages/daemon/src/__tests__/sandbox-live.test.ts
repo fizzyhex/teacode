@@ -102,4 +102,44 @@ describe.skipIf(!live)("srt live", () => {
     },
     180_000,
   );
+
+  test(
+    "from inside the sandbox: tc read of a profile file is refused, and the session's token can't act for another session",
+    async () => {
+      if (!server) {
+        server = new DaemonRpcServer(engine, { home: join(root, "home"), port: 0, hostname: "127.0.0.1" });
+        server.start();
+      }
+      const secretDir = mkdtempSync(join(homedir(), ".teacode-srt-live-"));
+      const secret = join(secretDir, "secret.txt");
+      writeFileSync(secret, "top secret");
+      try {
+        const other = await engine.createSession({ cwd: root });
+        const s = await engine.createSession({ cwd: "~" });
+        await engine.sandbox.setSandboxed(s.id, true);
+        const call = (label: string, body: string) =>
+          `curl -s -o /dev/null -w '${label}=%{http_code}\\n' -X POST -H "authorization: Bearer $TEACODE_DAEMON_TOKEN" -H 'content-type: application/json' -d '${body}' "$TEACODE_DAEMON_HTTP/api/shell/list"`;
+        const command = [
+          `tc read ${JSON.stringify(secret.replace(/\\/g, "/"))}; echo read-exit=$?`,
+          'echo "token=${TEACODE_DAEMON_TOKEN:0:4}"',
+          call("own", "{}"),
+          call("cross", JSON.stringify({ sessionId: other.id })),
+        ].join("\n");
+        const res = await engine.runBashFromMcp({ sessionId: s.id, command, title: "limits" });
+        const out = res.outputForAgent;
+        console.log(`[srt live] limits:\n${out}`);
+        expect(out).not.toContain("top secret");
+        expect(out).toMatch(/read-exit=[1-9]/);
+        expect(out).toContain("token=tcs_");
+        expect(out).not.toContain(server.agentToken);
+        expect(out).toContain("own=200");
+        expect(out).toContain("cross=403");
+        await engine.deleteSession(s.id);
+        await engine.deleteSession(other.id);
+      } finally {
+        rmSync(secretDir, { recursive: true, force: true });
+      }
+    },
+    180_000,
+  );
 });
