@@ -1,7 +1,9 @@
 import { parseAskQuestions, type AskInfo } from "@teacode/protocol";
 import type { SessionEngine } from "../engine/session-engine.ts";
 import { formatAskResult, normalizeAskId } from "../engine/asks.ts";
-import { isSafeId, resolveCwd } from "../storage/paths.ts";
+import { join } from "node:path";
+import { snapshotFileInRoots } from "../sandbox/safe-read.ts";
+import { getSessionTmpDir, isSafeId, resolveCwd } from "../storage/paths.ts";
 import { parseYieldArg } from "../tools/bash-tool-schema.ts";
 import { shellAge } from "../context/system-prompt.ts";
 import { DISCORD_HOLD_GRACE_MS, type DiscordProxy } from "../discord/proxy/index.ts";
@@ -78,12 +80,21 @@ export async function handleAgentApi(
       return Response.json({ error: "Reserved tool name." }, { status: 400 });
     }
     // Media the daemon would read (into the model's context, the UI) stays in a sandboxed session's folders.
+    // What is kept is a snapshot taken from a handle checked after it was opened
+    // (sandbox/safe-read.ts): later reads by path can't be swapped elsewhere.
     if (ctx.sandboxed) {
+      const sessionId = String(body.sessionId ?? "");
       for (const key of ["mediaPath", "imagePath"] as const) {
         const value = body[key];
         if (typeof value !== "string" || !value) continue;
-        const refused = await engine.sandboxPathRefusal(String(body.sessionId ?? ""), value, "That file", true);
+        const refused = await engine.sandboxPathRefusal(sessionId, value, "That file", true);
         if (refused) return forbid(refused);
+        const roots = (await engine.sandboxRoots(sessionId, true)) ?? [];
+        try {
+          body[key] = snapshotFileInRoots(value, roots, join(getSessionTmpDir(engine.store.paths, sessionId), "pinned")).snapshotPath;
+        } catch (err) {
+          return forbid(`That file (${value}) couldn't be read from this sandboxed session's folders (${err instanceof Error ? err.message : String(err)}).`);
+        }
       }
     }
     const result = await engine.reportCliToolEvent({

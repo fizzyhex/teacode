@@ -15,6 +15,8 @@ export interface WorkerPolicy {
   };
   filesystem: {
     denyRead: string[];
+    /** Re-opened inside `denyRead` (srt ranks it first). macOS/Linux only: on Windows the profile is unreadable anyway. */
+    allowRead?: string[];
     /** The session's cwd, its extra write roots and its sandbox folder. */
     allowWrite: string[];
     denyWrite: string[];
@@ -34,6 +36,15 @@ export interface WorkerPolicy {
    * requests to `injectHosts`, over verified TLS only.
    */
   credentials?: { envVars: Array<{ name: string; injectHosts: string[] }> };
+  /**
+   * The daemon's own loopback `host:port`s (what `tc` talks to). Secrets the
+   * daemon hands a command for them (its session token, the turn's Discord
+   * capability) go into the sandbox only as sentinels (`loopback-secret`):
+   * srt's proxy, in this worker, puts the real value back in a request's
+   * headers on its way to exactly one of these, and nowhere else. See
+   * loopback-secrets.ts.
+   */
+  loopbackSecrets?: { targets: string[] };
 }
 
 export type DaemonToWorker =
@@ -57,6 +68,11 @@ export type DaemonToWorker =
    * again whenever it changes (a refreshed token).
    */
   | { t: "secret"; name: string; value: string }
+  /**
+   * A sentinel the sandbox may hold for a secret bound for the daemon
+   * (`policy.loopbackSecrets`); `value: null` revokes it (its command ended).
+   */
+  | { t: "loopback-secret"; sentinel: string; value: string | null }
   | { t: "kill"; id: string }
   | { t: "answer"; askId: string; allow: true }
   | { t: "answer"; askId: string; allow: false; reason: string }

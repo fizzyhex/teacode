@@ -708,10 +708,13 @@ export class StatusCards {
     const owner = this.host.access.isOwner(userId);
     const id = `${DISCORD_AUTHOR_PREFIX}${userId}`;
     // The card's respondent and the owner may answer it, and so may any friend in the session
-    // ("friends can grant whatever"); anyone else may not.
+    // ("friends can grant whatever"); anyone else may not. An automation's card is the owner's
+    // alone: what it approves runs outside the sandbox.
+    const ownerOnly = req.kind === "discord:automation";
     const allowed =
-      owner || (req.respondent ? mayRespond(req, { owner, id }) : false) || this.level(i, userId, req.sessionId) !== null;
+      owner || (!ownerOnly && ((req.respondent ? mayRespond(req, { owner, id }) : false) || this.level(i, userId, req.sessionId) !== null));
     if (!allowed) {
+      if (ownerOnly) return void (await this.ephemeral(i, "-# Only the owner can approve an automation: it runs outside the sandbox."));
       const who = req.respondent?.name ?? "a friend in this session";
       return void (await this.ephemeral(i, `-# Only ${escapeText(who)} or the owner can answer this.`));
     }

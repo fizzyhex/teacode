@@ -1,5 +1,135 @@
-import { existsSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, normalize, resolve } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
+
+// --- folders a sandbox can write -------------------------------------------------
+//
+// A sandboxed session can write its folders, so it can `git init` there and
+// set what git runs by itself: core.fsmonitor, hooks, core.pager, aliases,
+// diff.external, filter drivers (run by `status` too, to re-hash a file whose
+// stat changed), a submodule's own config. The daemon runs git for the UI's
+// branch switcher (git.status) and Discord's /branch and its autocomplete,
+// outside the sandbox and as the user. So in such a folder it runs only
+// commands that never touch the working tree (rev-parse, for-each-ref,
+// symbolic-ref, worktree list: no fsmonitor, filters, hooks or submodules),
+// with every config-driven program switched off and no user or system config,
+// and it reports no dirty count. Commands that change the checkout (switch,
+// new branch, worktrees) would run hooks and filters, so there they are
+// refused: the session's agent runs git inside its sandbox instead.
+
+const untrustedProviders = new Set<() => string[]>();
+
+/**
+ * Registers where sandboxed sessions can write (the sandbox service does,
+ * for its kept write grants and its own root). Returns the unregister.
+ */
+export function addUntrustedGitRoots(provider: () => string[]): () => void {
+  untrustedProviders.add(provider);
+  return () => void untrustedProviders.delete(provider);
+}
+
+function pathKey(p: string): string {
+  let real = resolve(p);
+  try {
+    real = realpathSync.native(real);
+  } catch {
+    // Not there (yet): as spelled.
+  }
+  const n = normalize(real).replace(/[\\/]+$/, "");
+  return process.platform === "win32" ? n.toLowerCase() : n;
+}
+
+function within(child: string, parent: string): boolean {
+  return child === parent || child.startsWith(parent.endsWith(sep) ? parent : parent + sep);
+}
+
+/**
+ * Whether `dir` lies in a folder a sandboxed session can write, or (with
+ * `orHolds`) holds one: a repository with a sandbox's folder inside it runs
+ * that folder's config when `status` recurses into it as a submodule.
+ */
+export function isSandboxWritable(dir: string, opts: { orHolds?: boolean } = {}): boolean {
+  if (untrustedProviders.size === 0) return false;
+  const d = pathKey(dir);
+  for (const provider of untrustedProviders) {
+    let roots: string[];
+    try {
+      roots = provider();
+    } catch {
+      return true;
+    }
+    if (roots.some((r) => within(d, pathKey(r)) || (opts.orHolds === true && within(pathKey(r), d)))) return true;
+  }
+  return false;
+}
+
+export const SANDBOX_GIT_REFUSAL =
+  "This folder can be written from a sandboxed session, so teacode won't run git there for you (git would run what the folder's repository says). Run git in the session's own shell, inside its sandbox.";
+
+let hardenedFiles: { config: string; hooks: string; home: string } | null = null;
+
+function hardenedPaths(): { config: string; hooks: string; home: string } {
+  if (hardenedFiles && existsSync(hardenedFiles.config) && existsSync(hardenedFiles.hooks)) return hardenedFiles;
+  const dir = mkdtempSync(join(tmpdir(), "teacode-git-"));
+  const config = join(dir, "empty.gitconfig");
+  writeFileSync(config, "");
+  const hooks = join(dir, "hooks");
+  const home = join(dir, "home");
+  mkdirSync(hooks);
+  mkdirSync(home);
+  hardenedFiles = { config, hooks, home };
+  return hardenedFiles;
+}
+
+/** `-c` settings that switch off every program a repository's config could make git run. */
+export function hardenedGitArgs(hooksDir: string): string[] {
+  const settings = [
+    "core.fsmonitor=false",
+    `core.hooksPath=${hooksDir}`,
+    "core.pager=cat",
+    "core.editor=:",
+    "core.askPass=",
+    "core.sshCommand=",
+    "core.gitProxy=",
+    "core.alternateRefsCommand=",
+    "core.untrackedCache=false",
+    "core.useBuiltinFSMonitor=false",
+    "credential.helper=",
+    "diff.external=",
+    "protocol.allow=never",
+    "submodule.recurse=false",
+    "gc.auto=0",
+    "maintenance.auto=false",
+    "gpg.program=",
+    "sequence.editor=:",
+    // Owned by the sandbox account on Windows: allowed, as nothing above can run anything.
+    "safe.directory=*",
+  ];
+  return settings.flatMap((s) => ["-c", s]);
+}
+
+/** The environment hardened git runs with: no user or system config, nothing of the daemon's own. */
+export function hardenedGitEnv(paths: { config: string; home: string }): Record<string, string> {
+  const env: Record<string, string> = {
+    PATH: process.env.PATH ?? process.env.Path ?? "",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: paths.config,
+    GIT_CONFIG_SYSTEM: paths.config,
+    GIT_ATTR_NOSYSTEM: "1",
+    GIT_NO_REPLACE_OBJECTS: "1",
+    GIT_OPTIONAL_LOCKS: "0",
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_PAGER: "cat",
+    PAGER: "cat",
+    HOME: paths.home,
+    XDG_CONFIG_HOME: paths.home,
+  };
+  for (const k of ["SYSTEMROOT", "SystemRoot", "windir"]) {
+    const v = process.env[k];
+    if (v !== undefined) env[k] = v;
+  }
+  return env;
+}
 
 /** A worktree of the repository, as `git worktree list` reports it. */
 export interface GitWorktree {
@@ -53,15 +183,28 @@ interface RunResult {
   stderr: string;
 }
 
-async function git(cwd: string, args: string[]): Promise<RunResult> {
+async function git(cwd: string, args: string[], opts: { hardened?: boolean } = {}): Promise<RunResult> {
   try {
-    const proc = Bun.spawn(["git", ...args], {
+    let argv: string[];
+    let env: Record<string, string | undefined>;
+    if (opts.hardened) {
+      // By full path from the daemon's PATH, never a git.exe planted in the folder.
+      const bin = Bun.which("git");
+      if (!bin) return { ok: false, stdout: "", stderr: "git not found" };
+      const paths = hardenedPaths();
+      argv = [bin, ...hardenedGitArgs(paths.hooks), "--no-optional-locks", ...args];
+      env = hardenedGitEnv(paths);
+    } else {
+      argv = ["git", ...args];
+      env = { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" };
+    }
+    const proc = Bun.spawn(argv, {
       cwd,
       stdout: "pipe",
       stderr: "pipe",
       stdin: "ignore",
       windowsHide: true,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
+      env,
     });
     const [stdout, stderr, code] = await Promise.all([
       new Response(proc.stdout).text(),
@@ -159,12 +302,14 @@ export function parseBranches(raw: string, currentBranch: string | null): GitBra
 export async function gitStatus(cwd: string | null, resolvedCwd: string): Promise<GitStatus> {
   const notRepo: GitStatus = { cwd, isRepo: false };
   if (!existsSync(resolvedCwd)) return notRepo;
+  if (isSandboxWritable(resolvedCwd)) return sandboxedGitStatus(cwd, resolvedCwd);
 
   const top = await git(resolvedCwd, ["rev-parse", "--show-toplevel", "--show-prefix"]);
   if (!top.ok) return notRepo;
   const [rootLine = "", prefixLine = ""] = top.stdout.split(/\r?\n/);
   const root = nativePath(rootLine);
   if (!root) return notRepo;
+  if (isSandboxWritable(root, { orHolds: true })) return sandboxedGitStatus(cwd, resolvedCwd);
 
   const [status, worktrees, refs] = await Promise.all([
     git(root, ["status", "--porcelain=v2", "--branch"]),
@@ -223,6 +368,64 @@ export async function gitStatus(cwd: string | null, resolvedCwd: string): Promis
   };
 }
 
+/**
+ * gitStatus in a folder a sandbox can write: hardened git, and only commands
+ * that leave the working tree alone (see the top of this file). No dirty count.
+ */
+async function sandboxedGitStatus(cwd: string | null, resolvedCwd: string): Promise<GitStatus> {
+  const notRepo: GitStatus = { cwd, isRepo: false };
+  const run = (dir: string, args: string[]) => git(dir, args, { hardened: true });
+  const top = await run(resolvedCwd, ["rev-parse", "--show-toplevel", "--show-prefix"]);
+  if (!top.ok) return notRepo;
+  const [rootLine = "", prefixLine = ""] = top.stdout.split(/\r?\n/);
+  const root = nativePath(rootLine);
+  if (!root) return notRepo;
+  const [sym, oid, worktrees, refs] = await Promise.all([
+    run(root, ["symbolic-ref", "-q", "--short", "HEAD"]),
+    run(root, ["rev-parse", "-q", "--verify", "HEAD"]),
+    run(root, ["worktree", "list", "--porcelain"]),
+    run(root, [
+      "for-each-ref",
+      "--sort=-committerdate",
+      `--format=%(refname:short)${SEP}%(committerdate:unix)${SEP}%(upstream:short)${SEP}%(worktreepath)${SEP}%(contents:subject)`,
+      "refs/heads",
+    ]),
+  ]);
+  const branch = sym.ok && sym.stdout.trim() ? sym.stdout.trim() : null;
+  let upstream: string | null = null;
+  let ahead = 0;
+  let behind = 0;
+  if (branch) {
+    const track = await run(root, ["for-each-ref", `--format=%(upstream:short)${SEP}%(upstream:track,nobracket)`, `refs/heads/${branch}`]);
+    const [up = "", tr = ""] = track.stdout.trim().split(SEP);
+    upstream = up || null;
+    ahead = Number(/ahead (\d+)/.exec(tr)?.[1] ?? 0);
+    behind = Number(/behind (\d+)/.exec(tr)?.[1] ?? 0);
+  }
+  const wts = worktrees.ok ? parseWorktreeList(worktrees.stdout, root) : [];
+  const main = wts.find((w) => w.isMain);
+  return {
+    cwd,
+    isRepo: true,
+    root,
+    prefix: prefixLine.trim(),
+    mainRoot: main?.path ?? root,
+    isLinkedWorktree: main ? !samePath(main.path, root) : false,
+    branch,
+    head: oid.ok ? oid.stdout.trim().slice(0, 7) : "",
+    upstream,
+    ahead,
+    behind,
+    worktrees: wts,
+    branches: refs.ok ? parseBranches(refs.stdout, branch) : [],
+  };
+}
+
+/** Refuses a command that changes the checkout where a sandbox can write (see the top of this file). */
+function refuseSandboxWritable(...dirs: string[]): void {
+  if (dirs.some((d) => isSandboxWritable(d))) throw new Error(SANDBOX_GIT_REFUSAL);
+}
+
 async function assertBranchName(cwd: string, name: string): Promise<string> {
   const trimmed = name.trim();
   if (!trimmed) throw new Error("Branch name is empty");
@@ -260,9 +463,12 @@ export function defaultWorktreePath(mainRoot: string, branch: string): string {
 
 async function repoRoot(cwd: string): Promise<string> {
   if (!existsSync(cwd)) throw new Error(`Folder not found: ${cwd}`);
+  refuseSandboxWritable(cwd);
   const r = await git(cwd, ["rev-parse", "--show-toplevel"]);
   if (!r.ok) throw new Error("Not a git repository");
-  return nativePath(r.stdout);
+  const root = nativePath(r.stdout);
+  if (isSandboxWritable(root, { orHolds: true })) throw new Error(SANDBOX_GIT_REFUSAL);
+  return root;
 }
 
 /** Check out an existing branch in place. */

@@ -97,6 +97,7 @@ export interface ThreadChoiceHost {
   log(msg: string): void;
   ttlMs(): number;
   isSandboxed(sessionId: string): Promise<boolean>;
+  /** Whether the session's main agent has a turn running (a subagent's alone doesn't count: a friend can't steer it). */
   isTurnRunning(sessionId: string): boolean;
   /** A new session bound to the scope (sandboxed unless `sandboxed` is false, which the owner alone may ask). */
   sessionFor(scope: Omit<ScopeRow, "sessionId">, speaker: Speaker, sandboxed: boolean): Promise<string>;
@@ -261,6 +262,9 @@ export class ThreadChoices {
     const guildId = stored?.guildId ?? null;
     const speaker = this.creatorSpeaker(row, actor);
     const source = row.sourceSessionId;
+    // The held owner-only settings (sandbox, folder) apply only when an owner settles it:
+    // a friend's press or message must not carry out `sandbox: off` or a folder. The model stays.
+    const settings = actor.level === "owner" ? stored?.settings : stored?.settings ? { mention: stored.settings.mention } : undefined;
     const scope = { scopeId: row.threadId, kind: "thread" as const, guildId };
     let sessionId: string;
     switch (choice) {
@@ -283,13 +287,12 @@ export class ThreadChoices {
         break;
       }
       case "new":
-        sessionId = await host.sessionFor(scope, speaker, stored?.settings?.sandbox !== false);
+        sessionId = await host.sessionFor(scope, speaker, settings?.sandbox !== false);
         break;
     }
 
-    const settings = stored?.settings;
     if (settings?.sandbox !== undefined && (await host.isSandboxed(sessionId)) !== settings.sandbox) {
-      await host.setSandboxed(sessionId, settings.sandbox, speaker);
+      await host.setSandboxed(sessionId, settings.sandbox, actor);
     }
     if (settings?.folder) await host.engine()?.setSessionCwd(sessionId, settings.folder);
     if (settings?.mention) host.store.setDefaultMention(sessionId, settings.mention);

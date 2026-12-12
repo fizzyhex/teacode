@@ -244,24 +244,37 @@ export async function executeReadFile(opts: {
   limit?: number;
   maxLines?: number;
   maxBytes?: number;
+  /**
+   * The file's bytes, already read (a sandboxed session's file, read from a
+   * verified handle: see sandbox/safe-read.ts), and for a media file the
+   * snapshot that later reads use. Nothing is read by path then.
+   */
+  preread?: { bytes: Buffer; mediaPath?: string };
 }): Promise<ReadFileResult> {
   const absolutePath = resolveFilePath(opts.path, opts.cwd);
-  await access(absolutePath, constants.R_OK);
-  const info = await stat(absolutePath);
-  if (info.isDirectory()) {
-    throw new Error(`Path is a directory, not a file: ${opts.path}`);
+  let size: number;
+  if (opts.preread) {
+    size = opts.preread.bytes.length;
+  } else {
+    await access(absolutePath, constants.R_OK);
+    const info = await stat(absolutePath);
+    if (info.isDirectory()) {
+      throw new Error(`Path is a directory, not a file: ${opts.path}`);
+    }
+    size = info.size;
   }
 
   const media = detectMediaType(absolutePath);
   if (media) {
+    if (opts.preread && !opts.preread.mediaPath) throw new Error(`Couldn't keep a copy of ${opts.path} to show.`);
     return {
       isImage: media.kind === "image",
       isMedia: true,
       mediaKind: media.kind,
-      absolutePath,
+      absolutePath: opts.preread?.mediaPath ?? absolutePath,
       mimeType: media.mimeType,
-      sizeBytes: info.size,
-      outputText: `Read ${media.kind} ${opts.path} (${media.mimeType}, ${formatSize(info.size)})`,
+      sizeBytes: size,
+      outputText: `Read ${media.kind} ${opts.path} (${media.mimeType}, ${formatSize(size)})`,
       totalLines: 0,
       startLine: 0,
       endLine: 0,
@@ -269,7 +282,7 @@ export async function executeReadFile(opts: {
     };
   }
 
-  const raw = await readFile(absolutePath, "utf8");
+  const raw = opts.preread ? opts.preread.bytes.toString("utf8") : await readFile(absolutePath, "utf8");
   const normalized = normalizeToLF(raw);
   const allLines = normalized.length === 0 ? [] : normalized.split("\n");
   // Don't count a trailing empty element caused by a final newline as an extra line
@@ -289,7 +302,7 @@ export async function executeReadFile(opts: {
       isImage: false,
       isMedia: false,
       absolutePath,
-      sizeBytes: info.size,
+      sizeBytes: size,
       outputText: "",
       totalLines: 0,
       startLine: 1,
@@ -356,7 +369,7 @@ export async function executeReadFile(opts: {
     isImage: false,
     isMedia: false,
     absolutePath,
-    sizeBytes: info.size,
+    sizeBytes: size,
     outputText,
     totalLines,
     startLine: startLine1,

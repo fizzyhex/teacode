@@ -22,6 +22,13 @@ export interface WebFetchOptions {
    * redirects teacode can't see) isn't used.
    */
   checkUrl?: (url: string) => Promise<string | null>;
+  /**
+   * Resolves and vets each hop's host (a sandboxed session: sandbox/limits.ts
+   * vetHost). The request then connects to that address, the name kept for the
+   * Host header and TLS (SNI and the certificate check), so a DNS answer that
+   * changes after the check can't send it elsewhere. Implies no donsetch.
+   */
+  pin?: (host: string) => Promise<{ ok: true; address: string; family: 4 | 6 } | { ok: false; reason: string }>;
 }
 
 export interface WebFetchResult {
@@ -157,7 +164,7 @@ export async function executeWebFetch(opts: WebFetchOptions): Promise<WebFetchRe
   const timeoutMs = opts.timeoutMs ?? 30_000;
 
   // 1. Prefer `donsetch fetch` when installed (supports `--focus` and stealth escalation)
-  const bin = opts.checkUrl ? null : resolveDonsetchBinary();
+  const bin = opts.checkUrl || opts.pin ? null : resolveDonsetchBinary();
   if (bin) {
     const args = [bin, "fetch", url];
     if (opts.focus?.trim()) {
@@ -181,24 +188,43 @@ export async function executeWebFetch(opts: WebFetchOptions): Promise<WebFetchRe
   // 2. Native Bun fetch fallback
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const checked = Boolean(opts.checkUrl || opts.pin);
   try {
-    const get = (target: string) =>
-      fetch(target, {
+    const headers = {
+      "user-agent": "TeaCode-Researcher/0.1 (+https://github.com/teacode)",
+      accept: "text/markdown, text/plain, text/html;q=0.9, */*;q=0.8",
+    };
+    const get = async (target: string) => {
+      if (!opts.pin) return fetch(target, { signal: controller.signal, headers, redirect: checked ? "manual" : "follow" });
+      const u = new URL(target);
+      const name = u.hostname.replace(/^\[|\]$/g, "");
+      const vet = await opts.pin(name);
+      if (!vet.ok) throw new Error(vet.reason);
+      const pinned = new URL(target);
+      pinned.hostname = vet.family === 6 ? `[${vet.address}]` : vet.address;
+      return fetch(pinned.toString(), {
         signal: controller.signal,
-        headers: {
-          "user-agent": "TeaCode-Researcher/0.1 (+https://github.com/teacode)",
-          accept: "text/markdown, text/plain, text/html;q=0.9, */*;q=0.8",
-        },
-        redirect: opts.checkUrl ? "manual" : "follow",
+        headers: { ...headers, host: u.host },
+        redirect: "manual",
+        ...(u.protocol === "https:" ? { tls: { serverName: name } } : {}),
       });
-    let res = await get(url);
-    // Checked redirects: each hop goes through the caller's check.
-    for (let hops = 0; opts.checkUrl && res.status >= 300 && res.status < 400 && res.headers.get("location"); hops++) {
+    };
+    let current = url;
+    let res = await get(current);
+    // Checked redirects: each hop goes through the caller's check (and is pinned again).
+    for (let hops = 0; checked && res.status >= 300 && res.status < 400 && res.headers.get("location"); hops++) {
       if (hops >= 5) throw new Error(`Too many redirects fetching ${url}`);
-      const next = new URL(res.headers.get("location")!, res.url || url).toString();
-      const refused = await opts.checkUrl(next);
+      // Relative to the URL asked for (a pinned response's own url names the address).
+      const next = new URL(res.headers.get("location")!, current).toString();
+      const nextParsed = validateHttpUrl(next);
+      const refused = opts.checkUrl ? await opts.checkUrl(nextParsed.toString()) : null;
       if (refused) throw new Error(`Redirected to ${next}: ${refused}`);
-      res = await get(next);
+      current = nextParsed.toString();
+      try {
+        res = await get(current);
+      } catch (err) {
+        throw new Error(`Redirected to ${next}: ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
     if (!res.ok) {
       throw new Error(`HTTP ${res.status} ${res.statusText} fetching ${url}`);

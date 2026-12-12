@@ -5,7 +5,7 @@
 import { closeSync, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, extname, isAbsolute, relative, resolve } from "node:path";
+import { basename, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { ComponentType, type APIMessageTopLevelComponent, type RESTPostAPIChannelMessageJSONBody } from "discord-api-types/v10";
 import { componentChars, componentCost, LIMITS, textDisplay } from "./render/components.ts";
 import {
@@ -23,8 +23,9 @@ import { svgToWebp } from "./raster.ts";
 import { mermaidToWebp } from "./mermaid.ts";
 import type { DiscordRest, UploadFile } from "./rest.ts";
 import { looksLikeMedia } from "../server/web.ts";
-import { resolveCwd } from "../storage/paths.ts";
+import { getDefaultStoragePaths, resolveCwd } from "../storage/paths.ts";
 import { pathInRoots } from "../sandbox/limits.ts";
+import { snapshotFileInRoots } from "../sandbox/safe-read.ts";
 
 /** Pictures an answer may upload (Discord's own per-file cap is higher; replies stay light). */
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
@@ -74,7 +75,14 @@ export interface TurnSummary {
  * bytes, a plain file (no symlink), not too big, and not in the daemon's own home.
  * The agent linked it in its answer, so the owner's transcript shows it anyway.
  */
-export function uploadableImage(path: string, cwd: string | undefined, denyRoots: string[], allowRoots?: readonly string[]): string | null {
+export function uploadableImage(
+  path: string,
+  cwd: string | undefined,
+  denyRoots: string[],
+  allowRoots?: readonly string[],
+  /** Where a sandboxed session's pictures are copied before upload (default: teacode's temp root, which no sandbox writes). */
+  snapshotRoot?: string,
+): string | null {
   const ext = extname(path).toLowerCase();
   if (!IMAGE_TYPES[ext]) return null;
   let abs: string;
@@ -82,8 +90,20 @@ export function uploadableImage(path: string, cwd: string | undefined, denyRoots
   else if (isAbsolute(path)) abs = resolve(path);
   else abs = resolve(resolveCwd(cwd), path);
   if (denyRoots.some((root) => isInside(abs, root))) return null;
-  // A sandboxed session's pictures: only from its own folders, links resolved.
-  if (allowRoots && !pathInRoots(abs, allowRoots)) return null;
+  // A sandboxed session's pictures: only from its own folders, read from a
+  // handle checked after it was opened, and uploaded from a snapshot of those
+  // bytes (sandbox/safe-read.ts): no link swapped in before the upload reads it.
+  if (allowRoots) {
+    if (!pathInRoots(abs, allowRoots)) return null;
+    try {
+      const snap = snapshotFileInRoots(abs, allowRoots, join(snapshotRoot ?? getDefaultStoragePaths().tmpRoot, "pinned-uploads"), {
+        maxBytes: MAX_IMAGE_BYTES,
+      });
+      return looksLikeMedia(ext, new Uint8Array(snap.bytes.subarray(0, 16))) ? snap.snapshotPath : null;
+    } catch {
+      return null;
+    }
+  }
   try {
     if (lstatSync(abs).isSymbolicLink()) return null;
     const fd = openSync(abs, "r");

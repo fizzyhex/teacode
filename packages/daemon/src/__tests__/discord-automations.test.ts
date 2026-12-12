@@ -225,6 +225,33 @@ async function addApproved(body: Record<string, unknown>, author: typeof OWNER =
 }
 
 const runsOf = (id: string) => automations().logs(id);
+
+/** An automation a friend made (stored directly: the agent API no longer lets them). */
+function legacyFriendAutomation(state: "active" | "paused", name = "Guest job"): string {
+  const id = `legacy${Math.random().toString(16).slice(2, 8)}`;
+  const now = Date.now();
+  automations().store.insert({
+    id,
+    name,
+    script: "g.ts",
+    sha256: sha256("console.log('guest run')"),
+    lines: 1,
+    trigger: { kind: "event", event: "message", channels: [], match: "^!g" },
+    scope: { guildId: GUILD, channels: [], dms: false },
+    categories: ["additive"],
+    creator: { authorId: `discord:${GUEST.id}`, name: "Guest", discordId: GUEST.id },
+    sessionId: "s-legacy",
+    state,
+    pausedReason: null,
+    failures: 0,
+    runs: 0,
+    lastRunAt: null,
+    createdAt: now,
+    updatedAt: now,
+  });
+  (automations() as unknown as { changed(): void }).changed();
+  return id;
+}
 const memberJoin = (user = JOINER) => h.fake.dispatch("GUILD_MEMBER_ADD", { guild_id: GUILD, user: { id: user, username: "new" }, roles: [], joined_at: new Date().toISOString() });
 let messageSeq = 50_000;
 const chat = (content: string, over: Record<string, unknown> = {}) =>
@@ -367,20 +394,16 @@ describe("running under the grant", () => {
     expect(runsOf(id)[0]!.output).toBe("v2");
   });
 
-  test("a guest creator who loses teacode access pauses it", async () => {
+  test("an automation whose creator isn't the owner never runs: it pauses, and can't be resumed", async () => {
     h.server.discord.store!.setAccess(GUILD, "user", GUEST.id, "friend");
-    const { id, card } = await addApproved({ script: { name: "g.ts", source: "console.log('guest run')" }, trigger: { event: "message", match: "^!g" } }, GUEST);
-    expect(card.respondent).toEqual({ id: `discord:${GUEST.id}`, name: "Guest" });
-    expect(automations().get(id)!.creator.discordId).toBe(GUEST.id);
+    // As a friend could have made one before automations became owner-only.
+    const id = legacyFriendAutomation("active");
     chat("!g one");
-    await until(() => runsOf(id)[0]?.outcome === "ok", "a run");
-
-    h.server.discord.store!.setAccess(GUILD, "user", GUEST.id, null);
-    chat("!g two");
     await until(() => automations().get(id)?.state === "paused", "paused");
-    expect(automations().get(id)!.pausedReason).toMatch(/Guest no longer has teacode access/);
-    expect(runsOf(id)).toHaveLength(2);
-    expect(runsOf(id)[0]!.outcome).toBe("refused");
+    expect(automations().get(id)!.pausedReason).toMatch(/only the owner's may run/);
+    expect(runsOf(id)).toHaveLength(0);
+    expect(() => automations().setPaused(id, false)).toThrow(/only the owner's may run/);
+    expect(automations().get(id)!.state).toBe("paused");
   });
 
   test("Discord refusing the Server Members intent pauses what needs it; the bot carries on without it", async () => {
@@ -479,7 +502,7 @@ describe("/teacode automations", () => {
   test("the owner sees all and can pause; others see their own; strangers are refused", async () => {
     h.server.discord.store!.setAccess(GUILD, "user", GUEST.id, "friend");
     const mine = await addApproved({ script: { name: "o.ts", source: "1" }, trigger: { cron: "@daily" }, name: "Owner job" });
-    const theirs = await addApproved({ script: { name: "g.ts", source: "2" }, trigger: { cron: "@hourly" }, name: "Guest job" }, GUEST);
+    const theirs = { id: legacyFriendAutomation("paused") };
 
     const list = await h.callback(command(OWNER));
     expect(list.type).toBe(4);
@@ -505,6 +528,11 @@ describe("/teacode automations", () => {
     expect(automations().get(mine.id)!.state).toBe("paused");
     await h.callback(h.press(`tc:au:resume:${mine.id}`, OWNER));
     expect(automations().get(mine.id)!.state).toBe("active");
+
+    // A friend's own can't be resumed: it would run outside the sandbox.
+    const resumed = await h.callback(h.press(`tc:au:resume:${theirs.id}`, GUEST));
+    expect(textOf(resumed)).toContain("only the owner");
+    expect(automations().get(theirs.id)!.state).toBe("paused");
 
     // One picked by the option: its panel. Removing asks first.
     const detail = await h.callback(command(GUEST, [{ type: 3, name: "automation", value: theirs.id }]));
@@ -533,48 +561,77 @@ describe("/teacode automations", () => {
 // Security review fixes
 // ---------------------------------------------------------------------------
 
-describe("what a guest's automation hears", () => {
-  const PRIVATE_CH = "CP";
-  beforeEach(() => {
-    h.fake.route("GET", "/channels/:id", (c) =>
-      c.params.id === PRIVATE_CH
-        ? {
-            id: PRIVATE_CH,
-            type: 0,
-            name: "secret",
-            guild_id: GUILD,
-            permission_overwrites: [
-              { id: GUILD, type: 0, allow: "0", deny: String(P.ViewChannel) },
-              { id: MOD_ROLE, type: 0, allow: String(P.ViewChannel), deny: "0" },
-            ],
-          }
-        : { id: c.params.id, type: 0, name: "general", guild_id: GUILD },
-    );
+describe("automations are the owner's, from an unsandboxed session (H1)", () => {
+  const body = { script: { name: "peek.ts", source: "console.log('peeked')" }, trigger: { cron: "@hourly" } };
+
+  test("a friend's turn can't add, update or resume one, and no card is raised", async () => {
     h.server.discord.store!.setAccess(GUILD, "user", GUEST.id, "friend");
+    const existing = await addApproved({ script: { name: "o.ts", source: "1" }, trigger: { cron: "@daily" } });
+    const { cap } = await startTurn(GUEST);
+    const cards = owner.events.filter((e) => e.type === "permission.requested").length;
+    const add = await agentApi(cap, "automation/add", { ...body, waitMs: 50 });
+    expect(add.status).toBe(403);
+    expect(add.json.error).toContain("Automations run outside the sandbox, so only the owner");
+    const legacy = legacyFriendAutomation("paused");
+    for (const [verb, extra] of [["update", { id: legacy, script: body.script }], ["resume", { id: legacy }]] as const) {
+      const r = await agentApi(cap, `automation/${verb}`, { ...extra, waitMs: 50 });
+      expect(r.status).toBe(403);
+      expect(r.json.error).toContain("outside the sandbox");
+    }
+    expect(owner.events.filter((e) => e.type === "permission.requested")).toHaveLength(cards);
+    expect(automations().list().map((a) => a.id)).toEqual([existing.id, legacy]);
+    h.adapter.release();
   });
 
-  test("a private channel is refused at creation; events from channels they can't view run nothing", async () => {
-    const { cap } = await startTurn(GUEST);
-    const body = { script: { name: "peek.ts", source: "console.log('peeked')" } };
-    const listen = await agentApi(cap, "automation/add", { ...body, trigger: { event: "message", channels: [PRIVATE_CH] }, waitMs: 50 });
-    expect(listen.status).toBe(403);
-    expect(listen.json.error).toContain(`can't read <#${PRIVATE_CH}>`);
-    const scope = await agentApi(cap, "automation/add", { ...body, trigger: { cron: "@hourly" }, in: [PRIVATE_CH], waitMs: 50 });
-    expect(scope.status).toBe(403);
-    expect(scope.json.error).toContain(`can't see <#${PRIVATE_CH}>`);
-    expect(owner.events.filter((e) => e.type === "permission.requested")).toHaveLength(0);
+  test("the owner in a sandboxed session is refused too", async () => {
+    const { sessionId, cap } = await startTurn();
+    const meta = (await h.engine.store.loadMeta(sessionId))!;
+    meta.sandbox = { enabled: true };
+    await h.engine.store.saveMeta(meta);
+    const add = await agentApi(cap, "automation/add", { ...body, waitMs: 50 });
+    expect(add.status).toBe(403);
+    expect(add.json.error).toContain("from an unsandboxed session");
     h.adapter.release();
+  });
 
-    // No --channel: only the channels they can view, event by event.
-    const { id } = await addApproved({ ...body, trigger: { event: "message", match: "^!peek" } }, GUEST);
-    chat("!peek in private", { channel_id: PRIVATE_CH });
-    chat("!peek in public");
-    await until(() => runsOf(id).length === 1, "the public run");
-    await automations().idle();
-    expect(runsOf(id)).toHaveLength(1);
-    expect(runsOf(id)[0]!.cause).toBe(`message by ${STRANGER.id}`);
-    // The private one left no trace in its logs.
-    expect(JSON.stringify(automations().logs(id))).not.toContain(PRIVATE_CH);
+  test("only the owner can press its card: a friend's press is refused", async () => {
+    h.server.discord.store!.setAccess(GUILD, "user", GUEST.id, "friend");
+    const { sessionId, cap } = await startTurn();
+    const cardP = cardFor(sessionId);
+    expect((await agentApi(cap, "automation/add", { ...body, waitMs: 50 })).status).toBe(202);
+    const card = await cardP;
+    expect(card.respondent?.id).toBe("owner");
+    const press = await h.callback(h.press(`tc:p:${card.requestId}:0`, GUEST));
+    expect(JSON.stringify(press)).toContain("Only the owner can approve an automation");
+    expect(h.engine.registry.permissions.request(card.requestId)).toBeDefined();
+    expect(automations().list()).toHaveLength(0);
+    await owner.call("permission.respond", { requestId: card.requestId, optionId: "allow" });
+    expect((await agentApi(cap, "automation/add", body)).status).toBe(200);
+    h.adapter.release();
+  });
+
+  test("a friend's automation already stored is paused when the store opens", async () => {
+    const home = await mkdtemp(join(tmpdir(), "teacode-automations-load-"));
+    try {
+      const { DiscordAutomations } = await import("../discord/automations/index.ts");
+      const opts = { home, engine: null as never, proxy: null as never, daemonHttp: () => undefined, refreshIntents: () => {} };
+      const first = new DiscordAutomations(opts);
+      const now = Date.now();
+      const base = {
+        script: "g.ts", sha256: "x", lines: 1, trigger: { kind: "cron" as const, cron: "@hourly" }, scope: { guildId: GUILD, channels: [], dms: false },
+        categories: ["additive" as const], sessionId: "s", state: "active" as const, pausedReason: null, failures: 0, runs: 0, lastRunAt: null, createdAt: now, updatedAt: now,
+      };
+      first.store.insert({ ...base, id: "friend1", name: "F", creator: { authorId: `discord:${GUEST.id}`, name: "Guest", discordId: GUEST.id } });
+      first.store.insert({ ...base, id: "owner1", name: "O", creator: { authorId: "owner", name: "Owner", discordId: OWNER.id } });
+      first.close();
+      const second = new DiscordAutomations(opts);
+      expect(second.get("friend1")).toMatchObject({ state: "paused" });
+      expect(second.get("friend1")!.pausedReason).toMatch(/only the owner's may run/);
+      expect(second.get("owner1")).toMatchObject({ state: "active" });
+      second.close();
+    } finally {
+      await rm(home, { recursive: true, force: true }).catch(() => {});
+    }
   });
 });
 

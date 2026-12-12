@@ -20,7 +20,8 @@
 import { existsSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { homedir } from "node:os";
-import { delimiter, dirname, join, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { addUntrustedGitRoots } from "../git/git.ts";
 import { getSessionChatDir, getSessionTmpDir, resolveCwd } from "../storage/paths.ts";
 import { createLazyFolder } from "../storage/session-folder.ts";
 import type { SessionMeta, SessionStore } from "../storage/session-store.ts";
@@ -39,6 +40,91 @@ import {
   type StagedRuntime,
 } from "./staging.ts";
 import type { NetworkAnswer, NetworkAsker, SandboxAvailability, SandboxControl } from "./types.ts";
+
+/**
+ * The user's own credential and session stores in the home folder: never
+ * readable from the sandbox (Windows: denied when srt's profile grant is
+ * there; macOS/Linux: inside the denied home, and never re-opened).
+ */
+export function profileSecretDirs(home: string, platform: NodeJS.Platform = process.platform): string[] {
+  const dirs = [".ssh", ".aws", ".azure", ".gnupg", ".docker", ".kube", ".claude", ".codex", ".netrc", ".git-credentials", ".pypirc", ".mozilla", ".config/gh"].map((d) =>
+    join(home, d),
+  );
+  if (platform === "darwin") dirs.push(join(home, "Library"));
+  // srt's Windows grant keeps its own credential exclusions (cargo's, npm's tokens…) and reads
+  // tool folders (.cargo\bin) commands need; elsewhere nothing is re-opened beside them.
+  if (platform !== "win32") {
+    dirs.push(join(home, ".config"), join(home, ".local", "share"), join(home, ".gitconfig"), join(home, ".npmrc"), join(home, ".cargo"));
+  } else {
+    const local = process.env.LOCALAPPDATA || join(home, "AppData", "Local");
+    const roaming = process.env.APPDATA || join(home, "AppData", "Roaming");
+    dirs.push(
+      join(local, "Google", "Chrome", "User Data"),
+      join(local, "Microsoft", "Edge", "User Data"),
+      join(local, "BraveSoftware", "Brave-Browser", "User Data"),
+      join(local, "Vivaldi", "User Data"),
+      join(local, "Chromium", "User Data"),
+      join(roaming, "Mozilla", "Firefox"),
+      join(roaming, "Opera Software"),
+      join(local, "teacode"),
+      join(roaming, "teacode"),
+      join(roaming, "GitHub CLI"),
+    );
+  }
+  return dirs;
+}
+
+/**
+ * What sandboxed commands may read (see SandboxService.readPolicy). Pure, so
+ * each system's policy is testable anywhere.
+ */
+export function sandboxReadPolicy(input: {
+  platform: NodeJS.Platform;
+  home: string;
+  /** teacode's own folders: its home, the chat root, the temp root. */
+  own: string[];
+  /** The session's write roots (its folder, extra folders, sandbox folder). */
+  writable: string[];
+  /** Other folders commands must read (the shared Python). */
+  required: string[];
+  /** The PATH commands get. */
+  path: string;
+  execPath: string;
+  profileGrant?: "none" | "granted";
+  exists?: (p: string) => boolean;
+}): { denyRead: string[]; allowRead?: string[] } {
+  const exists = input.exists ?? existsSync;
+  const home = resolve(input.home);
+  const unique = (list: string[]) => list.map((p) => resolve(p)).filter((p, i, all) => all.findIndex((q) => samePath(q, p)) === i);
+  if (input.platform === "win32") {
+    const granted = input.profileGrant !== "none";
+    return {
+      denyRead: unique([...input.own, ...profileSecretDirs(home, "win32")])
+        .filter((p) => exists(p))
+        .filter((p) => !input.writable.some((w) => isInside(w, p) || isInside(p, w)))
+        .filter((p) => granted || !isInside(p, home)),
+    };
+  }
+  const sensitive = unique([...input.own, ...profileSecretDirs(home, input.platform)]);
+  // The home folder whole, and teacode's folders wherever they are (TEACODE_HOME may be elsewhere).
+  const denyRead = unique([home, ...input.own]).filter((p) => exists(p));
+  const tools: string[] = [];
+  for (const dir of input.path.split(":")) {
+    if (!dir.trim() || !isAbsolute(dir)) continue;
+    const d = resolve(dir);
+    if (!isInside(d, home)) continue;
+    tools.push(d);
+    // A toolchain's own folder (~/.bun, ~/.nvm/versions/node/v22): its libraries sit beside bin.
+    if (basename(d) === "bin") tools.push(dirname(d));
+  }
+  const exeDir = dirname(resolve(input.execPath));
+  if (isInside(exeDir, home)) tools.push(exeDir);
+  // A tool folder is re-opened only when it neither lies in nor holds anything sensitive.
+  const safeTool = (d: string) =>
+    !samePath(d, home) && isInside(d, home) && !sensitive.some((x) => isInside(d, x) || isInside(x, d)) && exists(d);
+  const allowRead = unique([...input.writable, ...input.required, ...tools.filter(safeTool)]);
+  return { denyRead, allowRead };
+}
 
 /** Hosts every sandboxed session may reach without asking. */
 export const DEFAULT_NETWORK_ALLOWLIST = [
@@ -134,6 +220,22 @@ export class SandboxService implements SandboxControl {
     this.root = deps.root ?? sandboxRoot();
     this.python = deps.python === undefined ? new SharedPython(this.root) : deps.python;
     this.log = deps.log ?? ((msg) => console.warn(`[sandbox] ${msg}`));
+    // The daemon's own git (branch switcher, Discord /branch) stays hardened in these folders.
+    this.dropGitRoots = addUntrustedGitRoots(() => this.writableRoots());
+  }
+
+  private readonly dropGitRoots: () => void;
+
+  /**
+   * Every folder a sandboxed command can write, or wrote and may have left
+   * something in: the sandbox root (session and work folders), the kept
+   * write grants of every session, and the live workers' roots.
+   */
+  writableRoots(): string[] {
+    const roots = [this.root];
+    for (const live of this.hosts.values()) roots.push(...live.host.policy.filesystem.allowWrite);
+    if (this.dbExists()) for (const { root } of this.grants().roots()) roots.push(root);
+    return roots;
   }
 
   // --- SandboxControl --------------------------------------------------------
@@ -246,7 +348,7 @@ export class SandboxService implements SandboxControl {
     }
     if (process.platform === "win32" && (!staged.srtWin || !staged.runtime)) return fail("the sandbox's files couldn't be staged");
 
-    const sbxDir = sessionSandboxDir(meta.id, { root: this.root, tmpRoot: this.deps.store.paths.tmpRoot });
+    const sbxDir = sessionSandboxDir(meta.id, { root: this.root });
     const scriptDir = join(sbxDir, "scripts");
     for (const d of [join(sbxDir, "tmp"), join(sbxDir, "home"), scriptDir, join(sbxDir, "uv-cache")]) {
       await mkdir(d, { recursive: true });
@@ -256,15 +358,19 @@ export class SandboxService implements SandboxControl {
       const bad = this.unsafeRoot(r);
       if (bad) return fail(bad.replace("this session's folder", `the extra write folder ${r}`));
     }
+    const env0 = this.commandEnv(sbxDir, staged.runtime, shell);
+    const loopback = this.loopbackEntries();
     const policy: WorkerPolicy = {
-      network: { allowedDomains: [...DEFAULT_NETWORK_ALLOWLIST, ...this.loopbackEntries()], deniedDomains: [] },
+      network: { allowedDomains: [...DEFAULT_NETWORK_ALLOWLIST, ...loopback], deniedDomains: [] },
       filesystem: {
-        denyRead: this.denyRead([cwd, ...writeRoots, sbxDir]),
+        ...this.readPolicy([cwd, ...writeRoots, sbxDir], available.profileGrant, env0.PATH ?? ""),
         allowWrite: [cwd, ...writeRoots, sbxDir],
         denyWrite: [],
       },
       ...(staged.srtWin ? { srtWinPath: staged.srtWin } : {}),
       shell,
+      // The session's token and Discord capability reach the sandbox as sentinels only (loopback-secrets.ts).
+      ...(loopback.length ? { loopbackSecrets: { targets: loopback } } : {}),
     };
     const fingerprint = JSON.stringify(policy);
     const live = this.hosts.get(meta.id);
@@ -365,25 +471,36 @@ export class SandboxService implements SandboxControl {
   }
 
   /**
-   * Never readable from the sandbox: teacode's home (tokens, settings), the
-   * chats and tool logs of every session, and ~/.ssh. On Windows srt-sandbox
-   * can't read the user's profile at all unless the install granted it, so
-   * those paths only get srt's deny (an ACE walk of the whole tree) where they
-   * lie outside the profile or the profile grant is there; elsewhere a deny is
-   * cheap. A path holding one of the session's own write roots is left out
-   * (its deny would shadow the grant beneath it).
+   * What sandboxed commands may read.
+   *
+   * Never: teacode's home (tokens, settings, sandbox.db, other sessions'
+   * sandbox folders), the chats and tool logs of every session, and the
+   * user's credential stores.
+   *
+   * Windows: srt-sandbox can't read the user's profile at all unless srt's
+   * profile read grant is recorded (`availability().profileGrant`). Without
+   * it, in-profile paths need no deny (and each would cost an ACE walk);
+   * with it, they all get one, which srt writes on every granted path they
+   * cover. A path holding one of the session's own write roots is left out
+   * (a deny above it would shadow the grant beneath it).
+   *
+   * macOS/Linux: commands run as the user, so the whole home folder is denied
+   * and only what a command needs is re-opened (srt ranks `allowRead` first):
+   * the session's folders, the shared Python, and the tool folders on PATH
+   * that hold nothing sensitive.
    */
-  private denyRead(writable: string[]): string[] {
+  private readPolicy(writable: string[], profileGrant: "none" | "granted" | undefined, path: string): { denyRead: string[]; allowRead?: string[] } {
     const paths = this.deps.store.paths;
-    const home = resolve(homedir());
-    const candidates = [this.deps.home, paths.chatRoot, paths.tmpRoot, join(home, ".ssh")];
-    const profileGranted = process.env.TEACODE_SANDBOX_PROFILE_GRANT === "1";
-    return candidates
-      .map((p) => resolve(p))
-      .filter((p, i, all) => all.findIndex((q) => samePath(q, p)) === i)
-      .filter((p) => existsSync(p))
-      .filter((p) => !writable.some((w) => isInside(w, p) || isInside(p, w)))
-      .filter((p) => process.platform !== "win32" || profileGranted || !isInside(p, home));
+    return sandboxReadPolicy({
+      platform: process.platform,
+      home: homedir(),
+      own: [this.deps.home, paths.chatRoot, paths.tmpRoot],
+      writable,
+      required: this.python ? [this.python.installDir] : [],
+      path,
+      execPath: process.execPath,
+      profileGrant,
+    });
   }
 
   /** Variables every sandboxed command gets, on top of what srt gives it. */
@@ -538,7 +655,7 @@ export class SandboxService implements SandboxControl {
     const roots: string[] = [];
     if (meta.cwd && meta.cwd.trim() !== "~") roots.push(resolve(resolveCwd(meta.cwd)));
     for (const r of meta.sandbox?.writeRoots ?? []) roots.push(resolve(r));
-    roots.push(sessionSandboxDir(meta.id, { root: this.root, tmpRoot: paths.tmpRoot }));
+    roots.push(sessionSandboxDir(meta.id, { root: this.root }));
     roots.push(getSessionChatDir(paths, meta.id), getSessionTmpDir(paths, meta.id));
     return roots;
   }
@@ -581,7 +698,7 @@ export class SandboxService implements SandboxControl {
       if (pending.sessionId === sessionId) pending.cancel("the session's sandbox stopped");
     }
     if (!this.dbExists()) return;
-    const sbxDir = sessionSandboxDir(sessionId, { root: this.root, tmpRoot: this.deps.store.paths.tmpRoot });
+    const sbxDir = sessionSandboxDir(sessionId, { root: this.root });
     const forget = this.grants().releaseSession(sessionId, (root) => !opts.removeFolder && samePath(root, sbxDir));
     if (!opts.removeFolder) {
       // The session's own sandbox folder stays (and claimed) while the session does.
@@ -638,6 +755,7 @@ export class SandboxService implements SandboxControl {
   }
 
   async shutdown(): Promise<void> {
+    this.dropGitRoots();
     if (this.idleTimer) clearInterval(this.idleTimer);
     this.idleTimer = null;
     for (const [id, live] of this.hosts) {

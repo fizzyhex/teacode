@@ -107,7 +107,8 @@ import { formatSize } from "../tools/file-tools.ts";
 import { bunScriptCommand } from "../runtime.ts";
 import { resolveBashExecutable, ShellManager } from "../tools/shell.ts";
 import { SandboxService, type SandboxServiceDeps } from "../sandbox/service.ts";
-import { classifySandboxUrl, sandboxPathRefusal } from "../sandbox/limits.ts";
+import { classifySandboxUrl, sandboxPathRefusal, systemResolver, vetHost, type HostResolver } from "../sandbox/limits.ts";
+import { pinForRead } from "../sandbox/safe-read.ts";
 import { sandboxModelRefusal } from "../sandbox/models.ts";
 import { attachVendorSandboxes, type VendorSandboxes } from "../sandbox/vendor-host.ts";
 import { AgentTokens } from "../auth/agent-tokens.ts";
@@ -172,6 +173,17 @@ export class ModelPolicyError extends Error {
   }
 }
 
+/**
+ * A `steerOnly` send found nothing to steer: no turn running on its key
+ * ("idle"), or it named a subagent instance ("subagent"). Nothing was written.
+ */
+export class SteerRefusedError extends Error {
+  constructor(readonly reason: "idle" | "subagent") {
+    super(reason === "idle" ? "No turn is running to steer." : "A steer can't be routed to a subagent.");
+    this.name = "SteerRefusedError";
+  }
+}
+
 export type UiCommandEvent = Extract<DaemonEvent, { type: "browser.command" | "tab.command" }>;
 
 /**
@@ -192,6 +204,13 @@ export interface ChatSendOptions extends ChatSendPayload {
   author?: Author;
   /** Send without follow-up: never starts or steers a turn (see no-follow-up.ts). */
   noFollowUp?: boolean;
+  /**
+   * Only join a turn that is running on the key now (a friend's message into an
+   * unsandboxed session): refused with SteerRefusedError when none is, or when
+   * the text routes it to a subagent. Never starts a turn later either: still
+   * unread when the turn ends, it's read as a note (see readUnread).
+   */
+  steerOnly?: boolean;
 }
 
 export interface ChatSendResult {
@@ -276,6 +295,8 @@ export class SessionEngine {
   readonly shells: ShellManager;
   /** Sandboxed sessions (sandbox/): their workers, network grants and kept write grants. */
   readonly sandbox: SandboxService;
+  /** How a sandboxed session's web fetches and pages resolve host names before vetting them (tests replace it). */
+  sandboxResolver: HostResolver = systemResolver;
   /** Vendor agents' sandboxes (Claude Code's srt hosts). */
   readonly vendorSandboxes: VendorSandboxes;
   /** Per-session tokens agents' shells call `/api/*` with (auth/agent-tokens.ts). */
@@ -700,6 +721,10 @@ export class SessionEngine {
     const verdict = classifySandboxUrl(url, { allowBlank: opts.allowBlank });
     if (!verdict.ok) return verdict.reason;
     if (verdict.blank) return null;
+    // A name that resolves to this machine or a private network is refused before anyone is asked.
+    // (Web fetches also connect to the vetted address itself: runWebFetch's `pin`.)
+    const vetted = await vetHost(verdict.host, this.sandboxResolver);
+    if (!vetted.ok) return `Not opened: ${vetted.reason}`;
     const answer = await this.sandbox.checkNetwork(sessionId, verdict.host, verdict.port);
     return answer.allow ? null : `Not opened: ${answer.reason}.`;
   }
@@ -1310,7 +1335,11 @@ export class SessionEngine {
         url: opts.url,
         focus: opts.focus,
         ...(sandboxed
-          ? { checkUrl: (next: string) => this.sandboxUrlRefusal(opts.sessionId, next, { allowBlank: false, force: true }) }
+          ? {
+              checkUrl: (next: string) => this.sandboxUrlRefusal(opts.sessionId, next, { allowBlank: false, force: true }),
+              // Each hop connects to the address it was vetted at (no DNS rebinding in between).
+              pin: (host: string) => vetHost(host, this.sandboxResolver),
+            }
           : {}),
       });
       await this.reportCliToolEvent({
@@ -1996,7 +2025,9 @@ export class SessionEngine {
     /** `parent`: a parent agent wrote it (`tc delegate --to`). */
     internal: { sender?: "parent" } = {},
   ): Promise<{ result: ChatSendResult; done: Promise<void> }> {
+    const given = opts.subagentId;
     opts = await this.routeToInstance(opts);
+    if (opts.steerOnly && opts.subagentId !== given) throw new SteerRefusedError("subagent");
     const { sessionId, subagentId } = opts;
     const meta = await this.store.loadMeta(sessionId);
     if (!meta) throw new Error(`Session ${sessionId} not found`);
@@ -2007,6 +2038,8 @@ export class SessionEngine {
     const author = opts.author ?? ownerAuthor();
     await this.enforceModelPolicy(opts, author);
     const payload = sendPayload(opts);
+
+    if (opts.steerOnly) return this.submitSteerOnly(opts, author, payload);
 
     if (opts.schedule) {
       if (opts.noFollowUp) throw new Error("A message sent without follow-up can't be scheduled.");
@@ -2054,6 +2087,30 @@ export class SessionEngine {
     await this.tryNativeSteer(sessionId, subagentId);
     // The turn may have ended while it was being recorded.
     this.drain(sessionId, subagentId);
+    return { result: { accepted: true, messageId: entry.id }, done: Promise.resolve() };
+  }
+
+  /**
+   * A `steerOnly` send: written unread (marked steerOnly) only while a turn runs
+   * on its exact key, else refused. It doesn't lift a stop (no turn runs under
+   * one anyway). If the turn ends between the check and the write, the mark
+   * still keeps it from starting a turn: it waits as a note.
+   */
+  private async submitSteerOnly(
+    opts: ChatSendOptions,
+    author: Author,
+    payload: ChatSendPayload,
+  ): Promise<{ result: ChatSendResult; done: Promise<void> }> {
+    const { sessionId, subagentId } = opts;
+    if (opts.schedule) throw new SteerRefusedError("idle");
+    const key = scheduleKey(sessionId, subagentId);
+    // A drain only checking for waiting work isn't a running turn: let it decide first.
+    for (let probe = this.drainProbes.get(key); probe; probe = this.drainProbes.get(key)) await probe;
+    if (!this.isBusy(key)) throw new SteerRefusedError("idle");
+    const { entry } = await this.prepareUserMessage(sessionId, subagentId, payload, author, "unread", {
+      ...(opts.noFollowUp ? { noFollowUp: true } : { steerOnly: true }),
+    });
+    if (!opts.noFollowUp) await this.tryNativeSteer(sessionId, subagentId);
     return { result: { accepted: true, messageId: entry.id }, done: Promise.resolve() };
   }
 
@@ -2156,6 +2213,8 @@ export class SessionEngine {
     const key = scheduleKey(sessionId, subagentId);
     const msg = await this.requireUnread(sessionId, subagentId, messageId);
     if (msg.noFollowUp) throw new Error(NO_FOLLOW_UP_SEND_NOW);
+    // Interrupting (or draining) for it could start a turn it may not start.
+    if (msg.steerOnly) throw new Error("A friend's steer into an unsandboxed session can't be sent now: the running turn reads it at its next step.");
     this.stoppedKeys.delete(key);
     const active = this.activeModels.get(key);
     const ctrl = this.activeTurns.get(key);
@@ -2224,19 +2283,24 @@ export class SessionEngine {
       scope?: UnreadScope;
       needsFollowUp?: boolean;
       nativeDelivered?: boolean;
+      /** Read into a running turn (its loop, a native steer): steer-only messages steer it. Else they're notes. */
+      inTurn?: boolean;
     } = {},
   ): Promise<AgentLoopOptions | null> {
     const { deliver, scope = "all" } = opts;
     const key = scheduleKey(sessionId, subagentId);
     return this.withMessageLock(key, async () => {
       const entries = await this.store.readLog(sessionId, subagentId);
-      const unread = unreadMessages(entries, scope);
-      if (unread.length === 0 || (opts.needsFollowUp && unread.every((m) => m.noFollowUp))) {
+      const unread = unreadMessages(entries, scope, { inTurn: opts.inTurn === true });
+      // A steer-only message outside a turn is a note: it never starts one.
+      const asNote = (m: (typeof unread)[number]) => m.noFollowUp || (m.steerOnly && !opts.inTurn);
+      if (unread.length === 0 || (opts.needsFollowUp && unread.every(asNote))) {
         if (scope !== "noFollowUp") this.pendingReadNotes.delete(key);
         return null;
       }
       let runOpts: AgentLoopOptions | null = null;
       for (const msg of unread) {
+        const note = asNote(msg);
         const pending = msg.entry.pending ?? {};
         const composed = await this.composeForAgent(
           sessionId,
@@ -2249,20 +2313,20 @@ export class SessionEngine {
             editedFiles: pending.editedFiles,
             cwd: pending.cwd,
             author: msg.entry.author ?? ownerAuthor(),
-            asNote: msg.noFollowUp,
+            asNote: note,
           },
           { startsTurn: false },
         );
         // Send-now notes belong with a plain message, not with a note.
-        const lines = msg.noFollowUp ? [] : [...(this.pendingReadNotes.get(key) ?? [])];
+        const lines = note ? [] : [...(this.pendingReadNotes.get(key) ?? [])];
         const since = sinceThenNote(activitySince(entries, msg.index));
         if (since) lines.push(since);
-        const body = msg.noFollowUp ? frameNoFollowUp(composed.agentText) : composed.agentText;
+        const body = note ? frameNoFollowUp(composed.agentText) : composed.agentText;
         const agentText = [lines.length > 0 ? formatNote(lines.join("\n")) : "", ...composed.notes, body]
           .filter(Boolean)
           .join("\n\n");
         if (deliver && !(await deliver(agentText))) break;
-        if (!msg.noFollowUp) this.pendingReadNotes.delete(key);
+        if (!note) this.pendingReadNotes.delete(key);
         const read = await this.store.appendLog(
           sessionId,
           {
@@ -2282,7 +2346,7 @@ export class SessionEngine {
           messageId: msg.entry.id,
           message: toUserMessage({ ...msg, delivery: "read", readAt: read.timestamp }),
         });
-        if (!msg.noFollowUp) runOpts = composed.runOpts;
+        if (!note) runOpts = composed.runOpts;
       }
       return runOpts;
     });
@@ -2302,6 +2366,7 @@ export class SessionEngine {
     await this.readUnread(sessionId, subagentId, {
       // Messages sent without follow-up never steer.
       scope: "followUp",
+      inTurn: true,
       deliver: async (text) => {
         if (!this.activeTurns.has(key)) return (delivered = false);
         delivered = await this.registry
@@ -2707,7 +2772,7 @@ export class SessionEngine {
     opts: ChatSendPayload,
     author: Author,
     mode: "start" | "unread",
-    flags: { noFollowUp?: boolean; sender?: "parent" } = {},
+    flags: { noFollowUp?: boolean; sender?: "parent"; steerOnly?: boolean } = {},
   ): Promise<{ entry: SessionLogEntry; runOpts: AgentLoopOptions | null }> {
     const meta = await this.store.loadMeta(sessionId);
     if (!meta) throw new Error(`Session ${sessionId} not found`);
@@ -2745,6 +2810,7 @@ export class SessionEngine {
           author,
           // Sent without follow-up it never steers, busy or not.
           ...(flags.noFollowUp ? { noFollowUp: true } : { steered: true }),
+          ...(flags.steerOnly ? { steerOnly: true } : {}),
           delivery: "unread",
           pending: Object.keys(pending).length > 0 ? pending : undefined,
           devices,
@@ -3291,6 +3357,11 @@ export class SessionEngine {
     return true;
   }
 
+  /** Whether the session's main agent has a turn running (or starting): what a steer-only send joins. */
+  isMainTurnRunning(sessionId: string): boolean {
+    return this.isBusy(sessionId);
+  }
+
   /** Whether any turn of the session (its main agent's or a subagent's) is running. */
   isTurnRunning(sessionId: string): boolean {
     if (this.activeTurns.has(sessionId)) return true;
@@ -3528,9 +3599,10 @@ export class SessionEngine {
         }
 
         // Unread messages join the turn here, before the log is read for this
-        // step. Ones sent without follow-up only at its start, never mid-turn.
+        // step. Ones sent without follow-up only at its start, never mid-turn;
+        // steer-only ones steer only mid-turn (at its start they are notes).
         const unreadRunOpts = !this.stoppedKeys.has(turnKey)
-          ? await this.readUnread(sessionId, opts.subagentId, { scope: iter === 0 ? "all" : "followUp" })
+          ? await this.readUnread(sessionId, opts.subagentId, { scope: iter === 0 ? "all" : "followUp", inTurn: iter > 0 })
           : null;
         if (effectiveRole !== "licensing" && unreadRunOpts?.licensingPrompt) {
           pendingLicensingPrompt = unreadRunOpts.licensingPrompt;
@@ -4037,19 +4109,26 @@ export class SessionEngine {
             const offset = typeof call.arguments.offset === "number" ? call.arguments.offset : undefined;
             const limit = typeof call.arguments.limit === "number" ? call.arguments.limit : undefined;
             try {
-              // A sandboxed session's daemon-side reads stay in its folders.
+              // A sandboxed session's daemon-side reads stay in its folders: read
+              // from a handle checked after it was opened, never by path again.
+              let preread: { bytes: Buffer; mediaPath?: string } | undefined;
               if (freshMeta.sandbox?.enabled) {
-                const refused = sandboxPathRefusal(
-                  resolveFilePath(targetPath, resolveCwd(freshMeta.cwd)),
-                  this.sandbox.sessionRoots(freshMeta),
-                );
+                const abs = resolveFilePath(targetPath, resolveCwd(freshMeta.cwd));
+                const roots = this.sandbox.sessionRoots(freshMeta);
+                const refused = sandboxPathRefusal(abs, roots);
                 if (refused) throw new Error(refused);
+                try {
+                  preread = pinForRead(abs, roots, join(getSessionTmpDir(this.store.paths, sessionId), "pinned"));
+                } catch (err) {
+                  throw new Error(`${targetPath} couldn't be read from this sandboxed session's folders (${err instanceof Error ? err.message : String(err)}).`);
+                }
               }
               const res = await executeReadFile({
                 path: targetPath,
                 cwd: freshMeta.cwd,
                 offset,
                 limit,
+                ...(preread ? { preread } : {}),
               });
               await this.store.appendLog(
                 sessionId,

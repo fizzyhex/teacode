@@ -54,7 +54,7 @@ async function sharedSession(): Promise<string> {
 }
 
 describe("migration", () => {
-  test("view, chat and drive grants become friend; the rest stay", async () => {
+  test("chat and drive grants become friend, view becomes none (L1); the rest stay", async () => {
     const dir = await mkdtemp(join(tmpdir(), "teacode-access-mig-"));
     try {
       const path = join(dir, "discord.db");
@@ -69,8 +69,11 @@ describe("migration", () => {
       raw.close();
 
       const migrated = new DiscordStore(path);
-      expect(migrated.listAccess("G1").map((a) => a.level)).toEqual(["friend", "friend", "friend", "friend"]);
-      expect(migrated.accessLevel("G1", "u0")).toBe("friend");
+      expect(Object.fromEntries(migrated.listAccess("G1").map((a) => [a.subjectId, a.level]))).toEqual({ u0: "none", u1: "friend", u2: "friend", r1: "friend" });
+      // A view-only user stays without access, even with a role their row used to override.
+      expect(migrated.accessLevel("G1", "u0")).toBe("none");
+      expect(migrated.accessLevel("G1", "u0", ["r1"])).toBe("none");
+      expect(migrated.accessLevel("G1", "u1")).toBe("friend");
       migrated.close();
     } finally {
       await rm(dir, { recursive: true, force: true });
@@ -197,13 +200,64 @@ describe("a friend and a session outside the sandbox", () => {
     await h.sandbox.setSandboxed(shared, false);
   });
 
-  test("while a turn runs there, the message steers it", async () => {
-    h.sandbox.running.add(shared);
-    const m = h.message({ author: GUEST, content: `<@100> one more thing` });
+  test("while a turn runs there, the message steers it (steer-only)", async () => {
+    h.adapter.gated = true;
+    const before = h.adapter.calls.length;
+    h.fake.dispatch("MESSAGE_CREATE", h.message({ id: "70001", content: "<@100> long job" }));
+    await until(() => h.adapter.calls.length > before, "the owner's turn");
+    const m = h.message({ id: "70002", author: GUEST, content: `<@100> one more thing` });
     h.fake.dispatch("MESSAGE_CREATE", m);
     await until(async () => (await h.engine.getSession(shared))!.messages.some((x) => x.text === "one more thing"), "the message");
+    const entry = (await h.engine.store.readLog(shared)).find((e) => e.type === "user" && e.text === "one more thing");
+    expect(entry).toMatchObject({ steerOnly: true, delivery: "unread" });
     expect(h.sandbox.forks).toHaveLength(0);
     expect(store().personal("C1", GUEST.id)).toBeNull();
+    h.adapter.release();
+    await until(() => !h.engine.isTurnRunning(shared), "the turn to end");
+  });
+
+  test("a friend's steer left unread never starts a turn; the next turn reads it as a note (H2)", async () => {
+    // As if the turn ended right after the steer was written.
+    await h.engine.store.appendLog(shared, {
+      type: "user",
+      text: "do something unsandboxed",
+      mentions: [],
+      sender: "user",
+      author: { kind: "guest", id: `discord:${GUEST.id}`, name: "Guest", via: "discord", discordId: GUEST.id } as never,
+      steered: true,
+      steerOnly: true,
+      delivery: "unread",
+    } as never);
+    const calls = h.adapter.calls.length;
+    await h.engine.resumeSchedule(shared);
+    await Bun.sleep(150);
+    expect(h.adapter.calls.length).toBe(calls);
+    expect(h.engine.isTurnRunning(shared)).toBe(false);
+
+    // The owner's next turn takes it as a note (framed as no follow-up), not as the prompt.
+    await h.engine.sendMessage({ sessionId: shared, text: "owner here", mentions: [] });
+    const read = (await h.engine.store.readLog(shared)).find(
+      (e) => e.type === "message_state" && e.change === "read" && String((e as { agentText?: string }).agentText).includes("do something unsandboxed"),
+    ) as { agentText: string } | undefined;
+    expect(read).toBeDefined();
+    const { frameNoFollowUp } = await import("../engine/no-follow-up.ts");
+    expect(read!.agentText).toContain(frameNoFollowUp("").trim());
+  });
+
+  test("steerOnly sends: refused when the main agent is idle or the text routes to a subagent; nothing is written", async () => {
+    const { SteerRefusedError } = await import("../engine/session-engine.ts");
+    const count = async () => (await h.engine.store.readLog(shared)).filter((e) => e.type === "user").length;
+    const n = await count();
+    const idle = await h.engine.submitChat({ sessionId: shared, text: "hi", mentions: [], steerOnly: true }).catch((e: unknown) => e);
+    expect(idle).toBeInstanceOf(SteerRefusedError);
+    expect((idle as InstanceType<typeof SteerRefusedError>).reason).toBe("idle");
+    await h.engine.store.saveSubagentMeta({ id: "abc", sessionId: shared, title: "sub", model: "x", prompt: "p", status: "done" } as never);
+    const routed = await h.engine
+      .submitChat({ sessionId: shared, text: '@agent:"sub-abc" do it', mentions: [], steerOnly: true })
+      .catch((e: unknown) => e);
+    expect((routed as InstanceType<typeof SteerRefusedError>).reason).toBe("subagent");
+    expect(await count()).toBe(n);
+    expect(h.engine.isMainTurnRunning(shared)).toBe(false);
   });
 
   test("when idle, it goes to a sandboxed fork that becomes their personal session, with a note", async () => {

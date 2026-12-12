@@ -96,7 +96,12 @@ export class AutomationPanel {
           return void (await this.update(host, i, this.detail(host, a)));
         case "pause":
         case "resume": {
-          this.automations.setPaused(a.id, action === "pause");
+          try {
+            this.automations.setPaused(a.id, action === "pause");
+          } catch (err) {
+            // An automation that isn't the owner's never resumes (it would run outside the sandbox).
+            return void (await this.update(host, i, [textDisplay(`-# ${escapeText(err instanceof Error ? err.message : String(err))}`), this.backRow(host)]));
+          }
           return void (await this.update(host, i, this.detail(host, this.infoOf(a.id) ?? a)));
         }
         case "rm":

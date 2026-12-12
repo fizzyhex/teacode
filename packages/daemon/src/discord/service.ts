@@ -18,7 +18,7 @@ import {
 } from "discord-api-types/v10";
 import type { DaemonEvent, DiscordConfigureResult, DiscordStatus, MediaAttachmentInput, ModelInfo } from "@teacode/protocol";
 import type { APIAttachment } from "discord-api-types/v10";
-import { ModelPolicyError, type ChatSendOptions, type SessionEngine } from "../engine/session-engine.ts";
+import { ModelPolicyError, SteerRefusedError, type ChatSendOptions, type SessionEngine } from "../engine/session-engine.ts";
 import { readSettings, writeSettings, type DiscordSettings } from "../storage/settings.ts";
 import { DiscordAccess, type Speaker } from "./access.ts";
 import type { NetworkGrantInfo, SandboxControl } from "../sandbox/types.ts";
@@ -637,20 +637,16 @@ export class DiscordService {
   }
 
   /** Into the session as the speaker; the trigger gets the reaction and typing, and its answer. */
-  private async submit(r: Running, given: SubmitOptions): Promise<void> {
+  private async submit(r: Running, given: SubmitOptions, redirected = false): Promise<void> {
     const engine = this.engine;
     if (!engine || !this.deps) return;
-    let opts = given;
+    const opts = given;
+    // A friend's message into an unsandboxed session may only steer the turn running there:
+    // the engine refuses it otherwise (atomically), and it goes to their sandboxed copy.
+    let steerOnly = false;
     if (given.speaker.level === "friend") {
-      let sessionId: string | null;
-      try {
-        sessionId = await this.friendSession(r, given);
-      } catch (err) {
-        if (!(err instanceof SandboxRefused)) throw err;
-        return void (await this.quietNote(r, given.trigger, err.message));
-      }
-      if (!sessionId) return;
-      opts = { ...given, sessionId };
+      if (!this.sandbox()) return void (await this.quietNote(r, given.trigger, `nothing was sent: ${NO_SANDBOX}`));
+      steerOnly = !(await this.isSandboxed(given.sessionId));
     }
     const { sessionId, speaker, text, trigger } = opts;
     const attachments = opts.attachments ?? [];
@@ -691,9 +687,15 @@ export class DiscordService {
         ...(params as unknown as ChatSendOptions),
         author: speaker.author,
         ...(noFollowUp ? { noFollowUp: true } : {}),
+        ...(steerOnly ? { steerOnly: true } : {}),
       });
       done.catch(() => {});
     } catch (err) {
+      if (err instanceof SteerRefusedError) {
+        if (!noFollowUp) r.presence.drop(sessionId, trigger, false);
+        if (redirected) return void (await this.quietNote(r, trigger, "nothing was sent: your sandboxed copy isn't sandboxed."));
+        return void (await this.friendRedirect(r, opts, err));
+      }
       if (!noFollowUp) r.presence.drop(sessionId, trigger, true);
       if (!(err instanceof ModelPolicyError)) throw err;
       // A model the owner doesn't allow: a quiet note under the message, not a failure.
@@ -785,19 +787,30 @@ export class DiscordService {
   }
 
   /**
-   * The session a friend's message goes to. A sandboxed one is theirs to talk in. An
-   * unsandboxed one takes the message only while a turn is running there (it steers it);
-   * otherwise they get a sandboxed fork of their own, which becomes their sticky personal
-   * session in this channel (an earlier sandboxed one is reused), with a note.
-   * Null: refused, the note posted.
+   * A friend's message an unsandboxed session refused (nothing running to steer): it goes to
+   * their sandboxed fork of it, which becomes their sticky personal session in this channel
+   * (an earlier sandboxed one is reused), with a note. Aimed at a subagent: refused, with a note.
    */
-  private async friendSession(r: Running, opts: SubmitOptions): Promise<string | null> {
-    const sb = this.sandbox();
+  private async friendRedirect(r: Running, opts: SubmitOptions, refused: SteerRefusedError): Promise<void> {
     const { sessionId, trigger, speaker } = opts;
-    if (!sb) throw new SandboxRefused(`nothing was sent: ${NO_SANDBOX}`);
-    if (await this.isSandboxed(sessionId)) return sessionId;
-    if (sb.isTurnRunning(sessionId)) return sessionId;
+    if (refused.reason === "subagent") {
+      return void (await this.quietNote(r, trigger, "this session runs outside the sandbox, so your messages can't go to its subagents."));
+    }
+    let target: string;
+    try {
+      target = await this.friendFork(r, opts);
+    } catch (err) {
+      if (!(err instanceof SandboxRefused)) throw err;
+      return void (await this.quietNote(r, trigger, err.message));
+    }
+    if (target === sessionId) return;
+    // The trigger now belongs to the copy (submit records it again there).
+    await this.submit(r, { ...opts, sessionId: target, speaker }, true);
+  }
 
+  /** The friend's sandboxed copy of an unsandboxed session: their earlier one, else a new fork. */
+  private async friendFork(r: Running, opts: SubmitOptions): Promise<string> {
+    const { sessionId, trigger, speaker } = opts;
     const channelId = trigger.channelId;
     const own = r.store.personal(channelId, speaker.author.discordId ?? trigger.userId);
     if (own && own.sessionId !== sessionId && (await this.isSandboxed(own.sessionId))) {
@@ -913,7 +926,8 @@ export class DiscordService {
       log: (msg) => this.log(msg),
       ttlMs: () => self.threadChoiceTtlMs,
       isSandboxed: (id) => this.isSandboxed(id),
-      isTurnRunning: (id) => this.sandbox()?.isTurnRunning(id) ?? false,
+      // The main agent's turn only: a busy subagent is nothing a friend's message can steer.
+      isTurnRunning: (id) => this.engine?.isMainTurnRunning(id) ?? false,
       sessionFor: (scope, speaker, sandboxed) => this.sessionFor(running(), scope, speaker, sandboxed),
       forkSandboxed: (id, title) => this.forkSandboxed(id, title),
       setSandboxed: (id, on, speaker) => this.setSandboxed(id, on, speaker),

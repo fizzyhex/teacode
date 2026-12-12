@@ -13,7 +13,16 @@ export interface SessionSandbox {
 
 /** Whether sandboxed sessions can run on this device right now. */
 export type SandboxAvailability =
-  | { ok: true }
+  | {
+      ok: true;
+      /**
+       * Windows: whether srt's profile read grant is recorded ("granted": any
+       * grant, current or not, or a state that couldn't be read). With one,
+       * sandboxed commands can read parts of the user's profile, so teacode's
+       * own folders there get explicit read denies. Absent elsewhere.
+       */
+      profileGrant?: "none" | "granted";
+    }
   | {
       ok: false;
       /** Short, user-facing: why not, and what to do (e.g. the install command). */
@@ -48,7 +57,11 @@ export interface SandboxControl {
   setSandboxed(sessionId: string, on: boolean): Promise<void>;
   /** Fork a session into a sandboxed copy (the friend redirect). Returns the new session id. */
   forkSandboxed(sessionId: string, opts?: { title?: string }): Promise<string>;
-  /** Whether the session has a turn running right now. */
+  /**
+   * Whether any turn of the session (main agent or subagent) is running: what network asks and
+   * "just this turn" grants live for. Not a steer check: a friend may steer only the main agent's
+   * turn, which the engine checks itself (submitChat steerOnly, isMainTurnRunning).
+   */
   isTurnRunning(sessionId: string): boolean;
   /** Register who answers a session's network asks (the Discord adapter). Returns an unregister function. */
   setNetworkAsker(asker: NetworkAsker | null): void;

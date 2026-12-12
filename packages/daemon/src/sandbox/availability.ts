@@ -66,8 +66,11 @@ export async function probeInstall(): Promise<SandboxAvailability> {
       const srtWin = await stageSrtWin();
       if (!srtWin) return { ok: false, code: "unsupported-os", reason: `the sandbox has no build for Windows on ${process.arch}` };
       const srt = await import("@anthropic-ai/sandbox-runtime");
-      const check = await srt.checkWindowsDependenciesAsync({ srtWin: srt.resolveSrtWin({ path: srtWin }) });
-      return availabilityFromCheck(check);
+      const spawn = srt.resolveSrtWin({ path: srtWin });
+      const check = await srt.checkWindowsDependenciesAsync({ srtWin: spawn });
+      const available = availabilityFromCheck(check);
+      if (!available.ok) return available;
+      return { ok: true, profileGrant: await windowsProfileGrant(() => srt.getWindowsProfileReadStatusAsync({ srtWin: spawn })) };
     }
     if (process.platform !== "darwin" && process.platform !== "linux") {
       return { ok: false, code: "unsupported-os", reason: `the sandbox doesn't run on ${process.platform}` };
@@ -85,6 +88,20 @@ export async function probeInstall(): Promise<SandboxAvailability> {
     };
   } catch (err) {
     return { ok: false, code: "error", reason: `the sandbox check failed: ${err instanceof Error ? err.message : String(err)}` };
+  }
+}
+
+/**
+ * Whether srt's profile read grant is there (`srt-win profile status`). Only
+ * "none" counts as absent: a current, outdated or half-made grant, or a
+ * status that can't be read (a grant or forget running), is "granted", so the
+ * in-profile denies go in whenever the profile might be readable.
+ */
+export async function windowsProfileGrant(status: () => Promise<{ state: string }>): Promise<"none" | "granted"> {
+  try {
+    return (await status()).state === "none" ? "none" : "granted";
+  } catch {
+    return "granted";
   }
 }
 

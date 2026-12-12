@@ -16,6 +16,8 @@ export interface ResolvedUserMessage {
   retracted: boolean;
   /** Sent without follow-up: never starts or steers a turn. */
   noFollowUp: boolean;
+  /** May only join a running turn: never starts one (outside a turn it's read as a note). */
+  steerOnly: boolean;
 }
 
 /** Every user message in `entries`, keyed by id, in send order. */
@@ -31,6 +33,7 @@ export function resolveUserMessages(entries: SessionLogEntry[]): Map<string, Res
         delivery: e.delivery,
         retracted: false,
         noFollowUp: e.noFollowUp === true,
+        steerOnly: e.steerOnly === true,
       });
       return;
     }
@@ -52,17 +55,19 @@ export function resolveUserMessages(entries: SessionLogEntry[]): Map<string, Res
 
 /**
  * Which unread messages: all, only plain ones (steers, which may start or join
- * a turn), or only ones sent without follow-up (which never do).
+ * a turn), or only ones sent without follow-up (which never do). Outside a
+ * turn (`inTurn` false) a steer-only message counts as one sent without
+ * follow-up: it never starts a turn, and a turn's end hands it over as a note.
  */
 export type UnreadScope = "all" | "followUp" | "noFollowUp";
 
 /** Messages waiting for the agent, oldest first. */
-export function unreadMessages(entries: SessionLogEntry[], scope: UnreadScope = "all"): ResolvedUserMessage[] {
+export function unreadMessages(entries: SessionLogEntry[], scope: UnreadScope = "all", opts: { inTurn?: boolean } = {}): ResolvedUserMessage[] {
   return [...resolveUserMessages(entries).values()].filter(
     (m) =>
       m.delivery === "unread" &&
       !m.retracted &&
-      (scope === "all" || (scope === "noFollowUp") === m.noFollowUp),
+      (scope === "all" || (scope === "noFollowUp") === (m.noFollowUp || (m.steerOnly && !opts.inTurn))),
   );
 }
 

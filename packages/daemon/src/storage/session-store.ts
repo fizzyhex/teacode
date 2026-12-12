@@ -80,6 +80,8 @@ export type SessionLogEntry =
       pending?: UnreadPayload;
       /** Sent without follow-up: never starts or steers a turn (see no-follow-up.ts). */
       noFollowUp?: boolean;
+      /** A steer that may only join a running turn (a friend's, into an unsandboxed session): outside one it's read as a note. */
+      steerOnly?: boolean;
       /** Devices the text names (`@device:"<id>"`), once each, in order. */
       devices?: string[];
     }

@@ -24,10 +24,14 @@
  * prompt-injected follow-up), not against someone who owns the machine. The
  * proxy's checks are what bind a run to its creator's permissions.
  *
- * A guest's automation hears only what they could read (visibility.ts): its
- * channels are checked against theirs when it's made, and each event against
- * them as they stand when it happens; an event they can't see runs nothing
- * and leaves no trace in its logs.
+ * Automations run as plain processes on this machine, outside any sandbox. So
+ * only the owner may make, update or resume one, from an unsandboxed session,
+ * and only the owner may press its card (OWNER_ONLY below). Each run checks its
+ * creator is still an owner; one that isn't (or one a friend made before this
+ * rule) is paused for good, and can't be resumed.
+ *
+ * (visibility.ts still bounds what an automation hears to what its creator
+ * could read.)
  *
  * Limits: 60 s a run, 2 runs at once per automation and 8 in all, the last 20
  * runs' output kept, paused after 5 failures in a row, paused when it fires
@@ -77,7 +81,7 @@ import {
   type EventName,
   type Trigger,
 } from "./triggers.ts";
-import { canIn, creatorMaySee, eventNeeds } from "./visibility.ts";
+import { canIn, eventNeeds } from "./visibility.ts";
 
 export const MAX_RUNS_PER_AUTOMATION = 2;
 export const MAX_RUNS = 8;
@@ -102,6 +106,12 @@ const APPROVE_OPTIONS: PermissionOption[] = [
   { optionId: "allow", name: "Allow", kind: "allow_once" },
   { optionId: "deny", name: "Deny", kind: "reject_once" },
 ];
+
+/** Why an automation can't be made, changed or resumed here. */
+export const OWNER_ONLY =
+  "Automations run outside the sandbox, so only the owner can add, change or resume them, from an unsandboxed session.";
+/** The pause reason of an automation whose creator isn't (or is no longer) an owner. */
+export const NOT_OWNERS = "Automations run outside the sandbox, so only the owner's may run; this one's creator isn't the owner. Remove it.";
 
 const sha256 = (data: NodeJS.ArrayBufferView | string): string => createHash("sha256").update(data).digest("hex");
 
@@ -258,8 +268,30 @@ export class DiscordAutomations {
     if (!this.storeRef) {
       mkdirSync(this.dir, { recursive: true });
       this.storeRef = new AutomationStore(join(this.dir, "automations.db"), this.now);
+      // Made by a friend before automations became owner-only: never run again.
+      for (const a of this.storeRef.list()) {
+        if (a.state === "active" && a.creator.authorId !== "owner") this.storeRef.setState(a.id, "paused", NOT_OWNERS);
+      }
     }
     return this.storeRef;
+  }
+
+  /** Its creator was the owner when it was approved, and (with the bot up) still is. */
+  private creatorIsOwner(a: Pick<Automation, "creator">): boolean {
+    if (a.creator.authorId !== "owner") return false;
+    return this.host ? this.host.access.isOwner(a.creator.discordId) : true;
+  }
+
+  /**
+   * Why this turn may not make or change automations: only the owner may,
+   * in an unsandboxed session (a missing session counts as sandboxed).
+   */
+  private async mayCreate(cap: Cap, ctx: DiscordProxyContext): Promise<void> {
+    if (!cap.prompter.isOwner || cap.prompter.authorId !== "owner" || !ctx.access.isOwner(cap.prompter.discordId)) {
+      throw new ApiError(403, OWNER_ONLY);
+    }
+    const meta = await this.opts.engine.store.loadMeta(cap.sessionId).catch(() => null);
+    if (!meta || meta.sandbox?.enabled) throw new ApiError(403, OWNER_ONLY);
   }
 
   private folder(id: string): string {
@@ -387,17 +419,12 @@ export class DiscordAutomations {
         data: d,
       };
       const cause = `${event}${facts.userId ? ` by ${facts.userId}` : ""}`;
-      if (host.access.isOwner(a.creator.discordId)) {
-        this.launch(a, cause, payload);
+      // Only the owner's run (run() pauses one that isn't, with the reason).
+      if (!this.creatorIsOwner(a)) {
+        void this.pause(a, NOT_OWNERS, true);
         continue;
       }
-      // A guest's automation hears only what they can see now.
-      const resolver = this.opts.proxy.permissionResolver(host);
-      this.track(
-        creatorMaySee(resolver, a.creator.discordId, a.scope.guildId, event, facts.channelId).then((ok) => {
-          if (ok) this.launch(a, cause, payload);
-        }),
-      );
+      this.launch(a, cause, payload);
     }
   }
 
@@ -576,6 +603,8 @@ export class DiscordAutomations {
       await this.pause(a, reason, true);
     };
 
+    // It runs unsandboxed as this machine's user: only the owner's.
+    if (!this.creatorIsOwner(a)) return refuse(NOT_OWNERS);
     // The approved script, byte for byte (see the note at the top: drift, not a sandbox).
     const path = this.scriptPath(a);
     const bytes = await Bun.file(path).bytes().catch(() => null);
@@ -711,6 +740,7 @@ export class DiscordAutomations {
       }
       return this.store.get(id)!;
     }
+    if (!this.creatorIsOwner(a)) throw new Error(NOT_OWNERS);
     // Resuming retries an intent Discord refused (it may be switched on now).
     const needs = triggerIntents(a.trigger) & this.store.rejectedIntents;
     if (needs) this.store.rejectedIntents = this.store.rejectedIntents & ~needs;
@@ -748,6 +778,10 @@ export class DiscordAutomations {
         case "pause":
         case "resume": {
           const a = this.mayManage(cap, body.id);
+          if (sub === "resume") {
+            await this.mayCreate(cap, ctx);
+            if (!this.creatorIsOwner(a)) throw new ApiError(403, NOT_OWNERS);
+          }
           const after = this.setPaused(a.id, sub === "pause");
           return reply(200, { ok: true, text: `${after.name} (${after.id}) is ${after.state === "active" ? "running" : "paused"}.` });
         }
@@ -893,7 +927,8 @@ export class DiscordAutomations {
             title: ask.title,
             kind: "discord:automation",
             command: ask.command,
-            respondent: { id: cap.prompter.authorId, name: cap.prompter.name },
+            // The owner's alone to press (status.ts keeps friends off "discord:automation" cards).
+            respondent: { id: "owner", name: cap.prompter.name },
           },
           undefined,
           signal,
@@ -931,6 +966,7 @@ export class DiscordAutomations {
   }
 
   private async agentAdd(cap: Cap, ctx: DiscordProxyContext, body: Json, waitMs: number): Promise<Response> {
+    await this.mayCreate(cap, ctx);
     const script = this.script(body);
     const trigger = this.trigger(body);
     const scopeChannels = (Array.isArray(body.in) ? body.in : []).map((c) => channelId(String(c)));
@@ -992,6 +1028,7 @@ export class DiscordAutomations {
   }
 
   private async agentUpdate(cap: Cap, ctx: DiscordProxyContext, body: Json, waitMs: number): Promise<Response> {
+    await this.mayCreate(cap, ctx);
     const a = this.mayManage(cap, body.id);
     // The new script acts for whoever approves it: a guest must see what it listens to and works in.
     await this.mustSee(ctx, cap, a.scope.guildId, a.trigger, a.scope.channels);

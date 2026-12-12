@@ -13,7 +13,8 @@ import { ModelRegistry } from "../models/registry.ts";
 import type { ModelProviderAdapter, StreamChunk, StreamRequest } from "../models/types.ts";
 import type { AskCallback, SandboxBackend } from "../sandbox/backend.ts";
 import type { WorkerTransport } from "../sandbox/host.ts";
-import { classifySandboxUrl, pathInRoots } from "../sandbox/limits.ts";
+import { classifySandboxUrl, isBlockedAddress, pathInRoots, vetHost, type HostResolver } from "../sandbox/limits.ts";
+import { executeWebFetch } from "../tools/web-tools.ts";
 import { canRunSandboxed } from "../sandbox/models.ts";
 import type { DaemonToWorker, WorkerPolicy, WorkerToDaemon } from "../sandbox/protocol.ts";
 import type { NetworkAsk } from "../sandbox/types.ts";
@@ -87,10 +88,17 @@ const post = (token: string, path: string, body: Record<string, unknown>) =>
     body: JSON.stringify(body),
   });
 
-/** The token a session's agent shell gets, read from inside the shell. */
+/**
+ * The token a session's agent shell acts with. A sandboxed shell holds only a
+ * sentinel for it (srt's proxy swaps the real one in on the way to the daemon,
+ * which these tests skip): checked here, then the session's real token.
+ */
 async function shellToken(sessionId: string): Promise<string> {
   const out = await engine.runBashFromMcp({ sessionId, command: 'echo "tok=$TEACODE_DAEMON_TOKEN"', title: "env" });
-  return /tok=(\S*)/.exec(out.outputForAgent)?.[1] ?? "";
+  const seen = /tok=(\S*)/.exec(out.outputForAgent)?.[1] ?? "";
+  if (!(await engine.sandbox.isSandboxed(sessionId))) return seen;
+  expect(seen).toMatch(/^tcsentinel_[0-9a-f]{40}$/);
+  return engine.agentTokens.issue(sessionId, { sandboxed: true });
 }
 
 beforeAll(async () => {
@@ -275,11 +283,87 @@ describe("the browser in a sandboxed session", () => {
 
   test("the policy web fetches use: default allowlist open, others asked, unsandboxed sessions untouched", async () => {
     asks.length = 0;
+    engine.sandboxResolver = fakeResolver({ "pypi.org": ["151.101.0.223"], "other.example": ["93.184.216.34"] });
     expect(await engine.sandboxUrlRefusal(boxed, "https://pypi.org/simple/", { allowBlank: false })).toBeNull();
     expect(await engine.sandboxUrlRefusal(boxed, "about:blank", { allowBlank: false })).toMatch(/about: pages/);
     expect(await engine.sandboxUrlRefusal(boxed, "https://other.example/", { allowBlank: false })).toMatch(/denied/);
     expect(asks.map((a) => a.host)).toEqual(["other.example"]);
     expect(await engine.sandboxUrlRefusal(plain, "file:///etc/passwd", { allowBlank: false })).toBeNull();
+  });
+});
+
+/** A resolver that knows only `table` (no real DNS in tests). */
+function fakeResolver(table: Record<string, string[]>, seen: string[] = []): HostResolver {
+  return async (host) => {
+    seen.push(host);
+    const addrs = table[host];
+    if (!addrs) throw new Error(`ENOTFOUND ${host}`);
+    return addrs.map((address) => ({ address, family: address.includes(":") ? 6 : 4 }));
+  };
+}
+
+describe("web fetch: no private addresses, pinned connections (M5)", () => {
+  test("loopback, private, link-local, CGNAT, ULA, multicast and their IPv6 forms are blocked; public ones aren't", () => {
+    for (const a of ["127.0.0.1", "10.0.0.5", "172.16.3.4", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "224.0.0.1", "::1", "::", "fe80::1", "fd12::1", "ff02::1", "::ffff:127.0.0.1", "::ffff:7f00:1", "[::ffff:7f00:1]", "::ffff:a9fe:a9fe", "::7f00:1", "64:ff9b::a00:1", "2002:c0a8:101::1"]) {
+      expect([a, isBlockedAddress(a)]).toEqual([a, true]);
+    }
+    for (const a of ["8.8.8.8", "93.184.216.34", "172.32.0.1", "100.128.0.1", "2606:4700:4700::1111", "::ffff:8.8.8.8"]) {
+      expect([a, isBlockedAddress(a)]).toEqual([a, false]);
+    }
+    for (const url of ["http://[::ffff:7f00:1]/", "http://0x7f000001/", "http://2130706433/", "http://169.254.169.254/latest/meta-data", "https://10.1.2.3/", "http://[fd00::1]:8080/"]) {
+      expect([url, classifySandboxUrl(url, { allowBlank: false }).ok]).toEqual([url, false]);
+    }
+  });
+
+  test("a name is refused when ANY of its addresses is private; else the first address is the one to pin", async () => {
+    const resolve = fakeResolver({
+      "mixed.test": ["93.184.216.34", "127.0.0.1"],
+      "mapped.test": ["::ffff:7f00:1"],
+      "meta.test": ["169.254.169.254"],
+      "fine.test": ["93.184.216.34", "2606:2800:220:1::1"],
+    });
+    expect((await vetHost("mixed.test", resolve)).ok).toBe(false);
+    expect((await vetHost("mapped.test", resolve)).ok).toBe(false);
+    expect((await vetHost("meta.test", resolve)).ok).toBe(false);
+    expect((await vetHost("nowhere.test", resolve)).ok).toBe(false);
+    expect(await vetHost("fine.test", resolve)).toEqual({ ok: true, address: "93.184.216.34", family: 4 });
+  });
+
+  test("the engine refuses a name that resolves privately before anyone is asked", async () => {
+    asks.length = 0;
+    engine.sandboxResolver = fakeResolver({ "intranet.example": ["10.0.0.5"] });
+    expect(await engine.sandboxUrlRefusal(boxed, "https://intranet.example/", { allowBlank: false })).toMatch(/private network/);
+    expect(asks).toEqual([]);
+  });
+
+  test("each hop connects to its vetted address with the name as Host; a redirect to a private name is refused", async () => {
+    let port = 0;
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req: Request): Response {
+        const u = new URL(req.url);
+        if (u.pathname === "/hop") return new Response(null, { status: 302, headers: { location: "/end" } });
+        if (u.pathname === "/away") return new Response(null, { status: 302, headers: { location: `http://rebind.test:${port}/end` } });
+        return new Response(`host=${req.headers.get("host")} path=${u.pathname}`);
+      },
+    });
+    port = server.port!;
+    try {
+      const pinned: string[] = [];
+      // "pinned.test" exists in no DNS: reaching the server proves the connection went to the pinned address.
+      const pin = async (host: string) => {
+        pinned.push(host);
+        return host === "pinned.test" ? { ok: true as const, address: "127.0.0.1", family: 4 as const } : vetHost(host, fakeResolver({ "rebind.test": ["127.0.0.1"] }));
+      };
+      const ok = await executeWebFetch({ url: `http://pinned.test:${server.port}/hop`, pin });
+      expect(ok.output).toBe(`host=pinned.test:${server.port} path=/end`);
+      expect(pinned).toEqual(["pinned.test", "pinned.test"]);
+      const away = await executeWebFetch({ url: `http://pinned.test:${server.port}/away`, pin }).catch((e: Error) => e);
+      expect(String(away)).toMatch(/Redirected to http:\/\/rebind\.test.*private network/);
+    } finally {
+      server.stop(true);
+    }
   });
 });
 

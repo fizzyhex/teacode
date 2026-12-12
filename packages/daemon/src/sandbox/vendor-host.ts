@@ -226,7 +226,9 @@ export class VendorSandboxes implements ClaudeSandboxHook, CodexSandboxHook {
       configDir,
       fileDir,
       mcpCommand,
-      agentToken: this.deps.agentToken?.(sessionId),
+      // A sentinel the vendor host's proxy swaps for the session's token on its
+      // way to the daemon: the MCP config holding it is readable in the sandbox.
+      agentToken: this.agentSentinel(worker, sessionId),
       env,
       spawn: (argv, opts) => {
         if (!worker.host.alive) throw new Error("the session's sandbox stopped");
@@ -255,6 +257,13 @@ export class VendorSandboxes implements ClaudeSandboxHook, CodexSandboxHook {
       },
     };
     return { ok: true, launch };
+  }
+
+  /** The session's agent token as a sentinel of `worker`'s ("" when there is none: never the real one). */
+  private agentSentinel(worker: VendorWorker, sessionId: string): string {
+    const token = this.deps.agentToken?.(sessionId);
+    if (!token) return "";
+    return worker.host.loopbackSentinel(token) ?? "";
   }
 
   private claudeSecret(binary: string): Promise<VendorSecretResult> {

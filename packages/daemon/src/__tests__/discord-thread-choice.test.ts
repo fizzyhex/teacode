@@ -229,13 +229,47 @@ describe("friends", () => {
     await h.configured();
     const sid = await channelSession();
     h.sandbox.sandboxed.delete(sid);
-    h.sandbox.running.add(sid);
+    // The owner's turn, held open: the main agent is running.
+    h.adapter.gated = true;
+    const before = h.adapter.calls.length;
+    h.fake.dispatch("MESSAGE_CREATE", h.message({ id: "80001", content: "<@100> keep going" }));
+    await until(() => h.adapter.calls.length > before, "the owner's turn");
     store().setAccess("G1", "user", GUEST.id, "friend");
     const { thread, control } = await threadWithText(GUEST);
     expect(buttons(control.body).map((b) => b.label)).toEqual(["Continue", "Fork", "New session"]);
     await h.callback(press(thread, "c", GUEST));
     expect(store().scope(thread)?.sessionId).toBe(sid);
     expect(editText(await lastEdit(control.id))).toBe("-# continuing #general's session.");
+    h.adapter.release();
+  });
+
+  test("a friend settling the owner's thread doesn't carry out its sandbox: off or folder (M4)", async () => {
+    await h.configured();
+    const sid = await channelSession();
+    expect(h.sandbox.sandboxed.has(sid)).toBe(true);
+    store().setAccess("G1", "user", GUEST.id, "friend");
+    // The owner's /thread with no text, `sandbox: off` and a folder: held until a pick.
+    const id = h.interaction(2, {
+      id: "cmd",
+      name: "thread",
+      type: 1,
+      options: [
+        { name: "name", type: 3, value: "Plans" },
+        { name: "sandbox", type: 5, value: false },
+        { name: "folder", type: 3, value: h.root },
+      ],
+    });
+    const cb = await h.callback(id);
+    const thread = /<#(T\d+)>/.exec(cb.data.content)![1]!;
+    await controlIn(thread);
+    const cwdBefore = (await h.engine.store.loadMeta(sid))!.cwd;
+    // The friend types first: that settles it (Continue: the channel's session is sandboxed).
+    h.fake.dispatch("MESSAGE_CREATE", h.message({ channel_id: thread, author: GUEST, content: "hi", mentions: [] }));
+    await answerIn(thread);
+    expect(store().scope(thread)?.sessionId).toBe(sid);
+    expect(h.sandbox.sandboxed.has(sid)).toBe(true);
+    expect(h.sandbox.calls.filter((c) => !c.on)).toEqual([]);
+    expect((await h.engine.store.loadMeta(sid))!.cwd).toBe(cwdBefore);
   });
 
   test("the owner may pick for a friend's thread, and a friend can't continue what ran dry", async () => {

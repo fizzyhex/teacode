@@ -21,7 +21,12 @@ import { SessionStore } from "../storage/session-store.ts";
 import { resolveBashExecutable } from "../tools/shell.ts";
 
 const scratch = mkdtempSync(join(tmpdir(), "teacode-sandbox-"));
-afterAll(() => rmSync(scratch, { recursive: true, force: true }));
+/** Harness services, shut down before the scratch folder goes (their sandbox.db is open: EBUSY on Windows). */
+const services: SandboxService[] = [];
+afterAll(async () => {
+  await Promise.all(services.map((s) => s.shutdown()));
+  rmSync(scratch, { recursive: true, force: true });
+});
 
 /** Runs commands as plain bash: what is tested is everything around srt. */
 class FakeBackend implements SandboxBackend {
@@ -185,6 +190,7 @@ function serviceHarness(opts: { asker?: (ask: NetworkAsk) => Promise<NetworkAnsw
     dbPath: join(dir, "home", "sandbox.db"),
     log: () => {},
   });
+  services.push(svc);
   svc.setNetworkAsker(async (ask) => {
     asks.push(ask);
     return opts.asker ? opts.asker(ask) : "deny";
@@ -257,6 +263,12 @@ describe("network asks", () => {
     const policy = h.backend.policies[0]!;
     expect(policy.network.allowedDomains).toEqual(["pypi.org", "files.pythonhosted.org", "registry.npmjs.org", "127.0.0.1:45678", "localhost:45678"]);
     expect(policy.filesystem.allowWrite.map(grantFolderKey)).toContain(grantFolderKey(join(h.dir, "proj")));
+    // The daemon's secrets go in as sentinels, swapped back for its own port only.
+    expect(policy.loopbackSecrets).toEqual({ targets: ["127.0.0.1:45678", "localhost:45678"] });
+    // The session's folder is one daemon-side git treats as the sandbox's.
+    expect(h.svc.writableRoots().map(grantFolderKey)).toContain(grantFolderKey(join(h.dir, "proj")));
+    // Its sandbox folder is under the sandbox root, not teacode's temp root (which stays denied).
+    expect(policy.filesystem.allowWrite.map(grantFolderKey)).toContain(grantFolderKey(join(h.dir, "sbx-root", "sessions", meta.id)));
     expect(await h.backend.ask!({ host: "api.example.com", port: 443 })).toBe(true);
     expect(h.asks).toEqual([{ sessionId: meta.id, cwd: join(h.dir, "proj"), host: "api.example.com", port: 443 }]);
     h.svc.setNetworkAsker(async () => "deny");

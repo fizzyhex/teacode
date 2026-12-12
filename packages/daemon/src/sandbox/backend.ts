@@ -3,6 +3,7 @@
 // environment that run it inside the sandbox. Behind an interface so the
 // worker logic is testable with a fake (tests run commands unsandboxed).
 
+import { isLoopbackSecretName, isLoopbackSentinel, loopbackFilter, LoopbackSecrets } from "./loopback-secrets.ts";
 import type { WorkerPolicy } from "./protocol.ts";
 
 /** srt's ask answer: only `true` allows; `{ allow: false, reason }` denies, and the client reads the reason. */
@@ -30,6 +31,27 @@ export interface SandboxBackend {
    * sentinel a running command already holds once initialized.
    */
   setSecret?(name: string, value: string): void;
+  /**
+   * A sentinel a command holds for a secret bound for the daemon
+   * (`policy.loopbackSecrets`), or its revocation (`null`).
+   */
+  setLoopbackSecret?(sentinel: string, value: string | null): void;
+}
+
+/**
+ * What of a command's variables may go into the sandbox: a variable that only
+ * ever holds a sentinel there (loopback-secrets.ts) is dropped unless it holds
+ * one. The daemon swaps them before a `run` is sent; this is the last check
+ * before srt-win's command line (or the spawn environment).
+ */
+export function sandboxSafeEnv(env: Record<string, string | undefined>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (v === undefined) continue;
+    if (isLoopbackSecretName(k) && !isLoopbackSentinel(v)) continue;
+    out[k] = v;
+  }
+  return out;
 }
 
 /**
@@ -65,6 +87,7 @@ export function overlaySrtWinEnv(argv: string[], overlay: Record<string, string>
 export function srtBackend(): SandboxBackend {
   let srt: typeof import("@anthropic-ai/sandbox-runtime") | undefined;
   let policy: WorkerPolicy | undefined;
+  const loopback = new LoopbackSecrets();
   const load = async () => (srt ??= await import("@anthropic-ai/sandbox-runtime"));
   return {
     async initialize(p, ask) {
@@ -77,9 +100,16 @@ export function srtBackend(): SandboxBackend {
             deniedDomains: p.network.deniedDomains,
             // A vendor host: the proxy sees inside TLS, so it can put masked credentials back.
             ...(p.tlsTerminate ? { tlsTerminate: {} } : {}),
+            // Sentinels for the daemon's own secrets become real values on their
+            // way to its exact loopback host:port, over plain HTTP (never leaves
+            // the machine): the only headers this hook sets.
+            ...(p.loopbackSecrets?.targets.length
+              ? { filterRequest: loopbackFilter(loopback, p.loopbackSecrets.targets), allowPlaintextHeaderSet: true }
+              : {}),
           },
           filesystem: {
             denyRead: p.filesystem.denyRead,
+            ...(p.filesystem.allowRead?.length ? { allowRead: p.filesystem.allowRead } : {}),
             allowWrite: p.filesystem.allowWrite,
             denyWrite: p.filesystem.denyWrite,
           },
@@ -101,15 +131,19 @@ export function srtBackend(): SandboxBackend {
       // the caller, and never its real value in what the sandbox is spawned with.
       const masked = new Set((policy.credentials?.envVars ?? []).map((v) => v.name.toUpperCase()));
       const caller: Record<string, string> = {};
-      for (const [k, v] of Object.entries(opts.env)) if (!masked.has(k.toUpperCase())) caller[k] = v;
+      for (const [k, v] of Object.entries(sandboxSafeEnv(opts.env))) if (!masked.has(k.toUpperCase())) caller[k] = v;
       const env: Record<string, string> = {};
-      for (const [k, v] of Object.entries(wrapped.env)) if (v !== undefined && !masked.has(k.toUpperCase())) env[k] = v;
+      for (const [k, v] of Object.entries(sandboxSafeEnv(wrapped.env))) if (!masked.has(k.toUpperCase())) env[k] = v;
       if (process.platform === "win32") return { argv: overlaySrtWinEnv(wrapped.argv, caller), env };
       // macOS/Linux: the sandboxed process inherits the spawn environment.
       return { argv: wrapped.argv, env: { ...env, ...caller } };
     },
     async reset() {
+      loopback.clear();
       if (srt) await srt.SandboxManager.reset();
+    },
+    setLoopbackSecret(sentinel, value) {
+      loopback.set(sentinel, value);
     },
     setSecret(name, value) {
       process.env[name] = value;

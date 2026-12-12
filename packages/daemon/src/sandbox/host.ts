@@ -11,6 +11,7 @@ import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { isCompiled } from "../runtime.ts";
 import { trackChild } from "../vendor-guard.ts";
+import { isLoopbackSecretName, mintLoopbackSentinel } from "./loopback-secrets.ts";
 import { lineParser, type DaemonToWorker, type WorkerPolicy, type WorkerToDaemon } from "./protocol.ts";
 
 /** How the daemon talks to a worker: a process (worker-main.ts), or in-process for tests. */
@@ -124,6 +125,9 @@ export class SandboxedProc {
   private readonly ctl: { stdout?: ReadableStreamDefaultController<Uint8Array>; stderr?: ReadableStreamDefaultController<Uint8Array> } = {};
   private readonly closed = { stdout: false, stderr: false };
   private done = false;
+  private resolveDrained!: () => void;
+  /** Exited, and both streams closed (nothing it left running still holds them). */
+  readonly drained: Promise<void> = new Promise<void>((r) => (this.resolveDrained = r));
 
   constructor(private readonly onKill: () => void) {
     this.stdout = new ReadableStream<Uint8Array>({ start: (c) => void (this.ctl.stdout = c) });
@@ -153,6 +157,11 @@ export class SandboxedProc {
     } catch {
       // Already
     }
+    this.checkDrained();
+  }
+
+  private checkDrained(): void {
+    if (this.done && this.closed.stdout && this.closed.stderr) this.resolveDrained();
   }
 
   /** @internal */ finish(code: number | null, signal: string | null, closeStreams: boolean): void {
@@ -166,6 +175,7 @@ export class SandboxedProc {
     }
     // Bun reports a killed process's `exited` as 128+n; keep that shape (SIGKILL: 137).
     this.resolveExit(code ?? 137);
+    this.checkDrained();
   }
 }
 
@@ -254,6 +264,41 @@ export class SandboxHost {
     if (this.alive) this.transport.send({ t: "secret", name, value });
   }
 
+  /**
+   * A sentinel for `value`, a secret bound for the daemon, good for as long as
+   * this worker runs (what a vendor agent's MCP config carries). Null when the
+   * policy has no daemon target to put it back for: then nothing goes in.
+   */
+  loopbackSentinel(value: string): string | null {
+    if (!this.policy.loopbackSecrets?.targets.length || !this.alive) return null;
+    const sentinel = mintLoopbackSentinel();
+    this.transport.send({ t: "loopback-secret", sentinel, value });
+    return sentinel;
+  }
+
+  /**
+   * The command's variables as the sandbox gets them: each secret bound for
+   * the daemon replaced by a sentinel of its own (dropped when the policy has
+   * no daemon target). Returns the sentinels to revoke when it ends.
+   */
+  private maskLoopbackSecrets(env: Record<string, string>): { env: Record<string, string>; sentinels: string[] } {
+    const out: Record<string, string> = {};
+    const sentinels: string[] = [];
+    const canInject = (this.policy.loopbackSecrets?.targets.length ?? 0) > 0;
+    for (const [k, v] of Object.entries(env)) {
+      if (!isLoopbackSecretName(k)) {
+        out[k] = v;
+        continue;
+      }
+      if (!canInject || !v) continue;
+      const sentinel = mintLoopbackSentinel();
+      this.transport.send({ t: "loopback-secret", sentinel, value: v });
+      sentinels.push(sentinel);
+      out[k] = sentinel;
+    }
+    return { env: out, sentinels };
+  }
+
   /** Resolves once the sandbox is set up; rejects with srt's reason when it can't be. */
   ready(): Promise<void> {
     return this.readyPromise;
@@ -289,7 +334,15 @@ export class SandboxHost {
       return proc;
     }
     this.procs.set(id, proc);
-    this.transport.send({ t: "run", id, command: req.command, cwd: req.cwd, env: req.env, ...(req.stdin ? { stdin: true } : {}) });
+    const masked = this.maskLoopbackSecrets(req.env);
+    this.transport.send({ t: "run", id, command: req.command, cwd: req.cwd, env: masked.env, ...(req.stdin ? { stdin: true } : {}) });
+    // Its sentinels stop working once it and what it left running are done:
+    // one lifted from its command line is useless after.
+    if (masked.sentinels.length) {
+      void proc.drained.then(() => {
+        if (this.alive) for (const sentinel of masked.sentinels) this.transport.send({ t: "loopback-secret", sentinel, value: null });
+      });
+    }
     void proc.exited.then(() => {
       // Its streams close on their own `eof`; then it is done with.
       void Promise.resolve().then(() => {

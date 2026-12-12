@@ -958,7 +958,8 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
    * can't run in it: never a fallback to running it outside.
    */
   private async sandboxFor(req: StreamRequest): Promise<ClaudeSandboxLaunch | null> {
-    if (!this.sandboxHook || !req.sessionId || req.role === "licensing") return null;
+    // Licensing too: it gets no teacode tools, but Claude Code's own (Bash, Read…) are still there.
+    if (!this.sandboxHook || !req.sessionId) return null;
     const res = await this.sandboxHook.claudeLaunch(req.sessionId, this.binaries.binaryFor(this.spec.id));
     if (res === null) return null;
     if (!res.ok) throw new Error(res.reason);
@@ -968,6 +969,11 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
       res.launch.release();
       throw new Error(`Claude Code can't run in this sandboxed session: ${err instanceof Error ? err.message : String(err)}.`);
     }
+    // Its teacode tools call back with the session's own token, never the daemon's: none, no turn.
+    if (!res.launch.agentToken) {
+      res.launch.release();
+      throw new Error("Claude Code can't run in this sandboxed session: it has no session token for teacode's tools.");
+    }
     return res.launch;
   }
 
@@ -976,7 +982,7 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
     try {
       const images = latestUserImages(req.messages).length > 0 ? await claudeImageBlocks(req.messages) : [];
       const sandbox = await this.sandboxFor(req);
-      this.startTurn(req, queue, await this.approvalLaunch(req), images, undefined, sandbox);
+      this.startTurn(req, queue, await this.approvalLaunch(req, sandbox !== null), images, undefined, sandbox);
     } catch (err) {
       yield { type: "error", message: err instanceof Error ? err.message : String(err) };
       return;
@@ -1003,7 +1009,7 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
     const text = instructions?.trim() ? `/compact ${instructions.trim()}` : "/compact";
     try {
       const sandbox = await this.sandboxFor(req);
-      this.startTurn(req, queue, await this.approvalLaunch(req), [], text, sandbox);
+      this.startTurn(req, queue, await this.approvalLaunch(req, sandbox !== null), [], text, sandbox);
     } catch (err) {
       yield { type: "error", message: err instanceof Error ? err.message : String(err) };
       return;
@@ -1012,11 +1018,16 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
   }
 
   /** How this turn's Claude process handles approvals (the session's approval mode). */
-  private async approvalLaunch(req: StreamRequest): Promise<ClaudeApprovalLaunch> {
+  private async approvalLaunch(req: StreamRequest, sandboxed = false): Promise<ClaudeApprovalLaunch> {
     // A licensing check never runs tools.
     if (req.role === "licensing") return { permissionMode: null, env: {}, key: "" };
     const sessionId = req.sessionId ?? "";
-    const launch = claudeApprovalLaunch(await this.permissions.vendorPlan(sessionId, this.spec.id), this.permissions.modelGateway);
+    let launch = claudeApprovalLaunch(await this.permissions.vendorPlan(sessionId, this.spec.id), this.permissions.modelGateway);
+    // The gateway's URL carries its secret path, and a sandboxed Claude's settings file and env
+    // are readable by what it runs: inside the sandbox teacode's own reviewer stands in.
+    if (sandboxed && launch.env.ANTHROPIC_BASE_URL) {
+      launch = { permissionMode: "default", env: {}, key: "", unavailable: "a chosen reviewer model reaches Claude Code through teacode's gateway, which isn't offered inside the sandbox" };
+    }
     if (launch.unavailable && sessionId) this.permissions.ownReviewerUnavailable(sessionId, this.spec.id, launch.unavailable);
     return launch;
   }
@@ -1103,7 +1114,7 @@ export class ClaudeCodeAdapter implements ModelProviderAdapter {
       // compacted (`--system-prompt-snapshot`), so one carrying on under
       // another surface's hears about the change in its next prompt.
       if (binding && !text) surfaceNote = surfaceChangeNote(req, binding.surface);
-      const mcp = req.role === "licensing" ? null : teacodeMcpServer(this.daemonHttpUrl, req, sandbox ? (sandbox.agentToken ?? this.daemonToken) : this.daemonToken);
+      const mcp = req.role === "licensing" ? null : teacodeMcpServer(this.daemonHttpUrl, req, sandbox ? sandbox.agentToken : this.daemonToken);
       // Sandboxed: the server runs inside the sandbox too, from files it can read.
       const mcpCommand = sandbox?.mcpCommand ?? (mcp ? { command: mcp.command, args: mcp.args } : null);
       // The MCP env carries the daemon callback token, so it goes in a private

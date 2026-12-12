@@ -181,8 +181,9 @@ const MIGRATIONS: string[] = [
      token      TEXT NOT NULL,
      created_at TEXT NOT NULL
    );`,
-  // S4: access is owner / friend / none; every view, chat and drive grant becomes friend.
-  `UPDATE access SET level = 'friend' WHERE level IN ('view', 'chat', 'drive');`,
+  // S4: access is owner / friend / none. chat and drive grants become friend; view (read-only)
+  // becomes none, never more: a user's own none row still beats a role's friend.
+  `UPDATE access SET level = CASE level WHEN 'view' THEN 'none' ELSE 'friend' END WHERE level IN ('view', 'chat', 'drive');`,
   // Thread start buttons: a new thread off an earlier session waits on Continue / Fork / New session.
   `CREATE TABLE IF NOT EXISTS thread_choice (
      thread_id          TEXT PRIMARY KEY,

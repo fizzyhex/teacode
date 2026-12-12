@@ -10,7 +10,7 @@
 //   <root>\cli-<hash>\tc.js                         from source: the bundled tc CLI
 //   <root>\cli-<hash>\uv.exe                        a copy of the uv on PATH, when there is one
 //   <root>\python\                                  the shared Python (python.ts)
-//   <root>\sessions\<id>\                           each sandboxed session's own folder (tmp, home, caches)
+//   <root>\sessions\<id>\                           each sandboxed session's own folder (tmp, home, caches; on macOS/Linux too, under ~/.teacode/sandbox)
 //   <root>\work\<name>\                             the working folder a sandboxed session gets when it has none
 //
 // Working folders live here, not under the user's sessions root: srt-sandbox
@@ -239,8 +239,11 @@ function rootFinalOf(tmpDir: string, root: string): string {
   return join(root, base);
 }
 
-/** A sandboxed session's own folder: its tmp, home and caches (writable inside the sandbox). */
-export function sessionSandboxDir(sessionId: string, opts: { root?: string; tmpRoot: string }): string {
-  if (process.platform === "win32") return join(opts.root ?? sandboxRoot(), "sessions", sessionId);
-  return join(opts.tmpRoot, ".sandbox", sessionId);
+/**
+ * A sandboxed session's own folder: its tmp, home and caches (writable inside
+ * the sandbox). Under the sandbox root on every system, never in teacode's
+ * temp root, which holds every session's tool output and stays unreadable.
+ */
+export function sessionSandboxDir(sessionId: string, opts: { root?: string; tmpRoot?: string } = {}): string {
+  return join(opts.root ?? sandboxRoot(), "sessions", sessionId);
 }

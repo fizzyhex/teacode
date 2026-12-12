@@ -99,6 +99,7 @@ const sessionPolicy = (shell: string, cwd: string): WorkerPolicy => ({
   network: { allowedDomains: ["pypi.org", "127.0.0.1:4790"], deniedDomains: [] },
   filesystem: { denyRead: [join(scratch, "home")], allowWrite: [cwd], denyWrite: [] },
   shell,
+  loopbackSecrets: { targets: ["127.0.0.1:4790"] },
 });
 
 /** A SandboxService stand-in: one sandboxed session, or none. */
@@ -153,7 +154,9 @@ describe("vendor host for Claude Code", () => {
     expect(launch.configDir).toBe(join(svc.sbxDir, "claude"));
     expect(launch.env.CLAUDE_CONFIG_DIR).toBe(launch.configDir);
     expect(launch.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC).toBe("1");
-    expect(launch.agentToken).toBe("tcs_session");
+    // The MCP config the sandbox reads gets a sentinel; the worker's proxy alone holds the token.
+    expect(launch.agentToken).toMatch(/^tcsentinel_[0-9a-f]{40}$/);
+    expect(sent).toContainEqual({ t: "loopback-secret", sentinel: launch.agentToken!, value: "tcs_session" } as DaemonToWorker);
     expect(JSON.stringify(launch.env)).not.toContain(REAL);
 
     // A process through it: stdin streamed in, output streamed back, no secret in its command or env.
@@ -298,7 +301,7 @@ async function collect(stream: AsyncIterable<StreamChunk>): Promise<StreamChunk[
 }
 
 /** A sandbox hook whose "sandbox" spawns the process plainly, recording what it was given. */
-function recordingHook(opts: { sandboxed: () => boolean; fail?: string; key?: () => string }) {
+function recordingHook(opts: { sandboxed: () => boolean; fail?: string; key?: () => string; agentToken?: string }) {
   const spawned: { argv: string[]; env: Record<string, string> }[] = [];
   const dir = join(scratch, `hook-${Math.random().toString(36).slice(2)}`);
   let released = 0;
@@ -314,7 +317,7 @@ function recordingHook(opts: { sandboxed: () => boolean; fail?: string; key?: ()
         configDir: join(dir, "claude"),
         fileDir: join(dir, "launch"),
         mcpCommand: { command: "C:/staged/bun.exe", args: ["C:/staged/mcp-bash.js"] },
-        agentToken: "tcs_session",
+        agentToken: "agentToken" in opts ? opts.agentToken : "tcs_session",
         env: { CLAUDE_CONFIG_DIR: join(dir, "claude"), TEACODE_SANDBOXED: "1" },
         spawn(argv, o) {
           spawned.push({ argv, env: o.env });
@@ -386,6 +389,45 @@ describe("Claude Code adapter in a sandboxed session", () => {
     expect(chunks).toEqual([{ type: "error", message: "Not run: srt isn't installed." }]);
     expect(rec.spawned).toHaveLength(0);
     adapter.shutdown();
+  }, 60_000);
+});
+
+describe("Claude Code in a sandboxed session: no daemon token, no gateway secret (L4, L5)", () => {
+  test("no session token: the turn fails with the reason, never falling back to the daemon's", async () => {
+    const bin = mockClaudeBinary();
+    const rec = recordingHook({ sandboxed: () => true, agentToken: undefined });
+    const adapter = new ClaudeCodeAdapter(getProviderSpec("claude-code")!, { binaryFor: () => bin }, new PermissionBroker(), new NativeSessionBindings(join(scratch, "b-l4.json")));
+    adapter.setSandbox(rec.hook);
+    adapter.setDaemonHttpUrl("http://127.0.0.1:4790", "daemon-agent-token");
+    const chunks = await collect(adapter.stream(request(claudeModel(), mkdtempSync(join(scratch, "cwd-")))));
+    expect(chunks).toEqual([{ type: "error", message: expect.stringContaining("no session token") }]);
+    expect(rec.spawned).toHaveLength(0);
+    expect(rec.released()).toBe(1);
+    adapter.shutdown();
+  }, 60_000);
+
+  test("a reviewer model through the gateway: sandboxed, its secret URL is never written or passed; teacode's reviewer stands in", async () => {
+    const bin = mockClaudeBinary();
+    const rec = recordingHook({ sandboxed: () => true });
+    const broker = new PermissionBroker();
+    const reviewer: ModelInfo = { ...claudeModel(), provider: "ollama", id: "qwen3", transport: "pi-ai", displayName: "Qwen" };
+    (broker as unknown as { vendorPlan: () => Promise<unknown> }).vendorPlan = async () => ({ mode: "auto", ownReviewer: true, reviewerModel: reviewer });
+    broker.modelGateway = { baseUrl: () => "http://127.0.0.1:4790/anthropic/GATEWAYSECRET", register: () => "teacode-ollama-qwen3" };
+    const adapter = new ClaudeCodeAdapter(getProviderSpec("claude-code")!, { binaryFor: () => bin }, broker, new NativeSessionBindings(join(scratch, "b-l5.json")));
+    adapter.setSandbox(rec.hook);
+    adapter.setDaemonHttpUrl("http://127.0.0.1:4790", "daemon-agent-token");
+    const cwd = mkdtempSync(join(scratch, "cwd-"));
+    try {
+      await collect(adapter.stream(request(claudeModel(), cwd)));
+      expect(rec.spawned).toHaveLength(1);
+      const { argv, env } = rec.spawned[0]!;
+      expect(JSON.stringify({ argv, env })).not.toContain("GATEWAYSECRET");
+      expect(argv).not.toContain("--settings");
+      expect(argv[argv.indexOf("--permission-mode") + 1]).toBe("default");
+      for (const f of readdirSync(join(rec.dir, "launch"))) expect(readFileSync(join(rec.dir, "launch", f), "utf8")).not.toContain("GATEWAYSECRET");
+    } finally {
+      adapter.shutdown();
+    }
   }, 60_000);
 });
 
