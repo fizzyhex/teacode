@@ -588,6 +588,8 @@ export class DiscordCommands {
     const scope = this.host.store.scope(where.channelId);
     if (!scope) return void (await r.note("-# Nothing to fork yet."));
     const forked = await this.host.forkSandboxed(scope.sessionId);
+    const mention = this.host.store.defaultMention(scope.sessionId);
+    if (mention) this.host.store.setDefaultMention(forked, mention);
     this.host.store.setPersonal({ scopeId: where.channelId, userId: where.user.id, guildId: where.guildId, sessionId: forked, sticky: true });
     await r.note("-# forked! when we chat next, your messages will route to a session separate from the rest of the channel.");
   }
