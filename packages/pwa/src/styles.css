@@ -7211,6 +7211,19 @@ button.tc-chip:active {
   white-space: nowrap;
 }
 
+.mesh-sandbox-opt {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.mesh-sandbox-opt .mesh-row-sub {
+  display: block;
+  white-space: normal;
+}
+
 .mesh-mono {
   font-family: var(--font-mono);
 }

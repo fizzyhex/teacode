@@ -160,6 +160,7 @@ export function DevicesSheet() {
 
   const [linkingPeerId, setLinkingPeerId] = useState<string | null>(null);
   const [linkCode, setLinkCode] = useState("");
+  const [installSandbox, setInstallSandbox] = useState(false);
   const [confirmUnlinkId, setConfirmUnlinkId] = useState<string | null>(null);
   const [addingEndpoint, setAddingEndpoint] = useState(false);
   const [epName, setEpName] = useState("");
@@ -439,7 +440,7 @@ export function DevicesSheet() {
                           <button
                             type="button"
                             class="mesh-btn mesh-btn-primary"
-                            onClick={() => void installOrUpgradePeer(peer, false)}
+                            onClick={() => void installOrUpgradePeer(peer, false, installSandbox)}
                           >
                             Install
                           </button>
@@ -448,12 +449,30 @@ export function DevicesSheet() {
                           <button
                             type="button"
                             class="mesh-btn mesh-btn-secondary"
-                            onClick={() => void installOrUpgradePeer(peer, true)}
+                            onClick={() => void installOrUpgradePeer(peer, true, installSandbox)}
                           >
                             Upgrade
                           </button>
                         )}
                       </div>
+
+                      {!isLinking &&
+                        (peer.state === "installable" || peer.state === "incompatible") &&
+                        peer.ssh?.installable && (
+                          <label class="mesh-sandbox-opt">
+                            <input
+                              type="checkbox"
+                              checked={installSandbox}
+                              onChange={(e) => setInstallSandbox((e.target as HTMLInputElement).checked)}
+                            />
+                            <span>
+                              Sandbox for Discord friends
+                              <span class="mesh-row-sub">
+                                adds a hidden srt-sandbox user on that PC so friends' Discord sessions run sandboxed
+                              </span>
+                            </span>
+                          </label>
+                        )}
 
                       {isLinking && (
                         <div class="mesh-warning-box">

@@ -1276,7 +1276,11 @@ export function applyPeerInstallProgress(ev: PeerInstallProgress): void {
   installProgressByTarget.value = { ...prev, [ev.target]: list };
 }
 
-export async function installOrUpgradePeer(peer: PeerInfo, upgrade: boolean): Promise<void> {
+export async function installOrUpgradePeer(
+  peer: PeerInfo,
+  upgrade: boolean,
+  sandbox = false,
+): Promise<void> {
   const target = peer.ssh?.alias || peer.ssh?.host || peer.deviceId;
   applyPeerInstallProgress({
     target,
@@ -1297,7 +1301,11 @@ export async function installOrUpgradePeer(peer: PeerInfo, upgrade: boolean): Pr
     return;
   }
   try {
-    await rpc.call("peer.install", upgrade ? { target, upgrade: true } : { target });
+    await rpc.call("peer.install", {
+      target,
+      ...(upgrade ? { upgrade: true } : {}),
+      ...(sandbox ? { sandbox: true } : {}),
+    });
   } catch (err) {
     if (isNotImplementedError(err)) {
       meshNotImplemented.value = true;

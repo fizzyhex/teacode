@@ -65,6 +65,8 @@ pub(super) struct DevicesUiState {
     pub link_code_input: Entity<TextInput>,
     pub confirm_unlink_id: Option<String>,
     pub install_progress: HashMap<String, Vec<PeerInstallProgress>>,
+    /// Also set up the Discord sandbox on a device being installed or upgraded (off by default).
+    pub install_sandbox: bool,
     pub adding_endpoint: bool,
     pub endpoint_name_input: Entity<TextInput>,
     pub endpoint_url_input: Entity<TextInput>,
@@ -113,6 +115,7 @@ impl DevicesUiState {
             link_code_input,
             confirm_unlink_id: None,
             install_progress: HashMap::new(),
+            install_sandbox: false,
             adding_endpoint: false,
             endpoint_name_input,
             endpoint_url_input,
@@ -807,6 +810,9 @@ impl TeaCodeApp {
         let mut params = json!({ "target": target });
         if upgrade {
             params["upgrade"] = json!(true);
+        }
+        if self.devices_ui.install_sandbox {
+            params["sandbox"] = json!(true);
         }
         self.client.call("peer.install", "peer.install", params);
         cx.notify();
@@ -2202,6 +2208,53 @@ impl TeaCodeApp {
                         .into_any_element()
                 });
 
+                // Opt-in: also set up the Discord sandbox on that PC.
+                let sandbox_el: Option<AnyElement> = (!is_linking
+                    && matches!(
+                        peer.state,
+                        PeerLinkState::Installable | PeerLinkState::Incompatible
+                    )
+                    && peer.ssh.as_ref().is_some_and(|s| s.installable))
+                .then(|| {
+                    let on = self.devices_ui.install_sandbox;
+                    div()
+                        .mt(px(8.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(toggle_switch(
+                            SharedString::from(format!("{id_pfx}-sandbox-{}", peer.device_id)),
+                            on,
+                            live,
+                            None,
+                            cx.listener(move |this, _ev, _w, cx| {
+                                this.devices_ui.install_sandbox = !on;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(colors::TEXT_PRIMARY())
+                                        .child("Sandbox for Discord friends"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(colors::TEXT_MUTED())
+                                        .child("adds a hidden srt-sandbox user on that PC so friends' Discord sessions run sandboxed"),
+                                ),
+                        )
+                        .into_any_element()
+                });
+
                 // Live SSH install progress timeline
                 let timeline_el: Option<AnyElement> = progress.filter(|p| !p.is_empty()).map(|steps| {
                     div()
@@ -2330,6 +2383,7 @@ impl TeaCodeApp {
                             )
                             .children(action_el),
                     )
+                    .children(sandbox_el)
                     .children(link_confirm_el)
                     .children(timeline_el)
                     .into_any_element()
