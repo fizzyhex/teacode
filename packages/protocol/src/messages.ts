@@ -660,6 +660,8 @@ export const SessionSummarySchema = z.object({
   device: DeviceRefSchema.optional(),
   /** Peer sessions only: the peer is unreachable right now (the summary is from the last time it was). */
   offline: z.boolean().optional(),
+  /** The session runs sandboxed (its agents' shell commands run in srt). Read-only: absent means unsandboxed. */
+  sandboxed: z.boolean().optional(),
 });
 export type SessionSummary = z.infer<typeof SessionSummarySchema>;
 

@@ -1,3 +1,4 @@
+import { FakeSandbox } from "./support/fake-sandbox.ts";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -187,7 +188,7 @@ async function configured(commandDeferMs?: number): Promise<TestClient> {
     pwa: null,
     idleProbe: null,
     pushSettleMs: 0,
-    discord: { api: fake.api, settleMs: 20, typingRenewMs: 80, ...(commandDeferMs ? { commandDeferMs } : {}) },
+    discord: { api: fake.api, settleMs: 20, typingRenewMs: 80, sandbox: new FakeSandbox(engine), ...(commandDeferMs ? { commandDeferMs } : {}) },
   });
   url = server.start().url;
   const { token } = server.access.addDevice("Desk", "desktop");
@@ -297,7 +298,7 @@ describe("registration", () => {
     expect(body.find((x) => x.name === "Share")).toMatchObject({ type: 3 });
     expect(body.find((x) => x.name === "Reply")).toMatchObject({ type: 3 });
     const session = body.find((x) => x.name === "session")!;
-    expect(session.options.map((o: any) => o.name)).toEqual(["stop", "clear", "compact", "model", "rename", "new", "resume"]);
+    expect(session.options.map((o: any) => o.name)).toEqual(["stop", "clear", "compact", "model", "rename", "new", "sandbox", "resume"]);
     const prompt = body.find((x) => x.name === "prompt")!;
     expect(prompt.options.find((o: any) => o.name === "model")).toMatchObject({ type: 3, autocomplete: true });
     expect(body).toEqual(applicationCommands() as Record<string, any>[]);
@@ -348,6 +349,7 @@ describe("/prompt", () => {
       [18, "Prompt", 4],
       [18, "Model", 3],
       [18, "Effort", 3],
+      [18, "Sandbox", 3],
     ]);
     expect(form.components[0].component.style).toBe(2);
     const modelOptions = form.components[1].component.options;
@@ -380,14 +382,14 @@ describe("/prompt", () => {
   test("an unknown model or a guest's folder is refused before anything is posted", async () => {
     await configured();
     expect(await note(command("prompt", { text: "x", model: "nope" }))).toBe("-# No model called nope.");
-    store().setAccess("G1", "user", GUEST.id, "chat");
-    expect(await note(command("prompt", { text: "x", folder: root }, { user: GUEST }))).toBe("-# That needs drive access.");
+    store().setAccess("G1", "user", GUEST.id, "friend");
+    expect(await note(command("prompt", { text: "x", folder: root }, { user: GUEST }))).toBe("-# Only the owner can do that.");
     expect(await engine.listSessions()).toHaveLength(0);
   });
 });
 
 describe("/thread", () => {
-  test("in a channel: a thread from the echo takes the channel's session; the channel starts afresh", async () => {
+  test("in a channel with a session: the thread asks first, and Continue takes the session; the channel starts afresh", async () => {
     await configured();
     await mention();
     const shared = await only("#general");
@@ -397,16 +399,23 @@ describe("/thread", () => {
     const made = await until(() => fake.callsTo("POST", `/channels/C1/messages/${echo.id}/threads`)[0], "thread");
     expect(made.body).toMatchObject({ name: "Crash" });
     const thread = `T${echo.id}`;
+    // Nothing moves until a button is pressed (see discord-thread-choice.test.ts for the rest).
+    const control = await until(() => sends(thread).find((p) => JSON.stringify(p.body.components).includes("what should this thread do")), "buttons");
+    expect(store().scope(thread)).toBeNull();
+    expect(store().scope("C1")?.sessionId).toBe(shared.id);
+    await firstCallback(interaction(3, { custom_id: `tc:t:${thread}:c`, component_type: 2 }, { channel: { id: thread, type: 11 } }));
+    await until(() => store().scope(thread), "the thread's session");
+    expect(control.id).toBeTruthy();
     expect(store().scope(thread)).toMatchObject({ kind: "thread", sessionId: shared.id });
     expect(store().scope("C1")).toBeNull();
     expect(fake.callsTo("PUT", `/channels/${thread}/thread-members/${OWNER.id}`)).toHaveLength(1);
     // The answer goes in the thread.
-    const answer = await until(() => sends(thread)[0], "answer in the thread");
+    const answer = await until(() => sends(thread).find((p) => p !== control), "answer in the thread");
     expect(textOf(answer)).toContain("Hello from");
     expect((await engine.getSession(shared.id))!.messages.map((m) => m.text)).toEqual(["hello there", "look into the crash"]);
     // The thread talks to it without mentions; the channel's next mention makes a new session.
     fake.dispatch("MESSAGE_CREATE", message({ channel_id: thread, content: "and more", mentions: [] }));
-    await until(() => sends(thread)[1], "second answer in the thread");
+    await until(() => sends(thread)[2], "second answer in the thread");
     await mention();
     expect((await engine.listSessions()).filter((s) => s.title === "#general")).toHaveLength(2);
   });
@@ -484,7 +493,7 @@ describe("/session", () => {
     expect(await note(command("session", {}, { sub: "stop" }))).toBe("-# Nothing's running.");
     expect(await note(command("session", { keep: true }, { sub: "clear" }))).toBe("-# Cleared");
 
-    expect(await note(command("session", {}, { sub: "new" }))).toBe("-# a fresh session, just for you. the old one stays in teacode.");
+    expect(await note(command("session", {}, { sub: "new" }))).toBe("-# created a fresh session.");
     expect(store().scope("C1")!.sessionId).not.toBe(shared.id);
     expect(await note(command("session", { session: shared.id }, { sub: "resume" }))).toBe("-# Now talking to Bug hunt");
     expect(store().scope("C1")!.sessionId).toBe(shared.id);
@@ -509,8 +518,8 @@ describe("access", () => {
   test("refusals: strangers, guests below the level, owner-only commands", async () => {
     await configured();
     expect(await note(command("prompt", { text: "hi" }, { user: STRANGER }))).toBe("-# You don't have access to teacode here.");
-    store().setAccess("G1", "user", GUEST.id, "chat");
-    expect(await note(command("session", {}, { sub: "clear", user: GUEST }))).toBe("-# That needs drive access.");
+    store().setAccess("G1", "user", GUEST.id, "friend");
+    expect(await note(command("session", { title: "x" }, { sub: "rename", user: GUEST }))).toBe("-# Only the owner can do that.");
     expect(await note(command("teacode", { mode: "auto" }, { sub: "approvals", user: GUEST }))).toBe("-# Only the owner can do that.");
     // A user-installed command in a server without the bot.
     const id = interaction(2, { id: "cmd", name: "prompt", type: 1, options: [] }, {});
@@ -535,16 +544,16 @@ describe("access", () => {
   test("/teacode access grant, list and revoke change who is heard", async () => {
     await configured();
     const resolvedUser = { users: { [GUEST.id]: GUEST } };
-    expect(await note(command("teacode", { who: GUEST.id, level: "chat" }, { group: "access", sub: "grant", resolved: resolvedUser }))).toBe(
-      "-# <@2> can chat",
+    expect(await note(command("teacode", { who: GUEST.id, level: "friend" }, { group: "access", sub: "grant", resolved: resolvedUser }))).toBe(
+      "-# <@2> is a friend",
     );
     await mention({ author: GUEST });
     const session = await only("#general");
     expect((await engine.getSession(session.id))!.messages[0]!.author).toMatchObject({ id: "discord:2", kind: "guest" });
 
     const roles = { roles: { R1: { id: "R1", name: "devs" } } };
-    expect(await note(command("teacode", { who: "R1", level: "view" }, { group: "access", sub: "grant", resolved: roles }))).toBe("-# <@&R1> can view");
-    expect(await note(command("teacode", {}, { group: "access", sub: "list" }))).toBe("-# <@2> can chat\n-# <@&R1> can view");
+    expect(await note(command("teacode", { who: "R1", level: "friend" }, { group: "access", sub: "grant", resolved: roles }))).toBe("-# <@&R1> are friends");
+    expect(await note(command("teacode", {}, { group: "access", sub: "list" }))).toBe("-# <@2> is a friend\n-# <@&R1> are friends");
 
     expect(await note(command("teacode", { who: GUEST.id }, { group: "access", sub: "revoke", resolved: resolvedUser }))).toBe("-# Revoked <@2>");
     fake.dispatch("MESSAGE_CREATE", message({ author: GUEST, content: `<@${BOT.id}> still there?` }));
@@ -630,7 +639,7 @@ describe("autocomplete", () => {
     expect(typed.map((c) => c.value)).toEqual([work]);
     expect((await choices(ask("session", "session", { session: "Wor" }, { sub: "resume" }))).map((c) => c.name)).toEqual(["Work"]);
 
-    store().setAccess("G1", "user", GUEST.id, "drive");
+    store().setAccess("G1", "user", GUEST.id, "friend");
     expect(await choices(ask("prompt", "folder", { folder: "" }, { user: GUEST }))).toEqual([]);
     expect(await choices(ask("prompt", "folder", { folder: root }, { user: GUEST }))).toEqual([]);
     // A guest is offered the owner's list: until it is set, the daemon's default model alone.

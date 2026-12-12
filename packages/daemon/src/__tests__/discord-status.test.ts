@@ -33,7 +33,7 @@ describe("approval cards", () => {
   test("a Discord-proxy card pings its respondent; anyone else is refused; it goes once answered", async () => {
     await h.configured();
     const sessionId = await boundSession();
-    h.server.discord.store!.setAccess("G1", "user", GUEST.id, "chat");
+    h.server.discord.store!.setAccess("G1", "user", GUEST.id, "friend");
     const decided = h.engine.registry.permissions.confirm(
       {
         sessionId,
@@ -73,22 +73,22 @@ describe("approval cards", () => {
     expect(h.server.discord.store!.message(card.id)).toBeNull();
   });
 
-  test("another card pings the owner when they're in the server; a chat guest can't answer it", async () => {
+  test("another card pings the owner when they're in the server; a friend may answer it, a stranger may not", async () => {
     await h.configured();
     const sessionId = await boundSession();
-    h.server.discord.store!.setAccess("G1", "user", GUEST.id, "chat");
+    h.server.discord.store!.setAccess("G1", "user", GUEST.id, "friend");
     const decided = h.engine.registry.permissions.confirm({ sessionId, providerId: "mock", title: "Run a command", kind: "execute", command: "rm -rf build" }, undefined);
     const card = await cardIn("rm -rf build");
     expect(card.body.allowed_mentions).toEqual({ parse: [], users: [OWNER.id] });
     expect(json(card.body.components)).toContain("```sh\\nrm -rf build\\n```");
     const ids = customIds(card.body);
-    const refused = await h.callback(h.press(ids[0]!, GUEST));
+    const refused = await h.callback(h.press(ids[0]!, STRANGER));
     expect(refused.data.flags).toBe(EPHEMERAL);
-    expect(refused.data.content).toContain("or the owner can answer this");
-    // The deny option.
+    expect(refused.data.content).toBe("-# Only a friend in this session or the owner can answer this.");
+    // A friend can grant or deny whatever: the deny option.
     const options = h.engine.registry.permissions.pending(sessionId)[0]!.options;
     const deny = ids[options.findIndex((o) => o.kind === "reject_once")]!;
-    expect((await h.callback(h.press(deny, OWNER))).type).toBe(6);
+    expect((await h.callback(h.press(deny, GUEST))).type).toBe(6);
     expect((await decided).allowed).toBe(false);
     await until(() => h.deleted.includes(card.id), "card deleted");
   });
@@ -177,10 +177,10 @@ describe("ask cards", () => {
 });
 
 describe("the background-task widget", () => {
-  test("one widget lists what runs, edits as it changes (throttled), stops for drive users, goes when empty", async () => {
+  test("one widget lists what runs, edits as it changes (throttled), stops for friends and the owner, goes when empty", async () => {
     await h.configured({ statusThrottleMs: 150 });
     const sessionId = await boundSession();
-    h.server.discord.store!.setAccess("G1", "user", GUEST.id, "chat");
+    h.server.discord.store!.setAccess("G1", "user", GUEST.id, "friend");
     // Awaited at the end: a stopped shell still writes its log, which must land before the temp dir goes.
     const runs: Promise<unknown>[] = [];
     const run = (title: string) =>
@@ -202,8 +202,8 @@ describe("the background-task widget", () => {
 
     const stops = customIds(edit);
     expect(stops).toHaveLength(2);
-    expect((await h.callback(h.press(stops[0]!, GUEST))).data.content).toBe("-# That needs drive access.");
-    expect((await h.callback(h.press(stops[0]!, OWNER))).type).toBe(6);
+    expect((await h.callback(h.press(stops[0]!, STRANGER))).data.content).toBe("-# You don't have access to this session.");
+    expect((await h.callback(h.press(stops[0]!, GUEST))).type).toBe(6);
     expect((await h.callback(h.press(stops[1]!, OWNER))).type).toBe(6);
     await until(() => h.deleted.includes(widget.id), "widget deleted", 15_000);
     await Promise.allSettled(runs);

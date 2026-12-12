@@ -18,6 +18,7 @@ import { writeSettings } from "./storage/settings.ts";
  *   mcp-bash                       the stdio MCP server agents get (tools/mcp-bash-server.ts)
  *   tc <args…>                     the `tc` CLI (tools/teacode-cli.ts)
  *   run-script <file> <args…>      run a .ts/.js script (no bun on this machine)
+ *   sandbox-worker                 a sandboxed session's host process (sandbox/worker-main.ts)
  *   mint-device --name <n>         add an owner device (kind "daemon"); prints JSON
  *                                  { token, deviceId, identity }
  *   available-to-devices on|off    keep the daemon served on the tailnet from startup
@@ -29,6 +30,7 @@ export const SUBCOMMANDS = [
   "mcp-bash",
   "tc",
   "run-script",
+  "sandbox-worker",
   "mint-device",
   "available-to-devices",
   "serve-url",
@@ -43,6 +45,7 @@ With no subcommand, runs the daemon (TEACODE_PORT, TEACODE_HOME, TEACODE_PWA_DIR
   mcp-bash                       run teacode's stdio MCP server
   tc <args...>                   run the tc CLI
   run-script <file> [args...]    run a .ts/.js script
+  sandbox-worker                 host a sandboxed session (started by the daemon)
   mint-device --name <name>      add an owner device for linking; prints {token, deviceId, identity}
   available-to-devices on|off    serve on the tailnet from startup
   serve-url                      print the tailnet URL this daemon is served at
@@ -84,6 +87,11 @@ export async function runSubcommand(argv: string[]): Promise<boolean> {
       argv.splice(2, 1);
       await import("./tools/teacode-cli.ts");
       return true;
+    case "sandbox-worker": {
+      const { runSandboxWorker } = await import("./sandbox/worker-main.ts");
+      await runSandboxWorker();
+      return true;
+    }
     case "run-script": {
       const file = rest[0];
       if (!file) {

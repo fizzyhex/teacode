@@ -1,0 +1,684 @@
+// The sandbox core the engine owns: which sessions are sandboxed, one host
+// worker per sandboxed session, the network grants, and the kept write
+// grants' lifecycle. Implements SandboxControl for the Discord adapter.
+//
+// How a network ask flows: a sandboxed command connects to a host no rule
+// allows -> srt's proxy (in the session's worker) calls its ask callback ->
+// the worker sends `ask` to the daemon -> handleAsk: a folder grant for
+// (cwd, host, port) allows (and refreshes it), a "just this turn" answer for
+// it allows, else the registered NetworkAsker (Discord's card) is asked, with
+// no timeout of our own beyond the turn -> `answer` back to the worker ->
+// srt allows, or answers the client 403 with the reason.
+//
+// Grants are answered here on every ask rather than pushed into the worker's
+// allowlist (srt `updateConfig`/`registerCommandNetworkLists`): srt asks again
+// for each connection (it caches no answers), so the daemon sees every use of
+// a folder grant, which is what refreshes its 7-day idle clock, an expired one
+// stops at once, and a "turn" answer ends with the turn without telling the
+// worker. The cost is one local round trip per new connection to such a host.
+
+import { existsSync } from "node:fs";
+import { mkdir, rm } from "node:fs/promises";
+import { homedir } from "node:os";
+import { delimiter, dirname, join, resolve, sep } from "node:path";
+import { resolveCwd } from "../storage/paths.ts";
+import { createLazyFolder } from "../storage/session-folder.ts";
+import type { SessionMeta, SessionStore } from "../storage/session-store.ts";
+import { probeAvailability } from "./availability.ts";
+import { SandboxGrantsStore, grantFolderKey } from "./grants-store.ts";
+import { processTransport, SandboxHost, type SandboxedProc, type WorkerTransport } from "./host.ts";
+import type { WorkerPolicy } from "./protocol.ts";
+import { pythonPathDirs, SharedPython, SHARED_PYTHON_PACKAGES, PYTHON_VERSION } from "./python.ts";
+import {
+  prepareSandboxRoot,
+  sandboxRoot,
+  sandboxWorkRoot,
+  sessionSandboxDir,
+  stageRuntime,
+  stageSrtWin,
+  type StagedRuntime,
+} from "./staging.ts";
+import type { NetworkAnswer, NetworkAsker, SandboxAvailability, SandboxControl } from "./types.ts";
+
+/** Hosts every sandboxed session may reach without asking. */
+export const DEFAULT_NETWORK_ALLOWLIST = [
+  // Python packages (pip and uv), the shared env's extras.
+  "pypi.org",
+  "files.pythonhosted.org",
+  // npm packages.
+  "registry.npmjs.org",
+  // Not GitHub, where uv fetches Python builds: the shared Python is set up
+  // by the daemon outside the sandbox, and sandboxed uv never downloads one.
+] as const;
+
+const AVAILABILITY_TTL_MS = 15_000;
+/** A worker with nothing running for this long is stopped (it restarts in about a second when needed). */
+const WORKER_IDLE_MS = 10 * 60_000;
+
+/** A sandboxed session, ready to run commands (what ShellManager gets). */
+export interface SandboxRunner {
+  /** Where command scripts go: readable inside the sandbox (the session's sandbox folder). */
+  scriptDir: string;
+  /** The session's cwd as the sandbox sees it (its write root). */
+  cwd: string;
+  /** Variables every command gets (PATH, HOME, TMP, uv's). */
+  env: Record<string, string>;
+  run(req: { command: string; cwd: string; env: Record<string, string> }): SandboxedProc;
+}
+
+export type SandboxPrepared = { ok: true; runner: SandboxRunner } | { ok: false; reason: string };
+
+export interface SandboxServiceDeps {
+  store: SessionStore;
+  /** The daemon's home (`~/.teacode`): sandbox.db lives here, and sandboxed commands can't read it. */
+  home: string;
+  isTurnRunning(sessionId: string): boolean;
+  /** Fork a session without its vendor agents' native conversations (the fork replays): returns the new id. */
+  fork(sessionId: string, opts: { title?: string }): Promise<string>;
+  /** The session's meta changed (session.updated). */
+  sessionChanged(sessionId: string): void;
+  /** The daemon's loopback URL, which `tc` in the sandbox reaches through srt's proxy. */
+  daemonUrl(): string | undefined;
+  /** The shell commands run in: bash (Git Bash on Windows). Null: none fit. */
+  shell(): string | null;
+  /** Test seams. */
+  availability?: () => Promise<SandboxAvailability>;
+  transport?: (sessionId: string, policy: WorkerPolicy, workerEnv: Record<string, string>) => WorkerTransport;
+  stage?: () => Promise<{ srtWin: string | null; runtime: StagedRuntime | null }>;
+  forgetRoots?: (roots: string[]) => Promise<void>;
+  python?: SharedPython | null;
+  now?: () => number;
+  /** The sandbox root (staging, session folders). Default: sandboxRoot(). */
+  root?: string;
+  /** Default: `<home>/sandbox.db`. */
+  dbPath?: string;
+  log?: (msg: string) => void;
+}
+
+interface LiveHost {
+  host: SandboxHost;
+  fingerprint: string;
+  cwd: string;
+  runner: SandboxRunner;
+  lastUsed: number;
+}
+
+function samePath(a: string, b: string): boolean {
+  return grantFolderKey(a) === grantFolderKey(b);
+}
+
+function isInside(child: string, parent: string): boolean {
+  const c = grantFolderKey(child);
+  const p = grantFolderKey(parent);
+  return c === p || c.startsWith(p.endsWith(sep) ? p : p + sep) || (process.platform !== "win32" && c.startsWith(`${p}/`));
+}
+
+export class SandboxService implements SandboxControl {
+  private asker: NetworkAsker | null = null;
+  private grantsDb: SandboxGrantsStore | null = null;
+  private readonly hosts = new Map<string, LiveHost>();
+  private readonly starting = new Map<string, Promise<SandboxPrepared>>();
+  private availabilityCache: { at: number; value: Promise<SandboxAvailability> } | null = null;
+  private staged: Promise<{ srtWin: string | null; runtime: StagedRuntime | null }> | null = null;
+  /** sessionId -> "host:port" answered "just this turn". */
+  private readonly turnGrants = new Map<string, Set<string>>();
+  /** Asks waiting on a person, by "session|host|port" (one card per destination at a time). */
+  private readonly pendingAsks = new Map<string, { sessionId: string; inTurn: boolean; promise: Promise<NetworkAnswer>; cancel: (reason: string) => void }>();
+  private readonly python: SharedPython | null;
+  private readonly now: () => number;
+  private readonly root: string;
+  private readonly log: (msg: string) => void;
+
+  constructor(private readonly deps: SandboxServiceDeps) {
+    this.now = deps.now ?? Date.now;
+    this.root = deps.root ?? sandboxRoot();
+    this.python = deps.python === undefined ? new SharedPython(this.root) : deps.python;
+    this.log = deps.log ?? ((msg) => console.warn(`[sandbox] ${msg}`));
+  }
+
+  // --- SandboxControl --------------------------------------------------------
+
+  availability(): Promise<SandboxAvailability> {
+    const cached = this.availabilityCache;
+    if (cached && this.now() - cached.at < AVAILABILITY_TTL_MS) return cached.value;
+    const value = (this.deps.availability ?? probeAvailability)().catch(
+      (err: unknown): SandboxAvailability => ({ ok: false, code: "error", reason: `the sandbox check failed: ${err instanceof Error ? err.message : String(err)}` }),
+    );
+    this.availabilityCache = { at: this.now(), value };
+    return value;
+  }
+
+  async isSandboxed(sessionId: string): Promise<boolean> {
+    return (await this.deps.store.loadMeta(sessionId).catch(() => null))?.sandbox?.enabled === true;
+  }
+
+  async setSandboxed(sessionId: string, on: boolean): Promise<void> {
+    const meta = await this.deps.store.loadMeta(sessionId);
+    if (!meta) throw new Error(`Session ${sessionId} not found`);
+    if (on) {
+      if (meta.sandbox?.enabled) return;
+      meta.sandbox = { enabled: true };
+      await this.giveOwnFolderIfNeeded(meta);
+      await this.deps.store.saveMeta(meta);
+    } else {
+      if (!meta.sandbox) return;
+      delete meta.sandbox;
+      await this.deps.store.saveMeta(meta);
+      await this.release(sessionId, { removeFolder: true });
+    }
+    this.deps.sessionChanged(sessionId);
+  }
+
+  async forkSandboxed(sessionId: string, opts: { title?: string } = {}): Promise<string> {
+    const id = await this.deps.fork(sessionId, opts);
+    const meta = await this.deps.store.loadMeta(id);
+    if (!meta) throw new Error(`The fork of ${sessionId} went missing`);
+    // Sandboxed from its first turn, in a folder of its own: the source's
+    // folder (often the owner's project) is not the fork's to write.
+    meta.sandbox = { enabled: true };
+    delete meta.autoCwd;
+    meta.cwdPending = false;
+    await this.giveOwnFolder(meta);
+    await this.deps.store.saveMeta(meta);
+    this.deps.sessionChanged(id);
+    return id;
+  }
+
+  isTurnRunning(sessionId: string): boolean {
+    return this.deps.isTurnRunning(sessionId);
+  }
+
+  setNetworkAsker(asker: NetworkAsker | null): void {
+    this.asker = asker;
+  }
+
+  // --- for the engine and ShellManager ----------------------------------------
+
+  /**
+   * A sandboxed session's runner, its worker started (or reused) for the
+   * session's current folder. Null: the session isn't sandboxed (run as
+   * always). `{ ok: false }`: it is, and nothing may run (the reason says
+   * why); never a fallback to running unsandboxed.
+   */
+  async prepare(sessionId: string, opts: { cwd?: string } = {}): Promise<SandboxPrepared | null> {
+    const meta = await this.deps.store.loadMeta(sessionId).catch(() => null);
+    if (!meta?.sandbox?.enabled) return null;
+    const pending = this.starting.get(sessionId);
+    if (pending) {
+      await pending.catch(() => null);
+    }
+    const job = this.prepareFor(meta, opts.cwd);
+    this.starting.set(sessionId, job);
+    try {
+      return await job;
+    } finally {
+      if (this.starting.get(sessionId) === job) this.starting.delete(sessionId);
+    }
+  }
+
+  /**
+   * TODO(S3): the hook vendor adapters call to run a vendor agent's own tools
+   * in the session's sandbox (Claude Code wrapped in srt). Until then a
+   * vendor's own tools are not sandboxed: only teacode's bash (built in and
+   * the MCP bash tool) and `tc` go through here.
+   */
+  sandboxFor(sessionId: string): Promise<SandboxPrepared | null> {
+    return this.prepare(sessionId);
+  }
+
+  private async prepareFor(meta: SessionMeta, cwdOverride?: string): Promise<SandboxPrepared> {
+    const fail = (reason: string): SandboxPrepared => ({ ok: false, reason: `Not run: ${reason}.` });
+    const available = await this.availability();
+    if (!available.ok) return fail(available.reason);
+    const shell = this.deps.shell();
+    if (!shell) return fail("sandboxed sessions need bash (Git for Windows on Windows)");
+    const rawCwd = cwdOverride ?? meta.cwd;
+    if (!rawCwd || rawCwd.trim() === "~") return fail("this sandboxed session has no folder of its own yet");
+    const cwd = resolve(resolveCwd(rawCwd));
+    const unsafe = this.unsafeRoot(cwd);
+    if (unsafe) return fail(unsafe);
+    let staged: { srtWin: string | null; runtime: StagedRuntime | null };
+    try {
+      staged = await this.stage();
+    } catch (err) {
+      this.staged = null;
+      return fail(`couldn't stage the sandbox's files (${err instanceof Error ? err.message : String(err)})`);
+    }
+    if (process.platform === "win32" && (!staged.srtWin || !staged.runtime)) return fail("the sandbox's files couldn't be staged");
+
+    const sbxDir = sessionSandboxDir(meta.id, { root: this.root, tmpRoot: this.deps.store.paths.tmpRoot });
+    const scriptDir = join(sbxDir, "scripts");
+    for (const d of [join(sbxDir, "tmp"), join(sbxDir, "home"), scriptDir, join(sbxDir, "uv-cache")]) {
+      await mkdir(d, { recursive: true });
+    }
+    const writeRoots = (meta.sandbox?.writeRoots ?? []).map((r) => resolve(r));
+    for (const r of writeRoots) {
+      const bad = this.unsafeRoot(r);
+      if (bad) return fail(bad.replace("this session's folder", `the extra write folder ${r}`));
+    }
+    const policy: WorkerPolicy = {
+      network: { allowedDomains: [...DEFAULT_NETWORK_ALLOWLIST, ...this.loopbackEntries()], deniedDomains: [] },
+      filesystem: {
+        denyRead: this.denyRead([cwd, ...writeRoots, sbxDir]),
+        allowWrite: [cwd, ...writeRoots, sbxDir],
+        denyWrite: [],
+      },
+      ...(staged.srtWin ? { srtWinPath: staged.srtWin } : {}),
+      shell,
+    };
+    const fingerprint = JSON.stringify(policy);
+    const live = this.hosts.get(meta.id);
+    if (live && live.host.alive && live.fingerprint === fingerprint) {
+      live.lastUsed = this.now();
+      return { ok: true, runner: live.runner };
+    }
+    if (live) {
+      // The folder (or the policy) changed: a new worker, and the old folder's
+      // kept grant goes once no session needs it.
+      this.hosts.delete(meta.id);
+      live.host.stop("the sandbox restarted for the session's new folder");
+      const dropped = live.host.policy.filesystem.allowWrite.filter((r) => !policy.filesystem.allowWrite.some((n) => samePath(n, r)));
+      const forget = dropped.map((r) => this.grants().releaseRoot(r, meta.id)).filter((r): r is string => r !== null);
+      if (forget.length) await this.forget(forget);
+    }
+
+    const env = () => this.commandEnv(sbxDir, staged.runtime, shell);
+    for (const r of policy.filesystem.allowWrite) this.grants().addRoot(r, meta.id);
+    const transport = (this.deps.transport ?? ((_id, _p, workerEnv) => processTransport(workerEnv)))(
+      meta.id,
+      policy,
+      this.workerEnv(env().PATH!),
+    );
+    const sessionId = meta.id;
+    const host = new SandboxHost(
+      transport,
+      policy,
+      (dest) => this.handleAsk(sessionId, cwd, dest.host, dest.port),
+      () => {
+        if (this.hosts.get(sessionId)?.host === host) this.hosts.delete(sessionId);
+      },
+    );
+    const runner: SandboxRunner = {
+      scriptDir,
+      cwd,
+      // Read per command: the shared Python joins PATH once it is set up.
+      get env() {
+        return env();
+      },
+      run: (req) => host.run(req),
+    };
+    this.hosts.set(sessionId, { host, fingerprint, cwd, runner, lastUsed: this.now() });
+    this.armIdleSweep();
+    try {
+      await host.ready();
+    } catch (err) {
+      if (this.hosts.get(sessionId)?.host === host) this.hosts.delete(sessionId);
+      host.stop();
+      return fail(`the sandbox couldn't start (${err instanceof Error ? err.message : String(err)})`);
+    }
+    // The shared Python, set up in the background the first time a sandboxed session starts.
+    void this.python?.ensure().then((s) => {
+      if (s.state === "failed") this.log(`shared Python: ${s.reason}`);
+    });
+    return { ok: true, runner };
+  }
+
+  private stage(): Promise<{ srtWin: string | null; runtime: StagedRuntime | null }> {
+    this.staged ??= (async () => {
+      if (this.deps.stage) return this.deps.stage();
+      if (process.platform !== "win32") return { srtWin: null, runtime: null };
+      const [srtWin, runtime] = await Promise.all([stageSrtWin(this.root), stageRuntime(this.root)]);
+      return { srtWin, runtime };
+    })();
+    return this.staged;
+  }
+
+  /** Why `dir` can't be a write root, or null when it can. */
+  private unsafeRoot(dir: string): string | null {
+    const home = resolve(homedir());
+    const paths = this.deps.store.paths;
+    const guarded = [this.deps.home, paths.chatRoot, paths.tmpRoot, this.root];
+    const work = sandboxWorkRoot(this.root);
+    const inWork = work !== null && isInside(dir, work) && !samePath(dir, work);
+    const root = resolve(dir) === resolve(dirname(resolve(dir)));
+    const bad =
+      root ||
+      isInside(home, dir) ||
+      guarded.some((g) => (isInside(dir, g) && !(inWork && samePath(g, this.root))) || isInside(g, dir));
+    return bad ? `this session's folder (${dir}) can't be written from the sandbox: give the session a project folder of its own` : null;
+  }
+
+  /** The daemon's own loopback port, so `tc` reaches it through srt's proxy. */
+  private loopbackEntries(): string[] {
+    const url = this.deps.daemonUrl();
+    if (!url) return [];
+    try {
+      const u = new URL(url);
+      const port = u.port || (u.protocol === "https:" ? "443" : "80");
+      const host = u.hostname.startsWith("[") ? u.hostname : u.hostname;
+      const out = [`${host.includes(":") && !host.startsWith("[") ? `[${host}]` : host}:${port}`];
+      if (host === "127.0.0.1") out.push(`localhost:${port}`);
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Never readable from the sandbox: teacode's home (tokens, settings), the
+   * chats and tool logs of every session, and ~/.ssh. On Windows srt-sandbox
+   * can't read the user's profile at all unless the install granted it, so
+   * those paths only get srt's deny (an ACE walk of the whole tree) where they
+   * lie outside the profile or the profile grant is there; elsewhere a deny is
+   * cheap. A path holding one of the session's own write roots is left out
+   * (its deny would shadow the grant beneath it).
+   */
+  private denyRead(writable: string[]): string[] {
+    const paths = this.deps.store.paths;
+    const home = resolve(homedir());
+    const candidates = [this.deps.home, paths.chatRoot, paths.tmpRoot, join(home, ".ssh")];
+    const profileGranted = process.env.TEACODE_SANDBOX_PROFILE_GRANT === "1";
+    return candidates
+      .map((p) => resolve(p))
+      .filter((p, i, all) => all.findIndex((q) => samePath(q, p)) === i)
+      .filter((p) => existsSync(p))
+      .filter((p) => !writable.some((w) => isInside(w, p) || isInside(p, w)))
+      .filter((p) => process.platform !== "win32" || profileGranted || !isInside(p, home));
+  }
+
+  /** Variables every sandboxed command gets, on top of what srt gives it. */
+  private commandEnv(sbxDir: string, runtime: StagedRuntime | null, shell: string): Record<string, string> {
+    const pathDirs: string[] = [];
+    if (runtime) pathDirs.push(runtime.binDir);
+    const py = this.python?.state;
+    if (py?.state === "ready") pathDirs.push(...pythonPathDirs(py.python));
+    if (process.platform === "win32") {
+      const git = /^(.*\\Git)\\(?:usr\\)?bin\\bash\.exe$/i.exec(shell);
+      if (git) pathDirs.push(`${git[1]}\\usr\\bin`, `${git[1]}\\bin`, `${git[1]}\\mingw64\\bin`);
+    }
+    const profile = resolve(homedir());
+    for (const p of (process.env.PATH ?? process.env.Path ?? "").split(delimiter)) {
+      if (!p.trim()) continue;
+      // The profile's folders aren't readable to the sandbox, and their names say who the user is.
+      if (process.platform === "win32" && isInside(p, profile)) continue;
+      if (!pathDirs.some((d) => samePath(d, p))) pathDirs.push(p);
+    }
+    const tmp = join(sbxDir, "tmp");
+    const env: Record<string, string> = {
+      PATH: pathDirs.join(delimiter),
+      HOME: join(sbxDir, "home"),
+      TMPDIR: tmp,
+      TMP: tmp,
+      TEMP: tmp,
+      TEACODE_SANDBOXED: "1",
+      UV_CACHE_DIR: join(sbxDir, "uv-cache"),
+      UV_PYTHON_DOWNLOADS: "never",
+      UV_PYTHON_PREFERENCE: "only-managed",
+      UV_LINK_MODE: "copy",
+      PYTHONUTF8: "1",
+    };
+    if (this.python) env.UV_PYTHON_INSTALL_DIR = this.python.installDir;
+    if (py?.state === "ready") env.UV_PYTHON = py.python;
+    if (runtime?.uv) env.UV = runtime.uv;
+    return env;
+  }
+
+  /**
+   * The worker's own environment. Windows: the daemon's, PATH set to the
+   * sandbox's (srt-win hands its commands PATH and nothing else). macOS/Linux:
+   * a sandboxed command inherits the worker's environment, so only the basics.
+   */
+  private workerEnv(path: string): Record<string, string> {
+    if (process.platform === "win32") {
+      const env: Record<string, string> = {};
+      for (const [k, v] of Object.entries(process.env)) if (v !== undefined && k.toUpperCase() !== "PATH") env[k] = v;
+      env.PATH = path;
+      return env;
+    }
+    const env: Record<string, string> = { PATH: path };
+    for (const k of ["HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "SHELL", "TMPDIR"]) {
+      const v = process.env[k];
+      if (v !== undefined) env[k] = v;
+    }
+    return env;
+  }
+
+  private idleTimer: ReturnType<typeof setInterval> | null = null;
+
+  /** Stops workers that have run nothing for a while (each is a process with srt's proxies). */
+  private armIdleSweep(): void {
+    if (this.idleTimer) return;
+    this.idleTimer = setInterval(() => {
+      for (const [id, live] of this.hosts) {
+        if (live.host.runningCount > 0 || this.now() - live.lastUsed < WORKER_IDLE_MS) continue;
+        if ([...this.pendingAsks.values()].some((p) => p.sessionId === id)) continue;
+        this.hosts.delete(id);
+        live.host.stop("the sandbox host stopped after a while unused");
+      }
+      if (this.hosts.size === 0 && this.idleTimer) {
+        clearInterval(this.idleTimer);
+        this.idleTimer = null;
+      }
+    }, 60_000);
+    this.idleTimer.unref?.();
+  }
+
+  // --- network asks ------------------------------------------------------------
+
+  /** Answers a sandboxed session's network ask (see the top of this file). */
+  async handleAsk(sessionId: string, cwd: string, host: string, port: number): Promise<{ allow: true } | { allow: false; reason: string }> {
+    const h = host.toLowerCase();
+    try {
+      if (this.grants().use(cwd, h, port)) return { allow: true };
+    } catch (err) {
+      this.log(`grants store: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (this.turnGrants.get(sessionId)?.has(`${h}:${port}`)) return { allow: true };
+    const asker = this.asker;
+    if (!asker) return { allow: false, reason: `nobody can approve network access for this session right now (${h})` };
+    const key = `${sessionId}|${h}|${port}`;
+    let pending = this.pendingAsks.get(key);
+    if (!pending) {
+      let cancel!: (reason: string) => void;
+      const cancelled = new Promise<NetworkAnswer>((_res, rej) => {
+        cancel = (reason) => rej(new Error(reason));
+      });
+      const promise = Promise.race([asker({ sessionId, cwd, host: h, port }), cancelled]);
+      const entry = { sessionId, inTurn: this.deps.isTurnRunning(sessionId), promise, cancel };
+      pending = entry;
+      this.pendingAsks.set(key, entry);
+      void promise.then(
+        () => this.pendingAsks.get(key) === entry && this.pendingAsks.delete(key),
+        () => this.pendingAsks.get(key) === entry && this.pendingAsks.delete(key),
+      );
+    }
+    let answer: NetworkAnswer;
+    try {
+      answer = await pending.promise;
+    } catch (err) {
+      return { allow: false, reason: `${h} was not approved: ${err instanceof Error ? err.message : String(err)}` };
+    }
+    if (answer === "folder") {
+      try {
+        this.grants().add(cwd, h, port);
+      } catch (err) {
+        this.log(`grants store: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      return { allow: true };
+    }
+    if (answer === "turn") {
+      let set = this.turnGrants.get(sessionId);
+      if (!set) this.turnGrants.set(sessionId, (set = new Set()));
+      set.add(`${h}:${port}`);
+      return { allow: true };
+    }
+    return { allow: false, reason: `access to ${h} was denied by the person running this session` };
+  }
+
+  /**
+   * A turn of the session ended. Once none runs: "just this turn" answers
+   * end, and asks made during the turn that nobody answered are denied.
+   */
+  onTurnEnded(sessionId: string): void {
+    if (this.deps.isTurnRunning(sessionId)) return;
+    this.turnGrants.delete(sessionId);
+    for (const pending of [...this.pendingAsks.values()]) {
+      if (pending.sessionId === sessionId && pending.inTurn) pending.cancel("the turn ended before anyone answered");
+    }
+  }
+
+  // --- lifecycle -----------------------------------------------------------------
+
+  /** The session's folder changed: its worker restarts on the next command (see prepareFor). */
+  async onCwdChanged(sessionId: string): Promise<void> {
+    const live = this.hosts.get(sessionId);
+    if (!live || live.host.runningCount > 0) return;
+    const meta = await this.deps.store.loadMeta(sessionId).catch(() => null);
+    if (meta?.cwd && samePath(resolve(resolveCwd(meta.cwd)), live.cwd)) return;
+    await this.release(sessionId, { removeFolder: false });
+  }
+
+  /** The session is gone: its worker stops, its kept write grants go, and so does its sandbox folder. */
+  async onSessionDeleted(sessionId: string): Promise<void> {
+    await this.release(sessionId, { removeFolder: true });
+  }
+
+  /** Stops the session's worker and forgets the write roots no other session claims. */
+  private async release(sessionId: string, opts: { removeFolder: boolean }): Promise<void> {
+    const live = this.hosts.get(sessionId);
+    this.hosts.delete(sessionId);
+    live?.host.stop();
+    this.turnGrants.delete(sessionId);
+    for (const pending of [...this.pendingAsks.values()]) {
+      if (pending.sessionId === sessionId) pending.cancel("the session's sandbox stopped");
+    }
+    if (!this.dbExists()) return;
+    const sbxDir = sessionSandboxDir(sessionId, { root: this.root, tmpRoot: this.deps.store.paths.tmpRoot });
+    const forget = this.grants().releaseSession(sessionId, (root) => !opts.removeFolder && samePath(root, sbxDir));
+    if (!opts.removeFolder) {
+      // The session's own sandbox folder stays (and claimed) while the session does.
+      this.grants().addRoot(sbxDir, sessionId);
+    }
+    if (forget.length) await this.forget(forget);
+    if (opts.removeFolder) await rm(sbxDir, { recursive: true, force: true }).catch(() => {});
+  }
+
+  private async forget(roots: string[]): Promise<void> {
+    try {
+      if (this.deps.forgetRoots) return await this.deps.forgetRoots(roots);
+      if (process.platform !== "win32") return;
+      const { srtWin } = await this.stage();
+      if (!srtWin) return;
+      const proc = Bun.spawn([srtWin, "--srt-win", "acl", "forget", "--json", ...roots], {
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+        windowsHide: true,
+      });
+      const timer = setTimeout(() => proc.kill(), 120_000);
+      const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+      clearTimeout(timer);
+      if (code !== 0) this.log(`srt-win acl forget exited ${code}: ${(err || out).trim().slice(0, 300)}`);
+    } catch (err) {
+      this.log(`forgetting write grants failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /**
+   * At daemon start: grants unused for 7 days go, and so do the kept write
+   * grants of sessions that no longer exist or no longer run sandboxed.
+   */
+  async sweepOnStart(): Promise<void> {
+    if (!this.dbExists()) return;
+    try {
+      const db = this.grants();
+      db.sweep();
+      const bySession = new Map<string, string[]>();
+      for (const { root, sessionId } of db.roots()) {
+        const list = bySession.get(sessionId) ?? [];
+        list.push(root);
+        bySession.set(sessionId, list);
+      }
+      for (const sessionId of bySession.keys()) {
+        const meta = await this.deps.store.loadMeta(sessionId).catch(() => null);
+        if (meta?.sandbox?.enabled) continue;
+        await this.release(sessionId, { removeFolder: true });
+      }
+    } catch (err) {
+      this.log(`start-up sweep failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async shutdown(): Promise<void> {
+    if (this.idleTimer) clearInterval(this.idleTimer);
+    this.idleTimer = null;
+    for (const [id, live] of this.hosts) {
+      this.hosts.delete(id);
+      live.host.stop("the daemon is shutting down");
+    }
+    for (const pending of this.pendingAsks.values()) pending.cancel("the daemon is shutting down");
+    this.grantsDb?.close();
+    this.grantsDb = null;
+  }
+
+  /** The note a sandboxed session's agent reads once per context window (see the engine's tips). */
+  agentNote(meta: SessionMeta): string {
+    const cwd = meta.cwd && meta.cwd !== "~" ? resolve(resolveCwd(meta.cwd)) : "the session's own folder";
+    const extra = (meta.sandbox?.writeRoots ?? []).map((r) => `, ${r}`).join("");
+    const py = this.python?.state;
+    const python =
+      !py || py.state === "no-uv"
+        ? "- Python packages aren't set up on this device (uv not found)."
+        : py.state === "failed"
+          ? "- The shared Python couldn't be set up on this device."
+          : `- Python ${PYTHON_VERSION} is on PATH with ${SHARED_PYTHON_PACKAGES.join(", ")}. For more: \`uv venv --system-site-packages .venv\`, then \`uv pip install --python .venv <package>\`.`;
+    return [
+      "This session runs in a sandbox: your shell commands run with restricted access to this computer.",
+      `- You can write only in ${cwd}${extra} and $TMP. The rest of the computer is read-only or unreadable (the user's home folder included).`,
+      `- Network: ${DEFAULT_NETWORK_ALLOWLIST.join(", ")} and teacode itself are open. Any other host is asked of a person and the command waits for the answer; a refusal comes back as an HTTP 403 with the reason. Don't retry a refused host.`,
+      python,
+      ...(process.platform === "win32"
+        ? ["- Tools on Windows' own TLS stack (System32 curl.exe, Invoke-WebRequest, .NET) can't make HTTPS requests here: use Python, Node or Git Bash's curl."]
+        : []),
+      ...(process.platform === "win32" && meta.cwd && meta.cwd !== "~" && isInside(resolve(resolveCwd(meta.cwd)), homedir())
+        ? ["- This folder is inside the user's profile, which the sandbox can't list: tools that resolve real paths (`node script.js`, for one) may fail with EPERM. `node -e`/stdin and Python work."]
+        : []),
+    ].join("\n");
+  }
+
+  // --- helpers ---------------------------------------------------------------------
+
+  private dbPath(): string {
+    return this.deps.dbPath ?? join(this.deps.home, "sandbox.db");
+  }
+
+  private dbExists(): boolean {
+    return this.grantsDb !== null || this.dbPath() === ":memory:" || existsSync(this.dbPath());
+  }
+
+  /** sandbox.db, opened on first use (a daemon that never sandboxes never makes it). */
+  grants(): SandboxGrantsStore {
+    this.grantsDb ??= new SandboxGrantsStore(this.dbPath(), this.now);
+    return this.grantsDb;
+  }
+
+  /** Gives a newly sandboxed session a folder of its own when it has none fit to write. */
+  private async giveOwnFolderIfNeeded(meta: SessionMeta): Promise<void> {
+    if (!meta.cwdPending && meta.cwd && meta.cwd.trim() !== "~" && !this.unsafeRoot(resolve(resolveCwd(meta.cwd)))) return;
+    await this.giveOwnFolder(meta);
+  }
+
+  private async giveOwnFolder(meta: SessionMeta): Promise<void> {
+    const work = sandboxWorkRoot(this.root);
+    if (work) await prepareSandboxRoot(this.root);
+    const made = await createLazyFolder(work ?? this.deps.store.sessionsRoot(), meta.id, "");
+    meta.cwd = made.path;
+    meta.cwdPending = false;
+    if (made.created) meta.autoCwd = made.path;
+  }
+
+  /** For tests: the session's live worker, if any. */
+  liveHost(sessionId: string): SandboxHost | undefined {
+    return this.hosts.get(sessionId)?.host;
+  }
+}

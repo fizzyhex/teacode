@@ -46,7 +46,6 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
 import { GatewayCloseCodes, PermissionFlagsBits, type APIInteraction } from "discord-api-types/v10";
 import type { PermissionOption } from "@teacode/protocol";
-import { levelAtLeast } from "../../auth/authorization.ts";
 import type { SessionEngine } from "../../engine/session-engine.ts";
 import { readSettings, writeSettings } from "../../storage/settings.ts";
 import { DISCORD_AUTHOR_PREFIX } from "../access.ts";
@@ -562,7 +561,7 @@ export class DiscordAutomations {
     }
     if (host.access.isOwner(discordId)) return null;
     const level = host.store.accessLevel(a.scope.guildId, discordId, roles);
-    if (!level || !levelAtLeast(level, "chat")) return `${plainName(name, "Its creator")} no longer has teacode access there.`;
+    if (!level || level === "none") return `${plainName(name, "Its creator")} no longer has teacode access there.`;
     return null;
   }
 

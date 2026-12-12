@@ -1,0 +1,236 @@
+// Windows: what the sandbox runs has to be readable by the `srt-sandbox`
+// account, which can't read the user's profile (where teacode, bun and
+// node_modules live). So teacode copies it into C:\ProgramData\teacode\sandbox\,
+// whose inherited ACL lets every local user read and run files (and, with srt
+// installed, never lets srt-sandbox write there).
+//
+//   <root>\srt-<srt version>-<hash>\srt-win.exe     srt's broker/runner (embedded in the daemon)
+//   <root>\rt-<hash>\teacode-daemon.exe | bun.exe   what runs `tc` (compiled daemon, or bun from source)
+//   <root>\cli-<hash>\tc[.cmd], teacode[.cmd]       the shims, PATH'd into sandboxed shells
+//   <root>\cli-<hash>\tc.js                         from source: the bundled tc CLI
+//   <root>\cli-<hash>\uv.exe                        a copy of the uv on PATH, when there is one
+//   <root>\python\                                  the shared Python (python.ts)
+//   <root>\sessions\<id>\                           each sandboxed session's own folder (tmp, home, caches)
+//   <root>\work\<name>\                             the working folder a sandboxed session gets when it has none
+//
+// Working folders live here, not under the user's sessions root: srt-sandbox
+// can't list the user's profile, and tools that resolve real paths (node
+// running a script, for one) stat every folder above their own and fail with
+// EPERM on the first one inside the profile.
+//
+// Always COPY, never move: a moved file keeps its profile ACL. Each folder is
+// made under a temporary name and renamed into place once complete, so a
+// half-copied one is never used.
+
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import srtWinArm64 from "@anthropic-ai/sandbox-runtime/vendor/srt-win/arm64/srt-win.exe" with { type: "file" };
+import srtWinX64 from "@anthropic-ai/sandbox-runtime/vendor/srt-win/x64/srt-win.exe" with { type: "file" };
+import { BUILD_COMMIT, DAEMON_VERSION } from "../mesh/device-identity.ts";
+import { teacodeHome } from "../models/native/common.ts";
+import { isCompiled } from "../runtime.ts";
+import { buildCliBundle } from "../tools/bin-shims.ts";
+
+/** The pinned sandbox-runtime release (package.json pins it exactly). */
+export const SRT_VERSION = "0.0.83";
+/** What the user runs once, elevated, to install the sandbox on Windows. */
+export const SRT_INSTALL_COMMAND = `npx @anthropic-ai/sandbox-runtime@${SRT_VERSION} windows-install --skip-profile-grant`;
+
+/** Where staged files and sandboxed sessions' folders live. TEACODE_SANDBOX_ROOT overrides (tests). */
+export function sandboxRoot(): string {
+  const forced = process.env.TEACODE_SANDBOX_ROOT?.trim();
+  if (forced) return forced;
+  if (process.platform === "win32") {
+    return join(process.env.ProgramData || process.env.PROGRAMDATA || "C:\\ProgramData", "teacode", "sandbox");
+  }
+  // macOS/Linux: srt runs commands as the same user, so nothing needs staging.
+  return join(teacodeHome(), "sandbox");
+}
+
+/** The embedded srt-win.exe for this machine (from source: the package's own copy). */
+export function embeddedSrtWin(): string | null {
+  if (process.platform !== "win32") return null;
+  if (process.arch === "x64") return srtWinX64;
+  if (process.arch === "arm64") return srtWinArm64;
+  return null;
+}
+
+function shortHash(...parts: (string | number)[]): string {
+  return createHash("sha256").update(parts.join("\u0000")).digest("hex").slice(0, 12);
+}
+
+function fileStamp(path: string): string {
+  const st = statSync(path);
+  return `${st.size}:${Math.floor(st.mtimeMs)}`;
+}
+
+/** Copies `src` (a real path or Bun's embedded `$bunfs` one) to `dest`. */
+async function copyInto(src: string, dest: string): Promise<void> {
+  await Bun.write(dest, Bun.file(src));
+}
+
+/**
+ * Makes `<root>/<name>` with `fill` unless it is there and complete; returns
+ * its path. Concurrent stagers race harmlessly: the loser's copy is dropped.
+ */
+async function stageDir(root: string, name: string, fill: (dir: string) => Promise<void>): Promise<string> {
+  const final = join(root, name);
+  if (existsSync(join(final, ".complete"))) return final;
+  const tmp = join(root, `.${name}.${process.pid}.${Date.now().toString(36)}`);
+  mkdirSync(tmp, { recursive: true });
+  try {
+    await fill(tmp);
+    writeFileSync(join(tmp, ".complete"), new Date().toISOString());
+    if (existsSync(final)) rmSync(final, { recursive: true, force: true });
+    renameSync(tmp, final);
+  } catch (err) {
+    rmSync(tmp, { recursive: true, force: true });
+    if (existsSync(join(final, ".complete"))) return final;
+    throw err;
+  }
+  return final;
+}
+
+let hardened: Promise<void> | null = null;
+
+/** A Windows system tool by full path: PATH may put Git's `whoami` first. */
+function system32(exe: string): string {
+  return join(process.env.SystemRoot || process.env.windir || "C:\\Windows", "System32", exe);
+}
+
+/**
+ * Windows, once: the root stops granting what ProgramData grants every user
+ * (create files and folders in any subfolder: a planted DLL beside srt-win.exe,
+ * say). Its inherited entries are copied, srt's deny on srt-sandbox included,
+ * then Users keep read + run only. `sessions\` and `work\` are listable by
+ * Users and readable by this user alone (srt grants each session its own
+ * folder). Best effort: where an ACL can't be set, ProgramData's stays, which
+ * still keeps srt-sandbox from writing (srt's own deny and its write-restricted
+ * token).
+ */
+function hardenRoot(root: string): Promise<void> {
+  if (process.platform !== "win32" || process.env.TEACODE_SANDBOX_ROOT) return Promise.resolve();
+  hardened ??= (async () => {
+    const sid = currentUserSid();
+    if (!sid) return;
+    const icacls = (args: string[]) =>
+      Bun.spawnSync([system32("icacls.exe"), ...args], { stdin: "ignore", stdout: "ignore", stderr: "ignore", windowsHide: true }).exitCode;
+    const users = "*S-1-5-32-545";
+    icacls([root, "/inheritance:d"]);
+    icacls([root, "/remove:g", users]);
+    icacls([root, "/grant", `${users}:(OI)(CI)RX`, `*${sid}:(OI)(CI)F`]);
+    for (const name of ["sessions", "work"]) {
+      const dir = join(root, name);
+      mkdirSync(dir, { recursive: true });
+      icacls([dir, "/inheritance:d"]);
+      icacls([dir, "/remove:g", users, "*S-1-3-0"]);
+      // Listable (so a path inside resolves), not readable.
+      icacls([dir, "/grant", `${users}:RX`]);
+    }
+  })().catch(() => {});
+  return hardened;
+}
+
+function currentUserSid(): string | null {
+  try {
+    const out = Bun.spawnSync([system32("whoami.exe"), "/user", "/fo", "csv", "/nh"], {
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "ignore",
+      windowsHide: true,
+    });
+    const m = /"(S-1-[0-9-]+)"/.exec(out.stdout.toString());
+    return m ? m[1]! : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Makes the sandbox root and its `sessions` and `work` folders, with their ACLs (once per process). */
+export async function prepareSandboxRoot(root = sandboxRoot()): Promise<void> {
+  mkdirSync(join(root, "sessions"), { recursive: true });
+  mkdirSync(join(root, "work"), { recursive: true });
+  await hardenRoot(root);
+}
+
+/**
+ * Where a sandboxed session's working folder is made when it has none: the
+ * sandbox root's `work` on Windows (see the top of this file), else null (the
+ * user's sessions root).
+ */
+export function sandboxWorkRoot(root = sandboxRoot()): string | null {
+  return process.platform === "win32" ? join(root, "work") : null;
+}
+
+/** The staged srt-win.exe (copied on first use). Null where there is none for this machine. */
+export async function stageSrtWin(root = sandboxRoot()): Promise<string | null> {
+  const src = embeddedSrtWin();
+  if (!src) return null;
+  await prepareSandboxRoot(root);
+  const bytes = await Bun.file(src).arrayBuffer();
+  const name = `srt-${SRT_VERSION}-${createHash("sha256").update(new Uint8Array(bytes)).digest("hex").slice(0, 12)}`;
+  const dir = await stageDir(root, name, async (d) => copyInto(src, join(d, "srt-win.exe")));
+  return join(dir, "srt-win.exe");
+}
+
+export interface StagedRuntime {
+  /** Folder with `tc`/`teacode` shims (and uv.exe when staged): first on the sandbox's PATH. */
+  binDir: string;
+  /** The staged uv, or null when no uv was found on PATH. */
+  uv: string | null;
+}
+
+function posix(p: string): string {
+  const n = p.replace(/\\/g, "/");
+  return /^[A-Za-z]:\//.test(n) ? `/${n[0]!.toLowerCase()}${n.slice(2)}` : n;
+}
+
+function writeShims(dir: string, argvPrefix: string[]): void {
+  const sh = `#!/bin/sh\nexec ${argvPrefix.map((a) => `"${posix(a)}"`).join(" ")} "$@"\n`;
+  const cmd = `@echo off\r\n${argvPrefix.map((a) => `"${a}"`).join(" ")} %*\r\n`;
+  for (const name of ["tc", "teacode"]) {
+    writeFileSync(join(dir, name), sh, "utf8");
+    writeFileSync(join(dir, `${name}.cmd`), cmd, "utf8");
+  }
+}
+
+/**
+ * Windows: stages what runs `tc` inside the sandbox (the compiled daemon, or
+ * bun and the bundled CLI from source) and uv, and returns the shims' folder.
+ */
+export async function stageRuntime(root = sandboxRoot()): Promise<StagedRuntime> {
+  await prepareSandboxRoot(root);
+  const exe = process.execPath;
+  const exeName = isCompiled() ? "teacode-daemon.exe" : "bun.exe";
+  const rtDir = await stageDir(root, `rt-${shortHash(exeName, fileStamp(exe), DAEMON_VERSION, BUILD_COMMIT ?? "")}`, async (d) =>
+    copyInto(exe, join(d, exeName)),
+  );
+  const stagedExe = join(rtDir, exeName);
+  const uvSrc = Bun.which("uv");
+  let bundle: string | null = null;
+  if (!isCompiled()) {
+    bundle = await buildCliBundle();
+    if (!bundle) throw new Error("couldn't bundle the tc CLI for the sandbox");
+  }
+  const cliDir = await stageDir(root, `cli-${shortHash(rtDir, bundle ?? "", uvSrc ? fileStamp(uvSrc) : "no-uv")}`, async (d) => {
+    if (bundle !== null) {
+      writeFileSync(join(d, "tc.js"), bundle, "utf8");
+      writeShims(d, [stagedExe, join(rootFinalOf(d, root), "tc.js")]);
+    } else writeShims(d, [stagedExe, "tc"]);
+    if (uvSrc) await copyInto(uvSrc, join(d, "uv.exe"));
+  });
+  return { binDir: cliDir, uv: uvSrc ? join(cliDir, "uv.exe") : null };
+}
+
+/** The final path of a folder `stageDir` is filling under a temporary name. */
+function rootFinalOf(tmpDir: string, root: string): string {
+  const base = tmpDir.slice(root.length + 1).replace(/^\./, "").replace(/\.\d+\.[0-9a-z]+$/, "");
+  return join(root, base);
+}
+
+/** A sandboxed session's own folder: its tmp, home and caches (writable inside the sandbox). */
+export function sessionSandboxDir(sessionId: string, opts: { root?: string; tmpRoot: string }): string {
+  if (process.platform === "win32") return join(opts.root ?? sandboxRoot(), "sessions", sessionId);
+  return join(opts.tmpRoot, ".sandbox", sessionId);
+}

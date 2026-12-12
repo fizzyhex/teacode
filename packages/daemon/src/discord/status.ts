@@ -28,7 +28,6 @@ import {
   type APIModalSubmitInteraction,
 } from "discord-api-types/v10";
 import type { AskInfo, AskQuestion, DaemonEvent, PermissionOption, PermissionRequest } from "@teacode/protocol";
-import { levelAtLeast } from "../auth/authorization.ts";
 import type { SessionEngine } from "../engine/session-engine.ts";
 import { mayRespond } from "../models/native/permissions.ts";
 import { DISCORD_AUTHOR_PREFIX, displayName, type DiscordAccess } from "./access.ts";
@@ -570,12 +569,12 @@ export class StatusCards {
     }
     const owner = this.host.access.isOwner(userId);
     const id = `${DISCORD_AUTHOR_PREFIX}${userId}`;
-    // A respondent's card: theirs or the owner's. Any other: the owner, or someone who may drive the session.
-    const allowed = req.respondent
-      ? mayRespond(req, { owner, id }) || (req.respondent.id === "owner" && owner)
-      : owner || levelOk(this.level(i, userId, req.sessionId), "drive");
+    // The card's respondent and the owner may answer it, and so may any friend in the session
+    // ("friends can grant whatever"); anyone else may not.
+    const allowed =
+      owner || (req.respondent ? mayRespond(req, { owner, id }) : false) || this.level(i, userId, req.sessionId) !== null;
     if (!allowed) {
-      const who = req.respondent?.name ?? "someone who can drive this session";
+      const who = req.respondent?.name ?? "a friend in this session";
       return void (await this.ephemeral(i, `-# Only ${escapeText(who)} or the owner can answer this.`));
     }
     const option = req.options[Number(index)];
@@ -595,7 +594,7 @@ export class StatusCards {
     const q = card?.ask.questions[qi];
     if (!card || !q || !askId) return void (await this.ephemeral(i, "-# That question's been answered."));
     const level = this.level(i, userId, card.sessionId);
-    if (!levelOk(level, "chat")) return void (await this.ephemeral(i, "-# You don't have access to this session."));
+    if (!level) return void (await this.ephemeral(i, "-# You don't have access to this session."));
 
     if (which === "o") return void (await this.openOtherForm(i, askId, qi, q));
     let picked: string[];
@@ -637,7 +636,7 @@ export class StatusCards {
     const card = askId ? this.askOf(askId) : null;
     const qi = Number(qs);
     if (!card || !card.ask.questions[qi]) return void (await this.ephemeral(i, "-# That question's been answered."));
-    if (!levelOk(this.level(i, userId, card.sessionId), "chat")) {
+    if (!this.level(i, userId, card.sessionId)) {
       return void (await this.ephemeral(i, "-# You don't have access to this session."));
     }
     let text = "";
@@ -678,8 +677,8 @@ export class StatusCards {
   private async onStop(i: APIMessageComponentInteraction, userId: string): Promise<void> {
     const target = this.stopKeys.get(i.data.custom_id.slice(STOP.length));
     if (!target) return void (await this.ephemeral(i, "-# That's already done."));
-    if (!levelOk(this.level(i, userId, target.sessionId), "drive")) {
-      return void (await this.ephemeral(i, "-# That needs drive access."));
+    if (!this.level(i, userId, target.sessionId)) {
+      return void (await this.ephemeral(i, "-# You don't have access to this session."));
     }
     const engine = this.host.engine();
     if (!engine) return;
@@ -689,6 +688,3 @@ export class StatusCards {
   }
 }
 
-function levelOk(level: ReturnType<DiscordAccess["levelIn"]>, need: "chat" | "drive"): boolean {
-  return level === "owner" || (level !== null && levelAtLeast(level, need));
-}

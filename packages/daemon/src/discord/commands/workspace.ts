@@ -290,7 +290,7 @@ export class WorkspaceCommands {
     if (!cursor || cursor.expires < Date.now() || !user || user.id !== cursor.userId) return void (await expired());
     // Access is what it is now, not what it was when the panel opened.
     const level = this.host.access.levelIn(user.id, cursor.sessionId, { guildId: i.guild_id ?? null, roles: i.member?.roles ?? [] });
-    if (!level || level === "view" || (level !== "owner") !== cursor.guest) return void (await expired());
+    if (!level || (level !== "owner") !== cursor.guest) return void (await expired());
     cursor.expires = Date.now() + PANEL_TTL_MS;
     cursor.uploadLimit = uploadLimitOf(i);
     const ws = await this.workspace(cursor.sessionId, cursor.guest);

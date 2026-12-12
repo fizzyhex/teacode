@@ -1,3 +1,4 @@
+import { FakeSandbox } from "./support/fake-sandbox.ts";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -100,7 +101,7 @@ function makeServer(extra: RpcServerOptions["discord"] = {}) {
     idleProbe: null,
     pushSettleMs: 0,
     // No emoji to build or sync here (discord-status.test.ts covers that).
-    discord: { api: fake.api, settleMs: 20, typingRenewMs: 80, emojiBuild: async () => [], ...extra },
+    discord: { api: fake.api, settleMs: 20, typingRenewMs: 80, emojiBuild: async () => [], sandbox: new FakeSandbox(engine), ...extra },
   });
   url = server.start().url;
 }
@@ -443,7 +444,7 @@ describe("talking to teacode", () => {
 
   test("a guest with a role grant talks as a guest", async () => {
     await configured();
-    server.discord.store!.setAccess("G1", "role", "R1", "chat");
+    server.discord.store!.setAccess("G1", "role", "R1", "friend");
     fake.dispatch("MESSAGE_CREATE", message({ author: GUEST, member: { roles: ["R1"], nick: "Guesty" } }));
     await until(() => sends("C1")[0], "answer");
     const [session] = await sessionsTitled("#general");
@@ -453,7 +454,7 @@ describe("talking to teacode", () => {
     expect(server.discord.canChat("discord:2", session!.id)).toBe(true);
     expect(server.discord.canChat("discord:3", session!.id)).toBe(false);
     // A view-only grant can't send.
-    server.discord.store!.setAccess("G1", "user", "3", "view");
+    server.discord.store!.setAccess("G1", "user", "3", "none");
     fake.dispatch("MESSAGE_CREATE", message({ author: STRANGER }));
     await sleep(200);
     expect((await engine.getSession(session!.id))!.messages).toHaveLength(1);

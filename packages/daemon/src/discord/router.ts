@@ -36,7 +36,9 @@ export function routeMessage(
   }
   const scope = ctx.store.scope(msg.channel_id);
   if (scope && (scope.kind === "thread" || scope.kind === "dm")) {
-    return { kind: "session", sessionId: scope.sessionId, noFollowUp: false };
+    // A friend's sandboxed copy of a session that runs outside the sandbox stands in for it.
+    const own = ctx.store.personal(msg.channel_id, msg.author.id);
+    return { kind: "session", sessionId: own?.sticky ? own.sessionId : scope.sessionId, noFollowUp: false };
   }
   if (!guildId) return { kind: "create", scopeId: msg.channel_id, scopeKind: "dm", guildId: null };
   if (!mentionsUser(msg, ctx.botUserId)) return null;

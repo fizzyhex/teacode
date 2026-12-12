@@ -36,8 +36,8 @@ import {
   type CommandLevel,
   type CommandOption,
 } from "@teacode/protocol/command-catalog";
-import { ANY_GUILD } from "../store.ts";
-import { displayName, type Speaker } from "../access.ts";
+import { ANY_GUILD, type DiscordLevel } from "../store.ts";
+import { commandLevel, displayName, type Speaker } from "../access.ts";
 import type { Trigger } from "../presence.ts";
 import { textDisplay } from "../render/components.ts";
 import { escapeText } from "../render/inline.ts";
@@ -51,6 +51,7 @@ import { registerCommands } from "./register.ts";
 import { ShareCommands } from "./share.ts";
 import { WorkspaceCommands } from "./workspace.ts";
 import { providerGlyph } from "../glyphs.ts";
+import type { HeldPrompt } from "../thread-choice.ts";
 
 /** A /prompt form waits this long for its submit (Discord's own interaction lifetime). */
 const FORM_TTL_MS = 15 * 60_000;
@@ -65,6 +66,7 @@ interface Form {
   thread: boolean;
   threadName?: string;
   folder?: string;
+  sandbox?: boolean;
   expires: number;
 }
 
@@ -74,6 +76,8 @@ interface PromptInput {
   effort?: string;
   folder?: string;
   threadName?: string;
+  /** The owner's choice for the session's sandbox; unset: leave it (new sessions are sandboxed). */
+  sandbox?: boolean;
 }
 
 export interface CommandsOptions {
@@ -199,7 +203,7 @@ export class DiscordCommands {
   private async onCommand(i: APIApplicationCommandInteraction, where: Where, speaker: Speaker | null, r: Responder): Promise<void> {
     const cmd = COMMAND_CATALOG.find((c) => c.name === i.data.name && c.surfaces.includes("discord"));
     if (!cmd) return void (await r.note("-# That command is gone."));
-    const have = speaker?.level ?? null;
+    const have = commandLevel(speaker?.level);
     if (i.data.type === ApplicationCommandType.Message) {
       if (!speaker || !meetsLevel(have, cmd.level)) return void (await r.note(refusal(have, cmd.level)));
       return this.reply(i.data as APIMessageApplicationCommandInteractionData, where, speaker, r);
@@ -229,17 +233,24 @@ export class DiscordCommands {
   }
 
   private promptInput(p: ParsedOptions): PromptInput {
-    return { text: str(p, "text"), model: str(p, "model"), effort: str(p, "effort"), folder: str(p, "folder") };
+    const sandbox = p.values.get("sandbox");
+  return {
+      text: str(p, "text"),
+      model: str(p, "model"),
+      effort: str(p, "effort"),
+      folder: str(p, "folder"),
+      ...(typeof sandbox === "boolean" ? { sandbox } : {}),
+    };
   }
 
   // --- guests' models ------------------------------------------------------------------
 
-  /** The models a guest may use; null for the owner (any). */
+  /** The models a friend may use; null for the owner (any). */
   private allowedFor(speaker: Speaker): ModelInfo[] | null {
     return speaker.author.kind === "guest" ? this.host.guestModels() : null;
   }
 
-  /** The note refusing `model` to a guest outside the owner's list, or null. */
+  /** The note refusing `model` to a friend outside the owner's list, or null. */
   private modelRefusal(speaker: Speaker, model: ModelInfo): string | null {
     const allowed = this.allowedFor(speaker);
     return allowed && !inModels(allowed, model) ? `-# ${escapeText(notAllowedText(model, allowed, "guest"))}` : null;
@@ -257,7 +268,8 @@ export class DiscordCommands {
   ): Promise<void> {
     const engine = this.host.engine;
     if (thread && where.isThread) return void (await r.note("-# Already in a thread."));
-    if (input.folder && !meetsLevel(speaker.level, "drive")) return void (await r.note(refusal(speaker.level, "drive")));
+    // A session's folder is what its sandbox may write: a friend can't point it anywhere.
+    if ((input.folder || input.sandbox !== undefined) && speaker.level !== "owner") return void (await r.note(refusal(commandLevel(speaker.level), "owner")));
     const model = input.model ? findModel(chatModels(engine), input.model) : undefined;
     if (input.model && !model) return void (await r.note(`-# No model called ${escapeText(input.model)}.`));
     const refused = model ? this.modelRefusal(speaker, model) : null;
@@ -294,9 +306,9 @@ export class DiscordCommands {
     if (!input.text) {
       if (inChannel) {
         r.armDefer(true);
-        return this.standaloneThread(where, speaker, r, input.threadName, folder, mention);
+        return this.standaloneThread(where, speaker, r, input.threadName, folder, mention, input.sandbox);
       }
-      return this.openForm(where, speaker, r, { thread: false, folder, model, effort });
+      return this.openForm(where, speaker, r, { thread: false, folder, model, effort, sandbox: input.sandbox });
     }
 
     // The echo: the user's words, quoted, and what they picked. It is the message the answer replies to.
@@ -313,43 +325,80 @@ export class DiscordCommands {
     });
     if (!echoId) throw new Error("Discord didn't say which message it posted.");
 
+    const users = Object.values(data?.resolved?.users ?? {});
+    const text = cleanContent({ content: input.text, mentions: users as never }, "0", this.host.names);
     let sessionId: string;
     let answerChannelId: string | undefined;
     if (inChannel) {
       const created = (await this.host.rest.rest.post(Routes.threads(where.channelId, echoId), {
         body: { name: threadNameFrom(input.threadName, input.text), auto_archive_duration: 1440 },
       })) as { id: string };
-      sessionId = await this.takeIntoThread(where, created.id, speaker);
       answerChannelId = created.id;
+      const trigger: Trigger = { channelId: where.channelId, messageId: echoId, userId: where.user.id, answerChannelId };
+      const started = await this.takeIntoThread(where, created.id, speaker, {
+        sandbox: input.sandbox,
+        folder,
+        mention,
+        prompt: { text, ...(mention ? { mentions: [mention] } : {}), trigger },
+      });
+      // The channel had a session: the thread's buttons hold the prompt until one is pressed.
+      if (!started) return;
+      sessionId = started;
     } else {
-      sessionId = (await routedSession(this.host, place, speaker, where.user.id, true))!.sessionId;
+      sessionId = (await routedSession(this.host, place, speaker, where.user.id, true, input.sandbox !== false))!.sessionId;
     }
+    if (input.sandbox !== undefined) await this.applySandbox(sessionId, input.sandbox, speaker);
     if (folder) await engine.setSessionCwd(sessionId, folder);
 
-    const users = Object.values(data?.resolved?.users ?? {});
-    const text = cleanContent({ content: input.text, mentions: users as never }, "0", this.host.names);
     const trigger: Trigger = {
       channelId: where.channelId,
       messageId: echoId,
       userId: where.user.id,
       ...(answerChannelId ? { answerChannelId } : {}),
     };
-    await this.host.submit({ sessionId, speaker, text, ...(mention ? { mentions: [mention] } : {}), trigger, record: true });
+    await this.host.submit({ sessionId, speaker, text, ...(mention ? { mentions: [mention] } : {}), trigger, guildId: where.guildId, record: true });
+  }
+
+  /** The owner's `sandbox` choice for a session: only a change is made. */
+  private async applySandbox(sessionId: string, on: boolean, speaker: Speaker): Promise<void> {
+    if ((await this.host.isSandboxed(sessionId)) === on) return;
+    await this.host.setSandboxed(sessionId, on, speaker);
   }
 
   /**
-   * A new thread takes the channel's shared session (the channel's next mention
-   * starts a fresh one), or gets one of its own when the channel had none.
+   * A new thread: when the channel has a session, the thread asks what to do with it (buttons,
+   * the prompt held until one is pressed) and this returns null; else it gets a session of its own.
    */
-  private async takeIntoThread(where: Where, threadId: string, speaker: Speaker): Promise<string> {
-    const moved = this.host.store.moveScope(where.channelId, { scopeId: threadId, kind: "thread" });
-    const sessionId =
-      moved?.sessionId ?? (await this.host.sessionFor({ scopeId: threadId, kind: "thread", guildId: where.guildId }, speaker));
+  private async takeIntoThread(
+    where: Where,
+    threadId: string,
+    speaker: Speaker,
+    given: { sandbox?: boolean; folder?: string; mention?: Mention; prompt?: HeldPrompt },
+  ): Promise<string | null> {
     // The thread is the bot's: add whoever asked, so its answers reach them.
     await this.host.rest.rest.put(Routes.threadMembers(threadId, where.user.id)).catch((err: unknown) => {
       this.host.log(`discord: adding to thread failed: ${err instanceof Error ? err.message : String(err)}`);
     });
-    return sessionId;
+    const prior = this.host.store.scope(where.channelId);
+    if (prior) {
+      const settings = {
+        ...(given.sandbox !== undefined ? { sandbox: given.sandbox } : {}),
+        ...(given.folder ? { folder: given.folder } : {}),
+        ...(given.mention ? { mention: given.mention } : {}),
+      };
+      await this.host.offerThreadChoice({
+        threadId,
+        channelId: where.channelId,
+        sourceSessionId: prior.sessionId,
+        speaker,
+        creatorId: where.user.id,
+        guildId: where.guildId,
+        settings,
+        ...(given.prompt ? { prompt: given.prompt } : {}),
+      });
+      return null;
+    }
+    return this.host.sessionFor({ scopeId: threadId, kind: "thread", guildId: where.guildId }, speaker, given.sandbox !== false);
   }
 
   private async standaloneThread(
@@ -359,13 +408,18 @@ export class DiscordCommands {
     name: string | undefined,
     folder: string | undefined,
     mention: Mention | undefined,
+    sandbox?: boolean,
   ): Promise<void> {
     const created = (await this.host.rest.rest.post(Routes.threads(where.channelId), {
       body: { name: threadNameFrom(name, undefined), type: ChannelType.PublicThread, auto_archive_duration: 1440 },
     })) as { id: string };
-    const sessionId = await this.takeIntoThread(where, created.id, speaker);
-    if (folder) await this.host.engine.setSessionCwd(sessionId, folder);
-    if (mention) this.host.store.setDefaultMention(sessionId, mention);
+    const sessionId = await this.takeIntoThread(where, created.id, speaker, { sandbox, folder, mention });
+    // With a channel session to start off, the buttons carry these settings to whichever session is picked.
+    if (sessionId) {
+      if (sandbox !== undefined) await this.applySandbox(sessionId, sandbox, speaker);
+      if (folder) await this.host.engine.setSessionCwd(sessionId, folder);
+      if (mention) this.host.store.setDefaultMention(sessionId, mention);
+    }
     await r.note(`-# Started <#${created.id}>`);
   }
 
@@ -375,7 +429,7 @@ export class DiscordCommands {
     where: Where,
     speaker: Speaker,
     r: Responder,
-    form: { thread: boolean; threadName?: string; folder?: string; model?: ModelInfo; effort?: ReasoningLevel },
+    form: { thread: boolean; threadName?: string; folder?: string; model?: ModelInfo; effort?: ReasoningLevel; sandbox?: boolean },
   ): Promise<void> {
     const now = Date.now();
     for (const [k, f] of this.forms) if (f.expires < now) this.forms.delete(k);
@@ -385,6 +439,7 @@ export class DiscordCommands {
       thread: form.thread,
       ...(form.threadName ? { threadName: form.threadName } : {}),
       ...(form.folder ? { folder: form.folder } : {}),
+      ...(form.sandbox !== undefined ? { sandbox: form.sandbox } : {}),
       expires: now + FORM_TTL_MS,
     });
 
@@ -448,6 +503,25 @@ export class DiscordCommands {
               },
             ]
           : []),
+        ...(speaker.level === "owner"
+          ? [
+              {
+                type: ComponentType.Label as const,
+                label: "Sandbox",
+                component: {
+                  type: ComponentType.StringSelect as const,
+                  custom_id: "sandbox",
+                  options: [
+                    { label: "On", value: "on", ...(form.sandbox === true ? { default: true } : {}) },
+                    { label: "Off", value: "off", ...(form.sandbox === false ? { default: true } : {}) },
+                  ],
+                  required: false,
+                  min_values: 0,
+                  max_values: 1,
+                },
+              },
+            ]
+          : []),
       ],
     });
   }
@@ -461,8 +535,9 @@ export class DiscordCommands {
     }
     this.forms.delete(nonce);
     const need = catalogCommand(form.thread ? "thread" : "prompt").level;
-    if (!speaker || !meetsLevel(speaker.level, need)) return void (await r.note(refusal(speaker?.level ?? null, need)));
+    if (!speaker || !meetsLevel(commandLevel(speaker.level), need)) return void (await r.note(refusal(commandLevel(speaker?.level), need)));
     const values = formValues(i.data.components);
+    const chosen = speaker.level === "owner" ? values.get("sandbox")?.[0] : undefined;
     await this.prompt(
       where,
       speaker,
@@ -473,6 +548,7 @@ export class DiscordCommands {
         effort: values.get("effort")?.[0],
         folder: form.folder,
         threadName: form.threadName,
+        ...(chosen ? { sandbox: chosen === "on" } : form.sandbox !== undefined ? { sandbox: form.sandbox } : {}),
       },
       form.thread,
     );
@@ -496,10 +572,8 @@ export class DiscordCommands {
       return void (await r.note("-# Your messages here go to your own session again."));
     }
     const channel = await this.host.channelName(where.channelId);
-    const session = await this.host.engine.createSession({
-      title: `${speaker.author.name} in ${channel ? `#${channel}` : "Discord"}`,
-    });
-    store.setPersonal({ scopeId: where.channelId, userId: where.user.id, guildId: where.guildId, sessionId: session.id, sticky: true });
+    const sessionId = await this.host.newSession(`${speaker.author.name} in ${channel ? `#${channel}` : "Discord"}`, speaker);
+    store.setPersonal({ scopeId: where.channelId, userId: where.user.id, guildId: where.guildId, sessionId, sticky: true });
     await r.note("-# Your messages here now go to your own session.");
   }
 
@@ -508,8 +582,8 @@ export class DiscordCommands {
     if (where.isThread) return void (await r.note("-# Forks are for channels; a thread has its own session."));
     const scope = this.host.store.scope(where.channelId);
     if (!scope) return void (await r.note("-# Nothing to fork yet."));
-    const forked = await this.host.engine.forkSession(scope.sessionId);
-    this.host.store.setPersonal({ scopeId: where.channelId, userId: where.user.id, guildId: where.guildId, sessionId: forked.id, sticky: true });
+    const forked = await this.host.forkSandboxed(scope.sessionId);
+    this.host.store.setPersonal({ scopeId: where.channelId, userId: where.user.id, guildId: where.guildId, sessionId: forked, sticky: true });
     await r.note("-# forked! when we chat next, your messages will route to a session separate from the rest of the channel.");
   }
 
@@ -525,16 +599,28 @@ export class DiscordCommands {
       case "new": {
         store.unbindScope(where.channelId);
         await this.host.sessionFor({ scopeId: where.channelId, kind: scopeKindOf(place), guildId: where.guildId }, speaker);
-        return void (await r.note("-# a fresh session, just for you. the old one stays in teacode."));
+        return void (await r.note("-# a fresh session, just for you."));
       }
       case "resume": {
         const id = str(p, "session") ?? "";
         const meta = /^[\w-]+$/.test(id) ? await engine.store.loadMeta(id).catch(() => null) : null;
         if (!meta) return void (await r.note("-# No such session."));
+        // Only the owner may be here, but a friend never resumes one outside the sandbox.
+        if (speaker.level !== "owner" && !(await this.host.isSandboxed(meta.id))) {
+          return void (await r.note("-# That session runs outside the sandbox."));
+        }
         const personal = scopeKindOf(place) === "channel" ? store.personal(where.channelId, where.user.id) : null;
         if (personal?.sticky) store.setPersonal({ ...personal, sessionId: meta.id });
         else store.bindScope({ scopeId: where.channelId, kind: scopeKindOf(place), guildId: where.guildId, sessionId: meta.id });
         return void (await r.note(`-# Now talking to ${escapeText(meta.title)}`));
+      }
+      case "sandbox": {
+        if (speaker.level !== "owner") return void (await r.note(refusal(commandLevel(speaker.level), "owner")));
+        const on = str(p, "mode") === "on";
+        const { sessionId } = (await target(true))!;
+        if ((await this.host.isSandboxed(sessionId)) === on) return void (await r.note(`-# already ${on ? "in" : "outside"} the sandbox.`));
+        await this.host.setSandboxed(sessionId, on, speaker);
+        return void (await r.note(on ? "-# this session runs in the sandbox now." : "-# this session runs outside the sandbox now."));
       }
       case "model": {
         const model = findModel(chatModels(engine), str(p, "model") ?? "");
@@ -588,7 +674,11 @@ export class DiscordCommands {
       const rows = store.listAccess(where.guildId);
       if (rows.length === 0) return void (await r.note("-# No one but you yet."));
       const lines = rows.map(
-        (a) => `-# ${a.kind === "role" ? `<@&${a.subjectId}>` : `<@${a.subjectId}>`} can ${a.level}${a.guildId === ANY_GUILD && where.guildId ? " (everywhere)" : ""}`,
+        (a) => {
+          const who = a.kind === "role" ? `<@&${a.subjectId}>` : `<@${a.subjectId}>`;
+          const is = a.kind === "role" ? "are friends" : a.level === "none" ? "is blocked" : a.level === "owner" ? "is an owner" : "is a friend";
+          return `-# ${who} ${is}${a.guildId === ANY_GUILD && where.guildId && a.level !== "owner" ? " (everywhere)" : ""}`;
+        },
       );
       return void (await r.note(lines.join("\n")));
     }
@@ -599,10 +689,20 @@ export class DiscordCommands {
     const mention = kind === "role" ? `<@&${who}>` : `<@${who}>`;
     if (kind === "role" && !where.guildId) return void (await r.note("-# Roles work in servers only."));
     if (p.sub === "grant") {
-      const level = str(p, "level");
-      if (level !== "view" && level !== "chat" && level !== "drive") return void (await r.note("-# Pick a level."));
-      store.setAccess(where.guildId ?? ANY_GUILD, kind, who, level);
-      return void (await r.note(`-# ${mention} can ${level}`));
+      const level = str(p, "level") as DiscordLevel | undefined;
+      if (level !== "owner" && level !== "friend" && level !== "none") return void (await r.note("-# Pick a level."));
+      if (this.host.access.ownsApp(who)) return void (await r.note(`-# ${mention} owns teacode already.`));
+      if (kind === "role" && level === "owner") return void (await r.note("-# Owners are people, not roles."));
+      const scope = where.guildId ?? ANY_GUILD;
+      if (kind === "role") {
+        // A role's none is a revoke: a role can only make someone a friend.
+        store.setAccess(scope, kind, who, level === "friend" ? "friend" : null);
+        return void (await r.note(level === "friend" ? `-# ${mention} are friends` : `-# Revoked ${mention}`));
+      }
+      // A user's own row beats their roles'; owner is everywhere, and any other level replaces it.
+      if (store.isOwnerMarked(who)) store.setAccess(ANY_GUILD, kind, who, null);
+      store.setAccess(level === "owner" ? ANY_GUILD : scope, kind, who, level);
+      return void (await r.note(level === "none" ? `-# ${mention} is blocked` : `-# ${mention} is ${level === "owner" ? "an" : "a"} ${level}`));
     }
     if (p.sub === "revoke") {
       if (where.guildId) store.setAccess(where.guildId, kind, who, null);
@@ -611,14 +711,14 @@ export class DiscordCommands {
     }
   }
 
-  /** `/teacode models`: the models everyone but the owner may use. They are edited as the list in effect now (the daemon's default, until set). */
+  /** `/teacode models`: the models friends may use. They are edited as the list in effect now (the daemon's default, until set). */
   private async guestModels(r: Responder, p: ParsedOptions): Promise<void> {
     const engine = this.host.engine;
     const current = this.host.guestModels();
     if (p.sub === "list") {
       const icon = (m: ModelInfo) => providerGlyph(this.host.emoji(), m.provider);
       const lines = current.map((m, i) => `-# ${icon(m)}${escapeText(modelName(m))}${i === 0 ? " (default)" : ""}`);
-      return void (await r.note(lines.join("\n") || "-# No models to offer yet."));
+      return void (await r.note(lines.join("\n") || "-# No models available."));
     }
     const input = str(p, "model") ?? "";
     const model = findModel(chatModels(engine), input);
@@ -662,6 +762,7 @@ export class DiscordCommands {
       speaker,
       text,
       attachments: images,
+      guildId: where.guildId,
       // The answer replies to the message itself; it isn't the session's to route replies by.
       trigger: {
         channelId: where.channelId,
@@ -680,7 +781,7 @@ export class DiscordCommands {
     const p = parseOptions(i.data.options);
     const option = cmd && p.focused ? optionsFor(cmd, p).find((o) => o.name === p.focused) : undefined;
     const speaker = this.host.access.speaker(where.user, where.guildId, where.member);
-    if (!cmd || !option?.autocomplete || !speaker || !meetsLevel(speaker.level, levelFor(cmd, p))) {
+    if (!cmd || !option?.autocomplete || !speaker || !meetsLevel(commandLevel(speaker.level), levelFor(cmd, p))) {
       await r.autocomplete([]);
       return;
     }

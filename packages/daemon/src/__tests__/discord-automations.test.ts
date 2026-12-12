@@ -365,7 +365,7 @@ describe("running under the grant", () => {
   });
 
   test("a guest creator who loses teacode access pauses it", async () => {
-    h.server.discord.store!.setAccess(GUILD, "user", GUEST.id, "chat");
+    h.server.discord.store!.setAccess(GUILD, "user", GUEST.id, "friend");
     const { id, card } = await addApproved({ script: { name: "g.ts", source: "console.log('guest run')" }, trigger: { event: "message", match: "^!g" } }, GUEST);
     expect(card.respondent).toEqual({ id: `discord:${GUEST.id}`, name: "Guest" });
     expect(automations().get(id)!.creator.discordId).toBe(GUEST.id);
@@ -474,7 +474,7 @@ describe("/teacode automations", () => {
   const textOf = (cb: Record<string, any>) => JSON.stringify(cb.data?.components ?? cb.data?.content ?? "");
 
   test("the owner sees all and can pause; others see their own; strangers are refused", async () => {
-    h.server.discord.store!.setAccess(GUILD, "user", GUEST.id, "chat");
+    h.server.discord.store!.setAccess(GUILD, "user", GUEST.id, "friend");
     const mine = await addApproved({ script: { name: "o.ts", source: "1" }, trigger: { cron: "@daily" }, name: "Owner job" });
     const theirs = await addApproved({ script: { name: "g.ts", source: "2" }, trigger: { cron: "@hourly" }, name: "Guest job" }, GUEST);
 
@@ -547,7 +547,7 @@ describe("what a guest's automation hears", () => {
           }
         : { id: c.params.id, type: 0, name: "general", guild_id: GUILD },
     );
-    h.server.discord.store!.setAccess(GUILD, "user", GUEST.id, "chat");
+    h.server.discord.store!.setAccess(GUILD, "user", GUEST.id, "friend");
   });
 
   test("a private channel is refused at creation; events from channels they can't view run nothing", async () => {

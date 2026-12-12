@@ -130,7 +130,7 @@ describe("browse", () => {
   });
 
   test("someone else's press on a panel is refused as expired", async () => {
-    h.server.discord.store!.setAccess("G1", "user", GUEST.id, "drive");
+    h.server.discord.store!.setAccess("G1", "user", GUEST.id, "friend");
     const root = await h.callback(workspace("browse"));
     const cb = await h.callback(press(idFor(root.data.components, "down"), GUEST));
     expect(cb.data.components).toEqual([{ type: 10, content: EXPIRED }]);
@@ -234,8 +234,8 @@ describe("open", () => {
 
 describe("guests", () => {
   beforeEach(() => {
-    h.server.discord.store!.setAccess("G1", "user", GUEST.id, "chat");
-    h.server.discord.store!.setAccess("G1", "user", STRANGER.id, "view");
+    h.server.discord.store!.setAccess("G1", "user", GUEST.id, "friend");
+    h.server.discord.store!.setAccess("G1", "user", STRANGER.id, "none");
   });
 
   test("don't see secrets or links in the listing", async () => {
@@ -266,9 +266,9 @@ describe("guests", () => {
     expect(shown(notes)).toContain("short notes");
   });
 
-  test("view-level users can't use /workspace at all", async () => {
+  test("blocked users can't use /workspace at all", async () => {
     const cb = await h.callback(workspace("browse", {}, STRANGER));
-    expect(cb.data.content).toBe("-# That needs chat access.");
+    expect(cb.data.content).toBe("-# You don't have access to teacode here.");
   });
 
   test("autocomplete offers what the guest may open, and no secrets", async () => {
@@ -286,12 +286,8 @@ describe("guests", () => {
 });
 
 describe("cd and branch", () => {
-  test("need drive; a drive guest moves within the folder only; the owner anywhere", async () => {
-    h.server.discord.store!.setAccess("G1", "user", GUEST.id, "chat");
-    const chat = await h.callback(workspace("cd", { folder: "src" }, GUEST));
-    expect(chat.data.content).toBe("-# That needs drive access.");
-
-    h.server.discord.store!.setAccess("G1", "user", GUEST.id, "drive");
+  test("a friend moves within the folder only; the owner anywhere", async () => {
+    h.server.discord.store!.setAccess("G1", "user", GUEST.id, "friend");
     const away = await h.callback(workspace("cd", { folder: outside }, GUEST));
     expect(away.data.content).toBe("-# That's outside the session's folder.");
     const link = await h.callback(workspace("cd", { folder: "linked" }, GUEST));
@@ -305,7 +301,7 @@ describe("cd and branch", () => {
     expect((await h.engine.store.loadMeta(sessionId))!.cwd).toBe(outside);
   });
 
-  test("branch switches (or makes) a branch, for drive and up", async () => {
+  test("branch switches (or makes) a branch, for friends and the owner", async () => {
     const git = (...args: string[]) => {
       const r = Bun.spawnSync(["git", "-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd: ws });
       if (r.exitCode !== 0) throw new Error(r.stderr.toString());
@@ -315,12 +311,9 @@ describe("cd and branch", () => {
     git("commit", "-q", "-m", "first");
     git("branch", "other");
 
-    h.server.discord.store!.setAccess("G1", "user", GUEST.id, "chat");
-    expect((await h.callback(workspace("branch", { name: "other" }, GUEST))).data.content).toBe("-# That needs drive access.");
-
+    h.server.discord.store!.setAccess("G1", "user", GUEST.id, "friend");
     const made = await h.callback(workspace("branch", { name: "feature/x" }));
     expect(made.data.content).toBe("-# Made and switched to feature/x");
-    h.server.discord.store!.setAccess("G1", "user", GUEST.id, "drive");
     const switched = await h.callback(workspace("branch", { name: "other" }, GUEST));
     expect(switched.data.content).toBe("-# Switched to other");
     const head = Bun.spawnSync(["git", "branch", "--show-current"], { cwd: ws }).stdout.toString().trim();

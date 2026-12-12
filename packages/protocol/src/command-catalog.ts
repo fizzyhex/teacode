@@ -19,7 +19,7 @@ export type CommandOptionType = "string" | "integer" | "boolean" | "user" | "rol
 /** What an option's autocomplete offers. */
 export type AutocompleteSource =
   | "model"
-  /** The models guests may use now (`/teacode models remove`). */
+  /** The models friends may use now (`/teacode models remove`). */
   | "guest-model"
   | "effort"
   | "folder"
@@ -91,7 +91,8 @@ const promptOptions: readonly CommandOption[] = [
   { name: "text", description: "What to ask (leave out to write it in a form)", type: "string", maxLength: 4000 },
   { name: "model", description: "Who answers", type: "string", autocomplete: "model" },
   { name: "effort", description: "Reasoning effort", type: "string", autocomplete: "effort" },
-  { name: "folder", description: "The session's working folder", type: "string", autocomplete: "folder", level: "drive" },
+  { name: "folder", description: "The session's working folder", type: "string", autocomplete: "folder", level: "owner" },
+  { name: "sandbox", description: "Run in the sandbox (the default) or outside it", type: "boolean", level: "owner" },
 ];
 
 export const COMMAND_CATALOG: readonly CatalogCommand[] = [
@@ -204,6 +205,23 @@ export const COMMAND_CATALOG: readonly CatalogCommand[] = [
       },
       { name: "new", description: "A fresh session for this channel", level: "drive" },
       {
+        name: "sandbox",
+        description: "Run this session in the sandbox or outside it",
+        level: "owner",
+        options: [
+          {
+            name: "mode",
+            description: "On or off",
+            type: "string",
+            required: true,
+            choices: [
+              { name: "on", value: "on" },
+              { name: "off", value: "off" },
+            ],
+          },
+        ],
+      },
+      {
         name: "resume",
         description: "Talk to another of your sessions here",
         level: "owner",
@@ -231,13 +249,13 @@ export const COMMAND_CATALOG: readonly CatalogCommand[] = [
               { name: "who", description: "A user or role", type: "mentionable", required: true },
               {
                 name: "level",
-                description: "What they may do",
+                description: "Owner: full access. Friend: talks to teacode in the sandbox. None: ignored",
                 type: "string",
                 required: true,
                 choices: [
-                  { name: "view", value: "view" },
-                  { name: "chat", value: "chat" },
-                  { name: "drive", value: "drive" },
+                  { name: "owner", value: "owner" },
+                  { name: "friend", value: "friend" },
+                  { name: "none", value: "none" },
                 ],
               },
             ],
@@ -253,24 +271,24 @@ export const COMMAND_CATALOG: readonly CatalogCommand[] = [
       },
       {
         name: "models",
-        description: "Which models everyone else may use",
+        description: "Which models friends may use",
         subcommands: [
-          { name: "list", description: "The models everyone else may use", level: "owner" },
+          { name: "list", description: "The models friends may use", level: "owner" },
           {
             name: "add",
-            description: "Let everyone else use a model",
+            description: "Let friends use a model",
             level: "owner",
             options: [{ name: "model", description: "The model", type: "string", required: true, autocomplete: "model" }],
           },
           {
             name: "remove",
-            description: "Take a model away from everyone else",
+            description: "Take a model away from friends",
             level: "owner",
             options: [{ name: "model", description: "The model", type: "string", required: true, autocomplete: "guest-model" }],
           },
           {
             name: "default",
-            description: "The model everyone else gets unless they pick another",
+            description: "The model friends get unless they pick another",
             level: "owner",
             options: [{ name: "model", description: "The model", type: "string", required: true, autocomplete: "model" }],
           },

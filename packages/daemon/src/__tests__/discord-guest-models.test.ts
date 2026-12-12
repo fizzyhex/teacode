@@ -24,7 +24,7 @@ beforeEach(async () => {
   h.engine.registry.registerModels([MODEL, DEEP, THIRD]);
   owner = await h.configured();
   // Guests may chat and drive in G1.
-  h.server.discord.store!.setAccess("G1", "user", GUEST.id, "drive");
+  h.server.discord.store!.setAccess("G1", "user", GUEST.id, "friend");
 });
 afterEach(async () => {
   await h.close();
@@ -259,7 +259,7 @@ describe("agents on a guest's turn", () => {
       const refused = await h.engine.delegateSubagent({ sessionId, prompt: "look", model: "mock/third-test" });
       expect(refused.isError).toBe(true);
       expect(refused.content).toBe(
-        "Delegate error: This turn was prompted on Discord by a guest; Third Test is not in the models the owner allows: Claude Test, Deep Test.",
+        "Delegate error: This turn was prompted on Discord by a friend; Third Test is not in the models the owner allows: Claude Test, Deep Test.",
       );
       expect(refused.subagentId).toBeUndefined();
       // No model said: the turn's own, which is in the list.
@@ -313,7 +313,7 @@ describe("agents on a guest's turn", () => {
       const refused = await h.engine.switchResponder({ sessionId, ticket: t.id });
       expect(refused.ok).toBe(false);
       expect(refused.content).toBe(
-        "This turn was prompted on Discord by a guest; Third Test is not in the models the owner allows: Claude Test, Deep Test.",
+        "This turn was prompted on Discord by a friend; Third Test is not in the models the owner allows: Claude Test, Deep Test.",
       );
       expect(h.engine.switchTickets.get(t.id)?.state).toBe("open");
     });

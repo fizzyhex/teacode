@@ -1,0 +1,42 @@
+// An in-memory SandboxControl for the Discord tests: it remembers which sessions
+// are sandboxed, forks through the engine, and lets a test say what is available
+// and which turns are running.
+
+import type { SessionEngine } from "../../engine/session-engine.ts";
+import type { NetworkAsker, SandboxAvailability, SandboxControl } from "../../sandbox/types.ts";
+
+export class FakeSandbox implements SandboxControl {
+  readonly sandboxed = new Set<string>();
+  readonly running = new Set<string>();
+  /** Every setSandboxed call, in order. */
+  readonly calls: { id: string; on: boolean }[] = [];
+  readonly forks: { from: string; id: string; title?: string }[] = [];
+  state: SandboxAvailability = { ok: true };
+  asker: NetworkAsker | null = null;
+
+  constructor(private readonly engine: Pick<SessionEngine, "forkSession">) {}
+
+  async availability(): Promise<SandboxAvailability> {
+    return this.state;
+  }
+  async isSandboxed(sessionId: string): Promise<boolean> {
+    return this.sandboxed.has(sessionId);
+  }
+  async setSandboxed(sessionId: string, on: boolean): Promise<void> {
+    this.calls.push({ id: sessionId, on });
+    if (on) this.sandboxed.add(sessionId);
+    else this.sandboxed.delete(sessionId);
+  }
+  async forkSandboxed(sessionId: string, opts?: { title?: string }): Promise<string> {
+    const forked = await this.engine.forkSession(sessionId, opts?.title ? { title: opts.title } : undefined);
+    this.sandboxed.add(forked.id);
+    this.forks.push({ from: sessionId, id: forked.id, ...(opts?.title ? { title: opts.title } : {}) });
+    return forked.id;
+  }
+  isTurnRunning(sessionId: string): boolean {
+    return this.running.has(sessionId);
+  }
+  setNetworkAsker(asker: NetworkAsker | null): void {
+    this.asker = asker;
+  }
+}

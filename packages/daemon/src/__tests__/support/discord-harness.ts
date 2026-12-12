@@ -22,6 +22,7 @@ import { DaemonRpcServer, type RpcServerOptions } from "../../server/rpc-server.
 import type { BuiltEmoji } from "../../discord/emoji/build.ts";
 import { EMOJI_CATALOG } from "../../discord/emoji/catalog.ts";
 import { startFakeDiscord, type FakeDiscord } from "./fake-discord.ts";
+import { FakeSandbox } from "./fake-sandbox.ts";
 import { sleep, TestClient } from "./rpc-client.ts";
 
 export const MODEL: ModelInfo = {
@@ -104,6 +105,8 @@ export interface Harness {
   fake: FakeDiscord;
   adapter: ScriptedAdapter;
   engine: SessionEngine;
+  /** The sandbox the adapter sees: every session it makes is sandboxed here. */
+  sandbox: FakeSandbox;
   server: DaemonRpcServer;
   /** Messages the bot created (REST and interaction responses), in order. */
   posted: Posted[];
@@ -202,6 +205,7 @@ export async function discordHarness(): Promise<Harness> {
     fake,
     adapter,
     engine,
+    sandbox: new FakeSandbox(engine),
     server: null as unknown as DaemonRpcServer,
     posted,
     callbacks,
@@ -219,7 +223,7 @@ export async function discordHarness(): Promise<Harness> {
         pwa: null,
         idleProbe: null,
         pushSettleMs: 0,
-        discord: { api: fake.api, settleMs: 20, typingRenewMs: 80, emojiBuild: async () => [], chunkDelayMs: () => 5, ...discord },
+        discord: { api: fake.api, settleMs: 20, typingRenewMs: 80, emojiBuild: async () => [], chunkDelayMs: () => 5, sandbox: h.sandbox, ...discord },
         ...extra,
       });
       const url = h.server.start().url;

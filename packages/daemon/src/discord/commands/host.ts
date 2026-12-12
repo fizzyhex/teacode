@@ -9,6 +9,7 @@ import type { EmojiSet } from "../emoji/sync.ts";
 import type { Trigger } from "../presence.ts";
 import type { DiscordRest } from "../rest.ts";
 import type { MentionNames } from "../router.ts";
+import type { ThreadOffer } from "../thread-choice.ts";
 import type { DiscordStore, ScopeKind, ScopeRow } from "../store.ts";
 
 export interface SubmitOptions {
@@ -20,6 +21,8 @@ export interface SubmitOptions {
   mentions?: Mention[];
   noFollowUp?: boolean;
   trigger: Trigger;
+  /** The server it happened in (null: a DM), for a friend's personal fork. */
+  guildId?: string | null;
   /** Record the trigger message as the session's, so replies to it route there. */
   record: boolean;
 }
@@ -35,9 +38,18 @@ export interface CommandHost {
   readonly denyRoots: readonly string[];
   /** The application emoji synced so far (empty until the sync is done). */
   emoji(): EmojiSet;
-  /** The scope's shared session, made on first use. */
-  sessionFor(scope: Omit<ScopeRow, "sessionId">, speaker: Speaker): Promise<string>;
+  /** The scope's shared session, made on first use (sandboxed, unless the owner says `sandboxed: false`). */
+  sessionFor(scope: Omit<ScopeRow, "sessionId">, speaker: Speaker, sandboxed?: boolean): Promise<string>;
+  /** A new, sandboxed session (throws a refusal, to show the user, when the sandbox can't run). */
+  newSession(title: string, speaker: Speaker): Promise<string>;
+  /** A sandboxed copy of a session. */
+  forkSandboxed(sessionId: string): Promise<string>;
+  isSandboxed(sessionId: string): Promise<boolean>;
+  /** The owner turning a session's sandbox on (needs it working) or off. */
+  setSandboxed(sessionId: string, on: boolean, speaker: Speaker): Promise<void>;
   channelName(channelId: string): Promise<string | undefined>;
+  /** A thread off an earlier session: post its start buttons and hold its prompt until one is pressed. */
+  offerThreadChoice(offer: ThreadOffer): Promise<void>;
   /** Send into a session as the speaker, with the reaction and typing on the trigger. */
   submit(opts: SubmitOptions): Promise<void>;
   /** The models guests may use, the first being their default (`settings.discord.guestModels`). */
@@ -70,15 +82,14 @@ export async function routedSession(
   speaker: Speaker,
   userId: string,
   create: boolean,
+  sandboxed = true,
 ): Promise<{ sessionId: string; personal: boolean } | null> {
   const kind = scopeKindOf(place);
-  if (kind === "channel") {
-    const personal = host.store.personal(place.channelId, userId);
-    if (personal?.sticky) return { sessionId: personal.sessionId, personal: true };
-  }
+  const personal = host.store.personal(place.channelId, userId);
+  if (personal?.sticky) return { sessionId: personal.sessionId, personal: true };
   const scope = host.store.scope(place.channelId);
   if (scope) return { sessionId: scope.sessionId, personal: false };
   if (!create) return null;
-  const sessionId = await host.sessionFor({ scopeId: place.channelId, kind, guildId: place.guildId }, speaker);
+  const sessionId = await host.sessionFor({ scopeId: place.channelId, kind, guildId: place.guildId }, speaker, sandboxed);
   return { sessionId, personal: false };
 }

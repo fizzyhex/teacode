@@ -131,7 +131,7 @@ function Connected() {
 }
 
 /**
- * Models for everyone else: the owner may use any; guests get these, the first
+ * Models for friends: the owner may use any; friends get these, the first
  * being their default. Checking a model adds it, "Default" moves it first.
  */
 function GuestModels() {
@@ -182,8 +182,8 @@ function GuestModels() {
 
   return (
     <section class="mesh-section">
-      <h3 class="mesh-section-label">Models for everyone else</h3>
-      <p class="discord-lede">You can use any model. Everyone else gets these, and the first answers unless they pick another.</p>
+      <h3 class="mesh-section-label">Models for friends</h3>
+      <p class="discord-lede">You can use any model. Friends get these, and the first answers unless they pick another.</p>
       <div class="mesh-card">
         {allowed.map((m, i) => row(m, true, i === 0))}
         {rest.map((m) => row(m, false, false))}

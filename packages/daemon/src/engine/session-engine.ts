@@ -105,7 +105,8 @@ import {
 } from "../context/system-prompt.ts";
 import { formatSize } from "../tools/file-tools.ts";
 import { bunScriptCommand } from "../runtime.ts";
-import { ShellManager } from "../tools/shell.ts";
+import { resolveBashExecutable, ShellManager } from "../tools/shell.ts";
+import { SandboxService, type SandboxServiceDeps } from "../sandbox/service.ts";
 import { parseYieldArg } from "../tools/bash-tool-schema.ts";
 import { resolveFilePath } from "../tools/file-tools.ts";
 import { executeWebFetch, executeWebSearch } from "../tools/web-tools.ts";
@@ -266,6 +267,9 @@ export class SessionEngine {
   /** MCP servers every agent reaches through the teacode MCP server and `tc mcp`. */
   readonly mcp: McpHub;
   readonly shells: ShellManager;
+  /** Sandboxed sessions (sandbox/): their workers, network grants and kept write grants. */
+  readonly sandbox: SandboxService;
+  private daemonHttpUrl: string | undefined;
   /** Approval modes and reviewers (see approvals/). */
   readonly approvals: Approvals;
   /** teacode's models as Anthropic models for Claude Code's classifier (served at `/anthropic/<secret>/`). */
@@ -364,7 +368,15 @@ export class SessionEngine {
   private readonly pendingSecondAnswers = new Map<string, { target: Mention; from: string; text: string }[]>();
 
   constructor(
-    opts: { store?: SessionStore; registry?: ModelRegistry; macros?: MacroRegistry; skills?: SkillRegistry; mcp?: McpHub } = {},
+    opts: {
+      store?: SessionStore;
+      registry?: ModelRegistry;
+      macros?: MacroRegistry;
+      skills?: SkillRegistry;
+      mcp?: McpHub;
+      /** Overrides for the sandbox core (tests: a fake worker, availability, staging). */
+      sandbox?: Partial<SandboxServiceDeps>;
+    } = {},
   ) {
     this.store = opts.store ?? new SessionStore();
     this.registry = opts.registry ?? new ModelRegistry();
@@ -432,6 +444,23 @@ export class SessionEngine {
         }
       },
     });
+
+    this.sandbox = new SandboxService({
+      store: this.store,
+      home: teacodeHome(),
+      isTurnRunning: (sessionId) => this.isTurnRunning(sessionId),
+      fork: async (sessionId, forkOpts) => (await this.forkSession(sessionId, { ...forkOpts, sandboxed: true })).id,
+      sessionChanged: (sessionId) => void this.emitSessionUpdated(sessionId),
+      daemonUrl: () => this.daemonHttpUrl,
+      shell: () => {
+        const shell = resolveBashExecutable();
+        return shell.kind === "bash" ? shell.binary : null;
+      },
+      ...opts.sandbox,
+    });
+    this.shells.setSandbox(this.sandbox);
+    // Kept write grants of sessions deleted while the daemon was down, and expired network grants.
+    void this.sandbox.sweepOnStart();
 
     const turnKeyOf = (sessionId: string, subagentId?: string) => (subagentId ? `${sessionId}:${subagentId}` : sessionId);
     this.approvals = new Approvals({
@@ -618,6 +647,7 @@ export class SessionEngine {
 
   /** Where agents call back (`/api/*`) and the bearer token they must send. */
   setDaemonHttpUrl(url: string, token?: string): void {
+    this.daemonHttpUrl = url;
     this.shells.setDaemonHttpUrl(url, token);
     this.registry.setDaemonHttpUrl(url, token);
     this.anthropicGateway.setDaemonUrl(url);
@@ -1358,7 +1388,7 @@ export class SessionEngine {
    * conversations are forked with it where they can be; otherwise the fork's
    * first turn replays the transcript. Announced like a new session.
    */
-  async forkSession(sessionId: string, opts: { title?: string } = {}): Promise<SessionSummary> {
+  async forkSession(sessionId: string, opts: { title?: string; sandboxed?: boolean } = {}): Promise<SessionSummary> {
     if (isPeerSessionRef(sessionId)) {
       throw new Error("That session is on another device: only sessions on this device can be forked here.");
     }
@@ -1367,7 +1397,9 @@ export class SessionEngine {
     const inFlight = this.activeTurns.has(sessionId) || Boolean(src.inFlightTurnId);
     const { meta } = await this.store.forkSession(sessionId, newSessionId(), { title: opts.title, cutInFlight: inFlight });
     // Mid-turn, the vendor's conversation already holds part of the running turn.
-    if (!inFlight) this.registry.forkNative(sessionId, meta.id);
+    // A sandboxed fork replays instead: a vendor's own conversation would carry
+    // on outside the sandbox (S3 decides how vendors run sandboxed).
+    if (!inFlight && !opts.sandboxed) this.registry.forkNative(sessionId, meta.id);
     this.watcher.watchSession(meta.id);
     const summary = this.enrichSummary(this.store.toSummary(meta, 0, 0));
     this.emit({ type: "session.updated", session: summary });
@@ -1528,6 +1560,8 @@ export class SessionEngine {
     this.stopSession(id);
     await this.watcher.unwatchSession(id);
     const autoCwd = (await this.store.loadMeta(id))?.autoCwd;
+    // Its sandbox worker stops, and srt's kept write grants on its folders go.
+    await this.sandbox.onSessionDeleted(id);
     await this.store.deleteSession(id);
     // The folder made for the session goes too, but only when nothing was put in it.
     if (autoCwd) await removeEmptyFolder(autoCwd);
@@ -1685,8 +1719,10 @@ export class SessionEngine {
     const args = opts?.args ?? [];
     const meta = await this.store.loadMeta(sessionId);
     const cwd = meta?.cwd || undefined;
+    // A sandboxed session's scripts run in its sandbox: through its shells, never a bare spawn.
+    const sandboxed = meta?.sandbox?.enabled === true;
 
-    if (opts?.inline || args.length > 0) {
+    if ((opts?.inline || args.length > 0) && !sandboxed) {
       const { cmd, argv } = this.resolveScriptCommand(resolvedScript, args);
       const started = Date.now();
       const result = await new Promise<{ exitCode: number | null; stdout: string; stderr: string }>(
@@ -1740,7 +1776,7 @@ export class SessionEngine {
       };
     }
 
-    const { cmd, argv } = this.resolveScriptCommand(resolvedScript, []);
+    const { cmd, argv } = this.resolveScriptCommand(resolvedScript, sandboxed ? args : []);
     const shellCmd = `${cmd} ${argv.map((a) => `"${a.replace(/"/g, '\\"')}"`).join(" ")}`;
     await this.shells.runShell({
       sessionId,
@@ -1781,6 +1817,7 @@ export class SessionEngine {
     meta.cwd = cwd?.trim() || "~";
     meta.cwdPending = false;
     await this.store.saveMeta(meta);
+    await this.sandbox.onCwdChanged(sessionId);
     const summary = this.enrichSummary(this.store.toSummary(meta, 0, 0));
     this.emit({ type: "session.updated", session: summary });
     return summary;
@@ -2957,6 +2994,12 @@ export class SessionEngine {
         agentText = `${agentText}\n\n${formatNote(extra.tip)}`;
       }
     }
+    // A sandboxed session's agent learns its limits once per context window (static text, for caching).
+    if (meta.sandbox?.enabled && !tipSentInWindow(meta, "sandboxTipSent", tipWindow)) {
+      markTipSent(meta, "sandboxTipSent", tipWindow);
+      const note = formatNote(this.sandbox.agentNote(meta));
+      agentText = agentText ? `${agentText}\n\n${note}` : note;
+    }
 
     const primaryMention = addressed[0] ?? meta.activeAgents[0];
     const resolvedPrimary = primaryMention
@@ -3166,7 +3209,15 @@ export class SessionEngine {
     if (!ctrl) return false;
     ctrl.abort();
     this.activeTurns.delete(key);
+    this.sandbox.onTurnEnded(sessionId);
     return true;
+  }
+
+  /** Whether any turn of the session (its main agent's or a subagent's) is running. */
+  isTurnRunning(sessionId: string): boolean {
+    if (this.activeTurns.has(sessionId)) return true;
+    for (const key of this.activeTurns.keys()) if (key.startsWith(`${sessionId}:`)) return true;
+    return false;
   }
 
   /** The agent the main conversation talks to now (the running one, else the session's active agent). */
@@ -4011,6 +4062,8 @@ export class SessionEngine {
     } finally {
       if (this.activeTurns.get(turnKey) === abortController) this.activeTurns.delete(turnKey);
       this.activeTurnInfo.delete(turnKey);
+      // "Just this turn" network answers end with the session's last running turn.
+      this.sandbox.onTurnEnded(sessionId);
       // A vendor tool still open when its turn was stopped or interrupted never
       // got an ending from the agent: it was interrupted, not left running.
       if (abortController.signal.aborted) {
@@ -5178,6 +5231,7 @@ export class SessionEngine {
     for (const ctrl of this.activeTurns.values()) ctrl.abort();
     this.activeTurns.clear();
     this.shells.killAll();
+    await this.sandbox.shutdown().catch(() => {});
     this.registry.shutdown();
     await this.mcp.shutdown().catch(() => {});
     await this.watcher.closeAll();

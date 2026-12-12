@@ -119,6 +119,11 @@ export function ensureTeacodeBinShims(binDir: string): string {
   return binDir;
 }
 
+/** The tc CLI as one JS file (null when it can't be built): what sandboxed shells run `tc` with from source. */
+export function buildCliBundle(): Promise<string | null> {
+  return bundleCli();
+}
+
 /** Settles once `binDir`'s shims run the bundled CLI (true) or keep running the source (false). */
 export function whenBundled(binDir: string): Promise<boolean> {
   return bundled.get(binDir) ?? Promise.resolve(false);

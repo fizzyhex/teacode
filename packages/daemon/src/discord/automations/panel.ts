@@ -17,7 +17,7 @@ import {
   type APIMessageTopLevelComponent,
 } from "discord-api-types/v10";
 import { meetsLevel } from "@teacode/protocol/command-catalog";
-import type { Speaker } from "../access.ts";
+import { commandLevel, type Speaker } from "../access.ts";
 import { parseOptions, Responder, whereOf } from "../commands/interaction.ts";
 import { buttonEmoji, glyph } from "../glyphs.ts";
 import { actionRow, textDisplay } from "../render/components.ts";
@@ -51,7 +51,7 @@ export class AutomationPanel {
     if (!host || !where) return;
     const r = new Responder(host.rest.rest, host.applicationId, i, { deferMs: this.opts.deferMs, log: this.opts.log });
     const speaker = host.access.speaker(where.user, where.guildId, where.member);
-    const allowed = Boolean(speaker && meetsLevel(speaker.level, "chat"));
+    const allowed = Boolean(speaker && meetsLevel(commandLevel(speaker.level), "chat"));
     try {
       if (i.type === InteractionType.ApplicationCommandAutocomplete) {
         const p = parseOptions(i.data.options);

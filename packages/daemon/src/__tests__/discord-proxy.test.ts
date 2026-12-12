@@ -1,3 +1,4 @@
+import { FakeSandbox } from "./support/fake-sandbox.ts";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -456,7 +457,7 @@ beforeEach(async () => {
     pwa: null,
     idleProbe: null,
     pushSettleMs: 0,
-    discord: { api: fake.api, settleMs: 20, typingRenewMs: 10_000 },
+    discord: { api: fake.api, settleMs: 20, typingRenewMs: 10_000, sandbox: new FakeSandbox(engine) },
   });
   url = server.start().url;
   http = url.replace(/^ws/, "http");
@@ -651,7 +652,7 @@ describe("cards and grants", () => {
   });
 
   test("only the respondent or the owner may answer", async () => {
-    server.discord.store!.setAccess(GUILD, "user", GUEST.id, "chat");
+    server.discord.store!.setAccess(GUILD, "user", GUEST.id, "friend");
     const { sessionId, cap } = await startTurn(GUEST);
     // The guest lacks Manage Roles: refused before any card.
     expect((await api(cap, "api", { method: "POST", route: `/guilds/${GUILD}/roles`, body: { name: "x" } })).status).toBe(403);
@@ -757,7 +758,7 @@ describe("context note", () => {
 describe("security regressions", () => {
   const asGuest = async (roles: string[] = []) => {
     guestRoles = roles;
-    server.discord.store!.setAccess(GUILD, "user", GUEST.id, "chat");
+    server.discord.store!.setAccess(GUILD, "user", GUEST.id, "friend");
     return startTurn(GUEST);
   };
 

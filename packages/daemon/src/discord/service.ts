@@ -5,6 +5,7 @@
 
 import { join } from "node:path";
 import {
+  ChannelType,
   GatewayDispatchEvents,
   InteractionResponseType,
   InteractionType,
@@ -20,6 +21,7 @@ import type { APIAttachment } from "discord-api-types/v10";
 import { ModelPolicyError, type ChatSendOptions, type SessionEngine } from "../engine/session-engine.ts";
 import { readSettings, writeSettings, type DiscordSettings } from "../storage/settings.ts";
 import { DiscordAccess, type Speaker } from "./access.ts";
+import type { SandboxControl } from "../sandbox/types.ts";
 import { parseDetailsCustomId, postAnswer, postErrorNote, type AnswerTarget } from "./answer.ts";
 import { renderToolDetails, turnTools } from "./details.ts";
 import { createGateway, GATEWAY_INTENTS, type Gateway } from "./gateway.ts";
@@ -30,6 +32,7 @@ import { createRest, discordApiBase, DiscordRest } from "./rest.ts";
 import { cleanContent, routeMessage } from "./router.ts";
 import { checkToken, installUrl } from "./setup.ts";
 import { DiscordStore, type ScopeRow } from "./store.ts";
+import { THREAD_CHOICE_TTL_MS, ThreadChoices, type ThreadChoiceHost } from "./thread-choice.ts";
 import { buildAllEmoji, type BuiltEmoji } from "./emoji/build.ts";
 import { syncEmojis, type EmojiSet } from "./emoji/sync.ts";
 import { EMPTY_EMOJI, emojiLookup, glyph, reaction } from "./glyphs.ts";
@@ -69,6 +72,8 @@ export interface DiscordServiceOptions {
   emojiBuild?: () => Promise<BuiltEmoji[]>;
   /** The clock Share's clipboard expires by (tests). */
   now?: () => number;
+  /** Instead of the sandbox the daemon passes in `attach` (tests). */
+  sandbox?: SandboxControl;
   log?: (msg: string) => void;
 }
 
@@ -86,7 +91,14 @@ export interface DiscordAttachDeps {
   inviteLabel?: (inviteId: string) => string | undefined;
   /** The settings changed outside an RPC (a Discord command): tell the clients. */
   settingsChanged?: () => void;
+  /** The sandbox core: every session this adapter makes runs in it. Absent: nothing can run (fails closed). */
+  sandbox?: SandboxControl;
 }
+
+/** Why no session could be made or used: told to the user as a quiet note. */
+export class SandboxRefused extends Error {}
+
+const NO_SANDBOX = "the sandbox isn't set up on this device";
 
 /** The running bot's REST client, store, access and identity, for the agent proxy. */
 export interface DiscordProxyContext {
@@ -142,6 +154,8 @@ interface Running {
   status: StatusCards;
   /** Messages from teacode's other clients, mirrored into the bound channel (mirror.ts). */
   mirror: Mirror;
+  /** Thread start buttons (thread-choice.ts). */
+  choices: ThreadChoices;
 }
 
 const sectionSeq = (id: string): number | null => {
@@ -160,6 +174,7 @@ export class DiscordService {
   private readonly pending = new Set<Promise<unknown>>();
   private readonly log: (msg: string) => void;
   private automations: DiscordAutomationsHook | null = null;
+  private threadChoiceTtlMs = THREAD_CHOICE_TTL_MS;
 
   constructor(private readonly opts: DiscordServiceOptions) {
     this.log = opts.log ?? (() => {});
@@ -196,6 +211,11 @@ export class DiscordService {
 
   get isRunning(): boolean {
     return this.running !== null;
+  }
+
+  /** How long a thread's held prompt waits for a button (tests: shorter). */
+  setThreadChoiceTtl(ms: number): void {
+    this.threadChoiceTtlMs = ms;
   }
 
   /** Attach the automations (before `attach`, or followed by a restart). */
@@ -404,6 +424,7 @@ export class DiscordService {
       channels: new Map(),
       seen: new Set(),
       creating: new Map(),
+      choices: new ThreadChoices(this.choiceHost(() => running)),
       commands: new DiscordCommands(this.commandHost(() => running), { deferMs: this.opts.commandDeferMs, now: this.opts.now }),
       gateway: this.gatewayFor(() => running, settings.token, restClient, GATEWAY_INTENTS | (this.automations?.intents() ?? 0)),
     };
@@ -412,6 +433,7 @@ export class DiscordService {
       this.log(`discord: registering commands failed: ${describe(err)}`),
     );
     running.gateway.connect().catch((err: unknown) => this.log(`discord: gateway connect failed: ${describe(err)}`));
+    void this.track(running.choices.load()).catch((err: unknown) => this.log(`discord: thread choices failed: ${describe(err)}`));
     this.automations?.started({ ...this.proxyContext!, applicationId: settings.applicationId, emoji: () => running.emoji });
     // Cards whose request or ask is gone (the daemon restarted) come down.
     void this.track(running.status.cleanup()).catch((err: unknown) => this.log(`discord: card cleanup failed: ${describe(err)}`));
@@ -440,6 +462,7 @@ export class DiscordService {
     this.automations?.stopped();
     r.presence.stopAll();
     r.status.stop();
+    r.choices.stop();
     await r.gateway.destroy().catch((err: unknown) => this.log(`discord: gateway close failed: ${describe(err)}`));
     await this.idle();
     r.rest.rest.clearHashSweeper();
@@ -505,8 +528,10 @@ export class DiscordService {
 
     const guildId = msg.guild_id ?? null;
     const speaker = r.access.speaker(msg.author, guildId, msg.member);
-    if (!speaker || speaker.level === "view") return;
-    const route = routeMessage(msg, { botUserId: r.botUserId, store: r.store });
+    if (!speaker) return;
+    // A thread still waiting on its start buttons takes any message: it picks for the user.
+    const waiting = r.store.threadChoice(msg.channel_id) !== null;
+    const route = waiting ? ({ kind: "choice" } as const) : routeMessage(msg, { botUserId: r.botUserId, store: r.store });
     if (!route) return;
 
     const text = cleanContent(msg, r.botUserId, {
@@ -516,10 +541,36 @@ export class DiscordService {
     const attachments = await this.images(msg.attachments ?? []);
     if (!text && attachments.length === 0) return;
 
-    const sessionId =
-      route.kind === "session"
-        ? route.sessionId
-        : await this.sessionFor(r, { scopeId: route.scopeId, kind: route.scopeKind, guildId: route.guildId }, speaker);
+    const trigger = { channelId: msg.channel_id, messageId: msg.id, userId: msg.author.id };
+    let sessionId: string;
+    try {
+      if (route.kind === "choice") {
+        const picked = await r.choices.pickDefault(msg.channel_id, speaker);
+        if (!picked) return;
+        sessionId = picked;
+      } else if (route.kind === "session") {
+        sessionId = route.sessionId;
+      } else {
+        // A first mention in a thread made with Discord's own "Create Thread": it may start off an earlier session.
+        const prior = route.guildId ? await this.threadPrior(r, msg.channel_id) : null;
+        if (prior) {
+          return void (await r.choices.offer({
+            threadId: msg.channel_id,
+            channelId: prior.channelId,
+            sourceSessionId: prior.sessionId,
+            fromAnswer: prior.fromAnswer,
+            speaker,
+            creatorId: msg.author.id,
+            guildId,
+            prompt: { text, ...(attachments.length > 0 ? { attachments } : {}), trigger },
+          }));
+        }
+        sessionId = await this.sessionFor(r, { scopeId: route.scopeId, kind: route.scopeKind, guildId: route.guildId }, speaker);
+      }
+    } catch (err) {
+      if (!(err instanceof SandboxRefused)) throw err;
+      return void (await this.quietNote(r, trigger, err.message));
+    }
     const noFollowUp = route.kind === "session" && route.noFollowUp;
     await this.submit(r, {
       sessionId,
@@ -527,15 +578,52 @@ export class DiscordService {
       text,
       attachments,
       noFollowUp,
-      trigger: { channelId: msg.channel_id, messageId: msg.id, userId: msg.author.id },
+      trigger,
+      guildId,
       record: true,
     });
   }
 
+  /**
+   * The session a thread (made with Discord's own "Create Thread", not bound yet) starts off:
+   * the one behind the message it was started on when that is one of ours, else its parent
+   * channel's. Null: not a thread, or nothing to start off.
+   */
+  private async threadPrior(
+    r: Running,
+    channelId: string,
+  ): Promise<{ sessionId: string; channelId: string; fromAnswer: boolean } | null> {
+    const channel = (await r.rest.channel(channelId).catch(() => null)) as { type?: number; name?: string | null; parent_id?: string | null } | null;
+    if (channel?.type !== ChannelType.PublicThread && channel?.type !== ChannelType.PrivateThread && channel?.type !== ChannelType.AnnouncementThread) {
+      return null;
+    }
+    if (channel.name) r.channels.set(channelId, channel.name);
+    const parentId = channel.parent_id ?? channelId;
+    // A thread started on a message has that message's id.
+    const starter = r.store.message(channelId);
+    if (starter && (starter.role === "answer" || starter.role === "trigger" || starter.role === "mirror")) {
+      return { sessionId: starter.sessionId, channelId: parentId, fromAnswer: true };
+    }
+    const parent = channel.parent_id ? r.store.scope(channel.parent_id) : null;
+    return parent ? { sessionId: parent.sessionId, channelId: parentId, fromAnswer: false } : null;
+  }
+
   /** Into the session as the speaker; the trigger gets the reaction and typing, and its answer. */
-  private async submit(r: Running, opts: SubmitOptions): Promise<void> {
+  private async submit(r: Running, given: SubmitOptions): Promise<void> {
     const engine = this.engine;
     if (!engine || !this.deps) return;
+    let opts = given;
+    if (given.speaker.level === "friend") {
+      let sessionId: string | null;
+      try {
+        sessionId = await this.friendSession(r, given);
+      } catch (err) {
+        if (!(err instanceof SandboxRefused)) throw err;
+        return void (await this.quietNote(r, given.trigger, err.message));
+      }
+      if (!sessionId) return;
+      opts = { ...given, sessionId };
+    }
     const { sessionId, speaker, text, trigger } = opts;
     const attachments = opts.attachments ?? [];
     const noFollowUp = Boolean(opts.noFollowUp);
@@ -581,15 +669,131 @@ export class DiscordService {
       if (!noFollowUp) r.presence.drop(sessionId, trigger, true);
       if (!(err instanceof ModelPolicyError)) throw err;
       // A model the owner doesn't allow: a quiet note under the message, not a failure.
-      await r.rest
-        .send(trigger.answerChannelId ?? trigger.channelId, {
-          flags: IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS,
-          components: [renderNote(escapeText(err.message))],
-          allowed_mentions: { parse: [] },
-          message_reference: { message_id: trigger.messageId, fail_if_not_exists: false },
-        })
-        .catch((e: unknown) => this.log(`discord: model note failed: ${describe(e)}`));
+      await this.quietNote(r, trigger, err.message);
     }
+  }
+
+  /** A quiet note (no ping) replying to the message that started the turn. */
+  private async quietNote(r: Running, trigger: Trigger, text: string): Promise<void> {
+    await r.rest
+      .send(trigger.answerChannelId ?? trigger.channelId, {
+        flags: IS_COMPONENTS_V2 | SUPPRESS_NOTIFICATIONS,
+        components: [renderNote(escapeText(text))],
+        allowed_mentions: { parse: [] },
+        message_reference: { message_id: trigger.messageId, fail_if_not_exists: false },
+      })
+      .catch((e: unknown) => this.log(`discord: note failed: ${describe(e)}`));
+  }
+
+  // --- the sandbox ---------------------------------------------------------------
+
+  private sandbox(): SandboxControl | undefined {
+    return this.opts.sandbox ?? this.deps?.sandbox;
+  }
+
+  /** Why sandboxed sessions can't run now, or null when they can (no sandbox core: it can't). */
+  private async sandboxUnavailable(): Promise<string | null> {
+    const sb = this.sandbox();
+    if (!sb) return NO_SANDBOX;
+    try {
+      const a = await sb.availability();
+      return a.ok ? null : a.reason;
+    } catch (err) {
+      return describe(err);
+    }
+  }
+
+  private async sandboxRefusal(): Promise<SandboxRefused | null> {
+    const reason = await this.sandboxUnavailable();
+    return reason ? new SandboxRefused(`nothing was sent: ${reason}`) : null;
+  }
+
+  /** A new session, sandboxed unless the owner chose otherwise (`sandboxed: false`). Fails closed. */
+  private async newSession(title: string, speaker: Speaker, sandboxed = true): Promise<string> {
+    if (!sandboxed && speaker.level !== "owner") throw new SandboxRefused("only the owner can start a session outside the sandbox.");
+    if (sandboxed) {
+      const refusal = await this.sandboxRefusal();
+      if (refusal) throw refusal;
+    }
+    const session = await this.engine!.createSession({ title });
+    if (sandboxed) {
+      try {
+        await this.sandbox()!.setSandboxed(session.id, true);
+      } catch (err) {
+        // Never leave a session behind that could run outside the sandbox.
+        await this.engine!.deleteSession(session.id).catch(() => {});
+        throw new SandboxRefused(`nothing was sent: ${describe(err)}`);
+      }
+    }
+    return session.id;
+  }
+
+  /** A sandboxed fork of a session (the owner's /fork, a friend's redirect). */
+  private async forkSandboxed(sessionId: string, title?: string): Promise<string> {
+    const refusal = await this.sandboxRefusal();
+    if (refusal) throw refusal;
+    try {
+      return await this.sandbox()!.forkSandboxed(sessionId, title ? { title } : undefined);
+    } catch (err) {
+      throw new SandboxRefused(`nothing was sent: ${describe(err)}`);
+    }
+  }
+
+  /** Whether the session runs sandboxed (no sandbox core: no). */
+  private async isSandboxed(sessionId: string): Promise<boolean> {
+    return (await this.sandbox()?.isSandboxed(sessionId).catch(() => false)) ?? false;
+  }
+
+  /** Turn a session's sandbox on or off for the owner. On needs a working sandbox. */
+  private async setSandboxed(sessionId: string, on: boolean, speaker: Speaker): Promise<void> {
+    if (speaker.level !== "owner") throw new SandboxRefused("only the owner can change a session's sandbox.");
+    if (on) {
+      const refusal = await this.sandboxRefusal();
+      if (refusal) throw refusal;
+    }
+    const sb = this.sandbox();
+    if (!sb) return;
+    await sb.setSandboxed(sessionId, on);
+  }
+
+  /**
+   * The session a friend's message goes to. A sandboxed one is theirs to talk in. An
+   * unsandboxed one takes the message only while a turn is running there (it steers it);
+   * otherwise they get a sandboxed fork of their own, which becomes their sticky personal
+   * session in this channel (an earlier sandboxed one is reused), with a note.
+   * Null: refused, the note posted.
+   */
+  private async friendSession(r: Running, opts: SubmitOptions): Promise<string | null> {
+    const sb = this.sandbox();
+    const { sessionId, trigger, speaker } = opts;
+    if (!sb) throw new SandboxRefused(`nothing was sent: ${NO_SANDBOX}`);
+    if (await this.isSandboxed(sessionId)) return sessionId;
+    if (sb.isTurnRunning(sessionId)) return sessionId;
+
+    const channelId = trigger.channelId;
+    const own = r.store.personal(channelId, speaker.author.discordId ?? trigger.userId);
+    if (own && own.sessionId !== sessionId && (await this.isSandboxed(own.sessionId))) {
+      if (!own.sticky) r.store.setPersonal({ ...own, sticky: true });
+      await this.quietNote(r, trigger, "this session runs outside the sandbox, so your messages go to your sandboxed copy.");
+      return own.sessionId;
+    }
+    const channel = await this.channelName(r, channelId);
+    const forked = await this.forkSandboxed(sessionId, `${speaker.author.name} in ${channel ? `#${channel}` : "Discord"}`);
+    const mention = r.store.defaultMention(sessionId);
+    if (mention) r.store.setDefaultMention(forked, mention);
+    r.store.setPersonal({
+      scopeId: channelId,
+      userId: speaker.author.discordId ?? trigger.userId,
+      guildId: opts.guildId ?? r.store.scope(channelId)?.guildId ?? null,
+      sessionId: forked,
+      sticky: true,
+    });
+    await this.quietNote(
+      r,
+      trigger,
+      "this session runs outside the sandbox, so i forked a sandboxed copy for you. your messages go there now.",
+    );
+    return forked;
   }
 
   /** The channel's (or DM's) shared session, made on its first message. */
@@ -597,6 +801,7 @@ export class DiscordService {
     r: Running,
     scope: Omit<ScopeRow, "sessionId">,
     speaker: Speaker,
+    sandboxed = true,
   ): Promise<string> {
     const existing = r.store.scope(scope.scopeId);
     if (existing) return Promise.resolve(existing.sessionId);
@@ -608,9 +813,9 @@ export class DiscordService {
             ? `DM with ${speaker.author.name}`
             : await this.channelName(r, scope.scopeId).then((n) => (n ? `#${n}` : "Discord"));
         // Like `session.create` with no folder: it gets a lazy one at the first message.
-        const session = await this.engine!.createSession({ title });
-        r.store.bindScope({ ...scope, sessionId: session.id });
-        return session.id;
+        const sessionId = await this.newSession(title, speaker, sandboxed);
+        r.store.bindScope({ ...scope, sessionId });
+        return sessionId;
       })().finally(() => r.creating.delete(scope.scopeId));
       r.creating.set(scope.scopeId, making);
     }
@@ -659,6 +864,36 @@ export class DiscordService {
     return out;
   }
 
+  /** What the thread start buttons act through. */
+  private choiceHost(running: () => Running): ThreadChoiceHost {
+    const self = this;
+    return {
+      get rest() {
+        return running().rest;
+      },
+      get store() {
+        return running().store;
+      },
+      get access() {
+        return running().access;
+      },
+      get applicationId() {
+        return running().settings.applicationId;
+      },
+      engine: () => this.engine,
+      track: (p) => this.track(p),
+      log: (msg) => this.log(msg),
+      ttlMs: () => self.threadChoiceTtlMs,
+      isSandboxed: (id) => this.isSandboxed(id),
+      isTurnRunning: (id) => this.sandbox()?.isTurnRunning(id) ?? false,
+      sessionFor: (scope, speaker, sandboxed) => this.sessionFor(running(), scope, speaker, sandboxed),
+      forkSandboxed: (id, title) => this.forkSandboxed(id, title),
+      setSandboxed: (id, on, speaker) => this.setSandboxed(id, on, speaker),
+      channelName: (id) => this.channelName(running(), id),
+      submit: (opts) => this.submit(running(), opts),
+    };
+  }
+
   /** What the commands act through: this running bot's clients, and the adapter's own send path. */
   private commandHost(running: () => Running): CommandHost {
     const self = this;
@@ -687,8 +922,13 @@ export class DiscordService {
         role: (id) => running().roles.get(id),
         channel: (id) => running().channels.get(id),
       },
-      sessionFor: (scope, speaker) => this.sessionFor(running(), scope, speaker),
+      sessionFor: (scope, speaker, sandboxed) => this.sessionFor(running(), scope, speaker, sandboxed),
+      newSession: (title, speaker) => this.newSession(title, speaker),
+      forkSandboxed: (sessionId) => this.forkSandboxed(sessionId),
+      isSandboxed: (sessionId) => this.isSandboxed(sessionId),
+      setSandboxed: (sessionId, on, speaker) => this.setSandboxed(sessionId, on, speaker),
       channelName: (id) => this.channelName(running(), id),
+      offerThreadChoice: (offer) => running().choices.offer(offer),
       guestModels: () => this.guestModels(),
       setGuestModels: (keys) => void this.setGuestModels(keys),
       submit: (opts) => this.submit(running(), opts),
@@ -702,6 +942,7 @@ export class DiscordService {
   private async onInteraction(r: Running, i: APIInteraction): Promise<void> {
     if (this.automations?.handlesInteraction(i)) return this.automations.handleInteraction(i);
     if (r.commands.handles(i)) return r.commands.handle(i);
+    if (r.choices.handles(i)) return r.choices.handle(i);
     if (r.status.handles(i)) return r.status.handle(i);
     if (i.type !== InteractionType.MessageComponent) return;
     const ref = parseDetailsCustomId(i.data.custom_id);

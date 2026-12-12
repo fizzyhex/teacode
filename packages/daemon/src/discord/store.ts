@@ -4,7 +4,7 @@
 // a session's default model.
 
 import { Database } from "bun:sqlite";
-import type { AccessLevel, Mention } from "@teacode/protocol";
+import type { Mention } from "@teacode/protocol";
 import type { EmojiStore } from "./emoji/sync.ts";
 
 export type ScopeKind = "channel" | "thread" | "dm";
@@ -32,11 +32,18 @@ export interface PersonalRow {
   announced: boolean;
 }
 
+/**
+ * What a grant says. `owner`: full access (a user's own other accounts; global). `friend`:
+ * may talk to teacode, in the sandbox. `none`: ignored, even where a role would make them a
+ * friend (a user row beats their roles'). A role's `none` is just a revoke (no row).
+ */
+export type DiscordLevel = "owner" | "friend" | "none";
+
 export interface AccessRow {
   guildId: string;
   kind: "user" | "role";
   subjectId: string;
-  level: AccessLevel;
+  level: DiscordLevel;
 }
 
 export interface MessageRow {
@@ -73,6 +80,19 @@ export interface WebhookRow {
   channelId: string;
   webhookId: string;
   token: string;
+}
+
+/** A thread waiting on its start buttons (thread-choice.ts). */
+export interface ThreadChoiceRow {
+  threadId: string;
+  /** The channel the thread came off (the thread itself when that isn't known). */
+  channelId: string;
+  sourceSessionId: string;
+  creatorId: string;
+  controlMessageId: string | null;
+  /** What to do once picked (JSON; thread-choice.ts owns its shape). */
+  pendingJson: string | null;
+  createdAt: number;
 }
 
 /** A user grant with this guild id applies in every server and in DMs. */
@@ -161,6 +181,18 @@ const MIGRATIONS: string[] = [
      token      TEXT NOT NULL,
      created_at TEXT NOT NULL
    );`,
+  // S4: access is owner / friend / none; every view, chat and drive grant becomes friend.
+  `UPDATE access SET level = 'friend' WHERE level IN ('view', 'chat', 'drive');`,
+  // Thread start buttons: a new thread off an earlier session waits on Continue / Fork / New session.
+  `CREATE TABLE IF NOT EXISTS thread_choice (
+     thread_id          TEXT PRIMARY KEY,
+     channel_id         TEXT NOT NULL,
+     source_session_id  TEXT NOT NULL,
+     creator_id         TEXT NOT NULL,
+     control_message_id TEXT,
+     pending_json       TEXT,
+     created_at         INTEGER NOT NULL
+   );`,
 ];
 
 const parseIds = (raw: string): string[] => {
@@ -203,6 +235,28 @@ function messageRow(row: MessageDbRow): MessageRow {
   };
 }
 
+interface ThreadChoiceDbRow {
+  thread_id: string;
+  channel_id: string;
+  source_session_id: string;
+  creator_id: string;
+  control_message_id: string | null;
+  pending_json: string | null;
+  created_at: number;
+}
+
+function threadChoiceRow(r: ThreadChoiceDbRow): ThreadChoiceRow {
+  return {
+    threadId: r.thread_id,
+    channelId: r.channel_id,
+    sourceSessionId: r.source_session_id,
+    creatorId: r.creator_id,
+    controlMessageId: r.control_message_id,
+    pendingJson: r.pending_json,
+    createdAt: r.created_at,
+  };
+}
+
 function personalRow(r: PersonalDbRow): PersonalRow {
   return {
     scopeId: r.scope_id,
@@ -213,8 +267,6 @@ function personalRow(r: PersonalDbRow): PersonalRow {
     announced: r.announced === 1,
   };
 }
-
-const RANK: Record<AccessLevel, number> = { view: 0, chat: 1, drive: 2 };
 
 export class DiscordStore {
   private readonly db: Database;
@@ -287,6 +339,44 @@ export class DiscordStore {
       this.bindScope({ ...from, scopeId: to.scopeId, kind: to.kind });
     })();
     return { ...from, scopeId: to.scopeId, kind: to.kind };
+  }
+
+  // --- thread start buttons ---------------------------------------------------
+
+  threadChoice(threadId: string): ThreadChoiceRow | null {
+    const row = this.db
+      .query(
+        "SELECT thread_id, channel_id, source_session_id, creator_id, control_message_id, pending_json, created_at FROM thread_choice WHERE thread_id = ?",
+      )
+      .get(threadId) as ThreadChoiceDbRow | null;
+    return row ? threadChoiceRow(row) : null;
+  }
+
+  threadChoices(): ThreadChoiceRow[] {
+    const rows = this.db
+      .query(
+        "SELECT thread_id, channel_id, source_session_id, creator_id, control_message_id, pending_json, created_at FROM thread_choice ORDER BY created_at",
+      )
+      .all() as ThreadChoiceDbRow[];
+    return rows.map(threadChoiceRow);
+  }
+
+  setThreadChoice(row: ThreadChoiceRow): void {
+    this.db
+      .query(
+        `INSERT OR REPLACE INTO thread_choice (thread_id, channel_id, source_session_id, creator_id, control_message_id, pending_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(row.threadId, row.channelId, row.sourceSessionId, row.creatorId, row.controlMessageId, row.pendingJson, row.createdAt);
+  }
+
+  /** The control message went up (only while the choice is still waiting). */
+  setThreadChoiceMessage(threadId: string, messageId: string): void {
+    this.db.query("UPDATE thread_choice SET control_message_id = ? WHERE thread_id = ?").run(messageId, threadId);
+  }
+
+  dropThreadChoice(threadId: string): void {
+    this.db.query("DELETE FROM thread_choice WHERE thread_id = ?").run(threadId);
   }
 
   // --- personal sessions ------------------------------------------------------
@@ -501,8 +591,12 @@ export class DiscordStore {
 
   // --- access ---------------------------------------------------------------
 
-  /** Grant (or with `level` null, revoke) a user's or role's access in a guild (`/teacode access`). */
-  setAccess(guildId: string, kind: "user" | "role", subjectId: string, level: AccessLevel | null): void {
+  /**
+   * Grant (or with `level` null, revoke) a user's or role's access in a guild (`/teacode access`).
+   * `owner` is for users only and applies everywhere (`ANY_GUILD`).
+   */
+  setAccess(guildId: string, kind: "user" | "role", subjectId: string, level: DiscordLevel | null): void {
+    if (level === "owner" && (kind !== "user" || guildId !== ANY_GUILD)) throw new Error("Owner is for a user, in every server.");
     if (level === null) {
       this.db.query("DELETE FROM access WHERE guild_id = ? AND kind = ? AND subject_id = ?").run(guildId, kind, subjectId);
       return;
@@ -522,32 +616,35 @@ export class DiscordStore {
       .query(
         `SELECT guild_id, kind, subject_id, level FROM access WHERE guild_id IN (${guilds.map(() => "?").join(",")}) ORDER BY created_at`,
       )
-      .all(...guilds) as { guild_id: string; kind: "user" | "role"; subject_id: string; level: AccessLevel }[];
+      .all(...guilds) as { guild_id: string; kind: "user" | "role"; subject_id: string; level: DiscordLevel }[];
     return rows.map((r) => ({ guildId: r.guild_id, kind: r.kind, subjectId: r.subject_id, level: r.level }));
   }
 
+  /** Whether the user is marked an owner (their own other accounts; the app's owners are not in the table). */
+  isOwnerMarked(userId: string): boolean {
+    return Boolean(
+      this.db.query("SELECT 1 FROM access WHERE guild_id = ? AND kind = 'user' AND subject_id = ? AND level = 'owner'").get(ANY_GUILD, userId),
+    );
+  }
+
   /**
-   * The highest level a user has: their own rows (in this guild, or any guild) and,
-   * in a guild, rows for any of their roles there. Null: no access at all.
+   * A user's level here. Their own row decides (this server's, else the everywhere one;
+   * `none` blocks), and only without one do their roles' rows (the best of them) count.
+   * Null: no access at all.
    */
-  accessLevel(guildId: string | null, userId: string, roleIds: readonly string[] = []): AccessLevel | null {
-    const guilds = guildId ? [guildId, ANY_GUILD] : [ANY_GUILD];
-    const rows = this.db
-      .query(
-        `SELECT level FROM access WHERE kind = 'user' AND subject_id = ? AND guild_id IN (${guilds.map(() => "?").join(",")})`,
-      )
-      .all(userId, ...guilds) as { level: AccessLevel }[];
-    if (guildId && roleIds.length > 0) {
-      rows.push(
-        ...(this.db
-          .query(
-            `SELECT level FROM access WHERE kind = 'role' AND guild_id = ? AND subject_id IN (${roleIds.map(() => "?").join(",")})`,
-          )
-          .all(guildId, ...roleIds) as { level: AccessLevel }[]),
-      );
-    }
-    let best: AccessLevel | null = null;
-    for (const { level } of rows) if (RANK[level] !== undefined && (best === null || RANK[level] > RANK[best])) best = level;
-    return best;
+  accessLevel(guildId: string | null, userId: string, roleIds: readonly string[] = []): DiscordLevel | null {
+    const rowAt = (guild: string): DiscordLevel | null =>
+      (
+        this.db.query("SELECT level FROM access WHERE kind = 'user' AND subject_id = ? AND guild_id = ?").get(userId, guild) as {
+          level: DiscordLevel;
+        } | null
+      )?.level ?? null;
+    const own = (guildId ? rowAt(guildId) : null) ?? rowAt(ANY_GUILD);
+    if (own) return own;
+    if (!guildId || roleIds.length === 0) return null;
+    const roles = this.db
+      .query(`SELECT level FROM access WHERE kind = 'role' AND guild_id = ? AND subject_id IN (${roleIds.map(() => "?").join(",")})`)
+      .all(guildId, ...roleIds) as { level: DiscordLevel }[];
+    return roles.some((r) => r.level === "friend") ? "friend" : null;
   }
 }

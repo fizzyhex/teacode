@@ -19,6 +19,7 @@ import {
   type RunningShellLine,
 } from "../context/system-prompt.ts";
 import { ensureTeacodeBinShims } from "./bin-shims.ts";
+import type { SandboxPrepared } from "../sandbox/service.ts";
 import { keptOutput } from "./kept-output.ts";
 import { DEFAULT_OUTPUT_LIMITS, trimOutput, type OutputLimits } from "../context/tool-output.ts";
 import {
@@ -379,6 +380,22 @@ interface ActiveProcess {
   leftover?: boolean;
   /** Who stopped it when that wasn't its own agent (see killProcess). */
   stoppedBy?: ShellStopper;
+  /** Runs in the session's sandbox (its worker kills it, and everything it started, as one). */
+  sandboxed?: boolean;
+}
+
+/**
+ * Which sessions run sandboxed (sandbox/service.ts): null for a session that
+ * doesn't (its commands run exactly as before), a runner for one that does,
+ * or a refusal when it does and can't run anything now (never unsandboxed).
+ */
+export interface ShellSandbox {
+  prepare(sessionId: string, opts: { cwd?: string }): Promise<SandboxPrepared | null>;
+}
+
+/** `'…'` for bash, with the path in forward slashes (Git Bash takes `C:/…`). */
+function bashQuotedPath(path: string): string {
+  return `'${path.replace(/\\/g, "/").replace(/'/g, `'\\''`)}'`;
 }
 
 /** Who stopped a shell from outside its agent: told to the agent in the finished note. */
@@ -540,6 +557,8 @@ export class ShellManager {
   private readonly cancelledCalls = new Set<string>();
   /** Checks each agent command before it runs (see setGate). */
   private gate: ShellGate | null = null;
+  /** Routes sandboxed sessions' commands through their sandbox (see setSandbox). */
+  private sandbox: ShellSandbox | null = null;
 
   constructor(
     private readonly store: SessionStore,
@@ -559,6 +578,15 @@ export class ShellManager {
    */
   setGate(gate: ShellGate | null): void {
     this.gate = gate;
+  }
+
+  /**
+   * Sandboxed sessions: every command runShell starts for them (agents' bash,
+   * the MCP bash tool, background shells, script buttons, and so every `tc`
+   * run inside them) runs in the session's sandbox, or not at all.
+   */
+  setSandbox(sandbox: ShellSandbox | null): void {
+    this.sandbox = sandbox;
   }
 
   /** Seconds a yield is raised to (see effectiveYieldMs). */
@@ -601,6 +629,8 @@ export class ShellManager {
     const root = p && typeof p.proc.pid === "number" && p.proc.pid > 0 ? p.proc.pid : 0;
     if (!p || !root) return [];
     const pids = [root];
+    // A sandboxed shell's processes belong to the sandbox user: its broker's pid is all there is to give.
+    if (p.sandboxed) return pids;
     try {
       let cmd: string[] | null = null;
       if (process.platform === "win32") {
@@ -674,6 +704,22 @@ export class ShellManager {
    */
   setAgentEnvProvider(provider: ((sessionId: string, subagentId?: string) => Record<string, string | undefined>) | null): void {
     this.agentEnv = provider;
+  }
+
+  /**
+   * A sandboxed command's variables: the sandbox's own (PATH, HOME, TMP…) and
+   * teacode's, nothing else of the daemon's environment (srt passes nothing
+   * else into the sandbox either).
+   */
+  private buildSandboxEnv(base: Record<string, string>, extra: Record<string, string | undefined>): Record<string, string> {
+    const env: Record<string, string> = { ...base, TERM: "xterm-256color" };
+    if (this.daemonHttpUrl) env.TEACODE_DAEMON_HTTP = this.daemonHttpUrl;
+    // TODO(S2): a per-session agent token instead of the daemon's agent token.
+    if (this.daemonToken) env.TEACODE_DAEMON_TOKEN = this.daemonToken;
+    for (const [k, v] of Object.entries(extra)) {
+      if (v !== undefined) env[k] = v;
+    }
+    return env;
   }
 
   private buildChildEnv(extra: Record<string, string | undefined> = {}): Record<string, string> {
@@ -857,6 +903,24 @@ export class ShellManager {
       if (verdict.review) info.review = verdict.review;
     }
 
+    // A sandboxed session runs it in its sandbox, or not at all.
+    let sandboxed: Extract<SandboxPrepared, { ok: true }> | null = null;
+    if (this.sandbox) {
+      let prepared: SandboxPrepared | null;
+      try {
+        prepared = await this.sandbox.prepare(opts.sessionId, { cwd: opts.cwd });
+      } catch (err) {
+        prepared = { ok: false, reason: `Not run: the sandbox check failed (${err instanceof Error ? err.message : String(err)}).` };
+      }
+      if (prepared && !prepared.ok) {
+        return this.notStarted(opts, info, logPath, logDisplayPath, `[teacode] ${prepared.reason}`);
+      }
+      if (prepared?.ok && this.shell.kind !== "bash") {
+        return this.notStarted(opts, info, logPath, logDisplayPath, "[teacode] Not run: sandboxed sessions need bash (Git for Windows on Windows).");
+      }
+      sandboxed = prepared;
+    }
+
     await this.store.appendLog(opts.sessionId, { type: "tool_state", tool: info }, opts.subagentId);
     this.callbacks.onStarted?.(opts.sessionId, info, opts.subagentId);
 
@@ -865,29 +929,43 @@ export class ShellManager {
     let proc: ShellProc;
     let scriptPath: string | undefined;
     let marked = false;
+    const shellEnv = {
+      ...this.agentEnv?.(opts.sessionId, opts.subagentId),
+      TEACODE_SESSION_ID: opts.sessionId,
+      TEACODE_SUBAGENT_ID: opts.subagentId,
+      TEACODE_PARENT_TOOL_ID: id,
+      TEACODE_AGENT_ROLE: opts.agentRole === "researcher" ? "researcher" : undefined,
+    };
     try {
-      const script = writeScriptFile(tmpDir, id, opts.command, this.shell, { startMarker: true });
-      scriptPath = script.path;
-      marked = script.marked;
-      proc = spawn(script.argv, {
-        cwd,
-        // Nobody types into an agent's shell: a command that reads stdin (`rg`
-        // with no path, `tc notify` with no message, a prompt) sees its end at
-        // once instead of waiting forever. The user's own terminals keep a pipe.
-        stdin: "ignore",
-        stdout: "pipe",
-        stderr: "pipe",
-        windowsHide: true,
-        // Its own process group, so stopping it reaches all it started (see killProcessTree).
-        detached: process.platform !== "win32",
-        env: this.buildChildEnv({
-          ...this.agentEnv?.(opts.sessionId, opts.subagentId),
-          TEACODE_SESSION_ID: opts.sessionId,
-          TEACODE_SUBAGENT_ID: opts.subagentId,
-          TEACODE_PARENT_TOOL_ID: id,
-          TEACODE_AGENT_ROLE: opts.agentRole === "researcher" ? "researcher" : undefined,
-        }),
-      });
+      if (sandboxed) {
+        // The script goes where the sandbox can read it; bash sources it there.
+        const runner = sandboxed.runner;
+        const script = writeScriptFile(runner.scriptDir, id, opts.command, this.shell, { startMarker: true });
+        scriptPath = script.path;
+        marked = script.marked;
+        proc = runner.run({
+          command: `. ${bashQuotedPath(script.path)}`,
+          cwd: runner.cwd,
+          env: this.buildSandboxEnv(runner.env, shellEnv),
+        }) as unknown as ShellProc;
+      } else {
+        const script = writeScriptFile(tmpDir, id, opts.command, this.shell, { startMarker: true });
+        scriptPath = script.path;
+        marked = script.marked;
+        proc = spawn(script.argv, {
+          cwd,
+          // Nobody types into an agent's shell: a command that reads stdin (`rg`
+          // with no path, `tc notify` with no message, a prompt) sees its end at
+          // once instead of waiting forever. The user's own terminals keep a pipe.
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+          windowsHide: true,
+          // Its own process group, so stopping it reaches all it started (see killProcessTree).
+          detached: process.platform !== "win32",
+          env: this.buildChildEnv(shellEnv),
+        });
+      }
     } catch (err) {
       // Never leave the call "running": record the failure and hand the error to the agent.
       if (scriptPath) void rm(scriptPath, { force: true }).catch(() => {});
@@ -919,7 +997,8 @@ export class ShellManager {
       subagentId: opts.subagentId,
       holds: 0,
       waiters: 0,
-      group: process.platform !== "win32",
+      group: process.platform !== "win32" && !sandboxed,
+      sandboxed: Boolean(sandboxed),
     };
     this.active.set(id, entry);
 
@@ -1561,6 +1640,11 @@ export class ShellManager {
   }
 
   private killTree(entry: ActiveProcess): void {
+    if (entry.sandboxed) {
+      // The worker stops srt-win's broker, which ends the job holding everything the command started.
+      entry.proc.kill();
+      return;
+    }
     killProcessTree(entry.proc, { msysBash: this.msysBash(), msysPgid: entry.msysPgid, group: entry.group });
   }
 

@@ -50,7 +50,7 @@ pub(super) struct DiscordSnapshot {
     /// The device that runs the bot, when it is not this one.
     host: Option<String>,
     token_ready: bool,
-    /// Models for everyone else: the allowed ones in order, then the rest.
+    /// Models for friends: the allowed ones in order, then the rest.
     guest_models: Vec<GuestModelRow>,
 }
 
@@ -199,7 +199,7 @@ impl TeaCodeApp {
         )
     }
 
-    /// The chat models (no setup placeholders, researcher or licensing profiles) as guests' rows: the allowed ones in order, then the rest.
+    /// The chat models (no setup placeholders, researcher or licensing profiles) as friends' rows: the allowed ones in order, then the rest.
     fn guest_model_rows(&self, status: &DiscordStatus) -> Vec<GuestModelRow> {
         let chat: Vec<&ModelInfo> = self
             .models
@@ -467,7 +467,7 @@ impl TeaCodeApp {
 }
 
 impl TeaCodeApp {
-    /// Models for everyone else: the owner may use any; guests get these, the first being their default.
+    /// Models for friends: the owner may use any; friends get these, the first being their default.
     fn render_guest_models(&self, snap: &DiscordSnapshot, id_pfx: &str, live: bool, cx: &mut Context<Self>) -> AnyElement {
         let rows = snap.guest_models.iter().enumerate().map(|(i, m)| {
             let toggled = m.toggled.clone();
@@ -522,14 +522,14 @@ impl TeaCodeApp {
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .child(section_label("Models for everyone else").px(px(2.0)))
+            .child(section_label("Models for friends").px(px(2.0)))
             .child(
                 div()
                     .px(px(2.0))
                     .text_size(px(12.0))
                     .line_height(px(17.0))
                     .text_color(colors::TEXT_SECONDARY())
-                    .child("You can use any model. Everyone else gets these, and the first answers unless they pick another."),
+                    .child("You can use any model. Friends get these, and the first answers unless they pick another."),
             )
             .child(
                 div()

@@ -1,0 +1,55 @@
+// The contract between the sandbox core (packages/daemon/src/sandbox/) and
+// its users (the Discord adapter, the engine, the agent API). Sessions that
+// run sandboxed do every shell command inside Anthropic's sandbox-runtime as
+// the `srt-sandbox` user, with writes only in their folders and network only
+// to granted domains (see the plan's "Sandbox + owner/friend/none").
+
+/** A session's sandbox, kept in its meta. Absent: unsandboxed. */
+export interface SessionSandbox {
+  enabled: true;
+  /** Extra writable folders beside the session's cwd (absolute). */
+  writeRoots?: string[];
+}
+
+/** Whether sandboxed sessions can run on this device right now. */
+export type SandboxAvailability =
+  | { ok: true }
+  | {
+      ok: false;
+      /** Short, user-facing: why not, and what to do (e.g. the install command). */
+      reason: string;
+      code: "not-installed" | "outdated" | "no-desktop-session" | "unsupported-os" | "error";
+    };
+
+/** A network destination a sandboxed command asked for that no rule decided. */
+export interface NetworkAsk {
+  sessionId: string;
+  /** The session's cwd when asked: grants are keyed on it. */
+  cwd: string;
+  host: string;
+  port: number;
+}
+
+/** How a network ask was answered. `folder`: remembered for (cwd, host) until 7 days without use. */
+export type NetworkAnswer = "folder" | "turn" | "deny";
+
+/** Who answers network asks for a session (the Discord adapter posts a card); null: deny. */
+export type NetworkAsker = (ask: NetworkAsk) => Promise<NetworkAnswer>;
+
+/**
+ * What the sandbox core offers the rest of the daemon. The engine implements
+ * the session parts; the Discord adapter only uses this interface.
+ */
+export interface SandboxControl {
+  availability(): Promise<SandboxAvailability>;
+  /** Whether the session runs sandboxed. */
+  isSandboxed(sessionId: string): Promise<boolean>;
+  /** Turn a session's sandbox on or off (off: owner only, enforced by the caller). */
+  setSandboxed(sessionId: string, on: boolean): Promise<void>;
+  /** Fork a session into a sandboxed copy (the friend redirect). Returns the new session id. */
+  forkSandboxed(sessionId: string, opts?: { title?: string }): Promise<string>;
+  /** Whether the session has a turn running right now. */
+  isTurnRunning(sessionId: string): boolean;
+  /** Register who answers a session's network asks (the Discord adapter). Returns an unregister function. */
+  setNetworkAsker(asker: NetworkAsker | null): void;
+}

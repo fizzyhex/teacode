@@ -28,7 +28,7 @@ export function executableDir(): string {
 }
 
 /** Subcommands the compiled binary answers to (see index.ts). */
-export type SelfSubcommand = "mcp-bash" | "tc" | "run-script";
+export type SelfSubcommand = "mcp-bash" | "tc" | "run-script" | "sandbox-worker";
 
 /**
  * Argv that runs one of the daemon's own helper tools. Dev: `bun run <script>`

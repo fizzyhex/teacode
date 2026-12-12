@@ -44,6 +44,7 @@ import { compactionInfos, isContextBoundary } from "../context/active-context.ts
 import { responseEditedTipNote, responseWrittenTipNote, type SessionSurface } from "../context/system-prompt.ts";
 import { legacyStepReplies, withStepReplies } from "./step-replies.ts";
 import { backfillTurnPerf } from "../engine/turn-perf.ts";
+import type { SessionSandbox } from "../sandbox/types.ts";
 
 /** Section id to author, from a log's `section_author` entries (the last one wins). */
 export function sectionAuthorsFrom(entries: SessionLogEntry[]): Map<string, SectionAuthor> {
@@ -307,6 +308,13 @@ export interface SessionMeta {
    * (see discord/prose-lab.ts). Deleted with the lab's conversation, or a day on.
    */
   lab?: true;
+  /**
+   * The session runs sandboxed (sandbox/): every shell command its agents run
+   * goes through srt as the restricted sandbox user. Absent: unsandboxed.
+   */
+  sandbox?: SessionSandbox;
+  /** The sandbox note went into this context window (see sandbox/service.ts agentNote). */
+  sandboxTipSent?: boolean;
   /** Non-null if a turn was in flight when the daemon last persisted state */
   inFlightTurnId?: string | null;
 }
@@ -356,7 +364,14 @@ export interface ConversationArchive {
   subagents: string[];
 }
 
-type TipFlag = "checkboxTipSent" | "responseEditTipSent" | "delegateTipSent" | "tabTipSent" | "browserTipSent" | "discordTipSent";
+type TipFlag =
+  | "checkboxTipSent"
+  | "responseEditTipSent"
+  | "delegateTipSent"
+  | "tabTipSent"
+  | "browserTipSent"
+  | "discordTipSent"
+  | "sandboxTipSent";
 type TipHolder = { tipWindows?: Record<string, string> } & Partial<Record<TipFlag, boolean>>;
 
 /**
@@ -902,6 +917,7 @@ export class SessionStore {
       cacheStats: meta.lastCacheStats,
       // The session's own override; the engine replaces it with the mode that applies.
       ...(meta.approvalMode ? { approvalMode: meta.approvalMode } : {}),
+      ...(meta.sandbox?.enabled ? { sandboxed: true } : {}),
     };
   }
 

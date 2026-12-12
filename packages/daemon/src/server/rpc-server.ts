@@ -330,6 +330,8 @@ export class DaemonRpcServer implements UiCommandRouter {
       statusThrottleMs: opts.discord?.statusThrottleMs,
       emojiBuild: opts.discord?.emojiBuild,
       now: opts.discord?.now,
+      // The sandbox core (S1): the engine's SandboxService unless a test passes its own.
+      sandbox: opts.discord?.sandbox ?? engine.sandbox,
       log: (msg) => console.warn(msg),
     });
     this.discordProxy = new DiscordProxy({

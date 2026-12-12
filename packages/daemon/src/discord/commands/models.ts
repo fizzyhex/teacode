@@ -17,9 +17,9 @@ export const modelKey = (m: Pick<ModelInfo, "provider" | "id">): string => `${m.
 export const modelName = (m: ModelInfo): string => pillLabel(m);
 
 /**
- * The models guests may use: the owner's list (`settings.discord.guestModels`, in
+ * The models friends may use: the owner's list (`settings.discord.guestModels`, in
  * order, minus models that are gone), else just the daemon's default model. The
- * first is the guests' default.
+ * first is the friends' default.
  */
 export function guestModels(engine: SessionEngine, keys: readonly string[] | undefined): ModelInfo[] {
   const models = chatModels(engine);
@@ -36,11 +36,11 @@ export function guestModels(engine: SessionEngine, keys: readonly string[] | und
 export const inModels = (models: readonly ModelInfo[], model: Pick<ModelInfo, "provider" | "id">): boolean =>
   models.some((m) => modelKey(m) === modelKey(model));
 
-/** Why a guest can't use `model`; `agent`: told to the agent whose turn the guest prompted. */
+/** Why a friend can't use `model`; `agent`: told to the agent whose turn the friend prompted. */
 export function notAllowedText(model: ModelInfo, allowed: readonly ModelInfo[], who: "guest" | "agent"): string {
   const list = allowed.map(modelName).join(", ");
   const base = `${modelName(model)} is not in the models the owner allows: ${list}.`;
-  return who === "agent" ? `This turn was prompted on Discord by a guest; ${base}` : base;
+  return who === "agent" ? `This turn was prompted on Discord by a friend; ${base}` : base;
 }
 
 /** The model an option names: its key, else its id, nickname, display name or alias. */
